@@ -1,4 +1,4 @@
-use crate::media::{Mid, Pt, Rid, Ssrc};
+use crate::media::{Mid, Rid, Ssrc};
 use pulsebeam_rtc::{CompiledRtpBinding, MediaKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +72,6 @@ impl From<pulsebeam_rtc::RtpConfigurationError> for ExecutionFailureKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExecutionFailureContext {
     PrepareReceiver,
-    ReceiverAudioSlot,
     ReceiverVideoSlot,
     InstallReceiver,
 }
@@ -129,7 +128,6 @@ pub(crate) struct ReceiverRtpConfiguration {
     pub mid: Mid,
     pub rid: Option<Rid>,
     pub primary: Ssrc,
-    pub payload_type: Pt,
     pub kind: MediaKind,
     pub video: Option<VideoPolicy>,
 }

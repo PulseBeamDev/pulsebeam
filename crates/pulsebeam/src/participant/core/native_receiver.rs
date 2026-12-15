@@ -245,7 +245,6 @@ impl Connection {
     pub(crate) fn native_receiver_execution_bytes(
         label: &str,
         source_id: &str,
-        rtp_kind: Option<MediaKind>,
         layered: bool,
     ) -> usize {
         execution_bytes(label)
@@ -259,18 +258,12 @@ impl Connection {
                     )>())
                     .saturating_mul(12),
             )
-            .saturating_add(
-                match rtp_kind {
-                    Some(MediaKind::Audio) => {
-                        crate::participant::downstream::DownstreamAudio::owned_slot_bytes()
-                    }
-                    _ if layered => {
-                        crate::participant::downstream::DownstreamVideo::owned_slot_bytes()
-                    }
-                    _ => 0,
-                }
-                .saturating_mul(12),
-            )
+            .saturating_add(if layered {
+                crate::participant::downstream::DownstreamVideo::owned_slot_bytes()
+                    .saturating_mul(12)
+            } else {
+                0
+            })
             .saturating_add(4096)
     }
 
@@ -511,19 +504,11 @@ impl Connection {
         };
         let staged_video = policy.video.map(|_| transport.output());
         if let Some(output) = staged_video {
-            let (rid, ssrc, pt) = match &transport {
-                ReceiveTransport::Rtp(rtp) => (rtp.rid(), rtp.ssrc(), rtp.payload_type()),
-                ReceiveTransport::Sctp { binding, .. } => (
-                    None,
-                    binding.parameters.ssrc.get().into(),
-                    binding.parameters.payload_type.into(),
-                ),
+            let rid = match &transport {
+                ReceiveTransport::Rtp(rtp) => rtp.rid(),
+                ReceiveTransport::Sctp { .. } => None,
             };
-            if !self
-                .downstream
-                .video
-                .install_owned_slot(output, rid, ssrc, pt)
-            {
+            if !self.downstream.video.install_owned_slot(output, rid) {
                 self.complete_native_preparation(
                     work,
                     Err(ExecutionFailureKind::Conflict
@@ -532,25 +517,6 @@ impl Connection {
                 return;
             }
         }
-        let staged_audio_mid = if let ReceiveTransport::Rtp(rtp) = &transport
-            && rtp.kind == MediaKind::Audio
-        {
-            if !self
-                .downstream
-                .audio
-                .install_owned_slot(rtp.mid(), rtp.ssrc(), rtp.payload_type())
-            {
-                self.complete_native_preparation(
-                    work,
-                    Err(ExecutionFailureKind::Conflict
-                        .at(ExecutionFailureContext::ReceiverAudioSlot)),
-                );
-                return;
-            }
-            Some(rtp.mid())
-        } else {
-            None
-        };
         let opened = match &mut transport {
             ReceiveTransport::Sctp { binding, .. } => self
                 .transport
@@ -569,9 +535,6 @@ impl Connection {
             Err(code) => {
                 if let Some(output) = staged_video {
                     self.downstream.video.remove_owned_slot(output);
-                }
-                if let Some(mid) = staged_audio_mid {
-                    self.downstream.audio.remove_owned_slot(mid);
                 }
                 self.complete_native_preparation(
                     work,
@@ -1264,9 +1227,6 @@ impl Connection {
             }
             ReceiveTransport::Rtp(rtp) => {
                 self.media_egress.remove(&rtp.mid());
-                if rtp.kind == MediaKind::Audio {
-                    self.downstream.audio.remove_owned_slot(rtp.mid());
-                }
                 if !self.transport.discard_rtp(rtp.mid())
                     || rtp.remove(&mut self.transport).is_err()
                 {

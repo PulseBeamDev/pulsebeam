@@ -1,4 +1,3 @@
-mod audio;
 mod video;
 
 use std::time::Duration;
@@ -9,12 +8,9 @@ use crate::entity::PublicationKey;
 use crate::entity::TrackKind;
 use crate::keys::TrackHandle;
 use crate::log::{LogCtx, plog_trace};
-use crate::media::{MediaKind, Mid, Pt, Rid, Ssrc};
+use crate::media::{Mid, Rid};
 use crate::participant::downstream::video::START_BANDWIDTH;
-pub use crate::participant::intent::AudioIntent;
-use crate::track::{Track, TrackMeta};
-pub use audio::DownstreamAudio;
-use indexmap::IndexMap;
+use crate::track::Track;
 use pulsebeam_runtime::time::Instant;
 use slotmap::SecondaryMap;
 pub use video::{DownstreamVideo, VideoOutput};
@@ -24,9 +20,6 @@ pub struct SlotConfig {
     pub media_index: u32,
     pub mid: Mid,
     pub rid: Option<Rid>,
-    pub ssrc: Ssrc,
-    pub pt: Pt,
-    pub kind: MediaKind,
 }
 
 #[cfg(test)]
@@ -36,9 +29,6 @@ impl Default for SlotConfig {
             media_index: 0,
             mid: Mid::from("0"),
             rid: None,
-            ssrc: 0u32.into(),
-            pt: 100u8.into(),
-            kind: MediaKind::Video,
         }
     }
 }
@@ -103,16 +93,7 @@ pub struct Downstream {
     ctx: LogCtx,
     pub dirty_allocation: bool,
     pub video: DownstreamVideo,
-    pub(crate) audio: DownstreamAudio,
     catalog: SecondaryMap<TrackHandle, TrackCatalogEntry>,
-    /// Audio publications in the room, whether or not anyone is hearing them.
-    ///
-    /// The allocator claims slots dynamically and needs no registration to do
-    /// it, but the roster does: a client cannot pin a speaker it was never told
-    /// exists, and until someone is loud enough to be forwarded there is
-    /// otherwise nothing that names them.
-    audio_tracks: IndexMap<PublicationKey, TrackMeta>,
-
     available_bandwidth: BweFilter,
     last_desired: Bitrate,
 }
@@ -131,9 +112,7 @@ impl Downstream {
         Self {
             ctx,
             video: DownstreamVideo::new(ctx),
-            audio: DownstreamAudio::new(ctx),
             catalog: SecondaryMap::new(),
-            audio_tracks: IndexMap::new(),
             dirty_allocation: false,
 
             available_bandwidth: BweFilter::new(START_BANDWIDTH),
@@ -175,12 +154,7 @@ impl Downstream {
         if track.kind() == TrackKind::Video || track.described() {
             self.video.install_track(key, track);
             self.dirty_allocation = true;
-            return;
         }
-        // The allocator claims audio slots dynamically, so this registration is
-        // purely so the roster can name the track before anyone hears it.
-        let id = track.id();
-        self.audio_tracks.insert(id, track.meta().clone());
     }
 
     pub(crate) fn set_bound(&mut self, key: TrackHandle, publication: PublicationKey, bound: bool) {
@@ -191,52 +165,8 @@ impl Downstream {
         }
     }
 
-    /// Apply the client's audio selection policy.
-    pub fn set_audio_intent(&mut self, intent: AudioIntent) {
-        self.audio.set_intent(intent);
-    }
-
-    pub(super) fn remove_track(&mut self, publication_id: &PublicationKey) -> bool {
-        let removed = self.video.remove_track(publication_id);
-        if removed {
-            self.dirty_allocation = true;
-        }
-        // Audio too, and not folded into `removed`: that flag drives the *video* allocator's
-        // rebalance. A speaker leaving still has to stop being announced, or the room keeps a
-        // tile for somebody who is not in it.
-        let audio_removed = self.audio.remove_track(publication_id);
-        let announced = self.audio_tracks.shift_remove(publication_id).is_some();
-        removed || audio_removed || announced
-    }
-
-    pub fn add_slot(&mut self, slot: SlotConfig) {
-        match slot.kind {
-            MediaKind::Video => {
-                self.video.add_slot(slot);
-            }
-            MediaKind::Audio => {
-                self.audio.add_slot(slot);
-            }
-            MediaKind::Data | MediaKind::Control => return,
-        }
-        self.dirty_allocation = true;
-    }
-
-    pub fn has_slot(&self, kind: MediaKind, mid: Mid) -> bool {
-        match kind {
-            MediaKind::Video => self.video.has_slot(mid),
-            MediaKind::Audio => self.audio.has_slot(mid),
-            MediaKind::Data | MediaKind::Control => false,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn receiver_index(&self, kind: MediaKind, mid: Mid) -> Option<u32> {
-        match kind {
-            MediaKind::Video => self.video.receiver_index(mid),
-            MediaKind::Audio => self.audio.receiver_index(mid),
-            MediaKind::Data | MediaKind::Control => None,
-        }
+    pub(super) fn remove_track(&mut self, publication_id: &PublicationKey) {
+        self.dirty_allocation |= self.video.remove_track(publication_id);
     }
 
     pub fn update_bitrate(&mut self, now: Instant, available_bandwidth: Bitrate) {

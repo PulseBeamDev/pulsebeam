@@ -62,9 +62,6 @@ fn execution_failure(error: crate::participant::policy::ExecutionFailure) -> wir
             Some(ExecutionFailureContext::PrepareReceiver) => {
                 "native receiver transport preparation failed"
             }
-            Some(ExecutionFailureContext::ReceiverAudioSlot) => {
-                "native receiver MID already has an audio output"
-            }
             Some(ExecutionFailureContext::ReceiverVideoSlot) => {
                 "native receiver MID already has a video output"
             }

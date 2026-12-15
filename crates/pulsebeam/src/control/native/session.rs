@@ -1036,7 +1036,7 @@ impl NativeSession {
         rtp: Option<crate::control::rtp::Admission<'_>>,
         source: impl FnOnce(&str, PublicationKey) -> Option<&'a Track>,
     ) -> Result<crate::control::native::ReceiverPreparation, wire::Failure> {
-        use crate::control::native::{ReceiveTransport, Receiver, ReceiverPreparation};
+        use crate::control::native::{Receiver, ReceiverPreparation};
         let spec = self
             .preparation_spec(work)
             .ok_or_else(|| failure(wire::FailureCode::ResourceGone))?;
@@ -1105,10 +1105,6 @@ impl NativeSession {
         let bytes = crate::participant::Connection::native_receiver_execution_bytes(
             &track.track_id,
             &plan.source_id,
-            match &plan.transport {
-                ReceiveTransport::Rtp(rtp) => Some(rtp.kind),
-                ReceiveTransport::FabricData(_) => None,
-            },
             plan.policy.video.is_some(),
         );
         self.reserve_receiver_source(work, bytes, participant, track)

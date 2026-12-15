@@ -6,7 +6,7 @@ mod native_receiver;
 mod native_rtp;
 #[cfg(test)]
 mod topic_tests;
-use crate::media::{Direction, MediaKind, Mid, Pt, Ssrc};
+use crate::media::{Direction, MediaKind, Mid, Ssrc};
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use pulsebeam_rtc::{DataChannelEvent, DataMessage, Event};
 use pulsebeam_runtime::net::{self};
@@ -17,7 +17,7 @@ use crate::control::{NegotiatedResources, controller::SignalingProtocol};
 use crate::entity::{self, PublicationKey, TrackKind};
 use crate::id::ShardId;
 use crate::keys::TrackHandle;
-use crate::log::{LogCtx, plog_info, plog_warn};
+use crate::log::{LogCtx, plog_info};
 use crate::participant::downstream::{SlotConfig, VideoOutput};
 use crate::participant::effect::ParticipantEffect;
 use crate::participant::event::ParticipantSink;
@@ -349,11 +349,6 @@ impl Connection {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn receiver_index(&self, kind: MediaKind, mid: Mid) -> Option<u32> {
-        self.downstream.receiver_index(kind, mid)
-    }
-
     pub fn apply(&mut self, effect: ParticipantEffect, track_handle: Option<TrackHandle>) {
         match effect {
             ParticipantEffect::TrackCandidateAdded { track } => {
@@ -520,7 +515,7 @@ impl Connection {
                 .forget_owned_track(key, publication_id);
             self.downstream.dirty_allocation = true;
         } else {
-            let _ = self.on_tracks_unpublished(std::slice::from_ref(&publication_id));
+            self.downstream.remove_track(&publication_id);
         }
     }
 
@@ -605,32 +600,11 @@ impl Connection {
         );
         let publication = track.id();
         self.downstream.install_track(key, track);
-        if let Some(media) = self
-            .negotiated
-            .media_sections()
-            .iter()
-            .find(|media| media.receive_publication == Some(publication))
-        {
-            match media.kind {
-                MediaKind::Audio => {
-                    self.downstream
-                        .set_audio_intent(crate::participant::intent::AudioIntent {
-                            pinned: vec![publication],
-                            auto: false,
-                        });
-                }
-                MediaKind::Video => self.downstream.video.bind_sdp_slot(media.mid, publication),
-                MediaKind::Data | MediaKind::Control => (),
-            }
+        if let Some(media) = self.negotiated.media_sections().iter().find(|media| {
+            media.receive_publication == Some(publication) && media.kind == MediaKind::Video
+        }) {
+            self.downstream.video.bind_sdp_slot(media.mid, publication);
         }
-    }
-
-    fn on_tracks_unpublished(&mut self, tracks: &[PublicationKey]) -> bool {
-        let mut removed = false;
-        for publication_id in tracks {
-            removed |= self.downstream.remove_track(publication_id);
-        }
-        removed
     }
 
     fn update_downstream_allocations(&mut self, now: Instant) -> bool {
@@ -1919,10 +1893,16 @@ impl Connection {
                 );
             }
             Direction::SendOnly => {
-                // Native's answer can reserve the RTP sender, but only an owned
-                // receiver installs its downstream slot.
-                if self.native_handoff.is_none() {
-                    self.try_add_downstream_slot(resource.media_index, media.mid, media.kind);
+                if self.native_handoff.is_none()
+                    && media.kind == MediaKind::Video
+                    && self.transport.stream_tx_ssrc(media.mid).is_some()
+                {
+                    self.downstream.video.add_slot(SlotConfig {
+                        media_index: resource.media_index,
+                        mid: media.mid,
+                        rid: None,
+                    });
+                    self.downstream.dirty_allocation = true;
                 }
             }
             _ => self.disconnect(DisconnectReason::InvalidMediaDirection),
@@ -1968,47 +1948,6 @@ impl Connection {
             return false;
         }
         true
-    }
-
-    fn preferred_send_pt(&self, mid: Mid, kind: MediaKind) -> Option<Pt> {
-        self.transport.preferred_send_pt(mid, kind)
-    }
-
-    fn try_add_downstream_slot(&mut self, media_index: u32, mid: Mid, kind: MediaKind) {
-        if self.downstream.has_slot(kind, mid) {
-            return;
-        }
-
-        let ctx = self.log_ctx();
-        let Some(pt) = self.preferred_send_pt(mid, kind) else {
-            plog_warn!(
-                ctx,
-                media_index,
-                ?kind,
-                "no negotiated PT available for downstream slot"
-            );
-            return;
-        };
-
-        let Some(ssrc) = self.transport.stream_tx_ssrc(mid) else {
-            plog_warn!(
-                ctx,
-                media_index,
-                ?kind,
-                "missing transmit stream for downstream slot"
-            );
-            return;
-        };
-
-        self.downstream.add_slot(SlotConfig {
-            media_index,
-            mid,
-            // TODO: don't ignore simulcast receivers
-            rid: None,
-            pt,
-            ssrc,
-            kind,
-        });
     }
 
     fn measure_incoming_rtp(
@@ -2219,11 +2158,7 @@ mod rtc_clock_tests {
                 for section in media {
                     if profile == SignalingProtocol::State {
                         assert!(connection.upstream.slot_for_mid(section.mid).is_none());
-                        assert!(
-                            connection
-                                .receiver_index(section.kind, section.mid)
-                                .is_none()
-                        );
+                        assert!(!connection.downstream.video.has_slot(section.mid));
                         continue;
                     }
                     match section.direction {
@@ -2245,10 +2180,15 @@ mod rtc_clock_tests {
                                 Some(admitted)
                             );
                         }
-                        Direction::SendOnly => assert_eq!(
-                            connection.receiver_index(section.kind, section.mid),
-                            Some(section.media_index)
-                        ),
+                        Direction::SendOnly => {
+                            assert!(connection.transport.stream_tx_ssrc(section.mid).is_some());
+                            if section.kind == MediaKind::Video {
+                                assert_eq!(
+                                    connection.downstream.video.receiver_index(section.mid),
+                                    Some(section.media_index)
+                                );
+                            }
+                        }
                         _ => panic!("unidirectional SDP resource"),
                     }
                 }

@@ -14,9 +14,7 @@ use pulsebeam_steer::ownership::{Change, Update, owns};
 
 use crate::bitrate::Bitrate;
 use crate::ice_tcp::{FlowRoute, TcpFlow, TcpFlowId, TcpPacket};
-use crate::media::{
-    ChannelId, KeyframeRequest, KeyframeRequestKind, MediaKind, Mid, Pt, Rid, Ssrc,
-};
+use crate::media::{ChannelId, KeyframeRequest, KeyframeRequestKind, Mid, Rid, Ssrc};
 use crate::participant::batcher::{Handoff, NetworkEgress, OwnedPacketQueue};
 
 pub(crate) const MAX_PENDING_INGRESS: usize = 256;
@@ -653,13 +651,11 @@ impl RtcDriver {
             .is_ok();
         self.rtc_needs_drain |= accepted;
     }
-    pub(crate) fn preferred_send_pt(&self, mid: Mid, _kind: MediaKind) -> Option<Pt> {
-        self.rtc.rtp_sender(mid.as_str()).map(|(_, pt)| pt.into())
+    pub(super) fn sender_binding(&self, mid: Mid) -> Option<(u32, u8)> {
+        self.rtc.rtp_sender(mid.as_str())
     }
     pub(crate) fn stream_tx_ssrc(&self, mid: Mid) -> Option<Ssrc> {
-        self.rtc
-            .rtp_sender(mid.as_str())
-            .map(|(ssrc, _)| ssrc.into())
+        self.sender_binding(mid).map(|(ssrc, _)| ssrc.into())
     }
     pub(crate) fn set_desired_bitrate(&mut self, bitrate: Bitrate) {
         self.rtc
@@ -1064,6 +1060,7 @@ impl RtcDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::MediaKind;
 
     #[test]
     fn mixed_ingress_keeps_fifo_and_never_moves_tcp_output_to_a_replacement_flow() {

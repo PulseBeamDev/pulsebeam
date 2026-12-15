@@ -12,16 +12,12 @@ impl VideoAllocator {
         &mut self,
         output: impl Into<VideoOutput>,
         rid: Option<Rid>,
-        ssrc: Ssrc,
-        pt: Pt,
     ) -> bool {
         let output = output.into();
         if self.slots.values().any(|slot| slot.output == output) {
             return false;
         }
-        let key = self
-            .slots
-            .insert(Slot::output(self.ctx, None, output, rid, ssrc, pt));
+        let key = self.slots.insert(Slot::output(self.ctx, None, output, rid));
         self.owned_slots.insert(output, key);
         true
     }

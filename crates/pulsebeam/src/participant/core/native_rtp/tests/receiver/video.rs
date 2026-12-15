@@ -102,12 +102,12 @@ pub(super) fn check(
         assert!(participant.result(reference).is_none());
         if reference == 5 {
             let blocked = Mid::from("blocked");
-            assert!(participant.downstream.video.install_owned_slot(
-                blocked,
-                None,
-                803.into(),
-                96u8.into()
-            ));
+            assert!(
+                participant
+                    .downstream
+                    .video
+                    .install_owned_slot(blocked, None)
+            );
             desire(
                 participant,
                 sink,
@@ -142,13 +142,7 @@ pub(super) fn check(
             participant.local_rtp_receiver(resource(reference)),
             Some(handle)
         );
-        assert_eq!(participant.transport.stream_tx_ssrc(mid), Some(ssrc.into()));
-        assert_eq!(
-            participant
-                .transport
-                .preferred_send_pt(mid, MediaKind::Video),
-            Some(96u8.into())
-        );
+        assert_eq!(participant.transport.sender_binding(mid), Some((ssrc, 96)));
     }
     let allocated =
         |p: &NativeParticipant, mid: Mid| p.direct_selected_target(mid.into(), id, None).is_some();

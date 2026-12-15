@@ -113,8 +113,6 @@ pub(crate) const fn kind_code(kind: TrackKind) -> &'static str {
     }
 }
 
-pub(crate) const TARGET_AUDIO: &str = "pulsebeam::x::audio";
-
 #[derive(Clone, Copy)]
 pub(crate) struct LogCtx {
     pub connection_id: ConnectionId,

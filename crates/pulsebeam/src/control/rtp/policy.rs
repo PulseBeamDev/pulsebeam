@@ -222,7 +222,6 @@ pub(crate) fn receiver(
         return Err(wire::FailureCode::Unsupported);
     }
     let mid = Mid::new(&binding.mid).map_err(|_| wire::FailureCode::Unsupported)?;
-    let payload_type = binding.codec.payload_type.into();
     let kind = binding.kind;
     Ok(ReceiverRtpConfiguration {
         require_exact_fid,
@@ -231,7 +230,6 @@ pub(crate) fn receiver(
         mid,
         rid,
         primary,
-        payload_type,
         kind,
         video,
     })

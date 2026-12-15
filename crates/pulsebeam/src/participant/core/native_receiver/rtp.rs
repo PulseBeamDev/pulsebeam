@@ -13,7 +13,6 @@ pub(super) struct RtpReceiver {
     rid: Option<crate::media::Rid>,
     ssrc: Ssrc,
     fid: Option<[u32; 2]>,
-    payload_type: Pt,
 }
 
 impl RtpReceiver {
@@ -33,7 +32,6 @@ impl RtpReceiver {
             rid: configuration.rid,
             ssrc: configuration.primary,
             fid,
-            payload_type: configuration.payload_type,
         }
     }
 
@@ -51,10 +49,6 @@ impl RtpReceiver {
 
     pub(super) fn fid(&self) -> Option<[u32; 2]> {
         self.fid
-    }
-
-    pub(super) fn payload_type(&self) -> Pt {
-        self.payload_type
     }
 
     pub(super) fn install(

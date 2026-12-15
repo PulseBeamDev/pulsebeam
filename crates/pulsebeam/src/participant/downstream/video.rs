@@ -2,7 +2,7 @@ mod owned;
 
 use crate::bitrate::Bitrate;
 use crate::bitrate::{BitrateController, BitrateControllerConfig};
-use crate::media::{KeyframeRequest, Mid, Pt, Rid, Ssrc};
+use crate::media::{KeyframeRequest, Mid, Rid};
 use crate::participant::downstream::SlotConfig;
 use crate::participant::event::ParticipantSink;
 use crate::route::fabric::RtpSourceEncoding;
@@ -26,8 +26,6 @@ use crate::keys::{DownstreamSlotKey, TrackHandle};
 use crate::log::plog_trace;
 use crate::log::{LogCtx, plog_debug, plog_info, plog_warn};
 use crate::participant::intent::VideoIntent as Intent;
-#[cfg(test)]
-use crate::track::StreamWriter;
 use crate::track::{LayerQuality, StreamId, Track, TrackLayer};
 
 /// Video slots preallocated per participant.
@@ -607,7 +605,7 @@ impl VideoAllocator {
         track_handle: TrackHandle,
         arrival_ts: Instant,
         cache: Option<&TrackStreamCache>,
-        writer: &mut StreamWriter,
+        writer: &mut Vec<RtpPacket>,
     ) -> bool {
         // Keep the latest snapshot for this encoding; the allocator reads these
         // instead of a field on TrackLayer.
@@ -842,7 +840,7 @@ impl VideoAllocator {
         publication_id: PublicationKey,
         pkt: &RtpPacket,
         cache: Option<&TrackStreamCache>,
-        writer: &mut StreamWriter,
+        writer: &mut Vec<RtpPacket>,
     ) -> bool {
         let Some(&key) = self.track_handles.get(&publication_id) else {
             return false;
@@ -979,10 +977,6 @@ enum FabricGate {
 
 struct Slot {
     ctx: LogCtx,
-    #[cfg(test)]
-    ssrc: Ssrc,
-    #[cfg(test)]
-    pt: Pt,
 
     /// The layer this slot is assigned to serve — the most recent BWE choice.
     /// This is policy: it carries the quality/height the allocator reasons about.
@@ -1016,14 +1010,7 @@ struct Slot {
 
 impl Slot {
     fn new(ctx: LogCtx, cfg: SlotConfig) -> Self {
-        Self::output(
-            ctx,
-            Some(cfg.media_index),
-            cfg.mid.into(),
-            cfg.rid,
-            cfg.ssrc,
-            cfg.pt,
-        )
+        Self::output(ctx, Some(cfg.media_index), cfg.mid.into(), cfg.rid)
     }
 
     fn output(
@@ -1031,18 +1018,12 @@ impl Slot {
         media_index: Option<u32>,
         output: VideoOutput,
         rid: Option<Rid>,
-        _ssrc: Ssrc,
-        _pt: Pt,
     ) -> Self {
         Self {
             ctx,
             output,
             media_index,
             rid,
-            #[cfg(test)]
-            ssrc: _ssrc,
-            #[cfg(test)]
-            pt: _pt,
 
             desired: None,
             assignment: None,
@@ -1268,7 +1249,7 @@ impl Slot {
         publication_id: PublicationKey,
         arrival_ts: Instant,
         cache: Option<&TrackStreamCache>,
-        writer: &mut StreamWriter,
+        writer: &mut Vec<RtpPacket>,
     ) -> bool {
         if self.paused {
             plog_trace!(self.ctx, media_index=?self.media_index, track=?publication_id, "slot paused, dropping incoming packet");
@@ -1293,10 +1274,7 @@ impl Slot {
         {
             self.pli_reset();
         }
-        let VideoOutput::Rtp(mid) = self.output else {
-            return false;
-        };
-        let (rid, ssrc, pt) = (self.rid, self.ssrc, self.pt);
+        let start = writer.len();
         let before = self.switcher.active_stream();
         let ceiling = self.height_ceiling;
         let mut blocked = false;
@@ -1310,10 +1288,10 @@ impl Slot {
                     blocked = true;
                     return;
                 }
-                writer.write_video_owned(out, publication_id, mid, rid, ssrc, pt);
+                writer.push(out);
             });
         if blocked {
-            writer.discard_mid(mid);
+            writer.truncate(start);
             if let Some(layer) = self.desired.clone() {
                 return self.pause_at(&layer);
             }
@@ -3324,7 +3302,7 @@ mod assignment_tests {
             ..Default::default()
         };
 
-        let mut writer = crate::track::StreamWriter::new();
+        let mut writer = Vec::new();
         slot.on_rtp(high.meta.id, pkt.arrival_ts, None, &mut writer);
 
         assert_eq!(
@@ -3357,7 +3335,7 @@ mod assignment_tests {
         let track = Track::video(publisher.meta, track.layers().to_vec());
         allocator.seed_layer_states(&states);
         let mid = Mid::from("owned");
-        assert!(allocator.install_owned_slot(mid, None, 805.into(), 96u8.into()));
+        assert!(allocator.install_owned_slot(mid, None));
         allocator.configure_owned_slot(
             mid,
             &track,
@@ -3411,7 +3389,7 @@ mod assignment_tests {
         };
 
         let mut cache = TrackStreamCache::new();
-        let mut writer = StreamWriter::new();
+        let mut writer = Vec::new();
         let mut builder = crate::rtp::test_utils::H264StreamBuilder::new(
             1,
             1000,
@@ -3423,16 +3401,7 @@ mod assignment_tests {
             allocator.on_rtp_slot(slot_key, foreign, &pkt, Some(&cache), &mut writer);
         }
 
-        let mut emitted = 0usize;
-        while let Some(write) = writer.pop() {
-            if matches!(write, crate::track::StreamWrite::Video { .. }) {
-                emitted = emitted.saturating_add(1);
-            }
-        }
-        assert_eq!(
-            emitted, 0,
-            "a packet from a track this slot does not serve must not reach its egress stream"
-        );
+        assert!(writer.is_empty());
     }
 
     #[test]
@@ -3641,7 +3610,7 @@ mod slot_switch_tests {
     use crate::rtp::conformance::assert_decodable;
     use crate::rtp::test_utils::{H264StreamBuilder, ParameterSetStyle};
 
-    use crate::track::{SourceEncoding, StreamWrite, StreamWriter};
+    use crate::track::SourceEncoding;
 
     use crate::media::SimulcastLayer;
 
@@ -3656,7 +3625,6 @@ mod slot_switch_tests {
         high: TrackLayer,
         low: TrackLayer,
         caches: HashMap<PublicationKey, TrackStreamCache>,
-        writer: StreamWriter,
         emitted: Vec<RtpPacket>,
     }
 
@@ -3683,7 +3651,6 @@ mod slot_switch_tests {
                 high,
                 low,
                 caches: HashMap::new(),
-                writer: StreamWriter::new(),
                 emitted: Vec::new(),
             }
         }
@@ -3695,18 +3662,12 @@ mod slot_switch_tests {
             pkt.ext_vals.rid = layer.rid;
             let cache = self.caches.entry(publication_id).or_default();
             cache.push_encoding(layer.encoding, pkt.clone());
-            let promoted = self.slot.on_rtp(
+            self.slot.on_rtp(
                 publication_id,
                 pkt.arrival_ts,
                 Some(cache),
-                &mut self.writer,
-            );
-            while let Some(w) = self.writer.pop() {
-                if let StreamWrite::Video { pkt, .. } = w {
-                    self.emitted.push(pkt);
-                }
-            }
-            promoted
+                &mut self.emitted,
+            )
         }
 
         fn ingest_all(&mut self, layer: &TrackLayer, pkts: &[RtpPacket]) -> bool {

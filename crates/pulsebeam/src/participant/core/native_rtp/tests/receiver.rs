@@ -97,14 +97,8 @@ pub(super) fn check(source: &Track) {
     desire(&mut participant, &mut sink, 1, 1, Some(first.clone()));
     assert!(participant.result(1).is_none());
     let mid = Mid::from("listen");
-    assert!(participant.downstream.audio.has_slot(mid));
     assert_eq!(participant.transport.stream_tx_ssrc(mid), Some(321.into()));
-    assert_eq!(
-        participant
-            .transport
-            .preferred_send_pt(mid, MediaKind::Audio),
-        Some(111u8.into())
-    );
+    assert_eq!(participant.transport.sender_binding(mid), Some((321, 111)));
     assert_eq!(participant.local_rtp_receiver(resource(1)), None);
     participant.native_source_binding(id, handle, true);
     for _ in 0..16 {
@@ -163,12 +157,6 @@ pub(super) fn check(source: &Track) {
             .stream_tx_ssrc(Mid::from("collision"))
             .is_none()
     );
-    assert!(
-        !participant
-            .downstream
-            .audio
-            .has_slot(Mid::from("collision"))
-    );
     assert_eq!(
         participant.transport.stream_tx_ssrc(Mid::from("second")),
         Some(322.into())
@@ -194,8 +182,6 @@ pub(super) fn check(source: &Track) {
     participant.live(1, 14);
     assert_eq!(participant.local_rtp_receiver(resource(1)), Some(handle));
     desire(&mut participant, &mut sink, 1, 15, None);
-    assert!(!participant.downstream.audio.has_slot(mid));
-    assert!(participant.downstream.audio.has_slot(Mid::from("second")));
     assert!(participant.transport.stream_tx_ssrc(mid).is_none());
     assert!(
         participant
@@ -230,7 +216,6 @@ pub(super) fn check(source: &Track) {
             .stream_tx_ssrc(Mid::from("second"))
             .is_none()
     );
-    assert!(!participant.downstream.audio.has_slot(Mid::from("second")));
     assert_eq!(sink.owned_unsubscribes, [5, 7, 1, 3].map(resource));
     assert!(participant.disconnect_reason.is_none());
 }
