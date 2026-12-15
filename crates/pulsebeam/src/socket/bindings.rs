@@ -545,6 +545,7 @@ mod wrong_owner_tests {
             let rejected_id = rejected.connection_id;
             let rejected_install = materialize(&mut core, rejected_address, rejected);
             let replacement = config();
+            let mut bare_rtc = crate::control::application_only_test_connection().connection;
             let replacement_id = replacement.connection_id;
             let installed = materialize(&mut core, new_address, replacement);
             use pulsebeam_runtime::sync::oneshot::{self, error::TryRecvError};
@@ -635,8 +636,15 @@ mod wrong_owner_tests {
                 }
             }
             let deadline = deadline.expect("replacement must park without advancing time");
-            assert!(deadline >= wall_now);
-            assert!(deadline <= wall_now + Duration::from_millis(101));
+            assert!(deadline > wall_now);
+            let rtc_deadline = (0..4).find_map(|_| match bare_rtc.poll(wall_now.into()) {
+                pulsebeam_rtc::Output::Idle { next_wakeup } => {
+                    next_wakeup.filter(|at| *at > wall_now.into_std())
+                }
+                pulsebeam_rtc::Output::Event(_) => None,
+                _ => panic!("unexpected output before ICE binding"),
+            });
+            assert_eq!(Some(deadline.into_std()), rtc_deadline);
             late_wake.wake();
             assert!(!core.registry.wake_for(new_handle).take());
 

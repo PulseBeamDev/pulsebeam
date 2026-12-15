@@ -1,4 +1,4 @@
-use std::{collections::hash_map::Entry, net::SocketAddr, time::Duration};
+use std::{collections::hash_map::Entry, net::SocketAddr};
 
 use ahash::{HashMap, HashMapExt};
 use pulsebeam_rtc::{
@@ -65,9 +65,30 @@ fn sdp_fabric_profile(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RtcState {
+    Ready,
+    Idle(Option<Instant>),
+    Closed,
+}
+
+impl RtcState {
+    fn wake(&mut self) {
+        if matches!(self, Self::Idle(_)) {
+            *self = Self::Ready;
+        }
+    }
+
+    fn wake_if(&mut self, changed: bool) {
+        if changed {
+            self.wake();
+        }
+    }
+}
+
 pub(crate) enum TransportPollOutput {
     Pending,
-    Timeout(Instant),
+    Idle,
     Transmit,
     Event(Box<Event>),
     Closed(pulsebeam_rtc::CloseReason),
@@ -119,10 +140,8 @@ pub(crate) struct RtcDriver {
     pending_ingress: Inbox,
     input: Ingress,
     pub(super) writes: Writes,
-    rtc_deadline: Option<Instant>,
     rtc_clock: Instant,
-    rtc_needs_drain: bool,
-    exited: bool,
+    state: RtcState,
     #[cfg(feature = "sim")]
     pub(crate) sim_span: tracing::Span,
 }
@@ -149,10 +168,8 @@ impl RtcDriver {
                 pending_ingress,
                 input: port.clone(),
                 writes: Writes::default(),
-                rtc_deadline: None,
                 rtc_clock: now,
-                rtc_needs_drain: true,
-                exited: false,
+                state: RtcState::Ready,
                 #[cfg(feature = "sim")]
                 sim_span,
             },
@@ -359,7 +376,7 @@ impl RtcDriver {
 
     pub(super) fn resolve_handoff(&mut self, id: u64, accepted: bool) -> bool {
         let resolved = self.rtc.resolve_handoff(id, accepted);
-        self.rtc_needs_drain |= resolved;
+        self.state.wake_if(resolved);
         resolved
     }
 
@@ -369,6 +386,16 @@ impl RtcDriver {
             self.rtc
                 .set_sender_report_time(at, clock.sender_report_time(self.rtc_clock));
         }
+    }
+
+    fn park(&mut self, deadline: Option<Instant>) -> TransportPollOutput {
+        if deadline.is_some_and(|at| at <= self.rtc_clock) {
+            return TransportPollOutput::Pending;
+        }
+        // Only quiescence ends the processed input's attribution window.
+        self.input_observation = None;
+        self.state = RtcState::Idle(deadline);
+        TransportPollOutput::Idle
     }
 
     pub(super) fn poll_output(
@@ -391,18 +418,7 @@ impl RtcDriver {
             _ => self.rtc.poll(now),
         };
         match output {
-            Output::Idle { next_wakeup } => {
-                if next_wakeup.is_some_and(|deadline| deadline <= self.rtc_clock.into_std()) {
-                    return TransportPollOutput::Pending;
-                }
-                // Only quiescence ends the processed input's attribution window.
-                self.input_observation = None;
-                TransportPollOutput::Timeout(next_wakeup.map(Into::into).unwrap_or_else(|| {
-                    self.rtc_clock
-                        .checked_add(Duration::from_secs(1))
-                        .unwrap_or(self.rtc_clock)
-                }))
-            }
+            Output::Idle { next_wakeup } => self.park(next_wakeup.map(Into::into)),
             Output::Handoff {
                 id,
                 scope,
@@ -447,7 +463,10 @@ impl RtcDriver {
                 TransportPollOutput::Transmit
             }
             Output::Event(event) => TransportPollOutput::Event(Box::new(event)),
-            Output::Closed(reason) => TransportPollOutput::Closed(reason),
+            Output::Closed(reason) => {
+                self.state = RtcState::Closed;
+                TransportPollOutput::Closed(reason)
+            }
             _ => TransportPollOutput::Pending,
         }
     }
@@ -459,7 +478,7 @@ impl RtcDriver {
             .rtc
             .install_data_channel(self.rtc_clock.into(), config)
             .map_err(|(reason, _)| reason)?;
-        self.rtc_needs_drain = true;
+        self.state.wake();
         Ok(installation)
     }
 
@@ -520,7 +539,7 @@ impl RtcDriver {
             .rtc
             .send_installed_data(self.rtc_clock.into(), installation, compound.into())
             .is_ok();
-        self.rtc_needs_drain |= sent;
+        self.state.wake_if(sent);
         sent
     }
 
@@ -532,7 +551,7 @@ impl RtcDriver {
         let result = self
             .rtc
             .send_rtp_data_batch(self.rtc_clock.into(), batch, authorized);
-        self.rtc_needs_drain |= !matches!(result, Err((0, _)));
+        self.state.wake_if(!matches!(result, Err((0, _))));
         result
     }
 
@@ -543,7 +562,7 @@ impl RtcDriver {
     ) -> Result<(), pulsebeam_rtc::WriteError> {
         self.rtc
             .send_rtp_data(self.rtc_clock.into(), binding, packet)?;
-        self.rtc_needs_drain = true;
+        self.state.wake();
         Ok(())
     }
 
@@ -551,7 +570,7 @@ impl RtcDriver {
         &mut self,
         installation: pulsebeam_rtc::DataChannelInstallation,
     ) -> Result<(), pulsebeam_rtc::WriteError> {
-        self.rtc_needs_drain = true;
+        self.state.wake();
         self.rtc
             .cancel_data_channel_installation(self.rtc_clock.into(), installation)
     }
@@ -569,7 +588,7 @@ impl RtcDriver {
             }
         }
         self.rtc.update_compiled_rtp(patch)?;
-        self.rtc_needs_drain = true;
+        self.state.wake();
         Ok(())
     }
 
@@ -579,7 +598,7 @@ impl RtcDriver {
         active: bool,
     ) -> Result<(), pulsebeam_rtc::RtpConfigurationError> {
         self.rtc.set_rtp_encoding_active(primary, active)?;
-        self.rtc_needs_drain = true;
+        self.state.wake();
         Ok(())
     }
 
@@ -603,14 +622,16 @@ impl RtcDriver {
     pub(super) fn write_lite_control(&mut self, payload: Vec<u8>) {
         if let Some(stream) = self.lite_control.as_mut() {
             // A refused datagram is loss. Only the requester retries, with the same identity.
-            self.rtc_needs_drain |= stream
-                .write_payload(
-                    &mut self.rtc,
-                    self.rtc_clock.into(),
-                    &payload.into(),
-                    usize::from(pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES),
-                )
-                .is_ok();
+            self.state.wake_if(
+                stream
+                    .write_payload(
+                        &mut self.rtc,
+                        self.rtc_clock.into(),
+                        &payload.into(),
+                        usize::from(pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES),
+                    )
+                    .is_ok(),
+            );
         }
     }
 
@@ -624,7 +645,7 @@ impl RtcDriver {
             .rtc
             .send_installed_data(self.rtc_clock.into(), installation, message)
             .is_ok();
-        self.rtc_needs_drain |= accepted;
+        self.state.wake_if(accepted);
     }
     pub(super) fn sender_binding(&self, mid: Mid) -> Option<(u32, u8)> {
         self.rtc.rtp_sender(mid.as_str())
@@ -637,7 +658,7 @@ impl RtcDriver {
             .set_desired_bitrate(Some(pulsebeam_rtc::MediaPayloadBitrate::from_bps(
                 bitrate.as_bps(),
             )));
-        self.rtc_needs_drain = true;
+        self.state.wake();
     }
     pub(crate) fn authenticated_source(
         &mut self,
@@ -759,15 +780,16 @@ impl RtcDriver {
     }
 
     pub(super) fn restore_repair(&mut self, miss: pulsebeam_rtc::RepairMiss, payload: &[u8]) {
-        self.rtc_needs_drain |= self
-            .rtc
-            .restore_repair(self.rtc_clock.into(), miss, payload);
+        self.state.wake_if(
+            self.rtc
+                .restore_repair(self.rtc_clock.into(), miss, payload),
+        );
     }
 
     pub(super) fn retire_fabric_rtp_scope(&mut self, scope: pulsebeam_rtc::MediaScope) {
         if self.rtc.retire_rtp_scope(scope).is_ok() {
             self.cancel_stale_handoff();
-            self.rtc_needs_drain = true;
+            self.state.wake();
         }
     }
 
@@ -776,7 +798,7 @@ impl RtcDriver {
             return false;
         }
         self.cancel_stale_handoff();
-        self.rtc_needs_drain = true;
+        self.state.wake();
         true
     }
 
@@ -802,7 +824,7 @@ impl RtcDriver {
             return Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::WouldBlock));
         }
         leg.admit(&mut self.rtc, self.rtc_clock.into(), scope, source, packet)?;
-        self.rtc_needs_drain = true;
+        self.state.wake();
         Ok(())
     }
 
@@ -819,7 +841,7 @@ impl RtcDriver {
             ));
         }
         leg.admit_entry(&mut self.rtc, self.rtc_clock.into(), scope, source, packets)?;
-        self.rtc_needs_drain = true;
+        self.state.wake();
         Ok(())
     }
 
@@ -884,42 +906,39 @@ impl RtcDriver {
     }
     pub(crate) fn advance_clock(&mut self, now: Instant) {
         self.rtc_clock = self.rtc_clock.max(now);
-        self.rtc_needs_drain |= self.rtc_deadline.is_some_and(|at| at <= self.rtc_clock);
-    }
-    pub(crate) fn needs_drain(&self) -> bool {
-        self.rtc_needs_drain
-    }
-    pub(crate) fn mark_needs_drain(&mut self) {
-        self.rtc_needs_drain = true;
-    }
-    pub(crate) fn set_drain_result(&mut self, deadline: Option<Instant>) -> bool {
-        self.rtc_deadline = deadline;
-        self.rtc_needs_drain = false;
-        if deadline.is_none() {
-            self.exited = true;
+        if self.deadline().is_some_and(|at| at <= self.rtc_clock) {
+            self.state.wake();
         }
-        deadline.is_some()
     }
-    pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.rtc_deadline
+    pub(super) fn ready(&self) -> bool {
+        self.state == RtcState::Ready
     }
-    pub(crate) fn is_exited(&self) -> bool {
-        self.exited
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        match self.state {
+            RtcState::Idle(deadline) => deadline,
+            RtcState::Ready | RtcState::Closed => None,
+        }
+    }
+    pub(super) fn is_exited(&self) -> bool {
+        self.state == RtcState::Closed
+    }
+    pub(super) fn has_tcp_flows(&self) -> bool {
+        !self.tcp_flows.is_empty()
     }
     pub(super) fn request_fabric_repair(&mut self, ssrc: u32, position: u64) -> bool {
         let accepted = self.rtc.request_rtp_repair(ssrc, position).is_ok();
-        self.rtc_needs_drain |= accepted;
+        self.state.wake_if(accepted);
         accepted
     }
 
     pub(super) fn request_fabric_refresh(&mut self, ssrc: u32) -> bool {
         let accepted = self.rtc.request_keyframe(ssrc).is_ok();
-        self.rtc_needs_drain |= accepted;
+        self.state.wake_if(accepted);
         accepted
     }
 
     pub(super) fn service_ingress_before_drain(&mut self) {
-        if self.needs_drain() && self.has_pending_ingress() && self.rtc.can_advance_ingress() {
+        if self.ready() && self.has_pending_ingress() && self.rtc.can_advance_ingress() {
             self.receive_pending();
         }
     }
@@ -1037,7 +1056,7 @@ impl RtcDriver {
             metrics::counter!("participant_ingress_rtc_rejected").increment(1);
             tracing::debug!(?error, %remote, "RTC rejected ingress");
         }
-        self.rtc_needs_drain = true;
+        self.state.wake();
         IngressResult::Received
     }
     pub(crate) fn disconnect(&mut self) {
@@ -1047,7 +1066,7 @@ impl RtcDriver {
         self.udp_packets.discard();
         self.tcp_flows.clear();
         self.rtc.abort();
-        self.rtc_needs_drain = true;
+        self.state.wake();
     }
 }
 
@@ -1056,6 +1075,7 @@ mod tests {
     use super::*;
     use crate::ice_tcp::TcpPacket;
     use crate::media::MediaKind;
+    use std::time::Duration;
 
     #[test]
     fn mixed_ingress_keeps_fifo_and_never_moves_tcp_output_to_a_replacement_flow() {
@@ -1123,7 +1143,7 @@ mod tests {
                 );
                 loop {
                     match transport.poll_output(None) {
-                        TransportPollOutput::Timeout(_) => break,
+                        TransportPollOutput::Idle => break,
                         TransportPollOutput::Event(event) => {
                             if let Event::AuthenticatedPath(path) = *event {
                                 assert_eq!(
@@ -1379,7 +1399,19 @@ mod tests {
         assert_eq!(transport.rtc.rtp_sender_mid(101), None);
         assert_eq!(transport.rtc.rtp_sender_mid(200), None);
         let before = transport.rtc.rtp_configuration();
-        transport.rtc_needs_drain = false;
+        let now = transport.clock();
+        assert!(matches!(
+            transport.park(Some(now)),
+            TransportPollOutput::Pending
+        ));
+        assert!(transport.ready());
+        assert!(matches!(transport.park(None), TransportPollOutput::Idle));
+        transport.advance_clock(now + Duration::from_secs(2));
+        transport.advance_clock(now);
+        assert_eq!(transport.clock(), now + Duration::from_secs(2));
+        assert!(!transport.ready());
+        assert_eq!(transport.deadline(), None);
+        assert!(!transport.is_exited());
         assert_eq!(
             transport.update_compiled_rtp(patch(
                 vec![],
@@ -1389,7 +1421,7 @@ mod tests {
             Err(RtpConfigurationError::Collision)
         );
         assert_eq!(transport.rtc.rtp_configuration(), before);
-        assert!(!transport.rtc_needs_drain);
+        assert!(!transport.ready());
         assert_eq!(transport.stream_tx_ssrc(old_mid), Some(100.into()));
         assert_eq!(transport.stream_tx_ssrc(keep_mid), Some(300.into()));
         assert_eq!(transport.rtc.rtp_sender_mid(400), None);
@@ -1399,6 +1431,7 @@ mod tests {
         transport
             .update_compiled_rtp(patch(vec![], vec![paused], BTreeSet::new()))
             .unwrap();
+        assert!(transport.ready());
         assert_eq!(transport.stream_tx_ssrc(old_mid), Some(100.into()));
         transport
             .update_compiled_rtp(patch(vec![], vec![new], BTreeSet::from([100])))

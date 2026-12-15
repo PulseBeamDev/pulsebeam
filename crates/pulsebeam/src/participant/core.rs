@@ -41,12 +41,6 @@ const POLL_WORK_BUDGET: usize = 256;
 const PACKET_WORK: usize = POLL_WORK_BUDGET / (crate::fabric::INGRESS_BATCH / 2);
 const NATIVE_PREPARATION_BUDGET: usize = 32;
 
-enum RtcDrainResult {
-    Quiescent(Instant),
-    Pending,
-    Closed,
-}
-
 pub struct TrackMapping {
     pub mid: Mid,
     pub publication_id: PublicationKey,
@@ -608,6 +602,19 @@ impl Connection {
             });
     }
 
+    fn slow_deadline(&self) -> Option<Instant> {
+        if self.upstream.has_monitors()
+            || self.native_rtp.has_monitors()
+            || self.native_data.stats_pending
+            || self.downstream.video.has_slots()
+            || self.transport.has_tcp_flows()
+        {
+            self.last_slow_poll.checked_add(SLOW_POLL_INTERVAL)
+        } else {
+            None
+        }
+    }
+
     fn poll_slow(&mut self, now: Instant) {
         self.transport.reap_closed_tcp();
         // Measure before allocating: the monitors produce this tick's numbers,
@@ -691,32 +698,43 @@ impl Connection {
             work_budget = work_budget.saturating_sub(1);
             self.observe_native_authority();
             self.poll_resource_datagram();
-            if self.transport.needs_drain() {
-                match self.poll_rtc(events, &mut work_budget) {
-                    RtcDrainResult::Quiescent(deadline) => {
-                        self.transport.set_drain_result(Some(deadline));
-                    }
-                    RtcDrainResult::Pending => {
+            while self.transport.ready() {
+                if work_budget == 0 {
+                    self.wake.wake_by_ref();
+                    return None;
+                }
+                work_budget = work_budget.saturating_sub(1);
+                match self.poll_transport() {
+                    TransportPollOutput::Pending => {
                         if self.transport.staged_handoff().is_none() {
                             self.wake.wake_by_ref();
                         }
                         return None;
                     }
-                    RtcDrainResult::Closed => {
-                        self.transport.set_drain_result(None);
-                        // Controller is responsible to clean up tracks.
+                    TransportPollOutput::Idle | TransportPollOutput::Transmit => {}
+                    TransportPollOutput::Event(event) => {
+                        if matches!(
+                            *event,
+                            Event::Rtp { .. }
+                                | Event::DataChannel(DataChannelEvent::Message { .. })
+                        ) {
+                            work_budget = work_budget.saturating_sub(PACKET_WORK - 1);
+                        }
+                        self.handle_event(self.transport.clock(), *event, events);
+                    }
+                    TransportPollOutput::Closed(reason) => {
+                        self.disconnect(DisconnectReason::RtcClosed(reason));
                         events.exit();
                         return None;
                     }
                 }
             }
-            debug_assert!(self.transport.deadline().is_some());
 
             let now = self.transport.clock();
-            if now.saturating_duration_since(self.last_slow_poll) >= SLOW_POLL_INTERVAL {
+            let slow = self.slow_deadline();
+            if slow.is_some_and(|at| at <= now) {
                 self.poll_slow(now);
                 self.last_slow_poll = now;
-                self.transport.mark_needs_drain();
                 continue;
             }
 
@@ -730,25 +748,17 @@ impl Connection {
                 self.transport
                     .set_desired_bitrate(self.downstream.desired_bitrate());
                 self.refresh_video(now, None);
-                self.transport.mark_needs_drain();
                 continue;
             }
 
-            let next_slow_poll = self
-                .last_slow_poll
-                .checked_add(SLOW_POLL_INTERVAL)
-                .unwrap_or(self.last_slow_poll);
             let deadline = self
                 .transport
                 .deadline()
-                .unwrap_or(next_slow_poll)
-                .min(next_slow_poll);
-            let deadline = self
-                .native_data
-                .deadline()
                 .into_iter()
+                .chain(slow)
+                .chain(self.native_data.deadline())
                 .chain(self.native_receivers.deadline())
-                .fold(deadline, Instant::min);
+                .min();
 
             if self
                 .native_handoff
@@ -757,7 +767,7 @@ impl Connection {
             {
                 self.wake.wake_by_ref();
             }
-            return Some(deadline);
+            return deadline;
         }
     }
 
@@ -1719,39 +1729,6 @@ impl Connection {
         self.transport.poll_output(Some(&mut observer))
     }
 
-    fn poll_rtc(
-        &mut self,
-        events: &mut PipelineSinkRef<'_>,
-        work_budget: &mut usize,
-    ) -> RtcDrainResult {
-        loop {
-            if *work_budget == 0 {
-                return RtcDrainResult::Pending;
-            }
-            *work_budget = work_budget.saturating_sub(1);
-            match self.poll_transport() {
-                TransportPollOutput::Pending => return RtcDrainResult::Pending,
-                TransportPollOutput::Timeout(deadline) => {
-                    return RtcDrainResult::Quiescent(deadline);
-                }
-                TransportPollOutput::Transmit => {}
-                TransportPollOutput::Event(event) => {
-                    if matches!(
-                        *event,
-                        Event::Rtp { .. } | Event::DataChannel(DataChannelEvent::Message { .. })
-                    ) {
-                        *work_budget = work_budget.saturating_sub(PACKET_WORK - 1);
-                    }
-                    self.handle_event(self.transport.clock(), *event, events);
-                }
-                TransportPollOutput::Closed(reason) => {
-                    self.disconnect(DisconnectReason::RtcClosed(reason));
-                    return RtcDrainResult::Closed;
-                }
-            }
-        }
-    }
-
     fn handle_event(&mut self, now: Instant, e: Event, events: &mut PipelineSinkRef<'_>) {
         if let Some(payload) = self.transport.lite_control_payload(&e) {
             if let Some(handoff) = &self.native_handoff
@@ -2322,6 +2299,7 @@ mod rtc_clock_tests {
                     },
                     wake,
                 );
+                assert_eq!(participant.slow_deadline(), None);
                 let input = |payload: &[u8], source_socket| {
                     pulsebeam_runtime::rt::EndpointInput::Udp((
                         net::RecvPacketBatch {

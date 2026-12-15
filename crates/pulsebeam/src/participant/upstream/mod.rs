@@ -141,6 +141,10 @@ impl Upstream {
             .mid_for_track_id(publication_id)
             .or_else(|| self.video.mid_for_track_id(publication_id))
     }
+    pub(crate) fn has_monitors(&self) -> bool {
+        !self.audio.slots.is_empty() || !self.video.slots.is_empty()
+    }
+
     pub fn poll_slow(&mut self, now: Instant) {
         self.audio.poll_slow(now);
         self.video.poll_slow(now);

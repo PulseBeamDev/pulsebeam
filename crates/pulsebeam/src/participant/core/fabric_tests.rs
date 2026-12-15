@@ -256,7 +256,7 @@ impl Pair {
                                 .unwrap();
                         }
                     }
-                    TransportPollOutput::Timeout(_) => break,
+                    TransportPollOutput::Idle => break,
                     TransportPollOutput::Pending => {}
                     TransportPollOutput::Closed(reason) => {
                         panic!("test endpoint closed: {reason:?}")
@@ -2404,7 +2404,7 @@ impl NativePublisherUdp {
                             self.feedback_sent += 1;
                         }
                     }
-                    TransportPollOutput::Timeout(_) => break,
+                    TransportPollOutput::Idle => break,
                     TransportPollOutput::Pending => {}
                     TransportPollOutput::Closed(reason) => {
                         panic!("publisher RTC closed: {reason:?}")
@@ -2664,7 +2664,7 @@ impl NativeParticipantUdp {
                 TransportPollOutput::Closed(reason) => panic!("Native receiver closed: {reason:?}"),
                 TransportPollOutput::Transmit
                 | TransportPollOutput::Pending
-                | TransportPollOutput::Timeout(_) => break,
+                | TransportPollOutput::Idle => break,
             }
         }
         self.udp

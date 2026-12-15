@@ -153,6 +153,7 @@ impl DataPublication {
 
 #[derive(Default)]
 pub(super) struct NativeData {
+    pub(super) stats_pending: bool,
     publications: BTreeMap<u64, DataPublication>,
     pub(super) channels: BTreeMap<crate::media::ChannelId, u64>,
     deadlines: BTreeSet<(Instant, u64)>,
@@ -160,6 +161,7 @@ pub(super) struct NativeData {
 
 impl NativeData {
     pub(super) fn poll_stats(&mut self, now: Instant) {
+        self.stats_pending = false;
         for publication in self.publications.values_mut() {
             if let Some(pair) = publication
                 .direct
@@ -167,6 +169,7 @@ impl NativeData {
                 .and_then(|source| source.layered.as_mut())
             {
                 pair.0.poll_stats(now);
+                self.stats_pending = true;
             }
         }
     }
@@ -673,6 +676,7 @@ impl Connection {
             }
             Box::new((upstream, descriptor))
         });
+        self.native_data.stats_pending |= layered.is_some();
         publication.direct = Some(DirectDataSource {
             feedback,
             layered,

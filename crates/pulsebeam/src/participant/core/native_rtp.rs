@@ -123,6 +123,10 @@ impl NativeRtp {
         true
     }
 
+    pub(super) fn has_monitors(&self) -> bool {
+        !self.active.is_empty()
+    }
+
     pub(super) fn poll_stats(&self, upstream: &mut UpstreamAllocator, now: Instant) {
         for reference in &self.active {
             if let Some(source) = self.publications.get(reference)
@@ -297,6 +301,7 @@ impl Connection {
         let reference = work.reference;
         if let Some(source) = self.native_rtp.publications.get(&reference) {
             let active = enabled && source.demanded;
+            let monitored = source.slot.is_some();
             let previous = source.binding.clone();
             let track = source.track.clone();
             if let Err(error) = self
@@ -322,7 +327,7 @@ impl Connection {
                     source.enabled = enabled;
                     source.binding = binding;
                 }
-                if active {
+                if active && monitored {
                     self.native_rtp.active.insert(reference);
                 } else {
                     self.native_rtp.active.remove(&reference);
@@ -549,8 +554,6 @@ impl Connection {
                     );
                 }
             }
-        }
-        if active {
             self.native_rtp.active.insert(reference);
         } else {
             self.native_rtp.active.remove(&reference);

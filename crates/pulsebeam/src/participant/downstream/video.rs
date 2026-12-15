@@ -334,6 +334,10 @@ impl VideoAllocator {
             .filter_map(|slot| Some((slot.media_index?, slot.assignment?)))
     }
 
+    pub(crate) fn has_slots(&self) -> bool {
+        !self.slots.is_empty()
+    }
+
     pub fn has_slot(&self, mid: Mid) -> bool {
         self.slots
             .values()
