@@ -1497,14 +1497,15 @@ impl WanHost {
                         opus_egress_event("fabric_wan_opus_sent");
                     }
                     if let Some((position, sent)) = primary {
+                        #[cfg(feature = "sim")]
+                        let parent = sent.origin.position;
                         self.egress.remember(scope, position, sent);
                         #[cfg(feature = "sim")]
-                        if scope.window.profile() == pulsebeam_core::fabric::Profile::Opaque
-                            && crate::sim_metrics::evict_wan_data(
-                                (self.socket.local_addr().ip(), self.binding().peer.ip()),
-                                position,
-                            )
-                        {
+                        if crate::sim_metrics::evict_wan_payload(
+                            (self.socket.local_addr().ip(), self.binding().peer.ip()),
+                            position,
+                            parent,
+                        ) {
                             self.egress
                                 .evict_payload(scope.window.ssrc(), scope.binding, position);
                         }

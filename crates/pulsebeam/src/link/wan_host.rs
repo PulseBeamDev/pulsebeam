@@ -149,15 +149,13 @@ struct ReceiveRepair {
 }
 
 impl ReceiveRepair {
-    fn new(alias: NonZeroU32) -> Self {
+    fn new(alias: NonZeroU32, reorder: std::time::Duration) -> Self {
         Self {
             alias,
             bounds: None,
             waiters: Default::default(),
             schedule: NackSchedule::new(Timing {
-                // Let the publication's reorder interval settle before
-                // asking the live writer to replay an in-flight primary.
-                reorder: crate::fabric::REORDER_WAIT,
+                reorder,
                 retry: std::time::Duration::from_millis(60),
                 attempts: 4,
             }),
@@ -561,9 +559,7 @@ impl WanHost {
             && repair.request(now, miss.position, expires, miss.waiter)
         {
             #[cfg(feature = "sim")]
-            if route.window.descriptor().profile() == pulsebeam_core::fabric::Profile::Opaque {
-                crate::sim_metrics::record_wan_data_miss((id, route.window), miss.position);
-            }
+            crate::sim_metrics::record_wan_miss((id, route.window), miss.position);
         }
     }
 
@@ -640,13 +636,11 @@ impl WanHost {
                             request.position(),
                         );
                     }
-                    if window.profile() == pulsebeam_core::fabric::Profile::Opaque {
-                        crate::sim_metrics::record_wan_data_nack(
-                            (self.socket.local_addr().ip(), binding.peer.ip()),
-                            window,
-                            request.position(),
-                        );
-                    }
+                    crate::sim_metrics::record_wan_nack(
+                        (self.socket.local_addr().ip(), binding.peer.ip()),
+                        window,
+                        request.position(),
+                    );
                 }
                 self.dispatch_feedback(now, requests);
             }
@@ -670,7 +664,7 @@ impl WanHost {
         let edge = (peer.ip(), local.ip());
         let media_probe = wan_repair::active(peer, local);
         let protected_probe = wan_repair::protected_edge(peer, local);
-        if !media_probe && !protected_probe && !sim_metrics::wan_data_loss_armed(edge) {
+        if !media_probe && !protected_probe && !sim_metrics::wan_loss_armed(edge) {
             return Some(bytes);
         }
         let [0x80 | 0x90, pt, hi, lo, t0, t1, t2, t3, a, b, c, d, ..] = bytes.as_ref() else {
@@ -717,7 +711,7 @@ impl WanHost {
             {
                 None
             }
-            Profile::Opaque if sim_metrics::drop_wan_live_data(edge, position) => None,
+            _ if sim_metrics::drop_wan_primary(edge, position) => None,
             _ => Some(bytes),
         }
     }
@@ -819,10 +813,8 @@ impl WanHost {
             return;
         };
         #[cfg(feature = "sim")]
-        if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Opaque
-            && image.repaired
-        {
-            crate::sim_metrics::record_wan_data_rtx(
+        if image.repaired {
+            crate::sim_metrics::record_wan_rtx(
                 (self.binding().peer.ip(), self.socket.local_addr().ip()),
                 (self.id, image.route),
                 image.position,
@@ -839,20 +831,20 @@ impl WanHost {
             return;
         };
         #[cfg(feature = "sim")]
-        if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Opaque
-            && !image.repaired
-        {
-            crate::sim_metrics::observe_wan_data_parent(
+        if !image.repaired {
+            crate::sim_metrics::observe_wan_parent(
                 (peer_ip, self.socket.local_addr().ip()),
                 (self.id, image.route),
                 image.position,
             );
-            crate::sim_metrics::record_wan_live_data(
-                peer_ip,
-                self.socket.local_addr().ip(),
-                image.position,
-                packet.header().timestamp,
-            );
+            if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Opaque {
+                crate::sim_metrics::record_wan_live_data(
+                    peer_ip,
+                    self.socket.local_addr().ip(),
+                    image.position,
+                    packet.header().timestamp,
+                );
+            }
         }
         if let Some(repair) = &mut route.repair {
             repair.observe(now.into_std(), image.position, image.expires);

@@ -12,6 +12,10 @@ pub struct Timing {
     pub attempts: u8,
 }
 
+impl Timing {
+    pub const REORDER: Duration = Duration::from_millis(10);
+}
+
 pub struct NackSchedule {
     holes: VecDeque<Hole>,
     timing: Timing,

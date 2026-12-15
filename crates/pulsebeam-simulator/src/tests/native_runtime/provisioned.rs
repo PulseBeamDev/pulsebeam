@@ -2108,9 +2108,9 @@ async fn prove_payload(
             .context("WAN DATA position exhausted")?;
         let probe: Vec<_> = initial_payload.iter().map(|&byte| byte ^ 0x80).collect();
         match data_repair {
-            DataRepair::Wire => sim_metrics::arm_wan_data_loss(publisher_ip, viewer_ip, position),
+            DataRepair::Wire => sim_metrics::arm_wan_loss(publisher_ip, viewer_ip, position),
             DataRepair::Eviction { relay } => {
-                sim_metrics::arm_wan_data_eviction(publisher_ip, relay, viewer_ip, position);
+                sim_metrics::arm_wan_eviction(publisher_ip, relay, viewer_ip, Some(position));
             }
         }
         let outcome = async {
@@ -2140,7 +2140,7 @@ async fn prove_payload(
             Ok(())
         }
         .await;
-        let loss = sim_metrics::take_wan_data_loss().context("missing Ordered WAN loss probe")?;
+        let loss = sim_metrics::take_wan_loss().context("missing Ordered WAN loss probe")?;
         anyhow::ensure!(
             loss.dropped == Some(position)
                 && loss

@@ -38,21 +38,34 @@ fn audio_packet(index: u32, custom: bool) -> RtpPayload {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(in crate::tests) struct Wire {
-    origin: Option<(u16, u32)>,
-    pub(in crate::tests) writes: Vec<(Instant, usize, u16, u32, bool)>,
+    origin: Option<u32>,
+    streams: Vec<(u32, u16)>,
+    pub(in crate::tests) writes: Vec<(Instant, usize, u16, u32, bool, usize)>,
 }
 
 impl Wire {
     pub(in crate::tests) fn record(&mut self, bytes: &[u8]) {
         let sequence = u16::from_be_bytes(bytes[2..4].try_into().unwrap());
         let timestamp = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
-        let &mut (seq, ts) = self.origin.get_or_insert((sequence, timestamp));
+        // RTX shares the media clock, but starts its own random sequence.
+        let ssrc = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+        let stream = self
+            .streams
+            .iter()
+            .position(|&(id, _)| id == ssrc)
+            .unwrap_or_else(|| {
+                self.streams.push((ssrc, sequence));
+                self.streams.len() - 1
+            });
+        let seq = self.streams[stream].1;
+        let ts = *self.origin.get_or_insert(timestamp);
         self.writes.push((
             Instant::now(),
             bytes.len(),
             sequence.wrapping_sub(seq),
             timestamp.wrapping_sub(ts),
             bytes[1] & 0x80 != 0,
+            stream,
         ));
     }
 }
@@ -656,7 +669,7 @@ async fn compare_audio(
     {
         if hop == 0 {
             for (reports, sent) in rr.iter_mut().zip([&stock, &custom]) {
-                let first = sent.origin.context("no submission")?.0;
+                let first = sent.streams.first().context("no submission")?.1;
                 for (_, seq) in reports {
                     *seq = seq.wrapping_sub(u32::from(first));
                 }

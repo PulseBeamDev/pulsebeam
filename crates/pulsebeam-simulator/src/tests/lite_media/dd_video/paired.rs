@@ -291,6 +291,7 @@ pub(in crate::tests) async fn exchange(
         result = subscribe => result?,
     };
     let peers = path.peers;
+    let eviction = peers.last_chunk::<2>().copied();
     let wire = Rc::new(RefCell::new(
         (0..3 + peers.len())
             .map(|_| Wire::default())
@@ -473,6 +474,16 @@ pub(in crate::tests) async fn exchange(
                         if u32::from(highest) == target {
                             decoded += 1;
                         }
+                        if trace.pictures.len() == 30
+                            && let Some([(from, relay), (_, to)]) = eviction
+                        {
+                            pulsebeam::sim_metrics::arm_wan_eviction(
+                                from.ip(),
+                                relay.ip(),
+                                to.ip(),
+                                None,
+                            );
+                        }
                         if trace.pictures.len() == 14 {
                             rx.bindings_mut()?.request_refresh(sink)?;
                         }
@@ -498,6 +509,22 @@ pub(in crate::tests) async fn exchange(
     drop(send);
     drop(guard);
     shaper::remove_directed_link(edge, destination);
+    if regional {
+        let loss = pulsebeam::sim_metrics::take_wan_loss().context("missing relay eviction")?;
+        ensure!(
+            loss.dropped.is_some()
+                && loss
+                    .parent_position
+                    .is_some_and(|p| loss.repaired.contains(&p))
+                && loss.eviction.as_ref().is_some_and(|e| e.evicted
+                    && e.downstream_nacks > 0
+                    && e.downstream_rtx == 1
+                    && e.coalesced_misses > 0
+                    && e.parent_nacks == 1
+                    && !e.premature_parent_nack),
+            "missing exact parent repair: {loss:?}"
+        );
+    }
     trace.feedback = reports.take();
     trace.wire = wire.take();
     trace.refresh = encoder.refresh;
@@ -521,6 +548,17 @@ pub(in crate::tests) async fn exchange(
             "missing PLI on hop {index}"
         );
     }
+    if let Some(pair) = relays.last_chunk::<2>() {
+        for relay in pair {
+            let mut repairs = relay.writes.iter().filter(|write| write.5 == 1);
+            let ticks = repairs.next().context("no relay RTX")?.3;
+            ensure!(repairs.next().is_none());
+            ensure!(
+                trace.pictures.iter().any(|picture| picture.1 == ticks),
+                "repaired picture {ticks} did not decode"
+            );
+        }
+    }
     ensure!(
         uplink.writes.len() > downlink.writes.len()
             && !rtx.writes.is_empty()
@@ -532,7 +570,7 @@ pub(in crate::tests) async fn exchange(
             })
             && !trace.refresh.is_empty()
             && if regional {
-                !trace.gaps.is_empty()
+                !trace.gaps.is_empty() && !trace.expired.is_empty()
             } else {
                 rtx.writes.len() == 1 && trace.expired.len() == 1
             },

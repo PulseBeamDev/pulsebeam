@@ -283,7 +283,8 @@ impl UpstreamMiss {
         assert_eq!(parent.window, self.window);
         assert_eq!(parent.path.cutoff.id(), self.waiter.cutoff.id());
         assert_eq!(self.position, packet.position);
-        let mut repair = super::ReceiveRepair::new(std::num::NonZeroU32::MIN);
+        let mut repair =
+            super::ReceiveRepair::new(std::num::NonZeroU32::MIN, crate::fabric::REORDER_WAIT);
         repair.observe(
             packet.arrival.into_std(),
             packet.position,
@@ -513,7 +514,20 @@ impl WanHost {
             activity,
         ) {
             Ok(mut route) => {
-                route.repair = rtx.map(super::ReceiveRepair::new);
+                // Whole streams can still fill settled holes. A DD projection
+                // loses its reference chain at settlement, so leave time for RTX.
+                let reorder = if route
+                    .publication
+                    .owner
+                    .publisher()
+                    .emission()
+                    .selects_dd_encoding()
+                {
+                    super::Timing::REORDER
+                } else {
+                    crate::fabric::REORDER_WAIT
+                };
+                route.repair = rtx.map(|alias| super::ReceiveRepair::new(alias, reorder));
                 self.pending.insert(
                     ssrc,
                     Pending {

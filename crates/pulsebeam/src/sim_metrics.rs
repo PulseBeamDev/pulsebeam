@@ -56,7 +56,7 @@ struct Samples {
     fabric_udp_submission_peak: usize,
     wan_opus_wire_peak: usize,
     wan_live_data: HashMap<(IpAddr, IpAddr), (u64, u64, u32)>,
-    wan_data_loss: Option<WanDataLoss>,
+    wan_loss: Option<WanLoss>,
     wan_data_sends: HashMap<String, [Option<pulsebeam_link::BindingCutoff>; 2]>,
     /// Direction of each origin's last forwarded-layer change: `true` for an upgrade.
     last_quality_direction: HashMap<ParticipantId, bool>,
@@ -167,15 +167,16 @@ pub fn record_downstream_bwe_for(subscriber: ParticipantId, bwe_bps: u64, desire
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct WanDataLossReport {
+pub struct WanLossReport {
+    pub parent_position: Option<u64>,
     pub dropped: Option<u64>,
     pub live_bounds_before_repair: Option<(u64, u64)>,
     pub repaired: std::collections::BTreeSet<u64>,
-    pub eviction: Option<WanDataEvictionReport>,
+    pub eviction: Option<WanEvictionReport>,
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct WanDataEvictionReport {
+pub struct WanEvictionReport {
     pub downstream_nacks: usize,
     pub downstream_rtx: usize,
     pub evicted: bool,
@@ -184,15 +185,15 @@ pub struct WanDataEvictionReport {
     pub premature_parent_nack: bool,
 }
 
-type WanDataPrimary = (NetworkId, Staged<Window>);
+type WanPrimary = (NetworkId, Staged<Window>);
 
 #[derive(Clone, Debug)]
-struct WanDataLoss {
+struct WanLoss {
     edge: (IpAddr, IpAddr),
-    position: u64,
+    output: Option<u64>,
     downstream: Option<(IpAddr, IpAddr)>,
-    primary: Option<WanDataPrimary>,
-    report: WanDataLossReport,
+    primary: Option<WanPrimary>,
+    report: WanLossReport,
 }
 
 #[derive(Clone, Copy)]
@@ -221,46 +222,51 @@ pub fn wan_data_send_ready(publication: &str, writer: WanDataWriter) -> bool {
     })
 }
 
-pub fn arm_wan_data_loss(from: IpAddr, to: IpAddr, position: u64) {
-    arm_wan_data_probe((from, to), position, None);
+pub fn arm_wan_loss(from: IpAddr, to: IpAddr, position: u64) {
+    arm_wan_probe((from, to), Some(position), None);
 }
 
-pub fn arm_wan_data_eviction(from: IpAddr, relay: IpAddr, viewer: IpAddr, position: u64) {
-    arm_wan_data_probe((from, relay), position, Some((relay, viewer)));
+pub fn arm_wan_eviction(from: IpAddr, relay: IpAddr, viewer: IpAddr, position: Option<u64>) {
+    arm_wan_probe((from, relay), position, Some((relay, viewer)));
 }
 
-fn arm_wan_data_probe(edge: (IpAddr, IpAddr), position: u64, downstream: Option<(IpAddr, IpAddr)>) {
+fn arm_wan_probe(
+    edge: (IpAddr, IpAddr),
+    position: Option<u64>,
+    downstream: Option<(IpAddr, IpAddr)>,
+) {
     SAMPLES.with_borrow_mut(|samples| {
-        samples.wan_data_loss = Some(WanDataLoss {
+        samples.wan_loss = Some(WanLoss {
             edge,
-            position,
+            output: position,
             downstream,
             primary: None,
-            report: WanDataLossReport {
-                eviction: downstream.map(|_| WanDataEvictionReport::default()),
-                ..WanDataLossReport::default()
+            report: WanLossReport {
+                parent_position: position,
+                eviction: downstream.map(|_| WanEvictionReport::default()),
+                ..WanLossReport::default()
             },
         });
     });
 }
 
-pub fn take_wan_data_loss() -> Option<WanDataLossReport> {
-    SAMPLES.with_borrow_mut(|samples| samples.wan_data_loss.take().map(|loss| loss.report))
+pub fn take_wan_loss() -> Option<WanLossReport> {
+    SAMPLES.with_borrow_mut(|samples| samples.wan_loss.take().map(|loss| loss.report))
 }
 
-pub(crate) fn wan_data_loss_armed(edge: (IpAddr, IpAddr)) -> bool {
+pub(crate) fn wan_loss_armed(edge: (IpAddr, IpAddr)) -> bool {
     SAMPLES.with_borrow(|samples| {
         samples
-            .wan_data_loss
+            .wan_loss
             .as_ref()
             .is_some_and(|loss| loss.downstream.unwrap_or(loss.edge) == edge)
     })
 }
 
-pub(crate) fn drop_wan_live_data(edge: (IpAddr, IpAddr), position: u64) -> bool {
+pub(crate) fn drop_wan_primary(edge: (IpAddr, IpAddr), position: u64) -> bool {
     SAMPLES.with_borrow_mut(|samples| {
-        let Some(loss) = samples.wan_data_loss.as_mut().filter(|loss| {
-            loss.downstream.unwrap_or(loss.edge) == edge && loss.position == position
+        let Some(loss) = samples.wan_loss.as_mut().filter(|loss| {
+            loss.downstream.unwrap_or(loss.edge) == edge && loss.output == Some(position)
         }) else {
             return false;
         };
@@ -269,15 +275,14 @@ pub(crate) fn drop_wan_live_data(edge: (IpAddr, IpAddr), position: u64) -> bool 
     })
 }
 
-pub(crate) fn observe_wan_data_parent(
-    edge: (IpAddr, IpAddr),
-    primary: WanDataPrimary,
-    position: u64,
-) {
+pub(crate) fn observe_wan_parent(edge: (IpAddr, IpAddr), primary: WanPrimary, position: u64) {
     SAMPLES.with_borrow_mut(|samples| {
-        if let Some(loss) = samples.wan_data_loss.as_mut()
+        if let Some(loss) = samples.wan_loss.as_mut()
             && loss.edge == edge
-            && loss.position == position
+            && loss
+                .report
+                .parent_position
+                .is_none_or(|parent| parent == position)
             && loss.downstream.is_some()
         {
             loss.primary = Some(primary);
@@ -285,13 +290,17 @@ pub(crate) fn observe_wan_data_parent(
     });
 }
 
-pub(crate) fn evict_wan_data(edge: (IpAddr, IpAddr), position: u64) -> bool {
+pub(crate) fn evict_wan_payload(edge: (IpAddr, IpAddr), output: u64, parent: u64) -> bool {
     SAMPLES.with_borrow_mut(|samples| {
-        if let Some(loss) = samples.wan_data_loss.as_mut()
+        if let Some(loss) = samples.wan_loss.as_mut()
             && loss.downstream == Some(edge)
-            && loss.position == position
+            && loss.output.is_none_or(|selected| selected == output)
+            && loss.primary.is_some()
             && let Some(report) = &mut loss.report.eviction
         {
+            // Select at actual writer submission, after any DD omissions.
+            loss.output = Some(output);
+            loss.report.parent_position = Some(parent);
             report.evicted = true;
             return true;
         }
@@ -299,11 +308,11 @@ pub(crate) fn evict_wan_data(edge: (IpAddr, IpAddr), position: u64) -> bool {
     })
 }
 
-pub(crate) fn record_wan_data_miss(primary: WanDataPrimary, position: u64) {
+pub(crate) fn record_wan_miss(primary: WanPrimary, position: u64) {
     SAMPLES.with_borrow_mut(|samples| {
-        if let Some(loss) = samples.wan_data_loss.as_mut()
+        if let Some(loss) = samples.wan_loss.as_mut()
             && loss.primary == Some(primary)
-            && loss.position == position
+            && loss.report.parent_position == Some(position)
             && let Some(eviction) = &mut loss.report.eviction
         {
             eviction.coalesced_misses += 1;
@@ -311,15 +320,15 @@ pub(crate) fn record_wan_data_miss(primary: WanDataPrimary, position: u64) {
     });
 }
 
-pub(crate) fn record_wan_data_nack(edge: (IpAddr, IpAddr), window: Window, position: u64) {
+pub(crate) fn record_wan_nack(edge: (IpAddr, IpAddr), window: Window, position: u64) {
     SAMPLES.with_borrow_mut(|samples| {
-        if let Some(loss) = samples.wan_data_loss.as_mut()
-            && loss.position == position
+        if let Some(loss) = samples.wan_loss.as_mut()
             && let Some(eviction) = &mut loss.report.eviction
         {
-            if loss.downstream == Some(edge) {
+            if loss.downstream == Some(edge) && loss.output == Some(position) {
                 eviction.downstream_nacks += 1;
             } else if loss.edge == edge
+                && loss.report.parent_position == Some(position)
                 && loss
                     .primary
                     .is_some_and(|(_, primary)| primary.descriptor() == window)
@@ -332,15 +341,15 @@ pub(crate) fn record_wan_data_nack(edge: (IpAddr, IpAddr), window: Window, posit
     });
 }
 
-pub(crate) fn record_wan_data_rtx(edge: (IpAddr, IpAddr), primary: WanDataPrimary, position: u64) {
+pub(crate) fn record_wan_rtx(edge: (IpAddr, IpAddr), primary: WanPrimary, position: u64) {
     SAMPLES.with_borrow_mut(|samples| {
-        if let Some(loss) = samples.wan_data_loss.as_mut().filter(|loss| {
+        if let Some(loss) = samples.wan_loss.as_mut().filter(|loss| {
             loss.edge == edge && (loss.downstream.is_none() || loss.primary == Some(primary))
         }) {
             loss.report.repaired.insert(position);
-        } else if let Some(loss) = samples.wan_data_loss.as_mut()
+        } else if let Some(loss) = samples.wan_loss.as_mut()
             && loss.downstream == Some(edge)
-            && loss.position == position
+            && loss.output == Some(position)
             && let Some(report) = &mut loss.report.eviction
         {
             report.downstream_rtx += 1;
@@ -353,7 +362,7 @@ pub(crate) fn record_wan_live_data(from: IpAddr, to: IpAddr, position: u64, time
         let entry = samples.wan_live_data.entry((from, to)).or_default();
         *entry = (entry.0.saturating_add(1), position, timestamp);
         if let Some(loss) = samples
-            .wan_data_loss
+            .wan_loss
             .as_mut()
             .filter(|loss| loss.downstream.unwrap_or(loss.edge) == (from, to))
         {

@@ -13,7 +13,7 @@ use pulsebeam_core::{
 
 const _: () = assert!(Receipts::<4>::SPAN == NackSchedule::WINDOW);
 const NACK_TIMING: Timing = Timing {
-    reorder: Duration::from_millis(10),
+    reorder: Timing::REORDER,
     retry: Duration::from_millis(50),
     attempts: 5,
 };
