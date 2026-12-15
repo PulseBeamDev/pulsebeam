@@ -8,8 +8,10 @@ use std::fmt::{Debug, Display};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
+use crate::entity::ParticipantId;
 use crate::entity::PublicationKey;
-use crate::entity::{ParticipantId, TrackId, TrackKind};
+use crate::entity::{TrackId, TrackKind};
 #[cfg(test)]
 use crate::media::Mid;
 use crate::media::{Rid, SimulcastLayer, Ssrc};
@@ -74,73 +76,6 @@ impl std::fmt::Debug for TrackMeta {
             .field("publication_id", &self.id)
             .finish_non_exhaustive()
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TrackSelector {
-    pub(crate) track: Option<PublicationKey>,
-    pub(crate) publisher: Option<ParticipantId>,
-    pub(crate) kind: Option<TrackKind>,
-    pub(crate) label: Option<String>,
-}
-
-impl TrackSelector {
-    #[cfg(test)]
-    pub(crate) fn audio() -> Self {
-        Self::kind(TrackKind::Audio)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn video() -> Self {
-        Self::kind(TrackKind::Video)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn data_topic(publisher: Option<ParticipantId>, label: String) -> Self {
-        Self {
-            track: None,
-            publisher,
-            kind: Some(TrackKind::Data),
-            label: Some(label),
-        }
-    }
-
-    pub(crate) fn track(track: PublicationKey) -> Self {
-        Self {
-            track: Some(track),
-            publisher: None,
-            kind: None,
-            label: None,
-        }
-    }
-
-    #[cfg(test)]
-    fn kind(kind: TrackKind) -> Self {
-        Self {
-            track: None,
-            publisher: None,
-            kind: Some(kind),
-            label: None,
-        }
-    }
-
-    pub(crate) fn matches(&self, track: &Track) -> bool {
-        self.track.is_none_or(|expected| track.id() == expected)
-            && self
-                .publisher
-                .is_none_or(|expected| track.meta().origin == expected)
-            && self.kind.is_none_or(|expected| track.kind() == expected)
-            && self
-                .label
-                .as_deref()
-                .is_none_or(|expected| track.publication_label().as_deref() == Some(expected))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SelectionPolicy {
-    All,
-    Allocated,
 }
 
 #[derive(Debug)]

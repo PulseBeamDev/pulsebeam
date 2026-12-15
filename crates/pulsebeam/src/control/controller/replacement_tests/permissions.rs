@@ -1,9 +1,8 @@
 use super::*;
-use crate::control::lifecycle::{TrackLifecycleOperation, TrackLifecycleOutcome};
+use crate::control::lifecycle::TrackLifecycleOperation;
 use crate::control::permissions::ResourcePermissions;
 use crate::control::topology::TrackAncestry;
 use crate::entity::{ParticipantId, TrackKind};
-use crate::participant::ParticipantEffect;
 use crate::track::{Track, TrackMeta};
 use pulsebeam_core::auth::grants::{Action, Grant, GrantSet, TrackKind as GrantKind};
 
@@ -428,26 +427,8 @@ pub(super) fn source(
     }
 }
 
-fn subscriber_effects(
-    outcome: &TrackLifecycleOutcome,
-    subscriber: ParticipantId,
-) -> Vec<&ParticipantEffect> {
-    outcome
-        .operations
-        .iter()
-        .filter_map(|operation| match operation {
-            TrackLifecycleOperation::ParticipantEffect {
-                participant,
-                effect,
-                ..
-            } if *participant == subscriber => Some(effect),
-            _ => None,
-        })
-        .collect()
-}
-
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-async fn default_subscriptions_filter_candidates_and_routes_without_destroying_broad_intent() {
+async fn exact_subscriptions_revoke_only_denied_grants_and_never_reopen_them() {
     let mut actor = actor_with_sockets(2);
     let room = RoomId::new("sdp-scope").unwrap();
     let publisher = ParticipantId::new("publisher").unwrap();
@@ -488,23 +469,6 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             )
             .unwrap();
     }
-    for (selector, selection) in [
-        (TrackSelector::audio(), SelectionPolicy::All),
-        (TrackSelector::video(), SelectionPolicy::Allocated),
-    ] {
-        assert!(
-            actor
-                .lifecycle
-                .subscribe(
-                    ProjectRoomKey::fixture(room),
-                    subscriber,
-                    selector,
-                    selection,
-                    &actor.core.registry,
-                )
-                .is_empty()
-        );
-    }
     let connection = connection_id(1);
     let sources = [
         source(room, publisher, connection, TrackKind::Audio, "mic"),
@@ -513,32 +477,39 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
         source(room, publisher, connection, TrackKind::Video, "camera"),
     ];
     for (index, track) in sources.iter().enumerate() {
-        let outcome = actor
+        actor
             .lifecycle
             .publish(track.clone(), &actor.core.registry)
             .unwrap();
-        let effects = subscriber_effects(&outcome, subscriber);
-        assert_eq!(
-            effects
-                .iter()
-                .any(|effect| matches!(effect, ParticipantEffect::TrackCandidateAdded { .. })),
-            index < 2
+        actor.lifecycle.set_owned_subscription(
+            connection_id(3),
+            crate::control::topology::OwnedSubscription {
+                source_room: ProjectRoomKey::fixture(room),
+                subscriber,
+                reference: u64::try_from(index + 1).unwrap(),
+                track: track.id(),
+                lifetime: actor.lifecycle.lifetime(track.id()),
+                enabled: true,
+            },
+            &actor.core.registry,
         );
         assert_eq!(
-            effects
-                .iter()
-                .any(|effect| matches!(effect, ParticipantEffect::TrackSubscribed { .. })),
-            index < 2
+            actor.lifecycle.viewers(track.id()).count(),
+            usize::from(index < 2)
         );
-        if index >= 2 {
-            assert!(
-                outcome
-                    .operations
-                    .iter()
-                    .all(|operation| operation.connection() != connection_id(3))
-            );
-        }
     }
+    let first = actor
+        .lifecycle
+        .viewers(sources[0].id())
+        .next()
+        .unwrap()
+        .clone();
+    let second = actor
+        .lifecycle
+        .viewers(sources[1].id())
+        .next()
+        .unwrap()
+        .clone();
     lease.permissions = permissions(
         vec![Action::Subscribe],
         Some("publisher"),
@@ -562,31 +533,15 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
     let removed = actor
         .lifecycle
         .reconcile(TrackAncestry::from_track(&sources[1]), &actor.core.registry);
-    let effects = subscriber_effects(&removed, subscriber);
-    let cutoff = effects
-        .iter()
-        .position(|effect| matches!(effect, ParticipantEffect::TrackUnsubscribed { .. }))
-        .unwrap();
-    let removal = effects
-        .iter()
-        .position(|effect| matches!(effect, ParticipantEffect::TrackCandidateRemoved { .. }))
-        .unwrap();
-    assert!(cutoff < removal);
+    assert!(
+        matches!(removed.operations.as_slice(),[TrackLifecycleOperation::Revoke(grant)] if grant.same_grant(&second))
+    );
+    assert!(!second.is_live());
     let preserved = actor
         .lifecycle
         .reconcile(TrackAncestry::from_track(&sources[0]), &actor.core.registry);
-    assert!(subscriber_effects(&preserved, subscriber).is_empty());
-    let denied = actor.lifecycle.activate(
-        ProjectRoomKey::fixture(room),
-        publisher,
-        sources[3].id(),
-        EndpointKey {
-            room: ProjectRoomKey::fixture(room),
-            participant: subscriber,
-        },
-        &actor.core.registry,
-    );
-    assert!(subscriber_effects(&denied, subscriber).is_empty());
+    assert!(preserved.operations.is_empty());
+    assert!(actor.lifecycle.is_current_fabric_grant(&first));
     lease.permissions = permissions(
         vec![Action::Subscribe],
         Some("publisher"),
@@ -607,18 +562,10 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             .authorization,
         lease
     );
-    let restored = actor
+    actor
         .lifecycle
         .reconcile(TrackAncestry::from_track(&sources[1]), &actor.core.registry);
-    let effects = subscriber_effects(&restored, subscriber);
-    assert!(
-        effects
-            .iter()
-            .any(|effect| matches!(effect, ParticipantEffect::TrackCandidateAdded { .. }))
-    );
-    assert!(
-        effects
-            .iter()
-            .any(|effect| matches!(effect, ParticipantEffect::TrackSubscribed { .. }))
-    );
+    let restored = actor.lifecycle.viewers(sources[1].id()).next().unwrap();
+    assert!(restored.is_live() && !restored.same_grant(&second));
+    assert!(!second.is_live());
 }

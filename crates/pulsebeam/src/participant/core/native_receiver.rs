@@ -5,10 +5,7 @@ use crate::control::native::{
     ReceiveTransport as ReceivePlan, ReceiverPolicy, ReceiverPreparation, ResourceExecution,
 };
 use crate::participant::policy::{ExecutionFailureContext, ExecutionFailureKind};
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    ops::Bound::{Excluded, Included},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 mod rtp;
 #[derive(Default)]
@@ -16,7 +13,6 @@ pub(super) struct NativeReceivers {
     pub(super) receivers: BTreeMap<u64, Receiver>,
     sources: BTreeMap<[u8; 16], Source>,
     source_refs: BTreeSet<([u8; 16], u64)>,
-    source_work: VecDeque<[u8; 16]>,
     pub(super) channels: BTreeMap<crate::media::ChannelId, u64>,
     resetting_writers: HashMap<pulsebeam_rtc::DataChannelInstallation, u64>,
     mids: BTreeMap<Mid, u64>,
@@ -28,7 +24,7 @@ pub(super) struct Receiver {
     video: Option<crate::participant::policy::VideoPolicy>,
     source: PublicationKey,
     source_room: crate::entity::ProjectRoomKey,
-    handle: Option<PublicationLifetime>,
+    lifetime: PublicationLifetime,
     direct: BTreeMap<std::num::NonZeroU64, crate::fabric::Match>,
     enabled: bool,
     pub(super) opened: bool,
@@ -85,12 +81,8 @@ impl ReceiveTransport {
 }
 
 struct Source {
-    handle: Option<PublicationLifetime>,
+    lifetime: PublicationLifetime,
     track: Track,
-    resident: bool,
-    retired: bool,
-    queued: bool,
-    cursor: u64,
 }
 
 impl NativeReceivers {
@@ -108,9 +100,10 @@ impl NativeReceivers {
             return None;
         }
         let source = self.sources.get(publication.as_bytes())?;
-        (!source.retired && !source.track.layers().is_empty()).then_some(&source.track)
+        (!source.track.layers().is_empty()).then_some(&source.track)
     }
 
+    #[cfg(test)]
     pub(super) fn contains_source(&self, source: PublicationKey) -> bool {
         self.sources.contains_key(source.as_bytes())
     }
@@ -172,30 +165,16 @@ impl NativeReceivers {
             && receiver.direct.values().any(crate::fabric::Match::is_live)
     }
 
-    fn queue_source(&mut self, id: [u8; 16]) {
-        if let Some(source) = self.sources.get_mut(&id) {
-            source.cursor = 0;
-            if !source.queued {
-                source.queued = true;
-                self.source_work.push_back(id);
-            }
+    fn release_source(&mut self, id: [u8; 16], reference: u64) {
+        if self.source_refs.remove(&(id, reference))
+            && self
+                .source_refs
+                .range((id, 0)..=(id, u64::MAX))
+                .next()
+                .is_none()
+        {
+            self.sources.remove(&id);
         }
-    }
-
-    fn queue_unused_source(&mut self, id: [u8; 16]) {
-        let referenced = self
-            .source_refs
-            .range((Included((id, 0)), Included((id, u64::MAX))))
-            .next()
-            .is_some();
-        if !referenced && self.sources.get(&id).is_some_and(|source| !source.resident) {
-            self.queue_source(id);
-        }
-        debug_assert!(
-            self.sources
-                .get(&id)
-                .is_none_or(|source| source.resident || referenced || source.queued)
-        );
     }
 
     fn remove_receiver(&mut self, reference: u64) -> Option<Receiver> {
@@ -212,9 +191,7 @@ impl NativeReceivers {
                 }
             }
         }
-        self.source_refs
-            .remove(&(*receiver.source.as_bytes(), reference));
-        self.queue_unused_source(*receiver.source.as_bytes());
+        self.release_source(*receiver.source.as_bytes(), reference);
         if let Some(deadline) = receiver.deadline {
             self.deadlines.remove(&(deadline, reference));
         }
@@ -257,132 +234,29 @@ impl Connection {
             .saturating_add(4096)
     }
 
-    pub(in crate::participant::core) fn native_source_added(
+    pub(super) fn native_source_removed(
         &mut self,
-        handle: PublicationLifetime,
-        track: &Track,
+        reference: u64,
+        source: PublicationKey,
+        lifetime: PublicationLifetime,
     ) {
-        if track.meta().origin == self.participant_id {
-            self.disconnect(DisconnectReason::SignalingInput);
-            return;
-        }
-        let id = *track.id().as_bytes();
-        if Some(track.meta().room) != self.scope.joined_room()
-            && !self.native_receivers.sources.contains_key(&id)
-        {
-            return;
-        }
-        let source = self
+        if self
             .native_receivers
-            .sources
-            .entry(id)
-            .or_insert_with(|| Source {
-                handle: None,
-                track: track.clone(),
-                resident: true,
-                retired: false,
-                queued: false,
-                cursor: 0,
-            });
-        let prior = source.track.meta();
-        let current = track.meta();
-        if source.retired
-            || source.track.kind() != track.kind()
-            || prior.room != current.room
-            || prior.origin != current.origin
-            || prior.connection_id != current.connection_id
-            || prior.track_id != current.track_id
+            .receivers
+            .get(&reference)
+            .is_some_and(|receiver| {
+                receiver.source == source && receiver.lifetime == lifetime && !receiver.retiring
+            })
         {
-            self.disconnect(DisconnectReason::SignalingInput);
-            return;
-        }
-        source.handle = Some(handle);
-        source.track = track.clone();
-        source.resident = true;
-        self.native_receivers.queue_source(id);
-    }
-
-    pub(in crate::participant::core) fn native_source_removed(
-        &mut self,
-        track: PublicationKey,
-        reason: crate::participant::effect::TrackRemoval,
-    ) {
-        let id = *track.as_bytes();
-        if let Some(source) = self.native_receivers.sources.get_mut(&id) {
-            source.handle = None;
-            source.resident = false;
-            source.retired |= reason == crate::participant::effect::TrackRemoval::SourceEnded;
-            self.native_receivers.queue_source(id);
-        }
-    }
-
-    pub(super) fn advance_native_source(&mut self) -> bool {
-        let Some(id) = self.native_receivers.source_work.pop_front() else {
-            return false;
-        };
-        let Some(source) = self.native_receivers.sources.get_mut(&id) else {
-            return true;
-        };
-        let next = self
-            .native_receivers
-            .source_refs
-            .range((Excluded((id, source.cursor)), Included((id, u64::MAX))))
-            .next()
-            .copied();
-        let Some((_, reference)) = next else {
-            source.queued = false;
-            if !source.resident
-                && self
-                    .native_receivers
-                    .source_refs
-                    .range((Included((id, 0)), Included((id, u64::MAX))))
-                    .next()
-                    .is_none()
-            {
-                self.native_receivers.sources.remove(&id);
-            }
-            if self.native_receivers.source_work.is_empty() {
-                self.native_receivers.source_work = Default::default();
-            }
-            return true;
-        };
-        source.cursor = reference;
-        let (handle, retired) = (source.handle, source.retired);
-        self.native_receivers.source_work.push_back(id);
-        if retired {
             self.native_resource_ended(reference);
-            return true;
         }
-        let Some(receiver) = self.native_receivers.receivers.get_mut(&reference) else {
-            return true;
-        };
-        if receiver.transport.data().is_some() && !receiver.installed() {
-            return true;
-        }
-        receiver.handle = handle;
-        let Some(receiver) = self.native_receivers.receivers.get(&reference) else {
-            return true;
-        };
-        let ready = self.native_receivers.receiver_ready(receiver);
-        let execution = receiver.execution(receiver.enabled, ready);
-        if self.apply_native_receiver_gate(reference, ready).is_err() {
-            self.disconnect(DisconnectReason::SignalingOutput);
-            return true;
-        }
-        self.record_native_resource_observation(
-            crate::participant::policy::ResourceObservation::Receiver {
-                binding: reference,
-                execution,
-            },
-        );
-        true
     }
 
     pub(super) fn execute_native_receiver(
         &mut self,
         work: Preparation,
         preparation: ReceiverPreparation,
-        events: &mut impl ParticipantSink,
+        events: &mut PipelineSinkRef<'_>,
     ) {
         let Some(work) = self.current_native_preparation(work) else {
             return;
@@ -411,6 +285,7 @@ impl Connection {
             }
         };
         let crate::control::native::Receiver {
+            lifetime,
             source_room,
             source,
             source_id: _,
@@ -429,7 +304,7 @@ impl Connection {
                 .get(source.as_bytes())
                 .is_some_and(|current| {
                     let previous = current.track.meta();
-                    current.retired
+                    current.lifetime != lifetime
                         || current.track.kind() != source_track.kind()
                         || previous.room != metadata.room
                         || previous.origin != metadata.origin
@@ -511,17 +386,12 @@ impl Connection {
                 self.native_receivers.mids.insert(rtp.mid(), reference);
             }
         }
-        let existing = self.downstream.candidate_binding(source);
         self.native_receivers
             .sources
             .entry(*source.as_bytes())
-            .or_insert_with(|| Source {
-                handle: existing.map(|(handle, _)| handle),
+            .or_insert(Source {
+                lifetime,
                 track: source_track,
-                resident: existing.is_some(),
-                retired: false,
-                queued: false,
-                cursor: 0,
             });
         self.native_receivers
             .source_refs
@@ -531,7 +401,7 @@ impl Connection {
             Receiver {
                 source,
                 source_room,
-                handle: None,
+                lifetime,
                 direct: BTreeMap::new(),
                 enabled: false,
                 transport,
@@ -545,7 +415,6 @@ impl Connection {
                 deadline,
             },
         );
-        self.native_receivers.queue_source(*source.as_bytes());
         self.record_native_receiver_binding(reference);
         if opened
             && let Some((work, policy)) = self
@@ -603,7 +472,7 @@ impl Connection {
         &mut self,
         reference: u64,
         config: pulsebeam_rtc::DataChannelConfig,
-        events: &mut impl ParticipantSink,
+        events: &mut PipelineSinkRef<'_>,
     ) {
         if self.native_callback_fenced(reference) {
             self.fail_native_receiver(reference, ExecutionFailureKind::Retired);
@@ -647,11 +516,15 @@ impl Connection {
         let Some((work, policy)) = &receiver.preparation else {
             return;
         };
-        let (work, enabled, source, room) =
-            (*work, policy.enabled, receiver.source, receiver.source_room);
+        let (work, enabled, source, room, lifetime) = (
+            *work,
+            policy.enabled,
+            receiver.source,
+            receiver.source_room,
+            receiver.lifetime,
+        );
         if enabled && self.native_preparation_time(work).is_some() {
-            events.set_owned_subscription(reference, room, source, true);
-            self.native_receivers.queue_source(*source.as_bytes());
+            events.set_owned_subscription(reference, room, source, lifetime, true);
         }
     }
 
@@ -667,11 +540,6 @@ impl Connection {
             || !receiver.opened
             || !receiver.enabled
             || receiver.retiring
-            || self
-                .native_receivers
-                .sources
-                .get(receiver.source.as_bytes())?
-                .retired
         {
             return None;
         }
@@ -790,10 +658,7 @@ impl Connection {
         let execution = receiver.execution(true, true);
         if receiver.video.is_none() {
             let source = *receiver.source.as_bytes();
-            self.native_receivers
-                .source_refs
-                .remove(&(source, reference));
-            self.native_receivers.queue_unused_source(source);
+            self.native_receivers.release_source(source, reference);
         }
         if let Err(code) = self.apply_native_receiver_gate(reference, true) {
             self.record_native_preparation(work, Err(code.into()), now);
@@ -943,7 +808,6 @@ impl Connection {
         facts: crate::rtp::monitor::StreamFacts,
     ) {
         if let Some(source) = self.native_receivers.sources.get(publication.as_bytes())
-            && !source.retired
             && let Some(video) = source.track.as_video()
         {
             video.observe_temporal_structure(facts);
@@ -983,7 +847,7 @@ impl Connection {
         if self.native_receivers.receiver_ready(receiver)
             && matches!(receiver.transport, ReceiveTransport::Rtp(_))
         {
-            receiver.handle
+            Some(receiver.lifetime)
         } else {
             None
         }
@@ -1040,7 +904,7 @@ impl Connection {
         &mut self,
         work: Preparation,
         policy: ReceiverPolicy,
-        events: &mut impl ParticipantSink,
+        events: &mut PipelineSinkRef<'_>,
     ) {
         let Some(work) = self.current_native_preparation(work) else {
             return;
@@ -1062,7 +926,6 @@ impl Connection {
             .native_receivers
             .sources
             .get(receiver.source.as_bytes())
-            .filter(|source| !source.retired)
         else {
             self.complete_native_preparation(work, Err(ExecutionFailureKind::Retired.into()));
             return;
@@ -1072,7 +935,6 @@ impl Connection {
             return;
         }
         let enabled = policy.enabled;
-        let handle = source.handle;
         let ready = enabled && receiver.direct.values().any(crate::fabric::Match::is_live);
         let execution = receiver.execution(enabled, ready);
         let Some(now) = self.finish_native_preparation(work) else {
@@ -1093,8 +955,13 @@ impl Connection {
             return;
         };
         receiver.enabled = enabled;
-        receiver.handle = handle;
-        events.set_owned_subscription(reference, receiver.source_room, receiver.source, enabled);
+        events.set_owned_subscription(
+            reference,
+            receiver.source_room,
+            receiver.source,
+            receiver.lifetime,
+            enabled,
+        );
         self.record_native_preparation(work, Ok(ResourceExecution::Receiver(execution)), now);
     }
 
@@ -1183,7 +1050,7 @@ impl Connection {
     pub(super) fn retire_native_receiver(
         &mut self,
         reference: u64,
-        events: &mut impl ParticipantSink,
+        events: &mut PipelineSinkRef<'_>,
     ) {
         if self
             .native_receivers
@@ -1207,7 +1074,6 @@ impl Connection {
         }
         receiver.enabled = false;
         receiver.retiring = true;
-        receiver.handle = None;
         receiver.deadline = None;
         let preparation = receiver.preparation.take();
         let source_room = receiver.source_room;

@@ -469,7 +469,10 @@ impl StateProtocolHandler {
     pub(in crate::control) fn service<'a>(
         &mut self,
         unix_now: u64,
-        source_in_room: impl Fn(&str, PublicationKey) -> Option<&'a Track>,
+        source_in_room: impl Fn(
+            &str,
+            PublicationKey,
+        ) -> Option<(&'a Track, crate::keys::PublicationLifetime)>,
         lookup_source: impl FnOnce(
             &pulsebeam_proto::state::LogicalSourceAddress,
         ) -> std::task::Poll<Option<&'a Track>>,
@@ -537,7 +540,7 @@ impl StateProtocolHandler {
             unix_now,
             pulsebeam_runtime::time::Instant::now(),
             |room, track| {
-                source_in_room(room, track).is_some_and(|source| {
+                source_in_room(room, track).is_some_and(|(source, _)| {
                     source.id() == track && super::track_descriptor(source).is_some()
                 })
             },

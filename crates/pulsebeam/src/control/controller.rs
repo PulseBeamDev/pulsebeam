@@ -22,8 +22,6 @@ pub use standby_egress::sim::SimStandbyControl;
 use super::api::creation;
 use super::native::handler::{DatagramResources, StateProtocolHandler};
 use super::{MAX_NATIVE_SDP_BYTES, egress::CommandBacklog, placement};
-#[cfg(test)]
-use crate::track::{SelectionPolicy, TrackSelector};
 use crate::{
     SocketId,
     control::{
@@ -164,7 +162,7 @@ impl AuthorizationLease {
         })
     }
 
-    fn is_expired_at(&self, wall_now: SystemTime) -> bool {
+    pub(super) fn is_expired_at(&self, wall_now: SystemTime) -> bool {
         let unix_now = wall_now
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::ZERO);
@@ -471,7 +469,7 @@ struct PendingMaterialization {
     transport: crate::SocketBinding,
     scope: crate::entity::ConnectionScope,
     answer: StagedAnswer,
-    whep_bindings: super::sdp::MediaTracks<(ProjectRoomKey, crate::entity::PublicationKey)>,
+    whep_bindings: super::sdp::MediaTracks<super::negotiator::WhepBinding>,
     owned: Option<OwnedMaterialization>,
 }
 
@@ -1908,12 +1906,11 @@ impl ControllerActor {
                 {
                     return;
                 }
-                let outcomes = self.lifecycle.set_owned_subscription(
+                if let Some(outcome) = self.lifecycle.set_owned_subscription(
                     connection_id,
                     request,
                     &self.core.registry,
-                );
-                for outcome in outcomes {
+                ) {
                     self.publish_track_lifecycle(outcome);
                 }
             }
@@ -1922,63 +1919,6 @@ impl ControllerActor {
                 subscriber,
                 reference,
             } => self.begin_owned_cutoff(subscriber, connection_id, reference, source_room, None),
-            EndpointEvent::TrackSubscribed { subscriber, track } => {
-                let Some(endpoint) = self
-                    .core
-                    .registry
-                    .get_incarnation(subscriber, connection_id)
-                    .and_then(super::registry::ParticipantMeta::endpoint)
-                else {
-                    return;
-                };
-                let outcome = self.lifecycle.activate(
-                    track.room,
-                    track.origin,
-                    track.id,
-                    endpoint,
-                    &self.core.registry,
-                );
-                self.publish_track_lifecycle(outcome);
-            }
-            EndpointEvent::TrackUnsubscribed { subscriber, track } => {
-                let Some(endpoint) = self
-                    .core
-                    .registry
-                    .get_incarnation(subscriber, connection_id)
-                    .and_then(super::registry::ParticipantMeta::endpoint)
-                else {
-                    return;
-                };
-                let outcome = self.lifecycle.deactivate(
-                    track.room,
-                    track.origin,
-                    track.id,
-                    endpoint,
-                    &self.core.registry,
-                );
-                self.publish_track_lifecycle(outcome);
-            }
-            #[cfg(test)]
-            EndpointEvent::TrackSubscriptionAdded {
-                room_id,
-                subscriber,
-                selector,
-                selection,
-            } => {
-                if !self.current_incarnation(subscriber, connection_id) {
-                    return;
-                }
-                let outcomes = self.lifecycle.subscribe(
-                    room_id,
-                    subscriber,
-                    selector,
-                    selection,
-                    &self.core.registry,
-                );
-                for outcome in outcomes {
-                    self.publish_track_lifecycle(outcome);
-                }
-            }
             EndpointEvent::TransportAuthenticated {
                 flow,
                 source_socket,
@@ -2081,7 +2021,7 @@ impl ControllerActor {
             }
         }
         let receiver_cutoff = publication.is_none();
-        let outcomes = if let Some(meta) = publication {
+        let outcome = if let Some(meta) = publication {
             let outcome = self.lifecycle.unpublish(
                 EndpointKey {
                     room: meta.room,
@@ -2093,11 +2033,11 @@ impl ControllerActor {
             if outcome.is_some() {
                 self.observe_native_source(&meta, false);
             }
-            outcome.into_iter().collect()
+            outcome
         } else {
             self.lifecycle.unsubscribe_owned(
                 source_room,
-                super::topology::Subscriber::Connection(connection_id),
+                connection_id,
                 reference,
                 &self.core.registry,
             )
@@ -2105,7 +2045,7 @@ impl ControllerActor {
         let writers = if receiver_cutoff {
             1
         } else {
-            outcomes
+            outcome
                 .iter()
                 .flat_map(|outcome| &outcome.operations)
                 .filter(|op| matches!(op, TrackLifecycleOperation::Revoke(_)))
@@ -2122,7 +2062,7 @@ impl ControllerActor {
         let admitted = reference != 0
             && self.deletion_bytes.saturating_add(bytes) <= PENDING_NATIVE_DELETE_BYTES
             && acks.try_reserve_exact(writers).is_ok();
-        for outcome in outcomes {
+        if let Some(outcome) = outcome {
             self.stage_lifecycle(outcome, (admitted && !receiver_cutoff).then_some(&mut acks));
         }
         if !admitted {
@@ -2586,10 +2526,7 @@ impl ControllerActor {
         sources: &super::sdp::MediaTracks<super::sdp::SourceAddress>,
         project: crate::entity::ProjectId,
         lease: &AuthorizationLease,
-    ) -> Result<
-        super::sdp::MediaTracks<(ProjectRoomKey, crate::entity::PublicationKey)>,
-        ControllerError,
-    > {
+    ) -> Result<super::sdp::MediaTracks<super::negotiator::WhepBinding>, ControllerError> {
         use pulsebeam_core::auth::grants::{Action, TrackKind};
         use pulsebeam_rtc::MediaKind;
         if !sources.iter().all(|(kind, source)| {
@@ -2634,7 +2571,14 @@ impl ControllerActor {
                 )
                 .ok_or(ControllerError::SourceUnavailable)?;
             bindings
-                .insert(kind, (room, publication.id()))
+                .insert(
+                    kind,
+                    super::negotiator::WhepBinding {
+                        room,
+                        publication: publication.id(),
+                        lifetime: self.lifecycle.lifetime(publication.id()),
+                    },
+                )
                 .map_err(|_| NegotiatorError::InvalidResources)?;
         }
         Ok(bindings)
@@ -2643,9 +2587,15 @@ impl ControllerActor {
     fn validate_whep_codecs(
         &self,
         session: &pulsebeam_rtc::SessionInfo,
-        bindings: &super::sdp::MediaTracks<(ProjectRoomKey, crate::entity::PublicationKey)>,
+        bindings: &super::sdp::MediaTracks<super::negotiator::WhepBinding>,
     ) -> Result<(), ControllerError> {
-        for (kind, &(room, publication)) in bindings.iter() {
+        for (
+            kind,
+            &super::negotiator::WhepBinding {
+                room, publication, ..
+            },
+        ) in bindings.iter()
+        {
             let receiver = session
                 .senders
                 .iter()
@@ -2715,6 +2665,15 @@ impl ControllerActor {
                 Selection::Whep(_) => {
                     resources.bind_whep(bindings)?;
                     actor.validate_whep_codecs(&rtc.session, bindings)?;
+                    if let Some(binding) = bindings.get(pulsebeam_rtc::MediaKind::Video) {
+                        resources.whep_video = Some(Box::new(
+                            actor
+                                .lifecycle
+                                .source_exact(binding.room, binding.publication)
+                                .ok_or(ControllerError::SourceUnavailable)?
+                                .clone(),
+                        ));
+                    }
                     StagedAnswer::Whep(answer)
                 }
             };
@@ -2826,11 +2785,11 @@ impl ControllerActor {
     fn stage_rtc(
         &mut self,
         state: ParticipantState,
-        whep_bindings: super::sdp::MediaTracks<(ProjectRoomKey, PublicationKey)>,
+        whep_bindings: super::sdp::MediaTracks<super::negotiator::WhepBinding>,
         bootstrap: impl FnOnce(
             &mut Self,
             &ParticipantState,
-            &super::sdp::MediaTracks<(ProjectRoomKey, PublicationKey)>,
+            &super::sdp::MediaTracks<super::negotiator::WhepBinding>,
             super::ufrag::IceCredentials,
             pulsebeam_runtime::net::ReceiveTime,
         ) -> Result<
@@ -2993,11 +2952,20 @@ impl ControllerActor {
             return Err(ControllerError::Superseded);
         }
         let participant_id = installed.participant;
-        for (_, &(room, publication)) in pending.whep_bindings.iter() {
+        for (
+            _,
+            &super::negotiator::WhepBinding {
+                room,
+                publication,
+                lifetime,
+            },
+        ) in pending.whep_bindings.iter()
+        {
             if self
                 .lifecycle
                 .network_source(room, publication, &self.core.registry)
                 .is_none()
+                || self.lifecycle.lifetime(publication) != lifetime
             {
                 return Err(ControllerError::SourceUnavailable);
             }
@@ -3057,22 +3025,30 @@ impl ControllerActor {
                 },
             );
         }
-        for (_, &(source_room, track)) in pending.whep_bindings.iter() {
+        for (
+            _,
+            &super::negotiator::WhepBinding {
+                room: source_room,
+                publication: track,
+                lifetime,
+            },
+        ) in pending.whep_bindings.iter()
+        {
             let Some(reference) = whep_reference(track.kind()) else {
                 continue;
             };
-            let outcomes = self.lifecycle.set_owned_subscription(
+            if let Some(outcome) = self.lifecycle.set_owned_subscription(
                 installed.connection,
                 super::topology::OwnedSubscription {
                     source_room,
+                    lifetime,
                     subscriber: participant_id,
                     reference,
                     track,
                     enabled: true,
                 },
                 &self.core.registry,
-            );
-            for outcome in outcomes {
+            ) {
                 self.publish_track_lifecycle(outcome);
             }
         }
@@ -5938,6 +5914,7 @@ mod replacement_tests {
                     deadline: None,
                 },
             );
+            actor.core.registry.mark_native_rtc(connection);
             endpoints.push(endpoint);
         }
         let make_track = |reference| {
@@ -5960,17 +5937,21 @@ mod replacement_tests {
         let mut subscriber_input = actor.core.registry.capture(connection_id(3));
         let first = make_track(1);
         actor.handle_endpoint_event((
-            connection_id(3),
-            EndpointEvent::TrackSubscriptionAdded {
-                room_id: ProjectRoomKey::fixture(room_id),
-                subscriber,
-                selector: TrackSelector::track(first.id()),
-                selection: SelectionPolicy::All,
-            },
-        ));
-        actor.handle_endpoint_event((
             connection_id(1),
             EndpointEvent::TrackPublished(first.clone()),
+        ));
+        actor.handle_endpoint_event((
+            connection_id(3),
+            EndpointEvent::OwnedSubscriptionSet {
+                request: super::super::topology::OwnedSubscription {
+                    source_room: ProjectRoomKey::fixture(room_id),
+                    subscriber,
+                    reference: 1,
+                    track: first.id(),
+                    lifetime: actor.lifecycle.lifetime(first.id()),
+                    enabled: true,
+                },
+            },
         ));
         let control = actor.native_connections.remove(&connection_id(1)).unwrap();
         actor.handle_endpoint_event((
@@ -6048,6 +6029,7 @@ mod replacement_tests {
                     subscriber,
                     reference: 2,
                     track: received.id(),
+                    lifetime: actor.lifecycle.lifetime(received.id()),
                     enabled: true,
                 },
             },
@@ -6824,6 +6806,25 @@ mod replacement_tests {
             wall_now,
         )
         .unwrap();
+        left.core.registry.mark_native_rtc(subscriber_connection);
+        let (handoff, _receiver_endpoint) = super::super::native::handoff::pair(
+            subscriber_connection,
+            left.native_ready_tx.clone(),
+        );
+        let handler = StateProtocolHandler::new(
+            subscriber,
+            Some(room),
+            None,
+            handoff,
+            crate::control::native::fixture::web_resources(),
+        );
+        left.native_connections.insert(
+            subscriber_connection,
+            NativeService {
+                handler,
+                deadline: None,
+            },
+        );
         let mut left_effects = left.core.registry.capture(connection_id(1));
         let mut right_effects = right.core.registry.capture(connection_id(2));
         let mut receiver_effects = left.core.registry.capture(subscriber_connection);
@@ -6878,19 +6879,6 @@ mod replacement_tests {
         };
         let low_publication = publish(&left_events, connection_id(1));
         let high_publication = publish(&right_events, connection_id(2));
-        assert!(
-            left_events
-                .try_send((
-                    subscriber_connection,
-                    EndpointEvent::TrackSubscriptionAdded {
-                        room_id: endpoint.room,
-                        subscriber,
-                        selector: TrackSelector::track(low_publication),
-                        selection: SelectionPolicy::All,
-                    }
-                ))
-                .is_ok()
-        );
         let left_node = pulsebeam_core::identity::NodeId::new();
         let right_node = pulsebeam_core::identity::NodeId::new();
         let one = NonZeroU64::MIN;
@@ -6899,24 +6887,25 @@ mod replacement_tests {
         let from_left = right.open(left_node, one).await.unwrap();
         let from_right = left.open(right_node, one).await.unwrap();
         use crate::participant::ParticipantEffect;
-        let mut subscribed = None;
-        for (effect, lifetime) in receiver_effects.effects() {
-            if matches!(effect,ParticipantEffect::TrackSubscribed {publication_id} if publication_id==low_publication)
-            {
-                assert!(subscribed.replace(lifetime).is_none());
-            }
-        }
-        let lifetime = subscribed.expect("subscriber must be bound before defeat");
-        for (inbox, publication) in [
-            (&mut left_effects, low_publication),
-            (&mut right_effects, high_publication),
-        ] {
-            let installed=inbox.effects().any(|(effect,_)|matches!(effect,ParticipantEffect::TrackPublished{publication_id} if publication_id==publication));
-            assert!(
-                installed,
-                "both isolated publications must be installed before reconciliation"
-            );
-        }
+        let lifetime = left_effects.effects().find_map(|(effect,lifetime)| matches!(effect,ParticipantEffect::TrackPublished{publication_id} if publication_id==low_publication).then_some(lifetime)).unwrap();
+        assert!(right_effects.effects().any(|(effect,_)|matches!(effect,ParticipantEffect::TrackPublished{publication_id} if publication_id==high_publication)));
+        assert!(
+            left_events
+                .try_send((
+                    subscriber_connection,
+                    EndpointEvent::OwnedSubscriptionSet {
+                        request: super::super::topology::OwnedSubscription {
+                            source_room: endpoint.room,
+                            subscriber,
+                            reference: 1,
+                            track: low_publication,
+                            lifetime,
+                            enabled: true
+                        }
+                    }
+                ))
+                .is_ok()
+        );
 
         let left_view = left.read().await.unwrap();
         let right_view = right.read().await.unwrap();
@@ -6959,7 +6948,10 @@ mod replacement_tests {
         for change in receiver_effects.changes() {
             match change {
                 EndpointChange::Effect(
-                    ParticipantEffect::TrackUnsubscribed { publication_id },
+                    ParticipantEffect::NativeSourceRemoved {
+                        publication_id,
+                        reference: 1,
+                    },
                     held,
                 ) if held == lifetime && publication_id == low_publication => withdrawn = true,
                 EndpointChange::Fence(WriterFence::Revoke(grant, _)) => assert!(!grant.is_live()),

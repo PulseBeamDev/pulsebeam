@@ -73,8 +73,16 @@ pub struct NegotiatedMedia {
     pub(crate) receive_publication: Option<crate::entity::PublicationKey>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WhepBinding {
+    pub room: crate::entity::ProjectRoomKey,
+    pub publication: crate::entity::PublicationKey,
+    pub lifetime: crate::keys::PublicationLifetime,
+}
+
 #[derive(Debug)]
 pub struct NegotiatedResources {
+    pub(crate) whep_video: Option<Box<crate::track::Track>>,
     media: Vec<NegotiatedMedia>,
     pub(crate) local_ufrag: String,
     pub(crate) web_resource_channel: Option<pulsebeam_rtc::DataChannelConfig>,
@@ -88,6 +96,7 @@ impl NegotiatedResources {
             media: Vec::new(),
             local_ufrag: "test".to_owned(),
             web_resource_channel: None,
+            whep_video: None,
             native_handoff: None,
         }
     }
@@ -153,10 +162,7 @@ impl NegotiatedResources {
 
     pub(super) fn bind_whep(
         &mut self,
-        bindings: &super::sdp::MediaTracks<(
-            crate::entity::ProjectRoomKey,
-            crate::entity::PublicationKey,
-        )>,
+        bindings: &super::sdp::MediaTracks<WhepBinding>,
     ) -> Result<(), NegotiatorError> {
         if self.media.is_empty() || bindings.iter().count() != self.media.len() {
             return Err(NegotiatorError::InvalidResources);
@@ -169,7 +175,7 @@ impl NegotiatedResources {
                 bindings
                     .get(media.kind)
                     .ok_or(NegotiatorError::InvalidResources)?
-                    .1,
+                    .publication,
             );
         }
         Ok(())
@@ -395,6 +401,7 @@ impl Negotiator {
                 media: Vec::new(),
                 local_ufrag,
                 web_resource_channel: None,
+                whep_video: None,
                 native_handoff: None,
             },
         ))
@@ -471,6 +478,7 @@ impl Negotiator {
             media,
             local_ufrag,
             web_resource_channel: None,
+            whep_video: None,
             native_handoff: None,
         })
     }

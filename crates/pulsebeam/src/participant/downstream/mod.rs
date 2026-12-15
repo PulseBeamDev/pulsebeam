@@ -4,13 +4,10 @@ use std::time::Duration;
 
 use crate::bitrate::Bitrate;
 use crate::entity::PublicationKey;
-use crate::entity::TrackKind;
-use crate::keys::PublicationLifetime;
 use crate::log::{LogCtx, plog_trace};
 use crate::media::{Mid, Rid};
 use crate::participant::downstream::video::START_BANDWIDTH;
 use crate::track::Track;
-use ahash::{HashMap, HashMapExt};
 use pulsebeam_runtime::time::Instant;
 pub use video::{DownstreamVideo, VideoOutput};
 
@@ -92,7 +89,6 @@ pub struct Downstream {
     ctx: LogCtx,
     pub dirty_allocation: bool,
     pub video: DownstreamVideo,
-    candidates: HashMap<PublicationKey, (PublicationLifetime, bool)>,
     available_bandwidth: BweFilter,
     last_desired: Bitrate,
 }
@@ -104,71 +100,11 @@ impl Downstream {
         Self {
             ctx,
             video: DownstreamVideo::new(ctx),
-            candidates: HashMap::new(),
             dirty_allocation: false,
 
             available_bandwidth: BweFilter::new(START_BANDWIDTH),
             last_desired: video::START_BANDWIDTH,
         }
-    }
-
-    pub(crate) fn register_candidate(&mut self, key: PublicationLifetime, track: &Track) -> bool {
-        let std::collections::hash_map::Entry::Vacant(slot) = self.candidates.entry(track.id())
-        else {
-            return false;
-        };
-        slot.insert((key, false));
-        true
-    }
-
-    pub(crate) fn candidate_binding(
-        &self,
-        track: PublicationKey,
-    ) -> Option<(PublicationLifetime, bool)> {
-        self.candidates.get(&track).copied()
-    }
-
-    pub(crate) fn install_track(&mut self, track: Track) {
-        if track.kind() == TrackKind::Video || track.described() {
-            self.video.add_track(track);
-            self.dirty_allocation = true;
-        }
-    }
-
-    pub(crate) fn set_bound(
-        &mut self,
-        key: PublicationLifetime,
-        publication: PublicationKey,
-        bound: bool,
-    ) {
-        if let Some((current, active)) = self.candidates.get_mut(&publication)
-            && *current == key
-        {
-            *active = bound;
-        }
-    }
-
-    pub(super) fn remove_track(
-        &mut self,
-        key: PublicationLifetime,
-        publication: PublicationKey,
-        owned: bool,
-    ) -> bool {
-        if self
-            .candidates
-            .get(&publication)
-            .is_none_or(|(current, _)| *current != key)
-        {
-            return false;
-        }
-        self.candidates.remove(&publication);
-        if owned {
-            self.video.forget_track(&publication);
-            self.dirty_allocation = true;
-        } else {
-            self.dirty_allocation |= self.video.remove_track(&publication);
-        }
-        true
     }
 
     pub fn update_bitrate(&mut self, now: Instant, available_bandwidth: Bitrate) {

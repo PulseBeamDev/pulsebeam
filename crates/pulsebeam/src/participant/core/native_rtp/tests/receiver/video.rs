@@ -52,7 +52,7 @@ fn feed(tx: &mut track::UpstreamTrack, first: u16, height: u16) {
 
 pub(super) fn check(
     participant: &mut NativeParticipant,
-    sink: &mut MockParticipantSink,
+    sink: &mut PipelineSinkRef<'_>,
     audio: &Track,
 ) {
     let mut meta = audio.meta().clone();
@@ -85,8 +85,8 @@ pub(super) fn check(
         .codec
         .as_ref()
         .and_then(|codec| codec.media_format().cloned());
-    let handle = PublicationLifetime(3);
-    participant.add_track_candidate(handle, video);
+    let handle = PublicationLifetime(1);
+    participant.expose(video);
     for (reference, spec) in [
         (5, first.clone()),
         (
@@ -202,13 +202,6 @@ pub(super) fn check(
         participant.outcome(7, 7),
         wire::control_result::Outcome::Waiting(_)
     ));
-    participant.native_source_removed(id, crate::participant::effect::TrackRemoval::Withdrawn);
-    participant.remove_track_candidate(handle, id);
-    for _ in 0..16 {
-        if !participant.advance_native_source(sink) {
-            break;
-        }
-    }
     assert_eq!(participant.local_rtp_receiver(resource(7)), None);
     desire(participant, sink, 7, 12, None);
     assert!(!participant.downstream.video.has_slot(b));

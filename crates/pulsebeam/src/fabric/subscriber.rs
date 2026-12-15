@@ -117,6 +117,7 @@ impl Interests {
         self.active.contains_key(&publication)
     }
 
+    #[cfg(test)]
     pub(crate) fn get(&self, publication: PublicationKey, target: Target) -> Option<Subscriber> {
         self.active.get(&publication)?.get(&target).cloned()
     }

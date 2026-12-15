@@ -99,6 +99,7 @@ pub(crate) enum ReceiverPreparation {
 }
 
 pub(crate) struct Receiver {
+    pub(crate) lifetime: crate::keys::PublicationLifetime,
     pub(crate) source_room: crate::entity::ProjectRoomKey,
     pub(crate) source: Track,
     pub(crate) source_id: String,

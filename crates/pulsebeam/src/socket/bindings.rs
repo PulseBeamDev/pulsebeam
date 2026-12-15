@@ -334,8 +334,6 @@ mod wrong_owner_tests {
 
     #[test]
     fn forwarded_flow_is_classified_once_and_reports_the_registered_owner() {
-        use crate::participant::event::ParticipantSink;
-
         let host_ip = pulsebeam_runtime::testing::test_host_ip("192.168.250.13");
         pulsebeam_runtime::testing::run_local(host_ip, async move {
             #[cfg(not(feature = "sim"))]

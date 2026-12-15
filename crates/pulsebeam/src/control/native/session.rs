@@ -940,7 +940,7 @@ impl NativeSession {
             work,
             unix_now,
             capabilities.map(crate::control::rtp::Admission::fixture),
-            |_, track| source(track),
+            |_, track| source(track).map(|source| (source, crate::keys::PublicationLifetime(1))),
         )
     }
 
@@ -949,7 +949,10 @@ impl NativeSession {
         work: &Preparation,
         unix_now: u64,
         rtp: Option<crate::control::rtp::Admission<'_>>,
-        source: impl FnOnce(&str, PublicationKey) -> Option<&'a Track>,
+        source: impl FnOnce(
+            &str,
+            PublicationKey,
+        ) -> Option<(&'a Track, crate::keys::PublicationLifetime)>,
     ) -> Result<Option<ExecutionCommand>, OutputError> {
         match self.compile_execution_in_room(work, rtp, source) {
             Ok(ExecutionCommand {
@@ -998,7 +1001,7 @@ impl NativeSession {
         self.compile_execution_in_room(
             work,
             capabilities.map(crate::control::rtp::Admission::fixture),
-            |_, track| source(track),
+            |_, track| source(track).map(|source| (source, crate::keys::PublicationLifetime(1))),
         )
     }
 
@@ -1006,7 +1009,10 @@ impl NativeSession {
         &mut self,
         work: &Preparation,
         rtp: Option<crate::control::rtp::Admission<'_>>,
-        source: impl FnOnce(&str, PublicationKey) -> Option<&'a Track>,
+        source: impl FnOnce(
+            &str,
+            PublicationKey,
+        ) -> Option<(&'a Track, crate::keys::PublicationLifetime)>,
     ) -> Result<ExecutionCommand, wire::Failure> {
         use crate::control::native::PreparedResource;
         self.preparation_spec(work)
@@ -1071,7 +1077,10 @@ impl NativeSession {
         &mut self,
         work: &Preparation,
         rtp: Option<crate::control::rtp::Admission<'_>>,
-        source: impl FnOnce(&str, PublicationKey) -> Option<&'a Track>,
+        source: impl FnOnce(
+            &str,
+            PublicationKey,
+        ) -> Option<(&'a Track, crate::keys::PublicationLifetime)>,
     ) -> Result<crate::control::native::ReceiverPreparation, wire::Failure> {
         use crate::control::native::{Receiver, ReceiverPreparation};
         let spec = self
@@ -1101,13 +1110,13 @@ impl NativeSession {
         let source = source(&target.source_room, target.source);
         if source
             .as_ref()
-            .is_some_and(|source| source.id() != target.source)
+            .is_some_and(|(source, _)| source.id() != target.source)
         {
             return Err(failure(wire::FailureCode::Incompatible));
         }
-        let Some((source, track)) =
-            source.and_then(|source| track_descriptor(source).map(|track| (source, track)))
-        else {
+        let Some((source, track, lifetime)) = source.and_then(|(source, lifetime)| {
+            track_descriptor(source).map(|track| (source, track, lifetime))
+        }) else {
             self.reserve_execution(work.reference, 4096)
                 .map_err(|_| failure(wire::FailureCode::CapacityExceeded))?;
             return Ok(ReceiverPreparation::Waiting(target.source));
@@ -1137,6 +1146,7 @@ impl NativeSession {
             ..failure(code)
         })?;
         let plan = Receiver {
+            lifetime,
             source_room: source.meta().room,
             source: source.clone(),
             source_id: track.publication_id.clone(),

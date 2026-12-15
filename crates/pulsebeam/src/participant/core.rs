@@ -22,7 +22,7 @@ use crate::keys::PublicationLifetime;
 use crate::log::{LogCtx, plog_info};
 use crate::participant::downstream::{SlotConfig, VideoOutput};
 use crate::participant::effect::ParticipantEffect;
-use crate::participant::event::ParticipantSink;
+use crate::socket::events::PipelineSinkRef;
 
 use crate::participant::{
     batcher::UdpWork,
@@ -430,37 +430,16 @@ impl Connection {
 
     pub(crate) fn apply(
         &mut self,
-        events: &mut impl ParticipantSink,
+        events: &mut PipelineSinkRef<'_>,
         effect: ParticipantEffect,
         key: PublicationLifetime,
     ) {
         match effect {
-            ParticipantEffect::TrackCandidateAdded { track } => {
-                self.add_track_candidate(key, *track);
-            }
-            ParticipantEffect::TrackCandidateRemoved {
-                publication_id,
-                reason,
-            } => {
-                if self.remove_track_candidate(key, publication_id) {
-                    self.native_source_removed(publication_id, reason);
-                }
-            }
             ParticipantEffect::NativeSourceRemoved {
                 publication_id,
-                reason,
+                reference,
             } => {
-                self.native_source_removed(publication_id, reason);
-            }
-            ParticipantEffect::TrackSubscribed { publication_id } => {
-                if !self.native_receivers.contains_source(publication_id) {
-                    self.downstream.set_bound(key, publication_id, true);
-                }
-            }
-            ParticipantEffect::TrackUnsubscribed { publication_id } => {
-                if !self.native_receivers.contains_source(publication_id) {
-                    self.downstream.set_bound(key, publication_id, false);
-                }
+                self.native_source_removed(reference, publication_id, key);
             }
             ParticipantEffect::LocalDemand {
                 publication_id,
@@ -487,32 +466,6 @@ impl Connection {
                 });
             }
         }
-    }
-
-    fn add_track_candidate(&mut self, key: PublicationLifetime, track: Track) {
-        let publication_id = track.id();
-        debug_assert_ne!(track.meta().connection_id, self.connection_id);
-        debug_assert_eq!(publication_id.kind(), track.kind());
-        if !self.downstream.register_candidate(key, &track) {
-            return;
-        }
-        if self.native_receivers.contains_source(publication_id) {
-            self.native_source_added(key, &track);
-        }
-        if track.kind() != TrackKind::Data || track.described() {
-            self.on_track_published(track);
-        }
-    }
-
-    fn remove_track_candidate(
-        &mut self,
-        key: PublicationLifetime,
-        publication_id: PublicationKey,
-    ) -> bool {
-        let owned = publication_id.kind() == TrackKind::Data
-            || publication_id.kind() == TrackKind::Video
-                && self.native_receivers.contains_source(publication_id);
-        self.downstream.remove_track(key, publication_id, owned)
     }
 
     pub(crate) fn writes(&mut self) -> &mut super::transport::Writes {
@@ -620,26 +573,6 @@ impl Connection {
         self.transport.handoff_pending(id)
     }
 
-    fn on_track_published(&mut self, track: Track) {
-        if track.meta().connection_id == self.connection_id {
-            debug_assert!(false, "the controller must not install a loopback track");
-            return;
-        }
-        plog_info!(
-            self.log_ctx(),
-            track = %track.id(),
-            origin = %track.meta().origin,
-            "participant received published track"
-        );
-        let publication = track.id();
-        self.downstream.install_track(track);
-        if let Some(media) = self.negotiated.media_sections().iter().find(|media| {
-            media.receive_publication == Some(publication) && media.kind == MediaKind::Video
-        }) {
-            self.downstream.video.bind_sdp_slot(media.mid, publication);
-        }
-    }
-
     fn update_downstream_allocations(&mut self, now: Instant) {
         let receivers = &self.native_receivers;
         self.downstream
@@ -675,7 +608,7 @@ impl Connection {
             });
     }
 
-    fn poll_slow(&mut self, now: Instant, events: &mut impl ParticipantSink) {
+    fn poll_slow(&mut self, now: Instant) {
         self.transport.reap_closed_tcp();
         // Measure before allocating: the monitors produce this tick's numbers,
         // and running the allocator first would decide against last tick's.
@@ -683,13 +616,12 @@ impl Connection {
         self.native_rtp.poll_stats(&mut self.upstream, now);
         self.native_data.poll_stats(now);
         self.update_downstream_allocations(now);
-        self.downstream.video.reconcile_subscriptions(events);
         self.refresh_video(now, None);
         self.transport
             .set_desired_bitrate(self.downstream.desired_bitrate());
     }
 
-    pub(crate) fn turn(&mut self, now: Instant, events: &mut impl ParticipantSink) -> EndpointTurn {
+    pub(crate) fn turn(&mut self, now: Instant, events: &mut PipelineSinkRef<'_>) -> EndpointTurn {
         self.observe_native_authority();
         self.poll_publisher_requests(now);
         drop(self.settle_direct_installs());
@@ -728,7 +660,7 @@ impl Connection {
         turn
     }
 
-    fn poll(&mut self, now: Instant, events: &mut impl ParticipantSink) -> Option<Instant> {
+    fn poll(&mut self, now: Instant, events: &mut PipelineSinkRef<'_>) -> Option<Instant> {
         // A disconnect can be observed while work for this participant is still
         // queued, so poll can be re-entered after it has already exited.
         if self.transport.is_exited() {
@@ -780,13 +712,9 @@ impl Connection {
             }
             debug_assert!(self.transport.deadline().is_some());
 
-            if self.advance_native_source() {
-                continue;
-            }
-
             let now = self.transport.clock();
             if now.saturating_duration_since(self.last_slow_poll) >= SLOW_POLL_INTERVAL {
-                self.poll_slow(now, events);
+                self.poll_slow(now);
                 self.last_slow_poll = now;
                 self.transport.mark_needs_drain();
                 continue;
@@ -801,7 +729,6 @@ impl Connection {
                 self.update_downstream_allocations(now);
                 self.transport
                     .set_desired_bitrate(self.downstream.desired_bitrate());
-                self.downstream.video.reconcile_subscriptions(events);
                 self.refresh_video(now, None);
                 self.transport.mark_needs_drain();
                 continue;
@@ -834,7 +761,7 @@ impl Connection {
         }
     }
 
-    fn begin_native_control_turn(&mut self, now: Instant, events: &mut impl ParticipantSink) {
+    fn begin_native_control_turn(&mut self, now: Instant, events: &mut PipelineSinkRef<'_>) {
         self.native_preparation_budget = NATIVE_PREPARATION_BUDGET;
         if self
             .native_handoff
@@ -1794,7 +1721,7 @@ impl Connection {
 
     fn poll_rtc(
         &mut self,
-        events: &mut impl ParticipantSink,
+        events: &mut PipelineSinkRef<'_>,
         work_budget: &mut usize,
     ) -> RtcDrainResult {
         loop {
@@ -1825,7 +1752,7 @@ impl Connection {
         }
     }
 
-    fn handle_event(&mut self, now: Instant, e: Event, events: &mut impl ParticipantSink) {
+    fn handle_event(&mut self, now: Instant, e: Event, events: &mut PipelineSinkRef<'_>) {
         if let Some(payload) = self.transport.lite_control_payload(&e) {
             if let Some(handoff) = &self.native_handoff
                 && !handoff.input_datagram(payload)
@@ -1993,7 +1920,7 @@ impl Connection {
         }
     }
 
-    fn evaluate_native_preparations(&mut self, events: &mut impl ParticipantSink) {
+    fn evaluate_native_preparations(&mut self, events: &mut PipelineSinkRef<'_>) {
         self.observe_native_authority();
         if self.native_terminal {
             return;
@@ -2025,7 +1952,7 @@ impl Connection {
         &mut self,
         mid: Mid,
         active: bool,
-        events: &mut impl ParticipantSink,
+        events: &mut PipelineSinkRef<'_>,
     ) {
         if active {
             let Some((descriptor, in_topology)) = self.upstream.announce_state_mut(mid) else {
@@ -2051,7 +1978,7 @@ impl Connection {
         events.unpublish_track(meta);
     }
 
-    fn handle_stream_paused(&mut self, mid: Mid, paused: bool, events: &mut impl ParticipantSink) {
+    fn handle_stream_paused(&mut self, mid: Mid, paused: bool, events: &mut PipelineSinkRef<'_>) {
         // SDP-configured upstream slots publish on activity; pausing does not unpublish.
         if !paused {
             self.handle_upstream_track_state(mid, true, events);
@@ -2088,6 +2015,11 @@ impl Connection {
                         mid: media.mid,
                         rid: None,
                     });
+                    if let Some(track) = self.negotiated.whep_video.take() {
+                        let publication = track.id();
+                        self.downstream.video.add_track(*track);
+                        self.downstream.video.bind_sdp_slot(media.mid, publication);
+                    }
                     self.downstream.dirty_allocation = true;
                 }
             }
@@ -2417,26 +2349,27 @@ mod rtc_clock_tests {
                 }
                 assert!(ingress.offer(input(&valid, SocketId::new(2))));
                 assert!(!ingress.offer(input(&valid, SocketId::new(3))));
-                let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
+                let mut reports = std::collections::VecDeque::new();
+                let mut sink = PipelineSinkRef::new(&mut reports, &participant);
                 assert!(ready.take());
                 assert!(!ready.take());
                 assert_eq!(participant.turn(now, &mut sink).deadline, None);
-                assert!(sink.connected_calls.is_empty());
+                assert!(sink.authenticated().is_empty());
                 for _ in 0..4 {
                     assert!(ready.take());
                     let deadline = participant.turn(now, &mut sink).deadline;
                     assert_eq!(participant.transport.clock(), now);
-                    if !sink.connected_calls.is_empty() {
+                    if !sink.authenticated().is_empty() {
                         assert!(deadline.is_none_or(|at| at > now));
                         break;
                     }
                     assert!(deadline.is_none());
                 }
                 assert_eq!(
-                    sink.connected_calls,
+                    sink.authenticated(),
                     vec![(remote, local, SocketId::new(2))]
                 );
-                assert_eq!(sink.exit_count, 0);
+                assert_eq!(sink.exit_count(), 0);
             },
         );
     }
@@ -2466,7 +2399,8 @@ mod rtc_clock_tests {
             },
             std::task::Waker::noop().clone(),
         );
-        let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
+        let mut reports = std::collections::VecDeque::new();
+        let mut sink = PipelineSinkRef::new(&mut reports, &participant);
 
         participant.record_native_resource_observation(
             crate::participant::policy::ResourceObservation::Ended { binding: 1 },
@@ -2476,10 +2410,10 @@ mod rtc_clock_tests {
         assert!(ready.try_recv().is_err());
         let now = Instant::now();
         assert_eq!(participant.poll(now, &mut sink), None);
-        assert_eq!(sink.exit_count, 1);
+        assert_eq!(sink.exit_count(), 1);
         assert!(participant.transport.is_exited());
         assert_eq!(participant.poll(now, &mut sink), None);
-        assert_eq!(sink.exit_count, 1);
+        assert_eq!(sink.exit_count(), 1);
     }
 
     #[test]
@@ -2669,7 +2603,8 @@ mod upstream_route_table_tests {
         );
         let old = PublicationLifetime(1);
         let current = PublicationLifetime(2);
-        let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
+        let mut reports = std::collections::VecDeque::new();
+        let mut sink = PipelineSinkRef::new(&mut reports, &connection);
         connection.apply(
             &mut sink,
             ParticipantEffect::TrackPublished { publication_id },

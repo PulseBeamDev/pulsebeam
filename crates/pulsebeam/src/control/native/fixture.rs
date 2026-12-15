@@ -180,7 +180,7 @@ impl NativeControl {
             .as_secs();
         self.handler.service(
             now,
-            |_, id| source(id),
+            |_, id| source(id).map(|track| (track, crate::keys::PublicationLifetime(1))),
             |_| std::task::Poll::Ready(None),
             |_, _, _, _| None,
         )

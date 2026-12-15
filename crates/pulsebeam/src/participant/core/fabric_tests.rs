@@ -14,9 +14,7 @@ use str0m::{
 
 use super::*;
 use crate::participant::transport::IngressResult;
-use crate::{
-    participant::event::test_utils::MockParticipantSink, rtp::fabric_ingress::ExtensionForm,
-};
+use crate::rtp::fabric_ingress::ExtensionForm;
 
 struct RtpLoss {
     primary: u32,
@@ -170,7 +168,9 @@ impl Pair {
         connection: &mut Connection,
         observer: Option<&mut super::super::transport::AuthenticatedIngressObserver<'_>>,
     ) {
-        self.step_with_sink(connection, observer, &mut MockParticipantSink::new());
+        let mut reports = Default::default();
+        let mut sink = PipelineSinkRef::new(&mut reports, connection);
+        self.step_with_sink(connection, observer, &mut sink);
     }
 
     fn drive_peer(&mut self, mut ingress: impl FnMut(&[u8])) {
@@ -230,7 +230,7 @@ impl Pair {
         &mut self,
         connection: &mut Connection,
         mut observer: Option<&mut super::super::transport::AuthenticatedIngressObserver<'_>>,
-        sink: &mut impl ParticipantSink,
+        sink: &mut PipelineSinkRef<'_>,
     ) {
         let now = self.clock.monotonic;
         connection.transport.advance_clock(now);
@@ -996,9 +996,6 @@ fn exercise_direct_data_match(
     assert_eq!(installed.publication_id, id.as_str());
     assert_eq!(installed.binding_id, reference);
     let owner = fixture.receiver();
-    for _ in 0..2 {
-        owner.advance_native_source();
-    }
     assert!(!owner.native_receivers.contains_source(id));
     let payload: &[u8] = b"opaque";
     let wire = pulsebeam_rtc::PrimaryRtp::new(
@@ -1173,8 +1170,10 @@ async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media()
         str0m::media::Direction::SendOnly,
         false,
     );
-    let mut sink = MockParticipantSink::new();
+
     let mut connection = Connection::new(config, std::task::Waker::noop().clone()).0;
+    let mut reports = Default::default();
+    let mut sink = PipelineSinkRef::new(&mut reports, &connection);
     pair.connect(&mut connection);
     assert!(
         connection
@@ -1215,12 +1214,12 @@ async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media()
     };
     for _ in 0..200 {
         pair.step_with_sink(&mut connection, Some(&mut observe), &mut sink);
-        if !sink.publish_track_calls.is_empty() {
+        if !sink.published().is_empty() {
             break;
         }
     }
     let (_, publication_id) = connection.upstream.slot_for_mid(mid).unwrap();
-    assert_eq!(sink.publish_track_calls, [publication_id]);
+    assert_eq!(sink.published(), [publication_id]);
     let lifetime = PublicationLifetime(1);
     connection.apply(
         &mut sink,
@@ -1534,11 +1533,13 @@ async fn native_maximum_encoded_opus_reaches_authenticated_rtp() {
     let mut protected = None;
     let mut authenticated = false;
     for _ in 0..200 {
+        let mut reports = Default::default();
+        let mut sink = PipelineSinkRef::new(&mut reports, endpoint.fixture.publisher());
         publisher
             .step(
                 endpoint.now,
                 endpoint.fixture.publisher(),
-                &mut MockParticipantSink::new(),
+                &mut sink,
                 Some(&mut |packet: AuthenticatedRtp<'_>| {
                     assert_eq!(packet.primary_ssrc, primary.get());
                     assert_eq!(packet.wire_payload(), opus);
@@ -1614,11 +1615,13 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
     let mut binding = None;
     publisher.native.push_opus(opus.clone(), 960);
     for _ in 0..200 {
+        let mut reports = Default::default();
+        let mut sink = PipelineSinkRef::new(&mut reports, endpoint.fixture.publisher());
         publisher
             .step(
                 endpoint.now,
                 endpoint.fixture.publisher(),
-                &mut MockParticipantSink::new(),
+                &mut sink,
                 Some(&mut |packet: AuthenticatedRtp<'_>| {
                     assert_eq!(packet.primary_ssrc, primary.get());
                     let negotiated = packet.binding();
@@ -1663,11 +1666,13 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
     let mut output = None;
     let mut audio = None;
     for _ in 0..20 {
+        let mut reports = Default::default();
+        let mut sink = PipelineSinkRef::new(&mut reports, endpoint.fixture.publisher());
         publisher
             .step(
                 endpoint.now,
                 endpoint.fixture.publisher(),
-                &mut MockParticipantSink::new(),
+                &mut sink,
                 None,
                 |_| true,
             )
@@ -1777,11 +1782,13 @@ async fn prove_stock_video_on_capped_udp(profile: pulsebeam_core::fabric::Profil
     let mut probe_payloads = Vec::new();
     push(&mut publisher.native);
     for _ in 0..200 {
+        let mut reports = Default::default();
+        let mut sink = PipelineSinkRef::new(&mut reports, endpoint.fixture.publisher());
         publisher
             .step(
                 endpoint.now,
                 endpoint.fixture.publisher(),
-                &mut MockParticipantSink::new(),
+                &mut sink,
                 Some(&mut |packet: AuthenticatedRtp<'_>| {
                     probe_auth_rtp += 1;
                     assert_eq!(packet.primary_ssrc, primary.get());
@@ -2346,7 +2353,7 @@ impl NativePublisherUdp {
         &mut self,
         now: Instant,
         publisher: &mut Connection,
-        sink: &mut impl ParticipantSink,
+        sink: &mut PipelineSinkRef<'_>,
         mut observer: Option<&mut super::super::transport::AuthenticatedIngressObserver<'_>>,
         mut receive: impl FnMut(&[u8]) -> bool,
     ) {
@@ -3082,7 +3089,8 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
     );
     let mut path = DirectRtpFixture::new(origin, config, publication);
     rx.connect(path.receiver());
-    let mut sink = MockParticipantSink::new();
+    let mut reports = std::collections::VecDeque::new();
+    let mut sink = PipelineSinkRef::new(&mut reports, path.receiver());
     let [_, second] = [(FIRST_RESOURCE, "audio", 7), (SECOND_RESOURCE, "second", 8)].map(
         |(reference, mid, ssrc)| {
             let (mut rtp, settings) = audio_receiver_parameters();
@@ -3107,7 +3115,7 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
         },
     );
     assert_eq!(
-        sink.owned_subscriptions,
+        sink.owned_subscriptions(),
         [
             (FIRST_RESOURCE, publication, true),
             (SECOND_RESOURCE, publication, true)
@@ -3468,14 +3476,15 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                 },
             )),
         );
-        let mut sink = MockParticipantSink::new();
+        let mut reports = std::collections::VecDeque::new();
+        let mut sink = PipelineSinkRef::new(&mut reports, path.receiver());
         path.receiver()
             .begin_native_control_turn(rx.clock.monotonic, &mut sink);
         assert!(
             matches!(fabric_observation(&mut rx_control, path.receiver(), Some(&source)), Some(wire::control_result::Outcome::Waiting(binding)) if binding.binding_id == FIRST_RESOURCE && binding.publication_id == publication.as_str())
         );
         assert_eq!(
-            sink.owned_subscriptions,
+            sink.owned_subscriptions(),
             [(FIRST_RESOURCE, publication, true)]
         );
         path.set_receivers(&[Some(FIRST_RESOURCE)]);
@@ -3658,8 +3667,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                 }
                 rx.clock.monotonic = rx.clock.monotonic.max(Instant::now());
                 assert!(path.origin.poll_refresh(tx.clock.monotonic));
-                let (owner, mut sink) = path.origin.with_sink();
-                owner.poll_slow(tx.clock.monotonic, &mut sink);
+                path.origin.with_sink().0.poll_slow(tx.clock.monotonic);
                 path.receiver()
                     .update_downstream_allocations(rx.clock.monotonic);
                 if picture >= 18 && !temporal {

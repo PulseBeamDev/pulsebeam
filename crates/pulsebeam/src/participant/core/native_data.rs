@@ -429,7 +429,7 @@ impl Connection {
     pub(super) fn execute_native_command(
         &mut self,
         command: ExecutionCommand,
-        events: &mut impl ParticipantSink,
+        events: &mut PipelineSinkRef<'_>,
     ) {
         // The controller may have renewed between the turn and this dequeue.
         self.observe_native_authority();
@@ -459,7 +459,7 @@ impl Connection {
         &mut self,
         work: Preparation,
         command: PreparedResource,
-        events: &mut impl ParticipantSink,
+        events: &mut PipelineSinkRef<'_>,
     ) {
         let plan = match command {
             PreparedResource::Publication(Publication::Data(plan)) => *plan,
@@ -556,7 +556,7 @@ impl Connection {
         &mut self,
         channel: crate::media::ChannelId,
         config: pulsebeam_rtc::DataChannelConfig,
-        events: &mut impl ParticipantSink,
+        events: &mut PipelineSinkRef<'_>,
     ) {
         let Some(reference) = self
             .native_data
@@ -819,7 +819,7 @@ impl Connection {
         &mut self,
         work: Preparation,
         enabled: bool,
-        events: &mut impl ParticipantSink,
+        events: &mut PipelineSinkRef<'_>,
     ) -> bool {
         let Some(work) = self.current_native_preparation(work) else {
             return false;
@@ -908,7 +908,7 @@ impl Connection {
         }
     }
 
-    pub(super) fn retire_native_data(&mut self, reference: u64, events: &mut impl ParticipantSink) {
+    pub(super) fn retire_native_data(&mut self, reference: u64, events: &mut PipelineSinkRef<'_>) {
         if self.native_receivers.receivers.contains_key(&reference) {
             self.retire_native_receiver(reference, events);
             return;
@@ -981,7 +981,7 @@ impl Connection {
     pub(super) fn native_data_closed(
         &mut self,
         channel: crate::media::ChannelId,
-        events: &mut impl ParticipantSink,
+        events: &mut PipelineSinkRef<'_>,
     ) {
         let Some(reference) = self
             .native_data
@@ -1061,7 +1061,7 @@ impl Connection {
         }
     }
 
-    pub(super) fn expire_native_data(&mut self, now: Instant, events: &mut impl ParticipantSink) {
+    pub(super) fn expire_native_data(&mut self, now: Instant, events: &mut PipelineSinkRef<'_>) {
         for _ in 0..16 {
             let Some((deadline, reference)) = self
                 .native_data

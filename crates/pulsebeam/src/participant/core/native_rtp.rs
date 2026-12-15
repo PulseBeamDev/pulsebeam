@@ -266,7 +266,7 @@ impl Connection {
         &mut self,
         work: Preparation,
         plan: RtpPublicationPlan,
-        events: &mut impl ParticipantSink,
+        events: &mut PipelineSinkRef<'_>,
     ) {
         let Some(work) = self.current_native_preparation(work) else {
             return;
@@ -594,7 +594,7 @@ impl Connection {
     pub(super) fn apply_native_retirement(
         &mut self,
         scope: crate::participant::policy::ExecutionScope,
-        events: &mut impl ParticipantSink,
+        events: &mut PipelineSinkRef<'_>,
     ) {
         if !self.native_execution.retire(scope) {
             return;

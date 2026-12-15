@@ -196,14 +196,15 @@ fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fra
         &channel_request(Some(&track), sid, Default::default()),
     );
     control.service(|_| Some(&track)).unwrap();
-    let mut sink = MockParticipantSink::new();
+    let mut reports = std::collections::VecDeque::new();
+    let mut sink = PipelineSinkRef::new(&mut reports, &owner);
     owner.begin_native_control_turn(peer.clock.monotonic, &mut sink);
     for _ in 0..32 {
         peer.step_with_sink(&mut owner, None, &mut sink);
     }
     assert!(fabric_confirmation(&mut control, &mut owner, Some(&track)).is_none());
     assert_eq!(
-        sink.owned_subscriptions,
+        sink.owned_subscriptions(),
         [(FIRST_RESOURCE, publication, true)]
     );
     let (fabric, actor, driver) = fabric::Control::fixture(publication);

@@ -1,6 +1,5 @@
 use super::*;
 use crate::media::{ChannelConfig, Reliability};
-use crate::participant::event::test_utils::MockParticipantSink;
 
 #[test]
 fn unowned_topic_channels_cannot_create_routes() {
@@ -17,7 +16,8 @@ fn unowned_topic_channels_cannot_create_routes() {
         },
         std::task::Waker::noop().clone(),
     );
-    let mut sink = MockParticipantSink::new();
+    let mut reports = std::collections::VecDeque::new();
+    let mut sink = PipelineSinkRef::new(&mut reports, &connection);
     let now = Instant::now();
     for (id, label) in [(1, "v2/latest/pub/chat"), (2, "v2/latest/sub/chat")] {
         let channel = crate::media::ChannelId::from_value(id);
@@ -40,7 +40,7 @@ fn unowned_topic_channels_cannot_create_routes() {
         );
         assert!(!connection.owns_data_channel(channel));
     }
-    assert!(sink.publish_track_calls.is_empty());
-    assert!(sink.owned_subscriptions.is_empty());
+    assert!(sink.published().is_empty());
+    assert!(sink.owned_subscriptions().is_empty());
     assert!(connection.disconnect_reason.is_none());
 }

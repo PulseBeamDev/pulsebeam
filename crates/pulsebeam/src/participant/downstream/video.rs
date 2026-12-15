@@ -5,7 +5,6 @@ use crate::bitrate::{BitrateController, BitrateControllerConfig};
 use crate::fabric::RtpSourceEncoding;
 use crate::media::{KeyframeRequest, Mid, Rid};
 use crate::participant::downstream::SlotConfig;
-use crate::participant::event::ParticipantSink;
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use pulsebeam_runtime::time::Instant;
 use slotmap::{SecondaryMap, SlotMap};
@@ -90,7 +89,6 @@ pub struct VideoAllocator {
     // Cold
     ctx: LogCtx,
     tracks: HashMap<PublicationKey, Track>,
-    subscribed: HashSet<PublicationKey>,
     desired_ctrl: BitrateController,
     current_allocation: Bitrate,
     fairness: AllocationFairness,
@@ -147,7 +145,6 @@ impl VideoAllocator {
             tracks: HashMap::new(),
             slots: slotmap::SlotMap::with_capacity_and_key(VIDEO_MAX_SLOTS),
             owned_slots: HashMap::new(),
-            subscribed: HashSet::new(),
             desired_ctrl,
             current_allocation: Bitrate::ZERO,
             fairness: AllocationFairness::default(),
@@ -171,13 +168,9 @@ impl VideoAllocator {
         slot.insert(track);
     }
 
-    pub(super) fn forget_track(&mut self, publication_id: &PublicationKey) -> bool {
-        self.subscribed.remove(publication_id);
-        self.tracks.remove(publication_id).is_some()
-    }
-
-    pub fn remove_track(&mut self, publication_id: &PublicationKey) -> bool {
-        if !self.forget_track(publication_id) {
+    #[cfg(test)]
+    fn remove_track(&mut self, publication_id: &PublicationKey) -> bool {
+        if self.tracks.remove(publication_id).is_none() {
             return false;
         }
         plog_info!(self.ctx, %publication_id, "video track removed");
@@ -647,28 +640,6 @@ impl VideoAllocator {
                 slot.fabric_gate = FabricGate::Selected;
             }
         }
-    }
-
-    pub(crate) fn reconcile_subscriptions(&mut self, events: &mut impl ParticipantSink) {
-        // Keep paused SDP assignments subscribed. Native installs its own exact matches.
-        let current: HashSet<_> = self
-            .slots
-            .values()
-            .filter(|slot| slot.media_index.is_some())
-            .filter_map(|slot| Some(slot.target()?.meta.id))
-            .filter(|id| self.tracks.contains_key(id))
-            .collect();
-        for key in self.subscribed.difference(&current) {
-            if let Some(track) = self.tracks.get(key) {
-                events.deactivate_track(track.meta().clone());
-            }
-        }
-        for key in current.difference(&self.subscribed) {
-            if let Some(track) = self.tracks.get(key) {
-                events.activate_track(track.meta().clone());
-            }
-        }
-        self.subscribed = current;
     }
 
     pub(crate) fn track(&self, publication_id: &PublicationKey) -> Option<&Track> {
@@ -1991,7 +1962,6 @@ mod assignment_tests {
     use super::alloc_test_support::*;
     use super::*;
     use crate::entity::{ConnectionId, PublicationKey, TrackKind};
-    use crate::participant::event::test_utils::MockParticipantSink;
     use crate::track::LayerQuality;
 
     use crate::bitrate::Bitrate;
@@ -2719,10 +2689,6 @@ mod assignment_tests {
         };
 
         let now = Instant::now();
-        let mut queue = MockParticipantSink::new();
-        allocator.reconcile_subscriptions(&mut queue);
-        allocator.reconcile_subscriptions(&mut queue);
-        assert_eq!(queue.activate_track_calls.len(), 1);
         allocator.refresh_video(now, None, |_, _| false);
         let mut requests = Vec::new();
         for request in [None, None, Some(request)] {
@@ -2749,8 +2715,6 @@ mod assignment_tests {
             panic!("recovery already settled")
         });
         allocator.configure(&HashMap::new());
-        allocator.reconcile_subscriptions(&mut queue);
-        assert_eq!(queue.deactivate_track_calls.len(), 1);
     }
 
     #[test]
@@ -2798,14 +2762,11 @@ mod assignment_tests {
         assert_eq!(allocator.assigned_slot_count(), 1);
         let id = tracks.ids[0];
         let track = allocator.track(&id).unwrap().clone();
-        let mut events = MockParticipantSink::new();
-        allocator.reconcile_subscriptions(&mut events);
         allocator.remove_track(&id);
         assert_eq!(allocator.assigned_slot_count(), 0);
         allocator.add_track(track);
         allocator.bind_sdp_slot(Mid::from("s0"), id);
-        allocator.reconcile_subscriptions(&mut events);
-        assert_eq!(events.activate_track_calls.len(), 2);
+        assert_eq!(allocator.assigned_slot_count(), 1);
     }
 
     #[test]

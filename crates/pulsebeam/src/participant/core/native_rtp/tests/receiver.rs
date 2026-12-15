@@ -94,34 +94,23 @@ fn receiver_spec(
 
 fn desire(
     participant: &mut NativeParticipant,
-    sink: &mut MockParticipantSink,
+    sink: &mut PipelineSinkRef<'_>,
     reference: u64,
     revision: u64,
     spec: Option<wire::ResourceSpec>,
 ) {
     participant.change(reference, revision, spec, sink);
-    for _ in 0..16 {
-        if !participant.advance_native_source(sink) {
-            break;
-        }
-    }
     assert!(participant.disconnect_reason.is_none());
 }
 
 pub(super) fn check_prebound(source: &Track) {
     let mut participant = participant_with_capabilities(capabilities());
-    let mut sink = MockParticipantSink::new();
+    let mut reports = std::collections::VecDeque::new();
+    let mut sink = PipelineSinkRef::new(&mut reports, &participant);
     let id = source.id();
-    let old = PublicationLifetime(1);
-    participant.add_track_candidate(old, source.clone());
-    participant.remove_track_candidate(old, id);
-    let handle = PublicationLifetime(2);
-    participant.add_track_candidate(handle, source.clone());
-    participant.apply(
-        &mut sink,
-        crate::participant::effect::ParticipantEffect::TrackSubscribed { publication_id: id },
-        handle,
-    );
+    let old = PublicationLifetime(2);
+    let handle = PublicationLifetime(1);
+    participant.expose(source.clone());
     assert!(!participant.native_receivers.contains_source(id));
     desire(
         &mut participant,
@@ -145,22 +134,23 @@ pub(super) fn check_prebound(source: &Track) {
     assert_eq!(participant.live(1, 1).publication_id, id.as_str());
     participant.apply(
         &mut sink,
-        crate::participant::effect::ParticipantEffect::TrackCandidateRemoved {
+        crate::participant::effect::ParticipantEffect::NativeSourceRemoved {
             publication_id: id,
-            reason: crate::participant::effect::TrackRemoval::SourceEnded,
+            reference: resource(1),
         },
         old,
     );
-    assert!(!participant.advance_native_source(&mut sink));
+    participant.pump(&mut sink);
     assert_eq!(participant.local_rtp_receiver(resource(1)), Some(handle));
 }
 
 pub(super) fn check(source: &Track) {
     let mut participant = participant_with_capabilities(capabilities());
-    let mut sink = MockParticipantSink::new();
+    let mut reports = std::collections::VecDeque::new();
+    let mut sink = PipelineSinkRef::new(&mut reports, &participant);
     let id = source.id();
-    let handle = PublicationLifetime(2);
-    participant.add_track_candidate(handle, source.clone());
+    let handle = PublicationLifetime(1);
+    participant.expose(source.clone());
     let first = receiver_spec(id, source.meta().room.room.as_str(), "listen", 321, true);
     pulsebeam_proto::state::validation::validate_spec(&first).expect("valid receiving fixture");
     desire(&mut participant, &mut sink, 1, 1, Some(first.clone()));
@@ -268,7 +258,7 @@ pub(super) fn check(source: &Track) {
             .stream_tx_ssrc(Mid::from("second"))
             .is_some()
     );
-    assert_eq!(sink.owned_unsubscribes, [5, 7, 1].map(resource));
+    assert_eq!(sink.owned_unsubscribes(), [5, 7, 1].map(resource));
     participant.complete_native_resource_cutoff(resource(1), true);
     assert!(matches!(
         participant.outcome(1, 15),
@@ -277,18 +267,14 @@ pub(super) fn check(source: &Track) {
     routes.set(&mut participant, &[3]);
     assert_eq!(participant.local_rtp_receiver(resource(1)), None);
     assert_eq!(participant.local_rtp_receiver(resource(3)), Some(handle));
-    participant.native_source_removed(id, crate::participant::effect::TrackRemoval::SourceEnded);
-    for _ in 0..16 {
-        if !participant.advance_native_source(&mut sink) {
-            break;
-        }
-    }
+    participant.native_source_removed(resource(3), id, handle);
+    participant.pump(&mut sink);
     assert!(
         participant
             .transport
             .stream_tx_ssrc(Mid::from("second"))
             .is_none()
     );
-    assert_eq!(sink.owned_unsubscribes, [5, 7, 1, 3].map(resource));
+    assert_eq!(sink.owned_unsubscribes(), [5, 7, 1, 3].map(resource));
     assert!(participant.disconnect_reason.is_none());
 }

@@ -10,7 +10,7 @@ use crate::{
         controller::SignalingProtocol,
         permissions::{ResourcePermissions, SubscriptionSelector},
         registry::RoomRegistry,
-        topology::{NamedTrack, Subscriber, TrackAncestry, TrackTopology},
+        topology::{NamedTrack, TrackAncestry, TrackTopology},
     },
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey},
     fabric::Emission,
@@ -19,7 +19,7 @@ use crate::{
         subscriber::{Subscriber as Grant, Target},
     },
     participant::ParticipantEffect,
-    track::{Track, TrackSelector},
+    track::Track,
 };
 
 verus! {
@@ -42,49 +42,6 @@ pub(super) struct SelectorPage {
     pub(super) empty_confirmed: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct BoundParticipantLocation {
-    participant: ParticipantId,
-    connection: ConnectionId,
-    profile: SignalingProtocol,
-    native_rtc: bool,
-}
-
-impl BoundParticipantLocation {
-    fn in_room(
-        registry: &RoomRegistry,
-        participant: &ParticipantId,
-        room: ProjectRoomKey,
-    ) -> Option<Self> {
-        let meta = registry.get_endpoint(EndpointKey {
-            room,
-            participant: *participant,
-        })?;
-        Some(Self::new(*participant, meta))
-    }
-
-    fn new(participant: ParticipantId, meta: &super::registry::ParticipantMeta) -> Self {
-        Self {
-            participant,
-            connection: meta.connection_id,
-            profile: meta.profile,
-            native_rtc: meta.native_rtc,
-        }
-    }
-
-    fn for_subscriber(registry: &RoomRegistry, subscriber: Subscriber) -> Option<Self> {
-        match subscriber {
-            Subscriber::Joined(endpoint) => {
-                Self::in_room(registry, &endpoint.participant, endpoint.room)
-            }
-            Subscriber::Connection(connection) => {
-                let (participant, meta) = registry.get_connection(connection)?;
-                Some(Self::new(participant, meta))
-            }
-        }
-    }
-}
-
 pub(super) enum TrackLifecycleOperation {
     Install {
         grant: Grant,
@@ -95,8 +52,6 @@ pub(super) enum TrackLifecycleOperation {
     Revoke(Grant),
     ParticipantEffect {
         connection: ConnectionId,
-        #[cfg(test)]
-        participant: ParticipantId,
         effect: ParticipantEffect,
         lifetime: crate::keys::PublicationLifetime,
     },
@@ -123,59 +78,18 @@ impl TrackLifecycleOutcome {
     fn participant(
         &mut self,
         topology: &TrackTopology,
-        location: BoundParticipantLocation,
+        connection: ConnectionId,
         effect: ParticipantEffect,
     ) {
         self.operations
             .push(TrackLifecycleOperation::ParticipantEffect {
-                connection: location.connection,
-                #[cfg(test)]
-                participant: location.participant,
+                connection,
                 lifetime: topology.lifetime(effect.publication_id()),
                 effect,
             });
     }
 }
 
-struct DesiredTrackState {
-    track: Track,
-    origin: Option<BoundParticipantLocation>,
-    candidates: HashSet<Subscriber>,
-    bindings: HashSet<Subscriber>,
-    locations: HashMap<Subscriber, BoundParticipantLocation>,
-}
-
-fn is_direct_rtp(
-    track: &Track,
-    origin: Option<BoundParticipantLocation>,
-    receiver: BoundParticipantLocation,
-) -> bool {
-    let Some(origin) = origin else { return false };
-    if matches!(track, Track::Data(_)) {
-        return origin.native_rtc && receiver.native_rtc;
-    }
-    (origin.native_rtc || origin.profile == SignalingProtocol::Whip)
-        && (receiver.native_rtc || receiver.profile == SignalingProtocol::Whep)
-}
-
-impl DesiredTrackState {
-    fn direct_rtp(&self, receiver: BoundParticipantLocation) -> bool {
-        is_direct_rtp(&self.track, self.origin, receiver)
-    }
-
-    fn receiver_grants(&self, location: BoundParticipantLocation) -> bool {
-        location.native_rtc && (self.origin.is_none() || self.direct_rtp(location))
-    }
-
-    fn direct_whep_locations(&self) -> impl Iterator<Item = BoundParticipantLocation> + '_ {
-        self.bindings
-            .iter()
-            .filter_map(|subscriber| self.locations.get(subscriber).copied())
-            .filter(|location| {
-                location.profile == SignalingProtocol::Whep && self.direct_rtp(*location)
-            })
-    }
-}
 #[derive(Clone)]
 pub(super) struct LocalRtpSource {
     encoding: RtpSourceEncoding,
@@ -206,11 +120,7 @@ pub(crate) struct TrackLifecycle {
         TrackAncestry,
         arrayvec::ArrayVec<LocalRtpSource, { crate::track::MAX_SIMULCAST_LAYERS }>,
     >,
-    candidates: HashMap<TrackAncestry, HashSet<Subscriber>>,
-    bindings: HashMap<TrackAncestry, HashSet<Subscriber>>,
     fabric_subscribers: crate::fabric::subscriber::Interests,
-    // Removal effects still need the applied endpoint after its subscription is gone.
-    locations: HashMap<TrackAncestry, HashMap<Subscriber, BoundParticipantLocation>>,
     generation: u64,
 }
 
@@ -222,10 +132,7 @@ impl TrackLifecycle {
             transit: HashSet::new(),
             routed_ingress: HashMap::new(),
             local_rtp_sources: HashMap::new(),
-            candidates: HashMap::new(),
-            bindings: HashMap::new(),
             fabric_subscribers: Default::default(),
-            locations: HashMap::new(),
             generation: 0,
         }
     }
@@ -245,7 +152,11 @@ impl TrackLifecycle {
         track: Track,
         registry: &RoomRegistry,
     ) -> Option<TrackLifecycleOutcome> {
-        let connection = track.meta().connection_id;
+        let meta = track.meta();
+        let connection = meta.connection_id;
+        registry
+            .get_incarnation(meta.origin, connection)
+            .filter(|owner| owner.scope.joined_room() == Some(meta.room))?;
         let identity = self.topology.publish(track)?;
         crate::log::publication_event(
             identity.room_id.project,
@@ -253,7 +164,15 @@ impl TrackLifecycle {
             identity.publication_id,
             None,
         );
-        Some(self.reconcile(identity, registry))
+        let mut outcome = TrackLifecycleOutcome::default();
+        outcome.participant(
+            &self.topology,
+            connection,
+            ParticipantEffect::TrackPublished {
+                publication_id: identity.publication_id,
+            },
+        );
+        Some(outcome)
     }
 
     pub(super) fn viewers(
@@ -282,6 +201,7 @@ impl TrackLifecycle {
         capability: crate::fabric::Source,
         registry: &RoomRegistry,
     ) -> Option<TrackLifecycleOutcome> {
+        registry.get_incarnation(meta.origin, meta.connection_id)?;
         let incarnation = capability.incarnation();
         let emission = capability.emission();
         use crate::entity::TrackKind;
@@ -327,13 +247,16 @@ impl TrackLifecycle {
         {
             return None;
         }
-        sources
-            .try_push(LocalRtpSource {
-                encoding,
-                capability,
-            })
-            .ok()?;
-        Some(self.reconcile(identity, registry))
+        let source = LocalRtpSource {
+            encoding,
+            capability,
+        };
+        sources.try_push(source.clone()).ok()?;
+        let mut outcome = TrackLifecycleOutcome::default();
+        for grant in self.fabric_subscribers.viewers(identity.publication_id) {
+            Self::stage_install(track, grant, &source, &mut outcome);
+        }
+        Some(outcome)
     }
 
     pub(super) fn publish_ingress(
@@ -602,75 +525,6 @@ impl TrackLifecycle {
         })
     }
 
-    pub(crate) fn activate(
-        &mut self,
-        room_id: ProjectRoomKey,
-        publisher: ParticipantId,
-        publication_id: PublicationKey,
-        subscriber: impl Into<Subscriber>,
-        registry: &RoomRegistry,
-    ) -> TrackLifecycleOutcome {
-        let identity = TrackAncestry {
-            room_id,
-            publisher,
-            publication_id,
-        };
-        let _ = self.topology.activate(identity, subscriber);
-        self.reconcile(identity, registry)
-    }
-
-    pub(crate) fn deactivate(
-        &mut self,
-        room_id: ProjectRoomKey,
-        publisher: ParticipantId,
-        publication_id: PublicationKey,
-        subscriber: impl Into<Subscriber>,
-        registry: &RoomRegistry,
-    ) -> TrackLifecycleOutcome {
-        let identity = TrackAncestry {
-            room_id,
-            publisher,
-            publication_id,
-        };
-        let _ = self.topology.deactivate(identity, subscriber);
-        self.reconcile(identity, registry)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn subscribe(
-        &mut self,
-        room_id: ProjectRoomKey,
-        subscriber: ParticipantId,
-        selector: TrackSelector,
-        selection: crate::track::SelectionPolicy,
-        registry: &RoomRegistry,
-    ) -> Vec<TrackLifecycleOutcome> {
-        let identities = self.topology.matching_tracks(room_id, &selector);
-        let _ = self
-            .topology
-            .subscribe(room_id, subscriber, selector, selection);
-        self.reconcile_all(identities, registry)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn unsubscribe(
-        &mut self,
-        room_id: ProjectRoomKey,
-        subscriber: ParticipantId,
-        selector: TrackSelector,
-        registry: &RoomRegistry,
-    ) -> Vec<TrackLifecycleOutcome> {
-        let identities = self.topology.matching_tracks(room_id, &selector);
-        if self
-            .topology
-            .remove_matching(room_id, subscriber, selector)
-            .is_none()
-        {
-            return Vec::new();
-        }
-        self.reconcile_all(identities, registry)
-    }
-
     pub(super) fn catalog_version(&self) -> u64 {
         self.topology.catalog_version()
     }
@@ -680,7 +534,8 @@ impl TrackLifecycle {
         track: &Track,
     ) -> impl Iterator<Item = ConnectionId> + '_ {
         self.topology
-            .enabled_exact_subscribers(track.meta().room, track.id())
+            .receivers(track.meta().room, track.id())
+            .filter_map(|(connection, _, enabled)| enabled.then_some(connection))
     }
 
     pub(super) fn has_local_subscriber(&self, room: ProjectRoomKey) -> bool {
@@ -1017,28 +872,31 @@ impl TrackLifecycle {
         connection: ConnectionId,
         request: super::topology::OwnedSubscription,
         registry: &RoomRegistry,
-    ) -> Vec<TrackLifecycleOutcome> {
-        let Some(meta) = registry.get_incarnation(request.subscriber, connection) else {
-            return Vec::new();
-        };
-        if self
-            .source_for_connection(request.source_room, connection, request.track, registry)
-            .is_none()
-        {
-            return Vec::new();
+    ) -> Option<TrackLifecycleOutcome> {
+        let meta = registry.get_incarnation(request.subscriber, connection)?;
+        if request.source_room.project != meta.scope.project {
+            return None;
         }
-        let identities = self
-            .topology
-            .matching_tracks(request.source_room, &TrackSelector::track(request.track));
-        if !self.topology.set_owned_scoped(
-            request.source_room,
-            Subscriber::Connection(connection),
-            request.reference,
-            request.track,
-            request.enabled,
-        ) {
-            return Vec::new();
+        // An admitted preparation can outlive the publication it resolved. The
+        // old lifetime may end, but must never subscribe to its replacement.
+        let source = self.topology.source(request.source_room, request.track);
+        if !self.topology.is_current(request.track, request.lifetime) {
+            return meta.native_rtc.then(|| TrackLifecycleOutcome {
+                operations: vec![TrackLifecycleOperation::ParticipantEffect {
+                    connection,
+                    lifetime: request.lifetime,
+                    effect: ParticipantEffect::NativeSourceRemoved {
+                        publication_id: request.track,
+                        reference: request.reference,
+                    },
+                }],
+                ..Default::default()
+            });
         }
+        if source?.meta().connection_id == connection {
+            return None;
+        }
+        let identity = self.topology.set_owned(connection, &request)?;
         if meta.profile == super::controller::SignalingProtocol::Whep {
             let scope = (meta.scope.project, connection);
             let kind = request.track.kind();
@@ -1059,35 +917,22 @@ impl TrackLifecycle {
                 None,
             );
         }
-        self.reconcile_all(identities, registry)
+        Some(self.reconcile(identity, registry))
     }
 
     pub(crate) fn unsubscribe_owned(
         &mut self,
         room_id: ProjectRoomKey,
-        subscriber: impl Into<Subscriber>,
+        connection: ConnectionId,
         reference: u64,
         registry: &RoomRegistry,
-    ) -> Vec<TrackLifecycleOutcome> {
-        let Some(subscription) = self.topology.remove_owned(room_id, subscriber, reference) else {
-            return Vec::new();
-        };
-        let identities = self
-            .topology
-            .matching_tracks(room_id, &subscription.selector);
-        self.reconcile_all(identities, registry)
+    ) -> Option<TrackLifecycleOutcome> {
+        let identity = self.topology.remove_owned(room_id, connection, reference)?;
+        Some(self.reconcile(identity, registry))
     }
 
-    #[cfg(test)]
-    fn remove_participant(
-        &mut self,
-        endpoint: EndpointKey,
-        registry: &RoomRegistry,
-    ) -> Vec<TrackLifecycleOutcome> {
-        let connection = registry
-            .get_endpoint(endpoint)
-            .map(|meta| meta.connection_id);
-        self.remove_owner(Some(endpoint), connection, registry)
+    pub(super) fn lifetime(&self, publication: PublicationKey) -> crate::keys::PublicationLifetime {
+        self.topology.lifetime(publication)
     }
 
     pub(crate) fn remove_connection(
@@ -1096,88 +941,27 @@ impl TrackLifecycle {
         connection: ConnectionId,
         registry: &RoomRegistry,
     ) -> Vec<TrackLifecycleOutcome> {
-        self.remove_owner(endpoint, Some(connection), registry)
-    }
-
-    fn remove_owner(
-        &mut self,
-        endpoint: Option<EndpointKey>,
-        connection: Option<ConnectionId>,
-        registry: &RoomRegistry,
-    ) -> Vec<TrackLifecycleOutcome> {
-        let retires = |identity: TrackAncestry| {
-            !self.ingress.contains_key(&identity)
-                && endpoint.is_some_and(|endpoint| {
-                    identity.publisher == endpoint.participant && identity.room_id == endpoint.room
-                })
-        };
-        let subscribers = endpoint
-            .map(Subscriber::Joined)
-            .into_iter()
-            .chain(connection.map(Subscriber::Connection));
-        let mut affected = self
-            .topology
-            .identities()
-            .filter(|identity| {
-                retires(*identity)
-                    || subscribers
-                        .clone()
-                        .any(|subscriber| self.topology.has_candidate(*identity, subscriber))
-            })
-            .collect::<Vec<_>>();
-
-        let retiring = affected
-            .iter()
-            .copied()
-            .filter(|identity| retires(*identity))
-            .collect::<Vec<_>>();
-
+        let affected = self.topology.remove_connection(connection);
         let mut outcomes = Vec::new();
-        if !retiring.is_empty() {
-            let mut stager = TrackLifecycleOutcome::default();
-            for identity in retiring.iter().copied() {
-                self.stage_track_removal(identity, registry, &mut stager);
-            }
-            outcomes.push(stager);
-        }
-
-        if let Some(connection) = connection {
-            self.topology
-                .remove_subscriber(Subscriber::Connection(connection));
-        }
         if let Some(endpoint) = endpoint {
-            self.topology.remove_subscriber(endpoint.into());
-        }
-
-        for identity in retiring {
-            self.local_rtp_sources.remove(&identity);
-            let removed = self.topology.unpublish(identity);
-            debug_assert!(removed.is_some());
-            if let Some(track) = removed {
-                let meta = track.meta();
-                crate::log::publication_event(
-                    meta.room.project,
-                    meta.connection_id,
-                    meta.id,
-                    Some("connection_ended"),
-                );
+            let retiring = self
+                .topology
+                .publisher_sources(endpoint.room, endpoint.participant, connection)
+                .filter(|track| !self.ingress.contains_key(&TrackAncestry::from_track(track)))
+                .map(Track::id)
+                .collect::<Vec<_>>();
+            for publication in retiring {
+                if let Some(outcome) = self.unpublish(endpoint, publication, registry) {
+                    outcomes.push(outcome);
+                }
             }
         }
-
-        affected.retain(|identity| self.topology.contains(*identity));
-        outcomes.extend(self.reconcile_all(affected, registry));
+        for identity in affected {
+            if self.topology.contains(identity) {
+                outcomes.push(self.reconcile(identity, registry));
+            }
+        }
         outcomes
-    }
-
-    fn reconcile_all(
-        &mut self,
-        identities: impl IntoIterator<Item = TrackAncestry>,
-        registry: &RoomRegistry,
-    ) -> Vec<TrackLifecycleOutcome> {
-        identities
-            .into_iter()
-            .map(|identity| self.reconcile(identity, registry))
-            .collect()
     }
 
     pub(super) fn reconcile(
@@ -1185,29 +969,93 @@ impl TrackLifecycle {
         identity: TrackAncestry,
         registry: &RoomRegistry,
     ) -> TrackLifecycleOutcome {
-        let mut stager = TrackLifecycleOutcome::default();
-        let desired = self.desired_state(identity, registry);
-
-        self.stage_participant_transitions(identity, &desired, registry, &mut stager);
         let publication_id = identity.publication_id;
-        let had_viewers = self.fabric_subscribers.has_viewers(publication_id);
-        self.stage_fabric_interests(identity, registry, Some(&desired), &mut stager);
-        if let Some(origin) = desired.origin
-            && !self.candidates.contains_key(&identity)
+        let mut stager = TrackLifecycleOutcome::default();
+        let Some(track) = self.topology.track(identity) else {
+            return stager;
+        };
+        let imported = self.ingress.contains_key(&identity);
+        let publisher = track.meta().connection_id;
+        let origin = (!imported)
+            .then(|| registry.get_incarnation(identity.publisher, publisher))
+            .flatten();
+        let mut targets = std::collections::BTreeSet::new();
+        let now = std::time::SystemTime::now();
+        for (connection, reference, enabled) in
+            self.topology.receivers(identity.room_id, publication_id)
         {
-            stager.participant(
-                &self.topology,
-                origin,
-                ParticipantEffect::TrackPublished { publication_id },
-            );
+            if !enabled
+                || self
+                    .source_for_connection(identity.room_id, connection, publication_id, registry)
+                    .is_none()
+            {
+                continue;
+            }
+            let Some((_, meta)) = registry.get_connection(connection) else {
+                continue;
+            };
+            if meta.authorization.is_expired_at(now) {
+                continue;
+            }
+            let permissions = meta.authorization.permissions();
+            let publisher = Some(identity.publisher.as_str());
+            let allowed = if meta.scope.joined_room() == Some(identity.room_id) {
+                permissions.allows_source(
+                    pulsebeam_core::auth::grants::Action::Subscribe,
+                    publisher,
+                    track,
+                )
+            } else {
+                permissions.allows_source_at_room(
+                    pulsebeam_core::auth::grants::Action::Subscribe,
+                    identity.room_id.room.as_str(),
+                    publisher,
+                    track,
+                )
+            };
+            if !allowed {
+                continue;
+            }
+            if meta.native_rtc {
+                targets.insert(Target {
+                    connection,
+                    receiver: Some(reference),
+                });
+            } else if meta.profile == SignalingProtocol::Whep && !imported {
+                targets.insert(connection.into());
+            }
         }
-        self.stage_local_matches(identity, &desired, &mut stager);
-        if let Some(origin) = desired.origin.filter(|owner| owner.native_rtc) {
-            let active = self.fabric_subscribers.has_viewers(publication_id);
-            if active != had_viewers {
+        let had_viewers = self.fabric_subscribers.has_viewers(publication_id);
+        let change = self.fabric_subscribers.replace(publication_id, &targets);
+        stager.operations.extend(
+            change
+                .closed
+                .into_iter()
+                .map(TrackLifecycleOperation::Revoke),
+        );
+        if imported {
+            stager.operations.extend(
+                change
+                    .opened
+                    .into_iter()
+                    .map(TrackLifecycleOperation::MatchImport),
+            );
+            if targets.is_empty() && !self.has_transit(identity) {
+                stager.withdraw_import = self.ingress_scope(identity);
+            }
+        } else {
+            if let Some(sources) = self.local_rtp_sources.get(&identity) {
+                for grant in change.opened {
+                    for source in sources {
+                        Self::stage_install(track, &grant, source, &mut stager);
+                    }
+                }
+            }
+            let active = !targets.is_empty();
+            if active != had_viewers && origin.is_some_and(|meta| meta.native_rtc) {
                 stager.participant(
                     &self.topology,
-                    origin,
+                    publisher,
                     ParticipantEffect::LocalDemand {
                         publication_id,
                         active,
@@ -1215,386 +1063,36 @@ impl TrackLifecycle {
                 );
             }
         }
-
-        self.candidates.insert(identity, desired.candidates);
-        self.bindings.insert(identity, desired.bindings);
-        self.locations.insert(identity, desired.locations);
-        #[cfg(debug_assertions)]
-        self.assert_committed_track(identity, registry);
-        let withdraw_import = self.ingress_scope(identity).filter(|_| {
-            !self.fabric_subscribers.has_viewers(publication_id) && !self.has_transit(identity)
-        });
-        TrackLifecycleOutcome {
-            withdraw_import,
-            ..stager
-        }
+        stager
     }
 
-    #[cfg(debug_assertions)]
-    #[allow(
-        clippy::expect_used,
-        reason = "a completed reconciliation retains the published track and its bound participants"
-    )]
-    fn assert_committed_track(&self, identity: TrackAncestry, registry: &RoomRegistry) {
-        debug_assert!(self.topology.contains(identity));
-        let candidates = self
-            .candidates
-            .get(&identity)
-            .expect("committed candidates");
-        let bindings = self.bindings.get(&identity).expect("committed bindings");
-        debug_assert!(
-            bindings.is_subset(candidates),
-            "bindings must be candidates"
-        );
-        debug_assert!(!candidates.contains(&Subscriber::Joined(EndpointKey {
-            room: identity.room_id,
-            participant: identity.publisher,
-        })));
-        for participant in candidates {
-            let location = BoundParticipantLocation::for_subscriber(registry, *participant)
-                .expect("retained candidate must remain bound in its admitted room");
-            debug_assert_eq!(
-                self.locations
-                    .get(&identity)
-                    .and_then(|held| held.get(participant))
-                    .map(|held| held.connection),
-                Some(location.connection)
-            );
-        }
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "a local publication must retain its accepted publisher until withdrawal"
-    )]
-    fn local_origin(
-        &self,
-        identity: TrackAncestry,
-        registry: &RoomRegistry,
-    ) -> Option<BoundParticipantLocation> {
-        if self.ingress.contains_key(&identity) {
-            return None;
-        }
-        Some(
-            BoundParticipantLocation::in_room(registry, &identity.publisher, identity.room_id)
-                .expect("published local track must have a bound publisher"),
-        )
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "reconciliation targets a retained publication"
-    )]
-    fn desired_state(&self, identity: TrackAncestry, registry: &RoomRegistry) -> DesiredTrackState {
-        let track = self
-            .topology
-            .track(identity)
-            .expect("reconcile must target a published track")
-            .clone();
-        let origin = self.local_origin(identity, registry);
-
-        let publisher_meta = registry.get_endpoint(EndpointKey {
-            room: identity.room_id,
-            participant: identity.publisher,
-        });
-        let publisher = Some(identity.publisher.as_str());
-        let mut locations = HashMap::new();
-        let candidates = self
-            .topology
-            .candidate_subscribers(identity)
-            .filter_map(|subscriber| {
-                let location = BoundParticipantLocation::for_subscriber(registry, subscriber)?;
-                if location.connection
-                    == origin.map_or_else(|| track.meta().connection_id, |origin| origin.connection)
-                    || origin.is_none() && publisher_meta.is_some()
-                    || !self.routed_visible(identity, Some(location.connection))
-                {
-                    return None;
-                }
-                let meta = registry.get_incarnation(location.participant, location.connection)?;
-                if meta.scope.project != identity.room_id.project {
-                    return None;
-                }
-                let permissions = meta.authorization.permissions();
-                let allowed = if meta.scope.joined_room() == Some(identity.room_id) {
-                    permissions.allows_source(
-                        pulsebeam_core::auth::grants::Action::Subscribe,
-                        publisher,
-                        &track,
-                    )
-                } else {
-                    (origin.is_none() || publisher_meta.is_some())
-                        && permissions.allows_source_at_room(
-                            pulsebeam_core::auth::grants::Action::Subscribe,
-                            identity.room_id.room.as_str(),
-                            publisher,
-                            &track,
-                        )
-                };
-                if !allowed {
-                    return None;
-                }
-                locations.insert(subscriber, location);
-                Some(subscriber)
+    fn stage_install(
+        track: &Track,
+        grant: &Grant,
+        source: &LocalRtpSource,
+        stager: &mut TrackLifecycleOutcome,
+    ) {
+        let selected_encoding = (grant.target().receiver.is_some()
+            && track.described()
+            && source.capability.emission().selects_dd_encoding())
+        .then_some(source.encoding);
+        // Whole-stream WHEP uses the base encoding regardless of readiness order.
+        if track.layers().len() > 1
+            && selected_encoding.is_none()
+            && !track.lowest_quality().is_some_and(|layer| {
+                layer
+                    .encoding
+                    .matches(source.encoding.primary, source.encoding.rid)
+                    && layer.rid == source.encoding.rid
             })
-            .collect::<HashSet<_>>();
-
-        let bindings = self
-            .topology
-            .active_subscribers(identity)
-            .filter(|participant| candidates.contains(participant))
-            .collect::<HashSet<_>>();
-
-        DesiredTrackState {
-            track,
-            origin,
-            candidates,
-            bindings,
-            locations,
-        }
-    }
-
-    fn stage_participant_transitions(
-        &self,
-        identity: TrackAncestry,
-        desired: &DesiredTrackState,
-        registry: &RoomRegistry,
-        stager: &mut TrackLifecycleOutcome,
-    ) {
-        let previous_candidates = self.candidates.get(&identity).cloned().unwrap_or_default();
-        let previous_bindings = self.bindings.get(&identity).cloned().unwrap_or_default();
-
-        // Remove active state before removing candidate state. Sort participant
-        // transitions so one reconciliation always compiles to one operation order.
-        let previous = self.locations.get(&identity);
-        let mut removed_bindings = previous_bindings
-            .difference(&desired.bindings)
-            .copied()
-            .collect::<Vec<_>>();
-        removed_bindings.sort();
-        for participant in removed_bindings {
-            self.stage_track_effect(
-                identity,
-                previous.and_then(|locations| locations.get(&participant)),
-                registry,
-                stager,
-                ParticipantEffect::TrackUnsubscribed {
-                    publication_id: identity.publication_id,
-                },
-            );
-        }
-
-        let mut removed_candidates = previous_candidates
-            .difference(&desired.candidates)
-            .copied()
-            .collect::<Vec<_>>();
-        removed_candidates.sort();
-        for participant in removed_candidates {
-            self.stage_track_effect(
-                identity,
-                previous.and_then(|locations| locations.get(&participant)),
-                registry,
-                stager,
-                ParticipantEffect::TrackCandidateRemoved {
-                    publication_id: identity.publication_id,
-                    reason: crate::participant::effect::TrackRemoval::Withdrawn,
-                },
-            );
-        }
-
-        // Establish candidate state before activating it.
-        let mut added_candidates = desired
-            .candidates
-            .difference(&previous_candidates)
-            .copied()
-            .collect::<Vec<_>>();
-        added_candidates.sort();
-        for participant in added_candidates {
-            self.stage_track_effect(
-                identity,
-                desired.locations.get(&participant),
-                registry,
-                stager,
-                ParticipantEffect::TrackCandidateAdded {
-                    track: Box::new(desired.track.clone()),
-                },
-            );
-        }
-
-        let mut added_bindings = desired
-            .bindings
-            .difference(&previous_bindings)
-            .copied()
-            .collect::<Vec<_>>();
-        added_bindings.sort();
-        for participant in added_bindings {
-            debug_assert!(desired.candidates.contains(&participant));
-            self.stage_track_effect(
-                identity,
-                desired.locations.get(&participant),
-                registry,
-                stager,
-                ParticipantEffect::TrackSubscribed {
-                    publication_id: identity.publication_id,
-                },
-            );
-        }
-    }
-
-    fn stage_fabric_interests(
-        &mut self,
-        identity: TrackAncestry,
-        registry: &RoomRegistry,
-        desired: Option<&DesiredTrackState>,
-        stager: &mut TrackLifecycleOutcome,
-    ) {
-        let mut current = std::collections::BTreeSet::new();
-        if let Some(desired) = desired {
-            for location in desired
-                .bindings
-                .iter()
-                .filter_map(|id| desired.locations.get(id))
-            {
-                if !desired.receiver_grants(*location) {
-                    current.insert(location.connection.into());
-                }
-            }
-            current.extend(self.direct_native_targets(identity, desired));
-        }
-        let publication = identity.publication_id;
-        let change = self.fabric_subscribers.replace(publication, &current);
-        stager.operations.extend(
-            change
-                .closed
-                .into_iter()
-                .map(TrackLifecycleOperation::Revoke),
-        );
-        for grant in change.opened {
-            if let Some((participant, meta)) = registry.get_connection(grant.connection())
-                && !desired.is_some_and(|desired| {
-                    desired.direct_rtp(BoundParticipantLocation::new(participant, meta))
-                })
-            {
-                stager
-                    .operations
-                    .push(TrackLifecycleOperation::MatchImport(grant));
-            }
-        }
-    }
-
-    fn direct_native_targets<'a>(
-        &'a self,
-        identity: TrackAncestry,
-        desired: &'a DesiredTrackState,
-    ) -> impl Iterator<Item = Target> + 'a {
-        self.topology
-            .enabled_receivers(identity.room_id, identity.publication_id)
-            .filter(move |(connection, _)| {
-                let subscriber = Subscriber::Connection(*connection);
-                desired.bindings.contains(&subscriber)
-                    && desired
-                        .locations
-                        .get(&subscriber)
-                        .is_some_and(|location| desired.receiver_grants(*location))
-            })
-            .map(|(connection, reference)| Target {
-                connection,
-                receiver: Some(reference),
-            })
-    }
-
-    fn stage_local_matches(
-        &self,
-        identity: TrackAncestry,
-        desired: &DesiredTrackState,
-        stager: &mut TrackLifecycleOutcome,
-    ) {
-        let Some(sources) = self
-            .local_rtp_sources
-            .get(&identity)
-            .filter(|_| desired.origin.is_some())
-        else {
-            return;
-        };
-        let whep = desired
-            .direct_whep_locations()
-            .map(|location| Target::from(location.connection));
-        let native = self.direct_native_targets(identity, desired);
-        for target in whep.chain(native) {
-            let Some(grant) = self.fabric_subscribers.get(identity.publication_id, target) else {
-                continue;
-            };
-            for source in sources {
-                let selected_encoding = (target.receiver.is_some()
-                    && desired.track.described()
-                    && source.capability.emission().selects_dd_encoding())
-                .then_some(source.encoding);
-                // WHEP requests a whole stream, not a decode target. Bind the
-                // base encoding regardless of the order sources become ready.
-                let whole = if target.receiver.is_none() && desired.track.layers().len() > 1 {
-                    desired.track.lowest_quality().is_some_and(|layer| {
-                        layer
-                            .encoding
-                            .matches(source.encoding.primary, source.encoding.rid)
-                            && layer.rid == source.encoding.rid
-                    })
-                } else {
-                    sources.len() == 1
-                };
-                if whole || selected_encoding.is_some() {
-                    stager.operations.push(TrackLifecycleOperation::Install {
-                        grant: grant.clone(),
-                        source: source.capability.clone(),
-                        selected_encoding,
-                    });
-                }
-            }
-        }
-    }
-    fn stage_track_effect(
-        &self,
-        identity: TrackAncestry,
-        location: Option<&BoundParticipantLocation>,
-        registry: &RoomRegistry,
-        stager: &mut TrackLifecycleOutcome,
-        effect: ParticipantEffect,
-    ) {
-        let Some(location) = location.and_then(|location| {
-            BoundParticipantLocation::for_subscriber(
-                registry,
-                Subscriber::Connection(location.connection),
-            )
-            .filter(|current| current.connection == location.connection)
-        }) else {
-            return;
-        };
-        let direct = self.topology.track(identity).is_some_and(|track| {
-            let origin = (!self.ingress.contains_key(&identity))
-                .then(|| registry.get_incarnation(identity.publisher, track.meta().connection_id))
-                .flatten()
-                .map(|meta| BoundParticipantLocation::new(identity.publisher, meta));
-            is_direct_rtp(track, origin, location)
-        });
-        if direct {
-            if location.native_rtc
-                && let ParticipantEffect::TrackCandidateRemoved {
-                    publication_id,
-                    reason,
-                } = effect
-            {
-                stager.participant(
-                    &self.topology,
-                    location,
-                    ParticipantEffect::NativeSourceRemoved {
-                        publication_id,
-                        reason,
-                    },
-                );
-            }
+        {
             return;
         }
-
-        stager.participant(&self.topology, location, effect);
+        stager.operations.push(TrackLifecycleOperation::Install {
+            grant: grant.clone(),
+            source: source.capability.clone(),
+            selected_encoding,
+        });
     }
 
     fn stage_track_removal(
@@ -1603,37 +1101,33 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
         stager: &mut TrackLifecycleOutcome,
     ) {
-        self.stage_fabric_interests(identity, registry, None, stager);
-        let locations = self.locations.remove(&identity).unwrap_or_default();
-        let bindings = self.bindings.remove(&identity).unwrap_or_default();
-        let candidates = self.candidates.remove(&identity).unwrap_or_default();
-
-        let mut bindings = bindings.into_iter().collect::<Vec<_>>();
-        bindings.sort();
-        for participant in bindings {
-            self.stage_track_effect(
-                identity,
-                locations.get(&participant),
-                registry,
-                stager,
-                ParticipantEffect::TrackUnsubscribed {
-                    publication_id: identity.publication_id,
-                },
-            );
-        }
-
-        let mut candidates = candidates.into_iter().collect::<Vec<_>>();
-        candidates.sort();
-        for participant in candidates {
-            let location = locations.get(&participant);
-            if let Some(location) = location
-                && let Some(meta) =
-                    registry.get_incarnation(location.participant, location.connection)
-                && meta.profile == super::controller::SignalingProtocol::Whep
-                && let Some(reference) = super::controller::whep_reference(identity.kind())
-            {
+        let publication_id = identity.publication_id;
+        let change = self
+            .fabric_subscribers
+            .replace(publication_id, &Default::default());
+        stager.operations.extend(
+            change
+                .closed
+                .into_iter()
+                .map(TrackLifecycleOperation::Revoke),
+        );
+        for (connection, reference, _) in self.topology.receivers(identity.room_id, publication_id)
+        {
+            let Some((_, meta)) = registry.get_connection(connection) else {
+                continue;
+            };
+            if meta.native_rtc {
+                stager.participant(
+                    &self.topology,
+                    connection,
+                    ParticipantEffect::NativeSourceRemoved {
+                        publication_id,
+                        reference,
+                    },
+                );
+            } else if meta.profile == SignalingProtocol::Whep {
                 crate::log::subscription_event(
-                    (meta.scope.project, location.connection),
+                    (meta.scope.project, connection),
                     reference,
                     identity.kind(),
                     "subscription_retired",
@@ -1641,28 +1135,17 @@ impl TrackLifecycle {
                     Some("source_ended"),
                 );
             }
-            self.stage_track_effect(
-                identity,
-                location,
-                registry,
-                stager,
-                ParticipantEffect::TrackCandidateRemoved {
-                    publication_id: identity.publication_id,
-                    reason: crate::participant::effect::TrackRemoval::SourceEnded,
-                },
-            );
         }
-
         if !self.ingress.contains_key(&identity)
-            && let Some(origin) =
-                BoundParticipantLocation::in_room(registry, &identity.publisher, identity.room_id)
+            && let Some(track) = self.topology.track(identity)
+            && registry
+                .get_incarnation(identity.publisher, track.meta().connection_id)
+                .is_some()
         {
             stager.participant(
                 &self.topology,
-                origin,
-                ParticipantEffect::TrackUnpublished {
-                    publication_id: identity.publication_id,
-                },
+                track.meta().connection_id,
+                ParticipantEffect::TrackUnpublished { publication_id },
             );
         }
     }
@@ -1674,19 +1157,8 @@ mod tests {
     use crate::SocketId;
     use crate::{
         entity::{RoomId, TrackKind},
-        track::{DataLane, SelectionPolicy, Topic, TrackMeta},
+        track::{DataLane, Topic, TrackMeta},
     };
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum EffectKind {
-        LocalDemand,
-        CandidateAdded,
-        CandidateRemoved,
-        Subscribed,
-        Unsubscribed,
-        Published,
-        Unpublished,
-    }
 
     fn room(seed: u8) -> ProjectRoomKey {
         let name = match seed {
@@ -1749,44 +1221,6 @@ mod tests {
         (TrackLifecycle::new(), registry)
     }
 
-    fn effect_kind(effect: &ParticipantEffect) -> EffectKind {
-        match effect {
-            ParticipantEffect::TrackCandidateAdded { .. } => EffectKind::CandidateAdded,
-            ParticipantEffect::TrackCandidateRemoved { .. }
-            | ParticipantEffect::NativeSourceRemoved { .. } => EffectKind::CandidateRemoved,
-            ParticipantEffect::TrackSubscribed { .. } => EffectKind::Subscribed,
-            ParticipantEffect::TrackUnsubscribed { .. } => EffectKind::Unsubscribed,
-            ParticipantEffect::LocalDemand { .. } => EffectKind::LocalDemand,
-            ParticipantEffect::TrackPublished { .. } => EffectKind::Published,
-            ParticipantEffect::TrackUnpublished { .. } => EffectKind::Unpublished,
-        }
-    }
-
-    fn effect_kinds(outcome: &TrackLifecycleOutcome) -> Vec<EffectKind> {
-        outcome
-            .operations
-            .iter()
-            .filter_map(|operation| match operation {
-                TrackLifecycleOperation::ParticipantEffect { effect, .. } => {
-                    Some(effect_kind(effect))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn grant_changes(outcome: &TrackLifecycleOutcome) -> Vec<&Grant> {
-        outcome
-            .operations
-            .iter()
-            .filter_map(|op| match op {
-                TrackLifecycleOperation::MatchImport(grant)
-                | TrackLifecycleOperation::Revoke(grant) => Some(grant),
-                _ => None,
-            })
-            .collect()
-    }
-
     fn published_track_id(outcome: &TrackLifecycleOutcome) -> Option<PublicationKey> {
         outcome
             .operations
@@ -1798,58 +1232,6 @@ mod tests {
                 } => Some(*publication_id),
                 _ => None,
             })
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "bindings must be candidates")]
-    fn committed_track_rejects_a_binding_without_a_candidate() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        lifecycle
-            .bindings
-            .get_mut(&identity)
-            .unwrap()
-            .insert(Subscriber::Joined(endpoint(2, 1)));
-        lifecycle.assert_committed_track(identity, &registry);
-    }
-
-    fn assert_internal_invariants(lifecycle: &TrackLifecycle, registry: &RoomRegistry) {
-        for (identity, bindings) in &lifecycle.bindings {
-            let candidates = lifecycle
-                .candidates
-                .get(identity)
-                .expect("binding state must have candidate state");
-            assert!(
-                bindings.is_subset(candidates),
-                "bindings must be candidates"
-            );
-        }
-
-        for (identity, candidates) in &lifecycle.candidates {
-            for participant in candidates {
-                let location = BoundParticipantLocation::for_subscriber(registry, *participant)
-                    .expect("retained candidate must remain bound in its admitted room");
-                assert_eq!(
-                    lifecycle.locations[identity][participant].connection,
-                    location.connection
-                );
-            }
-        }
-    }
-
-    fn publish_audio(
-        lifecycle: &mut TrackLifecycle,
-        registry: &RoomRegistry,
-        publisher: u8,
-        room_seed: u8,
-    ) -> (TrackAncestry, TrackLifecycleOutcome) {
-        let track = track(TrackKind::Audio, publisher, room_seed, "audio");
-        let identity = TrackAncestry::from_track(&track);
-        let outcome = lifecycle
-            .publish(track, registry)
-            .expect("publication must be new");
-        (identity, outcome)
     }
 
     #[test]
@@ -1866,122 +1248,6 @@ mod tests {
         let mut lifecycle = TrackLifecycle::new();
         lifecycle.generation = u64::MAX;
         let _ = lifecycle.next_generation();
-    }
-
-    #[test]
-    fn publish_without_subscribers_installs_only_the_origin_view() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0)]);
-        let (identity, outcome) = publish_audio(&mut lifecycle, &registry, 1, 1);
-
-        assert_eq!(effect_kinds(&outcome), vec![EffectKind::Published]);
-        assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(lifecycle.bindings[&identity].is_empty());
-
-        assert_eq!(published_track_id(&outcome), Some(identity.publication_id));
-        assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
-    fn subscription_declared_before_publication_is_applied_on_publish() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
-        let outcomes = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::All,
-            &registry,
-        );
-        assert!(outcomes.is_empty());
-
-        let (identity, outcome) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let changes = grant_changes(&outcome);
-        let [grant] = changes.as_slice() else {
-            panic!("expected one viewer grant")
-        };
-        assert_eq!(grant.publication(), identity.publication_id);
-        assert_eq!(
-            grant.connection(),
-            registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id
-        );
-        assert!(grant.is_live());
-        assert_eq!(
-            effect_kinds(&outcome),
-            vec![
-                EffectKind::CandidateAdded,
-                EffectKind::Subscribed,
-                EffectKind::Published,
-            ]
-        );
-        assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
-        assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
-        assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
-    fn automatic_local_subscription_adds_candidate_before_binding() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-
-        let outcome = lifecycle
-            .subscribe(
-                room(1),
-                participant(2),
-                TrackSelector::audio(),
-                SelectionPolicy::All,
-                &registry,
-            )
-            .pop()
-            .unwrap();
-
-        assert_eq!(
-            effect_kinds(&outcome),
-            vec![EffectKind::CandidateAdded, EffectKind::Subscribed]
-        );
-        assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
-        assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
-        assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
-    fn allocated_local_subscription_stays_candidate_until_activation() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-
-        let subscribe = lifecycle
-            .subscribe(
-                room(1),
-                participant(2),
-                TrackSelector::audio(),
-                SelectionPolicy::Allocated,
-                &registry,
-            )
-            .pop()
-            .unwrap();
-        assert_eq!(effect_kinds(&subscribe), vec![EffectKind::CandidateAdded]);
-        assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
-        assert!(!lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
-
-        let activate = lifecycle.activate(
-            room(1),
-            participant(1),
-            identity.publication_id,
-            endpoint(2, 1),
-            &registry,
-        );
-        assert_eq!(effect_kinds(&activate), vec![EffectKind::Subscribed]);
-        assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
-
-        let deactivate = lifecycle.deactivate(
-            room(1),
-            participant(1),
-            identity.publication_id,
-            endpoint(2, 1),
-            &registry,
-        );
-        assert_eq!(effect_kinds(&deactivate), vec![EffectKind::Unsubscribed]);
-        assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
-        assert!(!lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
-        assert_internal_invariants(&lifecycle, &registry);
     }
 
     #[test]
@@ -2014,52 +1280,6 @@ mod tests {
         assert_eq!(retired.withdraw_import, Some(scope));
         assert!(lifecycle.import_scope(room(1), publication).is_none());
         assert!(retired.operations.is_empty());
-    }
-
-    #[test]
-    fn remote_candidate_has_no_grant_until_activation() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-
-        let outcome = lifecycle
-            .subscribe(
-                room(1),
-                participant(2),
-                TrackSelector::audio(),
-                SelectionPolicy::Allocated,
-                &registry,
-            )
-            .pop()
-            .unwrap();
-
-        assert_eq!(effect_kinds(&outcome), vec![EffectKind::CandidateAdded]);
-        assert!(lifecycle.bindings[&identity].is_empty());
-        assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
-    fn remote_activation_binds_the_exact_candidate() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::Allocated,
-            &registry,
-        );
-
-        let outcome = lifecycle.activate(
-            room(1),
-            participant(1),
-            identity.publication_id,
-            endpoint(2, 1),
-            &registry,
-        );
-
-        assert_eq!(effect_kinds(&outcome), vec![EffectKind::Subscribed]);
-        assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
-        assert_internal_invariants(&lifecycle, &registry);
     }
 
     #[test]
@@ -2142,7 +1362,7 @@ mod tests {
                     project_id: joined_room.project,
                     room_id: Some(joined_room.room),
                     participant_id: participant(2),
-                    expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(100),
+                    expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()+60),
                 },
                 std::time::UNIX_EPOCH,
                 pulsebeam_runtime::time::Instant::now(),
@@ -2211,13 +1431,14 @@ mod tests {
             super::super::topology::OwnedSubscription {
                 subscriber: participant(2),
                 source_room: room(1),
+                lifetime: lifecycle.lifetime(publication),
                 reference: 1,
                 track: publication,
                 enabled: true,
             },
             &registry,
         );
-        assert_eq!(subscribed.len(), 1);
+        let subscribed = subscribed.unwrap();
         let demand = |outcome: &TrackLifecycleOutcome| {
             outcome.operations.iter().find_map(|op| match op {
                 TrackLifecycleOperation::ParticipantEffect {
@@ -2239,7 +1460,7 @@ mod tests {
             })
         };
         let managed = sender_profile == SignalingProtocol::State;
-        assert_eq!(demand(&subscribed[0]), managed.then_some(true));
+        assert_eq!(demand(&subscribed), managed.then_some(true));
         let (_fabric, actor, _service) = crate::fabric::Control::fixture(publication);
         let encoding = RtpSourceEncoding {
             primary: 1_u32.into(),
@@ -2297,9 +1518,8 @@ mod tests {
         assert_eq!(grant.target().receiver, native.then_some(1));
         assert!(grant.is_live());
         assert_eq!(demand(&changes), None);
-        let unsubscribed =
-            lifecycle.unsubscribe_owned(room(1), Subscriber::Connection(receiver), 1, &registry);
-        assert_eq!(demand(&unsubscribed[0]), managed.then_some(false));
+        let unsubscribed = lifecycle.unsubscribe_owned(room(1), receiver, 1, &registry);
+        assert_eq!(demand(&unsubscribed.unwrap()), managed.then_some(false));
         assert!(!grant.is_live());
         if native {
             lifecycle.set_owned_subscription(
@@ -2308,6 +1528,7 @@ mod tests {
                     subscriber: participant(2),
                     source_room: room(1),
                     reference: 2,
+                    lifetime: lifecycle.lifetime(publication),
                     track: publication,
                     enabled: false,
                 },
@@ -2319,7 +1540,7 @@ mod tests {
             assert!(ended.operations.iter().any(|operation| matches!(operation,
                 TrackLifecycleOperation::ParticipantEffect {
                     connection,
-                    effect: ParticipantEffect::NativeSourceRemoved { publication_id, reason: crate::participant::effect::TrackRemoval::SourceEnded },
+                    effect: ParticipantEffect::NativeSourceRemoved { publication_id, reference: 2 },
                     ..
                 } if *connection == receiver && *publication_id == publication
             )));
@@ -2342,20 +1563,6 @@ mod tests {
                 .map(|publisher| publisher.anchor)
         };
         assert!(anchor(&lifecycle).is_none());
-        lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::Allocated,
-            &registry,
-        );
-        lifecycle.activate(
-            room(1),
-            participant(1),
-            identity.publication_id,
-            endpoint(2, 1),
-            &registry,
-        );
         assert!(anchor(&lifecycle).is_none());
         let meta = lifecycle.topology.track(identity).unwrap().meta().clone();
         let (_fabric, actor, _driver) = crate::fabric::Control::fixture(meta.id);
@@ -2403,39 +1610,6 @@ mod tests {
     }
 
     #[test]
-    fn remote_deactivation_retains_the_candidate() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::Allocated,
-            &registry,
-        );
-        let _ = lifecycle.activate(
-            room(1),
-            participant(1),
-            identity.publication_id,
-            endpoint(2, 1),
-            &registry,
-        );
-
-        let outcome = lifecycle.deactivate(
-            room(1),
-            participant(1),
-            identity.publication_id,
-            endpoint(2, 1),
-            &registry,
-        );
-
-        assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
-        assert!(!lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
-        assert_eq!(effect_kinds(&outcome), vec![EffectKind::Unsubscribed]);
-        assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
     fn network_branches_require_a_current_publication_in_the_exact_room() {
         let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let connection = registry
@@ -2472,7 +1646,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_last_remote_candidate_withdraws_its_interest() {
+    fn exact_source_lookup_fences_stale_connections_and_wrong_rooms() {
         let (mut lifecycle, mut registry) = setup(&[(1, 1, 0), (2, 1, 1), (3, 2, 1)]);
         let mut publication = track(TrackKind::Audio, 1, 1, "audio");
         let connection = registry
@@ -2554,36 +1728,21 @@ mod tests {
             subscriber: participant(3),
             reference: 1,
             track: identity.publication_id,
+            lifetime: lifecycle.lifetime(identity.publication_id),
             enabled: true,
         };
         let denied_connection = registry.get_endpoint(endpoint(3, 2)).unwrap().connection_id;
         assert!(
             lifecycle
                 .set_owned_subscription(denied_connection, denied, &registry)
-                .is_empty()
+                .is_none()
         );
         assert!(
             lifecycle
                 .topology
-                .remove_owned(room(2), Subscriber::Connection(denied_connection), 1)
+                .remove_owned(room(2), denied_connection, 1)
                 .is_none()
         );
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::Allocated,
-            &registry,
-        );
-
-        let outcome = lifecycle
-            .unsubscribe(room(1), participant(2), TrackSelector::audio(), &registry)
-            .pop()
-            .unwrap();
-
-        assert_eq!(effect_kinds(&outcome), vec![EffectKind::CandidateRemoved]);
-        assert!(lifecycle.candidates[&identity].is_empty());
-        assert_internal_invariants(&lifecycle, &registry);
         assert!(
             lifecycle
                 .source(
@@ -2678,182 +1837,6 @@ mod tests {
                 )
                 .is_none()
         );
-    }
-
-    #[test]
-    fn unsubscribing_active_remote_binding_orders_effects_before_teardown() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::All,
-            &registry,
-        );
-
-        let outcome = lifecycle
-            .unsubscribe(room(1), participant(2), TrackSelector::audio(), &registry)
-            .pop()
-            .unwrap();
-
-        assert_eq!(
-            effect_kinds(&outcome),
-            vec![EffectKind::Unsubscribed, EffectKind::CandidateRemoved]
-        );
-        assert!(lifecycle.bindings[&identity].is_empty());
-        assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
-    fn colocated_subscribers_withdraw_independently() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1), (3, 1, 1)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::All,
-            &registry,
-        );
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(3),
-            TrackSelector::audio(),
-            SelectionPolicy::All,
-            &registry,
-        );
-        assert_eq!(lifecycle.bindings[&identity].len(), 2);
-
-        let first_remove = lifecycle
-            .unsubscribe(room(1), participant(2), TrackSelector::audio(), &registry)
-            .pop()
-            .unwrap();
-        assert_eq!(
-            effect_kinds(&first_remove),
-            vec![EffectKind::Unsubscribed, EffectKind::CandidateRemoved]
-        );
-        assert_eq!(
-            lifecycle.bindings[&identity],
-            HashSet::from([endpoint(3, 1).into()])
-        );
-
-        let second_remove = lifecycle
-            .unsubscribe(room(1), participant(3), TrackSelector::audio(), &registry)
-            .pop()
-            .unwrap();
-        assert_eq!(
-            effect_kinds(&second_remove),
-            vec![EffectKind::Unsubscribed, EffectKind::CandidateRemoved]
-        );
-        assert!(lifecycle.bindings[&identity].is_empty());
-        assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
-    fn withdrawing_one_viewer_preserves_the_other() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1), (3, 1, 2)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::All,
-            &registry,
-        );
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(3),
-            TrackSelector::audio(),
-            SelectionPolicy::All,
-            &registry,
-        );
-
-        assert_eq!(lifecycle.bindings[&identity].len(), 2);
-
-        let outcome = lifecycle
-            .unsubscribe(room(1), participant(2), TrackSelector::audio(), &registry)
-            .pop()
-            .unwrap();
-
-        assert_eq!(
-            effect_kinds(&outcome),
-            vec![EffectKind::Unsubscribed, EffectKind::CandidateRemoved]
-        );
-        assert_eq!(
-            lifecycle.bindings[&identity],
-            HashSet::from([endpoint(3, 1).into()])
-        );
-        assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
-    fn overlapping_subscriptions_do_not_duplicate_candidate_or_binding_state() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let exact = TrackSelector::track(identity.publication_id);
-
-        let first = lifecycle
-            .subscribe(
-                room(1),
-                participant(2),
-                TrackSelector::audio(),
-                SelectionPolicy::All,
-                &registry,
-            )
-            .pop()
-            .unwrap();
-        assert_eq!(
-            effect_kinds(&first),
-            vec![EffectKind::CandidateAdded, EffectKind::Subscribed]
-        );
-        let connection = registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id;
-        let changes = grant_changes(&first);
-        let [held] = changes.as_slice() else {
-            panic!("one viewer owns the overlapping interests")
-        };
-        assert_eq!(held.publication(), identity.publication_id);
-        assert_eq!(held.connection(), connection);
-        assert!(held.is_live());
-
-        let second = lifecycle
-            .subscribe(
-                room(1),
-                participant(2),
-                exact.clone(),
-                SelectionPolicy::All,
-                &registry,
-            )
-            .pop()
-            .unwrap();
-        assert!(effect_kinds(&second).is_empty());
-        assert!(grant_changes(&second).is_empty());
-        let remove_exact = lifecycle
-            .unsubscribe(room(1), participant(2), exact, &registry)
-            .pop()
-            .unwrap();
-        assert!(effect_kinds(&remove_exact).is_empty());
-        assert!(grant_changes(&remove_exact).is_empty());
-        assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
-        assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
-
-        let remove_last = lifecycle
-            .unsubscribe(room(1), participant(2), TrackSelector::audio(), &registry)
-            .pop()
-            .unwrap();
-        assert!(!held.is_live());
-        let changes = grant_changes(&remove_last);
-        let [grant] = changes.as_slice() else {
-            panic!("expected one Fabric revocation")
-        };
-        assert!(grant.same_grant(held));
-        assert!(!grant.is_live());
-        assert_eq!(
-            effect_kinds(&remove_last),
-            vec![EffectKind::Unsubscribed, EffectKind::CandidateRemoved]
-        );
-        assert_internal_invariants(&lifecycle, &registry);
     }
 
     #[test]
@@ -3193,586 +2176,147 @@ mod tests {
     }
 
     #[test]
-    fn publisher_is_never_its_own_candidate() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-
-        let outcome = lifecycle
-            .subscribe(
-                room(1),
-                participant(1),
-                TrackSelector::audio(),
-                SelectionPolicy::All,
-                &registry,
-            )
-            .pop()
-            .unwrap();
-
-        assert!(effect_kinds(&outcome).is_empty());
-        assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(lifecycle.bindings[&identity].is_empty());
-        assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
-    fn subscriber_registered_in_another_room_is_not_compiled_into_the_track() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 2, 1)]);
-        let connection = registry
-            .get_participant(&participant(1))
-            .unwrap()
-            .connection_id;
-        let mut publication = track(TrackKind::Audio, 1, 1, "audio");
-        publication.meta_mut().connection_id = connection;
-        publication.meta_mut().id = connection.fixture_publication(TrackKind::Audio, "audio");
-        let identity = TrackAncestry::from_track(&publication);
-        lifecycle.publish(publication, &registry).unwrap();
-
-        let outcome = lifecycle
-            .subscribe(
-                room(1),
-                participant(2),
-                TrackSelector::audio(),
-                SelectionPolicy::All,
-                &registry,
-            )
-            .pop()
-            .unwrap();
-
-        assert!(effect_kinds(&outcome).is_empty());
-        assert!(lifecycle.candidates[&identity].is_empty());
-        assert_internal_invariants(&lifecycle, &registry);
-
-        let connection = registry.get_endpoint(endpoint(2, 2)).unwrap().connection_id;
-        let owner = Subscriber::Connection(connection);
-        let owned = || super::super::topology::OwnedSubscription {
-            source_room: room(1),
-            subscriber: participant(2),
-            reference: 1,
-            track: identity.publication_id,
-            enabled: true,
-        };
-        let admitted = lifecycle.set_owned_subscription(connection, owned(), &registry);
-        assert!(!admitted.is_empty());
-        assert_eq!(lifecycle.candidates[&identity], HashSet::from([owner]));
-        assert_eq!(lifecycle.bindings[&identity], HashSet::from([owner]));
-        assert_internal_invariants(&lifecycle, &registry);
-
-        lifecycle.set_owned_subscription(
-            connection,
-            super::super::topology::OwnedSubscription {
-                enabled: false,
-                ..owned()
-            },
-            &registry,
-        );
-        assert_eq!(lifecycle.candidates[&identity], HashSet::from([owner]));
-        assert!(lifecycle.bindings[&identity].is_empty());
-        assert_internal_invariants(&lifecycle, &registry);
-
-        lifecycle.unsubscribe_owned(room(1), owner, 1, &registry);
-        assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(lifecycle.bindings[&identity].is_empty());
-        assert_internal_invariants(&lifecycle, &registry);
-
-        lifecycle.set_owned_subscription(connection, owned(), &registry);
-        assert!(
-            lifecycle
-                .remove_participant(
-                    EndpointKey {
-                        room: room(1),
-                        participant: participant(2),
-                    },
-                    &registry,
-                )
-                .iter()
-                .all(|outcome| effect_kinds(outcome).is_empty())
-        );
-        assert_eq!(lifecycle.bindings[&identity], HashSet::from([owner]));
-        lifecycle.remove_participant(
-            EndpointKey {
-                room: room(2),
-                participant: participant(2),
-            },
-            &registry,
-        );
-        assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(lifecycle.bindings[&identity].is_empty());
-        assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
-    fn unbound_subscriber_is_not_compiled_into_the_track() {
-        let mut registry = RoomRegistry::new();
-        register(&mut registry, 1, room(1), 0);
-        let mut lifecycle = TrackLifecycle::new();
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-
-        let outcome = lifecycle
-            .subscribe(
-                room(1),
-                participant(2),
-                TrackSelector::audio(),
-                SelectionPolicy::All,
-                &registry,
-            )
-            .pop()
-            .unwrap();
-
-        assert!(effect_kinds(&outcome).is_empty());
-        assert!(lifecycle.candidates[&identity].is_empty());
-    }
-
-    #[test]
-    fn unpublish_with_local_binding_removes_effects_before_origin_view() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::All,
-            &registry,
-        );
-
-        let outcome = lifecycle
-            .unpublish(
-                EndpointKey {
-                    room: room(1),
-                    participant: participant(1),
-                },
-                identity.publication_id,
-                &registry,
-            )
-            .unwrap();
-
-        assert_eq!(
-            effect_kinds(&outcome),
-            vec![
-                EffectKind::Unsubscribed,
-                EffectKind::CandidateRemoved,
-                EffectKind::Unpublished
-            ]
-        );
-        assert!(!lifecycle.topology.contains(identity));
-        assert!(!lifecycle.candidates.contains_key(&identity));
-        assert!(!lifecycle.bindings.contains_key(&identity));
-    }
-
-    #[test]
-    fn unpublish_revokes_the_exact_remote_grant() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::All,
-            &registry,
-        );
-
-        let outcome = lifecycle
-            .unpublish(
-                EndpointKey {
-                    room: room(1),
-                    participant: participant(1),
-                },
-                identity.publication_id,
-                &registry,
-            )
-            .unwrap();
-
-        assert_eq!(
-            effect_kinds(&outcome),
-            vec![
-                EffectKind::Unsubscribed,
-                EffectKind::CandidateRemoved,
-                EffectKind::Unpublished,
-            ]
-        );
-        let connection = registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id;
-        let changes = grant_changes(&outcome);
-        let [grant] = changes.as_slice() else {
-            panic!("publication removal must revoke its exact interest")
-        };
-        assert_eq!(grant.publication(), identity.publication_id);
-        assert_eq!(grant.connection(), connection);
-        assert!(!grant.is_live());
-        assert!(!lifecycle.topology.contains(identity));
-    }
-
-    #[test]
-    fn removing_a_subscriber_reconciles_its_tracks() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::All,
-            &registry,
-        );
-
-        let outcomes = lifecycle.remove_participant(
-            EndpointKey {
-                room: room(1),
-                participant: participant(2),
-            },
-            &registry,
-        );
-        assert_eq!(outcomes.len(), 1);
-        assert_eq!(
-            effect_kinds(&outcomes[0]),
-            vec![EffectKind::Unsubscribed, EffectKind::CandidateRemoved]
-        );
-        assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(lifecycle.bindings[&identity].is_empty());
-        assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
-    fn removing_a_publisher_retires_all_of_its_tracks_together() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
-        let audio = publish_audio(&mut lifecycle, &registry, 1, 1).0;
-        let video = track(TrackKind::Video, 1, 1, "video");
-        let video_identity = TrackAncestry::from_track(&video);
-        let _ = lifecycle.publish(video, &registry).unwrap();
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::All,
-            &registry,
-        );
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::video(),
-            SelectionPolicy::All,
-            &registry,
-        );
-
-        let outcomes = lifecycle.remove_participant(
-            EndpointKey {
-                room: room(1),
-                participant: participant(1),
-            },
-            &registry,
-        );
-
-        assert_eq!(
-            outcomes.len(),
-            1,
-            "all retiring tracks share one removal outcome"
-        );
-        assert!(!lifecycle.topology.contains(audio));
-        assert!(!lifecycle.topology.contains(video_identity));
-        assert!(lifecycle.candidates.is_empty());
-        assert!(lifecycle.bindings.is_empty());
-    }
-
-    #[test]
-    fn removing_unrelated_participant_emits_no_changes() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
-        let _ = publish_audio(&mut lifecycle, &registry, 1, 1);
-
-        let outcomes = lifecycle.remove_participant(
-            EndpointKey {
-                room: room(1),
-                participant: participant(2),
-            },
-            &registry,
-        );
-        assert!(outcomes.is_empty());
-        assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
-    fn subscriber_removed_from_registry_before_lifecycle_cleanup_does_not_leave_state() {
-        let (mut lifecycle, mut registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::All,
-            &registry,
-        );
-        registry.remove_participant(&participant(2));
-
-        let outcomes = lifecycle.remove_participant(
-            EndpointKey {
-                room: room(1),
-                participant: participant(2),
-            },
-            &registry,
-        );
-        assert_eq!(outcomes.len(), 1);
-        assert!(effect_kinds(&outcomes[0]).is_empty());
-        assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(lifecycle.bindings[&identity].is_empty());
-        assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
-    fn subscription_reconciles_only_matching_tracks() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
-        let _ = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let video = track(TrackKind::Video, 1, 1, "video");
-        let _ = lifecycle.publish(video, &registry).unwrap();
-
-        let outcomes = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::All,
-            &registry,
-        );
-
-        assert_eq!(outcomes.len(), 1);
-    }
-
-    #[test]
-    fn repeated_activation_and_deactivation_are_idempotent_at_the_lifecycle_boundary() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::Allocated,
-            &registry,
-        );
-
-        let first_activate = lifecycle.activate(
-            room(1),
-            participant(1),
-            identity.publication_id,
-            endpoint(2, 1),
-            &registry,
-        );
-        assert_eq!(effect_kinds(&first_activate), vec![EffectKind::Subscribed]);
-
-        let second_activate = lifecycle.activate(
-            room(1),
-            participant(1),
-            identity.publication_id,
-            endpoint(2, 1),
-            &registry,
-        );
-        assert!(effect_kinds(&second_activate).is_empty());
-
-        let first_deactivate = lifecycle.deactivate(
-            room(1),
-            participant(1),
-            identity.publication_id,
-            endpoint(2, 1),
-            &registry,
-        );
-        assert_eq!(
-            effect_kinds(&first_deactivate),
-            vec![EffectKind::Unsubscribed]
-        );
-
-        let second_deactivate = lifecycle.deactivate(
-            room(1),
-            participant(1),
-            identity.publication_id,
-            endpoint(2, 1),
-            &registry,
-        );
-        assert!(effect_kinds(&second_deactivate).is_empty());
-        assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
-    fn unsubscribing_a_missing_selector_is_a_true_noop() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0)]);
-        let _ = publish_audio(&mut lifecycle, &registry, 1, 1);
-
-        let outcomes =
-            lifecycle.unsubscribe(room(1), participant(2), TrackSelector::audio(), &registry);
-
-        assert!(outcomes.is_empty());
-        assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
-    fn one_reconciliation_orders_multiple_participant_transitions_by_participant_identity() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0), (3, 1, 0)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-
-        // Add in reverse order so the assertion actually checks compilation order,
-        // not insertion order in the topology.
-        let _ = lifecycle.topology.subscribe(
-            room(1),
-            participant(3),
-            TrackSelector::audio(),
-            SelectionPolicy::All,
-        );
-        let _ = lifecycle.topology.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::All,
-        );
-
-        let outcome = lifecycle.reconcile(identity, &registry);
-        let targets = outcome
-            .operations
-            .iter()
-            .filter_map(|operation| match operation {
-                TrackLifecycleOperation::ParticipantEffect {
-                    participant,
-                    effect: ParticipantEffect::TrackCandidateAdded { .. },
-                    ..
-                } => Some(*participant),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-
-        assert_eq!(targets, vec![participant(2), participant(3)]);
-        assert_internal_invariants(&lifecycle, &registry);
-    }
-
-    #[test]
-    fn deterministic_multi_socket_state_machine_matches_a_simple_reference_model() {
-        let (mut lifecycle, registry) =
-            setup(&[(1, 1, 0), (2, 1, 1), (3, 1, 1), (4, 1, 2), (5, 1, 2)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        for subscriber in 2_u8..=5 {
-            let _ = lifecycle.subscribe(
-                room(1),
-                participant(subscriber),
-                TrackSelector::audio(),
-                SelectionPolicy::Allocated,
-                &registry,
-            );
-        }
-
-        let mut active = HashSet::<ParticipantId>::new();
-        let mut state = 0x9e37_79b9_u32;
-
-        for _ in 0..2_000 {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let seed = 2 + ((state >> 8) % 4) as u8;
-            let should_activate = state & 1 == 0;
-            let subscriber = participant(seed);
-
-            if should_activate {
-                let _ = lifecycle.activate(
-                    room(1),
-                    participant(1),
-                    identity.publication_id,
-                    EndpointKey {
-                        room: room(1),
-                        participant: subscriber,
-                    },
-                    &registry,
-                );
-                active.insert(subscriber);
-            } else {
-                let _ = lifecycle.deactivate(
-                    room(1),
-                    participant(1),
-                    identity.publication_id,
-                    EndpointKey {
-                        room: room(1),
-                        participant: subscriber,
-                    },
-                    &registry,
-                );
-                active.remove(&subscriber);
+    fn exact_grants_follow_independent_references_across_placement_and_cleanup() {
+        for socket in [0, 1] {
+            let (mut lifecycle, mut registry) = setup(&[(1, 1, 0), (2, 1, socket), (3, 1, 1)]);
+            let connection = |seed| {
+                registry
+                    .get_endpoint(endpoint(seed, 1))
+                    .unwrap()
+                    .connection_id
+            };
+            let publisher = connection(1);
+            let receivers = [connection(2), connection(3)];
+            for id in [publisher, receivers[0], receivers[1]] {
+                registry.mark_native_rtc(id);
             }
-
-            assert_eq!(
-                lifecycle.bindings[&identity],
-                active
-                    .iter()
-                    .map(|participant| Subscriber::Joined(EndpointKey {
-                        room: room(1),
-                        participant: *participant,
-                    }))
-                    .collect::<HashSet<_>>()
+            let mut source = track(TrackKind::Audio, 1, 1, "audio");
+            source.meta_mut().connection_id = publisher;
+            let publication = source.id();
+            let initial = lifecycle.publish(source, &registry).unwrap();
+            assert_eq!(published_track_id(&initial), Some(publication));
+            let lifetime = lifecycle.lifetime(publication);
+            let request =
+                |subscriber, reference, enabled| super::super::topology::OwnedSubscription {
+                    source_room: room(1),
+                    subscriber: participant(subscriber),
+                    reference,
+                    track: publication,
+                    lifetime,
+                    enabled,
+                };
+            assert!(
+                lifecycle
+                    .set_owned_subscription(publisher, request(1, 1, true), &registry)
+                    .is_none()
             );
-            assert_internal_invariants(&lifecycle, &registry);
-        }
-    }
-
-    #[test]
-    fn long_activation_churn_preserves_the_publication_lifetime() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let _ = lifecycle.subscribe(
-            room(1),
-            participant(2),
-            TrackSelector::audio(),
-            SelectionPolicy::Allocated,
-            &registry,
-        );
-        let lifetime = lifecycle.topology.lifetime(identity.publication_id);
-
-        for _ in 0..1_000 {
-            let activate = lifecycle.activate(
-                room(1),
-                participant(1),
-                identity.publication_id,
-                endpoint(2, 1),
-                &registry,
+            assert!(
+                lifecycle
+                    .set_owned_subscription(receivers[0], request(3, 1, true), &registry)
+                    .is_none()
             );
-            assert_eq!(effect_kinds(&activate), vec![EffectKind::Subscribed]);
-            assert_eq!(
-                lifecycle.topology.lifetime(identity.publication_id),
-                lifetime
-            );
-            assert_internal_invariants(&lifecycle, &registry);
-
-            let deactivate = lifecycle.deactivate(
-                room(1),
-                participant(1),
-                identity.publication_id,
-                endpoint(2, 1),
-                &registry,
-            );
-            assert_eq!(effect_kinds(&deactivate), vec![EffectKind::Unsubscribed]);
-            assert_eq!(
-                lifecycle.topology.lifetime(identity.publication_id),
-                lifetime
-            );
-            assert_internal_invariants(&lifecycle, &registry);
-        }
-    }
-
-    #[test]
-    fn every_candidate_effect_carries_the_stable_track_id() {
-        let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
-        let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
-
-        let outcome = lifecycle
-            .subscribe(
-                room(1),
-                participant(2),
-                TrackSelector::audio(),
-                SelectionPolicy::Allocated,
-                &registry,
-            )
-            .pop()
-            .unwrap();
-        let effect_track_id = outcome
-            .operations
-            .iter()
-            .find_map(|operation| match operation {
-                TrackLifecycleOperation::ParticipantEffect {
+            let mut expected = std::collections::BTreeSet::new();
+            for step in 0..1024 {
+                let index = step % 2;
+                let connection = receivers[index];
+                let reference = 1 + ((step / 2) % 4) as u64;
+                let target = Target {
                     connection,
-                    effect: ParticipantEffect::TrackCandidateAdded { track },
-                    ..
-                } if *connection
-                    == registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id =>
-                {
-                    Some(track.id())
+                    receiver: Some(reference),
+                };
+                let previous = lifecycle.fabric_subscribers.get(publication, target);
+                let enabled = step % 5 < 3;
+                if enabled {
+                    expected.insert(target);
+                } else {
+                    expected.remove(&target);
                 }
-                _ => None,
-            });
-
-        assert_eq!(effect_track_id, Some(identity.publication_id));
+                if step % 5 == 4 {
+                    lifecycle.unsubscribe_owned(room(1), connection, reference, &registry);
+                } else {
+                    lifecycle.set_owned_subscription(
+                        connection,
+                        request(if index == 0 { 2 } else { 3 }, reference, enabled),
+                        &registry,
+                    );
+                }
+                if let Some(grant) = previous {
+                    assert_eq!(lifecycle.is_current_fabric_grant(&grant), enabled);
+                }
+                assert_eq!(
+                    lifecycle
+                        .viewers(publication)
+                        .map(Grant::target)
+                        .collect::<std::collections::BTreeSet<_>>(),
+                    expected
+                );
+                assert_eq!(lifecycle.lifetime(publication), lifetime);
+            }
+            let grants = lifecycle.viewers(publication).cloned().collect::<Vec<_>>();
+            registry.remove_participant(&participant(2)).unwrap();
+            lifecycle.remove_connection(Some(endpoint(2, 1)), receivers[0], &registry);
+            for grant in &grants {
+                assert_eq!(grant.is_live(), grant.connection() == receivers[1]);
+            }
+            lifecycle
+                .set_owned_subscription(receivers[1], request(3, 98, false), &registry)
+                .unwrap();
+            let end = lifecycle
+                .unpublish(endpoint(1, 1), publication, &registry)
+                .unwrap();
+            let mut revoked = std::collections::BTreeSet::new();
+            let mut ended = std::collections::BTreeSet::new();
+            for operation in end.operations {
+                match operation {
+                    TrackLifecycleOperation::Revoke(grant) => {
+                        assert_eq!(grant.publication(), publication);
+                        assert_eq!(grant.connection(), receivers[1]);
+                        assert!(!grant.is_live());
+                        assert!(revoked.insert(grant.target()));
+                    }
+                    TrackLifecycleOperation::ParticipantEffect {
+                        connection,
+                        lifetime: held,
+                        effect:
+                            ParticipantEffect::NativeSourceRemoved {
+                                reference,
+                                publication_id,
+                            },
+                    } => {
+                        assert_eq!(
+                            (connection, held, publication_id),
+                            (receivers[1], lifetime, publication)
+                        );
+                        assert!(ended.insert(reference));
+                    }
+                    TrackLifecycleOperation::ParticipantEffect {
+                        effect: ParticipantEffect::TrackUnpublished { .. },
+                        ..
+                    } => {}
+                    _ => panic!("source end may only revoke or retire"),
+                }
+            }
+            expected.retain(|target| target.connection == receivers[1]);
+            assert!(!expected.is_empty());
+            assert_eq!(revoked, expected);
+            assert!(ended.contains(&98));
+            assert!(
+                revoked
+                    .iter()
+                    .all(|target| ended.contains(&target.receiver.unwrap()))
+            );
+            assert!(grants.iter().all(|grant| !grant.is_live()));
+            assert!(!lifecycle.has_local_subscriber(room(1)));
+            let stale = lifecycle
+                .set_owned_subscription(receivers[1], request(3, 99, true), &registry)
+                .unwrap();
+            assert!(
+                matches!(stale.operations.as_slice(), [TrackLifecycleOperation::ParticipantEffect {
+                connection, lifetime:held, effect:ParticipantEffect::NativeSourceRemoved{reference:99,publication_id}
+            }] if *connection == receivers[1] && *held==lifetime && *publication_id==publication)
+            );
+            assert!(!lifecycle.has_local_subscriber(room(1)));
+            assert!(lifecycle.source_exact(room(1), publication).is_none());
+        }
     }
 }

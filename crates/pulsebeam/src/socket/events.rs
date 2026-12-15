@@ -6,7 +6,6 @@ use std::{
 
 use crate::SocketId;
 use crate::entity::{ConnectionId, ParticipantId};
-use crate::participant::event::ParticipantSink;
 use crate::track::{Track, TrackMeta};
 
 pub(crate) const ENDPOINT_EVENT_CAPACITY: usize = 65_536;
@@ -28,14 +27,6 @@ pub(crate) enum EndpointEvent {
     ParticipantClosed {
         participant: ParticipantId,
     },
-    TrackSubscribed {
-        subscriber: ParticipantId,
-        track: crate::track::TrackMeta,
-    },
-    TrackUnsubscribed {
-        subscriber: ParticipantId,
-        track: crate::track::TrackMeta,
-    },
     OwnedSubscriptionSet {
         request: crate::control::topology::OwnedSubscription,
     },
@@ -43,13 +34,6 @@ pub(crate) enum EndpointEvent {
         source_room: crate::entity::ProjectRoomKey,
         subscriber: ParticipantId,
         reference: u64,
-    },
-    #[cfg(test)]
-    TrackSubscriptionAdded {
-        room_id: crate::entity::ProjectRoomKey,
-        subscriber: ParticipantId,
-        selector: crate::track::TrackSelector,
-        selection: crate::track::SelectionPolicy,
     },
     TrackPublished(Track),
     TrackUnpublished(crate::track::TrackMeta),
@@ -118,7 +102,7 @@ pub(crate) struct PipelineSinkRef<'a> {
 }
 
 impl<'a> PipelineSinkRef<'a> {
-    pub(super) fn new(
+    pub(crate) fn new(
         events: &'a mut VecDeque<EndpointEvent>,
         owner: &crate::participant::Connection,
     ) -> Self {
@@ -128,11 +112,9 @@ impl<'a> PipelineSinkRef<'a> {
             events,
         }
     }
-}
 
-impl<'a> ParticipantSink for PipelineSinkRef<'a> {
     #[inline]
-    fn connected(
+    pub(crate) fn connected(
         &mut self,
         source: std::net::SocketAddr,
         destination: std::net::SocketAddr,
@@ -149,48 +131,33 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
     }
 
     #[inline]
-    fn activate_track(&mut self, track: TrackMeta) {
-        self.events.push_back(EndpointEvent::TrackSubscribed {
-            subscriber: self.id,
-            track,
-        });
-    }
-
-    #[inline]
-    fn deactivate_track(&mut self, track: TrackMeta) {
-        self.events.push_back(EndpointEvent::TrackUnsubscribed {
-            subscriber: self.id,
-            track,
-        });
-    }
-
-    #[inline]
-    fn publish_track(&mut self, track: Track) {
+    pub(crate) fn publish_track(&mut self, track: Track) {
         debug_assert_eq!(track.meta().origin, self.id);
         debug_assert_eq!(track.meta().connection_id, self.connection_id);
         self.events.push_back(EndpointEvent::TrackPublished(track));
     }
 
     #[inline]
-    fn unpublish_track(&mut self, meta: TrackMeta) {
+    pub(crate) fn unpublish_track(&mut self, meta: TrackMeta) {
         debug_assert_eq!(meta.origin, self.id);
         debug_assert_eq!(meta.connection_id, self.connection_id);
         self.events.push_back(EndpointEvent::TrackUnpublished(meta));
     }
 
     #[inline]
-    fn unpublish_owned_track(&mut self, meta: TrackMeta, reference: u64) {
+    pub(crate) fn unpublish_owned_track(&mut self, meta: TrackMeta, reference: u64) {
         debug_assert_eq!(meta.origin, self.id);
         debug_assert_eq!(meta.connection_id, self.connection_id);
         self.events
             .push_back(EndpointEvent::OwnedTrackUnpublished { meta, reference });
     }
 
-    fn set_owned_subscription(
+    pub(crate) fn set_owned_subscription(
         &mut self,
         reference: u64,
         source_room: crate::entity::ProjectRoomKey,
         track: crate::entity::PublicationKey,
+        lifetime: crate::keys::PublicationLifetime,
         enabled: bool,
     ) {
         self.events.push_back(EndpointEvent::OwnedSubscriptionSet {
@@ -199,12 +166,17 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
                 subscriber: self.id,
                 reference,
                 track,
+                lifetime,
                 enabled,
             },
         });
     }
 
-    fn unsubscribe_owned(&mut self, reference: u64, source_room: crate::entity::ProjectRoomKey) {
+    pub(crate) fn unsubscribe_owned(
+        &mut self,
+        reference: u64,
+        source_room: crate::entity::ProjectRoomKey,
+    ) {
         self.events
             .push_back(EndpointEvent::OwnedSubscriptionRemoved {
                 source_room,
@@ -214,13 +186,13 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
     }
 
     #[inline]
-    fn exit(&mut self) {
+    pub(crate) fn exit(&mut self) {
         self.events.push_back(EndpointEvent::ParticipantClosed {
             participant: self.id,
         });
     }
 
-    fn source_ready(
+    pub(crate) fn source_ready(
         &mut self,
         meta: TrackMeta,
         encoding: crate::fabric::RtpSourceEncoding,
@@ -235,6 +207,73 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
     }
 }
 
+#[cfg(test)]
+impl PipelineSinkRef<'_> {
+    pub(crate) fn published(&self) -> Vec<crate::entity::PublicationKey> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                EndpointEvent::TrackPublished(track) => Some(track.id()),
+                _ => None,
+            })
+            .collect()
+    }
+    pub(crate) fn unpublished(&self) -> Vec<crate::entity::PublicationKey> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                EndpointEvent::TrackUnpublished(meta)
+                | EndpointEvent::OwnedTrackUnpublished { meta, .. } => Some(meta.id),
+                _ => None,
+            })
+            .collect()
+    }
+    pub(crate) fn owned_subscriptions(&self) -> Vec<(u64, crate::entity::PublicationKey, bool)> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                EndpointEvent::OwnedSubscriptionSet { request } => {
+                    Some((request.reference, request.track, request.enabled))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    pub(crate) fn owned_unsubscribes(&self) -> Vec<u64> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                EndpointEvent::OwnedSubscriptionRemoved { reference, .. } => Some(*reference),
+                _ => None,
+            })
+            .collect()
+    }
+    pub(crate) fn authenticated(
+        &self,
+    ) -> Vec<(std::net::SocketAddr, std::net::SocketAddr, SocketId)> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                EndpointEvent::TransportAuthenticated {
+                    flow,
+                    source_socket,
+                } => Some((flow.source, flow.destination, *source_socket)),
+                _ => None,
+            })
+            .collect()
+    }
+    pub(crate) fn exit_count(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|event| matches!(event, EndpointEvent::ParticipantClosed { .. }))
+            .count()
+    }
+    pub(crate) fn has_sources(&self) -> bool {
+        self.events
+            .iter()
+            .any(|event| matches!(event, EndpointEvent::LocalFabricRtpSourceReady { .. }))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +303,7 @@ mod tests {
             1,
             crate::entity::ProjectRoomKey::fixture(crate::entity::RoomId::new("room").unwrap()),
             publication,
+            crate::keys::PublicationLifetime(1),
             true,
         );
         sink.exit();

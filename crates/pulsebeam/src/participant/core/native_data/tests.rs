@@ -1,6 +1,6 @@
 use super::*;
 use crate::media::ChannelId;
-use crate::participant::event::test_utils::MockParticipantSink;
+
 use pulsebeam_proto::state::{control_result::Outcome, datagram, resource_spec};
 pub(in crate::participant::core) const fn resource(index: u64) -> u64 {
     datagram::WEB_RESOURCE_KEY_BIT + index
@@ -43,7 +43,7 @@ impl NativeParticipant {
         }
     }
 
-    fn pump(&mut self, sink: &mut impl ParticipantSink) {
+    pub(in crate::participant::core) fn pump(&mut self, sink: &mut PipelineSinkRef<'_>) {
         for _ in 0..32 {
             self.service_control();
             if self.endpoint.disconnect_reason.is_some() {
@@ -60,17 +60,6 @@ impl NativeParticipant {
             }
             self.endpoint
                 .begin_native_control_turn(Instant::now(), sink);
-            for (handle, track) in self.sources.values() {
-                if self.endpoint.native_receivers.contains_source(track.id())
-                    && self
-                        .endpoint
-                        .downstream
-                        .candidate_binding(track.id())
-                        .is_none()
-                {
-                    self.endpoint.add_track_candidate(*handle, track.clone());
-                }
-            }
         }
         panic!("bounded controller/endpoint fixture did not quiesce");
     }
@@ -131,7 +120,7 @@ impl NativeParticipant {
         index: u64,
         revision: u64,
         spec: Option<wire::ResourceSpec>,
-        sink: &mut impl ParticipantSink,
+        sink: &mut PipelineSinkRef<'_>,
     ) {
         self.submit_resolved(index, revision, spec).unwrap();
         self.pump(sink);
@@ -190,39 +179,15 @@ impl NativeParticipant {
         );
     }
 
-    pub(in crate::participant::core) fn add_track_candidate(
-        &mut self,
-        handle: PublicationLifetime,
-        track: Track,
-    ) {
+    pub(in crate::participant::core) fn expose(&mut self, track: Track) {
         self.sources
-            .insert(*track.id().as_bytes(), (handle, track.clone()));
-        self.endpoint.add_track_candidate(handle, track);
-    }
-
-    pub(in crate::participant::core) fn remove_track_candidate(
-        &mut self,
-        handle: PublicationLifetime,
-        track: PublicationKey,
-    ) {
-        self.sources.remove(track.as_bytes());
-        self.endpoint.remove_track_candidate(handle, track);
-    }
-
-    pub(in crate::participant::core) fn advance_native_source(
-        &mut self,
-        sink: &mut impl ParticipantSink,
-    ) -> bool {
-        self.pump(sink);
-        let progressed = self.endpoint.advance_native_source();
-        self.service_control();
-        progressed
+            .insert(*track.id().as_bytes(), (PublicationLifetime(1), track));
     }
 
     pub(in crate::participant::core) fn execute_native_command(
         &mut self,
         command: ExecutionCommand,
-        sink: &mut impl ParticipantSink,
+        sink: &mut PipelineSinkRef<'_>,
     ) {
         self.signaling.command(command);
         self.pump(sink);
@@ -231,7 +196,7 @@ impl NativeParticipant {
     pub(in crate::participant::core) fn retire_native_resource(
         &mut self,
         reference: u64,
-        sink: &mut impl ParticipantSink,
+        sink: &mut PipelineSinkRef<'_>,
     ) {
         let command = self.signaling.retirement_command(reference).unwrap();
         self.execute_native_command(command, sink);
@@ -282,13 +247,15 @@ pub(in crate::participant::core) fn participant_with_capabilities(
         signaling,
         sources: BTreeMap::new(),
     };
+    let mut reports = Default::default();
+    let mut sink = PipelineSinkRef::new(&mut reports, &participant);
     participant.handle_event(
         Instant::now(),
         Event::DataChannel(DataChannelEvent::Opened {
             channel: channel.id.unwrap(),
             config: channel,
         }),
-        &mut MockParticipantSink::new(),
+        &mut sink,
     );
     participant.service_control();
     participant
@@ -377,7 +344,8 @@ fn retain_publication(
 #[test]
 fn sctp_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation() {
     let mut participant = participant();
-    let mut sink = MockParticipantSink::new();
+    let mut reports = std::collections::VecDeque::new();
+    let mut sink = PipelineSinkRef::new(&mut reports, &participant);
     let mut spec = declaration();
     let Some(resource_spec::Declaration::Publication(publication)) = &mut spec.declaration else {
         panic!("publication")
@@ -416,15 +384,16 @@ fn sctp_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation() {
         .unwrap(),
         &mut sink,
     );
-    assert!(sink.fabric_publications.is_empty());
-    assert!(sink.publish_track_calls.is_empty());
+    assert!(!sink.has_sources());
+    assert!(sink.published().is_empty());
     assert!(participant.result(1).is_none());
 }
 
 #[test]
 fn reserved_channel_uses_control_contract_without_label_grammar() {
     let mut participant = participant();
-    let mut sink = MockParticipantSink::new();
+    let mut reports = std::collections::VecDeque::new();
+    let mut sink = PipelineSinkRef::new(&mut reports, &participant);
     let mut config = crate::participant::signaling::web_resource_config().unwrap();
     let channel = config.id.unwrap();
     config.label = "opaque control channel".into();
@@ -456,7 +425,8 @@ fn reserved_channel_uses_control_contract_without_label_grammar() {
 #[test]
 fn declaration_without_a_usable_binding_is_not_invented_execution() {
     let mut participant = participant();
-    let mut sink = MockParticipantSink::new();
+    let mut reports = std::collections::VecDeque::new();
+    let mut sink = PipelineSinkRef::new(&mut reports, &participant);
     let mut spec = declaration();
     let Some(resource_spec::Declaration::Publication(publication)) = spec.declaration.as_mut()
     else {
@@ -473,7 +443,7 @@ fn declaration_without_a_usable_binding_is_not_invented_execution() {
     assert!(participant.native_data.publications.is_empty());
     assert!(participant.native_data.channels.is_empty());
     assert!(participant.native_data.deadlines.is_empty());
-    assert!(sink.publish_track_calls.is_empty());
+    assert!(sink.published().is_empty());
     participant.rejected(1, 1, wire::FailureCode::InvalidConfiguration);
 }
 
@@ -509,7 +479,8 @@ fn terminal_handoff_fences_prefetched_and_in_flight_work_without_blocking_output
             .unwrap()
             .unwrap();
         participant.signaling.command(remaining);
-        let mut sink = MockParticipantSink::new();
+        let mut reports = std::collections::VecDeque::new();
+        let mut sink = PipelineSinkRef::new(&mut reports, &participant);
         assert!(participant.native_scope_authorized(work.scope(), unix_now()));
         let retained = if in_flight {
             assert!(participant.admit_native_preparation(work));
@@ -573,7 +544,7 @@ fn terminal_handoff_fences_prefetched_and_in_flight_work_without_blocking_output
         assert!(participant.native_data.channels.is_empty());
         assert!(participant.native_data.deadline().is_none());
         assert!(participant.native_receivers.deadline().is_none());
-        assert!(sink.publish_track_calls.is_empty());
+        assert!(sink.published().is_empty());
         assert!(participant.disconnect_reason.is_none());
         let terminal = participant
             .native_handoff
@@ -657,7 +628,8 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
         .unwrap()
         .unwrap();
     let (channel, installation) = retain_publication(&mut participant, work, None);
-    let mut sink = MockParticipantSink::new();
+    let mut reports = std::collections::VecDeque::new();
+    let mut sink = PipelineSinkRef::new(&mut reports, &participant);
     participant.execute_native_command(in_flight_duplicate, &mut sink);
     assert!(participant.native_execution.contains(work.scope()));
     assert!(
@@ -754,7 +726,7 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
         assert!(participant.native_data.channels.is_empty());
         assert!(participant.result(1).is_none());
     }
-    assert_eq!(sink.unpublish_track_calls, vec![id]);
+    assert_eq!(sink.unpublished(), vec![id]);
     // A replacement SID owner can exist after reset while the old graph receipt is pending.
     participant.native_data.channels.insert(channel, 5);
     participant.complete_native_data_cutoff(resource(1), true);

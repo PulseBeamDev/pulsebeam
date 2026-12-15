@@ -3,7 +3,6 @@ mod core;
 mod direct_rtp;
 pub(crate) mod downstream;
 pub mod effect;
-pub(crate) mod event;
 pub(crate) mod intent;
 pub(crate) mod policy;
 pub(crate) mod signaling;

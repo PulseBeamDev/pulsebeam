@@ -769,12 +769,14 @@ impl ControllerActor {
                     unix_now,
                     |source_room, track| {
                         let source_room = self.source_room(connection, source_room)?;
-                        self.lifecycle.source_for_connection(
-                            source_room,
-                            connection,
-                            track,
-                            &self.core.registry,
-                        )
+                        self.lifecycle
+                            .source_for_connection(
+                                source_room,
+                                connection,
+                                track,
+                                &self.core.registry,
+                            )
+                            .map(|source| (source, self.lifecycle.lifetime(track)))
                     },
                     |address| {
                         use std::task::Poll;

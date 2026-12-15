@@ -5,7 +5,6 @@ use crate::control::native::track_descriptor;
 use crate::participant::core::native_data::tests::{
     NativeParticipant, participant_with_capabilities, resource,
 };
-use crate::participant::event::test_utils::MockParticipantSink;
 
 fn keyframe(ssrc: u32, first: u16, now: Instant) -> impl Iterator<Item = pulsebeam_rtc::RtpPacket> {
     use crate::rtp::h264::test_utils::{idr_fu_a, stap_a};
@@ -181,7 +180,8 @@ fn video_spec(
 #[test]
 fn whole_opus_ingress_uses_the_committed_owner_and_lifetime_before_first_packet() {
     let mut participant = participant_with_capabilities(capabilities());
-    let mut sink = MockParticipantSink::new();
+    let mut reports = std::collections::VecDeque::new();
+    let mut sink = PipelineSinkRef::new(&mut reports, &participant);
     let mut declaration = spec(true);
     let Some(resource_spec::Declaration::Publication(publication)) =
         declaration.declaration.as_mut()
@@ -205,7 +205,7 @@ fn whole_opus_ingress_uses_the_committed_owner_and_lifetime_before_first_packet(
                 .into(),
         });
     participant.change(1, 1, Some(declaration), &mut sink);
-    let published = sink.publish_track_calls[0];
+    let published = sink.published()[0];
     let lifetime = PublicationLifetime(1);
     let stale = PublicationLifetime(2);
     assert!(
@@ -241,7 +241,8 @@ fn whole_opus_ingress_uses_the_committed_owner_and_lifetime_before_first_packet(
 #[test]
 fn dd_fabric_preparation_uses_the_exact_committed_encoding() {
     let mut participant = participant_with_capabilities(capabilities());
-    let mut sink = MockParticipantSink::new();
+    let mut reports = std::collections::VecDeque::new();
+    let mut sink = PipelineSinkRef::new(&mut reports, &participant);
     participant.change(
         1,
         1,
@@ -253,7 +254,7 @@ fn dd_fabric_preparation_uses_the_exact_committed_encoding() {
         )),
         &mut sink,
     );
-    let published = sink.publish_track_calls[0];
+    let published = sink.published()[0];
     let lifetime = PublicationLifetime(1);
     let stale = PublicationLifetime(2);
     assert!(
@@ -296,7 +297,8 @@ fn dd_fabric_preparation_uses_the_exact_committed_encoding() {
 fn unsupported_congestion_control_rejects_before_source_installation() {
     for (feedback, extension) in [(false, true), (true, false), (false, false)] {
         let mut participant = participant_with_capabilities(capabilities());
-        let mut sink = MockParticipantSink::new();
+        let mut reports = std::collections::VecDeque::new();
+        let mut sink = PipelineSinkRef::new(&mut reports, &participant);
         let mut unsupported = spec(true);
         let Some(resource_spec::Declaration::Publication(publication)) =
             unsupported.declaration.as_mut()
@@ -324,14 +326,14 @@ fn unsupported_congestion_control_rejects_before_source_installation() {
         participant.change(1, 1, Some(unsupported), &mut sink);
         participant.gone(1, wire::FailureCode::Unsupported);
         assert!(participant.native_rtp.publications.is_empty());
-        assert!(sink.publish_track_calls.is_empty());
+        assert!(sink.published().is_empty());
         assert!(participant.native_rtp.ssrcs.is_empty());
         assert!(participant.native_rtp.mids.is_empty());
         assert!(participant.disconnect_reason.is_none());
 
         participant.change(2, 2, Some(spec(true)), &mut sink);
         participant.live(2, 2);
-        assert_eq!(sink.publish_track_calls.len(), 1);
+        assert_eq!(sink.published().len(), 1);
     }
 }
 
@@ -358,7 +360,8 @@ fn invalid_logical_name_does_not_admit_an_rtp_publication() {
 #[test]
 fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire() {
     let mut participant = participant_with_capabilities(capabilities());
-    let mut sink = MockParticipantSink::new();
+    let mut reports = std::collections::VecDeque::new();
+    let mut sink = PipelineSinkRef::new(&mut reports, &participant);
     participant.change(1, 1, Some(spec(true)), &mut sink);
     assert!(participant.disconnect_reason.is_none());
     let live = participant.live(1, 1);
@@ -390,7 +393,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     assert!(source.binding.description().encodings[0].active);
     receiver::check(&source.track);
     receiver::check_prebound(&source.track);
-    assert_eq!(sink.publish_track_calls, vec![id]);
+    assert_eq!(sink.published(), vec![id]);
     assert_eq!(participant.upstream.mid_for_track_id(id), None);
     assert!(participant.native_rtp.owns_encoding(0));
     let source_lifetime = PublicationLifetime(1);
@@ -449,7 +452,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
             .encodings[0]
             .active
     );
-    assert_eq!(sink.publish_track_calls, vec![id]);
+    assert_eq!(sink.published(), vec![id]);
 
     let mut incompatible = spec(true);
     let Some(resource_spec::Declaration::Publication(publication)) =
@@ -499,9 +502,9 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
             && participant.native_rtp.active.is_empty()
     );
     assert_eq!(participant.native_rtp.source_lifetime(id), None);
-    assert_eq!(sink.unpublish_track_calls, vec![id]);
+    assert_eq!(sink.unpublished(), vec![id]);
     participant.retire_native_resource(resource(1), &mut sink);
-    assert_eq!(sink.unpublish_track_calls, vec![id]);
+    assert_eq!(sink.unpublished(), vec![id]);
     assert!(
         participant
             .native_rtp
@@ -649,7 +652,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         .binding
         .description()
         .clone();
-    assert_eq!(sink.publish_track_calls, vec![id, video_id]);
+    assert_eq!(sink.published(), vec![id, video_id]);
     participant.change(
         8,
         8,
@@ -678,7 +681,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
             .description(),
         video_binding
     );
-    assert_eq!(sink.publish_track_calls, vec![id, video_id]);
+    assert_eq!(sink.published(), vec![id, video_id]);
     participant.change(7, 9, None, &mut sink);
     assert!(participant.upstream.owns_managed_track(video_id));
     for ssrc in [77, 79, 81] {
