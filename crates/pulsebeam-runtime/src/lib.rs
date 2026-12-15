@@ -1,14 +1,6 @@
 #![cfg_attr(not(test), deny(unsafe_code))]
-//! Runtime primitives underneath the shard model.
-//!
-//! Shared-state exception, crate-wide: this is the layer that *implements*
-//! thread-per-core rather than one that lives inside it. A socket shared
-//! between its reader and writer halves, a spawner reachable from any thread,
-//! a mailbox endpoint held at both ends — these are the seams shards are built
-//! from, and they are shared by construction.
-//!
-//! The restriction applies above this line. See `crates/pulsebeam/docs/thread-per-core.md`;
-//! nothing here licenses an `Arc` inside a shard.
+//! Runtime services own task, mailbox and socket synchronization. Application
+//! services exchange bounded work and exclusively own mutable packet state.
 #![allow(clippy::disallowed_types)]
 #![cfg_attr(
     test,

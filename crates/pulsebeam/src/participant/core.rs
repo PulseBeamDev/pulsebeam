@@ -323,11 +323,6 @@ pub struct Connection {
     pub(crate) participant_id: entity::ParticipantId,
     pub(crate) connection_id: entity::ConnectionId,
 
-    /// The compiled stream a published channel forwards into, recorded by the
-    /// shard once it has minted one. Keyed by channel so an arriving SCTP
-    /// frame reaches its fanout without hashing a room, a publisher or a
-    /// topic — the identity it would otherwise have to reassemble on every
-    /// packet.
     native_data: native_data::NativeData,
     native_execution: native_data::NativeExecution,
     native_preparation_budget: usize,
@@ -2652,8 +2647,7 @@ mod rtc_clock_tests {
 
 #[cfg(test)]
 mod upstream_route_table_tests {
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
+
     use super::*;
     #[test]
     fn authorization_and_late_removal_fence_only_the_old_fabric_binding() {

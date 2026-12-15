@@ -9,7 +9,7 @@ pub(crate) const MAX_DELIVERIES: usize = 64;
 
 #[allow(
     clippy::disallowed_types,
-    reason = "one node-local control/HTTP delivery quota, never read on the shard packet path"
+    reason = "one node-local control/HTTP delivery quota, never read on the worker packet path"
 )]
 pub(crate) struct DeliveryBudget(std::sync::Arc<Semaphore>);
 
@@ -46,7 +46,7 @@ impl Delivery {
 
     #[allow(
         clippy::disallowed_types,
-        reason = "HTTP-only byte slices retain both delivery and allocation credit through the last consumer, with no cross-shard sharing"
+        reason = "HTTP-only byte slices retain both delivery and allocation credit through the last consumer, with no cross-socket sharing"
     )]
     pub(super) fn into_bytes(self) -> bytes::Bytes {
         bytes::Bytes::from_owner(self)

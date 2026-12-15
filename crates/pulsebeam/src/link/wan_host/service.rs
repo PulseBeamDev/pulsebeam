@@ -19,7 +19,7 @@ const LIMITS: wan::Limits = wan::Limits {
 };
 
 /// One fixed-address, nonfragmenting socket, reused only by fresh WAN
-/// associations. Closing a session drops its key epoch and shard destinations.
+/// associations. Closing a session drops its key epoch and publication bindings.
 pub(crate) struct Service {
     socket: pulsebeam_udp::BoundUdpSocket,
     opens: pulsebeam_queue::Receiver<Open>,

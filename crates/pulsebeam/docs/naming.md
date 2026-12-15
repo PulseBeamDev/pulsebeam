@@ -8,7 +8,7 @@ value.
 | --- | --- | --- |
 | `Id` | Application for room and participant names; PulseBeam for runtime IDs | Canonical entity identity, interpreted in its declared scope. |
 | `Address` | PulseBeam control plane | Routable placement information that may cross nodes. |
-| `Handle` | One runtime shard | Ephemeral incarnation valid only in its owning shard. |
+| `Handle` | One service | Ephemeral incarnation valid only in its owning service. |
 | `Key` | One private component | Internal lookup discriminator with no public or cross-component identity meaning. |
 
 An `Id` answers **which entity?** Applications supply `RoomId` and
@@ -23,12 +23,12 @@ its application identity.
 
 An `Address` answers **where is the entity's current placement?** It may cross
 nodes and can change without changing the entity's `Id`. A `Handle` directly
-references live shard-owned state and must not leave that shard incarnation. A
+references live state and must not outlast its owning service. A
 `Key` exists only for its component's lookup and has no independent routing,
 logging, or stability contract.
 
 Semantic meaning wins over storage mechanics. An `Id` stored in a map remains
-an `Id`; a shard `Handle` implemented with a slot map remains a `Handle`.
+an `Id`; a `Handle` implemented with a slot map remains a `Handle`.
 Private indices and slots remain representation details unless the component
 needs a distinct `Key`. Natural domain nouns such as `MetricSeries`,
 `PublicationLifetime`, and `Subscriber` need no suffix.
@@ -62,7 +62,7 @@ transport facts but admits media through resource declarations. Optional state
 control updates installed resources through the same connection.
 Protocol identity is bootstrap information, not a packet-dispatch mode: MID and
 channel ownership select execution. Subscription defaults and permission to open
-legacy topic channels are explicit connection policy. Authorization expiry fences
+data channels are explicit connection policy. Authorization expiry fences
 negotiated ingress as well as configured resources.
 
 The server mints a UUIDv7 `PublicationId` at admission. The canonical text form

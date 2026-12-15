@@ -40,15 +40,15 @@ fn cohort(base: Instant, millis: u64, layout: &[&[(usize, u64)]]) -> ExecutionSn
 
 #[test]
 fn admission_counts_live_transports_including_uncommitted_reservations() {
-    let mut core = ControllerCore::with_shards(3);
+    let mut core = ControllerCore::with_sockets(3);
     let now = Instant::now();
     let policy = Placement::default();
     let admit = |core: &ControllerCore| policy.admit(core, None, now).unwrap();
     let mut addresses = Vec::new();
     for index in 0..7 {
-        let shard = admit(&core);
-        assert_eq!(shard.index(), index % 3);
-        addresses.push(core.reserve_transport(shard));
+        let socket = admit(&core);
+        assert_eq!(socket.index(), index % 3);
+        addresses.push(core.reserve_transport(socket));
     }
     let released = addresses[2];
     core.release_transport(released);
@@ -63,7 +63,7 @@ fn admission_counts_live_transports_including_uncommitted_reservations() {
 
 #[test]
 fn measured_admission_prefers_a_quieter_worker_even_with_more_participants() {
-    let mut core = ControllerCore::with_shards(2);
+    let mut core = ControllerCore::with_sockets(2);
     for _ in 0..10 {
         core.reserve_transport(SocketId::new(1));
     }

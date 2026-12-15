@@ -196,8 +196,7 @@ impl Downstream {
 
 #[cfg(test)]
 mod tests {
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
+
     use super::*;
 
     fn expected(initial: f64, target: f64, elapsed: Duration, time_constant: Duration) -> f64 {

@@ -23,7 +23,7 @@ const MAX_ENCODINGS: usize = super::upstream::MAX_UPSTREAM_ENCODED_STREAMS;
 
 #[allow(
     clippy::disallowed_types,
-    reason = "copy into RTC-owned immutable storage; Bytes never cross a shard handoff"
+    reason = "copy into RTC-owned immutable storage; Bytes never cross a service handoff"
 )]
 fn rtc_bytes(value: &[u8]) -> bytes::Bytes {
     bytes::Bytes::copy_from_slice(value)

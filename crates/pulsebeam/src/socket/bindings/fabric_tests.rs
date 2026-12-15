@@ -177,10 +177,10 @@ pub(crate) struct DirectRtpOrigin {
 
 impl DirectRtpOrigin {
     pub(crate) fn new(sender: ConnectionConfig) -> Self {
-        let shard = SocketId::new(1);
-        let mut execution = Bindings::fixture(shard, 2);
+        let socket = SocketId::new(1);
+        let mut execution = Bindings::fixture(socket, 2);
         let id = sender.connection_id;
-        let address = SocketBinding::new(shard, 1);
+        let address = SocketBinding::new(socket, 1);
         assert!(execution.add_participant(
             address,
             sender,
@@ -425,8 +425,8 @@ impl DirectRtpFixture {
             )
             .unwrap();
         let execution = &mut self.execution;
-        let shard = execution.socket_id;
-        let address = SocketBinding::new(shard, 1);
+        let socket = execution.socket_id;
+        let address = SocketBinding::new(socket, 1);
         let local = "127.0.0.1:6000".parse().unwrap();
         let remote = "127.0.0.1:5000".parse().unwrap();
         let (flow, _outbound, drained) = crate::ice_tcp::fixture_with_drain(address, local, remote);
@@ -519,7 +519,7 @@ impl DirectRtpFixture {
 pub(crate) struct FabricRtpFixture {
     udp: crate::participant::batcher::UdpBatch,
     execution: Bindings,
-    cross_shard: Option<Bindings>,
+    remote_publisher: Option<Bindings>,
     publisher: ConnectionId,
     receiver: ConnectionId,
 }
@@ -547,9 +547,9 @@ impl FabricRtpFixture {
         split: bool,
     ) -> Self {
         let origin_id = SocketId::new(1);
-        let receiver_shard = SocketId::new(0);
+        let receiver_socket = SocketId::new(0);
         let mut origin = Bindings::fixture(origin_id, 2);
-        let mut execution = Bindings::fixture(receiver_shard, 2);
+        let mut execution = Bindings::fixture(receiver_socket, 2);
         let publisher_id = publisher.connection_id;
         let receiver_id = receiver.connection_id;
         let sender = if split { &mut origin } else { &mut execution };
@@ -559,17 +559,17 @@ impl FabricRtpFixture {
             crate::socket::endpoint::Control::pair().1,
         ));
         assert!(execution.add_participant(
-            SocketBinding::new(receiver_shard, 1),
+            SocketBinding::new(receiver_socket, 1),
             receiver,
             crate::socket::endpoint::Control::pair().1,
         ));
         let receiver = receiver_id;
         let publisher = publisher_id;
-        let cross_shard = split.then_some(origin);
+        let remote_publisher = split.then_some(origin);
         Self {
             udp: crate::participant::batcher::UdpBatch::new(8),
             execution,
-            cross_shard,
+            remote_publisher,
             publisher,
             receiver,
         }
@@ -608,7 +608,7 @@ impl FabricRtpFixture {
             .unwrap();
         let mut driver =
             pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
-        let observer = self.cross_shard.as_ref().map(|_| {
+        let observer = self.remote_publisher.as_ref().map(|_| {
             let id = ConnectionId::new();
             let (sink, subscriber) = control.subscriber(id, None).unwrap();
             control
@@ -645,7 +645,7 @@ impl FabricRtpFixture {
     }
 
     fn publisher_execution(&mut self) -> &mut Bindings {
-        if let Some(cross) = &mut self.cross_shard {
+        if let Some(cross) = &mut self.remote_publisher {
             return cross;
         }
         &mut self.execution

@@ -1,4 +1,4 @@
-//! Linux host-owned incarnation allocation. Never called from shard execution.
+//! Linux host-owned incarnation allocation. Never called from service execution.
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::num::NonZeroU64;

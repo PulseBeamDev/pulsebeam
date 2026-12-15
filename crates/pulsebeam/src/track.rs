@@ -1008,9 +1008,7 @@ impl Track {
     }
 }
 
-/// A track's shape as it crosses a shard or the control plane: no measurement
-/// handles, so the controller never holds media-path state. Consumers get the
-/// measurements separately, keyed by [`StreamId`].
+/// Track shape travels separately from the per-encoding measurements.
 #[derive(Clone, Debug)]
 pub struct TrackLayer {
     pub meta: TrackMeta,
@@ -1019,10 +1017,7 @@ pub struct TrackLayer {
     pub quality: LayerQuality,
 }
 
-/// The per-encoding measurement handles for one track.
-///
-/// Travels the media path only — participant to its shard, then shard to shard
-/// — never through the controller.
+/// Per-encoding measurements for one track.
 pub type TrackStates = Vec<(SourceEncoding, StreamStats)>;
 
 impl Eq for TrackLayer {}
@@ -1178,8 +1173,6 @@ fn new_layered_encodings(
 
 #[cfg(test)]
 pub mod test_utils {
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::*;
 
     pub fn make_video_track(
@@ -1298,8 +1291,6 @@ mod data_track {
 
 #[cfg(test)]
 mod vla_tests {
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::vla_stream_target_bps;
     use pulsebeam_core::vla::{
         SimulcastStreamAllocation, SpatialLayerAllocation, TemporalLayerAllocation,
@@ -1401,8 +1392,6 @@ mod vla_tests {
 
 #[cfg(test)]
 mod simulcast_pause_tests {
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::*;
     use crate::media::SimulcastLayer;
     use std::time::Duration;

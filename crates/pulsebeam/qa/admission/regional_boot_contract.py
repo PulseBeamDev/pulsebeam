@@ -82,7 +82,7 @@ def main():
         "authenticated candidate, durable reopen to an old or new atomic image, no FIFO reordering",
         "stable storage and channel, recurring eligible target, eventual direct queue service",
         "discovery uses a separate nonblocking reservation and may starve under biased broker service",
-        "does not assert immediate all-shard convergence or persistent controller state",
+        "does not assert immediate convergence of all services or persistent controller state",
     ))
 
 

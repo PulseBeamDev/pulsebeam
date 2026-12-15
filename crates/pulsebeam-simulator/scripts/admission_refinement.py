@@ -35,16 +35,16 @@ def one(records, event):
 def install_chain(records, candidate, carrier):
     candidate_records = [e for e in records if e.get("candidate") == candidate]
     reserve, submit, install, commit = (one(candidate_records, kind) for kind in
-                                        ("reserved", "submitted", "shard_install", "committed"))
+                                        ("reserved", "submitted", "socket_install", "committed"))
     sequence = reserve.get("sequence")
     require(sequence == submit.get("sequence") == commit.get("sequence")
             and (sequence is None if carrier == "rtc" else type(sequence) is int and sequence > 0),
             "install changed the selected attempt")
-    require(len({(e["shard"], e["transport"]) for e in (reserve, submit, install, commit)}) == 1,
-            "install changed the reserved shard or transport incarnation")
+    require(len({(e["socket"], e["transport"]) for e in (reserve, submit, install, commit)}) == 1,
+            "install changed the reserved socket or transport incarnation")
     require(reserve["project"] == commit["project"], "commit changed the reserved project")
     require(install["accepted"] is True and install["carrier"] == carrier,
-            f"missing {carrier} shard installation")
+            f"missing {carrier} socket installation")
     require(records.index(reserve) < records.index(submit) < records.index(install) < records.index(commit),
             "installation must follow submission and precede commit")
     return reserve, commit
@@ -54,7 +54,7 @@ def carrier_trace(witness, carrier):
     require(witness["carrier"] == carrier, "mislabeled carrier witness")
     records = witness["events"]
     joined = {e["candidate"] for e in records if e["event"] == "reserved"}
-    candidates = [e["candidate"] for e in records if e["event"] == "shard_install"
+    candidates = [e["candidate"] for e in records if e["event"] == "socket_install"
                   and e["candidate"] in joined and e["carrier"] == carrier and e["accepted"] is True]
     require(len(set(candidates)) == (2 if carrier == "lite" else 1), f"unexpected joined {carrier} installs")
     chains = [install_chain(records, candidate, carrier) for candidate in candidates]
@@ -79,9 +79,9 @@ def owner_trace(witness):
     incumbent, candidate = witness["incumbent"], witness["candidate"]
     require(incumbent != candidate, "reused connection identity")
     peers = {peer["node"]: (index, peer["incarnation"]) for index, peer in enumerate(witness["peers"])}
-    shards = witness["shards"]
+    sockets = witness["sockets"]
     require(peers and len(peers) == len(witness["peers"]), "missing or duplicate pinned peers")
-    require(shards and len(shards) == len(set(shards)), "missing or duplicate socket owners")
+    require(sockets and len(sockets) == len(set(sockets)), "missing or duplicate socket owners")
     records = witness["events"]
     incumbent_commit = one([e for e in records if e.get("candidate") == incumbent], "committed")
     reserve, commit = install_chain(records, candidate, "native-rtc")
@@ -89,7 +89,7 @@ def owner_trace(witness):
     # project, participant, and room. Do not retain those user identifiers.
     require(reserve.get("predecessor") == incumbent, "reservation did not name the installed predecessor")
     require(reserve["project"] == commit["project"] == incumbent_commit["project"], "project changed")
-    require(reserve["shard"] in shards, "unknown reservation shard")
+    require(reserve["socket"] in sockets, "unknown reservation socket")
     start, end = records.index(incumbent_commit), records.index(commit)
     require(start < records.index(reserve) < end, "attempt is outside the installed predecessor's lifetime")
 
@@ -124,7 +124,7 @@ def owner_trace(witness):
             reserved = True
             emit("offer", "NewOwner", "TRUE", origin="validated-offer-bound-to-reservation")
             emit("reserve")
-        elif kind in ("submitted", "shard_install"):
+        elif kind in ("submitted", "socket_install"):
             # Already checked against the exact reservation and commit. They do not
             # change the model's logical owner; that happens at commit.
             continue
@@ -304,9 +304,9 @@ def main():
 
     events = witness["events"]
     for label, kind, identity, change in [
-        ("missing-install", "shard_install", "candidate", None),
-        ("wrong-transport", "shard_install", "candidate", {"transport": "different-incarnation"}),
-        ("wrong-shard", "shard_install", "candidate", {"shard": -1}),
+        ("missing-install", "socket_install", "candidate", None),
+        ("wrong-transport", "socket_install", "candidate", {"transport": "different-incarnation"}),
+        ("wrong-socket", "socket_install", "candidate", {"socket": -1}),
         ("wrong-attempt", "submitted", "candidate", {"sequence": 0}),
         ("wrong-generation", "cutoff_observed", "predecessor", {"generation": 0}),
         ("wrong-cutoff-part", "cutoff_observed", "predecessor", {"part": "Other"}),
@@ -335,7 +335,7 @@ def main():
         candidate = candidates[0]
         records = witness["events"]
         index = next(i for i, e in enumerate(records)
-                     if e["event"] == "shard_install" and e["candidate"] == candidate)
+                     if e["event"] == "socket_install" and e["candidate"] == candidate)
         field, wrong = "transport", "different-incarnation"
         changed = {**records[index], field: wrong}
         try:

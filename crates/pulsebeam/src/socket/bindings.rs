@@ -228,7 +228,7 @@ impl Bindings {
                 };
                 let accepted = self.add_participant(transport, *config, inbox);
                 tracing::trace!(target: crate::log::ADMISSION_REFINEMENT,
-            event = "shard_install", %candidate, shard = self.socket_id.index(),
+            event = "socket_install", %candidate, socket = self.socket_id.index(),
             %transport, carrier, accepted);
                 if accepted {
                     let _ = ack.send(crate::control::controller::ownership::Incarnation {
@@ -459,11 +459,11 @@ mod wrong_owner_tests {
             #[cfg(not(feature = "sim"))]
             pulsebeam_runtime::time::pause();
 
-            let shard = SocketId::new(0);
-            let mut core = Bindings::fixture(shard, 1);
+            let socket = SocketId::new(0);
+            let mut core = Bindings::fixture(socket, 1);
             let participant = crate::entity::ParticipantId::new(PARTICIPANT).unwrap();
-            let old_address = SocketBinding::new(shard, 51);
-            let new_address = SocketBinding::new(shard, 52);
+            let old_address = SocketBinding::new(socket, 51);
+            let new_address = SocketBinding::new(socket, 52);
             let handoffs = std::cell::RefCell::new(Vec::new());
             let config = || {
                 let connection_id = crate::entity::ConnectionId::new();
@@ -548,7 +548,7 @@ mod wrong_owner_tests {
                     )
             );
             // A rejected candidate and its successor arrive before retirement.
-            let rejected_address = SocketBinding::new(shard, 53);
+            let rejected_address = SocketBinding::new(socket, 53);
             let rejected = config();
             let rejected_id = rejected.connection_id;
             let rejected_install = materialize(&mut core, rejected_address, rejected);
@@ -584,7 +584,7 @@ mod wrong_owner_tests {
                 })
                 .unwrap();
             }
-            let [mut socket, mut still_live] = [old_address, new_address].map(|address| {
+            let [mut retired, mut still_live] = [old_address, new_address].map(|address| {
                 let (ack, receipt) = oneshot::channel();
                 tx.try_send(SocketCommand::FenceSocket { address, ack })
                     .unwrap();
@@ -610,7 +610,7 @@ mod wrong_owner_tests {
             drop(submitted);
             assert!(core.socket.delivery(old_address).is_none());
             assert!(unrelated_cutoff.try_recv().is_ok());
-            assert!(socket.try_recv().is_ok());
+            assert!(retired.try_recv().is_ok());
             assert!(matches!(still_live.try_recv(), Err(TryRecvError::Closed)));
             assert!(matches!(cutoff.try_recv(), Err(TryRecvError::Empty)));
             assert!(core.registry.contains(replacement_id));
@@ -659,7 +659,7 @@ mod wrong_owner_tests {
             let mut other = config();
             other.scope.project = crate::entity::ProjectId::new();
             let other_connection = other.connection_id;
-            let other_address = SocketBinding::new(shard, 54);
+            let other_address = SocketBinding::new(socket, 54);
             assert_eq!(
                 materialize(&mut core, other_address, other)
                     .await

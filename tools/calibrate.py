@@ -29,7 +29,7 @@ def classify(claim, variant, record, events):
     if claim == "materialization":
         if premises[0] != {"fault": "materialization_failed", "consumed": 1}:
             return infrastructure
-    elif premises[0] != {"shards": 1 if claim == "local-fanout" else 3,
+    elif premises[0] != {"workers": 1 if claim == "local-fanout" else 3,
                           "sequential_participants": 3, "intended_recipients": 2}:
         return infrastructure
     requests = {}

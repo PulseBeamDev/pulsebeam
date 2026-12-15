@@ -11,7 +11,7 @@ use pulsebeam_rtc_simulation::{
 };
 
 use super::common::{
-    DEFAULT_SIM_SHARDS,
+    DEFAULT_SIM_WORKERS,
     client::create_http_client,
     native::{NativeHost, RuntimeLease},
     reserve_subnet, run_sim_or_timeout, sfu_node_builder, subnet_ip,
@@ -286,11 +286,11 @@ impl WirePeer {
 
 #[test]
 fn native_opus_resource_lifetime() {
-    prove_native_opus_resource_lifetime(DEFAULT_SIM_SHARDS);
+    prove_native_opus_resource_lifetime(DEFAULT_SIM_WORKERS);
 }
 
 #[test]
-fn native_opus_resource_lifetime_same_shard() {
+fn native_opus_resource_lifetime_same_worker() {
     prove_native_opus_resource_lifetime(1);
 }
 
@@ -303,7 +303,7 @@ fn plain_rtc_install_witness() -> anyhow::Result<()> {
     })
 }
 
-fn prove_native_opus_resource_lifetime(shards: usize) {
+fn prove_native_opus_resource_lifetime(workers: usize) {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|seed| seed.parse().unwrap())
         .unwrap_or(1);
@@ -317,7 +317,7 @@ fn prove_native_opus_resource_lifetime(shards: usize) {
         .hosts([server, publisher])
         .expect("valid simulation topology");
     sim.serve(server, move || async move {
-        sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
+        sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), workers)
             .run(tokio_util::sync::CancellationToken::new())
             .await
             .map_err(Into::into)
@@ -332,7 +332,7 @@ fn prove_native_opus_resource_lifetime(shards: usize) {
                 DATA_ROOM,
             )
             .await?;
-            peer.prove_audio_publication(server, &participant, shards > 1)
+            peer.prove_audio_publication(server, &participant, workers > 1)
                 .await?;
             anyhow::ensure!(peer.session.channel_state(peer.control)? == DataChannelState::Open);
             peer.session.close_peer(peer.peer)?;

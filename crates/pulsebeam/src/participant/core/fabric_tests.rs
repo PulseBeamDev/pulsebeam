@@ -72,10 +72,10 @@ struct ScopedTestUdp {
 impl ScopedTestUdp {
     fn flush(
         &mut self,
-        shard: &mut crate::socket::bindings::FabricRtpFixture,
+        fixture: &mut crate::socket::bindings::FabricRtpFixture,
         receive: impl FnMut(&[u8]),
     ) {
-        let accepted = shard.flush_receiver_udp(&mut self.local);
+        let accepted = fixture.flush_receiver_udp(&mut self.local);
         assert_eq!(
             accepted,
             self.receive(receive) != 0,
@@ -119,22 +119,22 @@ impl ScopedTestUdp {
 }
 
 impl Pair {
-    fn stage_receiver_handoff(&mut self, shard: &mut crate::socket::bindings::FabricRtpFixture) {
+    fn stage_receiver_handoff(&mut self, fixture: &mut crate::socket::bindings::FabricRtpFixture) {
         for _ in 0..200 {
-            self.step(shard.receiver(), None);
-            if shard.receiver_handoff_staged() {
-                shard.queue_receiver_datagrams();
+            self.step(fixture.receiver(), None);
+            if fixture.receiver_handoff_staged() {
+                fixture.queue_receiver_datagrams();
                 return;
             }
         }
         panic!("receiver did not stage a protected handoff");
     }
 
-    fn step_receiver(&mut self, shard: &mut crate::socket::bindings::FabricRtpFixture) {
+    fn step_receiver(&mut self, fixture: &mut crate::socket::bindings::FabricRtpFixture) {
         let now = self.clock.monotonic;
-        let (receiver, mut sink) = shard.receiver_with_sink();
+        let (receiver, mut sink) = fixture.receiver_with_sink();
         self.step_with_sink(receiver, None, &mut sink);
-        shard.submit_receiver(|offered| {
+        fixture.submit_receiver(|offered| {
             for datagram in offered {
                 assert_eq!(datagram.destination, self.remote);
                 assert!(datagram.gso_segment_size.is_none());
@@ -751,28 +751,28 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
     let now = super::native_data::unix_now();
     let mut control = fabric_native_control(&mut config, now);
     let mut subscriber_control = fabric_native_control(&mut receiver, now);
-    let mut shard = FabricRtpFixture::new(config, receiver, false);
+    let mut fixture = FabricRtpFixture::new(config, receiver, false);
     let mut fabric = crate::fabric::Control::new();
     let mut captured = fabric.capture_publication_actor();
-    shard.set_fabric(fabric.clone());
-    publisher.connect(shard.publisher());
-    subscriber.connect(shard.receiver());
+    fixture.set_fabric(fabric.clone());
+    publisher.connect(fixture.publisher());
+    subscriber.connect(fixture.receiver());
 
-    publisher.send_resource(shard.publisher(), &channel_request(None, sid, options));
+    publisher.send_resource(fixture.publisher(), &channel_request(None, sid, options));
     control.service(|_| None).unwrap();
-    let (owner, mut sink) = shard.publisher_with_sink();
+    let (owner, mut sink) = fixture.publisher_with_sink();
     owner.begin_native_control_turn(publisher.clock.monotonic, &mut sink);
     assert!(fabric_confirmation(&mut control, owner, None).is_none());
     let peer_channel = peer_channel.unwrap();
     for _ in 0..32 {
-        let (owner, mut sink) = shard.publisher_with_sink();
+        let (owner, mut sink) = fixture.publisher_with_sink();
         publisher.step_with_sink(owner, None, &mut sink);
     }
     assert!(publisher.peer.channel(peer_channel).is_some());
-    let live = fabric_confirmation(&mut control, shard.publisher(), None)
+    let live = fabric_confirmation(&mut control, fixture.publisher(), None)
         .expect("the publication actor accepted the source");
     let id = PublicationKey::Data(live.publication_id.parse().unwrap());
-    let track = shard.take_published_track(id).unwrap();
+    let track = fixture.take_published_track(id).unwrap();
     assert_eq!(track.id().as_str(), live.track.unwrap().publication_id);
     let crate::track::Track::Data(data) = &track else {
         panic!("opaque publication")
@@ -790,7 +790,7 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
         data.facts.require_capture_time,
         options.require_capture_time
     );
-    let (_, encoding, source) = shard
+    let (_, encoding, source) = fixture
         .publisher()
         .native_data_direct_source(FIRST_RESOURCE)
         .unwrap();
@@ -814,10 +814,10 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
             .flatten()
             .map(|sample| sample.sequence)
     };
-    assert_eq!(sample(shard.publisher(), anchor), Some(0));
+    assert_eq!(sample(fixture.publisher(), anchor), Some(0));
     assert_eq!(
         sample(
-            shard.publisher(),
+            fixture.publisher(),
             crate::fabric::PublisherAnchor {
                 incarnation: NonZeroU64::MAX,
                 ..anchor
@@ -827,7 +827,7 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
     );
     assert_eq!(
         sample(
-            shard.publisher(),
+            fixture.publisher(),
             crate::fabric::PublisherAnchor {
                 connection: crate::entity::ConnectionId::new(),
                 ..anchor
@@ -838,14 +838,14 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
     let mut service =
         pulsebeam_runtime::rt::ManagedService::without_socket(captured.try_recv().unwrap());
     prepare_fabric_test_subscription(
-        &mut shard,
+        &mut fixture,
         &mut subscriber_control,
         &mut subscriber,
         &track,
         sid,
     );
     let reference = FIRST_RESOURCE;
-    let sctp = shard
+    let sctp = fixture
         .publisher()
         .native_data
         .publication_installation(reference)
@@ -862,13 +862,13 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
     )
     .unwrap();
     exercise_direct_data_match(
-        &mut shard,
+        &mut fixture,
         &mut subscriber_control,
         &track,
         (&mut subscriber, subscriber_channel.unwrap(), reference),
         (fabric, &mut service),
         (source.clone(), sctp),
-        |shard, sequence, bytes| {
+        |fixture, sequence, bytes| {
             let mut wire = Vec::with_capacity(scope.wire_budget());
             assert!(scope.write(
                 pulsebeam_rtc::ChannelPacket {
@@ -890,19 +890,19 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
                     .unwrap()
             );
             for _ in 0..16 {
-                let (owner, mut sink) = shard.publisher_with_sink();
+                let (owner, mut sink) = fixture.publisher_with_sink();
                 publisher.step_with_sink(owner, None, &mut sink);
             }
         },
     );
     assert_eq!(
-        shard
+        fixture
             .publisher()
             .poll_channel_feedback(publisher.clock.monotonic),
         None
     );
     for _ in 0..16 {
-        publisher.step(shard.publisher(), None);
+        publisher.step(fixture.publisher(), None);
     }
     let channel = pulsebeam_rtc::ChannelWire::new(scope, 99, true).unwrap();
     let requests = publisher
@@ -917,13 +917,13 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
         })
         .count();
     assert_eq!(requests, usize::from(options.refreshable));
-    assert_eq!(sample(shard.publisher(), anchor), Some(65_537));
+    assert_eq!(sample(fixture.publisher(), anchor), Some(65_537));
     drop(service);
-    assert_eq!(sample(shard.publisher(), anchor), None);
+    assert_eq!(sample(fixture.publisher(), anchor), None);
 }
 
 fn exercise_direct_data_match(
-    shard: &mut crate::socket::bindings::FabricRtpFixture,
+    fixture: &mut crate::socket::bindings::FabricRtpFixture,
     subscriber_control: &mut crate::control::native::fixture::NativeControl,
     track: &crate::track::Track,
     (subscriber, subscriber_channel, reference): (&mut Pair, str0m::channel::ChannelId, u64),
@@ -939,7 +939,7 @@ fn exercise_direct_data_match(
 ) {
     let id = track.id();
     let channel = foreign.channel();
-    let local = shard
+    let local = fixture
         .receiver()
         .native_receivers
         .channel_installation(reference)
@@ -951,7 +951,7 @@ fn exercise_direct_data_match(
     let mut turn = || crate::fabric::turn(service);
     let mut interests = Interests::default();
     let target = Target {
-        connection: shard.receiver().connection_id,
+        connection: fixture.receiver().connection_id,
         receiver: Some(reference),
     };
     let mut change = interests.replace(id, &[target].into());
@@ -963,28 +963,28 @@ fn exercise_direct_data_match(
     };
     let wrong = crate::fabric::Import::new(&fabric, id, source.emission(), wrong_incarnation, None)
         .unwrap();
-    assert!(!shard.receiver().install_direct_rtp(
+    assert!(!fixture.receiver().install_direct_rtp(
         &wrong.publisher().source(),
         crate::participant::DirectInput::Link,
         grant.clone(),
     ));
-    assert!(shard.receiver().install_direct_rtp(
+    assert!(fixture.receiver().install_direct_rtp(
         &source,
         crate::participant::DirectInput::Link,
         grant.clone(),
     ));
-    assert_eq!(shard.receiver().settle_direct_installs().count(), 0);
+    assert_eq!(fixture.receiver().settle_direct_installs().count(), 0);
     turn();
-    let report = shard.receiver().settle_direct_installs().next().unwrap();
+    let report = fixture.receiver().settle_direct_installs().next().unwrap();
     assert_eq!(
         report.install_state(),
         crate::fabric::InstallState::Installed
     );
-    let installed = fabric_confirmation(subscriber_control, shard.receiver(), Some(track))
+    let installed = fabric_confirmation(subscriber_control, fixture.receiver(), Some(track))
         .expect("the exact match acknowledges the prepared subscription");
     assert_eq!(installed.publication_id, id.as_str());
     assert_eq!(installed.binding_id, reference);
-    let owner = shard.receiver();
+    let owner = fixture.receiver();
     for _ in 0..2 {
         owner.advance_native_source();
     }
@@ -1007,15 +1007,15 @@ fn exercise_direct_data_match(
         .unwrap();
     let mut first = None;
     for position in [u16::MAX, 0] {
-        send(shard, position, payload);
+        send(fixture, position, payload);
         turn();
         subscriber.clock.monotonic = subscriber.clock.monotonic.max(Instant::now());
-        shard
+        fixture
             .receiver()
             .drain_direct_rtp(subscriber.clock.monotonic);
         subscriber.data_received.clear();
         for _ in 0..16 {
-            subscriber.step(shard.receiver(), None);
+            subscriber.step(fixture.receiver(), None);
         }
         let mut messages = subscriber
             .data_received
@@ -1042,9 +1042,9 @@ fn exercise_direct_data_match(
                 .unwrap()
         );
         for _ in 0..16 {
-            subscriber.step(shard.receiver(), None);
+            subscriber.step(fixture.receiver(), None);
         }
-        shard
+        fixture
             .publisher()
             .poll_channel_feedback(subscriber.clock.monotonic);
         if let Some((sequence, timestamp)) = first.replace(coordinates) {
@@ -1052,17 +1052,17 @@ fn exercise_direct_data_match(
         }
     }
     subscriber.data_received.clear();
-    send(shard, 1, payload);
+    send(fixture, 1, payload);
     turn();
     assert_eq!(interests.replace(id, &Default::default()).closed.len(), 1);
-    shard
+    fixture
         .receiver()
         .drain_direct_rtp(subscriber.clock.monotonic);
     assert!(!report.is_live());
     let retire = subscriber_control.retirement_command(reference).unwrap();
-    shard.receiver().retire_closed_direct_rtp(&grant);
+    fixture.receiver().retire_closed_direct_rtp(&grant);
     subscriber_control.command(retire);
-    let (owner, mut sink) = shard.receiver_with_sink();
+    let (owner, mut sink) = fixture.receiver_with_sink();
     owner.begin_native_control_turn(subscriber.clock.monotonic, &mut sink);
     owner.complete_native_receiver_cutoff(reference, true);
     assert!(owner.native_receivers.receivers.contains_key(&reference));
@@ -1082,20 +1082,20 @@ fn exercise_direct_data_match(
         .checked_add(Duration::from_millis(200))
         .unwrap();
     for _ in 0..128 {
-        let (owner, mut sink) = shard.receiver_with_sink();
+        let (owner, mut sink) = fixture.receiver_with_sink();
         subscriber.step_with_sink(owner, None, &mut sink);
         if !owner.native_receivers.receivers.contains_key(&reference) {
             break;
         }
     }
     assert!(
-        !shard
+        !fixture
             .receiver()
             .native_receivers
             .receivers
             .contains_key(&reference)
     );
-    assert!(shard.receiver().disconnect_reason.is_none());
+    assert!(fixture.receiver().disconnect_reason.is_none());
     assert!(
         !subscriber
             .data_received
@@ -1135,24 +1135,24 @@ fn fabric_native_control_with_capabilities(
 }
 
 fn prepare_fabric_test_subscription(
-    shard: &mut crate::socket::bindings::FabricRtpFixture,
+    fixture: &mut crate::socket::bindings::FabricRtpFixture,
     control: &mut crate::control::native::fixture::NativeControl,
     subscriber: &mut Pair,
     track: &crate::track::Track,
     stream: NonZeroU16,
 ) {
     subscriber.send_resource(
-        shard.receiver(),
+        fixture.receiver(),
         &channel_request(Some(track), stream, Default::default()),
     );
     control.service(|_| Some(track)).unwrap();
-    let (owner, mut sink) = shard.receiver_with_sink();
+    let (owner, mut sink) = fixture.receiver_with_sink();
     owner.begin_native_control_turn(subscriber.clock.monotonic, &mut sink);
     for _ in 0..32 {
-        let (owner, mut sink) = shard.receiver_with_sink();
+        let (owner, mut sink) = fixture.receiver_with_sink();
         subscriber.step_with_sink(owner, None, &mut sink);
     }
-    assert!(fabric_confirmation(control, shard.receiver(), Some(track)).is_none());
+    assert!(fabric_confirmation(control, fixture.receiver(), Some(track)).is_none());
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -1319,9 +1319,9 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
         let stream = direct.stream_tx_by_mid(tx_mid, None).unwrap();
         (stream.ssrc(), stream.rtx().expect("negotiated RTX"))
     };
-    let mut shard = FabricRtpFixture::new(tx_config, rx_config, true);
-    tx.connect(shard.publisher());
-    rx.connect(shard.receiver());
+    let mut fixture = FabricRtpFixture::new(tx_config, rx_config, true);
+    tx.connect(fixture.publisher());
+    rx.connect(fixture.receiver());
     let now = tx.clock.monotonic.max(rx.clock.monotonic);
     tx.clock.monotonic = now;
     rx.clock.monotonic = now;
@@ -1350,7 +1350,7 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
     let mut ingress = None;
     for _ in 0..200 {
         tx.step(
-            shard.publisher(),
+            fixture.publisher(),
             Some(&mut |packet: AuthenticatedRtp<'_>| {
                 assert_eq!(packet.primary_ssrc, *ssrc);
                 let binding = RtpIngress::bind_whole(
@@ -1380,20 +1380,20 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
             break;
         }
     }
-    let (_, publication) = shard.publisher().upstream.slot_for_mid(tx_leg).unwrap();
-    shard
+    let (_, publication) = fixture.publisher().upstream.slot_for_mid(tx_leg).unwrap();
+    fixture
         .receiver()
         .negotiated
         .bind_fixture_receiver(publication);
-    let (mut driver, observer) = shard.install_stock(publication, ingress.unwrap());
+    let (mut driver, observer) = fixture.install_stock(publication, ingress.unwrap());
     let mut observer = observer.unwrap();
     send(&mut tx, 100, &bytes);
     for _ in 0..200 {
-        let (owner, mut sink) = shard.publisher_with_sink();
+        let (owner, mut sink) = fixture.publisher_with_sink();
         tx.step_with_sink(owner, None, &mut sink);
         drive_publication_at(&mut driver, tx.clock.monotonic).await;
-        shard.receiver().drain_direct_rtp(tx.clock.monotonic);
-        if shard
+        fixture.receiver().drain_direct_rtp(tx.clock.monotonic);
+        if fixture
             .receiver()
             .media_egress
             .values()
@@ -1404,7 +1404,7 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
     }
     rx.clock.monotonic = tx.clock.monotonic;
     for _ in 0..200 {
-        rx.step_receiver(&mut shard);
+        rx.step_receiver(&mut fixture);
         if !rx.received.is_empty() {
             break;
         }
@@ -1424,11 +1424,11 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
     send(&mut tx, 101, &lost);
     send(&mut tx, 102, &[0x1f, 0x10]);
     for _ in 0..200 {
-        let (owner, mut sink) = shard.publisher_with_sink();
+        let (owner, mut sink) = fixture.publisher_with_sink();
         tx.step_with_sink(owner, None, &mut sink);
         drive_publication_at(&mut driver, tx.clock.monotonic).await;
-        shard.receiver().drain_direct_rtp(tx.clock.monotonic);
-        rx.step_receiver(&mut shard);
+        fixture.receiver().drain_direct_rtp(tx.clock.monotonic);
+        rx.step_receiver(&mut fixture);
         if rx
             .received
             .iter()
@@ -1481,9 +1481,9 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
         .request_keyframe(KeyframeRequestKind::Pli);
     tx.refresh.clear();
     for _ in 0..250 {
-        rx.step_receiver(&mut shard);
-        shard.poll_stock_feedback(rx.clock.monotonic);
-        tx.step(shard.publisher(), None);
+        rx.step_receiver(&mut fixture);
+        fixture.poll_stock_feedback(rx.clock.monotonic);
+        tx.step(fixture.publisher(), None);
         if !tx.refresh.is_empty() {
             break;
         }
@@ -1525,7 +1525,7 @@ async fn native_maximum_encoded_opus_reaches_authenticated_rtp() {
         publisher
             .step(
                 endpoint.now,
-                endpoint.shard.publisher(),
+                endpoint.fixture.publisher(),
                 &mut MockParticipantSink::new(),
                 Some(&mut |packet: AuthenticatedRtp<'_>| {
                     assert_eq!(packet.primary_ssrc, primary.get());
@@ -1605,7 +1605,7 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
         publisher
             .step(
                 endpoint.now,
-                endpoint.shard.publisher(),
+                endpoint.fixture.publisher(),
                 &mut MockParticipantSink::new(),
                 Some(&mut |packet: AuthenticatedRtp<'_>| {
                     assert_eq!(packet.primary_ssrc, primary.get());
@@ -1640,7 +1640,7 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
         }
     }
     let (_, publication) = endpoint
-        .shard
+        .fixture
         .publisher()
         .upstream
         .slot_for_mid(mid)
@@ -1654,7 +1654,7 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
         publisher
             .step(
                 endpoint.now,
-                endpoint.shard.publisher(),
+                endpoint.fixture.publisher(),
                 &mut MockParticipantSink::new(),
                 None,
                 |_| true,
@@ -1664,7 +1664,7 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
     }
     publisher.native.push_opus(opus.clone(), 1920);
     for _ in 0..400 {
-        let (owner, mut sink) = endpoint.shard.publisher_with_sink();
+        let (owner, mut sink) = endpoint.fixture.publisher_with_sink();
         publisher
             .step(endpoint.now, owner, &mut sink, None, |bytes| {
                 if let Some((ssrc, _)) = fixture_rtp(bytes) {
@@ -1688,7 +1688,7 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
         }
     }
     let audio = audio.unwrap_or_else(|| {
-        let recv = endpoint.shard.receiver().transport.connection_stats();
+        let recv = endpoint.fixture.receiver().transport.connection_stats();
         panic!("stock Opus did not reach fresh decode: publisher={input:?} receiver={output:?} receiver RTC={recv:?}");
     });
     assert_eq!(input, Some(usize::from(PUBLISHER_WIRE_BYTES)));
@@ -1722,10 +1722,7 @@ async fn stock_av1_crosses_workers_and_decodes_without_primary_growth() {
 }
 
 #[cfg(feature = "transport-conformance")]
-async fn prove_stock_video_on_capped_udp(
-    profile: pulsebeam_core::fabric::Profile,
-    cross_shard: bool,
-) {
+async fn prove_stock_video_on_capped_udp(profile: pulsebeam_core::fabric::Profile, split: bool) {
     use crate::stock_rtc::{
         LoopbackMedia, NativeMediaEndpoint, assert_decoded_stock_av1_keyframe,
         assert_decoded_stock_keyframe,
@@ -1755,15 +1752,11 @@ async fn prove_stock_video_on_capped_udp(
         _ => panic!("stock video test requires a video profile"),
     };
     let (mut publisher, config, mid, primary) = NativePublisherUdp::connect(publisher_media).await;
-    let mut endpoint = NativeParticipantUdp::connect_with_topology(
-        receiver_media,
-        Some(config),
-        1_216,
-        cross_shard,
-    )
-    .await;
+    let mut endpoint =
+        NativeParticipantUdp::connect_with_topology(receiver_media, Some(config), 1_216, split)
+            .await;
     assert!(publisher.native.dd_id.is_none() && endpoint.native.dd_id.is_none());
-    publisher.ingress_shard = endpoint.shard.publisher_socket();
+    publisher.ingress_socket = endpoint.fixture.publisher_socket();
     let mut binding = None;
     let mut publisher_repair = None;
     let mut initialized = false;
@@ -1775,7 +1768,7 @@ async fn prove_stock_video_on_capped_udp(
         publisher
             .step(
                 endpoint.now,
-                endpoint.shard.publisher(),
+                endpoint.fixture.publisher(),
                 &mut MockParticipantSink::new(),
                 Some(&mut |packet: AuthenticatedRtp<'_>| {
                     probe_auth_rtp += 1;
@@ -1809,7 +1802,7 @@ async fn prove_stock_video_on_capped_udp(
                             .unwrap(),
                         );
                     }
-                    if cross_shard && !packet.is_repair && !packet.wire_payload().is_empty() {
+                    if split && !packet.is_repair && !packet.wire_payload().is_empty() {
                         probe_payloads.push(packet.wire_payload().to_vec());
                     }
                     initialized |= packet.wire_header().marker;
@@ -1830,7 +1823,7 @@ async fn prove_stock_video_on_capped_udp(
         "stock source completes the binding probe frame: {probe_wire_rtp} UDP RTP, {probe_auth_rtp} authenticated"
     );
     let (_, publication) = endpoint
-        .shard
+        .fixture
         .publisher()
         .upstream
         .slot_for_mid(mid)
@@ -1845,13 +1838,13 @@ async fn prove_stock_video_on_capped_udp(
         Refresh,
     }
     let mut previous_timestamp = None;
-    let cases: &[_] = if cross_shard && profile == Profile::H264 {
+    let cases: &[_] = if split && profile == Profile::H264 {
         &[
             Recovery::SubscriberLoss,
             Recovery::PublisherLoss,
             Recovery::Refresh,
         ]
-    } else if cross_shard {
+    } else if split {
         &[Recovery::Direct]
     } else {
         &[
@@ -1876,7 +1869,7 @@ async fn prove_stock_video_on_capped_udp(
         push(&mut publisher.native);
         let mut decoded = None;
         for _ in 0..1_000 {
-            let (owner, mut sink) = endpoint.shard.publisher_with_sink();
+            let (owner, mut sink) = endpoint.fixture.publisher_with_sink();
             publisher
                 .step(endpoint.now, owner, &mut sink, None, |bytes| {
                     input.receive(bytes)
@@ -1905,8 +1898,8 @@ async fn prove_stock_video_on_capped_udp(
             }
         }
         let frame = decoded.unwrap_or_else(|| {
-            let input_rtc = endpoint.shard.publisher().transport.connection_stats();
-            let output_rtc = endpoint.shard.receiver().transport.connection_stats();
+            let input_rtc = endpoint.fixture.publisher().transport.connection_stats();
+            let output_rtc = endpoint.fixture.receiver().transport.connection_stats();
             panic!(
                 "no reassembled {profile:?} after publisher/participant UDP: {recovery:?}, input={input:?}, output={output:?}, input_rtc={input_rtc:?}, output_rtc={output_rtc:?}, actor packets={}, peak feedback={}/{}",
                 crossed_payloads.len(), publisher.feedback_peak, endpoint.feedback_peak,
@@ -1974,7 +1967,7 @@ async fn prove_native_video_refresh(
 ) {
     async fn pump(publisher: &mut NativePublisherUdp, endpoint: &mut NativeParticipantUdp) {
         endpoint.step(crate::stock_rtc::NativeMediaEndpoint::deliver);
-        let (owner, mut sink) = endpoint.shard.publisher_with_sink();
+        let (owner, mut sink) = endpoint.fixture.publisher_with_sink();
         publisher
             .step(endpoint.now, owner, &mut sink, None, |_| true)
             .await;
@@ -2275,7 +2268,7 @@ struct NativePublisherUdp {
     local: pulsebeam_udp::UdpSocket,
     remote: pulsebeam_udp::UdpSocket,
     native: crate::stock_rtc::NativeMediaEndpoint,
-    ingress_shard: SocketId,
+    ingress_socket: SocketId,
     feedback_sent: usize,
     feedback_peak: usize,
 }
@@ -2327,7 +2320,7 @@ impl NativePublisherUdp {
                 local,
                 remote,
                 native,
-                ingress_shard: SocketId::new(0),
+                ingress_socket: SocketId::new(0),
                 feedback_sent: 0,
                 feedback_peak: 0,
             },
@@ -2375,7 +2368,7 @@ impl NativePublisherUdp {
                     ecn: None,
                     offset: 0,
                 },
-                self.ingress_shard,
+                self.ingress_socket,
             );
         })
         .await;
@@ -2491,7 +2484,7 @@ async fn bind_fixture_udp(addr: SocketAddr, cap: u16) -> pulsebeam_udp::UdpSocke
 
 #[cfg(feature = "transport-conformance")]
 struct NativeParticipantUdp {
-    shard: crate::socket::bindings::FabricRtpFixture,
+    fixture: crate::socket::bindings::FabricRtpFixture,
     driver: Option<pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>>,
     native: crate::stock_rtc::NativeMediaEndpoint,
     udp: ScopedTestUdp,
@@ -2520,7 +2513,7 @@ impl NativeParticipantUdp {
         media: crate::stock_rtc::LoopbackMedia,
         publisher: Option<ConnectionConfig>,
         cap: u16,
-        cross_shard: bool,
+        split: bool,
     ) -> Self {
         use crate::socket::bindings::FabricRtpFixture;
         use crate::stock_rtc::LoopbackMedia;
@@ -2584,17 +2577,17 @@ impl NativeParticipantUdp {
             },
             resources,
         };
-        let mut shard = FabricRtpFixture::new(publisher_config, receiver_config, cross_shard);
+        let mut fixture = FabricRtpFixture::new(publisher_config, receiver_config, split);
         if let Some(mut peer) = control_peer {
-            peer.connect(shard.publisher());
+            peer.connect(fixture.publisher());
             now = now.max(peer.clock.monotonic);
         }
         now = now
-            .max(shard.publisher().transport.clock())
-            .max(shard.receiver().transport.clock());
+            .max(fixture.publisher().transport.clock())
+            .max(fixture.receiver().transport.clock());
         Self {
             driver: None,
-            shard,
+            fixture,
             native,
             udp,
             now,
@@ -2607,10 +2600,10 @@ impl NativeParticipantUdp {
         publication: PublicationKey,
         binding: RtpIngress,
     ) -> (u16, u32, Option<crate::fabric::Subscriber>) {
-        let receiver = self.shard.receiver();
+        let receiver = self.fixture.receiver();
         receiver.negotiated.bind_fixture_receiver(publication);
         let [.., a, b, c, d, e, f] = *receiver.connection_id.as_bytes();
-        let (driver, observer) = self.shard.install_stock(publication, binding);
+        let (driver, observer) = self.fixture.install_stock(publication, binding);
         self.driver = Some(driver);
         (
             u16::from_be_bytes([a, b]),
@@ -2626,9 +2619,9 @@ impl NativeParticipantUdp {
         };
         if let Some(driver) = self.driver.as_mut() {
             crate::fabric::turn(driver);
-            self.shard.receiver().drain_direct_rtp(self.now);
+            self.fixture.receiver().drain_direct_rtp(self.now);
         }
-        let (receiver, mut sink) = self.shard.receiver_with_sink();
+        let (receiver, mut sink) = self.fixture.receiver_with_sink();
         receiver.transport.advance_clock(self.now);
         self.native.step(self.now.into(), |bytes| {
             if fixture_srtcp(bytes) {
@@ -2660,9 +2653,9 @@ impl NativeParticipantUdp {
             }
         }
         self.udp
-            .flush(&mut self.shard, |bytes| deliver(&self.native, bytes));
+            .flush(&mut self.fixture, |bytes| deliver(&self.native, bytes));
         if self.driver.is_some() {
-            self.shard.poll_stock_feedback(self.now);
+            self.fixture.poll_stock_feedback(self.now);
         }
         self.now = self.now.checked_add(Duration::from_millis(1)).unwrap();
     }
@@ -2710,7 +2703,7 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
     };
     let mut endpoint = NativeParticipantUdp::connect_with_cap(media, None, WIRE_CAP).await;
     let fid = [endpoint.udp.primary, endpoint.udp.repair.unwrap()];
-    let receiver = endpoint.shard.receiver();
+    let receiver = endpoint.fixture.receiver();
     let publication =
         entity::ConnectionId::new().fixture_publication(crate::entity::TrackKind::Video, "stock");
     receiver.negotiated.bind_fixture_receiver(publication);
@@ -2721,9 +2714,9 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
     let emission = crate::fabric::Emission::new(Profile::H264, dd.as_slice()).unwrap();
     let (control, actor, driver) = crate::fabric::Control::fixture(publication);
     let publisher = actor.publisher(emission, None, None).unwrap();
-    endpoint.shard.set_fabric(control);
+    endpoint.fixture.set_fabric(control);
     endpoint
-        .shard
+        .fixture
         .install_receiver(publication, publisher.source());
     endpoint.driver = Some(pulsebeam_runtime::rt::ManagedService::without_socket(
         driver,
@@ -4162,9 +4155,9 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     id[10..12].copy_from_slice(&500u16.to_be_bytes());
     id[12..].copy_from_slice(&1500u32.to_be_bytes());
     receiver_config.connection_id = entity::ConnectionId::from_bytes(id);
-    let mut shard = FabricRtpFixture::new(publisher_config, receiver_config, true);
-    publisher.connect(shard.publisher());
-    pair.connect(shard.receiver());
+    let mut fixture = FabricRtpFixture::new(publisher_config, receiver_config, true);
+    publisher.connect(fixture.publisher());
+    pair.connect(fixture.receiver());
     let clock_rate = profile.clock_rate();
     let payload = |sequence: u32| [0xf8, 0xff, sequence.to_le_bytes()[0]];
     let packet = |sequence, timestamp, marker| {
@@ -4201,7 +4194,7 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     let mut ingress = None;
     for _ in 0..200 {
         publisher.step(
-            shard.publisher(),
+            fixture.publisher(),
             Some(&mut |rtp: AuthenticatedRtp<'_>| {
                 ingress = Some(
                     RtpIngress::bind_whole(
@@ -4224,12 +4217,12 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
             break;
         }
     }
-    let (_, publication) = shard
+    let (_, publication) = fixture
         .publisher()
         .upstream
         .slot_for_mid(publisher_leg)
         .unwrap();
-    shard
+    fixture
         .receiver()
         .negotiated
         .bind_fixture_receiver(publication);
@@ -4246,11 +4239,11 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     let canonical_ns =
         i64::try_from((wrap_tick * 1_000_000_000).div_ceil(u128::from(clock_rate))).unwrap();
     pulsebeam_runtime::time::sleep(clock_origin.saturating_duration_since(Instant::now())).await;
-    shard.anchor_clock(
+    fixture.anchor_clock(
         clock_origin,
         pulsebeam_clock::time::GlobalInstant::from_nanos(canonical_ns),
     );
-    let (mut driver, remote) = shard.install_stock(publication, ingress.unwrap());
+    let (mut driver, remote) = fixture.install_stock(publication, ingress.unwrap());
     let mut remote = remote.unwrap();
     let mut first_timestamp = None;
     // Use exact nanosecond intervals at both source clock rates.
@@ -4262,15 +4255,17 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     ] {
         send(&mut publisher, sequence, timestamp, marker);
         for _ in 0..8 {
-            let (owner, mut sink) = shard.publisher_with_sink();
+            let (owner, mut sink) = fixture.publisher_with_sink();
             publisher.step_with_sink(owner, None, &mut sink);
             drive_publication_at(&mut driver, publisher.clock.monotonic).await;
         }
     }
     if profile == Profile::Opus {
-        shard.verify_opus_anchor(publication, publisher.clock.monotonic, 102);
+        fixture.verify_opus_anchor(publication, publisher.clock.monotonic, 102);
     }
-    shard.receiver().drain_direct_rtp(publisher.clock.monotonic);
+    fixture
+        .receiver()
+        .drain_direct_rtp(publisher.clock.monotonic);
     for (index, (sequence, timestamp, marker, output_sequence, output_timestamp)) in [
         (100_u32, 1000_u32, false, 500_u16, 1500_u32),
         (101, 1000 + step, false, 501, 1500 + step),
@@ -4302,7 +4297,7 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
         let now = publisher.clock.monotonic;
         pair.clock.monotonic = now.max(pair.clock.monotonic);
         for _ in 0..200 {
-            pair.step_receiver(&mut shard);
+            pair.step_receiver(&mut fixture);
             if pair.received.len() > index {
                 break;
             }
@@ -4319,12 +4314,12 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     }
     assert_eq!(pair.received.len(), 3);
     for _ in 0..1100 {
-        pair.step_receiver(&mut shard);
+        pair.step_receiver(&mut fixture);
     }
     let now = pair.clock.monotonic;
     let origin = first_timestamp.unwrap();
     assert!(remote.try_receive().is_none(), "no duplicate worker copy");
-    let (previous, replacement) = shard.publisher().splice_publishers(publication);
+    let (previous, replacement) = fixture.publisher().splice_publishers(publication);
     let publish = |source: &crate::fabric::Publisher, sequence: u32, timestamp, marker, now| {
         source.publish(
             crate::fabric::Packet::local(packet(sequence, timestamp, marker), sequence.into(), now)
@@ -4333,8 +4328,8 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     };
     publish(&previous, 103, origin.wrapping_add(900), false, now);
     drive_publication_at(&mut driver, now).await;
-    shard.receiver().drain_direct_rtp(now);
-    pair.stage_receiver_handoff(&mut shard);
+    fixture.receiver().drain_direct_rtp(now);
+    pair.stage_receiver_handoff(&mut fixture);
     publish(
         &previous,
         104,
@@ -4343,8 +4338,8 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
         pair.clock.monotonic,
     );
     drive_publication_at(&mut driver, pair.clock.monotonic).await;
-    shard.receiver().drain_direct_rtp(pair.clock.monotonic);
-    assert!(shard.receiver_datagrams_queued());
+    fixture.receiver().drain_direct_rtp(pair.clock.monotonic);
+    assert!(fixture.receiver_datagrams_queued());
     for sequence in [103, 104] {
         let offer = remote.try_receive().unwrap().packet;
         assert_eq!(offer.position, u64::from(sequence));
@@ -4352,7 +4347,7 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     }
     assert!(remote.try_receive().is_none());
     let mut writer_blocked = false;
-    shard.submit_receiver(|offered| {
+    fixture.submit_receiver(|offered| {
         assert_eq!(offered.len(), 1);
         writer_blocked = true;
         0
@@ -4363,28 +4358,28 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     );
     drop(remote);
     assert_eq!(
-        shard.receiver().transport.fabric_primary_progress(mid),
+        fixture.receiver().transport.fabric_primary_progress(mid),
         Some(502)
     );
 
     // The old epoch reserves a future timestamp. Revoke the branch after
     // protection and batching, but before the socket sees the datagram.
-    pair.stage_receiver_handoff(&mut shard);
-    shard.queue_receiver_datagrams();
+    pair.stage_receiver_handoff(&mut fixture);
+    fixture.queue_receiver_datagrams();
     drop(previous);
-    shard.install_receiver(publication, replacement.source());
+    fixture.install_receiver(publication, replacement.source());
     crate::fabric::turn(&mut driver);
-    shard.submit_receiver(|_| panic!("revoked datagram reached the socket"));
+    fixture.submit_receiver(|_| panic!("revoked datagram reached the socket"));
     assert_eq!(
-        shard.receiver().transport.fabric_primary_progress(mid),
+        fixture.receiver().transport.fabric_primary_progress(mid),
         Some(502)
     );
     let cut_at = pair.clock.monotonic;
     publish(&replacement, 4, origin.wrapping_add(800), true, cut_at);
     drive_publication_at(&mut driver, cut_at).await;
-    shard.receiver().drain_direct_rtp(cut_at);
+    fixture.receiver().drain_direct_rtp(cut_at);
     for _ in 0..1100 {
-        pair.step_receiver(&mut shard);
+        pair.step_receiver(&mut fixture);
     }
     assert_eq!(pair.received.len(), 4);
     let cut_packet = &pair.received[3];
@@ -4399,9 +4394,9 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     let now = pair.clock.monotonic;
     publish(&replacement, 5, origin.wrapping_add(1280), false, now);
     drive_publication_at(&mut driver, now).await;
-    shard.receiver().drain_direct_rtp(now);
+    fixture.receiver().drain_direct_rtp(now);
     for _ in 0..200 {
-        pair.step_receiver(&mut shard);
+        pair.step_receiver(&mut fixture);
         if pair.received.len() == 5 {
             break;
         }

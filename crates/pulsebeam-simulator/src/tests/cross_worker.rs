@@ -1,8 +1,4 @@
-//! Cross-shard lifecycle and data-plane invariants.
-//!
-//! These plans deliberately force publishers and subscribers onto different
-//! shard owners. A passing local-delivery test is not evidence that a route,
-//! envelope, destination runtime, or subscriber key survived the shard hop.
+//! Selection and delivery across independently placed endpoints.
 
 use super::common::{LocalNodeSim, Participant, Room, Step};
 use std::time::Duration;
@@ -35,7 +31,7 @@ fn unselected_video_candidates_do_not_reach_the_receiver_test() {
                 duration: Duration::from_secs(20),
             },
             Step::CheckVideoDecodedFromInterval {
-                description: "The selected 180p fixture independently decodes across owner shards",
+                description: "The selected 180p fixture independently decodes across workers",
                 participant: "subscriber",
                 publisher: "publisher",
                 min_frames: 1,

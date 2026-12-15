@@ -55,7 +55,7 @@ fn crashed_publications_retire_from_every_public_catalog() {
             data: b"lossy-origin",
         },
         Step::Run {
-            description: "deliver all lanes across destination shards",
+            description: "deliver all lanes across destination workers",
             duration: Duration::from_secs(5),
         },
     ]);

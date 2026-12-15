@@ -44,7 +44,7 @@ impl FlowKey {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Verdict {
-    Select { shard: u16 },
+    Select { socket: u16 },
     Pass,
     Drop(DropReason),
 }
@@ -54,9 +54,9 @@ pub trait FlowLookup {
 }
 
 /// Missing, out-of-range and stale affinity all fall back to userspace.
-pub fn steer_flow(lookup: &impl FlowLookup, key: &FlowKey, shard_count: u16) -> Verdict {
+pub fn steer_flow(lookup: &impl FlowLookup, key: &FlowKey, socket_count: u16) -> Verdict {
     match lookup.get(key) {
-        Some(shard) if shard < shard_count => Verdict::Select { shard },
+        Some(socket) if socket < socket_count => Verdict::Select { socket },
         _ => Verdict::Pass,
     }
 }
@@ -87,7 +87,7 @@ mod tests {
     fn affinity_hit_miss_stale_and_invalid_use_safe_fallback() {
         assert_eq!(
             steer_flow(&Lookup(Some(2)), &key(), 4),
-            Verdict::Select { shard: 2 }
+            Verdict::Select { socket: 2 }
         );
         for (value, count) in [
             (None, 4),

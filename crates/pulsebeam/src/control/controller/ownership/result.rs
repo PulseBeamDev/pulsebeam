@@ -25,7 +25,7 @@ struct Allocation {
 #[derive(Clone)]
 #[allow(
     clippy::disallowed_types,
-    reason = "immutable HTTP replay storage is shared only between control and HTTP delivery, never on the shard packet path"
+    reason = "immutable HTTP replay storage is shared only between control and HTTP delivery, never on the worker packet path"
 )]
 pub(crate) struct ResultBytes(std::sync::Arc<Allocation>);
 
@@ -65,7 +65,7 @@ pub(super) struct ResultBudget(std::sync::Arc<Semaphore>);
 impl ResultBudget {
     #[allow(
         clippy::disallowed_types,
-        reason = "create one control/HTTP allocation quota per authority, with no shard packet-path access"
+        reason = "create one control/HTTP allocation quota per authority, with no worker packet-path access"
     )]
     pub fn new(limit: usize) -> Self {
         Self(std::sync::Arc::new(Semaphore::new(limit)))

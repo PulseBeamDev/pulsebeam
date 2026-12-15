@@ -611,8 +611,7 @@ fn application_only_test_pair() -> (AcceptedConnection, NegotiatedResources, str
 #[cfg(test)]
 mod tests {
     // Tests assert by panicking; the process ending is the mechanism.
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
+
     use super::*;
     use crate::control::ufrag::test_credentials;
     use str0m::{

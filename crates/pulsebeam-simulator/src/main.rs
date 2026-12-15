@@ -1,6 +1,4 @@
-//! Shared-state exception, crate-wide: The simulator harness. Not a shard.
-//! The thread-per-core restriction in `crates/pulsebeam/docs/thread-per-core.md` applies to the
-//! `pulsebeam` SFU crate.
+//! The test harness owns shared simulation resources outside service turns.
 #![allow(clippy::disallowed_types)]
 #![cfg_attr(
     test,

@@ -4,8 +4,8 @@
 //! routing - may be shared across one, and nothing a participant does in room A may be observable
 //! from room B.
 //!
-//! Every other plan in this suite runs a single room, which is what let a shard-wide audio
-//! selector go unnoticed: with one room, "shard-wide" and "room-wide" are the same thing and
+//! Every other plan in this suite runs a single room, which is what let a worker-wide audio
+//! selector go unnoticed: with one room, "worker-wide" and "room-wide" are the same thing and
 //! nothing can tell them apart. These plans exist to tell them apart. Each gives both rooms the
 //! same shape, so a leak in either direction is a failure rather than an asymmetry nobody looked
 //! at.

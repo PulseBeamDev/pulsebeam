@@ -11,17 +11,11 @@
     )
 )]
 
-//! # Thread-per-core
+//! Pinned socket owners exchange bounded inputs and write receipts with movable
+//! endpoint services. Publication services own fanout independently of placement.
 //!
-//! Pinned sockets exchange bounded inputs and write receipts with movable endpoint services.
-//!
-//! Denied here, each with a reason in `clippy.toml` and a level in
-//! `[workspace.lints]`: shared-state primitives (`Arc`, `Mutex`, `RwLock`, bare
-//! atomics), the ambient clock, unseeded randomness, and blocking calls. Taking
-//! one needs an `#[allow]` saying which exception applies.
-//!
-//! Read `crates/pulsebeam/docs/thread-per-core.md` before adding one. Those rules are not style
-//! preferences; they are what keeps the design able to span more than one node.
+//! Review shared-state primitives and blocking calls against the dataplane
+//! ownership contract in `docs/shard-owned-dataplane.md` and `clippy.toml`.
 
 #[cfg(not(target_os = "linux"))]
 compile_error!(

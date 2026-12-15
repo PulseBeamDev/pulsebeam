@@ -22,7 +22,7 @@ use super::common::native::NativeHost;
 use super::common::native_audio::NativePcmLog;
 use super::common::native_video::NativeDecodedVideoLog;
 use super::common::{
-    DEFAULT_SIM_SHARDS, reserve_subnet, run_sim_or_timeout, sfu_node_builder, subnet_ip,
+    DEFAULT_SIM_WORKERS, reserve_subnet, run_sim_or_timeout, sfu_node_builder, subnet_ip,
 };
 
 const NATIVE_RUNTIME_SEED: u64 = 1;
@@ -602,7 +602,7 @@ fn native_agents_prove_media_topics_reconnect_and_close() {
             sfu_node_builder(
                 server_ip,
                 pulsebeam_runtime::rand::seeded_rng(seed),
-                DEFAULT_SIM_SHARDS,
+                DEFAULT_SIM_WORKERS,
             )
             .with_cluster(pulsebeam::cluster::Options {
                 ownership_peers: Vec::new(),
@@ -1173,7 +1173,7 @@ fn mixed_codec_slots(default_seed: u64) {
         sfu_node_builder(
             server,
             pulsebeam_runtime::rand::seeded_rng(seed),
-            DEFAULT_SIM_SHARDS,
+            DEFAULT_SIM_WORKERS,
         )
         .run(tokio_util::sync::CancellationToken::new())
         .await
@@ -1569,7 +1569,7 @@ fn native_roomless_reception_survives_join_and_leave() {
         sfu_node_builder(
             server_ip,
             pulsebeam_runtime::rand::seeded_rng(seed),
-            DEFAULT_SIM_SHARDS,
+            DEFAULT_SIM_WORKERS,
         )
         .run(tokio_util::sync::CancellationToken::new())
         .await

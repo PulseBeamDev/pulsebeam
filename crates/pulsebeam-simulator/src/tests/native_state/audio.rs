@@ -324,7 +324,7 @@ impl WirePeer {
         &mut self,
         server: IpAddr,
         participant: &str,
-        cross_shard: bool,
+        cross_worker: bool,
     ) -> anyhow::Result<()> {
         let (source, transceiver) = publish_opus(
             &mut self.session,
@@ -508,7 +508,7 @@ impl WirePeer {
             source_endpoint: "rtc-wire",
             receiver_endpoint: "whep",
             direction: "publish-to-subscribe",
-            path: media_claims::local_path(cross_shard),
+            path: media_claims::local_path(cross_worker),
             grade: "decoded",
             codec: "opus",
             structure: "mono",
@@ -579,7 +579,7 @@ impl WirePeer {
 pub(super) async fn prove_whip_whep_opus(
     host: &NativeHost,
     server: IpAddr,
-    cross_shard: bool,
+    cross_worker: bool,
 ) -> anyhow::Result<()> {
     use pulsebeam_rtc_simulation::SrtpPreference;
     let (_lease, mut session) = host.media_session(None)?;
@@ -618,7 +618,7 @@ pub(super) async fn prove_whip_whep_opus(
         "whep-opus",
         RtpTransceiverDirection::ReceiveOnly,
     )?;
-    let before = media_claims::direct_matches(cross_shard);
+    let before = media_claims::direct_matches(cross_worker);
     let whep = connect_sdp_peer(
         &mut session,
         receiver,
@@ -686,7 +686,7 @@ pub(super) async fn prove_whip_whep_opus(
         frames >= MIN_ENCODED_FRAMES,
         "WHIP-to-WHEP Opus: {frames} frames, UDP {udp:?}"
     );
-    media_claims::assert_direct_delivery(cross_shard, before);
+    media_claims::assert_direct_delivery(cross_worker, before);
     anyhow::ensure!(
         [udp.sent, udp.received]
             .into_iter()
@@ -700,7 +700,7 @@ pub(super) async fn prove_whip_whep_opus(
         source_endpoint: "whip",
         receiver_endpoint: "whep",
         direction: "publish-to-subscribe",
-        path: media_claims::local_path(cross_shard),
+        path: media_claims::local_path(cross_worker),
         grade: "encoded",
         codec: "opus",
         structure: "mono",

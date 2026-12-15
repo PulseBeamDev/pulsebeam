@@ -6,7 +6,7 @@ import csv
 from pathlib import Path
 
 
-PATHS = ("same-shard", "cross-shard", "direct-lan", "direct-wan", "regional")
+PATHS = ("same-worker", "cross-worker", "direct-lan", "direct-wan", "regional")
 PROTECTION = "protected-base"
 KEY = ("endpoint", "direction", "codec", "structure", "capability")
 ENDPOINTS = {"native-rtc", "native-rtc-encoded-h264", "web-rtc", "lite", "rtc-wire", "whip", "whep"}
@@ -21,27 +21,27 @@ WITNESS_FIELDS = (
 SIM = "//crates/pulsebeam-simulator:media_fast"
 CORPUS = "//crates/pulsebeam-testdata:corpus_inventory"
 REPLAY = "//agents/pulsebeam-agent-core:codec_matrix"
-CROSS_SHARD_TEMPORAL = "lite_temporal_targets_change_native_decode_cadence_across_shards"
+CROSS_WORKER_TEMPORAL = "lite_temporal_targets_change_native_decode_cadence_across_workers"
 PROOFS = {
     "local-h264": f"{SIM} filter=whole_source_fabric_h264_reaches_",
-    "native-h264-temporal": f"{SIM} filters=dependency_descriptor_stream_is_forwarded_decodably_test,dependency_descriptor_stream_is_forwarded_decodably_across_shards_test",
+    "native-h264-temporal": f"{SIM} filters=dependency_descriptor_stream_is_forwarded_decodably_test,dependency_descriptor_stream_is_forwarded_decodably_across_workers_test",
     "native-h264-selectable": f"{SIM} filter=selected_fabric_temporal_dd_reaches (15 to 30 fps on the same receiver after settling)",
-    "lite-vp8-temporal": f"{SIM} filters=lite_temporal_vp8_targets_change_native_decode_cadence,{CROSS_SHARD_TEMPORAL} (bounded reacquisition, not gapless)",
-    "lite-h264-temporal": f"{SIM} filters=lite_temporal_h264_targets_change_native_decode_cadence,provisioned_wan_h264_temporal_targets_change_native_decode_cadence,{CROSS_SHARD_TEMPORAL} (bounded reacquisition, not gapless)",
+    "lite-vp8-temporal": f"{SIM} filters=lite_temporal_vp8_targets_change_native_decode_cadence,{CROSS_WORKER_TEMPORAL} (bounded reacquisition, not gapless)",
+    "lite-h264-temporal": f"{SIM} filters=lite_temporal_h264_targets_change_native_decode_cadence,provisioned_wan_h264_temporal_targets_change_native_decode_cadence,{CROSS_WORKER_TEMPORAL} (bounded reacquisition, not gapless)",
     "native-av1": f"{SIM} filter=native_claims_h264_and_av1_senders_after_join",
     "av1-no-dd": f"{SIM} filters=native_state_av1_decodes_with_adopted_fid,provisioned_av1_warm_whole_without_dd",
     "av1-dd": f"{SIM} filters=native_state_av1_carries_dd_without_selection,provisioned_av1_warm_whole_with_dd",
     "vp9-lite-whole": f"{SIM} filter=lite_whole_vp9_preserves_encoded_units (DD-free local only)",
     "av1-lite-wan": f"{SIM} filter=provisioned_wan_av1_whole_preserves_encoded_units",
     "lite-vp9-key-picture": f"{SIM} filter=lite_key_picture_vp9_targets_decode_complete_pictures (projected markers and native spatial decode)",
-    "lite-av1-spatial": f"{SIM} filter=lite_spatial_av1_targets_decode_complete_pictures (same shard and measured cross-shard)",
+    "lite-av1-spatial": f"{SIM} filter=lite_spatial_av1_targets_decode_complete_pictures (same worker and measured cross-worker)",
     "lite-av1-key-picture": f"{SIM} filter=lite_key_picture_av1_targets_decode_complete_pictures (projected markers and native spatial decode)",
-    "lite-av1-temporal": f"{SIM} filters=lite_temporal_av1_targets_change_native_decode_cadence,{CROSS_SHARD_TEMPORAL} (explicit DD emission, bounded reacquisition)",
+    "lite-av1-temporal": f"{SIM} filters=lite_temporal_av1_targets_change_native_decode_cadence,{CROSS_WORKER_TEMPORAL} (explicit DD emission, bounded reacquisition)",
     "av1-rtc-to-lite-dd": f"{SIM} filter=lite_whole_stock_av1_with_dd_decodes (whole-source only; RTC ingress does not guarantee DD)",
     "vp8-wan": f"{SIM} filter=provisioned_wan_vp8_whole_preserves_encoded_units",
     "vp9": f"{SIM} filters=lite_spatial_vp9_native_receiver,provisioned_wan_vp9_dd_decodes_and_recovers_after_loss",
     "vp9-independent": f"{SIM} filter=lite_independent_vp9_targets_decode_and_switch_on_one_subscription",
-    "vp9-temporal": f"{SIM} filters=lite_temporal_vp9_targets_change_native_decode_cadence,{CROSS_SHARD_TEMPORAL} (bounded reacquisition, not gapless)",
+    "vp9-temporal": f"{SIM} filters=lite_temporal_vp9_targets_change_native_decode_cadence,{CROSS_WORKER_TEMPORAL} (bounded reacquisition, not gapless)",
     "vp9-structure": f"{SIM} filter=lite_vp9_replaces_dependency_structure_on_one_binding (L1T2 to L1T3 at fixed target 1)",
     "browser": "//agents/pulsebeam-agent-web:web_runtime_browser native_platform_smoke (live-agent-contract and lite-agent-smoke)",
     "mixed-h264": f"{SIM} filters=lite_h264,lite_descriptor_h264",
@@ -85,7 +85,7 @@ PROTECTED_H264 = tuple(
 LOCAL_H264 = tuple(
     witness(path, owner, NATIVE_CASE + "sdp::" + owner, 3,
             source="whip", receiver="whep", codec="h264", structure="l1t1")
-    for path, owner in (("same-shard", "public_rtc_same_shard"), ("cross-shard", "public_rtc_cross_shard"))
+    for path, owner in (("same-worker", "public_rtc_same_worker"), ("cross-worker", "public_rtc_cross_worker"))
 )
 REGIONAL_H264 = (
     witness("regional", "public_rtc_regional", REGIONAL_CASE + "public_rtc::public_rtc_regional", 1,
@@ -102,14 +102,14 @@ EXECUTED_WITNESSES = {
     "whep-opus-identified-pcm": tuple(
         witness(path, owner, NATIVE_CASE + "native_opus_resource_lifetime" + suffix, 36,
                 source="rtc-wire", receiver="whep", codec="opus", structure="mono", predicate="source-pcm-identified")
-        for path, owner, suffix in (("same-shard", "endpoint_media_opus_lifetime_same_shard", "_same_shard"),
-                                     ("cross-shard", "endpoint_media_opus_lifetime", ""))
+        for path, owner, suffix in (("same-worker", "endpoint_media_opus_lifetime_same_worker", "_same_worker"),
+                                     ("cross-worker", "endpoint_media_opus_lifetime", ""))
     ),
     "whip-opus-encoded": tuple(
         witness(path, owner, NATIVE_CASE + "sdp::" + owner, 5,
                 source="whip", receiver="whep", codec="opus", structure="mono",
                 predicate="source-frames-received", grade="encoded")
-        for path, owner in (("same-shard", "public_rtc_same_shard"), ("cross-shard", "public_rtc_cross_shard"))
+        for path, owner in (("same-worker", "public_rtc_same_worker"), ("cross-worker", "public_rtc_cross_worker"))
     ),
     "whip-h264": LOCAL_H264 + REGIONAL_H264,
     "whep-h264": LOCAL_H264,

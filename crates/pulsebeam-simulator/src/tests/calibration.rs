@@ -209,7 +209,7 @@ async fn delivery(
     anyhow::bail!("public delivery deadline: {claim}/{phase}: {received:?}")
 }
 
-fn run(claim: &'static str, shards: usize, admission: bool) {
+fn run(claim: &'static str, workers: usize, admission: bool) {
     let seed = sim_seed();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
@@ -221,7 +221,7 @@ fn run(claim: &'static str, shards: usize, admission: bool) {
         .hosts([server, client])
         .expect("valid simulation topology");
     sim.serve(server, move || async move {
-        sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
+        sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), workers)
             .run(tokio_util::sync::CancellationToken::new())
             .await
             .map_err(Into::into)
@@ -259,7 +259,7 @@ fn run(claim: &'static str, shards: usize, admission: bool) {
         } else {
             let second = peer(client, server, "second", false).await?;
             ready(&second).await?;
-            evidence(claim, "premise", serde_json::json!({"shards": shards, "sequential_participants": 3, "intended_recipients": 2}));
+            evidence(claim, "premise", serde_json::json!({"workers": workers, "sequential_participants": 3, "intended_recipients": 2}));
             delivery(claim, &source, &[&first, &second], "fanout").await?;
             second.agent.close().await?;
         }

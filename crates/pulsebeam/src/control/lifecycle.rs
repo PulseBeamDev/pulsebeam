@@ -1717,10 +1717,10 @@ mod tests {
         ParticipantId::new(&format!("participant-{seed}")).unwrap()
     }
 
-    fn register(registry: &mut RoomRegistry, seed: u8, room_id: ProjectRoomKey, shard: usize) {
+    fn register(registry: &mut RoomRegistry, seed: u8, room_id: ProjectRoomKey, socket: usize) {
         let participant = participant(seed);
         let transport =
-            crate::SocketBinding::new(SocketId::try_from(shard).unwrap(), u64::from(seed));
+            crate::SocketBinding::new(SocketId::try_from(socket).unwrap(), u64::from(seed));
         registry.add_participant(participant, room_id.room, transport);
     }
 
@@ -1752,8 +1752,8 @@ mod tests {
 
     fn setup(participants: &[(u8, u8, usize)]) -> (TrackLifecycle, RoomRegistry) {
         let mut registry = RoomRegistry::new();
-        for (seed, room_seed, shard) in participants {
-            register(&mut registry, *seed, room(*room_seed), *shard);
+        for (seed, room_seed, socket) in participants {
+            register(&mut registry, *seed, room(*room_seed), *socket);
         }
         (TrackLifecycle::new(), registry)
     }
@@ -2118,14 +2118,14 @@ mod tests {
         use pulsebeam_core::fabric::{ExtensionKind, Profile};
         let mut registry = RoomRegistry::new();
         let mut lifecycle = TrackLifecycle::new();
-        let mut join = |id, shard, profile| {
+        let mut join = |id, socket, profile| {
             let connection = ConnectionId::new();
-            let shard = SocketId::try_from(shard).unwrap();
+            let socket = SocketId::try_from(socket).unwrap();
             registry
                 .commit_candidate(
                     participant(id),
                     room(1),
-                    crate::SocketBinding::new(shard, 1),
+                    crate::SocketBinding::new(socket, 1),
                     connection,
                     profile,
                 )
@@ -3644,7 +3644,7 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_multi_shard_state_machine_matches_a_simple_reference_model() {
+    fn deterministic_multi_socket_state_machine_matches_a_simple_reference_model() {
         let (mut lifecycle, registry) =
             setup(&[(1, 1, 0), (2, 1, 1), (3, 1, 1), (4, 1, 2), (5, 1, 2)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);

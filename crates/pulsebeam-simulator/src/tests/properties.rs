@@ -54,12 +54,12 @@ use std::time::Duration;
 
 #[test]
 /// Replays a failing run with `PULSEBEAM_SIM_SEED=<seed>` from the test output.
-fn sharding_differential_preserves_the_media_contract() {
-    for shards in [1, 2, 4, 8] {
+fn placement_differential_preserves_the_media_contract() {
+    for workers in [1, 2, 4, 8] {
         LocalNodeSim::new()
-            .with_shards(shards)
+            .with_workers(workers)
             .with_room(
-                Room::new("sharding-differential")
+                Room::new("placement-differential")
                     .with_participant(Participant::single_publisher("publisher"))
                     .with_participant(Participant::subscriber("subscriber")),
             )
@@ -69,7 +69,7 @@ fn sharding_differential_preserves_the_media_contract() {
                     duration: Duration::from_secs(8),
                 },
                 Step::CheckRxBytes {
-                    description: "the subscriber is served at every shard count",
+                    description: "the subscriber is served at every worker count",
                     participant: "subscriber",
                     min_bytes: 1,
                 },
@@ -173,11 +173,7 @@ impl Path {
     }
 }
 
-/// Whether the node is spread across shards.
-///
-/// Never generated before, and never named: which shard a participant lands on came out of the
-/// `SO_REUSEPORT` 4-tuple hash, so any plan whose outcome depended on placement was a coin flip
-/// dressed as an assertion.
+/// Variant names are locked corpus values and determine each replay subnet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 enum Placement {
     SingleShard,
@@ -185,7 +181,7 @@ enum Placement {
 }
 
 impl Placement {
-    fn shards(self) -> usize {
+    fn workers(self) -> usize {
         match self {
             Placement::SingleShard => 1,
             Placement::MultiShard => 3,
@@ -725,7 +721,7 @@ impl Scenario {
             .with_subnet(self.subnet(namespace))
             .with_link(self.path.profile())
             .with_bandwidth(self.capacity_bps)
-            .with_shards(self.placement.shards())
+            .with_workers(self.placement.workers())
             .with_room(room.with_participant(Participant::manual_subscriber("viewer", slots)))
             .run_collecting(plan);
         reports
@@ -734,10 +730,10 @@ impl Scenario {
             .expect("the viewer should have been measured")
     }
 
-    /// The same scenario with two viewers, at a chosen shard count, reporting on both.
+    /// The same scenario with two viewers, at a chosen worker count, reporting on both.
     ///
     /// Two because one cannot see the failures that matter here: a fanout serving only the first
-    /// subscriber on a shard looks perfect to a plan with one subscriber, and that is exactly how
+    /// subscriber on a worker looks perfect to a plan with one subscriber, and that is exactly how
     /// a data-topic drop stayed green.
     fn run_two_viewers(
         &self,
@@ -793,7 +789,7 @@ impl Scenario {
             .with_subnet(self.subnet(namespace))
             .with_link(self.path.profile())
             .with_bandwidth(self.capacity_bps)
-            .with_shards(placement.shards())
+            .with_workers(placement.workers())
             .with_room(room)
             .run_collecting(plan)
             .into_iter()
@@ -805,10 +801,10 @@ impl Scenario {
 
 /// What a subscriber observably got, coarse enough to survive a different packet schedule.
 ///
-/// Deliberately not bitrates or byte counts: two shard layouts schedule packets differently, so
+/// Deliberately not bitrates or byte counts: two worker layouts schedule packets differently, so
 /// those differ by a little every run and comparing them would report noise. What must not differ
 /// is *whether a subscriber was served at all* and *which publishers reached it* - the questions
-/// both cross-shard defects found so far got wrong.
+/// both cross-worker defects found so far got wrong.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct DeliverySignature {
     received_media: bool,
@@ -939,22 +935,8 @@ macro_rules! case_ne {
     };
 }
 
-/// How the node is sharded must not change who gets served.
-///
-/// A differential property: rather than asserting what the right outcome is, it runs the same
-/// scenario in two configurations that must agree, and reports the disagreement. That makes it the
-/// one oracle here immune to the problem every threshold has - there is no number to pick, no
-/// argument about what a correct controller should achieve, and no way for it to be quietly wrong
-/// in the way `QueueingDelayBelow` was.
-///
-/// Sharding is a placement decision. `SO_REUSEPORT` hashes a 4-tuple, so which worker owns a
-/// participant is not something the application chose and must not be something a subscriber can
-/// notice. Every cross-shard defect found so far is a difference this would have reported
-/// immediately and unambiguously: a data topic reaching only the first subscriber on a shard, and
-/// a keyframe path that went nowhere for a shard that joined the room late.
-///
-/// Bitrates are excluded on purpose - see [`DeliverySignature`]. Only the questions those bugs got
-/// wrong are compared.
+/// Compare the same scenario across worker counts. Delivery must agree even
+/// when scheduling changes bitrates. The locked corpus fixes the test and namespace keys.
 mod slow {
     use super::*;
 
@@ -976,13 +958,13 @@ mod slow {
                             .values()
                             .all(|s| s.received_media && s.served_origins == ["publisher"]),
                     "every intended viewer must decode the intended publisher before comparing \
-                 sharding ({scenario:?}, {single:?})"
+                 placement ({scenario:?}, {single:?})"
                 );
                 case_eq!(
                     reached,
                     &single,
                     &multi,
-                    "spreading the node across shards changed who was served. A subscriber cannot \
+                    "spreading the node across workers changed who was served. A subscriber cannot \
                  tell which worker owns it, so this is the SFU losing a stream to its own \
                  internal placement ({:?})",
                     scenario

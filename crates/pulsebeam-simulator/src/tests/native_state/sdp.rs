@@ -350,7 +350,7 @@ async fn join_whip_camera(
     .await
 }
 
-async fn prove_h264(host: &NativeHost, server: IpAddr, cross_shard: bool) -> anyhow::Result<()> {
+async fn prove_h264(host: &NativeHost, server: IpAddr, cross_worker: bool) -> anyhow::Result<()> {
     use RtpTransceiverDirection::{ReceiveOnly, SendOnly};
 
     let (_lease, mut session) = host.media_session(None)?;
@@ -379,7 +379,7 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_shard: bool) -> any
         tokio::time::sleep(Duration::from_millis(34)).await;
     }
 
-    if !cross_shard {
+    if !cross_worker {
         let (incompatible, _, _) = camera(&mut session, ReceiveOnly, b"0", b"42001f")?;
         let rejected = SdpRequest::gather(
             &mut session,
@@ -400,7 +400,7 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_shard: bool) -> any
         session.close_peer(incompatible)?;
     }
 
-    let before = media_claims::direct_matches(cross_shard);
+    let before = media_claims::direct_matches(cross_worker);
     let whep = request
         .apply(&mut session, receiver, request.post().await?)
         .await?;
@@ -429,9 +429,9 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_shard: bool) -> any
     let peaks = udp.peaks();
     anyhow::ensure!(
         decoded.len() >= MIN_DECODED_FRAMES,
-        "WHEP did not decode fresh Fabric H.264 (cross_shard={cross_shard}): {decoded:?}, UDP {peaks:?}"
+        "WHEP did not decode fresh Fabric H.264 (cross_worker={cross_worker}): {decoded:?}, UDP {peaks:?}"
     );
-    media_claims::assert_direct_delivery(cross_shard, before);
+    media_claims::assert_direct_delivery(cross_worker, before);
     anyhow::ensure!(
         peaks.sent_count > 0 && peaks.received_count > 0 && peaks.received <= 1_216,
         "H.264 protected WHEP datagrams exceeded the route budget: {peaks:?}",
@@ -441,7 +441,7 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_shard: bool) -> any
         source_endpoint: "whip",
         receiver_endpoint: "whep",
         direction: "publish-to-subscribe",
-        path: media_claims::local_path(cross_shard),
+        path: media_claims::local_path(cross_worker),
         grade: "decoded",
         codec: "h264",
         structure: "l1t1",
@@ -452,7 +452,7 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_shard: bool) -> any
         sample_min_frames: MIN_DECODED_FRAMES,
     })?;
     whep.delete().await?;
-    if !cross_shard {
+    if !cross_worker {
         whep.delete().await?;
     }
     whip.delete().await?;
@@ -467,12 +467,12 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_shard: bool) -> any
 }
 
 #[test]
-fn public_rtc_same_shard() -> anyhow::Result<()> {
+fn public_rtc_same_worker() -> anyhow::Result<()> {
     prove_public_rtc(1)
 }
 
 #[test]
-fn public_rtc_cross_shard() -> anyhow::Result<()> {
+fn public_rtc_cross_worker() -> anyhow::Result<()> {
     prove_public_rtc(2)
 }
 
@@ -481,15 +481,15 @@ enum PublicRtcCase {
     Media,
 }
 
-fn prove_public_rtc(shards: usize) -> anyhow::Result<()> {
-    run_public_rtc(shards, PublicRtcCase::Media)
+fn prove_public_rtc(workers: usize) -> anyhow::Result<()> {
+    run_public_rtc(workers, PublicRtcCase::Media)
 }
 
 pub(super) fn prove_joined_rtc_install() -> anyhow::Result<()> {
     run_public_rtc(1, PublicRtcCase::JoinedInstall)
 }
 
-fn run_public_rtc(shards: usize, case: PublicRtcCase) -> anyhow::Result<()> {
+fn run_public_rtc(workers: usize, case: PublicRtcCase) -> anyhow::Result<()> {
     let seed = super::super::common::sim_seed();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
@@ -498,7 +498,7 @@ fn run_public_rtc(shards: usize, case: PublicRtcCase) -> anyhow::Result<()> {
     let mut sim =
         crate::tests::common::network(seed, Duration::from_secs(15)).hosts([server, client])?;
     sim.serve(server, move || async move {
-        sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
+        sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), workers)
             .run(tokio_util::sync::CancellationToken::new())
             .await
             .map_err(Into::into)
@@ -521,10 +521,10 @@ fn run_public_rtc(shards: usize, case: PublicRtcCase) -> anyhow::Result<()> {
                 session.close_peer(publisher)?;
             }
             PublicRtcCase::Media => {
-                prove_h264(&host, server, shards > 1)
+                prove_h264(&host, server, workers > 1)
                     .await
                     .context("WHIP/WHEP H.264")?;
-                audio::prove_whip_whep_opus(&host, server, shards > 1)
+                audio::prove_whip_whep_opus(&host, server, workers > 1)
                     .await
                     .context("WHIP/WHEP Opus")?;
             }
@@ -532,5 +532,5 @@ fn run_public_rtc(shards: usize, case: PublicRtcCase) -> anyhow::Result<()> {
         Ok(())
     })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))
-        .map_err(|error| anyhow::anyhow!("public RTC ({shards} shards): {error:?}"))
+        .map_err(|error| anyhow::anyhow!("public RTC ({workers} workers): {error:?}"))
 }

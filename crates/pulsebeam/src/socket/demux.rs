@@ -367,9 +367,9 @@ mod tests {
 
     #[test]
     fn stale_retirement_cannot_detach_the_replacement_inbox() {
-        let shard = SocketId::new(0);
-        let old_address = SocketBinding::new(shard, 1);
-        let replacement_address = SocketBinding::new(shard, 2);
+        let socket = SocketId::new(0);
+        let old_address = SocketBinding::new(socket, 1);
+        let replacement_address = SocketBinding::new(socket, 2);
         let mut index = Demuxer::new();
 
         let (old, old_inbox) =
@@ -387,7 +387,7 @@ mod tests {
         let mut packet = batch(src(5000), vec![1]);
         packet.ecn = Some(net::Ecn::Ce);
         let received_at = packet.received_at.monotonic;
-        let offer = || pulsebeam_runtime::rt::EndpointInput::Udp((packet.clone(), shard));
+        let offer = || pulsebeam_runtime::rt::EndpointInput::Udp((packet.clone(), socket));
         assert!(!stale.offer(offer()));
         assert!(inbox.pop().is_none());
         assert!(index.delivery(replacement_address).unwrap().offer(offer()));
@@ -395,7 +395,7 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!(source, shard);
+        assert_eq!(source, socket);
         assert_eq!(received.received_at.monotonic, received_at);
         assert_eq!(received.ecn, packet.ecn);
         assert_eq!(UdpFlow::from(&received), src(5000));
@@ -457,13 +457,13 @@ mod tests {
     fn shared_raw_fixture_preserves_bootstrap_scope_and_cached_fallback() {
         let packet = stun_with_ufrag("005BR4HM003G000000000C1S04106105");
         let expected = SocketBinding::new(SocketId::new(7), 12345);
-        for (cluster, node, shards, accepted) in [
+        for (cluster, node, sockets, accepted) in [
             (0xABC, 0x1234, 8, true),
             (1, 0x1234, 8, false),
             (0xABC, 1, 8, false),
             (0xABC, 0x1234, 7, false),
         ] {
-            let mut demux = Demuxer::for_node(cluster, node, shards);
+            let mut demux = Demuxer::for_node(cluster, node, sockets);
             let candidate = demux.demux(&batch(src(1234), packet.clone()));
             assert_eq!(candidate, accepted.then_some(expected));
             let shared = pulsebeam_steer::classify_bootstrap(
@@ -471,7 +471,7 @@ mod tests {
                 pulsebeam_steer::NodeScope {
                     cluster_id: cluster,
                     node_id: node,
-                    socket_count: shards,
+                    socket_count: sockets,
                 },
             );
             assert_eq!(

@@ -27,7 +27,7 @@ the server has bound its UDP sockets, and the extension returns a
 `Box<dyn Steering>`.
 
 The default OSS server runs without an injected steering extension and retains
-the userspace cross-shard forwarding path. A higher layer may provide a
+the userspace socket redirection path. A higher layer may provide a
 Linux-specific implementation, including an eBPF-based one, without changing
 the OSS server or routing contracts.
 

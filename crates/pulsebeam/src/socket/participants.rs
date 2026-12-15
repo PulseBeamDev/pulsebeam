@@ -284,12 +284,12 @@ mod tests {
         use crate::control::{NegotiatedResources, controller::SignalingProtocol};
         use crate::entity::{ConnectionScope, ProjectRoomKey, RoomId};
 
-        let shard = SocketId::new(0);
+        let socket = SocketId::new(0);
         let room = ProjectRoomKey::fixture(RoomId::new("stage").unwrap());
         let participant = crate::entity::fixture_participant_id();
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let mut registry = metrics::with_local_recorder(&recorder, || {
-            ParticipantRegistry::new(shard, Endpoints::Capture)
+            ParticipantRegistry::new(socket, Endpoints::Capture)
         });
         let expect_live = |count| {
             let line = format!(r#"pulsebeam_endpoints_live{{socket="0"}} {count}"#);
@@ -304,7 +304,7 @@ mod tests {
         let (udp, _rx) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
         let mut install = |scope, index| {
             let connection_id = ConnectionId::new();
-            let transport = SocketBinding::new(shard, index);
+            let transport = SocketBinding::new(socket, index);
             registry
                 .insert(
                     ConnectionConfig {

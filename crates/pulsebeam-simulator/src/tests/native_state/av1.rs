@@ -442,7 +442,7 @@ pub(in crate::tests) async fn prove_stock_av1_dd_to_lite(
 async fn session(
     host: NativeHost,
     server: IpAddr,
-    cross_shard: bool,
+    cross_worker: bool,
     dd: bool,
 ) -> anyhow::Result<()> {
     let (mut publisher, _, source, parameters) =
@@ -479,7 +479,7 @@ async fn session(
     }
     let sink = viewer.session.receiver(receiver)?;
     viewer.session.attach_raw_video(sink)?;
-    let before = media_claims::direct_matches(cross_shard);
+    let before = media_claims::direct_matches(cross_worker);
     assert_eq!(
         install(&mut viewer, 1, subscription(&track, parameters)).await?,
         track
@@ -518,7 +518,7 @@ async fn session(
                 counter("fabric_rtp_av1_dd_enqueued") > carried_dd,
                 "no AV1 DD was admitted to the bounded RTP writer"
             );
-            media_claims::assert_direct_delivery(cross_shard, before);
+            media_claims::assert_direct_delivery(cross_worker, before);
             return Ok(());
         }
     };
@@ -558,7 +558,7 @@ async fn session(
     .context("no decoded Native AV1 after State FID adoption")??;
     assert_eq!((warmup.width, warmup.height), (1280, 720));
     let before_refresh = warmup.rtp_timestamp;
-    media_claims::assert_direct_delivery(cross_shard, before);
+    media_claims::assert_direct_delivery(cross_worker, before);
 
     tokio::time::sleep(Duration::from_millis(600)).await;
     let mut last = before_refresh;
@@ -787,7 +787,7 @@ fn native_state_av1_decodes_with_adopted_fid() {
 }
 
 #[test]
-fn native_state_av1_decodes_with_adopted_fid_across_shards() {
+fn native_state_av1_decodes_with_adopted_fid_across_workers() {
     prove_native_state_av1(2, false);
 }
 
@@ -797,11 +797,11 @@ fn native_state_av1_carries_dd_without_selection() {
 }
 
 #[test]
-fn native_state_av1_carries_dd_without_selection_across_shards() {
+fn native_state_av1_carries_dd_without_selection_across_workers() {
     prove_native_state_av1(2, true);
 }
 
-fn prove_native_state_av1(shards: usize, dd: bool) {
+fn prove_native_state_av1(workers: usize, dd: bool) {
     let seed = std::env::var("PULSEBEAM_SIM_SEED").map_or(1, |seed| seed.parse().unwrap());
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
@@ -817,14 +817,14 @@ fn prove_native_state_av1(shards: usize, dd: bool) {
     let uplink = Duration::from_millis(5);
     sim.latency(client, server, uplink..=uplink).unwrap();
     sim.serve(server, move || async move {
-        sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
+        sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), workers)
             .run(tokio_util::sync::CancellationToken::new())
             .await
             .map_err(Into::into)
     })
     .expect("register simulation host");
     sim.start(client, async move {
-        session(NativeHost::bind(client)?, server, shards > 1, dd).await?;
+        session(NativeHost::bind(client)?, server, workers > 1, dd).await?;
         Ok(())
     })
     .expect("register simulation host");

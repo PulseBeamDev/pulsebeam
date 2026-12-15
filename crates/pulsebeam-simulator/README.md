@@ -16,7 +16,7 @@ or failure injection.
 - `src/tests/common/client.rs` adapts scenario operations to complete native-agent desired-state revisions and coherent snapshots.
 - `src/tests/common/media.rs` owns deterministic encoded video and audio source behavior used only by simulation.
 - `src/tests/common/harness.rs` owns automatic discovery/subscription policy, lifecycle commands, reports, and bounded convergence checkpoints.
-- `src/tests/common/oracle.rs` models plan-derived intent and compares coherent control, shard, and client observations.
+- `src/tests/common/oracle.rs` models plan-derived intent and compares coherent control, service and client observations.
 - `src/tests/native_runtime.rs` is the narrow UniFFI-facing native-runtime vertical slice; the authored scenarios exercise the same runtime through the common harness.
 
 ## Native playback contracts
@@ -93,7 +93,7 @@ then check fresh output from that incarnation. A missing compatible slot or
 unsupported publication returns an explicit non-admission, not a different
 codec. Independent RTP encodings are not part of the public contract.
 
-Exercise same-shard and cross-shard routes separately, then provision two
+Exercise colocated and split-worker routes separately, then provision two
 edges joined by a direct peer link. Measure direct LAN and shaped WAN as
 separate link classes even when the forwarding implementation is shared.
 Use a provisioned region tree for discovery and a diamond with two distinct
@@ -241,7 +241,7 @@ Bazel's separate build/cache cost when changing these workloads.
 
 | Defect | Controlled premise | Public rejection |
 | --- | --- | --- |
-| Publication fanout serves only its first recipient | One shard, then three shards with sequential admissions and partition size one | In each placement, one subscriber receives the exact source, topic and payload, and the other misses the virtual deadline |
+| Publication fanout serves only its first recipient | One worker, then three workers with sequential admissions | In each placement, one subscriber receives the exact source, topic and payload, and the other misses the virtual deadline |
 | Negative materialization acknowledgement treated as success | Existing one-shot materialization failure consumed exactly once | Actual admission HTTP 201 instead of 503, observed through the SDK caller's HTTP host |
 
 Controls use the real native SDK and SFU without a private observer. The

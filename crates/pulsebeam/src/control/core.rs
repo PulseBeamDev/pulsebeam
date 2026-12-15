@@ -15,10 +15,10 @@ pub struct ControllerCore {
 }
 
 impl ControllerCore {
-    pub fn with_shards(shard_count: usize) -> Self {
+    pub fn with_sockets(socket_count: usize) -> Self {
         Self {
             registry: RoomRegistry::new(),
-            sockets: (0..shard_count).map(|_| HashSet::default()).collect(),
+            sockets: (0..socket_count).map(|_| HashSet::default()).collect(),
             last_binding: 0,
         }
     }

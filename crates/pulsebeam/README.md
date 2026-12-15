@@ -8,7 +8,7 @@ classify input and submit protected output.
 Read these contracts before changing the corresponding subsystem:
 
 - [Naming boundaries](docs/naming.md)
-- [Shard-owned movable dataplane](docs/shard-owned-dataplane.md)
+- [Dataplane ownership and movement](docs/shard-owned-dataplane.md)
 - [Packet routing and subscriber grants](docs/routing.md)
 - [Cluster topology and ownership (proposed)](docs/cluster.md)
 - [Linux server requirements](docs/linux-only.md)

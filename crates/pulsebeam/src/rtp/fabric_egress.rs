@@ -617,7 +617,7 @@ impl EndpointHints {
     /// successful admission. This performs no subscriber or path selection.
     #[allow(
         clippy::disallowed_types,
-        reason = "copy into the destination's RTC-owned immutable storage; Bytes never cross a shard handoff"
+        reason = "copy into the destination's RTC-owned immutable storage; Bytes never cross a service handoff"
     )]
     fn materialize_rtp<P: AsRef<[u8]>, E: AsRef<[u8]>>(
         &self,

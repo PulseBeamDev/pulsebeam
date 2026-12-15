@@ -1,5 +1,5 @@
 //! Optional trusted-network gossip. This service owns persistence and lifecycle,
-//! independently of shard execution and room authority.
+//! independently of service execution and room authority.
 pub(crate) mod admission;
 pub(crate) mod boot_announcement;
 mod config;

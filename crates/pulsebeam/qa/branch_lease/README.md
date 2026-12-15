@@ -43,7 +43,7 @@ replay reaches shared demand, reroute, first release with a surviving viewer,
 and final release. Its media observations confirm those lifecycle checkpoints;
 they are not a proof of general wire copy counts.
 
-An incomplete host or shard install is not a send grant. Reconciliation may
+An incomplete host or publication install is not a send grant. Reconciliation may
 stutter while a receipt is pending, or discard and fence the partial install
 on refusal, expiry or identity change. Child references are the live members
 of an ingress plan, not a separate mutable counter; a local subscriber can

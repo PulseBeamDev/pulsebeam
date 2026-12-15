@@ -918,7 +918,7 @@ impl ControllerActor {
         let provisioned = matches!(self.receipt_trust, Some(ReceiptAuthority::Provisioned(_)));
         if provisioned {
             // Logical withdrawal removes media immediately, but an endpoint
-            // remains occupied until every shard has applied the cutoff.
+            // remains occupied until the exact writer has settled.
             for (endpoint, claim) in self
                 .ownership
                 .retiring_claims()

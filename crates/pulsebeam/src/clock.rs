@@ -1,4 +1,4 @@
-//! The NTP timeline: the only clock representation that crosses a shard or
+//! The NTP timeline: the only clock representation that crosses a service or
 //! process boundary. `Instant` is local scheduling time and never leaves.
 //!
 //! Overflow is explicit here, and denied workspace-wide.
@@ -302,8 +302,7 @@ impl WallAnchor {
 #[cfg(test)]
 mod tests {
     // Tests assert by panicking; the process ending is the mechanism.
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
+
     #![allow(
         clippy::disallowed_types,
         clippy::disallowed_methods,

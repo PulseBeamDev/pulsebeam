@@ -128,7 +128,7 @@ spec fn publication_result<I, A, E>(
     }
 }
 
-// Only this transition turns shard installation evidence into a publication.
+// Only this transition turns socket installation evidence into a publication.
 // A failed installation can be retried only when revalidation succeeds.
 pub enum Finish<I, E> {
     Publish(Publication<I>),

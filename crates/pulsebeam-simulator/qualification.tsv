@@ -1,4 +1,4 @@
-endpoint	direction	codec	structure	capability	same-shard	cross-shard	direct-lan	direct-wan	regional	protected-base	evidence
+endpoint	direction	codec	structure	capability	same-worker	cross-worker	direct-lan	direct-wan	regional	protected-base	evidence
 native-rtc	publish	H264	L1T1	whole	observed	observed	gap	gap	gap	gap	local-h264
 native-rtc	both	H264	L1T3+DD	whole	observed	observed	gap	gap	gap	-	native-h264-temporal
 native-rtc	publish	H264	L1T3+DD	selectable	observed	observed	gap	gap	gap	gap	native-h264-selectable

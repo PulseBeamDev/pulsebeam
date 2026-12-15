@@ -11,7 +11,7 @@ use crate::tests::common::decoder::{
 };
 use crate::tests::common::media::{KeyframeRecoveryProbe, VbrProfile};
 use crate::tests::common::{
-    DEFAULT_SIM_SHARDS, RTC_PORT, reserve_subnet, sfu_node_builder, subnet_ip, subnet_ip_v6,
+    DEFAULT_SIM_WORKERS, RTC_PORT, reserve_subnet, sfu_node_builder, subnet_ip, subnet_ip_v6,
     unspecified_addr,
 };
 use anyhow::Context;
@@ -563,7 +563,7 @@ pub enum Step {
     },
     WaitForControllerStallEnd,
     CheckNativeInputDuringControllerStall,
-    ReconnectThroughForeignShard {
+    ReconnectThroughWrongSocket {
         description: &'static str,
         participant: &'static str,
     },
@@ -1862,7 +1862,7 @@ fn step_name(step: &Step) -> &'static str {
         Step::BeginControllerStall { .. } => "BeginControllerStall",
         Step::WaitForControllerStallEnd => "WaitForControllerStallEnd",
         Step::CheckNativeInputDuringControllerStall => "CheckNativeInputDuringControllerStall",
-        Step::ReconnectThroughForeignShard { .. } => "ReconnectThroughForeignShard",
+        Step::ReconnectThroughWrongSocket { .. } => "ReconnectThroughWrongSocket",
         Step::FailNextMaterialization { .. } => "FailNextMaterialization",
         Step::UdpDelay(_) => "UdpDelay",
         Step::Partition { .. } => "Partition",
@@ -2614,7 +2614,7 @@ async fn execute_plan(
                 );
             }
 
-            Step::ReconnectThroughForeignShard {
+            Step::ReconnectThroughWrongSocket {
                 description,
                 participant,
             } => {
@@ -2635,7 +2635,7 @@ async fn execute_plan(
                 tokio::time::timeout(Duration::from_secs(5), async {
                     injected
                         .await
-                        .context("foreign-shard bootstrap input cancelled")?;
+                        .context("wrong-socket bootstrap input cancelled")?;
                     loop {
                         let handle = get_handle(handles, participant, description)?;
                         if handle.connected()
@@ -2648,7 +2648,7 @@ async fn execute_plan(
                 })
                 .await
                 .context(
-                    "foreign-shard bootstrap did not settle within the initial admission horizon",
+                    "wrong-socket bootstrap did not settle within the initial admission horizon",
                 )??;
             }
 
@@ -5274,7 +5274,7 @@ fn assert_room_state_consistent(handles: &PlanHandles, after: &str) {
     }
 }
 
-// Includes ICE-Lite idle detection and control/shard retirement.
+// Includes ICE-Lite idle detection and control/worker retirement.
 const CRASH_RETIREMENT_BUDGET: Duration = Duration::from_secs(20);
 
 fn require_native_audio(
@@ -6086,7 +6086,7 @@ pub struct LinkProfile {
     /// How long the receiver may coalesce same-source datagrams into one GRO
     /// batch.
     ///
-    /// A NAPI poll interval, so it belongs to the NIC rather than to the shard
+    /// A NAPI poll interval, so it belongs to the NIC rather than to the worker
     /// scheduler — pinning it to the timer quantum only looked right while the
     /// two happened to share a value.
     pub gro_window: Duration,
@@ -6277,7 +6277,7 @@ pub struct LocalNodeSim {
     tcp_only: bool,
     udp_only: bool,
     passive_tcp_deadline: Option<Duration>,
-    num_shards: usize,
+    num_workers: usize,
     link: LinkProfile,
     ipv6: bool,
     predeclare_topics: bool,
@@ -6302,7 +6302,7 @@ impl LocalNodeSim {
             // exercise reliable-stream framing only in explicit TCP scenarios.
             udp_only: true,
             passive_tcp_deadline: None,
-            num_shards: DEFAULT_SIM_SHARDS,
+            num_workers: DEFAULT_SIM_WORKERS,
             link: LinkProfile::default(),
             ipv6: false,
             predeclare_topics: true,
@@ -6390,15 +6390,11 @@ impl LocalNodeSim {
         self
     }
 
-    /// Spread the node across N worker shards.
-    ///
-    /// Independent of [`Self::with_tcp_only`]. Over UDP the shard a datagram
-    /// reaches is chosen by the `SO_REUSEPORT` group, which hashes its 4-tuple
-    /// exactly as the kernel does — so a plan that sets this is also exercising
-    /// the demuxer's shard check and the arrival path a real deployment uses.
-    pub fn with_shards(mut self, n: usize) -> Self {
-        assert!(n > 0, "a simulation node must have at least one shard");
-        self.num_shards = n;
+    /// Bind one reuseport socket per virtual worker. The initial socket can
+    /// differ from the owner named by the ICE binding.
+    pub fn with_workers(mut self, n: usize) -> Self {
+        assert!(n > 0, "a simulation node must have at least one worker");
+        self.num_workers = n;
         self
     }
 
@@ -6486,7 +6482,7 @@ impl LocalNodeSim {
         let udp_only = self.udp_only;
         let passive_tcp_deadline = self.passive_tcp_deadline;
         let rtc_addr = SocketAddr::new(server_ip, RTC_PORT);
-        let num_shards = self.num_shards;
+        let num_workers = self.num_workers;
         let mut name_to_ip = PlanIps::new();
         name_to_ip.insert("server", server_ip);
         let mut endpoints = BTreeMap::new();
@@ -6532,7 +6528,7 @@ impl LocalNodeSim {
             let startup_tx = startup_tx.clone();
             async move {
                 let rng = pulsebeam_runtime::rand::seeded_rng(seed);
-                let mut builder = sfu_node_builder(server_ip, rng, num_shards)
+                let mut builder = sfu_node_builder(server_ip, rng, num_workers)
                     .with_sim_startup_notification(startup_tx);
                 if tcp_only {
                     builder = builder.tcp_only();

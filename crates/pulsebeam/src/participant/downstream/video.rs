@@ -1030,7 +1030,7 @@ pub struct AllocationEngine {
 }
 
 /// Measurement handles for the encodings this participant can see, cached from
-/// the forward path. The publisher's shard owns the originals; the controller
+/// the forward path. The publishing endpoint owns the originals; the controller
 /// never sees them.
 impl AllocationEngine {
     /// Capture the measurements of every layer reachable from `slots`.
@@ -1948,8 +1948,6 @@ mod allocation_tests;
 #[cfg(test)]
 mod alloc_test_support {
     // Tests assert by panicking; the process ending is the mechanism.
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::*;
     use crate::entity::ParticipantId;
     use crate::media::SimulcastLayer;
@@ -1957,7 +1955,7 @@ mod alloc_test_support {
     use crate::track::UpstreamTrack;
     use crate::track::test_utils::make_video_track;
 
-    /// Measurement handles standing in for what the publisher's shard would
+    /// Measurement handles standing in for what the publishing endpoint would
     /// have supplied. Seeded active, which is what the old `inactive(false)`
     /// loops did.
     pub(super) fn states_for(track: &Track) -> LayerStates {
@@ -2002,8 +2000,6 @@ mod alloc_test_support {
 #[cfg(test)]
 mod assignment_tests {
     // Tests assert by panicking; the process ending is the mechanism.
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::alloc_test_support::*;
     use super::*;
     use crate::entity::{ConnectionId, PublicationKey, TrackKind};

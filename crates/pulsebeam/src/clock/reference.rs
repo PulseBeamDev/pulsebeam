@@ -1,5 +1,5 @@
 //! Node-local authority. The control runtime samples the host and publishes
-//! complete values; shards project them using their existing monotonic time.
+//! complete values; services project them using their existing monotonic time.
 
 use std::path::PathBuf;
 
@@ -322,7 +322,7 @@ impl Authority {
             snapshot: Snapshot {
                 #[allow(
                     clippy::disallowed_types,
-                    reason = "one immutable UTC policy handed to shards"
+                    reason = "one immutable UTC policy handed to services"
                 )]
                 policy: std::sync::Arc::new(policy),
                 anchor: sample,

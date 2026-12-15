@@ -380,7 +380,7 @@ mod tests {
         let participant = crate::entity::fixture_participant_id();
         let room = room_id("stage");
         let joined = ProjectRoomKey::fixture(room);
-        let shard = SocketId::new(0);
+        let socket = SocketId::new(0);
         registry.add_participant(participant, room, transport(0, 0));
         let version = registry.catalog_version();
         let endpoint = EndpointKey {
@@ -389,7 +389,7 @@ mod tests {
         };
         let joined_connection = registry.get_endpoint(endpoint).unwrap().connection_id;
         let connection = ConnectionId::new();
-        let address = SocketBinding::new(shard, 1);
+        let address = SocketBinding::new(socket, 1);
 
         registry
             .commit_unjoined(
@@ -446,8 +446,8 @@ mod tests {
         ConnectionId::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, sequence])
     }
 
-    fn transport(shard: usize, slot: u32) -> SocketBinding {
-        SocketBinding::new(SocketId::try_from(shard).unwrap(), u64::from(slot))
+    fn transport(socket: usize, slot: u32) -> SocketBinding {
+        SocketBinding::new(SocketId::try_from(socket).unwrap(), u64::from(slot))
     }
 
     #[test]

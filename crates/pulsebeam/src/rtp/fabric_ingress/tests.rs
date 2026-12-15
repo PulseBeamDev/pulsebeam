@@ -586,7 +586,7 @@ fn co_occurring_metadata_is_not_stripped_to_fit() {
 #[test]
 fn endpoint_identity_uses_one_original_across_retry_wrap_and_cutoff() {
     use pulsebeam_core::fabric::media_source::Admission;
-    use pulsebeam_runtime::time::{Duration, Instant as ShardInstant};
+    use pulsebeam_runtime::time::{Duration, Instant as ArrivalTime};
 
     let mut identity = MediaIdentity::new(
         Profile::H264,
@@ -598,9 +598,9 @@ fn endpoint_identity_uses_one_original_across_retry_wrap_and_cutoff() {
         },
     )
     .unwrap();
-    let now = ShardInstant::now();
+    let now = ArrivalTime::now();
     let input =
-        |arrival: ShardInstant, sequence, payload: &'static [u8], protected_bytes| MediaIngress {
+        |arrival: ArrivalTime, sequence, payload: &'static [u8], protected_bytes| MediaIngress {
             arrival: arrival.into(),
             position: Position::LowSequence(sequence),
             protected_bytes: NonZeroU16::new(protected_bytes),

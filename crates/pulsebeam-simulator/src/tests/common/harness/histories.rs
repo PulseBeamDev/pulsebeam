@@ -317,7 +317,7 @@ impl Transition {
                 );
             }
             // Catalog removal is terminal within one admission. A rebuilt client's fresh
-            // Catalog has a new source key, unlike independently lagging shard imports.
+            // Catalog has a new source key, unlike independently lagging worker imports.
             self.causal(
                 format!("client:{name}:{:?}", observed.admission),
                 observed.snapshot.publications.keys().cloned().collect(),

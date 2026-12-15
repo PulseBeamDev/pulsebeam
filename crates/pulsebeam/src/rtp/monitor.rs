@@ -109,20 +109,7 @@ pub enum StreamQuality {
     Excellent = 2,
 }
 
-/// One encoding's measurements, as a value.
-///
-/// Deliberately plain and `Copy`. This was an `Arc` of eight atomics shared
-/// between the publisher's shard and every subscriber's, which was wrong twice
-/// over: the refcount crossed cores on a per-packet path, and eight independent
-/// atomic reads never formed a consistent view — an allocation pass could see
-/// `decode_targets` from a new Dependency Descriptor structure alongside a
-/// `decode_target_kbps` ladder from the previous one, and cost a rung that did
-/// not exist. See `crates/pulsebeam/docs/thread-per-core.md`.
-///
-/// A snapshot is produced whole by the shard that measures, and travels to the
-/// shards that consume it. One value is one coherent view by construction, and
-/// it works unchanged when the consumer is on another node, where there is no
-/// memory to share.
+/// Publish the complete measurement so target costs and dependency structure agree.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StreamStats {
     pub inactive: bool,
@@ -1017,8 +1004,7 @@ impl BitrateEstimate {
 
 #[cfg(test)]
 mod test {
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
+
     // Fixtures build timelines by hand; an overflow in one should fail the
     // test rather than clamp into a passing state.
     use super::*;

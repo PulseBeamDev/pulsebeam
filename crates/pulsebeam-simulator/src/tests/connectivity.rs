@@ -257,8 +257,8 @@ fn default_udp_batch_path_coalesces_and_reassembles_media() {
     );
 }
 
-fn cross_shard_media_room() -> Room {
-    Room::new("cross-shard-media")
+fn cross_worker_media_room() -> Room {
+    Room::new("cross-worker-media")
         .with_participant(Participant::single_publisher("publisher"))
         .with_participant(Participant::subscriber("subscriber"))
 }
@@ -267,7 +267,7 @@ fn cross_shard_media_room() -> Room {
 /// Replays a failing run with `PULSEBEAM_SIM_SEED=<seed>` from the test output.
 fn controller_stall_keeps_established_media_alive() {
     LocalNodeSim::new()
-        .with_room(cross_shard_media_room())
+        .with_room(cross_worker_media_room())
         .run(vec![
             Step::Run {
                 description: "establish media before the controller stall",
@@ -303,14 +303,14 @@ fn controller_stall_keeps_established_media_alive() {
         ]);
 }
 
-/// A foreign-shard bootstrap supports readmission and fresh source delivery.
-/// Exact packet forwarding is protected in the shard owner's unit tests.
+/// A wrong-socket bootstrap supports readmission and fresh source delivery.
+/// Exact packet forwarding is protected in the worker owner's unit tests.
 ///
 /// Replays a failing run with `PULSEBEAM_SIM_SEED=<seed>` from the test output.
 #[test]
-fn foreign_shard_bootstrap_recovers_to_fresh_source_video() {
+fn wrong_socket_bootstrap_recovers_to_fresh_source_video() {
     LocalNodeSim::new()
-        .with_room(cross_shard_media_room())
+        .with_room(cross_worker_media_room())
         .run(vec![
             Step::Run {
                 description: "establish the media path",
@@ -327,12 +327,12 @@ fn foreign_shard_bootstrap_recovers_to_fresh_source_video() {
                 min_frames: 1,
                 min_resolution: (1, 180),
             },
-            Step::ReconnectThroughForeignShard {
+            Step::ReconnectThroughWrongSocket {
                 description: "redirect one bootstrap datagram and establish a new source incarnation",
                 participant: "publisher",
             },
             Step::WaitForVideoAtResolution {
-                description: "The readmitted source independently decodes after foreign-shard bootstrap",
+                description: "The readmitted source independently decodes after wrong-socket bootstrap",
                 participant: "subscriber",
                 publishers: &["publisher"],
                 min_resolution: (1, 180),
@@ -411,7 +411,7 @@ fn failed_materialization_does_not_connect_the_participant() {
 #[test]
 fn track_publication_converges_to_decoded_delivery() {
     LocalNodeSim::new()
-        .with_room(cross_shard_media_room())
+        .with_room(cross_worker_media_room())
         .run(vec![
             Step::Run {
                 description: "settle observation, publication, and plan in order",
@@ -504,13 +504,9 @@ fn ipv6_tcp_simulation_test() {
         ]);
 }
 
-/// Reproduces the Chrome-with-UDP-disabled failure: with two shards the hash of
-/// a client's `peer_addr` and the hash of `room_id` can land on different shards,
-/// causing TCP egress to be silently dropped.
-///
-/// The fix routes egress cross-shard via `CrossShardEvent::TcpEgressForward`.
+/// Exercise framed output and subscriber delivery with several socket owners.
 #[test]
-fn tcp_multi_shard_simulation_test() {
+fn tcp_multi_worker_simulation_test() {
     LocalNodeSim::new()
         .with_tcp_only()
         .with_room(
@@ -522,68 +518,68 @@ fn tcp_multi_shard_simulation_test() {
         )
         .run(vec![
             Step::Run {
-                description: "Establish multi-shard TCP flow",
+                description: "Establish multi-worker TCP flow",
                 duration: Duration::from_secs(50),
             },
             Step::CheckRxBytes {
-                description: "Bob receives over multi-shard TCP",
+                description: "Bob receives over multi-worker TCP",
                 participant: "bob",
                 min_bytes: 1,
             },
             Step::CheckVideoQuality {
-                description: "Bob decodes multi-shard TCP video",
+                description: "Bob decodes multi-worker TCP video",
                 participant: "bob",
                 quality: VideoQuality::min_frames(50),
             },
             Step::CheckRxBytes {
-                description: "Carol receives over her multi-shard TCP route",
+                description: "Carol receives over her multi-worker TCP route",
                 participant: "carol",
                 min_bytes: 1,
             },
             Step::CheckVideoQuality {
-                description: "Carol decodes multi-shard TCP video",
+                description: "Carol decodes multi-worker TCP video",
                 participant: "carol",
                 quality: VideoQuality::min_frames(50),
             },
             Step::CheckRxBytes {
-                description: "Dave receives over his multi-shard TCP route",
+                description: "Dave receives over his multi-worker TCP route",
                 participant: "dave",
                 min_bytes: 1,
             },
             Step::CheckVideoQuality {
-                description: "Dave decodes multi-shard TCP video",
+                description: "Dave decodes multi-worker TCP video",
                 participant: "dave",
                 quality: VideoQuality::min_frames(50),
             },
             Step::DeclarePublishTopic {
                 mode: DataDelivery::Latest,
-                description: "Alice declares a multi-shard TCP data topic",
+                description: "Alice declares a multi-worker TCP data topic",
                 participant: "alice",
                 topic: "tcp_topic",
             },
             Step::DeclareSubscribeTopic {
                 mode: DataDelivery::Latest,
-                description: "Bob subscribes to the multi-shard TCP data topic",
+                description: "Bob subscribes to the multi-worker TCP data topic",
                 participant: "bob",
                 topic: "tcp_topic",
             },
             Step::Run {
-                description: "Open the multi-shard TCP data channel",
+                description: "Open the multi-worker TCP data channel",
                 duration: Duration::from_secs(1),
             },
             Step::PublishData {
                 mode: DataDelivery::Latest,
-                description: "Alice sends one multi-shard TCP data payload",
+                description: "Alice sends one multi-worker TCP data payload",
                 participant: "alice",
                 topic: "tcp_topic",
                 data: b"tcp-data",
             },
             Step::Run {
-                description: "Deliver the multi-shard TCP data payload",
+                description: "Deliver the multi-worker TCP data payload",
                 duration: Duration::from_secs(1),
             },
             Step::CheckDataCount {
-                description: "Bob receives exactly one multi-shard TCP data payload",
+                description: "Bob receives exactly one multi-worker TCP data payload",
                 participant: "bob",
                 topic: "tcp_topic",
                 expected: 1,
@@ -1082,7 +1078,7 @@ fn abrupt_exit_chaos_test() {
 
 /// Verify decodable UDP media when admission balances the publisher and subscribers across socket owners.
 #[test]
-fn cross_shard_video_is_forwarded_decodably_test() {
+fn cross_worker_video_is_forwarded_decodably_test() {
     LocalNodeSim::new()
         .with_room(
             Room::new("room1")
@@ -1092,11 +1088,11 @@ fn cross_shard_video_is_forwarded_decodably_test() {
         )
         .run(vec![
             Step::Run {
-                description: "Alice publishes; Bob and Carol subscribe from other shards",
+                description: "Alice publishes; Bob and Carol subscribe from other workers",
                 duration: Duration::from_secs(20),
             },
             Step::CheckVideoDecodedFromInterval {
-                description: "Bob independently decodes Alice across owner shards",
+                description: "Bob independently decodes Alice across workers",
                 participant: "bob",
                 publisher: "alice",
                 min_frames: 1,
@@ -1110,7 +1106,7 @@ fn cross_shard_video_is_forwarded_decodably_test() {
                 min_resolution: (1, 180),
             },
             Step::CheckVideoQuality {
-                description: "Bob decodes a stream that crossed a shard boundary",
+                description: "Bob decodes a stream that crossed a worker boundary",
                 participant: "bob",
                 quality: VideoQuality::min_frames(100).allow_gaps(5),
             },

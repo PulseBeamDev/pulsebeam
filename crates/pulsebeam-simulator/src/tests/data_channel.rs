@@ -55,7 +55,7 @@ fn data_channel_pubsub_forwarding_test() {
             // The bystander. `sub2` is in the room and never subscribed, so delivery to it would
             // be the SFU sending a topic to someone who did not ask for it. Nothing asserted this
             // before, and a plan that creates a participant it never checks is how the
-            // cross-shard fanout defect stayed green.
+            // cross-worker fanout defect stayed green.
             Step::CheckDataNotReceived {
                 description: "A participant that never subscribed receives nothing",
                 participant: "sub2",
@@ -544,7 +544,7 @@ fn lossy_data_topic_survives_same_identity_connection_recovery() {
 }
 
 #[test]
-fn lossy_topic_reconfiguration_preserves_cross_shard_delivery() {
+fn lossy_topic_reconfiguration_preserves_cross_worker_delivery() {
     lossy_topic_reconfiguration(true);
 }
 
@@ -683,7 +683,7 @@ fn lossy_topic_reconfiguration(publisher_first: bool) {
     }
     LocalNodeSim::new()
         .without_initial_topics()
-        .with_shards(2)
+        .with_workers(2)
         .with_link(LinkProfile::fiber())
         .with_room(
             Room::new("lossy-reconfiguration")
@@ -770,10 +770,10 @@ fn late_lossy_subscriber_receives_fresh_units_without_replay() {
 }
 
 #[test]
-fn cross_shard_data_channel_forwarding_test() {
+fn cross_worker_data_channel_forwarding_test() {
     LocalNodeSim::new()
         .with_room(
-            Room::new("room-data-xshard")
+            Room::new("room-data-xworker")
                 .with_participant(Participant::data_participant("pub"))
                 .with_participant(Participant::data_participant("sub"))
                 .with_participant(Participant::data_participant("sub2")),
@@ -783,19 +783,19 @@ fn cross_shard_data_channel_forwarding_test() {
                 mode: DataDelivery::Latest,
                 description: "Publisher declares topic",
                 participant: "pub",
-                topic: "xshard_topic",
+                topic: "xworker_topic",
             },
             Step::DeclareSubscribeTopic {
                 mode: DataDelivery::Latest,
-                description: "Subscriber on another shard subscribes",
+                description: "Subscriber on another worker subscribes",
                 participant: "sub",
-                topic: "xshard_topic",
+                topic: "xworker_topic",
             },
             Step::DeclareSubscribeTopic {
                 mode: DataDelivery::Latest,
-                description: "And a second, so at least one lands off-shard",
+                description: "And a second, so at least one lands off-worker",
                 participant: "sub2",
-                topic: "xshard_topic",
+                topic: "xworker_topic",
             },
             Step::Run {
                 description: "Let the destination install its data route",
@@ -805,25 +805,25 @@ fn cross_shard_data_channel_forwarding_test() {
                 mode: DataDelivery::Latest,
                 description: "Publisher sends payload",
                 participant: "pub",
-                topic: "xshard_topic",
-                data: b"hello-across-shards",
+                topic: "xworker_topic",
+                data: b"hello-across-workers",
             },
             Step::Run {
-                description: "Let the payload cross the shard boundary",
+                description: "Let the payload cross the worker boundary",
                 duration: Duration::from_secs(1),
             },
             Step::CheckDataReceived {
-                description: "Subscriber received it over a cross-shard route",
+                description: "Subscriber received it over a cross-worker route",
                 participant: "sub",
-                topic: "xshard_topic",
-                expected: b"hello-across-shards",
+                topic: "xworker_topic",
+                expected: b"hello-across-workers",
             },
             // Both recipients must receive: success on one route cannot prove fanout.
             Step::CheckDataReceived {
                 description: "So did the second subscriber, wherever it landed",
                 participant: "sub2",
-                topic: "xshard_topic",
-                expected: b"hello-across-shards",
+                topic: "xworker_topic",
+                expected: b"hello-across-workers",
             },
         ]);
 }

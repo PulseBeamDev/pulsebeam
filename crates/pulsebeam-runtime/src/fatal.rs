@@ -20,7 +20,7 @@
 //!
 //! - **Startup.** A node that cannot bind its socket, build its runtime or
 //!   register its signal handlers has nothing to degrade *to*.
-//! - **Diverged state.** A shard filling the control queue it cannot block on:
+//! - **Diverged state.** A service filling the control queue it cannot block on:
 //!   the node's view of the topology is already wrong and every later routing
 //!   decision is made on stale data.
 //!

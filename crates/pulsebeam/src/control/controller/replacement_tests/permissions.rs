@@ -256,7 +256,7 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
 async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_publications() {
     use crate::control::sdp::{self, Selection};
     let mut actor = actor();
-    let shard = SocketId::new(0);
+    let socket = SocketId::new(0);
     actor.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
         "127.0.0.1:6000".parse().unwrap(),
     )]);
@@ -269,7 +269,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
     let now = pulsebeam_runtime::time::Instant::now();
     let wall = SystemTime::now();
     let offer = sdp_offer(str0m::media::Direction::RecvOnly);
-    let codec_probe = actor.core.reserve_transport(shard);
+    let codec_probe = actor.core.reserve_transport(socket);
     let (rtc, _, _) = actor
         .negotiator
         .create_answer(
@@ -298,7 +298,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
             ["backdrop", "camera"],
         ),
     ] {
-        let address = actor.core.reserve_transport(shard);
+        let address = actor.core.reserve_transport(socket);
         let connection = connection_id(index);
         let expiry = wall.duration_since(UNIX_EPOCH).unwrap().as_secs() + 60;
         let publisher = authorization_lease(expiry, wall, now, room.as_str(), room, owner);
@@ -470,7 +470,7 @@ fn subscriber_effects(
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn default_subscriptions_filter_candidates_and_routes_without_destroying_broad_intent() {
-    let mut actor = actor_with_shards(2);
+    let mut actor = actor_with_sockets(2);
     let room = RoomId::new("sdp-scope").unwrap();
     let publisher = ParticipantId::new("publisher").unwrap();
     let other = ParticipantId::new("other").unwrap();
@@ -484,12 +484,12 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
         Some(GrantKind::Audio),
         None,
     );
-    for (index, (participant, shard)) in [(publisher, 0), (other, 0), (subscriber, 1)]
+    for (index, (participant, socket)) in [(publisher, 0), (other, 0), (subscriber, 1)]
         .into_iter()
         .enumerate()
     {
-        let shard = SocketId::try_from(shard).unwrap();
-        let transport = actor.core.reserve_transport(shard);
+        let socket = SocketId::try_from(socket).unwrap();
+        let transport = actor.core.reserve_transport(socket);
         actor
             .commit_reserved_candidate(
                 participant,

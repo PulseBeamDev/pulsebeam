@@ -458,7 +458,7 @@ pub(super) async fn mixed_opus_exchange(
                     );
                     ensure!(
                         pulsebeam::sim_metrics::routing_counter("direct_match_split_owners") > 0,
-                        "mixed Opus must cross shard owners"
+                        "mixed Opus must cross worker owners"
                     );
                     return Ok(());
                 }

@@ -631,9 +631,15 @@ verus_proof_test(
 
 py_test(
     name = "protection_envelope_owner",
-    srcs = ["qa/protection_envelope_owner.py"],
+    srcs = ["qa/exact_rust_witnesses.py"],
+    main = "qa/exact_rust_witnesses.py",
     size = "small",
-    args = ["$(rootpath :transport_conformance)"],
+    args = [
+        "$(rootpath :transport_conformance)",
+        "link::wan_host::tests::protected_send_receipts_charge_only_live_windows_on_the_hop",
+        "link::wan_host::tests::protected_boundary_datagrams_reach_only_activated_publication_windows",
+        "link::wan_host::tests::warm_receive_relays_authenticated_media_without_a_local_subscriber",
+    ],
     data = [":transport_conformance"],
     target_compatible_with = ["@platforms//os:linux"],
 )
@@ -706,7 +712,7 @@ test_suite(
 )
 
 py_test(
-    name = "shard_plan_owner",
+    name = "fabric_install_owner",
     srcs = ["qa/exact_rust_witnesses.py"],
     main = "qa/exact_rust_witnesses.py",
     size = "small",
@@ -732,11 +738,11 @@ py_test(
 )
 
 test_suite(
-    name = "shard_plan_proof",
+    name = "fabric_install_proof",
     tests = [
-        ":shard_plan_owner",
-        "//crates/pulsebeam-simulator:shard_plan_delivery_replay",
-        "//crates/pulsebeam-simulator:shard_plan_replay",
+        ":fabric_install_owner",
+        "//crates/pulsebeam-simulator:fabric_install_delivery_replay",
+        "//crates/pulsebeam-simulator:fabric_install_replay",
     ],
 )
 
@@ -945,22 +951,11 @@ rust_test(
     proc_macro_deps = ["@crates//:async-trait"],
 )
 
-py_test(
-    name = "socket_handoff_tcp_owner",
-    srcs = ["qa/socket_handoff_contract.py"],
-    main = "qa/socket_handoff_contract.py",
-    size = "small",
-    args = ["$(rootpath :transport_conformance)"],
-    data = [":transport_conformance"],
-    tags = ["cpu:2"],
-    target_compatible_with = ["@platforms//os:linux"],
-    visibility = ["//visibility:private"],
-)
-
 test_suite(
     name = "socket_handoff_contract",
     tests = [
-        ":socket_handoff_tcp_owner",
+        # Run the real ICE-TCP pair once, under the native owner's resource reservation.
+        ":transport_conformance",
         "//crates/pulsebeam-tcp:unit_tests",
         "//crates/pulsebeam-udp:transport_conformance",
     ],

@@ -70,15 +70,15 @@ fn lite_mixed_keeps_control_media_and_reliable_data_progressing() {
 fn lite_h264_exchanges_with_webrtc_encoded_endpoints() {
     run_media_witness(|host| Scenario::MixedH264 {
         host,
-        cross_shard: true,
+        cross_worker: true,
     });
 }
 
 #[test]
-fn lite_h264_same_shard() {
+fn lite_h264_same_worker() {
     run_media_witness(|host| Scenario::MixedH264 {
         host,
-        cross_shard: false,
+        cross_worker: false,
     });
 }
 
@@ -133,29 +133,29 @@ fn lite_spatial_av1_targets_decode_complete_pictures() {
 }
 
 #[test]
-fn lite_spatial_av1_targets_decode_complete_pictures_across_shards() {
-    prove_cross_shard_target_switches(dd_video::Graph::Av1Spatial);
+fn lite_spatial_av1_targets_decode_complete_pictures_across_workers() {
+    prove_cross_worker_target_switches(dd_video::Graph::Av1Spatial);
 }
 
 #[test]
-fn lite_temporal_targets_change_native_decode_cadence_across_shards() {
+fn lite_temporal_targets_change_native_decode_cadence_across_workers() {
     for graph in [
         Graph::H264Temporal,
         Graph::Vp8Temporal,
         Graph::Temporal,
         Graph::Av1Temporal,
     ] {
-        prove_cross_shard_target_switches(graph);
+        prove_cross_worker_target_switches(graph);
     }
 }
 
-fn prove_cross_shard_target_switches(graph: dd_video::Graph) {
+fn prove_cross_worker_target_switches(graph: dd_video::Graph) {
     let split = || pulsebeam::sim_metrics::routing_counter("direct_match_split_owners");
     let before = split();
     run_media_witness(|host| Scenario::DdVideoTargets {
         host,
         graph,
-        cross_shard: true,
+        cross_worker: true,
     });
     assert!(
         split() > before,
@@ -188,7 +188,7 @@ fn prove_target_switches(graph: dd_video::Graph) {
     run_media_witness(|host| Scenario::DdVideoTargets {
         host,
         graph,
-        cross_shard: false,
+        cross_worker: false,
     });
 }
 
@@ -217,7 +217,7 @@ fn run_media_witness(scenario: impl FnOnce(std::net::IpAddr) -> Scenario) {
 
 #[test]
 #[allow(clippy::expect_used, reason = "simulated VP9 receiver must adapt")]
-fn lite_spatial_vp9_native_receiver_adapts_to_bandwidth_across_shards() {
+fn lite_spatial_vp9_native_receiver_adapts_to_bandwidth_across_workers() {
     run_spatial_vp9_downlink(42, |receiver_ip| {
         super::native_state::spatial_vp9::Check::Bandwidth { receiver_ip }
     });
@@ -704,7 +704,7 @@ enum Scenario {
     DdVideoTargets {
         host: std::net::IpAddr,
         graph: dd_video::Graph,
-        cross_shard: bool,
+        cross_worker: bool,
     },
     StockAv1Whole {
         host: std::net::IpAddr,
@@ -721,7 +721,7 @@ enum Scenario {
     },
     MixedH264 {
         host: std::net::IpAddr,
-        cross_shard: bool,
+        cross_worker: bool,
     },
 }
 
@@ -795,7 +795,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
         .with_http_api_listener(http)
         .with_key_registry(keys)
         .with_sim_startup_notification(notify);
-    let shards = if matches!(
+    let workers = if matches!(
         scenario,
         Scenario::Topics { .. }
             | Scenario::PairedAudio
@@ -803,11 +803,11 @@ async fn witness(scenario: Scenario) -> Result<()> {
             | Scenario::MixedOpus { .. }
             | Scenario::SpatialVp9Bandwidth(_)
             | Scenario::DdVideoTargets {
-                cross_shard: true,
+                cross_worker: true,
                 ..
             }
             | Scenario::MixedH264 {
-                cross_shard: true,
+                cross_worker: true,
                 ..
             }
     ) {
@@ -815,7 +815,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
     } else {
         1
     };
-    let builder = builder.workers(shards);
+    let builder = builder.workers(workers);
     let mut node = pulsebeam_runtime::task::spawn_local(builder.run(shutdown.clone()));
     pulsebeam_runtime::select! {
         notification = ready.recv() => ensure!(notification.is_some(), "node stopped before startup"),
@@ -918,8 +918,8 @@ async fn witness(scenario: Scenario) -> Result<()> {
         if let Scenario::DescriptorH264 = scenario {
             return descriptor_source(address,edge,&credential,&subscriber_token).await;
         }
-        if let Scenario::MixedH264 { host, cross_shard } = scenario {
-            let native_receiver = (!cross_shard)
+        if let Scenario::MixedH264 { host, cross_worker } = scenario {
+            let native_receiver = (!cross_worker)
                 .then(|| sign("native-viewer", 120))
                 .transpose()?;
             return super::lite::h264_exchange(

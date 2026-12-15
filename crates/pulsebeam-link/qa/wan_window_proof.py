@@ -50,7 +50,7 @@ def main():
         trust=(
             "Virtual time and local queues distinguish lease/authority from successful operation of an actual host network.",
             "The host owns nonfragmentation, the MTU error oracle and exact reporting of kernel acceptance.",
-            "Regional reachability and shard installation are established by their own witnesses.",
+            "Regional reachability and publication installation are established by their own witnesses.",
         ),
         cost={"witnesses": len(cases)},
     )

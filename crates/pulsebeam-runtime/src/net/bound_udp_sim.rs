@@ -41,14 +41,14 @@ thread_local! {
 fn take_wrong_owner_injection(
     source: IpAddr,
     payload: &[u8],
-    shard_count: u16,
+    socket_count: u16,
 ) -> Option<(u16, tokio::sync::oneshot::Sender<()>)> {
     INJECTION.with_borrow_mut(|pending| {
         let request = pending
             .as_ref()
             .filter(|request| request.source == source)?;
         let owner =
-            (request.route_owner)(payload, shard_count).filter(|owner| *owner < shard_count)?;
+            (request.route_owner)(payload, socket_count).filter(|owner| *owner < socket_count)?;
         Some((owner, pending.take()?.applied))
     })
 }
@@ -104,14 +104,10 @@ impl FlowTable {
 /// Deterministic SO_REUSEPORT affinity with caller-owned tables and queues.
 /// Unknown tuples fall back to userspace bootstrap, as on production sockets.
 struct SimSteering {
-    /// Indexed by shard index, not join order. A slot is `None` until that
-    /// shard's socket has bound.
+    /// Reuseport slots are indexed by socket, not by bind order.
     inboxes: RefCell<Vec<Option<Inbox>>>,
     flow_table: RefCell<FlowTable>,
-    /// Test-only: when set, delivery lands on a different member than the
-    /// classifier selected, so the userspace defensive drop (the
-    /// shard-ownership check downstream of this adapter) has something to
-    /// catch. Always off outside tests; never the normal delivery path.
+    /// Force one bootstrap onto another socket to exercise userspace redirection.
     wrong_owner_injection: Cell<bool>,
 }
 
@@ -129,10 +125,10 @@ impl SimSteering {
         self.wrong_owner_injection.set(enabled);
     }
 
-    /// Reserve `shard_index`'s inbox. Called once per socket at bind time,
+    /// Reserve `socket_index`'s inbox. Called once per socket at bind time,
     /// before any datagram can arrive for it.
-    fn bind_shard(&self, shard_index: u16) -> io::Result<()> {
-        let index = usize::from(shard_index);
+    fn bind_member(&self, socket_index: u16) -> io::Result<()> {
+        let index = usize::from(socket_index);
         let mut inboxes = self.inboxes.borrow_mut();
         if inboxes.len() <= index {
             inboxes.resize_with(index.saturating_add(1), || None);
@@ -144,12 +140,12 @@ impl SimSteering {
             }
             Some(Some(_)) => Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
-                format!("shard index {shard_index} is already bound in this reuseport group"),
+                format!("socket index {socket_index} is already bound in this reuseport group"),
             )),
             None => {
                 debug_assert!(false, "resize did not grow inboxes to index {index}");
                 Err(io::Error::other(
-                    "reuseport group failed to allocate its shard slot",
+                    "reuseport group failed to allocate its socket slot",
                 ))
             }
         }
@@ -158,11 +154,11 @@ impl SimSteering {
     /// Resolve the member a datagram belongs to, without delivering it. A
     /// known flow is selected from the map; a miss follows the socket group's
     /// ordinary tuple hash so userspace can perform bootstrap classification.
-    fn classify(&self, tuple: FlowTuple, _payload: &[u8], shard_count: u16) -> Option<usize> {
+    fn classify(&self, tuple: FlowTuple, _payload: &[u8], socket_count: u16) -> Option<usize> {
         let lookup = SimFlowLookup(&self.flow_table);
-        match steer_flow(&lookup, &tuple, shard_count) {
-            Verdict::Select { shard } => Some(usize::from(shard)),
-            Verdict::Pass | Verdict::Drop(_) => Some(default_member(tuple, shard_count)),
+        match steer_flow(&lookup, &tuple, socket_count) {
+            Verdict::Select { socket } => Some(usize::from(socket)),
+            Verdict::Pass | Verdict::Drop(_) => Some(default_member(tuple, socket_count)),
         }
     }
 
@@ -178,27 +174,30 @@ impl SimSteering {
         if members == 0 {
             return;
         }
-        let Ok(shard_count) = u16::try_from(members) else {
-            debug_assert!(false, "reuseport group has more members than shards fit");
+        let Ok(socket_count) = u16::try_from(members) else {
+            debug_assert!(
+                false,
+                "reuseport group has more members than fit in a socket index"
+            );
             return;
         };
 
-        let Some(mut idx) = self.classify(flow_key(src, dst), &payload, shard_count) else {
+        let Some(mut idx) = self.classify(flow_key(src, dst), &payload, socket_count) else {
             return;
         };
 
-        // Divert only named routes so the receiving shard can still find the
+        // Divert only named routes so the receiving socket can still find the
         // owner and the injection cannot accidentally target the real owner.
         let mut applied = None;
         let owner = if members <= 1 {
             None
         } else if let Some((owner, receipt)) =
-            take_wrong_owner_injection(src.ip(), &payload, shard_count)
+            take_wrong_owner_injection(src.ip(), &payload, socket_count)
         {
             applied = Some(receipt);
             Some(owner)
         } else if self.wrong_owner_injection.get() {
-            route_owner(&payload, shard_count)
+            route_owner(&payload, socket_count)
         } else {
             None
         };
@@ -231,13 +230,13 @@ impl SimSteering {
     }
 }
 
-/// Pin an authenticated flow to the shard that owns its route after ICE
+/// Pin an authenticated flow to the socket that owns its route after ICE
 /// authenticates its source address.
 ///
 /// Returns whether a reuseport group serving `destination` was found. Steering
 /// is a cache, so a miss is not an error: the flow keeps arriving wherever the
 /// tuple hash puts it and userspace keeps forwarding it.
-pub fn install_steering_flow(source: SocketAddr, destination: SocketAddr, shard: u16) -> bool {
+pub fn install_steering_flow(source: SocketAddr, destination: SocketAddr, socket: u16) -> bool {
     REUSEPORT_GROUPS.with(|groups| {
         for ((host, _bind), group) in groups.borrow().iter() {
             if Some(*host) != current_ip() {
@@ -262,20 +261,20 @@ pub fn install_steering_flow(source: SocketAddr, destination: SocketAddr, shard:
                 .steering
                 .flow_table
                 .borrow_mut()
-                .insert(flow_key(source, destination), shard);
+                .insert(flow_key(source, destination), socket);
             return true;
         }
         false
     })
 }
 
-fn route_owner(payload: &[u8], shard_count: u16) -> Option<u16> {
+fn route_owner(payload: &[u8], socket_count: u16) -> Option<u16> {
     let token = pulsebeam_steer::stun::server_ufrag(payload)?;
-    let shard = pulsebeam_steer::IceUfrag::decode_ascii(token)?
+    let socket = pulsebeam_steer::IceUfrag::decode_ascii(token)?
         .binding()
         .socket
         .get();
-    (shard < shard_count).then_some(shard)
+    (socket < socket_count).then_some(socket)
 }
 
 pub fn set_wrong_owner_injection(source: IpAddr) -> tokio::sync::oneshot::Receiver<()> {
@@ -310,8 +309,8 @@ impl FlowLookup for SimFlowLookup<'_> {
     }
 }
 
-fn default_member(flow: FlowKey, shard_count: u16) -> usize {
-    debug_assert!(shard_count > 0);
+fn default_member(flow: FlowKey, socket_count: u16) -> usize {
+    debug_assert!(socket_count > 0);
     let mut hash = 0xcbf29ce484222325u64;
     for byte in flow.src_addr.iter().chain(flow.dst_addr.iter()) {
         hash ^= u64::from(*byte);
@@ -322,9 +321,9 @@ fn default_member(flow: FlowKey, shard_count: u16) -> usize {
     hash ^= u64::from(flow.dst_port);
     hash = hash.wrapping_mul(0x100000001b3);
     hash ^= u64::from(flow.is_ipv6);
-    // `shard_count` is the number of bound sockets, so it is never zero here;
+    // `socket_count` is the number of bound sockets, so it is never zero here;
     // the guard keeps the modulo total rather than trusting that at a distance.
-    let members = u64::from(shard_count).max(1);
+    let members = u64::from(socket_count).max(1);
     usize::try_from(hash.checked_rem(members).unwrap_or(0)).unwrap_or(0)
 }
 
@@ -471,7 +470,7 @@ pub async fn bind_udp_socket(
     addr: SocketAddr,
     mode: UdpMode,
     _external_addr: Option<SocketAddr>,
-    shard_index: u16,
+    socket_index: u16,
 ) -> io::Result<BoundUdpSocket> {
     let key = (current_ip().ok_or(io::ErrorKind::NotConnected)?, addr);
     let existing =
@@ -493,12 +492,12 @@ pub async fn bind_udp_socket(
         }
     };
 
-    group.steering.bind_shard(shard_index)?;
+    group.steering.bind_member(socket_index)?;
 
     let socket = group.socket.clone();
     let member = ReuseportMember {
         group,
-        index: shard_index,
+        index: socket_index,
     };
     let mut options = BindOptions::new(socket.local_addr());
     options.mode = match mode {
@@ -556,10 +555,10 @@ mod tests {
         buf
     }
 
-    fn new_steering(shard_count: u16) -> SimSteering {
+    fn new_steering(socket_count: u16) -> SimSteering {
         let steering = SimSteering::new();
-        for shard in 0..shard_count {
-            steering.bind_shard(shard).unwrap();
+        for socket in 0..socket_count {
+            steering.bind_member(socket).unwrap();
         }
         steering
     }
@@ -643,14 +642,14 @@ mod tests {
         assert_eq!(table.members.len(), SIM_FLOW_CAPACITY);
     }
 
-    /// A bootstrap datagram delivered to a shard that does not own its route.
+    /// A bootstrap datagram delivered to a socket that does not own its route.
     ///
     /// This is the one delivery userspace forwarding exists for, and the test
     /// pins the property that makes it exercisable: the datagram lands
-    /// somewhere other than the shard the ufrag names, whatever the tuple hash
+    /// somewhere other than the socket the ufrag names, whatever the tuple hash
     /// would have chosen.
     #[test]
-    fn wrong_owner_injection_lands_on_a_shard_that_does_not_own_the_route() {
+    fn wrong_owner_injection_lands_on_a_socket_that_does_not_own_the_route() {
         let steering = new_steering(4);
         let source: SocketAddr = "203.0.113.254:49999".parse().unwrap();
         let mut receipt = set_wrong_owner_injection(source.ip());
@@ -682,7 +681,7 @@ mod tests {
         assert_eq!(inboxes[landed].as_ref().unwrap().queue[0].3, received_at);
     }
 
-    /// A datagram that names no route cannot be diverted: a shard that has
+    /// A datagram that names no route cannot be diverted: a socket that has
     /// never classified the flow has nothing to resolve it with, so production
     /// never delivers one there.
     #[test]
@@ -712,9 +711,9 @@ mod tests {
     }
 
     #[test]
-    fn binding_the_same_shard_twice_fails() {
+    fn binding_the_same_socket_twice_fails() {
         let steering = SimSteering::new();
-        steering.bind_shard(0).unwrap();
-        assert!(steering.bind_shard(0).is_err());
+        steering.bind_member(0).unwrap();
+        assert!(steering.bind_member(0).is_err());
     }
 }

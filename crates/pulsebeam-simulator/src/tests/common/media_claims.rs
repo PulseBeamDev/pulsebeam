@@ -37,11 +37,11 @@ pub(in crate::tests) fn assert_direct_delivery(split: bool, before: u64) {
     assert!((1..=1_232).contains(&pulsebeam::sim_metrics::fabric_udp_submission_peak()));
 }
 
-pub(in crate::tests) const fn local_path(cross_shard: bool) -> &'static str {
-    if cross_shard {
-        "cross-shard"
+pub(in crate::tests) const fn local_path(cross_worker: bool) -> &'static str {
+    if cross_worker {
+        "cross-worker"
     } else {
-        "same-shard"
+        "same-worker"
     }
 }
 

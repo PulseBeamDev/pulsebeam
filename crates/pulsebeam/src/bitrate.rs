@@ -141,8 +141,7 @@ impl BitrateController {
 
 #[cfg(test)]
 mod tests {
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
+
     use more_asserts::assert_le;
 
     use super::*;

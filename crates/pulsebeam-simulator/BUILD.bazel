@@ -106,9 +106,9 @@ ENDPOINT_MEDIA_CASES = {
     "pli_loss": "tests::video::stable_receiver_decodes_after_the_first_pli_response_is_lost_test",
     "late_join": "tests::video::a_pli_starts_late_subscription_without_natural_keyframe_repeats_test",
     "opus_lifetime": "tests::native_state::native_opus_resource_lifetime",
-    "opus_lifetime_same_shard": "tests::native_state::native_opus_resource_lifetime_same_shard",
-    "byte_lifetime_cross_shard": "tests::native_state::bytes::byte_record_lifetimes_cross_shard",
-    "byte_lifetime_same_shard": "tests::native_state::bytes::byte_record_lifetimes_same_shard",
+    "opus_lifetime_same_worker": "tests::native_state::native_opus_resource_lifetime_same_worker",
+    "byte_lifetime_cross_worker": "tests::native_state::bytes::byte_record_lifetimes_cross_worker",
+    "byte_lifetime_same_worker": "tests::native_state::bytes::byte_record_lifetimes_same_worker",
 }
 
 [py_test(
@@ -125,8 +125,8 @@ test_suite(
     tests = [":endpoint_media_" + name for name in ENDPOINT_MEDIA_CASES],
 )
 PUBLIC_RTC_CASES = {
-    "same_shard": "tests::native_state::sdp::public_rtc_same_shard",
-    "cross_shard": "tests::native_state::sdp::public_rtc_cross_shard",
+    "same_worker": "tests::native_state::sdp::public_rtc_same_worker",
+    "cross_worker": "tests::native_state::sdp::public_rtc_cross_worker",
     "regional": "tests::native_runtime::provisioned::public_rtc::public_rtc_regional",
 }
 
@@ -254,7 +254,7 @@ test_suite(
 
 # These production-backed decoder witnesses also run in media_fast.
 py_test(
-    name = "shard_plan_delivery_replay",
+    name = "fabric_install_delivery_replay",
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
     args = [
@@ -268,12 +268,12 @@ py_test(
 )
 
 py_test(
-    name = "shard_plan_replay",
+    name = "fabric_install_replay",
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
     args = [
         "$(rootpath :sim_binary)", "--exact", "--seed", "1",
-        "--filter", "tests::video::whole_source_fabric_h264_survives_local_plan_churn",
+        "--filter", "tests::video::whole_source_fabric_h264_survives_viewer_replacement",
     ] + INCIDENT_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,
     size = "small",

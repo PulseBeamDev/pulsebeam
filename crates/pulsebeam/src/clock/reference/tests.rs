@@ -154,7 +154,7 @@ fn linux_pair_is_qualified_only_when_attested_bounded_and_consistent() {
 }
 
 #[test]
-fn shard_snapshots_agree_and_unknown_cold_start_does_not_take_a_wall_step() {
+fn service_snapshots_agree_and_unknown_cold_start_does_not_take_a_wall_step() {
     let start = Instant::now();
     let base = 1_700_000_000_000_000_000;
     let initial = sample(start, 0, base, 0, None);

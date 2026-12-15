@@ -31,7 +31,7 @@ def event(kind, **details):
 
 def fanout_events(delivered):
     payload = list(b"local-fanout/fanout/source-input")
-    events = [event("premise", shards=1, sequential_participants=3, intended_recipients=2),
+    events = [event("premise", workers=1, sequential_participants=3, intended_recipients=2),
               event("request", origin="authenticated-source", topic="calibration-origin", mode="lossy", payload=payload, recipients=2, recipient_ids=["first", "second"], phase="fanout")]
     events += [event("receipt", recipient=i, recipient_id=["first", "second"][i], origin="authenticated-source", payload=payload, phase="fanout") for i in delivered]
     if delivered == [0, 1]:
@@ -97,7 +97,7 @@ class CalibrationContract(unittest.TestCase):
             variant = "fanout"
             site = TRANSFORM.TRANSFORMS[variant][0]
             entries = []
-            for relative, data in [(site, (ROOT / "crates/pulsebeam" / site).read_bytes()), ("src/lib.rs", b"mod shard;"), ("README.md", b"compile data")]:
+            for relative, data in [(site, (ROOT / "crates/pulsebeam" / site).read_bytes()), ("src/lib.rs", b"mod socket;"), ("README.md", b"compile data")]:
                 source = root / "original" / relative
                 source.parent.mkdir(parents=True, exist_ok=True)
                 source.write_bytes(data)

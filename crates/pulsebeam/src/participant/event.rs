@@ -35,8 +35,7 @@ pub(crate) trait ParticipantSink {
 
 #[cfg(test)]
 pub mod test_utils {
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
+
     use super::*;
 
     #[derive(Debug, Default)]

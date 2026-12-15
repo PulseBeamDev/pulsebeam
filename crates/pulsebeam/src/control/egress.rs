@@ -38,12 +38,12 @@ impl CommandBacklog {
         }
     }
 
-    pub(super) fn push_back(&mut self, (shard, command): (SocketId, SocketCommand)) {
-        let Some(queue) = self.queues.get_mut(shard.index()) else {
-            pulsebeam_runtime::fatal!("command must target a configured shard");
+    pub(super) fn push_back(&mut self, (socket, command): (SocketId, SocketCommand)) {
+        let Some(queue) = self.queues.get_mut(socket.index()) else {
+            pulsebeam_runtime::fatal!("command must target a configured socket");
         };
         if queue.pending.is_empty() {
-            self.pending.push_back(shard);
+            self.pending.push_back(socket);
         }
         queue.pending.push_back(command);
     }
@@ -53,11 +53,11 @@ impl CommandBacklog {
         let mut progressed = false;
         let mut blocked = Vec::new();
         for _ in 0..budget {
-            let Some(shard) = self.pending.pop_front() else {
+            let Some(socket) = self.pending.pop_front() else {
                 break;
             };
-            let Some(queue) = self.queues.get_mut(shard.index()) else {
-                pulsebeam_runtime::fatal!("scheduled command must target a configured shard");
+            let Some(queue) = self.queues.get_mut(socket.index()) else {
+                pulsebeam_runtime::fatal!("scheduled command must target a configured socket");
             };
             let Some(command) = queue.pending.pop_front() else {
                 pulsebeam_runtime::fatal!("scheduled command queue must not be empty");
@@ -67,16 +67,16 @@ impl CommandBacklog {
                 Ok(()) => progressed = true,
                 Err(mailbox::TrySendError::Full(command)) => {
                     queue.pending.push_front(command);
-                    blocked.push(shard);
+                    blocked.push(socket);
                     continue;
                 }
                 Err(mailbox::TrySendError::Closed(_)) => {
-                    tracing::warn!(%shard,"socket command mailbox closed");
+                    tracing::warn!(%socket,"socket command mailbox closed");
                     progressed = true;
                 }
             }
             if !queue.pending.is_empty() {
-                self.pending.push_back(shard);
+                self.pending.push_back(socket);
             }
         }
         self.pending.extend(blocked);
@@ -89,13 +89,13 @@ impl CommandBacklog {
 
     #[cfg(test)]
     pub(super) fn pop_front(&mut self) -> Option<(SocketId, SocketCommand)> {
-        let shard = self.pending.pop_front()?;
-        let queue = self.queues.get_mut(shard.index())?;
+        let socket = self.pending.pop_front()?;
+        let queue = self.queues.get_mut(socket.index())?;
         let command = queue.pending.pop_front()?;
         if !queue.pending.is_empty() {
-            self.pending.push_back(shard);
+            self.pending.push_back(socket);
         }
-        Some((shard, command))
+        Some((socket, command))
     }
 
     #[cfg(test)]

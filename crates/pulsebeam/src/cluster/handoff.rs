@@ -1,5 +1,5 @@
 //! Host-owned handoff checkpoints. Use from a blocking host task, never from
-//! the controller or shard loop. A successful write is the publication barrier
+//! the controller or service loop. A successful write is the publication barrier
 //! for a transfer whose authorization and quiescence were checked upstream.
 use std::{
     collections::BTreeMap,

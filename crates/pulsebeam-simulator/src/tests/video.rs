@@ -4,8 +4,8 @@ use super::common::{
 use pulsebeam_testdata::{QualityVideoLayer, QualityVideoSource};
 use std::time::Duration;
 
-fn cross_shard_video_room() -> super::common::Room {
-    super::common::Room::new("cross-shard-video")
+fn cross_worker_video_room() -> super::common::Room {
+    super::common::Room::new("cross-worker-video")
         .with_participant(super::common::Participant::single_publisher("publisher"))
         .with_participant(super::common::Participant::subscriber("subscriber"))
 }
@@ -21,11 +21,11 @@ fn whole_source_fabric_h264_reaches_local_native_decoder() {
 }
 
 #[test]
-fn whole_source_fabric_h264_survives_local_plan_churn() {
+fn whole_source_fabric_h264_survives_viewer_replacement() {
     prove_whole_source_fabric_h264(2, true);
 }
 
-fn prove_whole_source_fabric_h264(shards: usize, churn: bool) {
+fn prove_whole_source_fabric_h264(workers: usize, churn: bool) {
     let layer = QualityVideoLayer::P720;
     let dimensions = (1280, 720);
     let viewer = Participant::subscriber("viewer")
@@ -84,11 +84,11 @@ fn prove_whole_source_fabric_h264(shards: usize, churn: bool) {
                 duration: Duration::from_secs(3),
             },
             Step::Run {
-                description: "Drive the installed cross-shard path while the controller is held",
+                description: "Drive the installed cross-worker path while the controller is held",
                 duration: Duration::from_secs(2),
             },
             Step::CheckNativeDecodedVideo {
-                description: "Cross-shard video advances without controller service",
+                description: "Cross-worker video advances without controller service",
                 participant: "viewer",
                 dimensions,
                 min_fresh_frames: 10,
@@ -99,7 +99,7 @@ fn prove_whole_source_fabric_h264(shards: usize, churn: bool) {
             },
             Step::WaitForControllerStallEnd,
             Step::Run {
-                description: "Allow the previous cross-shard plan to retire",
+                description: "Allow the previous subscription to retire",
                 duration: Duration::from_secs(2),
             },
             Step::CheckParticipantsKnown {
@@ -108,7 +108,7 @@ fn prove_whole_source_fabric_h264(shards: usize, churn: bool) {
                 expected: &[],
             },
             Step::Reconnect {
-                description: "Fill the freed partition on shard one without subscribing",
+                description: "Occupy the freed socket reservation without subscribing",
                 participant: "bystander",
             },
             Step::Run {
@@ -116,19 +116,19 @@ fn prove_whole_source_fabric_h264(shards: usize, churn: bool) {
                 duration: Duration::from_secs(2),
             },
             Step::CheckConnected {
-                description: "The bystander owns the earlier room partition",
+                description: "The bystander has a live connection",
                 participant: "bystander",
             },
             Step::Reconnect {
-                description: "Readmit the viewer onto the same shard as the source",
+                description: "Readmit the viewer onto the same worker as the source",
                 participant: "viewer",
             },
             Step::Run {
-                description: "Install the new local plan and deliver fresh media",
+                description: "Install the new subscription and deliver fresh media",
                 duration: Duration::from_secs(6),
             },
             Step::CheckNativeVideoDecodedFromInterval {
-                description: "The readmitted viewer decodes using the new local plan",
+                description: "The readmitted viewer decodes using the new subscription",
                 participant: "viewer",
                 publisher: "source",
                 min_resolution: dimensions,
@@ -140,13 +140,13 @@ fn prove_whole_source_fabric_h264(shards: usize, churn: bool) {
         room
     };
     LocalNodeSim::new()
-        .with_shards(shards)
+        .with_workers(workers)
         .with_room(room)
         .run(plan);
 
     let counter = pulsebeam::sim_metrics::routing_counter;
     // The last run contains a new authenticated subscription to both tracks.
-    let (expected, other) = if shards == 2 && !churn {
+    let (expected, other) = if workers == 2 && !churn {
         ("direct_match_split_owners", "direct_match_same_owner")
     } else {
         ("direct_match_same_owner", "direct_match_split_owners")
@@ -167,11 +167,11 @@ fn selected_fabric_temporal_dd_reaches_local_native_decoder() {
 }
 
 #[test]
-fn selected_fabric_temporal_dd_reaches_cross_shard_native_decoder() {
+fn selected_fabric_temporal_dd_reaches_cross_worker_native_decoder() {
     prove_selected_fabric_temporal_dd(2);
 }
 
-fn prove_selected_fabric_temporal_dd(shards: usize) {
+fn prove_selected_fabric_temporal_dd(workers: usize) {
     use super::common::{Capacity, harness::VideoSubscription, media::native_temporal_fixture};
 
     let target = |min_fps| VideoSubscription {
@@ -182,7 +182,7 @@ fn prove_selected_fabric_temporal_dd(shards: usize) {
         ..Default::default()
     };
     LocalNodeSim::new()
-        .with_shards(shards)
+        .with_workers(workers)
         .with_link(LinkProfile::fiber())
         .with_room(
             Room::new("fabric-temporal-dd")
@@ -215,7 +215,7 @@ fn prove_selected_fabric_temporal_dd(shards: usize) {
                 description: "Settle the receiver bandwidth and qualify the temporal ladder",
                 duration: Duration::from_secs(15),
             },
-            Step::CheckDirectDelivery { split: shards > 1 },
+            Step::CheckDirectDelivery { split: workers > 1 },
             Step::BeginNativePlayback {
                 description: "Start measuring only the settled 15 fps window",
                 participant: "viewer",
@@ -739,12 +739,12 @@ fn remote_bench_room_joiners_render_every_other_participant() {
 
 #[test]
 /// Replays a failing run with `PULSEBEAM_SIM_SEED=<seed>` from the test output.
-fn cross_shard_video_decodes_from_the_requested_source() {
+fn cross_worker_video_decodes_from_the_requested_source() {
     super::common::LocalNodeSim::new()
-        .with_room(cross_shard_video_room())
+        .with_room(cross_worker_video_room())
         .run(vec![
             super::common::Step::Run {
-                description: "converge publisher telemetry across the shard boundary",
+                description: "converge publisher telemetry across the worker boundary",
                 duration: Duration::from_secs(12),
             },
             super::common::Step::CheckVideoDecodedFromInterval {
@@ -759,10 +759,10 @@ fn cross_shard_video_decodes_from_the_requested_source() {
 
 /// Replays a failing run with `PULSEBEAM_SIM_SEED=<seed>` from the test output.
 #[test]
-fn cross_shard_keyframe_reaches_the_publisher() {
+fn cross_worker_keyframe_reaches_the_publisher() {
     super::common::LocalNodeSim::new()
         .with_room(
-            super::common::Room::new("cross-shard-keyframe")
+            super::common::Room::new("cross-worker-keyframe")
                 .with_participant(
                     super::common::Participant::publisher("publisher", &["q"])
                         .with_temporal_dd(3)
@@ -786,14 +786,14 @@ fn cross_shard_keyframe_reaches_the_publisher() {
                 duration: Duration::from_secs(8),
             },
             super::common::Step::CheckVideoDecodedFromInterval {
-                description: "subscriber independently decodes the requested source across owner shards",
+                description: "subscriber independently decodes the requested source across workers",
                 participant: "subscriber",
                 publisher: "publisher",
                 min_frames: 1,
                 min_resolution: (1, 180),
             },
             super::common::Step::CheckKeyframeRequestsAtLeast {
-                description: "the publisher receives the cross-shard keyframe request",
+                description: "the publisher receives the cross-worker keyframe request",
                 participant: "publisher",
                 min: 1,
             },
@@ -931,13 +931,13 @@ fn dependency_descriptor_stream_is_forwarded_decodably_test() {
 }
 
 #[test]
-fn dependency_descriptor_stream_is_forwarded_decodably_across_shards_test() {
+fn dependency_descriptor_stream_is_forwarded_decodably_across_workers_test() {
     prove_fabric_l1t3(2);
 }
 
-fn prove_fabric_l1t3(shards: usize) {
+fn prove_fabric_l1t3(workers: usize) {
     LocalNodeSim::new()
-        .with_shards(shards)
+        .with_workers(workers)
         .with_room(
             Room::new("room1")
                 .with_participant(Participant::publisher("alice", &["q"]).with_temporal_dd(3))
@@ -956,7 +956,7 @@ fn prove_fabric_l1t3(shards: usize) {
                     .require_native_temporal_indices(&[0, 1, 2]),
             },
         ]);
-    super::common::media_claims::assert_direct_delivery(shards > 1, 0);
+    super::common::media_claims::assert_direct_delivery(workers > 1, 0);
 }
 
 /// A single scalable (DD) encoding keeps delivering frames through a downlink
@@ -1299,19 +1299,9 @@ fn single_encoding_stream_stability_test() {
         ]);
 }
 
-/// Congestion control across a shard boundary.
-///
-/// The rest of this suite runs single-shard, where the allocator reads a
-/// publisher's measurements from a struct on its own core. Split across shards
-/// those same measurements become `ShardFrame::Stats` messages and the
-/// keyframe requests they provoke become reverse-lane frames, so the feedback
-/// loop that degrades a stream is assembled from parts that cross a core
-/// boundary and arrive late or not at all.
-///
-/// The property is unchanged by any of that: squeeze the downlink and the
-/// subscriber keeps getting renderable frames instead of a stall.
+/// Under congestion the subscriber still receives renderable frames.
 #[test]
-fn cross_shard_stream_survives_congestion_test() {
+fn cross_worker_stream_survives_congestion_test() {
     LocalNodeSim::new()
         .with_room(
             Room::new("room1")
@@ -1320,7 +1310,7 @@ fn cross_shard_stream_survives_congestion_test() {
         )
         .run(vec![
             Step::Run {
-                description: "Establish flow across the shard boundary",
+                description: "Establish flow across the worker boundary",
                 duration: Duration::from_secs(5),
             },
             Step::SubscribeToQos {
@@ -1338,11 +1328,11 @@ fn cross_shard_stream_survives_congestion_test() {
                 bits_per_sec: 350_000,
             },
             Step::Run {
-                description: "Let the allocator degrade on measurements sent between shards",
+                description: "Let the allocator degrade on measurements sent between workers",
                 duration: Duration::from_secs(12),
             },
             Step::CheckVideoDecodedFromInterval {
-                description: "bob independently decodes the requested source across owner shards",
+                description: "bob independently decodes the requested source across workers",
                 participant: "bob",
                 publisher: "alice",
                 min_frames: 1,

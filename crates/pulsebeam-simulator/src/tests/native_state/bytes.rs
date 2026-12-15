@@ -5,7 +5,7 @@ use pulsebeam_agent_core::{AgentConfig, DataEvent, ffi};
 use pulsebeam_agent_native::{Agent as RuntimeAgent, Config, Host, ffi as native};
 use tokio::sync::mpsc;
 
-use super::{DATA_ROOM, DEFAULT_SIM_SHARDS, NativeHost, create_http_client};
+use super::{DATA_ROOM, DEFAULT_SIM_WORKERS, NativeHost, create_http_client};
 use crate::tests::common::{reserve_subnet, run_sim_or_timeout, sfu_node_builder, subnet_ip};
 
 const PUBLISHER: &str = "publisher";
@@ -293,7 +293,7 @@ async fn receiver(
     Ok(())
 }
 
-fn prove(shards: usize) {
+fn prove(workers: usize) {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|seed| seed.parse().unwrap())
         .unwrap_or(1);
@@ -308,7 +308,7 @@ fn prove(shards: usize) {
         .hosts([server, publisher_ip, receiver_ip])
         .expect("valid simulation topology");
     sim.serve(server, move || async move {
-        sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
+        sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), workers)
             .run(tokio_util::sync::CancellationToken::new())
             .await
             .map_err(Into::into)
@@ -334,11 +334,11 @@ fn prove(shards: usize) {
 }
 
 #[test]
-fn byte_record_lifetimes_cross_shard() {
-    prove(DEFAULT_SIM_SHARDS);
+fn byte_record_lifetimes_cross_worker() {
+    prove(DEFAULT_SIM_WORKERS);
 }
 
 #[test]
-fn byte_record_lifetimes_same_shard() {
+fn byte_record_lifetimes_same_worker() {
     prove(1);
 }

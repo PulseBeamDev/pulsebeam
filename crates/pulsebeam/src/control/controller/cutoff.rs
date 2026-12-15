@@ -69,13 +69,13 @@ impl ControllerActor {
             let Some((ticket, incarnation)) = self.ownership.next_retirement() else {
                 break;
             };
-            let shard = incarnation.transport.socket;
+            let socket = incarnation.transport.socket;
             let bytes = std::mem::size_of::<[SocketCommand; 2]>()
                 .saturating_add(std::mem::size_of::<[Receipt; 2]>())
                 .saturating_add(std::mem::size_of::<NativeDeletionCompletion>().saturating_mul(2))
                 .saturating_add(ticket.retained_bytes());
             if self.deletion_bytes.saturating_add(bytes) > PENDING_NATIVE_DELETE_BYTES
-                || self.command_backlog.is_closed(shard)
+                || self.command_backlog.is_closed(socket)
             {
                 break;
             }
@@ -94,7 +94,7 @@ impl ControllerActor {
                         ack,
                     },
                 };
-                self.command_backlog.push_back((shard, command));
+                self.command_backlog.push_back((socket, command));
                 tracing::trace!(target: log::ADMISSION_REFINEMENT,
                     event = "cutoff_requested", predecessor = %incarnation.connection,
                     transport = %incarnation.transport, ?part, generation);

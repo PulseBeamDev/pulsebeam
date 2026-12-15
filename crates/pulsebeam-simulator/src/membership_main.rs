@@ -1,5 +1,5 @@
 //! Membership scenarios share the simulator's process-wide clock and RNG hooks.
-//! This harness is control-side, not a shard.
+
 #![allow(clippy::disallowed_types)]
 #![cfg_attr(
     test,

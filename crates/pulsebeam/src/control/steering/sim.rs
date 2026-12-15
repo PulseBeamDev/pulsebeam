@@ -8,9 +8,9 @@ impl Steering for SimSteering {
         &mut self,
         source: std::net::SocketAddr,
         destination: std::net::SocketAddr,
-        shard: u16,
+        socket: u16,
     ) {
-        pulsebeam_runtime::net::install_steering_flow(source, destination, shard);
+        pulsebeam_runtime::net::install_steering_flow(source, destination, socket);
     }
 }
 

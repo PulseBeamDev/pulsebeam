@@ -298,7 +298,7 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn warm_receive_relays_authenticated_media_without_installing_a_shard_route() {
+async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
     use pulsebeam_core::fabric::{Extension, ExtensionKind};
 
     let (mut left, mut right, mut control) = ready_pair().await.unwrap();

@@ -37,14 +37,14 @@ mod regional;
 
 enum RoutingFixture<'a> {
     Direct,
-    StaticTransit { shards: usize },
+    StaticTransit { workers: usize },
     Regional(&'a mut regional::Fixture),
 }
 
 #[test]
 #[ignore = "run the live takeover once with the admission refinement replay"]
 fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
-    const SHARDS: usize = 2;
+    const WORKERS: usize = 2;
     let seed = crate::tests::common::sim_seed();
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
@@ -60,7 +60,7 @@ fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
         &[(0, 1)],
         seed,
         None,
-        RoutingFixture::StaticTransit { shards: SHARDS },
+        RoutingFixture::StaticTransit { workers: WORKERS },
     )?;
     let witness = Rc::new(RefCell::new(None));
     let capture = witness.clone();
@@ -93,7 +93,7 @@ fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
             "incumbent": incumbent,
             "candidate": candidate,
             "peers": [{"node": nodes[1].0.to_string(), "incarnation": nodes[1].1.get()}],
-            "shards": (0..SHARDS).collect::<Vec<_>>(),
+            "sockets": (0..WORKERS).collect::<Vec<_>>(),
         }))
     })
 }
@@ -1553,7 +1553,7 @@ pub(super) fn install_provisioned_nodes(
         edges,
         seed,
         None,
-        RoutingFixture::StaticTransit { shards: 1 },
+        RoutingFixture::StaticTransit { workers: 1 },
     )
 }
 
@@ -1580,8 +1580,8 @@ fn install_nodes(
         })
         .collect::<anyhow::Result<_>>()?;
     let relay_images = matches!(routing, RoutingFixture::StaticTransit { .. });
-    let shards = match &routing {
-        RoutingFixture::StaticTransit { shards } => *shards,
+    let workers = match &routing {
+        RoutingFixture::StaticTransit { workers } => *workers,
         _ => 1,
     };
     let mut regional_ports = match &mut routing {
@@ -1693,7 +1693,7 @@ fn install_nodes(
                 .collect::<Vec<_>>();
             async move {
                 let builder =
-                    || sfu_node_builder(ip, pulsebeam_runtime::rand::seeded_rng(seed), shards);
+                    || sfu_node_builder(ip, pulsebeam_runtime::rand::seeded_rng(seed), workers);
                 if let Some((reports, restart)) = enrolled {
                     return regional::run_enrolled_fixture_node(
                         index, builder, options, ports, reports, restart,
@@ -1928,7 +1928,7 @@ async fn prove_payload(
         .subscribe()?;
     let changes = feed.updates()?;
     if local {
-        // Reserve the first room partition so the publisher installs on the other shard.
+        // Occupy the first socket so the publisher starts on the other worker.
         viewer.join(ROOM.into())?;
         wait_connected_when(&viewer, None, |_| true).await?;
     } else {

@@ -38,7 +38,7 @@ use super::{RegionTree, config::read_identity_file};
 
 #[allow(
     clippy::disallowed_types,
-    reason = "generated tonic RPC body and service ownership; not shard media state"
+    reason = "generated tonic RPC body and service ownership; not service media state"
 )]
 mod wire {
     tonic::include_proto!("pulsebeam.cluster.v1");

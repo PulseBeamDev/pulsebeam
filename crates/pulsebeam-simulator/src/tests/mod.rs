@@ -7,7 +7,7 @@ mod capacity;
 pub mod common;
 pub mod connectivity;
 pub mod convergence;
-pub mod cross_shard;
+pub mod cross_worker;
 pub mod data_channel;
 pub mod histories;
 mod http_client;

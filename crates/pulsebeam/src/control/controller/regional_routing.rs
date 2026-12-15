@@ -33,7 +33,7 @@ use super::{
     peer_ownership::provisioned::Peer,
 };
 
-// A routed flight includes both directions and the owner's shard sampling.
+// A routed flight includes both directions and the owner's endpoint sampling.
 pub(super) const ROUTED_READ_TTL: Duration = Duration::from_secs(3);
 
 mod discovery;

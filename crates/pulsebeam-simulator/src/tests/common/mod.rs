@@ -34,7 +34,7 @@ use std::{
 ///
 /// Fixed, so an ordinary run reproduces exactly and a failure bisects.
 pub const DEFAULT_SIM_SEED: u64 = 0xDEAD_BEEF;
-pub const DEFAULT_SIM_SHARDS: usize = 4;
+pub const DEFAULT_SIM_WORKERS: usize = 4;
 pub const DEFAULT_SIM_UDP_MODE: UdpMode = UdpMode::Batch;
 
 /// The seed for this process, `DEFAULT_SIM_SEED` unless `PULSEBEAM_SIM_SEED`
@@ -118,14 +118,14 @@ const RTC_PORT: u16 = 3478;
 pub fn sfu_node_builder(
     ip: IpAddr,
     rng: pulsebeam_runtime::rand::Rng,
-    shards: usize,
+    workers: usize,
 ) -> pulsebeam::node::NodeBuilder {
     let external_addr = SocketAddr::new(ip, RTC_PORT);
     let local_addr = unspecified_addr(ip, RTC_PORT);
     let http_api_addr = unspecified_addr(ip, 7070);
 
     pulsebeam::node::NodeBuilder::new()
-        .workers(shards)
+        .workers(workers)
         .local_addr(local_addr)
         .external_addrs(vec![external_addr])
         .rng(rng)
@@ -180,7 +180,7 @@ mod default_profile_tests {
 
     #[test]
     fn default_profile_is_the_production_like_failure_matrix() {
-        const { assert!(DEFAULT_SIM_SHARDS > 1) };
+        const { assert!(DEFAULT_SIM_WORKERS > 1) };
         assert_eq!(DEFAULT_SIM_UDP_MODE, UdpMode::Batch);
 
         let link = LinkProfile::default();
