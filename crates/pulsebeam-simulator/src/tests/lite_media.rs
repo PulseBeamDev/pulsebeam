@@ -862,7 +862,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
         }
         if let Scenario::PairedVideo(custom, completed) = scenario {
             let trace = dd_video::paired::exchange(
-                address, edge, &credential, &subscriber_token, custom,
+                super::lite::paired::Path::local(address, edge), &credential, &subscriber_token, custom,
             ).await?;
             return completed.send(trace).map_err(|_| anyhow::anyhow!("video comparator closed"));
         }

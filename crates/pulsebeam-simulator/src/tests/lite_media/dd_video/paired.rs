@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::lite::paired::{Wire, route};
+use crate::tests::lite::paired::{Path, Wire, route, rtp};
 use packet_client::{Ordered, Pictures, Planes};
 use pulsebeam_agent_core::TrackSelector;
 use pulsebeam_agent_lite::{
@@ -20,26 +20,33 @@ fn layered_opaque_matches_vp9() {
         super::super::replay_scenario(host, super::super::Scenario::PairedVideo(custom, result));
         trace.try_recv().unwrap()
     };
-    let custom = run(true);
-    let stock = run(false);
-    for (a, b) in stock.wire.iter().zip(&custom.wire) {
+    compare(run(false), run(true));
+}
+
+pub(in crate::tests) fn compare(stock: Trace, custom: Trace) {
+    assert_eq!(stock.wire.len(), custom.wire.len());
+    for (hop, (a, b)) in stock.wire.iter().zip(&custom.wire).enumerate() {
         for (i, (left, right)) in a.writes.iter().zip(&b.writes).enumerate() {
-            assert_eq!(left, right, "protected write {i}");
+            assert_eq!(left, right, "hop {hop}, protected write {i}");
         }
         assert_eq!(a.writes.len(), b.writes.len());
     }
+    assert_eq!(stock.feedback, custom.feedback);
     assert_eq!(stock.arrivals, custom.arrivals);
     assert_eq!(stock.pictures, custom.pictures);
     assert_eq!(stock.expired, custom.expired);
+    assert_eq!(stock.gaps, custom.gaps);
     assert_eq!(stock.refresh, custom.refresh);
 }
 
 #[derive(Default)]
-pub(in crate::tests::lite_media) struct Trace {
-    wire: [Wire; 3],
+pub(in crate::tests) struct Trace {
+    wire: Vec<Wire>,
     arrivals: Vec<(std::time::Instant, u64)>,
     pictures: Vec<(Instant, u32, u8)>,
-    expired: Option<Instant>,
+    feedback: Vec<(usize, Instant, u8, u8, usize)>,
+    expired: Vec<Instant>,
+    gaps: Vec<(Instant, std::ops::Range<u64>)>,
     refresh: Vec<Instant>,
 }
 
@@ -55,6 +62,7 @@ fn pixels(timestamp: u32, layer: u8, offset: usize, len: usize) -> impl Iterator
 
 #[derive(Default)]
 pub(in crate::tests) struct Encoder {
+    pub(super) resume: Option<Instant>,
     dd: pulsebeam_agent_lite::media::descriptor::Reader,
     codec: Option<Planes>,
     origin: Option<u32>,
@@ -157,15 +165,21 @@ impl Decoder {
     }
 }
 
-pub(in crate::tests::lite_media) async fn exchange(
-    address: SocketAddr,
-    edge: SocketAddr,
+pub(in crate::tests) async fn exchange(
+    path: Path,
     publisher: &str,
     viewer: &str,
     custom: bool,
 ) -> Result<Trace> {
     // Installation starts the refresh debounce, so match discovery as well as media.
-    let start = Instant::now() + Duration::from_millis(650);
+    let [ingress, egress] = path.endpoints;
+    let edge = egress.edge;
+    let regional = !path.peers.is_empty();
+    let publish_at = Instant::now() + Duration::from_millis(if regional { 2250 } else { 650 });
+    // Advertise a measured GOP, then start the comparison on a fresh
+    // attachment after the three independent routing leases converge.
+    let resume = regional.then(|| publish_at + Duration::from_millis(1800));
+    let start = resume.map_or(publish_at, |at| at + Duration::from_millis(2400));
     let mut reading = DesiredState {
         revision: 2,
         connected: true,
@@ -174,7 +188,7 @@ pub(in crate::tests::lite_media) async fn exchange(
     let mut publishing = reading.clone();
     let selector = TrackSelector {
         room: "stage".into(),
-        participant_id: "alice".into(),
+        participant_id: if regional { "video-publisher" } else { "alice" }.into(),
         track_id: if custom { "planes" } else { TRACK }.into(),
     };
     let (publication, subscription) = if custom {
@@ -209,8 +223,8 @@ pub(in crate::tests::lite_media) async fn exchange(
         )
     };
     let mut tx = lite::join_at(
-        address,
-        edge.ip(),
+        ingress.placement,
+        path.client,
         publisher,
         "video/vp9",
         Forwarding::DescriptorRequired,
@@ -218,22 +232,7 @@ pub(in crate::tests::lite_media) async fn exchange(
     )
     .await?;
     let (scope, id, primary) = lite::installed(&mut tx, &publication).await?;
-    let mut rx = lite::join_at(
-        address,
-        edge.ip(),
-        viewer,
-        "video/vp9",
-        Forwarding::Whole,
-        reading.clone(),
-    )
-    .await?;
-    let (sink, selected, out) = lite::installed(&mut rx, &subscription).await?;
-    ensure!(selected == id && Instant::now() < start);
-    let (_, leg) = rx
-        .bindings()?
-        .live_target(&subscription)
-        .context("subscriber")?;
-    let repair = leg.instance.repair.context("no RTX")?;
+    ensure!(tx.bootstrap_peer == Some(ingress.edge));
     let missing = RtpPayload {
         timestamp: 0,
         marker: true,
@@ -248,18 +247,78 @@ pub(in crate::tests::lite_media) async fn exchange(
             .unwrap_err();
         ensure!(rejected.reason == WriteError::InvalidRtp && rejected.packet == missing);
     }
-    let wire = Rc::new(RefCell::new([
-        Wire::default(),
-        Wire::default(),
-        Wire::default(),
-    ]));
+    let mut encoder = Encoder {
+        resume,
+        codec: custom.then(Planes::default),
+        ..Default::default()
+    };
+    let source = Source { id, scope };
+    let mut send = Box::pin(replay(
+        &mut tx,
+        &source,
+        Replay::Layered(publish_at, &mut encoder),
+    ));
+    let subscribe = async {
+        let mut rx = lite::join_at(
+            egress.placement,
+            path.client,
+            viewer,
+            "video/vp9",
+            Forwarding::Whole,
+            reading.clone(),
+        )
+        .await?;
+        ensure!(rx.bootstrap_peer == Some(edge));
+        let (sink, selected, out) = lite::installed_within(
+            &mut rx,
+            &subscription,
+            Duration::from_secs(if regional { 6 } else { 2 }),
+        )
+        .await?;
+        ensure!(selected == source.id && Instant::now() < resume.unwrap_or(start));
+        let (_, leg) = rx
+            .bindings()?
+            .live_target(&subscription)
+            .context("subscriber")?;
+        let repair = leg.instance.repair.context("no RTX")?;
+        anyhow::Ok((rx, sink, out, repair))
+    };
+    let (mut rx, sink, out, repair) = pulsebeam_runtime::select! {
+        result = &mut send => {
+            result?;
+            anyhow::bail!("publisher stopped before subscription")
+        },
+        result = subscribe => result?,
+    };
+    let peers = path.peers;
+    let wire = Rc::new(RefCell::new(
+        (0..3 + peers.len())
+            .map(|_| Wire::default())
+            .collect::<Vec<_>>(),
+    ));
     let capture = wire.clone();
     let destination = SocketAddr::new(
-        edge.ip(),
+        path.client,
         rx.carrier(rx.active()?)?.socket.local_addr().port(),
     );
+    let reports = Rc::new(RefCell::new(Vec::new()));
+    let feedback = reports.clone();
     let guard = SendWatch::start(move |from, to, bytes| {
-        let Some((hop, ssrc)) = route(edge, from, to, bytes) else {
+        let Some((hop, ssrc)) = route(path.endpoints, from, to, bytes) else {
+            if let Some(i) = peers.iter().position(|&hop| hop == (from, to))
+                && rtp(bytes)
+            {
+                capture.borrow_mut()[3 + i].record(bytes);
+            }
+            if let Some(i) = peers.iter().position(|&hop| hop == (to, from))
+                && let [first, pt @ (205 | 206), ..] = bytes
+                && first >> 6 == 2
+                && !capture.borrow()[3 + i].writes.is_empty()
+            {
+                feedback
+                    .borrow_mut()
+                    .push((i, Instant::now(), *pt, first & 31, bytes.len()));
+            }
             return;
         };
         if bytes[0] & 0x20 != 0 {
@@ -294,17 +353,12 @@ pub(in crate::tests::lite_media) async fn exchange(
             }
         }
     })?;
-    let mut encoder = Encoder {
-        codec: custom.then(Planes::default),
-        ..Default::default()
-    };
     let mut decoder = if custom {
         Decoder::Custom(Planes::default())
     } else {
         Decoder::Vp9(super::super::whole_video::NativeDecoder::new("VP9")?)
     };
     let mut trace = Trace::default();
-    let source = Source { id, scope };
     let mut ordered = Ordered::new(sink);
     let mut assembler = Pictures::new(sink);
     let receive = async {
@@ -329,7 +383,10 @@ pub(in crate::tests::lite_media) async fn exchange(
                     Duration::from_millis(100),
                 );
             }
-            let deadline = start + Duration::from_millis(until);
+            // Remote upgrades need an upstream demand update and another
+            // complete independent entry after the viewer budget changes.
+            let extra = if regional && phase > 0 { 1200 } else { 0 };
+            let deadline = start + Duration::from_millis(until + extra);
             let mut decoded = 0;
             while Instant::now() < deadline {
                 let wake = [ordered.deadline(), assembler.deadline()]
@@ -361,12 +418,13 @@ pub(in crate::tests::lite_media) async fn exchange(
                 let now = Instant::now();
                 if let Err(reason) = assembler.assemble(now.into(), None) {
                     ensure!(
-                        phase == 2 && reason == Discontinuity::Expired && trace.expired.is_none(),
-                        "unexpected {reason:?}"
+                        (regional || phase == 2 && trace.expired.is_empty())
+                            && reason == Discontinuity::Expired,
+                        "unexpected {reason:?} in phase {phase}"
                     );
                     // The downshift cut a dependent picture. Nothing can be
                     // decoded until an independent descriptor restores context.
-                    trace.expired = Some(now);
+                    trace.expired.push(now);
                     needs_entry = true;
                     rx.bindings_mut()?.request_refresh(sink)?;
                 }
@@ -374,11 +432,25 @@ pub(in crate::tests::lite_media) async fn exchange(
                     .poll(now.into())
                     .map_err(|_| anyhow::anyhow!("clock"))?
                 {
+                    if regional && let packet_client::Released::Gap { sequence, .. } = &item {
+                        let base = first.context("gap before first packet")?;
+                        trace
+                            .gaps
+                            .push((now, sequence.start - base..sequence.end - base));
+                        ensure!(
+                            assembler.assemble(now.into(), Some(item)).err()
+                                == Some(Discontinuity::Gap)
+                        );
+                        needs_entry = true;
+                        rx.bindings_mut()?.request_refresh(sink)?;
+                        continue;
+                    }
                     if let Some(picture) =
                         assembler.assemble(now.into(), Some(item)).map_err(|err| {
                             anyhow::anyhow!(
-                                "layered discontinuity {err:?} after {} pictures",
-                                trace.pictures.len()
+                                "layered discontinuity {err:?} after {} pictures, gaps {:?}",
+                                trace.pictures.len(),
+                                trace.gaps
                             )
                         })?
                     {
@@ -393,9 +465,10 @@ pub(in crate::tests::lite_media) async fn exchange(
                             );
                             needs_entry = false;
                         }
-                        // The first admitted key picture is picture 24 of this
-                        // capture. Egress rebases the RTP timestamp, not pixels.
-                        let highest = decoder.decode(timestamp + 24 * 3000, picture)?;
+                        // The local allocator first enters at picture 24. The
+                        // measured regional ladder admits the opening picture.
+                        let first_ticks = if regional { 0 } else { 24 * 3000 };
+                        let highest = decoder.decode(timestamp + first_ticks, picture)?;
                         trace.pictures.push((now, timestamp, highest));
                         if u32::from(highest) == target {
                             decoded += 1;
@@ -408,26 +481,68 @@ pub(in crate::tests::lite_media) async fn exchange(
             }
             ensure!(
                 decoded >= 6 && pending.is_none(),
-                "decoded {decoded} at target {target}, pending {pending:?}"
+                "decoded {decoded} at target {target}, pending {pending:?}, gaps {:?}, writes {:?}",
+                trace.gaps,
+                wire.borrow()
+                    .iter()
+                    .map(|h| h.writes.len())
+                    .collect::<Vec<_>>()
             );
         }
         anyhow::Ok(())
     };
     pulsebeam_runtime::select! {
-        result = replay(&mut tx,&source,Replay::Layered(start,&mut encoder))=>result?,
+        result = &mut send => result?,
         result = receive=>result?,
     }
+    drop(send);
     drop(guard);
     shaper::remove_directed_link(edge, destination);
+    trace.feedback = reports.take();
     trace.wire = wire.take();
     trace.refresh = encoder.refresh;
-    let [uplink, downlink, rtx] = &trace.wire;
+    let [uplink, downlink, rtx, relays @ ..] = trace.wire.as_slice() else {
+        unreachable!()
+    };
+    for (index, relay) in relays.iter().enumerate() {
+        ensure!(!relay.writes.is_empty());
+        ensure!(
+            trace
+                .feedback
+                .iter()
+                .any(|&(hop, _, pt, fmt, _)| hop == index && (pt, fmt) == (205, 11)),
+            "missing CCFB on hop {index}"
+        );
+        ensure!(
+            trace
+                .feedback
+                .iter()
+                .any(|&(hop, _, pt, fmt, _)| hop == index && (pt, fmt) == (206, 1)),
+            "missing PLI on hop {index}"
+        );
+    }
     ensure!(
         uplink.writes.len() > downlink.writes.len()
-            && rtx.writes.len() == 1
-            && trace.arrivals.iter().any(|&(_, offset)| offset == 23)
+            && !rtx.writes.is_empty()
+            && downlink.writes.get(24).is_some_and(|lost| {
+                trace
+                    .arrivals
+                    .iter()
+                    .any(|&(_, offset)| offset == u64::from(lost.2))
+            })
             && !trace.refresh.is_empty()
-            && trace.expired.is_some()
+            && if regional {
+                !trace.gaps.is_empty()
+            } else {
+                rtx.writes.len() == 1 && trace.expired.len() == 1
+            },
+        "primary {}/{}, RTX {}, feedback {}, expiry {:?}, gaps {:?}",
+        uplink.writes.len(),
+        downlink.writes.len(),
+        rtx.writes.len(),
+        trace.refresh.len(),
+        trace.expired,
+        trace.gaps
     );
     let stats = shaper::directed_stats(edge, destination);
     ensure!(stats.admitted_udp_bytes > 0 && stats.dropped_loss > 0);

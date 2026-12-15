@@ -57,18 +57,24 @@ impl Wire {
     }
 }
 
+pub(in crate::tests) fn rtp(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && bytes[0] >> 6 == 2 && !(64..=95).contains(&(bytes[1] & 127))
+}
+
 pub(in crate::tests) fn route(
-    edge: SocketAddr,
+    [source, viewer]: [Endpoint; 2],
     from: SocketAddr,
     to: SocketAddr,
     bytes: &[u8],
 ) -> Option<(usize, u32)> {
-    if bytes.len() < 12 || bytes[0] >> 6 != 2 || (64..=95).contains(&(bytes[1] & 127)) {
+    if !rtp(bytes) {
         return None;
     }
-    let hop = if to == edge {
+    let hop = if to == source.edge {
         0
-    } else if from.port() == edge.port() {
+    } else if from.port() == viewer.edge.port()
+        && (from.ip().is_unspecified() || from.ip() == viewer.edge.ip())
+    {
         1
     } else {
         return None;
@@ -79,10 +85,10 @@ pub(in crate::tests) fn route(
 
 type Hop = (SocketAddr, SocketAddr);
 
-struct AudioPath {
-    client: IpAddr,
-    endpoints: [Endpoint; 2],
-    peers: Vec<Hop>,
+pub(in crate::tests) struct Path {
+    pub client: IpAddr,
+    pub endpoints: [Endpoint; 2],
+    pub peers: Vec<Hop>,
 }
 
 #[derive(Default)]
@@ -92,7 +98,38 @@ struct Observation {
     ccfb: Vec<usize>,
 }
 
-impl AudioPath {
+impl Path {
+    pub(in crate::tests) fn local(address: SocketAddr, edge: SocketAddr) -> Self {
+        Self {
+            client: address.ip(),
+            endpoints: [Endpoint {
+                placement: address,
+                edge,
+            }; 2],
+            peers: vec![],
+        }
+    }
+
+    pub(in crate::tests) fn regional(
+        client: IpAddr,
+        endpoints: [Endpoint; 2],
+        nodes: [IpAddr; 4],
+    ) -> Self {
+        let peers = nodes
+            .windows(2)
+            .enumerate()
+            .map(|(i, pair)| {
+                let port = 7443 + u16::try_from(i).unwrap();
+                ((pair[0], port).into(), (pair[1], port).into())
+            })
+            .collect();
+        Self {
+            client,
+            endpoints,
+            peers,
+        }
+    }
+
     fn observe(
         &self,
         destination: SocketAddr,
@@ -100,7 +137,8 @@ impl AudioPath {
         output: Rc<RefCell<Observation>>,
     ) -> Result<SendWatch> {
         use pulsebeam_core::fabric::Profile;
-        let [source, viewer] = self.endpoints.map(|endpoint| endpoint.edge);
+        let endpoints = self.endpoints;
+        let viewer = endpoints[1].edge;
         let peers = self.peers.clone();
         Ok(SendWatch::start(move |from, to, bytes| {
             let mut observed = output.borrow_mut();
@@ -109,13 +147,11 @@ impl AudioPath {
             {
                 observed.ccfb[hop] += 1;
             }
-            let Some((hop, ssrc)) = route(source, from, to, bytes) else {
+            let Some((hop, ssrc)) = route(endpoints, from, to, bytes) else {
                 if let Some(hop) = peers.iter().position(|&path| path == (from, to))
-                    && let [first, pt, ..] = bytes
-                    && first >> 6 == 2
-                    && !(64..=95).contains(&(pt & 127))
+                    && rtp(bytes)
                 {
-                    let profile = Profile::from_pt(pt & 127).expect("unexpected hop PT");
+                    let profile = Profile::from_pt(bytes[1] & 127).expect("unexpected hop PT");
                     assert!(matches!(profile, Profile::Opus | Profile::Opaque));
                     observed.peers[hop][usize::from(profile == Profile::Opaque)].record(bytes);
                 }
@@ -270,26 +306,7 @@ impl Pair {
     }
 }
 
-pub(in crate::tests) async fn peer_audio(
-    client: IpAddr,
-    endpoints: [Endpoint; 2],
-    nodes: [IpAddr; 4],
-    publisher: &str,
-    viewer: &str,
-) -> Result<()> {
-    let peers = nodes
-        .windows(2)
-        .enumerate()
-        .map(|(i, pair)| {
-            let port = 7443 + u16::try_from(i).unwrap();
-            ((pair[0], port).into(), (pair[1], port).into())
-        })
-        .collect();
-    let path = AudioPath {
-        client,
-        endpoints,
-        peers,
-    };
+pub(in crate::tests) async fn peer_audio(path: Path, publisher: &str, viewer: &str) -> Result<()> {
     exchange(path, publisher, viewer, false).await
 }
 
@@ -305,21 +322,14 @@ pub(in crate::tests) async fn audio(
     } else {
         "direct_match_same_owner"
     };
-    let path = AudioPath {
-        client: address.ip(),
-        endpoints: [Endpoint {
-            placement: address,
-            edge,
-        }; 2],
-        peers: vec![],
-    };
+    let path = Path::local(address, edge);
     let before = pulsebeam::sim_metrics::routing_counter(placement);
     exchange(path, publisher, viewer, !split).await?;
     ensure!(pulsebeam::sim_metrics::routing_counter(placement) >= before + 2);
     Ok(())
 }
 
-async fn exchange(path: AudioPath, publisher: &str, viewer: &str, check_raw: bool) -> Result<()> {
+async fn exchange(path: Path, publisher: &str, viewer: &str, check_raw: bool) -> Result<()> {
     let [source, sink] = path.endpoints;
     let mut reading = DesiredState {
         revision: 2,
@@ -468,7 +478,7 @@ async fn exchange(path: AudioPath, publisher: &str, viewer: &str, check_raw: boo
 async fn compare_audio(
     tx: &mut Client,
     rx: &mut Client,
-    path: &AudioPath,
+    path: &Path,
     sources: &Pair,
     sinks: &Pair,
     mut rate: bool,

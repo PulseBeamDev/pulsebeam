@@ -21,7 +21,7 @@ use crate::tests::common::provenance::{SourceEvent, stamp_event};
 
 use super::{pinned_video, stage_rtp_source, whole_video::Endpoint};
 
-pub(super) mod paired;
+pub(in crate::tests) mod paired;
 
 pub(in crate::tests) const TRACK: &str = "spatial-camera";
 const CAPTURE_PICTURES: u32 = 36;
@@ -712,7 +712,10 @@ pub(in crate::tests) async fn replay(
             "unexpected VP9 capture length"
         );
         picture_offset += CAPTURE_PICTURES;
-        next_cycle = cycle_start + Duration::from_millis(1200);
+        next_cycle = encoder
+            .as_deref_mut()
+            .and_then(|encoder| encoder.resume.take())
+            .unwrap_or(cycle_start + Duration::from_millis(1200));
     }
 }
 

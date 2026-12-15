@@ -26,7 +26,10 @@ use tracing_subscriber::{Layer, layer::SubscriberExt};
 
 use crate::tests::{
     common::media_claims::{self, MediaClaim},
-    lite_media::{dd_video::Graph, whole_video::Capture},
+    lite_media::{
+        dd_video::{Graph, paired},
+        whole_video::Capture,
+    },
 };
 
 mod public_rtc;
@@ -202,8 +205,20 @@ fn provisioned_wan_opaque_audio_preserves_samples() -> anyhow::Result<()> {
     prove_provisioned_lite(LiteCase::OpaqueAudio)
 }
 
+#[test]
+fn regional_wan_layered_opaque_matches_vp9() -> anyhow::Result<()> {
+    let run = |custom| {
+        let (result, mut trace) = tokio::sync::oneshot::channel();
+        prove_provisioned_lite(LiteCase::Layered(custom, result))?;
+        anyhow::Ok(trace.try_recv()?)
+    };
+    paired::compare(run(false)?, run(true)?);
+    Ok(())
+}
+
 enum LiteCase {
     OpaqueAudio,
+    Layered(bool, tokio::sync::oneshot::Sender<paired::Trace>),
     Whole(Capture),
     Projected(Graph),
 }
@@ -221,26 +236,26 @@ fn prove_provisioned_lite(case: LiteCase) -> anyhow::Result<()> {
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
 
-    let (mut sim, [publisher, viewer, client], regional) = if matches!(case, LiteCase::OpaqueAudio)
-    {
-        let (sim, [source, a, b, sink, client], fixture) =
-            regional::Fixture::cold_path_with_enrollment(seed, root.path(), None)?;
-        (
-            sim,
-            [source, sink, client],
-            Some((fixture, [source, a, b, sink])),
-        )
-    } else {
-        let (sim, hosts) = provisioned_video_pair(
-            seed,
-            Duration::from_millis(5),
-            Duration::from_secs(20),
-            root.path(),
-            RoutingFixture::Direct,
-            None,
-        )?;
-        (sim, hosts, None)
-    };
+    let (mut sim, [publisher, viewer, client], regional) =
+        if matches!(case, LiteCase::OpaqueAudio | LiteCase::Layered(..)) {
+            let (sim, [source, a, b, sink, client], fixture) =
+                regional::Fixture::cold_path_with_enrollment(seed, root.path(), None)?;
+            (
+                sim,
+                [source, sink, client],
+                Some((fixture, [source, a, b, sink])),
+            )
+        } else {
+            let (sim, hosts) = provisioned_video_pair(
+                seed,
+                Duration::from_millis(5),
+                Duration::from_secs(20),
+                root.path(),
+                RoutingFixture::Direct,
+                None,
+            )?;
+            (sim, hosts, None)
+        };
     let key = pulsebeam_server::insecure_dev_api_key()?;
     let expires = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -261,19 +276,35 @@ fn prove_provisioned_lite(case: LiteCase) -> anyhow::Result<()> {
         edge: (node, 3478).into(),
     });
     sim.start(client, async move {
-        match case {
-            LiteCase::OpaqueAudio => {
-                let (mut fixture, nodes) = regional.context("missing regional audio path")?;
+        let path = regional
+            .map(|(mut fixture, nodes)| {
                 pulsebeam_sim_net::set_pair(
                     nodes[0],
                     nodes[3],
                     pulsebeam_sim_net::Path::Partitioned,
                 )?;
                 fixture.connect();
+                anyhow::Ok(crate::tests::lite::paired::Path::regional(
+                    client, endpoints, nodes,
+                ))
+            })
+            .transpose()?;
+        match case {
+            LiteCase::Layered(custom, result) => {
+                let trace = Box::pin(paired::exchange(
+                    path.context("regional video")?,
+                    &publish.token,
+                    &receive.token,
+                    custom,
+                ))
+                .await?;
+                result
+                    .send(trace)
+                    .map_err(|_| anyhow::anyhow!("trace receiver dropped"))?;
+            }
+            LiteCase::OpaqueAudio => {
                 Box::pin(crate::tests::lite::paired::peer_audio(
-                    client,
-                    endpoints,
-                    nodes,
+                    path.context("regional audio")?,
                     &publish.token,
                     &receive.token,
                 ))
