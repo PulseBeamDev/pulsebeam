@@ -415,9 +415,14 @@ impl Inbox {
         }
     }
 
-    pub(super) fn permit(&self, scope: MediaScope) -> Option<crate::fabric::WritePermit> {
+    pub(super) fn permit(
+        &self,
+        scope: MediaScope,
+        receiver_expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+    ) -> Option<crate::fabric::WritePermit> {
         let (authority, parent) = self.resolve(scope)?;
         Some(crate::fabric::WritePermit {
+            receiver_expiry,
             authority: authority.clone(),
             parent: parent.map(|receive| receive.path.cutoff.clone()),
             expires: scope.expires(),

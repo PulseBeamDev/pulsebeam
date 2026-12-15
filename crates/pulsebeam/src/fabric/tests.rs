@@ -44,6 +44,27 @@ fn grant(source: &Source, sink: &Sink) -> Grant {
     Grant::new(sink.connection, source.0.publication)
 }
 
+impl WritePermit {
+    pub(crate) fn fixture() -> (Self, impl Sized) {
+        let (control, actor, mut driver) = Control::fixture(publication());
+        let (sink, subscriber) = control.subscriber(ConnectionId::new(), None).unwrap();
+        let publisher = actor.publisher(h264(), None, None).unwrap();
+        let source = publisher.source();
+        let authority = control
+            .try_install(&source, &sink, grant(&source, &sink))
+            .unwrap();
+        driver.apply_changes();
+        assert!(authority.is_live());
+        let permit = Self {
+            authority,
+            receiver_expiry: None,
+            parent: None,
+            expires: None,
+        };
+        (permit, (control, actor, driver, publisher, subscriber))
+    }
+}
+
 fn packet(position: u32, raw: Option<&[u8]>) -> SharedPacket {
     let dd = raw.map(|value| Extension {
         kind: ExtensionKind::DependencyDescriptor,

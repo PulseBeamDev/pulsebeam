@@ -971,9 +971,10 @@ struct Authority {
     lifecycle: Weak<LifecycleSender>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct WritePermit {
     pub authority: Match,
+    pub receiver_expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     pub parent: Option<pulsebeam_link::BindingCutoff>,
     pub expires: Option<std::time::Instant>,
 }
@@ -981,6 +982,7 @@ pub(crate) struct WritePermit {
 impl WritePermit {
     pub(crate) fn is_live(&self) -> bool {
         self.authority.is_live()
+            && self.grants_current()
             && self
                 .parent
                 .as_ref()
@@ -988,6 +990,20 @@ impl WritePermit {
             && self
                 .expires
                 .is_none_or(|deadline| Instant::now().into_std() < deadline)
+    }
+
+    fn grants_current(&self) -> bool {
+        let source = self.authority.expiry();
+        if source.is_none() && self.receiver_expiry.is_none() {
+            return true;
+        }
+        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        [source, self.receiver_expiry]
+            .into_iter()
+            .flatten()
+            .all(|expiry| !expiry.is_expired_at(now.as_secs()))
     }
 }
 

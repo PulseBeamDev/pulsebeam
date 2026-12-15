@@ -242,23 +242,21 @@ impl RtcDriver {
     pub(super) fn dispatch_handoff(
         &mut self,
         handoff: Handoff,
-        authorized: bool,
-        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
-        direct: Option<crate::fabric::WritePermit>,
+        permit: Option<crate::fabric::WritePermit>,
     ) -> Option<crate::ice_tcp::SubmittedWrite> {
         let scoped = self
             .scoped_media
             .take_if(|media| media.id == handoff.id && media.scope == handoff.scope)?;
-        if !authorized || !self.rtc.handoff_pending(handoff.id) {
+        let Some(permit) = permit.filter(|_| self.rtc.handoff_pending(handoff.id)) else {
             self.resolve_handoff(handoff.id, false);
             return None;
-        }
+        };
         match scoped.transmit.target {
             TransmitTarget::Udp { remote, .. } => {
                 if !self.udp_packets.push_with_handoff(
                     remote,
                     scoped.transmit.payload.into(),
-                    Some(handoff),
+                    Some((handoff, permit)),
                 ) {
                     self.resolve_handoff(handoff.id, false);
                 }
@@ -269,10 +267,8 @@ impl RtcDriver {
                     self.with_tcp_writer(local, remote, scoped.tcp_flow, payload.len(), |writer| {
                         Some(crate::ice_tcp::SubmittedWrite {
                             flow: writer.route.id,
-                            grant: direct
-                                .as_ref()
-                                .map(|permit| permit.authority.grant().clone()),
-                            completion: writer.try_send_tracked(payload.into(), expiry, direct)?,
+                            grant: Some(permit.authority.grant().clone()),
+                            completion: writer.try_send_tracked(payload.into(), permit)?,
                         })
                     })
                 {

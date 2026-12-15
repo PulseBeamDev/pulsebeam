@@ -19,10 +19,12 @@ pub(crate) struct Submission {
     pub handoffs: ArrayVec<(Handoff, bool), { net::BATCH_SIZE }>,
 }
 
+type MediaWrite = (Handoff, crate::fabric::WritePermit);
+
 struct OwnedPacket {
     dst: SocketAddr,
     contents: Vec<u8>,
-    handoff: Option<Handoff>,
+    handoff: Option<MediaWrite>,
 }
 
 impl UdpWork {
@@ -34,7 +36,7 @@ impl UdpWork {
         &mut self,
         dst: SocketAddr,
         contents: Vec<u8>,
-        handoff: Option<Handoff>,
+        handoff: Option<MediaWrite>,
     ) -> bool {
         if self.is_full()
             || contents.is_empty()
@@ -72,7 +74,7 @@ impl UdpWork {
 
 pub(crate) struct UdpBatch {
     max_segments: usize,
-    packets: ArrayVec<(pulsebeam_udp::SendEntry, Option<Handoff>), { net::BATCH_SIZE }>,
+    packets: ArrayVec<(pulsebeam_udp::SendEntry, Option<MediaWrite>), { net::BATCH_SIZE }>,
 }
 
 impl UdpBatch {
@@ -134,7 +136,10 @@ impl UdpBatch {
         let mut packets = ArrayVec::<pulsebeam_udp::SendDatagram<'_>, { net::BATCH_SIZE }>::new();
         let mut offered = [None; net::BATCH_SIZE];
         for ((entry, handoff), included) in self.packets.iter().zip(&mut offered) {
-            if handoff.is_none_or(&mut authorized) {
+            if handoff
+                .as_ref()
+                .is_none_or(|(ticket, permit)| permit.is_live() && authorized(*ticket))
+            {
                 *included = Some(packets.len());
                 packets.push(entry.datagram());
             }
@@ -151,7 +156,7 @@ impl UdpBatch {
         };
         for ((_entry, handoff), index) in self.packets.drain(..).zip(offered) {
             let committed = index.is_some_and(|i| i < accepted);
-            if let Some(handoff) = handoff {
+            if let Some((handoff, _)) = handoff {
                 submission.handoffs.push((handoff, committed));
                 #[cfg(feature = "sim")]
                 if committed {
@@ -181,19 +186,29 @@ mod tests {
         };
         let addr = create_test_addr();
         let mut queue = UdpWork::default();
+        let (revoked, _old) = crate::fabric::WritePermit::fixture();
+        let (current, _new) = crate::fabric::WritePermit::fixture();
         for id in 1..=3 {
             assert!(queue.push_with_handoff(
                 addr,
                 vec![u8::try_from(id).unwrap(); 400],
-                Some(ticket(id))
+                Some((
+                    ticket(id),
+                    if id == 1 {
+                        revoked.clone()
+                    } else {
+                        current.clone()
+                    }
+                ))
             ));
         }
         assert!(queue.push_back(addr, vec![4; 400]));
         assert!(queue.push_back(addr, vec![5; 400]));
         let mut batch = UdpBatch::new(4);
         assert!(batch.fill(&mut queue));
+        revoked.authority.revoke();
         let result = batch.submit(
-            |handoff| handoff.id != 1,
+            |_| true,
             |offered| {
                 assert_eq!(offered.len(), 3);
                 assert_eq!(offered[0].payload, [2; 400]);

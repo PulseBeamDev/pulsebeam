@@ -524,20 +524,12 @@ impl Connection {
         handoff: super::batcher::Handoff,
         authorized: bool,
     ) -> Option<crate::ice_tcp::SubmittedWrite> {
-        let direct = self
+        let permit = self
             .direct_rtp
             .as_ref()
-            .and_then(|inbox| inbox.permit(handoff.scope));
-        let authorized = authorized && direct.is_some();
-        let source_expiry = direct.as_ref().and_then(|permit| permit.authority.expiry());
-        let expiry = match (self.authorization_expiry, source_expiry) {
-            (Some(receiver), Some(source)) if source.unix_seconds() < receiver.unix_seconds() => {
-                Some(source)
-            }
-            (receiver, source) => receiver.or(source),
-        };
-        self.transport
-            .dispatch_handoff(handoff, authorized, expiry, direct)
+            .filter(|_| authorized)
+            .and_then(|inbox| inbox.permit(handoff.scope, self.authorization_expiry));
+        self.transport.dispatch_handoff(handoff, permit)
     }
 
     pub(crate) fn authorization_expiry(&self) -> Option<pulsebeam_core::auth::AuthorizationExpiry> {
