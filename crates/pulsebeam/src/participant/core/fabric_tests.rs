@@ -205,14 +205,7 @@ impl Pair {
         }
     }
 
-    fn step_with_sink(
-        &mut self,
-        connection: &mut Connection,
-        mut observer: Option<&mut super::super::transport::AuthenticatedIngressObserver<'_>>,
-        sink: &mut impl ParticipantSink,
-    ) {
-        let now = self.clock.monotonic;
-        connection.transport.advance_clock(now);
+    fn enqueue_peer(&mut self, connection: &mut Connection) {
         let (local, remote, clock) = (self.local, self.remote, self.clock);
         self.drive_peer(|bytes| {
             let len = bytes.len();
@@ -231,13 +224,24 @@ impl Pair {
                 ShardId::new(0),
             );
         });
+    }
+
+    fn step_with_sink(
+        &mut self,
+        connection: &mut Connection,
+        mut observer: Option<&mut super::super::transport::AuthenticatedIngressObserver<'_>>,
+        sink: &mut impl ParticipantSink,
+    ) {
+        let now = self.clock.monotonic;
+        connection.transport.advance_clock(now);
+        self.enqueue_peer(connection);
         for _ in 0..64 {
             let ingress = connection.transport.receive_pending();
             for _ in 0..64 {
                 let output = if let Some(observer) = observer.as_deref_mut() {
                     connection.transport.poll_output(Some(observer))
                 } else {
-                    connection.poll_transport(now)
+                    connection.poll_transport()
                 };
                 match output {
                     TransportPollOutput::Event(event) => {
@@ -2385,7 +2389,7 @@ impl NativePublisherUdp {
                 let output = if let Some(observer) = observer.as_deref_mut() {
                     publisher.transport.poll_output(Some(observer))
                 } else {
-                    publisher.poll_transport(now)
+                    publisher.poll_transport()
                 };
                 match output {
                     TransportPollOutput::Event(event) => publisher.handle_event(now, *event, sink),
@@ -2651,7 +2655,7 @@ impl NativeParticipantUdp {
         });
         let _ = receiver.transport.receive_pending();
         for _ in 0..64 {
-            match receiver.poll_transport(self.now) {
+            match receiver.poll_transport() {
                 TransportPollOutput::Event(e) => receiver.handle_event(self.now, *e, &mut sink),
                 TransportPollOutput::Closed(reason) => panic!("Native receiver closed: {reason:?}"),
                 TransportPollOutput::Transmit
@@ -3002,7 +3006,18 @@ async fn flush_direct_video(
     let before = path.available_ingress();
     for _ in 0..20 {
         let (sender, mut sink) = path.origin.with_sink();
-        tx.step_with_sink(sender, None, &mut sink);
+        // A pinned socket can enqueue after the endpoint samples its turn clock.
+        let start = tx.clock.monotonic;
+        tx.clock.monotonic += Duration::from_nanos(1);
+        tx.enqueue_peer(sender);
+        let turn = sender.turn(start, &mut sink);
+        for (remote, bytes) in turn.udp.into_control() {
+            let received = Receive::new(Protocol::Udp, tx.local, remote, &bytes).unwrap();
+            tx.peer
+                .handle_input(str0m::Input::Receive(tx.clock.monotonic.into(), received))
+                .unwrap();
+        }
+        tx.clock.monotonic += Duration::from_millis(1);
         if path.available_ingress() < before {
             pulsebeam_runtime::time::sleep_until(tx.clock.monotonic).await;
             return;

@@ -837,7 +837,7 @@ impl Connection {
             self.observe_native_authority();
             self.poll_resource_datagram();
             if self.transport.needs_drain() {
-                match self.poll_rtc(now, events, &mut work_budget) {
+                match self.poll_rtc(events, &mut work_budget) {
                     RtcDrainResult::Quiescent(deadline) => {
                         self.transport.set_drain_result(Some(deadline));
                     }
@@ -861,6 +861,7 @@ impl Connection {
                 continue;
             }
 
+            let now = self.transport.clock();
             if now.saturating_duration_since(self.last_slow_poll) >= SLOW_POLL_INTERVAL {
                 self.poll_slow(now, events);
                 self.last_slow_poll = now;
@@ -1837,7 +1838,10 @@ impl Connection {
                 .is_some_and(|expiry| expiry.is_expired_at(native_data::unix_now()))
     }
 
-    fn poll_transport(&mut self, now: Instant) -> TransportPollOutput {
+    fn poll_transport(&mut self) -> TransportPollOutput {
+        // A socket can enqueue after the turn starts. Use the same clock as
+        // RTC so the processed packet is not a future arrival at admission.
+        let now = self.transport.clock();
         if let Some(clock) = &self.media_clock {
             self.transport.set_sender_report_time(clock);
         }
@@ -1883,7 +1887,6 @@ impl Connection {
 
     fn poll_rtc(
         &mut self,
-        now: Instant,
         events: &mut impl ParticipantSink,
         work_budget: &mut usize,
     ) -> RtcDrainResult {
@@ -1892,7 +1895,7 @@ impl Connection {
                 return RtcDrainResult::Pending;
             }
             *work_budget = work_budget.saturating_sub(1);
-            match self.poll_transport(now) {
+            match self.poll_transport() {
                 TransportPollOutput::Pending => return RtcDrainResult::Pending,
                 TransportPollOutput::Timeout(deadline) => {
                     return RtcDrainResult::Quiescent(deadline);
@@ -1905,7 +1908,7 @@ impl Connection {
                     ) {
                         *work_budget = work_budget.saturating_sub(PACKET_WORK - 1);
                     }
-                    self.handle_event(now, *event, events);
+                    self.handle_event(self.transport.clock(), *event, events);
                 }
                 TransportPollOutput::Closed(reason) => {
                     self.disconnect(DisconnectReason::RtcClosed(reason));
@@ -2868,7 +2871,7 @@ mod upstream_route_table_tests {
             ParticipantEffect::TrackPublished { publication_id },
             Some(current),
         );
-        let _ = connection.poll_transport(Instant::now());
+        let _ = connection.poll_transport();
         assert!(
             connection.media_ingress.is_empty(),
             "replacement fences the old binding"
