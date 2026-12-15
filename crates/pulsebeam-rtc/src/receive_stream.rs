@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use pulsebeam_core::{
     packet::GenericNack,
     rtp_nack::{NackSchedule, Timing},
-    rtp_window::Receipts,
+    rtp_window::{Receipts, Repeated},
 };
 
 const _: () = assert!(Receipts::<4>::SPAN == NackSchedule::WINDOW);
@@ -146,6 +146,13 @@ impl ReceiveStream {
             .get_or_insert_with(|| arrival.checked_add(REPORT_INTERVAL).unwrap_or(arrival));
     }
 
+    // An eviction request names a received primary, not a new hole in this leg.
+    pub(crate) fn replay_nack(&self, reporter: u32, source: u32, position: u64) -> Option<Vec<u8>> {
+        self.missing.as_ref()?;
+        (self.receipts.check(position) == Err(Repeated::Duplicate))
+            .then(|| GenericNack::encode(reporter, source, position as u16, 0).to_vec())
+    }
+
     pub(crate) fn is_highest(&self, sequence: u16) -> bool {
         self.receipts
             .highest()
@@ -254,6 +261,13 @@ mod tests {
             stream.accept(0, 2_000, now + Duration::from_millis(34), false),
             Some(65_536)
         );
+        assert_eq!(
+            stream.replay_nack(9, 7, 65_536).unwrap(),
+            GenericNack::encode(9, 7, 0, 0)
+        );
+        for absent in [0, 65_535, 65_538] {
+            assert!(stream.replay_nack(9, 7, absent).is_none());
+        }
         let nack = stream
             .poll_control(now + Duration::from_millis(50), 9, 7)
             .unwrap();
@@ -312,6 +326,8 @@ mod tests {
         assert_eq!(plain.accept(1, 0, now, false), Some(1));
         assert_eq!(plain.accept(20_000, 0, now, false), Some(20_000));
         assert!(plain.missing.is_none());
+        assert!(plain.replay_nack(9, 7, 20_000).is_none());
+        assert!(stream.replay_nack(9, 7, 1).is_none());
         assert_eq!(ReceiveStream::missing_bytes(false), Some(0));
         assert_eq!(stream.accept(1, 0, now, false), None);
         for retry in 0..NACK_TIMING.attempts {

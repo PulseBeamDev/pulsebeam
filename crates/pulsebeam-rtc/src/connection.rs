@@ -903,9 +903,19 @@ impl RtcConnection {
         Ok(())
     }
 
+    /// Ask the live RTX sender to replay a previously received primary once.
+    /// The caller owns downstream eligibility, coalescing and the response deadline.
+    pub fn request_rtp_repair(&mut self, ssrc: u32, position: u64) -> Result<(), WriteError> {
+        self.check_writable()?;
+        self.send_feedback(self.ingress.repair_control(ssrc, position)?)
+    }
+
     pub fn request_keyframe(&mut self, ssrc: u32) -> Result<(), WriteError> {
         self.check_writable()?;
-        let packet = self.ingress.keyframe_control(ssrc)?;
+        self.send_feedback(self.ingress.keyframe_control(ssrc)?)
+    }
+
+    fn send_feedback(&mut self, packet: Vec<u8>) -> Result<(), WriteError> {
         self.transport
             .send_rtcp(&packet)
             .map_err(|_| WriteError::InvalidState)?;

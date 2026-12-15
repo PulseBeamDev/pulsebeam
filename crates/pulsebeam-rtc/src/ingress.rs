@@ -1270,6 +1270,40 @@ impl IngressOwner {
         self.receiver_compound_queued |= matches!(packet.get(1), Some(200 | 201));
     }
 
+    pub(crate) fn repair_control(
+        &self,
+        ssrc: u32,
+        position: u64,
+    ) -> Result<Vec<u8>, crate::WriteError> {
+        let packet = self
+            .encodings
+            .get(&ssrc)
+            .filter(|encoding| {
+                encoding.ssrc == Some(ssrc)
+                    && !encoding.retired
+                    && !self.terminal_ssrcs.contains(&ssrc)
+            })
+            .and_then(|encoding| {
+                let facts = self.control_media(ssrc)?;
+                let pt = encoding.payload_type;
+                if !facts.payload(pt)?.feedback.nack
+                    || !facts.repairs.iter().any(|&(_, primary)| primary == pt)
+                    || facts
+                        .declared_repair_ssrc(ssrc)
+                        .or(encoding.repair_ssrc)
+                        .is_none()
+                {
+                    return None;
+                }
+                encoding
+                    .receiver
+                    .replay_nack(self.receiver_ssrc, ssrc, position)
+            })
+            .ok_or(crate::WriteError::UnknownEncoding)?;
+        self.encoding_control(ssrc, packet)
+            .ok_or(crate::WriteError::WouldBlock)
+    }
+
     pub(crate) fn keyframe_control(&self, ssrc: u32) -> Result<Vec<u8>, crate::WriteError> {
         let packet = self.keyframe_request(ssrc)?;
         self.encoding_control(ssrc, packet.to_vec())
@@ -1993,6 +2027,17 @@ mod tests {
                 .keyframe_control(u32::from_be_bytes(SOURCE))
                 .unwrap();
             assert_eq!(pli[1], if reduced_size { 206 } else { 201 });
+            let source = u32::from_be_bytes(SOURCE);
+            let replay = ingress.repair_control(source, 7).unwrap();
+            assert_eq!(replay[1], if reduced_size { 205 } else { 201 });
+            assert!(
+                replay.ends_with(&pulsebeam_core::packet::GenericNack::encode(
+                    LOCAL, source, 7, 0
+                ))
+            );
+            for (ssrc, position) in [(22_222_222, 7), (source, 8), (source, 65_543)] {
+                assert!(ingress.repair_control(ssrc, position).is_err());
+            }
 
             let due = start + Duration::from_secs(1);
             let wire = ingress.poll_control(due).unwrap();
@@ -2007,6 +2052,8 @@ mod tests {
             expected.extend_from_slice(&[0, 0]);
             assert_eq!(wire, expected, "reduced-size negotiated: {reduced_size}");
             assert!(ingress.poll_control(due).is_none());
+            ingress.retire(source).unwrap();
+            assert!(ingress.repair_control(source, 7).is_err());
         }
     }
 
