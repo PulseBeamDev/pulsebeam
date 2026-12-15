@@ -1,11 +1,13 @@
+#[cfg(test)]
+use super::{events::PipelineSinkRef, worker::ShardEvent};
 use crate::entity::{ConnectionId, EndpointKey};
 #[cfg(test)]
-use crate::participant::batcher::Handoff;
+use crate::participant::batcher::{Handoff, TcpFrame};
 use pulsebeam_queue as mailbox;
+#[cfg(test)]
 use pulsebeam_runtime::time::Instant;
 use pulsebeam_runtime::{
     net,
-    rt::Retirement,
     sync::{FuturesUnordered, oneshot},
 };
 use std::collections::HashMap;
@@ -18,22 +20,16 @@ use crate::route::NodeTransportAddress;
 use crate::shard_update::PacketCutoff;
 use crate::{
     keys::ParticipantHandle,
-    participant::{
-        ConnectionConfig,
-        batcher::{TcpFrame, UdpWork},
-    },
+    participant::{ConnectionConfig, batcher::UdpWork},
     shard::{
-        events::PipelineSinkRef,
-        participants::{EndpointChange, ParticipantRegistry, WriterFence},
+        participants::{Closing, EndpointChange, ParticipantRegistry, WriterFence},
         router::ShardRuntime,
         updates::ShardUpdateApplication,
     },
 };
 
 use super::demux::Demuxer;
-use super::worker::{ShardCommand, ShardEvent, ShardFrame};
-
-const PARTICIPANT_CAPACITY_HINT: usize = 64;
+use super::worker::{ShardCommand, ShardFrame};
 
 pub(crate) struct ShardCore {
     execution: ShardExecution,
@@ -46,8 +42,6 @@ struct PendingRtcInstall {
     installed:
         Option<pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>>,
 }
-
-type TcpRetirement = Retirement<TcpFrame, crate::ice_tcp::TcpFlowId, Option<EndpointKey>>;
 
 #[derive(Default)]
 struct PacketDrain {
@@ -79,10 +73,11 @@ pub(crate) struct ShardExecution {
     socket: Demuxer,
     registry: ParticipantRegistry,
     pending_replacements: std::collections::VecDeque<PendingRtcInstall>,
-    retiring: HashMap<ConnectionId, TcpRetirement>,
+    retiring: HashMap<ConnectionId, Closing>,
     packet_drains: HashMap<PacketCutoff, PacketDrain>,
     packet_fences: FuturesUnordered<PacketFence>,
     pub(super) runtime: ShardRuntime,
+    #[cfg(test)]
     events: std::collections::VecDeque<ShardEvent>,
     udp_tx: pulsebeam_queue::Sender<UdpWork>,
     udp_rx: pulsebeam_queue::Receiver<UdpWork>,
@@ -126,7 +121,17 @@ impl ShardCore {
         self.execution.poll_retirements(cx)
     }
 
-    pub(super) fn enable_fabric(&mut self, fabric: crate::fabric::Control) {
+    pub(super) fn launch_endpoints(
+        &mut self,
+        fabric: crate::fabric::Control,
+        launcher: pulsebeam_runtime::rt::ServiceLauncher,
+        events: mailbox::Sender<super::worker::ShardEventMessage>,
+    ) {
+        self.execution.registry.host = Some(super::endpoint::Host {
+            launcher,
+            events,
+            udp: self.execution.udp_tx.clone(),
+        });
         self.execution.registry.fabric = Some(fabric);
     }
 
@@ -170,6 +175,7 @@ impl ShardCore {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn events(&mut self) -> &mut std::collections::VecDeque<ShardEvent> {
         &mut self.execution.events
     }
@@ -183,10 +189,12 @@ impl ShardCore {
         self.execution.runtime.routes.len()
     }
 
+    #[cfg(test)]
     pub(super) fn endpoints_ready(&self) -> bool {
         self.execution.registry.schedule.has_ready()
     }
 
+    #[cfg(test)]
     pub(crate) fn next_timer_deadline(&mut self) -> Option<Instant> {
         if self.endpoints_ready() {
             Some(Instant::now())
@@ -195,14 +203,17 @@ impl ShardCore {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn begin_endpoint_turns(&mut self, now: Instant, budget: usize) -> usize {
         self.execution.registry.begin(now, budget)
     }
 
+    #[cfg(test)]
     pub(super) fn next_endpoint(&mut self) -> Option<ParticipantHandle> {
         self.execution.registry.schedule.pop()
     }
 
+    #[cfg(test)]
     pub(super) fn poll_rtc(&mut self, key: ParticipantHandle, now: Instant) {
         self.execution.poll_rtc(key, now);
     }
@@ -236,7 +247,8 @@ impl ShardExecution {
             packet_drains: Default::default(),
             packet_fences: FuturesUnordered::new(),
             runtime,
-            events: std::collections::VecDeque::with_capacity(PARTICIPANT_CAPACITY_HINT),
+            #[cfg(test)]
+            events: std::collections::VecDeque::new(),
             wall,
         }
     }
@@ -253,13 +265,17 @@ impl ShardExecution {
         if self.poll_retirements(cx) || std::pin::pin!(self.udp_rx.readable()).poll(cx).is_ready() {
             return std::task::Poll::Ready(());
         }
-        std::pin::pin!(self.registry.wait_ready()).poll(cx)
+        #[cfg(test)]
+        if self.registry.host.is_none() {
+            return std::pin::pin!(self.registry.wait_ready()).poll(cx);
+        }
+        std::task::Poll::Pending
     }
 
     fn poll_retirements(&mut self, cx: &mut Context<'_>) -> bool {
         let drained: Vec<_> = self
             .retiring
-            .extract_if(|_, retirement| retirement.poll(cx, |_, _| {}))
+            .extract_if(|_, retirement| retirement.poll(cx))
             .collect();
         let mut progressed = !drained.is_empty();
         use futures_lite::Stream;
@@ -287,6 +303,9 @@ impl ShardExecution {
             }
         }
         for (_, retirement) in drained {
+            let Closing::Draining(retirement) = retirement else {
+                pulsebeam_runtime::fatal!("endpoint retired before returning writes")
+            };
             retirement.finish(|endpoint| {
                 if let Some(endpoint) = endpoint {
                     self.finish_replacement(endpoint);
@@ -314,10 +333,14 @@ impl ShardExecution {
 
     fn fence_writer(&mut self, connection: ConnectionId, fence: WriterFence) {
         if let Some(handle) = self.registry.resolve_connection(connection) {
-            self.registry
-                .change(handle, EndpointChange::Fence(fence), &mut self.events);
+            self.registry.change(
+                handle,
+                EndpointChange::Fence(fence),
+                #[cfg(test)]
+                &mut self.events,
+            );
         } else if let Some(retiring) = self.retiring.get_mut(&connection) {
-            fence.apply(retiring.writes());
+            retiring.fence_writer(fence);
         } else {
             fence.finish();
         }
@@ -365,6 +388,7 @@ impl ShardExecution {
                         input: crate::participant::DirectInput::Local(*selected_encoding),
                         grant: grant.clone(),
                     },
+                    #[cfg(test)]
                     &mut self.events,
                 );
             }
@@ -391,12 +415,9 @@ impl ShardExecution {
                 {
                     self.runtime.retire_fabric_participant(handle);
                 }
-                if let Some(mut removed) = self.registry.remove(*connection, *address) {
+                if let Some(removed) = self.registry.remove(*connection, *address) {
                     self.socket.retire_transport(*address);
-                    let endpoint = removed.scope.endpoint(removed.participant_id);
-                    let writes = std::mem::take(removed.writes());
-                    self.retiring.insert(*connection, writes.retire(endpoint));
-                    drop(removed);
+                    self.retiring.insert(*connection, removed);
                 }
             }
             crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
@@ -434,6 +455,7 @@ impl ShardExecution {
         self.registry.change(
             handle,
             EndpointChange::Effect(effect, track_handle),
+            #[cfg(test)]
             &mut self.events,
         );
         true
@@ -537,6 +559,7 @@ impl ShardExecution {
                     input: crate::participant::DirectInput::Link,
                     grant: grant.clone(),
                 },
+                #[cfg(test)]
                 &mut self.events,
             );
         }
@@ -599,7 +622,7 @@ impl ShardExecution {
                         || self
                             .retiring
                             .values()
-                            .any(|retiring| *retiring.outcome() == Some(endpoint))
+                            .any(|retiring| retiring.endpoint() == Some(endpoint))
                 }) {
                     // Materialization and plan updates use independent mailboxes. The
                     // controller acknowledges this command before it can stage old
@@ -681,7 +704,10 @@ impl ShardExecution {
             return false;
         };
         self.socket.install_transport(transport, key, input);
-        self.registry.wake_rtc(key);
+        #[cfg(test)]
+        if self.registry.host.is_none() {
+            self.registry.wake_rtc(key);
+        }
         true
     }
 
@@ -689,10 +715,12 @@ impl ShardExecution {
         self.registry.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn next_timer_deadline(&mut self) -> Option<Instant> {
         self.registry.schedule.next_deadline()
     }
 
+    #[cfg(test)]
     fn poll_rtc(&mut self, key: ParticipantHandle, now: Instant) {
         let Some(participant) = self.registry.resolve_mut(key) else {
             return;
@@ -1170,14 +1198,10 @@ mod wrong_owner_tests {
             let mut cx = Context::from_waker(std::task::Waker::noop());
             old_drained.send(()).unwrap();
             core.poll_retirements(&mut cx);
-            assert!(
-                core.execution
-                    .retiring
-                    .get_mut(&old_id)
-                    .unwrap()
-                    .writes()
-                    .frame_pending()
-            );
+            let Some(Closing::Draining(drain)) = core.execution.retiring.get_mut(&old_id) else {
+                panic!("old endpoint must still be draining")
+            };
+            assert!(drain.writes().frame_pending());
             assert!(matches!(cutoff.try_recv(), Err(TryRecvError::Empty)));
             assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
             live_drained.send(()).unwrap();

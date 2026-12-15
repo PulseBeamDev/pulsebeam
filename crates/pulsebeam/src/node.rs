@@ -908,21 +908,22 @@ impl NodeBuilder {
             let clock = clock.clone();
             let worker = crate::control::placement::initial_worker(shard_id, shard_executor.worker_count())
                 .context("missing dataplane workers")?;
-            let fabric = fabric.clone().with_launcher(
-                shard_executor.service_launcher(worker, PUBLICATIONS_PER_WORKER)?,
-            );
+            let launcher = shard_executor.service_launcher(worker, PUBLICATIONS_PER_WORKER)?;
+            let fabric = fabric.clone().with_launcher(launcher.clone());
 
             publications.push(fabric.clone());
             let launch =
                 move || -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
                     let udp_sock = udp_sock.activate()?;
-                    let mut shard = ShardWorker::new(
+                    let shard = ShardWorker::new(
                         shard_id,
                         udp_sock.capabilities().max_gso_segments,
                         tcp_rx,
                         shard_command_rx,
                         update_reader,
                         shard_event_tx,
+                        launcher,
+                        fabric,
                         frame_rx,
                         frame_txs,
                         clock_origin,
@@ -931,7 +932,6 @@ impl NodeBuilder {
                         wall_anchor,
                         clock,
                     );
-                    shard.enable_fabric(fabric);
                     Ok(pulsebeam_runtime::rt::ManagedService::new(shard, udp_sock))
                 };
 

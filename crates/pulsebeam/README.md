@@ -1,8 +1,9 @@
 # `pulsebeam`
 
-The PulseBeam WebRTC SFU server. The control plane owns topology and compiles
-owned routing updates; logical shards own participants, transports,
-packet buffers, routes, and forwarding state outright.
+The PulseBeam WebRTC SFU server. The control plane owns topology and installs
+authorized branches. Each endpoint runs its own socketless service. A publication
+actor distributes immutable packets to its installed subscribers. Socket owners
+classify input and submit protected output.
 
 Read these contracts before changing the corresponding subsystem:
 
@@ -60,13 +61,14 @@ comparative latency and efficiency have not been measured.
 The controller owns each connection's native session, resource declarations,
 source resolution, authorization, and signaling projection. It compiles transport
 bindings and per-stream policy before sending bounded execution commands to the
-shard. Native participants use the controller's canonical room topology rather
+endpoint. Native participants use the controller's canonical room topology rather
 than an endpoint visibility catalog or default room-wide subscriptions.
 
-The shard owns applied bindings, eligible source descriptors, actual routes, and
-adaptive allocation. Layer selection, bandwidth filtering, demand, and physical
-handover remain local. Route activation and retirement reflect actual active,
-staging, draining, and desired streams, not merely a new controller assignment.
+The endpoint owns applied bindings, eligible source descriptors, layer
+selection and adaptive allocation. Input, control and writer receipts wake the
+same service. Its next absolute deadline covers work that must progress without
+input. The service returns outstanding TCP writes to the socket owner on close.
+A replacement waits for actual frame disposition and socket release.
 RTC remains the sole owner of installed transport state, physical identity reuse,
 and cancellable data-channel progression.
 

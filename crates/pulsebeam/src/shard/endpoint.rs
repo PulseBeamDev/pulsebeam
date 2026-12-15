@@ -1,0 +1,142 @@
+use std::{
+    collections::VecDeque,
+    io,
+    num::NonZeroUsize,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
+
+use pulsebeam_queue::{Receiver, Sender};
+use pulsebeam_runtime::{
+    rt::{EndpointWakes, ManagedIo, Service, ServiceLauncher},
+    sync::oneshot,
+    time::Instant,
+};
+
+use super::{
+    events::{EventPort, PipelineSinkRef},
+    participants::EndpointChange,
+    worker::{ShardEvent, ShardEventMessage},
+};
+use crate::{
+    id::ShardId,
+    participant::{Connection, batcher::UdpWork, transport::Writes},
+};
+
+const CHANGES: usize = 64;
+
+pub(super) struct Host {
+    pub launcher: ServiceLauncher,
+    pub events: Sender<ShardEventMessage>,
+    pub udp: Sender<UdpWork>,
+}
+
+pub(super) struct Port {
+    changes: Sender<EndpointChange>,
+    stop: Option<oneshot::Sender<()>>,
+    pub returned: oneshot::Receiver<Writes>,
+}
+
+impl Port {
+    pub(super) fn offer(&mut self, change: EndpointChange) {
+        // Losing a lifecycle change would leave a half-installed connection.
+        // Stop only this lifetime, independently of both bounded input lanes.
+        if self.changes.try_send(change).is_err()
+            && let Some(stop) = self.stop.take()
+        {
+            let _ = stop.send(());
+        }
+    }
+}
+
+struct Driver {
+    active: Option<(Box<Connection>, oneshot::Sender<Writes>)>,
+    wakes: EndpointWakes<()>,
+    changes: Receiver<EndpointChange>,
+    stop: oneshot::Receiver<()>,
+    reports: EventPort,
+    events: VecDeque<ShardEvent>,
+    udp: Sender<UdpWork>,
+}
+
+impl Host {
+    pub(super) fn launch(
+        &self,
+        origin: ShardId,
+        connection: Box<Connection>,
+        wakes: EndpointWakes<()>,
+    ) -> Option<Port> {
+        let (changes, inbox) =
+            pulsebeam_queue::bounded(const { NonZeroUsize::new(CHANGES).unwrap() });
+        let (stop, stopped) = oneshot::channel();
+        let (result, returned) = oneshot::channel();
+        self.launcher
+            .try_launch(Driver {
+                active: Some((connection, result)),
+                wakes,
+                changes: inbox,
+                stop: stopped,
+                reports: EventPort::new(origin, self.events.clone()),
+                events: VecDeque::new(),
+                udp: self.udp.clone(),
+            })
+            .ok()?;
+        Some(Port {
+            changes,
+            stop: Some(stop),
+            returned,
+        })
+    }
+}
+
+impl Service for Driver {
+    fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.active.is_some()
+            && let Poll::Ready(reason) = Pin::new(&mut self.stop).poll(cx)
+            && let Some((mut owner, result)) = self.active.take()
+        {
+            self.changes.close();
+            while let Ok(change) = self.changes.try_recv() {
+                if let EndpointChange::Fence(fence) = change {
+                    fence.apply(owner.writes());
+                }
+            }
+            let writes = std::mem::take(owner.writes());
+            let closed = ShardEvent::ParticipantClosed {
+                participant: owner.participant_id,
+                connection_id: owner.connection_id,
+            };
+            drop(owner);
+            let _ = result.send(writes);
+            if reason.is_err() {
+                return Poll::Ready(Ok(()));
+            }
+            self.events.clear();
+            self.events.push_back(closed);
+        }
+        ready!(self.reports.poll_flush(cx, &mut self.events)).map_err(io::Error::other)?;
+        let Some((owner, _)) = &mut self.active else {
+            return Poll::Ready(Ok(()));
+        };
+        for _ in 0..CHANGES {
+            let Ok(change) = self.changes.try_recv() else {
+                break;
+            };
+            change.apply(owner, &mut self.events);
+        }
+        self.wakes.try_next();
+        let mut sink = PipelineSinkRef::new(&mut self.events, owner);
+        let turn = owner.turn(Instant::now(), &mut sink);
+        self.events
+            .extend(turn.installs.map(ShardEvent::DirectRtpMatchSettled));
+        turn.udp.offer(&self.udp);
+        if !self.events.is_empty()
+            || std::pin::pin!(self.changes.readable()).poll(cx).is_ready()
+            || std::pin::pin!(self.wakes.next()).poll(cx).is_ready()
+            || io.poll_deadline(cx, turn.deadline).is_ready()
+        {
+            io.yield_after_tick(cx);
+        }
+        Poll::Pending
+    }
+}

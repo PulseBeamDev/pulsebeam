@@ -2,6 +2,7 @@
 
 pub(crate) mod core;
 pub(crate) mod demux;
+mod endpoint;
 pub(crate) mod events;
 pub mod metrics;
 pub(crate) mod participants;

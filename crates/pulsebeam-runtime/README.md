@@ -1,6 +1,6 @@
 # `pulsebeam-runtime`
 
-Owned execution underneath PulseBeam's shard model: process profiles, control
+Execution resources for PulseBeam services: process profiles, control
 bootstrap, dataplane workers, movable services, clocks, cancellation, task joins,
 TCP/HTTP adapters and host-owned network simulation. Tokio implements these APIs;
 application scheduling policy does not depend on its handles or builders.
@@ -10,9 +10,8 @@ which does not depend on this crate.
 Bounded ownership handoff lives in [pulsebeam-queue](../pulsebeam-queue/README.md).
 Consumers that only need a queue should depend on that crate directly.
 
-This crate may contain shared primitives at the boundary on which shards run.
-Mutable packet runtime in `pulsebeam` must remain shard-owned, even when a shard
-moves between workers. Read the
+Each service exclusively owns its mutable packet state. A socketless service
+uses the same executor and deadline mechanism as a socket owner. Read the
 [shard-owned dataplane contract](../pulsebeam/docs/shard-owned-dataplane.md)
 before changing an ownership or synchronization boundary.
 

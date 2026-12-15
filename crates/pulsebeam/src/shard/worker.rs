@@ -63,7 +63,6 @@ pub(crate) const SHARD_UPDATE_OP_BUDGET: usize = 256;
 pub(crate) const SHARD_PLAN_OPERATION_BUDGET: usize = 256;
 pub(crate) const SHARD_EVENT_BUDGET: usize = 1024;
 pub(crate) const SHARD_UDP_BATCH_BUDGET: usize = 256;
-pub(crate) const SHARD_PARTICIPANT_BUDGET: usize = 64;
 pub(super) const UDP_WRITE_BUDGET: usize = 64;
 
 /// How often a shard hands its metrics to the control plane.
@@ -304,7 +303,6 @@ pub(crate) struct ShardWorker {
     tcp_inbox: Option<crate::ice_tcp::Inbox>,
     loop_start: Instant,
     command_rx: mailbox::Receiver<ShardCommand>,
-    events: super::events::EventPort,
     frame_rx: pulsebeam_link::LinkRx<ShardFrame>,
     frame_batch: Vec<pulsebeam_link::Received<ShardFrame>>,
     router: LinkTransport,
@@ -361,9 +359,6 @@ impl Service for ShardWorker {
         io: &mut ManagedIo,
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if let Poll::Ready(Err(error)) = self.events.poll_flush(cx, self.core.events()) {
-            return Poll::Ready(Err(std::io::Error::other(error)));
-        }
         let ready = {
             let wait = self.wait_for_inputs(io);
             pulsebeam_runtime::pin!(wait);
@@ -415,6 +410,8 @@ impl ShardWorker {
         command_rx: mailbox::Receiver<ShardCommand>,
         update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
         event_tx: mailbox::Sender<ShardEventMessage>,
+        launcher: pulsebeam_runtime::rt::ServiceLauncher,
+        fabric: crate::fabric::Control,
         frame_rx: pulsebeam_link::LinkRx<ShardFrame>,
         frame_txs: Vec<pulsebeam_link::LinkTx<ShardFrame>>,
         clock_origin: Instant,
@@ -426,6 +423,7 @@ impl ShardWorker {
         let shard_count = frame_txs.len();
         let mut core = ShardCore::new(shard_id, shard_count, wall, update_rx);
         core.set_clock_feed(clock);
+        core.launch_endpoints(fabric, launcher, event_tx);
         let router = LinkTransport {
             shard_id,
             frame_txs,
@@ -442,7 +440,6 @@ impl ShardWorker {
             tcp_inbox,
             loop_start: Instant::now(),
             command_rx,
-            events: super::events::EventPort::new(shard_id, event_tx),
             frame_rx,
             frame_batch: Vec::with_capacity(SHARD_FRAME_BUDGET),
             router,
@@ -457,18 +454,6 @@ impl ShardWorker {
         }
     }
 
-    pub(crate) fn enable_fabric(&mut self, fabric: crate::fabric::Control) {
-        self.core.enable_fabric(fabric);
-    }
-
-    /// What every shard reports whether or not it is carrying traffic.
-    ///
-    /// Without these a quiet shard registers no metrics at all, and `/metrics`
-    /// cannot distinguish a healthy idle shard from one that died — which is
-    /// the first question worth asking of a thread-per-core node.
-    ///
-    /// Recorded for the previous tick so it costs one recorder scope per loop
-    /// rather than two.
     fn observe_health(&self, previous_busy: Duration) {
         let (busy_us, idle_us) = self.metrics.read_raw();
         self.health_metrics.observe(
@@ -507,11 +492,7 @@ impl ShardWorker {
     fn next_wait_deadline(&mut self) -> Option<Instant> {
         // A quiet shard must still wake to report, or its metrics would freeze
         // at whatever it last had traffic for.
-        let stats_deadline = self.stats_tx.as_ref().map(|_| self.stats_due);
-        match (self.core.next_timer_deadline(), stats_deadline) {
-            (Some(timer), Some(stats)) => Some(timer.min(stats)),
-            (timer, stats) => timer.or(stats),
-        }
+        self.stats_tx.as_ref().map(|_| self.stats_due)
     }
 
     async fn wait_for_inputs(&mut self, io: &mut ManagedIo) -> Result<(), ShardError> {
@@ -599,12 +580,7 @@ impl ShardWorker {
             self.tick_budget_hit("udp");
         }
 
-        // Input can install a transport newer than the turn's input timestamp.
-        let now = Instant::now();
-        // The first UDP flush can wake senders with their write results.
-        for _ in 0..2 {
-            self.drive_endpoints(now, udp_socket);
-        }
+        self.write_udp(udp_socket);
         // TCP is deliberately last. Charge every item at its configured maximum
         // so even hostile full-size frames fit the fixed 64 KiB per-tick budget.
         if let Some(inbox) = &mut self.tcp_inbox {
@@ -620,22 +596,6 @@ impl ShardWorker {
             }
         }
         Ok(())
-    }
-
-    fn drive_endpoints(&mut self, now: Instant, socket: &mut pulsebeam_udp::UdpSocket) {
-        let turns = self
-            .core
-            .begin_endpoint_turns(now, SHARD_PARTICIPANT_BUDGET);
-        for _ in 0..turns {
-            let Some(handle) = self.core.next_endpoint() else {
-                break;
-            };
-            self.core.poll_rtc(handle, now);
-        }
-        if turns == SHARD_PARTICIPANT_BUDGET {
-            self.tick_budget_hit("participants");
-        }
-        self.write_udp(socket);
     }
 
     fn write_udp(&mut self, socket: &mut pulsebeam_udp::UdpSocket) {
