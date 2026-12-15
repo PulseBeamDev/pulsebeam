@@ -22,6 +22,7 @@ struct Hole {
     due: Instant,
     expires: Option<Instant>,
     attempts: u8,
+    requested: bool,
 }
 
 impl NackSchedule {
@@ -48,8 +49,15 @@ impl NackSchedule {
         expires: Option<Instant>,
     ) {
         let floor = Self::floor(highest.map_or(position, |highest| highest.max(position)));
-        while self.holes.front().is_some_and(|hole| hole.position < floor) {
-            self.holes.pop_front();
+        if self.holes.front().is_some_and(|hole| hole.position < floor) {
+            // A projected output may evict payload long after ingress reorder
+            // has advanced. Its authorized request has its own earlier expiry.
+            self.holes.retain(|hole| {
+                hole.position >= floor
+                    || (hole.requested
+                        && Self::pending(hole, self.timing.attempts)
+                        && hole.expires.is_some_and(|end| now < end))
+            });
         }
         if let Ok(index) = self
             .holes
@@ -76,6 +84,7 @@ impl NackSchedule {
                 due,
                 expires,
                 attempts: 0,
+                requested: false,
             });
         }
     }
@@ -86,30 +95,41 @@ impl NackSchedule {
 
     /// Coalesce an authorized downstream cache miss into this sequence space.
     /// A repeated miss cannot restart the retry budget or extend expiry.
-    pub fn request(&mut self, highest: u64, position: u64, now: Instant, expires: Instant) {
-        if !(Self::floor(highest)..=highest).contains(&position)
+    pub fn request(&mut self, highest: u64, position: u64, now: Instant, expires: Instant) -> bool {
+        if position > highest
+            || highest.saturating_sub(position) >= 1 << 15
             || now >= expires
             || self.timing.attempts == 0
         {
-            return;
+            return false;
         }
-        let Err(index) = self
+        let index = match self
             .holes
             .binary_search_by_key(&position, |hole| hole.position)
-        else {
-            return;
+        {
+            Ok(index) => {
+                return self.holes.get(index).is_some_and(|hole| {
+                    hole.requested
+                        && hole.expires.is_some_and(|end| now < end)
+                        && Self::pending(hole, self.timing.attempts)
+                });
+            }
+            Err(index) => index,
         };
-        if self.holes.len() < Self::WINDOW {
-            self.holes.insert(
-                index,
-                Hole {
-                    position,
-                    due: now,
-                    expires: Some(expires),
-                    attempts: 0,
-                },
-            );
+        if self.holes.len() == Self::WINDOW {
+            return false;
         }
+        self.holes.insert(
+            index,
+            Hole {
+                position,
+                due: now,
+                expires: Some(expires),
+                attempts: 0,
+                requested: true,
+            },
+        );
+        true
     }
 
     fn pending(hole: &Hole, attempts: u8) -> bool {
@@ -128,6 +148,16 @@ impl NackSchedule {
     /// is already due. Polling consumes an attempt, even if the carrier drops
     /// the feedback, so a blocked writer cannot spin.
     pub fn poll(&mut self, now: Instant) -> Option<(u16, u16)> {
+        self.poll_authorized(now, |_| true)
+    }
+
+    /// Only downstream requests need a live waiter. Loss observed on this
+    /// leg remains independent of any downstream subscriber.
+    pub fn poll_authorized(
+        &mut self,
+        now: Instant,
+        authorized: impl Fn(u64) -> bool,
+    ) -> Option<(u16, u16)> {
         let mut first = None;
         let mut lost = 0;
         for hole in &mut self.holes {
@@ -135,6 +165,10 @@ impl NackSchedule {
                 hole.attempts = self.timing.attempts;
             }
             if !Self::pending(hole, self.timing.attempts) || hole.due > now {
+                continue;
+            }
+            if hole.requested && !authorized(hole.position) {
+                hole.attempts = self.timing.attempts;
                 continue;
             }
             if let Some(pid) = first {
@@ -182,6 +216,17 @@ mod tests {
         schedule.request(103, 101, now + delay, expires);
         assert_eq!(schedule.next_deadline(), None);
         assert_eq!(schedule.poll(expires), None);
+
+        let end = expires + delay;
+        assert!(schedule.request(500, 90, expires, end));
+        assert!(schedule.request(500, 90, expires, end));
+        assert!(schedule.request(500, 91, expires, end));
+        schedule.observe(Some(500), 501, expires, None);
+        assert_eq!(
+            schedule.poll_authorized(expires, |p| p == 90),
+            Some((90, 0))
+        );
+        assert_eq!(schedule.next_deadline(), None);
     }
 
     #[test]

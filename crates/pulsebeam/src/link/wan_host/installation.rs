@@ -107,21 +107,15 @@ impl Upstream {
                 .is_ok()
     }
 
-    pub(crate) fn request(
-        &self,
-        position: u64,
-        expires: Instant,
-        downstream: &pulsebeam_link::BindingCutoff,
-    ) {
+    pub(super) fn request(&self, position: u64, waiter: super::egress::Waiter) {
         if self.cutoff.is_live() {
             let _ = self
                 .sender
                 .try_send(Command::NackUpstream(Box::new(UpstreamMiss {
                     input: self.input,
                     binding: self.cutoff.id(),
-                    downstream: downstream.clone(),
                     position,
-                    expires,
+                    waiter,
                 })));
         }
     }
@@ -217,9 +211,8 @@ pub(crate) struct Pli {
 pub(crate) struct UpstreamMiss {
     pub input: LiveInput,
     pub binding: pulsebeam_link::BindingId,
-    pub downstream: pulsebeam_link::BindingCutoff,
     pub position: u64,
-    pub expires: Instant,
+    pub(super) waiter: super::egress::Waiter,
 }
 
 pub(crate) struct ChildInstall {

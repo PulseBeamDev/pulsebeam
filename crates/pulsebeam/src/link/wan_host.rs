@@ -132,6 +132,7 @@ struct ReceiveRepair {
     alias: NonZeroU32,
     bounds: Option<(u64, u64)>,
     schedule: NackSchedule,
+    waiters: Vec<(u64, egress::Waiter)>,
 }
 
 impl ReceiveRepair {
@@ -139,6 +140,7 @@ impl ReceiveRepair {
         Self {
             alias,
             bounds: None,
+            waiters: Vec::new(),
             schedule: NackSchedule::new(Timing {
                 // Let the publication's reorder interval settle before
                 // asking the live writer to replay an in-flight primary.
@@ -147,6 +149,56 @@ impl ReceiveRepair {
                 attempts: 4,
             }),
         }
+    }
+
+    fn request(
+        &mut self,
+        now: Instant,
+        position: u64,
+        expires: std::time::Instant,
+        waiter: egress::Waiter,
+    ) -> bool {
+        let Some((first, highest)) = self.bounds else {
+            return false;
+        };
+        self.waiters.retain(|(_, pending)| pending.live(now));
+        if position < first
+            || self.waiters.len() >= egress::PACKETS_PER_FLOW
+            || !self
+                .schedule
+                .request(highest, position, now.into_std(), expires)
+        {
+            return false;
+        }
+        if !self
+            .waiters
+            .iter()
+            .any(|(input, pending)| *input == position && pending.same_output(&waiter))
+        {
+            self.waiters.push((position, waiter));
+        }
+        true
+    }
+
+    fn poll(&mut self, now: std::time::Instant) -> Option<(u16, u16)> {
+        self.schedule.poll_authorized(now, |position| {
+            self.waiters
+                .iter()
+                .any(|(input, waiter)| *input == position && waiter.live(Instant::from_std(now)))
+        })
+    }
+
+    fn return_repair(&mut self, now: Instant, position: u64, packet: &OwnedPacket) -> bool {
+        let mut requested = false;
+        self.waiters.retain(|(input, waiter)| {
+            if *input != position {
+                return true;
+            }
+            requested = true;
+            waiter.submit(now, packet);
+            false
+        });
+        requested
     }
 
     fn observe(&mut self, now: std::time::Instant, position: u64, expires: std::time::Instant) {
@@ -490,7 +542,7 @@ impl WanHost {
     }
 
     fn coalesce_upstream(&mut self, now: Instant, miss: installation::UpstreamMiss) {
-        if now >= miss.expires || !miss.downstream.is_live() {
+        if !miss.waiter.live(now) {
             return;
         }
         if !miss.input.window.contains(miss.position) {
@@ -501,14 +553,10 @@ impl WanHost {
         let Some(route) = Self::feedback_route(&mut self.receives, miss.input, miss.binding) else {
             return;
         };
-        let expires = route.expires().min(miss.expires.into_std());
+        let expires = route.expires().min(miss.waiter.expires().into_std());
         if let Some(repair) = &mut route.repair
-            && let Some((first, highest)) = repair.bounds
-            && miss.position >= first
+            && repair.request(now, miss.position, expires, miss.waiter)
         {
-            repair
-                .schedule
-                .request(highest, miss.position, now.into_std(), expires);
             #[cfg(feature = "sim")]
             if route.window.descriptor().profile() == pulsebeam_core::fabric::Profile::Opaque {
                 crate::sim_metrics::record_wan_data_miss((id, route.window), miss.position);
@@ -531,7 +579,7 @@ impl WanHost {
                 {
                     return None;
                 }
-                Some((route.window, route.repair.as_mut()?.schedule.poll(now)?))
+                Some((route.window, route.repair.as_mut()?.poll(now)?))
             })
             .take(RECEIVE_BUDGET)
         {
@@ -791,6 +839,11 @@ impl WanHost {
         if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Opaque
             && !image.repaired
         {
+            crate::sim_metrics::observe_wan_data_parent(
+                (peer_ip, self.socket.local_addr().ip()),
+                (self.id, image.route),
+                image.position,
+            );
             crate::sim_metrics::record_wan_live_data(
                 peer_ip,
                 self.socket.local_addr().ip(),
@@ -800,16 +853,7 @@ impl WanHost {
         }
         if let Some(repair) = &mut route.repair {
             repair.observe(now.into_std(), image.position, image.expires);
-            // The link has accounted for this original. Only the Fabric handoff fails.
-            #[cfg(feature = "sim")]
-            if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Opaque
-                && !image.repaired
-                && crate::sim_metrics::drop_wan_data_handoff(
-                    (peer_ip, self.socket.local_addr().ip()),
-                    (self.id, image.route),
-                    image.position,
-                )
-            {
+            if image.repaired && repair.return_repair(now, image.position, &packet) {
                 return;
             }
         }

@@ -360,8 +360,9 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
                 receipt, activity, actor, owner, input, cutoff, deadline, fabric,
             )
         };
+    let repair_ssrc = ssrc.saturating_add(3);
     let (mut active, warm, mut actor, owner, input, inbound, lease, fabric) =
-        stage(&commands, &mut control, window, None);
+        stage(&commands, &mut control, window, Some(repair_ssrc));
     assert!(matches!(
         active.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
@@ -450,7 +451,13 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
         .stage(now.into_std(), left.binding(), spec, window)
         .unwrap();
     left.driver
-        .activate(now.into_std(), sender, window, spec, None)
+        .activate(
+            now.into_std(),
+            sender,
+            window,
+            spec,
+            Some((repair_ssrc, window.payload_types())),
+        )
         .unwrap();
     let position = start + 2;
     let packet = |bytes| {
@@ -620,6 +627,48 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     assert!(onward.egress.emitted(now, &parent, position - 1).is_none());
     assert!(onward.egress.emitted(deadline, &parent, position).is_none());
 
+    // Request the evicted position twice, including an unsubmitted neighbor.
+    for _ in 0..2 {
+        assert!(
+            terminal
+                .driver
+                .send_nack(
+                    now.into_std(),
+                    primary,
+                    (0x8001, 1),
+                    &mut |destination, bytes| send(&mut terminal.socket, destination, bytes, false)
+                )
+                .unwrap()
+        );
+        let miss = pulsebeam_runtime::time::timeout(Duration::from_secs(1), async {
+            loop {
+                onward.socket.readable().await.unwrap();
+                onward.poll(now).unwrap();
+                if let Ok(command) = right.commands.as_mut().unwrap().try_recv() {
+                    let Command::NackUpstream(miss) = command else {
+                        panic!("unexpected command")
+                    };
+                    break miss;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(miss.position, position);
+        right.coalesce_upstream(now, *miss);
+    }
+    assert!(right.commands.as_mut().unwrap().try_recv().is_err());
+    let repair = right
+        .receives
+        .get_mut(&ssrc)
+        .unwrap()
+        .repair
+        .as_mut()
+        .unwrap();
+    assert_eq!(repair.waiters.len(), 1);
+    assert_eq!(repair.poll(now.into_std()), Some((0x8002, 0)));
+    assert_eq!(repair.poll(now.into_std()), None);
+
     let renewed = expires + Duration::from_secs(1);
     assert!(lease.renew(now.into_std(), renewed.into_std()));
     assert!(output.renew(now, renewed));
@@ -633,6 +682,16 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     send_pli(&mut terminal, now);
     receive_pli(&mut onward, &mut right).await;
     output.cutoff().fence();
+    let repair = right
+        .receives
+        .get_mut(&ssrc)
+        .unwrap()
+        .repair
+        .as_mut()
+        .unwrap();
+    assert_eq!(repair.poll(later.into_std()), None);
+    assert_eq!(repair.schedule.next_deadline(), None);
+    assert!(!repair.waiters[0].1.live(later));
     right.poll(later).unwrap();
     assert_eq!(right.receives[&ssrc].last_pli, Some(now));
     inbound.fence();

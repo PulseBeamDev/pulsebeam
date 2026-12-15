@@ -396,24 +396,6 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert_eq!(image.position, start);
     assert!(image.image.same_content(&packet));
 
-    // The original reached this ingress, but a downstream consumer missed
-    // it. Request it on the exact live parent without a shard repair writer.
-    links.wan[&peer]
-        .commands
-        .upstream(
-            child.input,
-            live_cutoff.clone(),
-            pulsebeam_link::wan::LiveDeadline::new(deadline.into_std()),
-        )
-        .request(start, deadline, &send_cutoff);
-    let repaired = pulsebeam_runtime::time::timeout(timeout, live_import.next_import())
-        .await
-        .unwrap();
-    assert_eq!(repaired.position, start);
-    assert_eq!(repaired.parent().unwrap().ingress, child.input.ingress);
-    assert_eq!(repaired.parent().unwrap().window, live_window);
-    assert!(repaired.image.same_content(&packet));
-
     assert!(live_cutoff.is_live());
 
     let relay_window = Window::new(
@@ -476,11 +458,11 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     .await
     .unwrap();
     let (report, mut receipt) = oneshot::channel();
-    assert!(!relay_tx.accepts_live(Instant::now(), &repaired));
+    assert!(!relay_tx.accepts_live(Instant::now(), &image));
     relay_source.export(relay_tx.clone(), report);
     live_import.apply_changes();
     assert!(receipt.try_recv().unwrap());
-    assert!(relay_tx.accepts_live(Instant::now(), &repaired));
+    assert!(relay_tx.accepts_live(Instant::now(), &image));
     assert!(relay_tx.is_live());
     let retired_label = [live_window.ssrc().get().to_be_bytes()];
     assert!(!links.accept_wan_retirements(sender_peer, &retired_label));
@@ -500,7 +482,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     });
     assert!(!live_cutoff.is_live());
     assert!(!relay_tx.is_live());
-    assert!(!relay_tx.accepts_live(Instant::now(), &repaired));
+    assert!(!relay_tx.accepts_live(Instant::now(), &image));
 
     let (origin, sender, other_relay) = (member(), sender_boot, member());
     let routed_source = WanSourceWindow {

@@ -17,6 +17,7 @@ const BUDGET: usize = 32;
 pub(super) type MediaSenders = Lanes<pulsebeam_queue::Sender<Media>>;
 pub(super) struct MediaInbox {
     lanes: Lanes<pulsebeam_queue::Receiver<Media>>,
+    returns: pulsebeam_queue::Sender<Media>,
     budget: pulsebeam_runtime::sync::watch::Sender<Option<VideoBudget>>,
 }
 
@@ -38,8 +39,9 @@ pub(super) fn media_channels() -> (MediaSenders, MediaInbox, BudgetReader) {
     ] = Class::ALL.map(|class| pulsebeam_queue::bounded(class.inbox_ring_size()));
     let (budget, watch) = pulsebeam_runtime::sync::watch::channel(None);
     (
-        Lanes([low_delay, protected, live, repair]),
+        Lanes([low_delay, protected, live, repair.clone()]),
         MediaInbox {
+            returns: repair,
             lanes: Lanes([low_delay_rx, protected_rx, live_rx, repair_rx]),
             budget,
         },
@@ -196,9 +198,76 @@ pub(super) struct Media {
     origin: Option<Origin>,
 }
 
+fn projected(packet: &OwnedPacket, position: u64) -> OwnedPacket {
+    let [.., a, b, c, d] = position.to_be_bytes();
+    packet
+        .clone()
+        .with_position(u32::from_be_bytes([a, b, c, d]), packet.header().timestamp)
+}
+
+impl Media {
+    fn repair(
+        now: Instant,
+        binding: BindingId,
+        deadline: Instant,
+        request: wan::Repair<Window>,
+        packet: &OwnedPacket,
+    ) -> Self {
+        let position = request.position();
+        Self {
+            scope: Scope {
+                binding,
+                window: request.primary().descriptor(),
+                deadline,
+            },
+            queued_at: now,
+            position,
+            packet: projected(packet, position),
+            mode: MediaMode::Rtx(Box::new(request)),
+            origin: None,
+        }
+    }
+}
+
 enum MediaMode {
     Live,
     Rtx(Box<wan::Repair<Window>>),
+}
+
+/// Local return capability for one actual submission. It never crosses the wire.
+pub(super) struct Waiter {
+    request: wan::Repair<Window>,
+    upstream: BindingCutoff,
+    downstream: BindingCutoff,
+    expires: Instant,
+    lane: pulsebeam_queue::Sender<Media>,
+}
+
+impl Waiter {
+    pub(super) fn live(&self, now: Instant) -> bool {
+        now < self.expires && self.upstream.is_live() && self.downstream.is_live()
+    }
+
+    pub(super) fn same_output(&self, other: &Self) -> bool {
+        self.downstream.id() == other.downstream.id() && self.request == other.request
+    }
+
+    pub(super) fn expires(&self) -> Instant {
+        self.expires
+    }
+
+    pub(super) fn submit(&self, now: Instant, packet: &OwnedPacket) {
+        if !self.live(now) {
+            return;
+        }
+        let _ = self.lane.try_send(Media::repair(
+            now,
+            self.downstream.id(),
+            self.expires,
+            self.request,
+            packet,
+        ));
+    }
 }
 
 struct Blocked {
@@ -584,9 +653,6 @@ impl WanTx {
         packet: &crate::fabric::Packet,
         position: u64,
     ) -> bool {
-        let Ok(sequence) = u32::try_from(position & u64::from(u32::MAX)) else {
-            return false;
-        };
         self.accepts_live(now, packet)
             && packet.live_deadline().is_some_and(|deadline| {
                 self.enqueue_live(
@@ -599,10 +665,7 @@ impl WanTx {
                             expires,
                         }),
                     position,
-                    packet
-                        .image
-                        .clone()
-                        .with_position(sequence, packet.image.header().timestamp),
+                    projected(&packet.image, position),
                 )
             })
     }
@@ -904,7 +967,16 @@ impl Egress {
                     }
                     continue;
                 };
-                if route.class != class {
+                if class == Class::Repair {
+                    if !matches!(media.mode, MediaMode::Rtx(_))
+                        || !route
+                            .history
+                            .as_ref()
+                            .is_some_and(|sent| sent.contains_key(&media.position))
+                    {
+                        continue;
+                    }
+                } else if route.class != class {
                     continue;
                 }
                 if !self.enqueue(class, media) && class == Class::LowDelay {
@@ -1108,9 +1180,6 @@ impl WanHost {
                     .as_ref()
                     .and_then(|history| history.get(&position))
                 else {
-                    if let Some(upstream) = active.upstream() {
-                        upstream.request(position, deadline, &active.cutoff);
-                    }
                     continue;
                 };
                 let deadline = deadline.min(sent.origin.expires);
@@ -1118,19 +1187,23 @@ impl WanHost {
                     continue;
                 }
                 let Some(packet) = &sent.packet else {
-                    if let Some(upstream) = active.upstream() {
-                        upstream.request(sent.origin.position, deadline, &active.cutoff);
+                    if let Some(upstream) = active.upstream()
+                        && let Some(inbox) = &self.egress.inbox
+                    {
+                        upstream.request(
+                            sent.origin.position,
+                            Waiter {
+                                request,
+                                upstream: upstream.cutoff.clone(),
+                                downstream: active.cutoff.clone(),
+                                expires: deadline,
+                                lane: inbox.returns.clone(),
+                            },
+                        );
                     }
                     continue;
                 };
-                let media = Media {
-                    scope: Scope { deadline, ..scope },
-                    queued_at: now,
-                    position,
-                    packet: packet.clone(),
-                    mode: MediaMode::Rtx(Box::new(request)),
-                    origin: None,
-                };
+                let media = Media::repair(now, scope.binding, deadline, request, packet);
                 self.egress.enqueue(Class::Repair, media);
                 continue;
             }
@@ -1463,6 +1536,16 @@ impl WanHost {
                     }
                     if let Some((position, sent)) = primary {
                         self.egress.remember(scope, position, sent);
+                        #[cfg(feature = "sim")]
+                        if scope.window.profile() == pulsebeam_core::fabric::Profile::Opaque
+                            && crate::sim_metrics::evict_wan_data(
+                                (self.socket.local_addr().ip(), self.binding().peer.ip()),
+                                position,
+                            )
+                        {
+                            self.egress
+                                .evict_payload(scope.window.ssrc(), scope.binding, position);
+                        }
                     }
                     self.egress.departures.accepted(now, queued_at, bytes);
                     continue;

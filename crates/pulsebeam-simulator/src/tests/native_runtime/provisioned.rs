@@ -136,14 +136,14 @@ fn provisioned_wan_responder_repairs_reliable_sdk_fragments() -> anyhow::Result<
 }
 
 #[test]
-fn provisioned_wan_ordered_repairs_relay_handoff_loss() -> anyhow::Result<()> {
+fn provisioned_wan_ordered_repairs_after_relay_eviction() -> anyhow::Result<()> {
     // The static fixture uses SCTP-carried RTP at the SDK edges. The direct RTP
     // publisher does not seed the private per-record DATA expectation/receipt path.
     prove_provisioned_cluster(
         3,
         &[(0, 1), (1, 2)],
         core_ffi::DataDelivery::Reliable,
-        RepairProof::DataHandoff,
+        RepairProof::DataEviction,
     )
 }
 
@@ -1652,14 +1652,14 @@ fn install_nodes(
 enum RepairProof {
     None,
     Data,
-    DataHandoff,
+    DataEviction,
     Opus,
 }
 
 #[derive(Clone, Copy)]
 enum DataRepair {
     Wire,
-    Handoff { relay: IpAddr },
+    Eviction { relay: IpAddr },
 }
 
 fn prove_provisioned_cluster(
@@ -1705,7 +1705,7 @@ fn prove_provisioned_cluster(
         } else {
             25
         }),
-        latency: if repair == RepairProof::DataHandoff {
+        latency: if repair == RepairProof::DataEviction {
             Duration::from_millis(1)..=Duration::from_millis(1)
         } else {
             Duration::ZERO..=Duration::from_millis(100)
@@ -1731,7 +1731,7 @@ fn prove_provisioned_cluster(
                 repair_edges: &repair_edges,
                 data_repair: match repair {
                     RepairProof::Data => Some(DataRepair::Wire),
-                    RepairProof::DataHandoff => Some(DataRepair::Handoff { relay: ips[1] }),
+                    RepairProof::DataEviction => Some(DataRepair::Eviction { relay: ips[1] }),
                     _ => None,
                 },
             },
@@ -2001,13 +2001,13 @@ async fn prove_payload(
     }
     if mode == core_ffi::DataDelivery::Reliable {
         let live_sender = match data_repair {
-            Some(DataRepair::Handoff { relay }) => relay,
+            Some(DataRepair::Eviction { relay }) => relay,
             _ => publisher_ip,
         };
         use pulsebeam::sim_metrics::{WanDataWriter, wan_data_send_ready};
         tokio::time::timeout(Duration::from_secs(5), async {
             while !wan_data_send_ready(&pub_id, WanDataWriter::Publisher)
-                || matches!(data_repair, Some(DataRepair::Handoff { .. }))
+                || matches!(data_repair, Some(DataRepair::Eviction { .. }))
                     && !wan_data_send_ready(&pub_id, WanDataWriter::Relay)
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2058,8 +2058,8 @@ async fn prove_payload(
         let probe: Vec<_> = initial_payload.iter().map(|&byte| byte ^ 0x80).collect();
         match data_repair {
             DataRepair::Wire => sim_metrics::arm_wan_data_loss(publisher_ip, viewer_ip, position),
-            DataRepair::Handoff { relay } => {
-                sim_metrics::arm_wan_data_handoff_loss(publisher_ip, relay, viewer_ip, position);
+            DataRepair::Eviction { relay } => {
+                sim_metrics::arm_wan_data_eviction(publisher_ip, relay, viewer_ip, position);
             }
         }
         let outcome = async {
@@ -2097,13 +2097,15 @@ async fn prove_payload(
                     .is_some_and(|(low, high)| low < position && position < high),
             "loss did not expose an interior WAN DATA hole at {position} on authenticated ingress: {loss:?}; SDK: {outcome:?}"
         );
-        if let DataRepair::Handoff { .. } = data_repair {
+        if let DataRepair::Eviction { .. } = data_repair {
             anyhow::ensure!(
-                loss.handoff.as_ref().is_some_and(|handoff| {
-                    handoff.downstream_nacks > 0
-                        && handoff.coalesced_misses > 0
-                        && handoff.parent_nacks == 1
-                        && !handoff.premature_parent_nack
+                loss.eviction.as_ref().is_some_and(|eviction| {
+                    eviction.evicted
+                        && eviction.downstream_nacks > 0
+                        && eviction.downstream_rtx == 1
+                        && eviction.coalesced_misses > 0
+                        && eviction.parent_nacks == 1
+                        && !eviction.premature_parent_nack
                 }),
                 "downstream hole did not drive an authorized exact-parent NACK: {loss:?}; SDK: {outcome:?}"
             );
@@ -2113,8 +2115,8 @@ async fn prove_payload(
             "WAN DATA position {position} did not receive exact authenticated RTX: {loss:?}; SDK: {outcome:?}"
         );
         outcome.with_context(|| format!("repaired WAN DATA record did not assemble: {loss:?}"))?;
-        if let DataRepair::Handoff { .. } = data_repair {
-            println!("[ordered-relay-handoff] position={position} {loss:?}");
+        if let DataRepair::Eviction { .. } = data_repair {
+            println!("[ordered-relay-eviction] position={position} {loss:?}");
             viewer.close().await?;
             origin.close().await?;
             return Ok(Value::Null);
