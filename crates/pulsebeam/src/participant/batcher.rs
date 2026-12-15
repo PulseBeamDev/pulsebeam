@@ -28,6 +28,13 @@ struct MediaWrite {
 }
 
 impl UdpWork {
+    pub(crate) fn offer(self, writer: &pulsebeam_queue::Sender<Self>) {
+        // Refusal drops the media completion, resolving the outstanding handoff as unsent.
+        if !self.is_empty() && writer.try_send(self).is_err() {
+            metrics::counter!("udp_writer_refused").increment(1);
+        }
+    }
+
     pub(super) fn push_control(
         &mut self,
         owner: &Ingress,
@@ -191,11 +198,13 @@ mod tests {
     fn revocation_and_a_short_udp_prefix_resolve_exact_handoffs() {
         let addr = create_test_addr();
         let mut batch = UdpBatch::new(4);
+        let (writer, mut queued) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
         let mut stage = |byte, permit| {
             let mut work = UdpWork::default();
             let receipt = work.push_media(addr, vec![byte; 400], permit).unwrap();
             assert!(work.is_full());
-            assert!(batch.fill(&mut work));
+            work.offer(&writer);
+            assert!(batch.fill(&mut queued.try_recv().unwrap()));
             receipt
         };
         let (revoked, _, _old) = crate::fabric::WritePermit::fixture();
@@ -205,10 +214,19 @@ mod tests {
         let mut first = stage(1, revoked.clone());
         let mut second = stage(2, current.clone());
         let cancelled = stage(0, current.clone());
-        let mut third = stage(3, current);
+        let mut third = stage(3, current.clone());
         let mut work = UdpWork::default();
         let (old, inbox) = crate::participant::transport::ingress(std::task::Waker::noop().clone());
         assert!(work.push_control(&old, addr, vec![0; 400]));
+        work.offer(&writer);
+        let mut work = UdpWork::default();
+        let mut refusal = work.push_media(addr, vec![8; 400], current).unwrap();
+        work.offer(&writer);
+        assert!(matches!(
+            refusal.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        let mut work = queued.try_recv().unwrap();
         assert!(batch.fill(&mut work));
         drop(inbox);
         let (live, _inbox) =

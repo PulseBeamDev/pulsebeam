@@ -64,6 +64,7 @@ pub(crate) const SHARD_PLAN_OPERATION_BUDGET: usize = 256;
 pub(crate) const SHARD_EVENT_BUDGET: usize = 1024;
 pub(crate) const SHARD_UDP_BATCH_BUDGET: usize = 256;
 pub(crate) const SHARD_PARTICIPANT_BUDGET: usize = 64;
+pub(super) const UDP_WRITE_BUDGET: usize = 64;
 
 /// How often a shard hands its metrics to the control plane.
 ///
@@ -630,16 +631,25 @@ impl ShardWorker {
             let Some(handle) = self.core.next_endpoint() else {
                 break;
             };
-            let mut work = self.core.poll_rtc(handle, now);
+            self.core.poll_rtc(handle, now);
+        }
+        if turns == SHARD_PARTICIPANT_BUDGET {
+            self.tick_budget_hit("participants");
+        }
+        self.write_udp(socket);
+    }
+
+    fn write_udp(&mut self, socket: &mut pulsebeam_udp::UdpSocket) {
+        for _ in 0..UDP_WRITE_BUDGET {
+            let Some(mut work) = self.core.next_udp() else {
+                break;
+            };
             while !self.udp_send_batch.fill(&mut work) {
                 self.udp_send_batch.flush_checked(socket);
             }
         }
         if !self.udp_send_batch.is_empty() {
             self.udp_send_batch.flush_checked(socket);
-        }
-        if turns == SHARD_PARTICIPANT_BUDGET {
-            self.tick_budget_hit("participants");
         }
     }
 

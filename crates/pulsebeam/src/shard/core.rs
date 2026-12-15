@@ -62,6 +62,8 @@ pub(crate) struct ShardExecution {
     packet_drains: HashMap<PacketCutoff, PacketDrain>,
     pub(super) runtime: ShardRuntime,
     events: std::collections::VecDeque<ShardEvent>,
+    udp_tx: pulsebeam_queue::Sender<UdpWork>,
+    udp_rx: pulsebeam_queue::Receiver<UdpWork>,
     wall: WallAnchor,
 }
 
@@ -179,8 +181,12 @@ impl ShardCore {
         self.execution.registry.schedule.pop()
     }
 
-    pub(super) fn poll_rtc(&mut self, key: ParticipantHandle, now: Instant) -> UdpWork {
-        self.execution.poll_rtc(key, now)
+    pub(super) fn poll_rtc(&mut self, key: ParticipantHandle, now: Instant) {
+        self.execution.poll_rtc(key, now);
+    }
+
+    pub(super) fn next_udp(&mut self) -> Option<UdpWork> {
+        self.execution.udp_rx.try_recv().ok()
     }
 }
 
@@ -194,7 +200,12 @@ impl ShardExecution {
         let shard_count = u16::try_from(shard_count).unwrap_or(u16::MAX);
         debug_assert!(shard_count > 0, "a node always has at least one shard");
         let runtime = ShardRuntime::new(shard_id);
+        let (udp_tx, udp_rx) = pulsebeam_queue::bounded(
+            const { std::num::NonZeroUsize::new(super::worker::UDP_WRITE_BUDGET).unwrap() },
+        );
         Self {
+            udp_tx,
+            udp_rx,
             shard_id,
             registry: ParticipantRegistry::new(shard_id),
             socket: Demuxer::for_node(0, 0, shard_count),
@@ -226,10 +237,10 @@ impl ShardExecution {
     }
 
     fn poll_other_inputs(&mut self, cx: &mut Context<'_>) -> std::task::Poll<()> {
-        if self.poll_retirements(cx) {
+        use std::future::Future;
+        if self.poll_retirements(cx) || std::pin::pin!(self.udp_rx.readable()).poll(cx).is_ready() {
             return std::task::Poll::Ready(());
         }
-        use std::future::Future;
         std::pin::pin!(self.registry.wait_ready()).poll(cx)
     }
 
@@ -699,9 +710,9 @@ impl ShardExecution {
         self.registry.schedule.next_deadline()
     }
 
-    fn poll_rtc(&mut self, key: ParticipantHandle, now: Instant) -> UdpWork {
+    fn poll_rtc(&mut self, key: ParticipantHandle, now: Instant) {
         let Some(participant) = self.registry.resolve_mut(key) else {
-            return UdpWork::default();
+            return;
         };
         let mut events = PipelineSinkRef::new(&mut self.events, participant);
         let turn = participant.turn(now, &mut events);
@@ -711,7 +722,7 @@ impl ShardExecution {
         if let Some(deadline) = turn.deadline {
             self.registry.schedule.arm(key, deadline);
         }
-        turn.udp
+        turn.udp.offer(&self.udp_tx);
     }
 }
 
@@ -1224,7 +1235,8 @@ mod wrong_owner_tests {
             assert_eq!(core.next_endpoint(), Some(new_handle));
             assert_eq!(core.next_endpoint(), None);
             for _ in 0..4 {
-                assert!(core.poll_rtc(new_handle, wall_now).is_empty());
+                core.poll_rtc(new_handle, wall_now);
+                assert!(core.next_udp().is_none());
                 if core.begin_endpoint_turns(wall_now, 1) == 0 {
                     break;
                 }
