@@ -399,12 +399,11 @@ impl CatalogRuntime {
         {
             return None;
         }
-        let lease = controller
+        let lease = &controller
             .core
             .registry
             .get_incarnation(watch.participant, interest.scope.viewer)?
-            .authorization
-            .as_ref()?;
+            .authorization;
         (lease.revision == interest.scope.authorization
             && lease.authority.project_id == interest.scope.room.project
             && !lease.is_expired_at(SystemTime::now()))
@@ -551,11 +550,10 @@ impl CatalogRuntime {
         let meta = registry
             .get_incarnation(watch.participant, key.0)
             .ok_or(wire::FailureCode::ResourceGone)?;
-        let lease = meta
-            .authorization
-            .as_ref()
-            .filter(|lease| !lease.is_expired_at(SystemTime::now()))
-            .ok_or(wire::FailureCode::PermissionDenied)?;
+        let lease = &meta.authorization;
+        if lease.is_expired_at(SystemTime::now()) {
+            return Err(wire::FailureCode::PermissionDenied);
+        }
         let scope = Scope {
             project: lease.authority.project_id,
             endpoint: watch.participant,

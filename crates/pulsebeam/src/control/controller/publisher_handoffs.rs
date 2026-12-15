@@ -741,10 +741,8 @@ impl ControllerActor {
             .ok_or(Error::Scope)?;
         let rank = meta.claim.ok_or(Error::NoAuthority)?;
         if self.peer_lineage_retired(endpoint, rank)
-            || !meta
-                .authorization
-                .as_ref()
-                .is_some_and(|lease| !lease.is_expired_at(wall_now) && lease.allows_current_room())
+            || meta.authorization.is_expired_at(wall_now)
+            || !meta.authorization.allows_current_room()
         {
             return Err(Error::NoAuthority);
         }

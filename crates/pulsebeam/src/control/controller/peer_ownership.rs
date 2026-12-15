@@ -947,10 +947,9 @@ impl ControllerActor {
             {
                 continue;
             }
-            let publishes =
-                meta.authorization.as_ref().is_some_and(|lease| {
-                    !lease.is_expired_at(wall_now) && lease.allows_current_room()
-                }) && !self.peer_lineage_retired(endpoint, rank);
+            let publishes = !meta.authorization.is_expired_at(wall_now)
+                && meta.authorization.allows_current_room()
+                && !self.peer_lineage_retired(endpoint, rank);
             if !provisioned && !publishes {
                 continue;
             }

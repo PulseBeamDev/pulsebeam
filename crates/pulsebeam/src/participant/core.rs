@@ -2290,14 +2290,18 @@ mod rtc_clock_tests {
                 };
                 let offered = rtc.session.offered_media.clone();
                 let room_id = entity::RoomId::new("sdp-bootstrap").unwrap();
+                let participant_id = crate::entity::fixture_participant_id();
                 let config = crate::control::core::ControllerCore::prepare_participant(
                     rtc.into(),
                     resources,
-                    crate::control::controller::ParticipantState {
+                    &crate::control::controller::ParticipantState {
                         room_id: Some(room_id),
-                        participant_id: crate::entity::fixture_participant_id(),
+                        participant_id,
                         connection_id,
-                        authorization: None,
+                        authorization: crate::control::controller::AuthorizationLease::fixture(
+                            entity::ProjectRoomKey::fixture(room_id).into(),
+                            participant_id,
+                        ),
                         selection: crate::control::sdp::Selection::Native,
                         profile,
                         rtp_capabilities: None,

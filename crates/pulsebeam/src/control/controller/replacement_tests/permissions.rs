@@ -54,7 +54,7 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
             room,
             transport,
             connection_id(1),
-            Some(previous.clone()),
+            previous.clone(),
             SignalingProtocol::State,
             wall,
         )
@@ -93,7 +93,7 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
                     room_id: Some(room),
                     participant_id: participant,
                     connection_id: connection_id(2),
-                    authorization: Some(lease.clone()),
+                    authorization: lease.clone(),
                     selection: crate::control::sdp::Selection::Native,
                     profile: SignalingProtocol::State,
                     rtp_capabilities: None,
@@ -109,7 +109,7 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
                 room,
                 candidate_transport,
                 connection_id(2),
-                Some(lease),
+                lease,
                 SignalingProtocol::State,
                 wall
             ),
@@ -118,7 +118,7 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
         actor.core.release_transport(candidate_transport);
         let current = actor.core.registry.get_participant(&participant).unwrap();
         assert_eq!(current.connection_id, connection_id(1));
-        assert_eq!(current.authorization.as_ref(), Some(&previous));
+        assert_eq!(current.authorization, previous);
         assert_eq!(actor.authorization_expiries.len(), 1);
         assert!(actor.command_backlog.is_empty());
         assert!(actor.native_connections.is_empty());
@@ -172,7 +172,7 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
         room_id: Some(room),
         participant_id: participant,
         connection_id: connection_id(1),
-        authorization: Some(lease),
+        authorization: lease,
         profile: SignalingProtocol::Whip,
         rtp_capabilities: None,
     };
@@ -306,7 +306,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
                 room,
                 address,
                 connection,
-                Some(publisher),
+                publisher,
                 SignalingProtocol::State,
                 wall,
             )
@@ -366,9 +366,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
             room_id: None,
             participant_id: listener,
             connection_id: listener_connection,
-            authorization: Some(
-                AuthorizationLease::from_verified(authorization, wall, now).unwrap(),
-            ),
+            authorization: AuthorizationLease::from_verified(authorization, wall, now).unwrap(),
             selection: Selection::Whep(sdp::whep_query(Some(selector)).unwrap()),
             profile: SignalingProtocol::Whep,
             rtp_capabilities: None,
@@ -493,7 +491,11 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
                 room,
                 transport,
                 connection_id(u8::try_from(index + 1).unwrap()),
-                (participant == subscriber).then(|| lease.clone()),
+                if participant == subscriber {
+                    lease.clone()
+                } else {
+                    AuthorizationLease::fixture(ProjectRoomKey::fixture(room).into(), participant)
+                },
                 if participant == subscriber {
                     SignalingProtocol::Whep
                 } else {
@@ -571,9 +573,8 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             .registry
             .get_participant(&subscriber)
             .unwrap()
-            .authorization
-            .as_ref(),
-        Some(&lease)
+            .authorization,
+        lease
     );
     let removed = actor
         .lifecycle
@@ -620,9 +621,8 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             .registry
             .get_participant(&subscriber)
             .unwrap()
-            .authorization
-            .as_ref(),
-        Some(&lease)
+            .authorization,
+        lease
     );
     let restored = actor
         .lifecycle

@@ -1315,31 +1315,22 @@ impl TrackLifecycle {
                 if meta.scope.project != identity.room_id.project {
                     return None;
                 }
-                let allowed = meta.authorization.as_ref().map_or_else(
-                    || {
-                        origin.is_some()
-                            && meta.profile == super::controller::SignalingProtocol::State
-                    },
-                    |lease| {
-                        if meta.scope.joined_room() == Some(identity.room_id) {
-                            lease.permissions().allows_source(
-                                pulsebeam_core::auth::grants::Action::Subscribe,
-                                publisher,
-                                &track,
-                            )
-                        } else {
-                            (origin.is_none()
-                                || publisher_meta
-                                    .is_some_and(|source| source.authorization.is_some()))
-                                && lease.permissions().allows_source_at_room(
-                                    pulsebeam_core::auth::grants::Action::Subscribe,
-                                    identity.room_id.room.as_str(),
-                                    publisher,
-                                    &track,
-                                )
-                        }
-                    },
-                );
+                let permissions = meta.authorization.permissions();
+                let allowed = if meta.scope.joined_room() == Some(identity.room_id) {
+                    permissions.allows_source(
+                        pulsebeam_core::auth::grants::Action::Subscribe,
+                        publisher,
+                        &track,
+                    )
+                } else {
+                    (origin.is_none() || publisher_meta.is_some())
+                        && permissions.allows_source_at_room(
+                            pulsebeam_core::auth::grants::Action::Subscribe,
+                            identity.room_id.room.as_str(),
+                            publisher,
+                            &track,
+                        )
+                };
                 if !allowed {
                     return None;
                 }

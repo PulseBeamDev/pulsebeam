@@ -6,7 +6,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use crate::{
     SocketBinding,
-    control::controller::{SignalingProtocol, ownership::ClaimRank},
+    control::controller::{AuthorizationLease, SignalingProtocol, ownership::ClaimRank},
     entity::{ConnectionId, ConnectionScope, EndpointKey, ParticipantId, ProjectRoomKey},
     socket::endpoint::Control,
 };
@@ -20,7 +20,7 @@ pub struct ParticipantMeta {
     pub connection_id: ConnectionId,
     pub profile: SignalingProtocol,
     pub(super) native_rtc: bool,
-    pub authorization: Option<super::controller::AuthorizationLease>,
+    pub authorization: AuthorizationLease,
     pub(super) claim: Option<ClaimRank>,
 }
 
@@ -225,6 +225,7 @@ impl RoomRegistry {
             (transport, Control::pair().0),
             ClaimRank::root(connection_id),
             profile,
+            AuthorizationLease::fixture(room_id.into(), participant_id),
         )
     }
 
@@ -237,6 +238,7 @@ impl RoomRegistry {
         (transport, control): (SocketBinding, Control),
         claim: ClaimRank,
         profile: SignalingProtocol,
+        authorization: AuthorizationLease,
     ) -> Result<Option<ParticipantMeta>, CommitCandidateError> {
         let connection_id = claim.connection();
         let endpoint = EndpointKey {
@@ -262,7 +264,7 @@ impl RoomRegistry {
                 connection_id,
                 profile,
                 native_rtc: false,
-                authorization: None,
+                authorization,
                 claim: Some(claim),
             },
         );
@@ -280,6 +282,7 @@ impl RoomRegistry {
         (transport, control): (SocketBinding, Control),
         connection_id: ConnectionId,
         profile: SignalingProtocol,
+        authorization: AuthorizationLease,
     ) -> Result<(), CommitCandidateError> {
         use std::collections::hash_map::Entry;
 
@@ -298,7 +301,7 @@ impl RoomRegistry {
                 connection_id,
                 profile,
                 native_rtc: false,
-                authorization: None,
+                authorization,
                 claim: None,
             },
         });
@@ -356,7 +359,7 @@ impl RoomRegistry {
         if let Some(Registered { meta, .. }) = self.connections.get_mut(&connection_id)
             && meta.participant_id == *participant_id
         {
-            meta.authorization = Some(authorization);
+            meta.authorization = authorization;
             if let Some(room) = meta.scope.joined_room() {
                 self.touch_catalog(room);
             }
@@ -398,6 +401,13 @@ mod tests {
                 (address, Control::pair().0),
                 connection,
                 SignalingProtocol::State,
+                AuthorizationLease::fixture(
+                    ConnectionScope {
+                        project: joined.project,
+                        room: None,
+                    },
+                    participant,
+                ),
             )
             .unwrap();
         assert!(
@@ -407,7 +417,14 @@ mod tests {
                     participant,
                     (address, Control::pair().0),
                     connection,
-                    SignalingProtocol::State
+                    SignalingProtocol::State,
+                    AuthorizationLease::fixture(
+                        ConnectionScope {
+                            project: joined.project,
+                            room: None
+                        },
+                        participant
+                    ),
                 )
                 .is_err()
         );
@@ -836,6 +853,7 @@ mod tests {
                 (transport(0, epoch), Control::pair().0),
                 claim,
                 SignalingProtocol::State,
+                AuthorizationLease::fixture(room.into(), participant),
             )
         };
         let root = ClaimRank::root(connection_id(4));

@@ -225,20 +225,15 @@ impl ControllerActor {
         {
             return Err(ControllerError::GrantGone);
         }
-        let lease = meta
-            .authorization
-            .as_ref()
-            .filter(|lease| {
-                !lease.is_expired_at(wall_now)
-                    && lease.allows_current_room()
-                    && lease.permissions().allows(
-                        Action::Publish,
-                        None,
-                        Some(kind),
-                        Some(label.as_str()),
-                    )
-            })
-            .ok_or(ControllerError::AuthorizationRejected)?;
+        let lease = &meta.authorization;
+        if lease.is_expired_at(wall_now)
+            || !lease.allows_current_room()
+            || !lease
+                .permissions()
+                .allows(Action::Publish, None, Some(kind), Some(label.as_str()))
+        {
+            return Err(ControllerError::AuthorizationRejected);
+        }
         let unix_now = wall_now
             .duration_since(UNIX_EPOCH)
             .map_err(|_| ControllerError::AuthorizationExpired)?
@@ -382,9 +377,8 @@ impl ControllerActor {
                     .is_some_and(|meta| {
                         meta.connection_id == entry.connection
                             && meta.claim == Some(entry.rank)
-                            && meta.authorization.as_ref().is_some_and(|lease| {
-                                lease.revision() == entry.authorization && now < lease.deadline()
-                            })
+                            && meta.authorization.revision() == entry.authorization
+                            && now < meta.authorization.deadline()
                     })
                 && self
                     .lifecycle

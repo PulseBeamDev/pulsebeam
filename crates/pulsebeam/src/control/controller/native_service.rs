@@ -325,7 +325,7 @@ impl ControllerActor {
             .core
             .registry
             .get_incarnation(native.handler.participant, owner.0)?;
-        let lease = meta.authorization.as_ref()?;
+        let lease = &meta.authorization;
         if matches!(key, InterestKey::Read { grant, expires, .. } if grant != lease.revision() || Instant::now() >= expires)
             || meta.profile != SignalingProtocol::State
             || meta.scope.project != project
@@ -453,8 +453,8 @@ impl ControllerActor {
             else {
                 continue;
             };
-            if let Some(lease) = meta.authorization.as_ref()
-                && meta.profile == SignalingProtocol::State
+            let lease = &meta.authorization;
+            if meta.profile == SignalingProtocol::State
                 && meta.scope.project == source.room.project
                 && !lease.is_expired_at(wall_now)
                 && lease.allows_current_room()
@@ -527,17 +527,12 @@ impl ControllerActor {
     }
 
     fn source_room(&self, connection: ConnectionId, room: &str) -> Option<ProjectRoomKey> {
-        let external = crate::entity::RoomId::new(room).ok()?;
+        let room = crate::entity::RoomId::new(room).ok()?;
         let (_, meta) = self.core.registry.get_connection(connection)?;
-        let project = meta.scope.project;
-        let room = match &meta.authorization {
-            Some(_) => external,
-            #[cfg(test)]
-            None => external,
-            #[cfg(not(test))]
-            None => return None,
-        };
-        Some(ProjectRoomKey { project, room })
+        Some(ProjectRoomKey {
+            project: meta.scope.project,
+            room,
+        })
     }
 
     pub(super) fn native_resource_lease(
@@ -550,23 +545,26 @@ impl ControllerActor {
                 .registry
                 .get_incarnation(native.handler.participant, connection)
             && meta.profile == SignalingProtocol::State
-            && let Some(lease) = &meta.authorization
-            && lease.matches_scope(meta.scope, native.handler.participant)
+            && meta
+                .authorization
+                .matches_scope(meta.scope, native.handler.participant)
         {
-            return Some(lease);
+            return Some(&meta.authorization);
         }
         // Terminal metadata can authorize exact cleanup, never prove quiescence.
         if let Some(retiring) = self.retiring_native.get(&connection)
             && retiring.meta.connection_id == connection
             && retiring.meta.profile == SignalingProtocol::State
-            && let Some(lease) = &retiring.meta.authorization
-            && lease.matches_scope(retiring.meta.scope, retiring.handler.participant)
+            && retiring
+                .meta
+                .authorization
+                .matches_scope(retiring.meta.scope, retiring.handler.participant)
         {
-            return Some(lease);
+            return Some(&retiring.meta.authorization);
         }
         self.materializations.iter().find_map(|work| {
             let pending = &work.pending;
-            let lease = pending.authorization.as_ref()?;
+            let lease = &pending.authorization;
             (pending.connection_id() == connection
                 && pending.profile == SignalingProtocol::State
                 && lease.matches_scope(pending.scope, pending.participant))
@@ -692,7 +690,7 @@ impl ControllerActor {
         }
         let endpoint = meta.endpoint()?;
         let claim = meta.claim?;
-        let lease = meta.authorization.as_ref()?;
+        let lease = &meta.authorization;
         if claim.connection() != meta.connection_id
             || lease.is_expired_at(wall_now)
             || !lease.allows_current_room()
@@ -762,10 +760,7 @@ impl ControllerActor {
                 native.successor_refresh = now.checked_add(Duration::from_secs(60));
             }
         }
-        let revision = meta
-            .authorization
-            .as_ref()
-            .map_or(0, AuthorizationLease::revision);
+        let revision = meta.authorization.revision();
         let mut reads = Vec::new();
         match refresh
             .map_err(crate::control::native::InputError::from)

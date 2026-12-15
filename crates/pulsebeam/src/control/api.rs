@@ -573,7 +573,7 @@ fn native_participant_state(
         room_id: authorization.room_id,
         participant_id: authorization.participant_id,
         connection_id: ConnectionId::new(),
-        authorization: Some(lease),
+        authorization: lease,
         profile: SignalingProtocol::State,
         rtp_capabilities,
     })
@@ -796,7 +796,7 @@ async fn create_sdp_profile(
                         selection,
                         participant_id: authorization.participant_id,
                         connection_id,
-                        authorization: Some(lease),
+                        authorization: lease,
                         profile,
                         rtp_capabilities: None,
                     },
@@ -1479,7 +1479,7 @@ mod tests {
         let offer = valid_offer();
         let (message, capabilities) =
             native_message(&authorization, offer.clone(), SystemTime::now()).unwrap();
-        assert!(message.state.authorization.is_some());
+        assert_eq!(message.state.authorization.expiry(), authorization.expiry);
         assert_eq!(message.state.rtp_capabilities, Some(capabilities.clone()));
         assert_eq!(message.offer.as_str(), offer);
         let response_body = serde_json::to_value(NativeResponse::new(

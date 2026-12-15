@@ -124,7 +124,7 @@ pub(super) fn live_publisher(
     };
     let current = actor.core.registry.get_endpoint(endpoint)?;
     let claim = current.claim?;
-    let lease = current.authorization.as_ref()?;
+    let lease = &current.authorization;
     if current.connection_id != source.publisher.connection
         || claim.connection() != current.connection_id
         || lease.is_expired_at(now)

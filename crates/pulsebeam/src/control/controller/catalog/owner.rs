@@ -215,12 +215,12 @@ fn catalog_entry(
         if index >= limits::MAX_TRACKS_PER_PARTICIPANT {
             return Err(wire::FailureCode::CapacityExceeded);
         }
-        if !publisher.authorization.as_ref().is_some_and(|lease| {
-            !lease.is_expired_at(SystemTime::now())
-                && lease
-                    .permissions()
-                    .allows_source(Action::Publish, None, track)
-        }) {
+        let lease = &publisher.authorization;
+        if lease.is_expired_at(SystemTime::now())
+            || !lease
+                .permissions()
+                .allows_source(Action::Publish, None, track)
+        {
             continue;
         }
         if permissions.allows_source_at_room(

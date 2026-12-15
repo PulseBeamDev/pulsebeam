@@ -53,7 +53,7 @@ impl ControllerCore {
     pub fn prepare_participant(
         rtc: EndpointRtc,
         resources: NegotiatedResources,
-        state: ParticipantState,
+        state: &ParticipantState,
         scope: crate::entity::ConnectionScope,
     ) -> ConnectionConfig {
         ConnectionConfig {
@@ -61,10 +61,7 @@ impl ControllerCore {
             participant_id: state.participant_id,
             connection_id: state.connection_id,
             profile: state.profile,
-            authorization_expiry: state
-                .authorization
-                .as_ref()
-                .map(super::controller::AuthorizationLease::expiry),
+            authorization_expiry: Some(state.authorization.expiry()),
             rtc,
             resources: if state.profile == super::controller::SignalingProtocol::State {
                 // State SDP declares transport capacity; resource declarations admit media.

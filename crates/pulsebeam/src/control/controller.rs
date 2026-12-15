@@ -60,7 +60,7 @@ pub struct ParticipantState {
     pub room_id: Option<RoomId>,
     pub participant_id: ParticipantId,
     pub connection_id: ConnectionId,
-    pub authorization: Option<AuthorizationLease>,
+    pub authorization: AuthorizationLease,
     pub profile: SignalingProtocol,
     pub rtp_capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
 }
@@ -98,6 +98,26 @@ pub struct AuthorizationLease {
 }
 
 impl AuthorizationLease {
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        scope: crate::entity::ConnectionScope,
+        participant_id: ParticipantId,
+    ) -> Self {
+        Self::from_verified(
+            VerifiedAuthorization {
+                token_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+                grants: replacement_tests::full_grants("*"),
+                project_id: scope.project,
+                room_id: scope.room,
+                participant_id,
+                expiry: AuthorizationExpiry::from_unix_seconds(i64::MAX as u64),
+            },
+            SystemTime::now(),
+            Instant::now(),
+        )
+        .unwrap()
+    }
+
     pub fn from_verified(
         authorization: VerifiedAuthorization,
         wall_now: SystemTime,
@@ -458,7 +478,7 @@ struct PendingMaterialization {
     ack: Option<oneshot::Receiver<ownership::Incarnation>>,
     participant: ParticipantId,
     claim: ownership::ClaimRank,
-    authorization: Option<AuthorizationLease>,
+    authorization: AuthorizationLease,
     profile: SignalingProtocol,
     transport: crate::SocketBinding,
     scope: crate::entity::ConnectionScope,
@@ -527,13 +547,10 @@ impl RtcAdmissionProjection<'_> {
             StagedAnswer::Sdp(answer) => (answer, None),
             StagedAnswer::Web { answer, resources } => (answer, Some(resources.as_ref())),
             StagedAnswer::Lite(bootstrap) => {
-                let Some(lease) = pending.authorization.as_ref() else {
-                    pulsebeam_runtime::fatal!("owned Lite creation lost verified authorization");
-                };
                 return creation::CreationResponse::lite(
                     self.location,
                     bootstrap,
-                    &lease.authority,
+                    &pending.authorization.authority,
                 )
                 .validate()
                 .map_err(OwnedAdmissionError::Image);
@@ -543,12 +560,9 @@ impl RtcAdmissionProjection<'_> {
             let Some(capabilities) = self.capabilities else {
                 pulsebeam_runtime::fatal!("prepared native creation lost protocol capabilities");
             };
-            let Some(lease) = pending.authorization.as_ref() else {
-                pulsebeam_runtime::fatal!("owned creation lost verified authorization");
-            };
             creation::CreationResponse::native(
                 self.location,
-                &lease.authority,
+                &pending.authorization.authority,
                 pending.connection_id(),
                 capabilities,
                 answer,
@@ -628,10 +642,7 @@ impl MaterializationWork {
         pending.endpoint() == endpoint_for_authorization(authorization)
             && pending.connection_id() == connection
             && pending.profile == SignalingProtocol::State
-            && pending
-                .authorization
-                .as_ref()
-                .is_some_and(|lease| lease.matches_identity(authorization))
+            && pending.authorization.matches_identity(authorization)
     }
 }
 
@@ -1250,18 +1261,7 @@ impl ControllerActor {
             }
             OwnedRtcCreate::Lite(state, request) => (state, Bootstrap::Lite(request)),
         };
-        let location = match state
-            .authorization
-            .as_ref()
-            .and_then(|lease| {
-                lease.authority.room_id.map(|room| EndpointKey {
-                    room: ProjectRoomKey {
-                        project: lease.authority.project_id,
-                        room,
-                    },
-                    participant: lease.authority.participant_id,
-                })
-            })
+        let location = match endpoint_for_authorization(&state.authorization.authority)
             .and_then(|endpoint| self.reserved_handoff_connection(endpoint))
         {
             Some(connection) => {
@@ -1319,10 +1319,7 @@ impl ControllerActor {
         {
             return Err(ControllerError::ServiceUnavailable.into());
         }
-        let lease = state
-            .authorization
-            .as_ref()
-            .ok_or(ControllerError::AuthorizationRejected)?;
+        let lease = &state.authorization;
         if !lease.matches_participant(state.room_id, state.participant_id)
             || !lease.allows_current_room()
         {
@@ -1432,12 +1429,7 @@ impl ControllerActor {
         };
         let claim_now = pulsebeam_runtime::time::Instant::now();
         let claim_wall = wall_now.checked_add(claim_now.saturating_duration_since(now));
-        if claim_wall.is_none_or(|wall| {
-            pending
-                .authorization
-                .as_ref()
-                .is_none_or(|lease| lease.is_expired_at(wall))
-        }) {
+        if claim_wall.is_none_or(|wall| pending.authorization.is_expired_at(wall)) {
             self.discard_materialization(pending, DeleteWaiters::new());
             return Err(ControllerError::AuthorizationExpired.into());
         }
@@ -1458,9 +1450,7 @@ impl ControllerActor {
         let live = self.ownership.live_predecessor(&ticket);
         self.fence_predecessors(&ticket, claim, live);
         self.advance_materializations();
-        let Some(lease) = pending.authorization.as_ref() else {
-            pulsebeam_runtime::fatal!("owned admission lost verified authorization");
-        };
+        let lease = &pending.authorization;
         if let Err(error) = self
             .ownership
             .bind(&ticket, &lease.authority, pending.incarnation())
@@ -1710,12 +1700,7 @@ impl ControllerActor {
         if !matches_identity || !self.core.reserved(pending.transport) {
             return Err(ControllerError::ServiceUnavailable);
         }
-        if pending.owned.is_some()
-            && pending
-                .authorization
-                .as_ref()
-                .is_none_or(|lease| lease.is_expired_at(SystemTime::now()))
-        {
+        if pending.owned.is_some() && pending.authorization.is_expired_at(SystemTime::now()) {
             return Err(ControllerError::AuthorizationExpired);
         }
         if pending
@@ -1884,13 +1869,10 @@ impl ControllerActor {
 
     fn begin_predecessor_cutoff(&mut self, work: &mut MaterializationWork) -> bool {
         let pending = &work.pending;
-        let (Some(owned), Some(endpoint), Some(lease)) = (
-            pending.owned.as_ref(),
-            pending.endpoint(),
-            pending.authorization.as_ref(),
-        ) else {
+        let (Some(owned), Some(endpoint)) = (pending.owned.as_ref(), pending.endpoint()) else {
             return false;
         };
+        let lease = &pending.authorization;
         let wall_now = SystemTime::now();
         if work.superseded
             || !work.cutoffs.is_empty()
@@ -2425,14 +2407,13 @@ impl ControllerActor {
     ) -> Option<&AuthorizationLease> {
         if let Some((participant, meta)) = self.core.registry.get_connection(connection)
             && meta.profile == profile
-            && let Some(lease) = &meta.authorization
-            && lease.matches_scope(meta.scope, participant)
+            && meta.authorization.matches_scope(meta.scope, participant)
         {
-            return Some(lease);
+            return Some(&meta.authorization);
         }
         self.materializations.iter().find_map(|work| {
             let pending = &work.pending;
-            let lease = pending.authorization.as_ref()?;
+            let lease = &pending.authorization;
             (pending.connection_id() == connection
                 && pending.profile == profile
                 && lease.matches_scope(pending.scope, pending.participant))
@@ -2500,10 +2481,7 @@ impl ControllerActor {
         let matches = |meta: &crate::control::registry::ParticipantMeta| {
             meta.profile == SignalingProtocol::State
                 && meta.scope.room == verified.room_id
-                && meta
-                    .authorization
-                    .as_ref()
-                    .is_some_and(|lease| lease.matches_identity(&verified))
+                && meta.authorization.matches_identity(&verified)
         };
         let terminal = self
             .retiring_native
@@ -2563,10 +2541,7 @@ impl ControllerActor {
         if meta.scope.room != verified.room_id {
             return Err(ControllerError::AuthorizationRejected);
         }
-        let previous = meta
-            .authorization
-            .clone()
-            .ok_or(ControllerError::GrantGone)?;
+        let previous = meta.authorization.clone();
         if !previous.matches_identity(&verified) {
             return Err(ControllerError::AuthorizationRejected);
         }
@@ -2599,7 +2574,7 @@ impl ControllerActor {
             .core
             .registry
             .get_incarnation(participant, connection_id)
-            .filter(|meta| meta.authorization.as_ref() == Some(previous))
+            .filter(|meta| &meta.authorization == previous)
             .ok_or(ControllerError::GrantGone)?;
         if !previous.matches_identity(&lease.authority) {
             return Err(ControllerError::AuthorizationRejected);
@@ -2845,22 +2820,6 @@ impl ControllerActor {
         }
     }
 
-    fn admission_room(
-        room: RoomId,
-        authorization: Option<&AuthorizationLease>,
-    ) -> Result<ProjectRoomKey, ControllerError> {
-        if let Some(lease) = authorization {
-            return Ok(ProjectRoomKey {
-                project: lease.authority.project_id,
-                room,
-            });
-        }
-        #[cfg(test)]
-        return Ok(ProjectRoomKey::fixture(room));
-        #[cfg(not(test))]
-        Err(ControllerError::AuthorizationRejected)
-    }
-
     fn resolve_whep_sources(
         &self,
         sources: &super::sdp::MediaTracks<super::sdp::SourceAddress>,
@@ -2968,21 +2927,19 @@ impl ControllerActor {
         mut state: ParticipantState,
         offer: pulsebeam_rtc::ValidatedOffer,
     ) -> Result<PendingMaterialization, ControllerError> {
-        if state.authorization.as_ref().is_some_and(|lease| {
-            !lease.matches_participant(state.room_id, state.participant_id)
-                || !lease.allows_current_room()
-        }) {
+        let lease = &state.authorization;
+        if !lease.matches_participant(state.room_id, state.participant_id)
+            || !lease.allows_current_room()
+        {
             return Err(ControllerError::AuthorizationRejected);
         }
         let control_capabilities = if state.profile == SignalingProtocol::State {
             if offer.as_str().len() > MAX_NATIVE_SDP_BYTES {
                 return Err(NegotiatorError::InvalidResources.into());
             }
-            if let Some(lease) = state.authorization.as_ref() {
-                lease
-                    .native_expiry()
-                    .map_err(|_| ControllerError::AuthorizationRejected)?;
-            }
+            lease
+                .native_expiry()
+                .map_err(|_| ControllerError::AuthorizationRejected)?;
             Some(
                 state
                     .rtp_capabilities
@@ -2992,18 +2949,12 @@ impl ControllerActor {
         } else {
             None
         };
-        let scope = match state.room_id {
-            Some(room) => Self::admission_room(room, state.authorization.as_ref())?.into(),
-            None if state.profile != SignalingProtocol::Whip => crate::entity::ConnectionScope {
-                project: state
-                    .authorization
-                    .as_ref()
-                    .ok_or(ControllerError::AuthorizationRejected)?
-                    .authority
-                    .project_id,
-                room: None,
-            },
-            None => return Err(ControllerError::AuthorizationRejected),
+        if state.room_id.is_none() && state.profile == SignalingProtocol::Whip {
+            return Err(ControllerError::AuthorizationRejected);
+        }
+        let scope = crate::entity::ConnectionScope {
+            project: lease.authority.project_id,
+            room: state.room_id,
         };
         let whep_bindings = match (&state.selection, state.profile) {
             (super::sdp::Selection::Native, SignalingProtocol::State)
@@ -3011,14 +2962,7 @@ impl ControllerActor {
             (super::sdp::Selection::Whep(sources), SignalingProtocol::Whep)
                 if scope.room.is_none() =>
             {
-                self.resolve_whep_sources(
-                    sources,
-                    scope.project,
-                    state
-                        .authorization
-                        .as_ref()
-                        .ok_or(ControllerError::AuthorizationRejected)?,
-                )?
+                self.resolve_whep_sources(sources, scope.project, lease)?
             }
             _ => return Err(NegotiatorError::InvalidResources.into()),
         };
@@ -3104,10 +3048,7 @@ impl ControllerActor {
         state: ParticipantState,
         request: pulsebeam_proto::native_lite::Create,
     ) -> Result<PendingMaterialization, ControllerError> {
-        let lease = state
-            .authorization
-            .as_ref()
-            .ok_or(ControllerError::AuthorizationRejected)?;
+        let lease = &state.authorization;
         let room = state
             .room_id
             .ok_or(ControllerError::AuthorizationRejected)?;
@@ -3122,7 +3063,11 @@ impl ControllerActor {
         lease
             .native_expiry()
             .map_err(|_| ControllerError::AuthorizationRejected)?;
-        let scope = Self::admission_room(room, Some(lease))?.into();
+        let scope = ProjectRoomKey {
+            project: lease.authority.project_id,
+            room,
+        }
+        .into();
         let (profiles, capabilities) = super::rtp::lite::select(&request.capabilities)
             .map_err(|_| NegotiatorError::InvalidResources)?;
         let media = super::rtp::lite::media_capabilities(&profiles);
@@ -3188,18 +3133,11 @@ impl ControllerActor {
                 return Err(error);
             }
         };
-        if !resources.publications_allowed(
-            state.profile,
-            state.authorization.as_ref().map_or(
-                &super::permissions::ResourcePermissions::Denied,
-                AuthorizationLease::permissions,
-            ),
-        ) {
+        if !resources.publications_allowed(state.profile, state.authorization.permissions()) {
             self.core.release_transport(address);
             return Err(ControllerError::AuthorizationRejected);
         }
         let connection_id = state.connection_id;
-        let authorization = state.authorization.clone();
         let profile = state.profile;
         let native = if let Some(capabilities) = control_capabilities {
             let (control, endpoint) =
@@ -3228,23 +3166,22 @@ impl ControllerActor {
                 self.core.release_transport(address);
                 return Err(ControllerError::ServiceUnavailable);
             }
-            if let Some(lease) = authorization.as_ref() {
-                let initialized = lease.native_expiry().ok().and_then(|expiry| {
-                    native
-                        .model
-                        .authorization(expiry, lease.revision, lease.permissions().clone())
-                        .ok()
-                });
-                if initialized.is_none() {
-                    self.core.release_transport(address);
-                    return Err(ControllerError::AuthorizationRejected);
-                }
+            let lease = &state.authorization;
+            let initialized = lease.native_expiry().ok().and_then(|expiry| {
+                native
+                    .model
+                    .authorization(expiry, lease.revision, lease.permissions().clone())
+                    .ok()
+            });
+            if initialized.is_none() {
+                self.core.release_transport(address);
+                return Err(ControllerError::AuthorizationRejected);
             }
             Some(native)
         } else {
             None
         };
-        let config = ControllerCore::prepare_participant(rtc, resources, state, scope);
+        let config = ControllerCore::prepare_participant(rtc, resources, &state, scope);
         let (ack_tx, ack_rx) = oneshot::channel();
         let (control, inbox) = EndpointControl::pair();
         Ok(PendingMaterialization {
@@ -3259,7 +3196,7 @@ impl ControllerActor {
             ack: Some(ack_rx),
             participant: participant_id,
             claim: ownership::ClaimRank::root(connection_id),
-            authorization,
+            authorization: state.authorization,
             profile,
             transport: address,
             scope,
@@ -3298,7 +3235,7 @@ impl ControllerActor {
 
     fn commit_applied_materialization(
         &mut self,
-        mut pending: PendingMaterialization,
+        pending: PendingMaterialization,
         installed: ownership::Incarnation,
         wall_now: SystemTime,
     ) -> Result<String, ControllerError> {
@@ -3321,15 +3258,12 @@ impl ControllerActor {
                 room,
                 (installed.transport, pending.control),
                 pending.claim,
-                pending.authorization.take(),
+                pending.authorization,
                 pending.profile,
                 wall_now,
             )?
         } else {
-            let lease = pending
-                .authorization
-                .take()
-                .ok_or(ControllerError::AuthorizationRejected)?;
+            let lease = pending.authorization;
             if !lease.matches_scope(pending.scope, participant_id) {
                 return Err(ControllerError::AuthorizationRejected);
             }
@@ -3344,9 +3278,10 @@ impl ControllerActor {
                     (installed.transport, pending.control),
                     installed.connection,
                     pending.profile,
+                    lease,
                 )
                 .map_err(|_| ControllerError::Superseded)?;
-            self.record_admitted_authorization(participant_id, installed.connection, lease);
+            self.record_admitted_authorization(installed.connection);
             None
         };
         if let Some(previous) = previous {
@@ -3358,7 +3293,7 @@ impl ControllerActor {
                 ConnectionEnd::Replaced(Some(installed.connection)),
             );
         }
-        if let Some(mut native) = pending.native.take() {
+        if let Some(mut native) = pending.native {
             self.core.registry.mark_native_rtc(installed.connection);
             native
                 .model
@@ -3407,28 +3342,21 @@ impl ControllerActor {
         room: ProjectRoomKey,
         binding: (crate::SocketBinding, EndpointControl),
         claim: ownership::ClaimRank,
-        authorization: Option<AuthorizationLease>,
+        authorization: AuthorizationLease,
         profile: SignalingProtocol,
         wall_now: SystemTime,
     ) -> Result<Option<crate::control::registry::ParticipantMeta>, ControllerError> {
         let connection_id = claim.connection();
-        if authorization.as_ref().is_some_and(|lease| {
-            lease.authority.project_id != room.project
-                || !lease.matches_endpoint(room, participant_id)
-                || !lease.allows_current_room()
-        }) {
+        if !authorization.matches_endpoint(room, participant_id)
+            || !authorization.allows_current_room()
+        {
             return Err(ControllerError::AuthorizationRejected);
         }
-        if authorization
-            .as_ref()
-            .is_some_and(|lease| lease.is_expired_at(wall_now))
-        {
+        if authorization.is_expired_at(wall_now) {
             return Err(ControllerError::AuthorizationExpired);
         }
-        if profile == SignalingProtocol::State
-            && let Some(lease) = authorization.as_ref()
-        {
-            lease
+        if profile == SignalingProtocol::State {
+            authorization
                 .native_expiry()
                 .map_err(|_| ControllerError::AuthorizationRejected)?;
         }
@@ -3442,11 +3370,9 @@ impl ControllerActor {
         let previous = self
             .core
             .registry
-            .commit_ranked_candidate(participant_id, room, binding, claim, profile)
+            .commit_ranked_candidate(participant_id, room, binding, claim, profile, authorization)
             .map_err(|_| ControllerError::Superseded)?;
-        if let Some(lease) = authorization {
-            self.record_admitted_authorization(participant_id, connection_id, lease);
-        }
+        self.record_admitted_authorization(connection_id);
         // The claim occupies the endpoint even before any source is ready.
         self.announce_ownership_change();
         self.reconcile_peer_source_changes(
@@ -3469,18 +3395,14 @@ impl ControllerActor {
         }
     }
 
-    fn record_admitted_authorization(
-        &mut self,
-        participant_id: ParticipantId,
-        connection_id: ConnectionId,
-        lease: AuthorizationLease,
-    ) {
+    fn record_admitted_authorization(&mut self, connection_id: ConnectionId) {
+        let Some((participant_id, meta)) = self.core.registry.get_connection(connection_id) else {
+            pulsebeam_runtime::fatal!("admitted connection missing from registry");
+        };
+        let lease = &meta.authorization;
         let deadline = lease.deadline();
         let project = lease.authority.project_id;
         let jti = lease.authority.token_id;
-        self.core
-            .registry
-            .update_authorization(&participant_id, connection_id, lease);
         self.authorization_expiries.insert(AuthorizationExpiryWork {
             deadline,
             participant_id,
@@ -3603,14 +3525,12 @@ impl ControllerActor {
             meta.endpoint().zip(meta.claim),
         );
         let native = self.retire_native_connection(meta.connection_id);
-        if let Some(lease) = meta.authorization.as_ref() {
-            self.authorization_expiries
-                .remove(&AuthorizationExpiryWork {
-                    deadline: lease.deadline(),
-                    participant_id: participant,
-                    connection_id: meta.connection_id,
-                });
-        }
+        self.authorization_expiries
+            .remove(&AuthorizationExpiryWork {
+                deadline: meta.authorization.deadline(),
+                participant_id: participant,
+                connection_id: meta.connection_id,
+            });
         let sources: Vec<_> = meta
             .scope
             .joined_room()
@@ -3644,9 +3564,7 @@ impl ControllerActor {
                 pulsebeam_runtime::time::Instant::now(),
             );
         }
-        if meta.authorization.is_some() {
-            log::connection_ended(meta.scope.project, meta.connection_id, end);
-        }
+        log::connection_ended(meta.scope.project, meta.connection_id, end);
         if let (Some(native), Some(reason)) = (native, end.native_close())
             && self.begin_native_retirement(participant, meta.clone(), native.handler, reason)
         {
@@ -3692,9 +3610,7 @@ impl ControllerActor {
             else {
                 continue;
             };
-            let Some(lease) = meta.authorization.as_ref() else {
-                continue;
-            };
+            let lease = &meta.authorization;
             if lease.is_expired_at(wall_now) {
                 self.terminate_incarnation(
                     work.participant_id,
@@ -3809,11 +3725,14 @@ mod replacement_tests {
             room_id: RoomId,
             transport: crate::SocketBinding,
             connection_id: ConnectionId,
-            authorization: Option<AuthorizationLease>,
+            authorization: AuthorizationLease,
             profile: SignalingProtocol,
             wall_now: SystemTime,
         ) -> Result<Option<crate::control::registry::ParticipantMeta>, ControllerError> {
-            let room = Self::admission_room(room_id, authorization.as_ref())?;
+            let room = ProjectRoomKey {
+                project: authorization.authority.project_id,
+                room: room_id,
+            };
             self.commit_candidate(
                 participant_id,
                 room,
@@ -3861,14 +3780,7 @@ mod replacement_tests {
                 room,
                 transport,
                 connection,
-                Some(authorization_lease(
-                    expiry,
-                    wall,
-                    now,
-                    "stage",
-                    room,
-                    participant,
-                )),
+                authorization_lease(expiry, wall, now, "stage", room, participant),
                 SignalingProtocol::State,
                 wall,
             )
@@ -4398,7 +4310,7 @@ mod replacement_tests {
                 room,
                 transport,
                 connection,
-                None,
+                AuthorizationLease::fixture(ProjectRoomKey::fixture(room).into(), participant),
                 SignalingProtocol::State,
                 SystemTime::now(),
             )
@@ -4454,7 +4366,7 @@ mod replacement_tests {
                     room,
                     transport,
                     old,
-                    Some(lease.clone()),
+                    lease.clone(),
                     SignalingProtocol::State,
                     wall,
                 )
@@ -4549,9 +4461,8 @@ mod replacement_tests {
                         .registry
                         .get_participant(&participant)
                         .unwrap()
-                        .authorization
-                        .as_ref(),
-                    Some(&joined)
+                        .authorization,
+                    joined
                 );
                 assert!(matches!(
                     actor.install_authorization(participant, old, &lease, lease.clone()),
@@ -4594,7 +4505,7 @@ mod replacement_tests {
                         room,
                         replacement,
                         winner,
-                        None,
+                        lease.clone(),
                         SignalingProtocol::State,
                         wall,
                     )
@@ -4608,7 +4519,13 @@ mod replacement_tests {
                 );
                 CloseReason::ParticipantReplaced
             };
-            assert!(actor.authorization_expiries.is_empty());
+            assert!(
+                actor
+                    .authorization_expiries
+                    .iter()
+                    .map(|work| work.connection_id)
+                    .eq((!revoke_join).then_some(winner))
+            );
             assert_eq!(
                 actor
                     .lifecycle
@@ -4684,7 +4601,13 @@ mod replacement_tests {
                     winner
                 );
             }
-            assert!(actor.authorization_expiries.is_empty());
+            assert!(
+                actor
+                    .authorization_expiries
+                    .iter()
+                    .map(|work| work.connection_id)
+                    .eq((!revoke_join).then_some(winner))
+            );
         }
     }
 
@@ -4777,14 +4700,12 @@ mod replacement_tests {
                     claim: ownership::ClaimRank::root(connection_id(
                         u8::try_from(index + 1).unwrap(),
                     )),
-                    authorization: Some(
-                        AuthorizationLease::from_verified(
-                            principals[index].clone().authorize_room(room_id).unwrap(),
-                            wall,
-                            Instant::now(),
-                        )
-                        .unwrap(),
-                    ),
+                    authorization: AuthorizationLease::from_verified(
+                        principals[index].clone().authorize_room(room_id).unwrap(),
+                        wall,
+                        Instant::now(),
+                    )
+                    .unwrap(),
                     profile: SignalingProtocol::Whip,
                     transport,
                     scope: ProjectRoomKey::fixture(room_id).into(),
@@ -4973,7 +4894,7 @@ mod replacement_tests {
         .unwrap()
     }
 
-    fn full_grants(room_pattern: &str) -> pulsebeam_core::auth::grants::GrantSet {
+    pub(super) fn full_grants(room_pattern: &str) -> pulsebeam_core::auth::grants::GrantSet {
         serde_json::from_value(serde_json::json!([{"rooms":[room_pattern],"allow":["join","publish","discover","subscribe"]}])).unwrap()
     }
 
@@ -5015,14 +4936,7 @@ mod replacement_tests {
                 room_id,
                 old_address,
                 connection_id(1),
-                Some(authorization_lease(
-                    100,
-                    UNIX_EPOCH,
-                    now,
-                    "delete",
-                    room_id,
-                    participant_id,
-                )),
+                authorization_lease(100, UNIX_EPOCH, now, "delete", room_id, participant_id),
                 SignalingProtocol::State,
                 UNIX_EPOCH,
             )
@@ -5044,14 +4958,14 @@ mod replacement_tests {
                 room_id,
                 transport,
                 connection_id(2),
-                Some(authorization_lease(
+                authorization_lease(
                     100,
                     UNIX_EPOCH,
                     pulsebeam_runtime::time::Instant::now(),
                     "delete",
                     room_id,
                     participant_id,
-                )),
+                ),
                 SignalingProtocol::State,
                 UNIX_EPOCH,
             )
@@ -5308,7 +5222,7 @@ mod replacement_tests {
                 participant,
 
                 claim: ownership::ClaimRank::root(connection),
-                authorization: Some(lease),
+                authorization: lease,
                 profile: SignalingProtocol::State,
                 transport,
                 scope: ProjectRoomKey {
@@ -5366,7 +5280,7 @@ mod replacement_tests {
                 participant_id: next_participant,
 
                 connection_id,
-                authorization: Some(next_lease.clone()),
+                authorization: next_lease.clone(),
                 selection: super::super::sdp::Selection::Whip(Default::default()),
                 profile: SignalingProtocol::Whip,
                 rtp_capabilities: None,
@@ -5891,7 +5805,11 @@ mod replacement_tests {
             let expected_answer = answer.clone();
             let expected_resources = serde_json::to_value(resources).unwrap();
             assert_eq!(pending.profile, SignalingProtocol::State);
-            assert!(pending.authorization.is_some());
+            assert!(
+                pending
+                    .authorization
+                    .matches_scope(pending.scope, http_participant)
+            );
             assert!(pending.native.is_some());
             assert!(!actor.native_connections.contains_key(&http_connection));
             let principal =
@@ -6583,7 +6501,7 @@ mod replacement_tests {
             room_id,
             transport,
             connection_id(1),
-            Some(lease),
+            lease,
             SignalingProtocol::State,
             UNIX_EPOCH + Duration::from_secs(10),
         );
@@ -6620,7 +6538,7 @@ mod replacement_tests {
                 room_id,
                 transport,
                 connection_id(1),
-                Some(lease),
+                lease,
                 SignalingProtocol::State,
                 UNIX_EPOCH,
             )
@@ -6690,7 +6608,7 @@ mod replacement_tests {
                         room,
                         transport,
                         conn,
-                        Some(lease.clone()),
+                        lease.clone(),
                         SignalingProtocol::State,
                         now,
                     )
@@ -6702,7 +6620,7 @@ mod replacement_tests {
                             room,
                             transport,
                             conn,
-                            Some(lease),
+                            lease,
                             SignalingProtocol::State,
                             now
                         )
@@ -6790,7 +6708,7 @@ mod replacement_tests {
                 room_id,
                 transport,
                 connection,
-                Some(old_lease.clone()),
+                old_lease.clone(),
                 SignalingProtocol::State,
                 now,
             )
@@ -6840,17 +6758,15 @@ mod replacement_tests {
                 .get_participant(&participant_id)
                 .unwrap()
                 .authorization,
-            Some(old_lease)
+            old_lease
         );
         assert_eq!(replace(&mut actor, verified.clone(), 1).unwrap(), 2);
-        let accepted = actor
+        let accepted = &actor
             .core
             .registry
             .get_incarnation(participant_id, connection)
             .unwrap()
-            .authorization
-            .as_ref()
-            .unwrap();
+            .authorization;
         assert_eq!(accepted.expiry().unix_seconds(), unix_now + 120);
         assert_eq!(accepted.authority.token_id, verified.token_id);
         assert_eq!(actor.authorization_expiries.len(), 1);
@@ -6874,8 +6790,7 @@ mod replacement_tests {
             .get_participant(&participant_id)
             .unwrap()
             .authorization
-            .clone()
-            .unwrap();
+            .clone();
         assert_eq!(current.revision(), 3);
         assert_eq!(current.expiry(), narrowed.expiry);
         assert_eq!(current.authority.as_ref(), &narrowed);
@@ -6919,7 +6834,7 @@ mod replacement_tests {
                 .get_participant(&participant_id)
                 .unwrap()
                 .authorization,
-            Some(current.clone())
+            current
         );
         assert!(endpoint.grant_update().is_none());
         for invalid in [
@@ -6977,7 +6892,7 @@ mod replacement_tests {
                 .get_participant(&participant_id)
                 .unwrap()
                 .authorization,
-            Some(current)
+            current
         );
 
         let mut no_join = verified;
@@ -7029,7 +6944,7 @@ mod replacement_tests {
                 endpoint.room,
                 (transport, EndpointControl::pair().0),
                 successor,
-                Some(lease),
+                lease,
                 SignalingProtocol::State,
                 wall,
             )
@@ -7091,7 +7006,7 @@ mod replacement_tests {
                 room_id: Some(room),
                 participant_id: participant,
                 connection_id: candidate,
-                authorization: Some(lease.clone()),
+                authorization: lease.clone(),
                 selection: super::super::sdp::Selection::Native,
                 profile: SignalingProtocol::State,
                 rtp_capabilities: Some(crate::control::rtp::capabilities()),
@@ -7164,7 +7079,7 @@ mod replacement_tests {
                     room,
                     address,
                     conn,
-                    Some(lease),
+                    lease,
                     SignalingProtocol::State,
                     wall_now,
                 )
@@ -7188,7 +7103,7 @@ mod replacement_tests {
             room,
             address,
             subscriber_connection,
-            None,
+            AuthorizationLease::fixture(ProjectRoomKey::fixture(room).into(), subscriber),
             SignalingProtocol::State,
             wall_now,
         )
@@ -7208,15 +7123,20 @@ mod replacement_tests {
         let (right, right_events, right_task) = start(right);
         let left_view = left.read().await.unwrap();
         let right_view = right.read().await.unwrap();
-        let [(endpoint, low)] = left_view.as_ref() else {
-            panic!("one live left claim");
-        };
         let [(same_endpoint, high)] = right_view.as_ref() else {
             panic!("one live right claim");
         };
-        assert_eq!(endpoint, same_endpoint);
+        assert_eq!(left_view.len(), 2);
+        let publisher_index = left_view
+            .iter()
+            .position(|(key, _)| key == same_endpoint)
+            .unwrap();
+        let (endpoint, low) = &left_view[publisher_index];
         assert!(low.claim < high.claim);
         let endpoint = *endpoint;
+        let receiver = left_view[1 - publisher_index].clone();
+        assert_eq!(receiver.0.participant, subscriber);
+        assert!(receiver.1.publications.is_empty());
         let publish = |events: &mailbox::Sender<EndpointReport>, connection: ConnectionId| {
             let publication = connection.fixture_publication_at(
                 crate::entity::TrackKind::Data,
@@ -7284,12 +7204,13 @@ mod replacement_tests {
 
         let left_view = left.read().await.unwrap();
         let right_view = right.read().await.unwrap();
-        for (snapshot, publication) in [
-            (&left_view, low_publication),
-            (&right_view, high_publication),
+        assert_eq!(left_view.len(), 2);
+        assert_eq!(left_view[1 - publisher_index], receiver);
+        assert_eq!(right_view.len(), 1);
+        for ((published_endpoint, fact), publication) in [
+            (&left_view[publisher_index], low_publication),
+            (&right_view[0], high_publication),
         ] {
-            assert_eq!(snapshot.len(), 1);
-            let (published_endpoint, fact) = &snapshot[0];
             assert_eq!(*published_endpoint, endpoint);
             assert!(matches!(fact.publications.as_ref(), [descriptor]
                 if descriptor.descriptor.publication_id == publication.as_str() && descriptor.descriptor.track_id == "feed"));
@@ -7300,7 +7221,7 @@ mod replacement_tests {
                     from_left,
                     one,
                     two,
-                    (endpoint, Some(left_view[0].1.clone())),
+                    (endpoint, Some(left_view[publisher_index].1.clone())),
                     fresh_until
                 )
                 .await,
@@ -7314,7 +7235,10 @@ mod replacement_tests {
         left.snapshot(from_right, one, right_view.clone(), fresh_until)
             .await
             .unwrap();
-        assert!(left.read().await.unwrap().is_empty());
+        assert_eq!(
+            left.read().await.unwrap().as_ref(),
+            std::slice::from_ref(&receiver)
+        );
         let mut withdrawn = false;
         for change in receiver_effects.changes() {
             match change {
@@ -7357,7 +7281,10 @@ mod replacement_tests {
             .await
             .unwrap();
         publish(&left_events, connection_id(1));
-        assert!(left.read().await.unwrap().is_empty());
+        assert_eq!(
+            left.read().await.unwrap().as_ref(),
+            std::slice::from_ref(&receiver)
+        );
         assert!(
             left_commands.try_recv().is_err(),
             "late publication cannot recreate a defeated transport's state"
@@ -7390,7 +7317,7 @@ mod replacement_tests {
                 room_id,
                 old_transport,
                 old_id,
-                Some(old_lease),
+                old_lease,
                 SignalingProtocol::State,
                 UNIX_EPOCH,
             )
@@ -7411,7 +7338,7 @@ mod replacement_tests {
                 room_id,
                 current_transport,
                 current_id,
-                Some(current_lease),
+                current_lease,
                 SignalingProtocol::State,
                 UNIX_EPOCH,
             )
@@ -7465,7 +7392,7 @@ mod replacement_tests {
                     room_id,
                     transport,
                     connection_id(sequence),
-                    Some(lease),
+                    lease,
                     SignalingProtocol::State,
                     UNIX_EPOCH,
                 )
@@ -7486,7 +7413,7 @@ mod replacement_tests {
             .get_participant(&participant_id)
             .unwrap();
         assert_eq!(current.connection_id, connection_id(100));
-        let current_lease = current.authorization.clone().unwrap();
+        let current_lease = current.authorization.clone();
         assert_eq!(current_lease.native_expiry(), Ok(i64::MAX));
         assert_eq!(actor.authorization_expiries.len(), 1);
 
@@ -7501,7 +7428,7 @@ mod replacement_tests {
                         participant_id: participant,
 
                         connection_id: connection_id(101),
-                        authorization: Some(current_lease.clone()),
+                        authorization: current_lease.clone(),
                         selection: super::super::sdp::Selection::Native,
                         profile: SignalingProtocol::State,
                         rtp_capabilities: Some(crate::control::rtp::capabilities()),
@@ -7535,7 +7462,7 @@ mod replacement_tests {
                     participant_id,
 
                     connection_id: connection_id(101),
-                    authorization: Some(unrepresentable.clone()),
+                    authorization: unrepresentable.clone(),
                     selection: super::super::sdp::Selection::Native,
                     profile: SignalingProtocol::State,
                     rtp_capabilities: Some(crate::control::rtp::capabilities()),
@@ -7554,7 +7481,7 @@ mod replacement_tests {
                 room_id,
                 transport,
                 connection_id(101),
-                Some(unrepresentable),
+                unrepresentable,
                 SignalingProtocol::State,
                 UNIX_EPOCH,
             ),
@@ -7567,7 +7494,7 @@ mod replacement_tests {
             .get_participant(&participant_id)
             .unwrap();
         assert_eq!(current.connection_id, connection_id(100));
-        assert_eq!(current.authorization, Some(current_lease));
+        assert_eq!(current.authorization, current_lease);
         assert_eq!(actor.authorization_expiries.len(), 1);
     }
 
@@ -7599,7 +7526,10 @@ mod replacement_tests {
             participant: participant_id,
 
             claim: ownership::ClaimRank::root(connection_id),
-            authorization: None,
+            authorization: AuthorizationLease::fixture(
+                ProjectRoomKey::fixture(room_id).into(),
+                participant_id,
+            ),
             profile: SignalingProtocol::State,
             transport,
             scope: ProjectRoomKey::fixture(room_id).into(),
@@ -8338,14 +8268,14 @@ mod replacement_tests {
                 room_id: Some(room.room),
                 participant_id: participant,
                 connection_id: proposed,
-                authorization: Some(authorization_lease(
+                authorization: authorization_lease(
                     expiry,
                     wall_now,
                     now,
                     room.room.as_str(),
                     room.room,
                     participant,
-                )),
+                ),
                 selection: super::super::sdp::Selection::Native,
                 profile: SignalingProtocol::State,
                 rtp_capabilities: Some(crate::control::rtp::capabilities()),
