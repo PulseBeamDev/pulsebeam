@@ -206,7 +206,7 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
         let address = address(1);
         let mut cx = Context::from_waker(Waker::noop());
         let old_frame = b"\0\x03abc";
-        let (permit, _owners) = crate::fabric::WritePermit::fixture();
+        let (permit, _, _owners) = crate::fabric::WritePermit::fixture();
         for cut in 0..=old_frame.len() {
             for ending in [Ending::Resume, Ending::Close, Ending::Revoke, Ending::Fail] {
                 if cut == old_frame.len() && matches!(ending, Ending::Revoke | Ending::Fail) {

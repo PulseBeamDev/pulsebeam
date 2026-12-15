@@ -1,5 +1,5 @@
 use arrayvec::ArrayVec;
-use pulsebeam_runtime::net;
+use pulsebeam_runtime::{net, sync::oneshot};
 use std::{collections::VecDeque, net::SocketAddr};
 
 #[derive(Default)]
@@ -14,12 +14,10 @@ pub(crate) struct Handoff {
     pub id: u64,
 }
 
-pub(crate) struct Submission {
-    pub accepted: usize,
-    pub handoffs: ArrayVec<(Handoff, bool), { net::BATCH_SIZE }>,
+struct MediaWrite {
+    permit: crate::fabric::WritePermit,
+    done: oneshot::Sender<bool>,
 }
-
-type MediaWrite = (Handoff, crate::fabric::WritePermit);
 
 struct OwnedPacket {
     dst: SocketAddr,
@@ -29,15 +27,21 @@ struct OwnedPacket {
 
 impl UdpWork {
     pub fn push_back(&mut self, dst: SocketAddr, contents: Vec<u8>) -> bool {
-        self.push_with_handoff(dst, contents, None)
+        self.push(dst, contents, None)
     }
 
-    pub(crate) fn push_with_handoff(
+    pub(super) fn push_media(
         &mut self,
         dst: SocketAddr,
         contents: Vec<u8>,
-        handoff: Option<MediaWrite>,
-    ) -> bool {
+        permit: crate::fabric::WritePermit,
+    ) -> Option<oneshot::Receiver<bool>> {
+        let (done, receipt) = oneshot::channel();
+        self.push(dst, contents, Some(MediaWrite { permit, done }))
+            .then_some(receipt)
+    }
+
+    fn push(&mut self, dst: SocketAddr, contents: Vec<u8>, handoff: Option<MediaWrite>) -> bool {
         if self.is_full()
             || contents.is_empty()
             || contents.len() > usize::from(pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES)
@@ -109,12 +113,8 @@ impl UdpBatch {
         work.is_empty()
     }
 
-    pub(crate) fn flush_checked(
-        &mut self,
-        socket: &mut pulsebeam_udp::UdpSocket,
-        authorized: impl FnMut(Handoff) -> bool,
-    ) -> Submission {
-        self.submit(authorized, |packets| {
+    pub(crate) fn flush_checked(&mut self, socket: &mut pulsebeam_udp::UdpSocket) -> usize {
+        self.submit(|packets| {
             let report = socket.try_send_batch(packets);
             if report.accepted < packets.len() {
                 tracing::trace!(
@@ -130,15 +130,14 @@ impl UdpBatch {
 
     pub(crate) fn submit(
         &mut self,
-        mut authorized: impl FnMut(Handoff) -> bool,
         send: impl FnOnce(&[pulsebeam_udp::SendDatagram<'_>]) -> usize,
-    ) -> Submission {
+    ) -> usize {
         let mut packets = ArrayVec::<pulsebeam_udp::SendDatagram<'_>, { net::BATCH_SIZE }>::new();
         let mut offered = [None; net::BATCH_SIZE];
         for ((entry, handoff), included) in self.packets.iter().zip(&mut offered) {
             if handoff
                 .as_ref()
-                .is_none_or(|(ticket, permit)| permit.is_live() && authorized(*ticket))
+                .is_none_or(|write| !write.done.is_closed() && write.permit.is_live())
             {
                 *included = Some(packets.len());
                 packets.push(entry.datagram());
@@ -150,14 +149,10 @@ impl UdpBatch {
             send(&packets).min(packets.len())
         };
         drop(packets);
-        let mut submission = Submission {
-            accepted,
-            handoffs: ArrayVec::new(),
-        };
         for ((_entry, handoff), index) in self.packets.drain(..).zip(offered) {
             let committed = index.is_some_and(|i| i < accepted);
-            if let Some((handoff, _)) = handoff {
-                submission.handoffs.push((handoff, committed));
+            if let Some(write) = handoff {
+                let _ = write.done.send(committed);
                 #[cfg(feature = "sim")]
                 if committed {
                     crate::sim_metrics::record_fabric_udp_submission(
@@ -166,7 +161,7 @@ impl UdpBatch {
                 }
             }
         }
-        submission
+        accepted
     }
 }
 
@@ -177,51 +172,41 @@ mod tests {
 
     #[test]
     fn revocation_and_a_short_udp_prefix_resolve_exact_handoffs() {
-        let participant = slotmap::SlotMap::with_key().insert(());
-        let scope = pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::MIN);
-        let ticket = |id| Handoff {
-            participant,
-            scope,
-            id,
-        };
         let addr = create_test_addr();
         let mut queue = UdpWork::default();
-        let (revoked, _old) = crate::fabric::WritePermit::fixture();
-        let (current, _new) = crate::fabric::WritePermit::fixture();
-        for id in 1..=3 {
-            assert!(queue.push_with_handoff(
-                addr,
-                vec![u8::try_from(id).unwrap(); 400],
-                Some((
-                    ticket(id),
-                    if id == 1 {
-                        revoked.clone()
-                    } else {
-                        current.clone()
-                    }
-                ))
-            ));
-        }
+        let (revoked, _, _old) = crate::fabric::WritePermit::fixture();
+        let (stopped, controller, _endpoint) = crate::fabric::WritePermit::fixture();
+        let mut stopped_receipt = queue.push_media(addr, vec![9; 400], stopped).unwrap();
+        let (current, _, _new) = crate::fabric::WritePermit::fixture();
+        let mut first = queue
+            .push_media(addr, vec![1; 400], revoked.clone())
+            .unwrap();
+        let mut second = queue
+            .push_media(addr, vec![2; 400], current.clone())
+            .unwrap();
+        let cancelled = queue
+            .push_media(addr, vec![0; 400], current.clone())
+            .unwrap();
+        let mut third = queue.push_media(addr, vec![3; 400], current).unwrap();
         assert!(queue.push_back(addr, vec![4; 400]));
         assert!(queue.push_back(addr, vec![5; 400]));
         let mut batch = UdpBatch::new(4);
         assert!(batch.fill(&mut queue));
         revoked.authority.revoke();
-        let result = batch.submit(
-            |_| true,
-            |offered| {
-                assert_eq!(offered.len(), 3);
-                assert_eq!(offered[0].payload, [2; 400]);
-                assert_eq!(offered[1].payload, [3; 400]);
-                assert_eq!(offered[2].gso_segment_size.unwrap().get(), 400);
-                1
-            },
-        );
-        assert_eq!(result.accepted, 1);
-        assert_eq!(
-            result.handoffs.as_slice(),
-            &[(ticket(1), false), (ticket(2), true), (ticket(3), false)]
-        );
+        controller.stop_execution();
+        drop(cancelled);
+        let accepted = batch.submit(|offered| {
+            assert_eq!(offered.len(), 3);
+            assert_eq!(offered[0].payload, [2; 400]);
+            assert_eq!(offered[1].payload, [3; 400]);
+            assert_eq!(offered[2].gso_segment_size.unwrap().get(), 400);
+            1
+        });
+        assert_eq!(accepted, 1);
+        assert_eq!(stopped_receipt.try_recv(), Ok(false));
+        assert_eq!(first.try_recv(), Ok(false));
+        assert_eq!(second.try_recv(), Ok(true));
+        assert_eq!(third.try_recv(), Ok(false));
         assert!(batch.is_empty());
     }
 

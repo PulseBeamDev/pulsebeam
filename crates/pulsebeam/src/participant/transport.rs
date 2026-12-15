@@ -118,6 +118,7 @@ pub(crate) struct RtcDriver {
     encodings: HashMap<Ssrc, Encoding>,
     input_observation: Option<InputObservation>,
     pub(super) udp_packets: UdpWork,
+    udp_receipt: Option<(u64, pulsebeam_runtime::sync::oneshot::Receiver<bool>)>,
     scoped_media: Option<ScopedMedia>,
     tcp_flows: HashMap<(SocketAddr, SocketAddr), TcpFlow>,
     pending_ingress: Inbox,
@@ -147,6 +148,7 @@ impl RtcDriver {
                 encodings: HashMap::new(),
                 input_observation: None,
                 udp_packets: UdpWork::default(),
+                udp_receipt: None,
                 scoped_media: None,
                 tcp_flows: HashMap::new(),
                 pending_ingress,
@@ -253,11 +255,13 @@ impl RtcDriver {
         };
         match scoped.transmit.target {
             TransmitTarget::Udp { remote, .. } => {
-                if !self.udp_packets.push_with_handoff(
-                    remote,
-                    scoped.transmit.payload.into(),
-                    Some((handoff, permit)),
-                ) {
+                debug_assert!(self.udp_receipt.is_none());
+                if let Some(receipt) =
+                    self.udp_packets
+                        .push_media(remote, scoped.transmit.payload.into(), permit)
+                {
+                    self.udp_receipt = Some((handoff.id, receipt));
+                } else {
                     self.resolve_handoff(handoff.id, false);
                 }
             }
@@ -332,6 +336,21 @@ impl RtcDriver {
     #[cfg(all(test, feature = "transport-conformance"))]
     pub(super) fn connection_stats(&self) -> pulsebeam_rtc::ConnectionStats {
         self.rtc.stats().connection
+    }
+
+    pub(super) fn poll_udp_receipt(&mut self, wake: &std::task::Waker) -> bool {
+        use std::{future::Future, pin::Pin, task::Context};
+        let Some((id, receipt)) = self.udp_receipt.as_mut() else {
+            return true;
+        };
+        let id = *id;
+        let std::task::Poll::Ready(result) = Pin::new(receipt).poll(&mut Context::from_waker(wake))
+        else {
+            return false;
+        };
+        self.udp_receipt = None;
+        self.resolve_handoff(id, result.unwrap_or(false));
+        true
     }
 
     pub(super) fn handoff_pending(&self, id: u64) -> bool {
@@ -566,7 +585,9 @@ impl RtcDriver {
     }
 
     pub(crate) fn discard_rtp(&mut self, mid: Mid) -> bool {
-        self.rtc.discard_pending_rtp(mid.as_str()).is_ok()
+        let discarded = self.rtc.discard_pending_rtp(mid.as_str()).is_ok();
+        self.cancel_stale_handoff();
+        discarded
     }
 
     pub(crate) fn close_native_data(&mut self, cid: ChannelId) {
@@ -747,8 +768,7 @@ impl RtcDriver {
 
     pub(super) fn retire_fabric_rtp_scope(&mut self, scope: pulsebeam_rtc::MediaScope) {
         if self.rtc.retire_rtp_scope(scope).is_ok() {
-            self.scoped_media
-                .take_if(|media| !self.rtc.handoff_pending(media.id));
+            self.cancel_stale_handoff();
             self.rtc_needs_drain = true;
         }
     }
@@ -757,10 +777,16 @@ impl RtcDriver {
         if self.rtc.discard_pending_rtp_scope(scope).is_err() {
             return false;
         }
-        self.scoped_media
-            .take_if(|media| !self.rtc.handoff_pending(media.id));
+        self.cancel_stale_handoff();
         self.rtc_needs_drain = true;
         true
+    }
+
+    fn cancel_stale_handoff(&mut self) {
+        self.scoped_media
+            .take_if(|media| !self.rtc.handoff_pending(media.id));
+        self.udp_receipt
+            .take_if(|(id, _)| !self.rtc.handoff_pending(*id));
     }
 
     pub(super) fn queue_fabric_rtp(
@@ -992,6 +1018,7 @@ impl RtcDriver {
     pub(crate) fn disconnect(&mut self) {
         self.pending_ingress.close();
         self.input_observation = None;
+        self.udp_receipt = None;
         self.udp_packets.discard();
         self.tcp_flows.clear();
         self.rtc.abort();

@@ -45,9 +45,24 @@ fn grant(source: &Source, sink: &Sink) -> Grant {
 }
 
 impl WritePermit {
-    pub(crate) fn fixture() -> (Self, impl Sized) {
+    pub(crate) fn fixture() -> (
+        Self,
+        crate::control::native::handoff::ControllerHandoff,
+        impl Sized,
+    ) {
         let (control, actor, mut driver) = Control::fixture(publication());
-        let (sink, subscriber) = control.subscriber(ConnectionId::new(), None).unwrap();
+        let connection = ConnectionId::new();
+        let (tx, _rx) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
+        let (controller, endpoint) = crate::control::native::handoff::pair(connection, tx);
+        let (sink, subscriber) = control
+            .subscriber(
+                connection,
+                Some(EndpointOwner {
+                    wake: Waker::noop().clone(),
+                    execution: Some(endpoint.execution_guard()),
+                }),
+            )
+            .unwrap();
         let publisher = actor.publisher(h264(), None, None).unwrap();
         let source = publisher.source();
         let authority = control
@@ -61,7 +76,11 @@ impl WritePermit {
             parent: None,
             expires: None,
         };
-        (permit, (control, actor, driver, publisher, subscriber))
+        (
+            permit,
+            controller,
+            (control, actor, driver, publisher, subscriber, endpoint, _rx),
+        )
     }
 }
 

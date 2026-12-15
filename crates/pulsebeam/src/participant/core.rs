@@ -536,6 +536,10 @@ impl Connection {
         self.authorization_expiry
     }
 
+    pub(crate) fn poll_udp_receipt(&mut self) -> bool {
+        self.transport.poll_udp_receipt(&self.wake)
+    }
+
     pub(crate) fn udp_work(&mut self) -> &mut UdpWork {
         &mut self.transport.udp_packets
     }
@@ -1012,9 +1016,16 @@ impl Connection {
         }
         if self.direct_rtp.is_none() {
             let wake = self.wake.clone();
-            let Some((sink, subscriber)) =
-                control.subscriber(self.connection_id, Some(wake.clone()))
-            else {
+            let Some((sink, subscriber)) = control.subscriber(
+                self.connection_id,
+                Some(crate::fabric::EndpointOwner {
+                    wake: wake.clone(),
+                    execution: self
+                        .native_handoff
+                        .as_ref()
+                        .map(EndpointHandoff::execution_guard),
+                }),
+            ) else {
                 return false;
             };
             self.direct_rtp = Some(super::direct_rtp::Inbox::new(sink, subscriber, wake));

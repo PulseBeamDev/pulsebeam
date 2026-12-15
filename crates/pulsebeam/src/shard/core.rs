@@ -457,22 +457,7 @@ impl ShardExecution {
     }
 
     fn flush_udp(&mut self, socket: &mut pulsebeam_udp::UdpSocket) -> bool {
-        let registry = &mut self.registry;
-        let submission = self.udp_send_batch.flush_checked(socket, |handoff| {
-            Self::authorize_media_handoff(registry, handoff)
-        });
-        self.resolve_media_submissions(submission.handoffs);
-        submission.accepted != 0
-    }
-
-    fn resolve_media_submissions(&mut self, handoffs: impl IntoIterator<Item = (Handoff, bool)>) {
-        for (handoff, accepted) in handoffs {
-            if let Some(participant) = self.registry.resolve_mut(handoff.participant)
-                && participant.resolve_handoff(handoff.id, accepted)
-            {
-                self.registry.wake_rtc(handoff.participant);
-            }
-        }
+        self.udp_send_batch.flush_checked(socket) != 0
     }
 
     fn authorize_media_handoff(registry: &mut ParticipantRegistry, handoff: Handoff) -> bool {
@@ -1666,7 +1651,7 @@ impl ShardExecution {
             self.pipeline
                 .push_shard_event(ShardEvent::DirectRtpMatchSettled(report));
         }
-        if self.writes.frame_pending(participant.connection_id) {
+        if self.writes.frame_pending(participant.connection_id) || !participant.poll_udp_receipt() {
             return;
         }
         let who = crate::shard::events::ParticipantBinding {

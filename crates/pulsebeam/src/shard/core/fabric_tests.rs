@@ -498,17 +498,17 @@ impl DirectRtpFixture {
     pub(crate) fn submit_udp(&mut self, handoff: Handoff, mut accept: impl FnMut(&[u8])) {
         self.stage_udp(handoff);
         let execution = &mut self.execution;
-        let submission = execution.udp_send_batch.submit(
-            |pending| ShardExecution::authorize_media_handoff(&mut execution.registry, pending),
-            |offered| {
-                for packet in offered {
-                    accept(packet.payload);
-                }
-                offered.len()
-            },
-        );
-        assert_eq!(submission.handoffs.as_slice(), &[(handoff, true)]);
-        execution.resolve_media_submissions(submission.handoffs);
+        let accepted = execution.udp_send_batch.submit(|offered| {
+            for packet in offered {
+                accept(packet.payload);
+            }
+            offered.len()
+        });
+        assert_ne!(accepted, 0);
+        let owner = execution.registry.resolve_mut(self.receiver).unwrap();
+        assert!(owner.handoff_pending(handoff.id));
+        assert!(owner.poll_udp_receipt());
+        assert!(!owner.handoff_pending(handoff.id));
     }
 
     pub(crate) fn assert_udp_refused(&mut self, handoff: Handoff) {
@@ -518,12 +518,13 @@ impl DirectRtpFixture {
             owner.handoff_pending(handoff.id),
             "the carrier has not observed the revoke yet"
         );
-        let submission = execution.udp_send_batch.submit(
-            |pending| ShardExecution::authorize_media_handoff(&mut execution.registry, pending),
-            |_| panic!("revoked media must not reach socket submission"),
-        );
-        assert_eq!(submission.handoffs.as_slice(), &[(handoff, false)]);
-        execution.resolve_media_submissions(submission.handoffs);
+        assert!(!owner.poll_udp_receipt());
+        let accepted = execution
+            .udp_send_batch
+            .submit(|_| panic!("revoked media must not reach socket submission"));
+        assert_eq!(accepted, 0);
+        assert!(owner.poll_udp_receipt());
+        assert!(!owner.handoff_pending(handoff.id));
     }
 
     pub(crate) fn revoke_before_udp_submission(&mut self, handoff: Handoff) {
@@ -976,7 +977,9 @@ impl FabricRtpFixture {
     #[cfg(feature = "transport-conformance")]
     pub(crate) fn flush_receiver_udp(&mut self, socket: &mut pulsebeam_udp::UdpSocket) -> bool {
         self.queue_receiver_datagrams();
-        self.execution.flush_udp(socket)
+        let accepted = self.execution.flush_udp(socket);
+        assert!(self.receiver().poll_udp_receipt());
+        accepted
     }
 
     pub(crate) fn submit_receiver(
@@ -984,12 +987,8 @@ impl FabricRtpFixture {
         send: impl FnOnce(&[pulsebeam_udp::SendDatagram<'_>]) -> usize,
     ) {
         self.queue_receiver_datagrams();
-        let execution = &mut self.execution;
-        let submission = execution.udp_send_batch.submit(
-            |handoff| ShardExecution::authorize_media_handoff(&mut execution.registry, handoff),
-            send,
-        );
-        execution.resolve_media_submissions(submission.handoffs);
+        self.execution.udp_send_batch.submit(send);
+        assert!(self.receiver().poll_udp_receipt());
     }
 }
 

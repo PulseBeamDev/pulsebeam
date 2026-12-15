@@ -32,6 +32,7 @@ use pulsebeam_runtime::{
 };
 
 use crate::{
+    control::native::handoff::ExecutionGuard,
     entity::{ConnectionId, PublicationKey},
     link::wan_host::WanTx,
     route::fabric::{
@@ -236,13 +237,13 @@ impl Control {
     pub(crate) fn subscriber(
         &self,
         connection: ConnectionId,
-        install_wake: Option<Waker>,
+        endpoint: Option<EndpointOwner>,
     ) -> Option<(Sink, Subscriber)> {
         let (out, inbox) = pulsebeam_queue::bounded(SINK_RING);
         let sink = Sink {
             key: self.fabric.allocate()?,
             connection,
-            install_wake,
+            endpoint,
             gate: Arc::new(Gate::new(self.fabric.clone())),
             out,
         };
@@ -277,7 +278,7 @@ impl Control {
             grant,
             state: AtomicU8::new(InstallState::Pending as u8),
             viewer: ArcSwapOption::empty(),
-            install_wake: sink.install_wake.clone(),
+            endpoint: sink.endpoint.clone(),
             lifecycle: Arc::downgrade(&lifecycle),
         }));
         lifecycle
@@ -910,7 +911,7 @@ impl Packet {
 pub(crate) struct Sink {
     key: NonZeroU64,
     connection: ConnectionId,
-    install_wake: Option<Waker>,
+    endpoint: Option<EndpointOwner>,
     gate: Arc<Gate>,
     out: Sender<Delivery>,
 }
@@ -967,8 +968,14 @@ struct Authority {
     grant: Grant,
     state: AtomicU8,
     viewer: ArcSwapOption<Viewer>,
-    install_wake: Option<Waker>,
+    endpoint: Option<EndpointOwner>,
     lifecycle: Weak<LifecycleSender>,
+}
+
+#[derive(Clone)]
+pub(crate) struct EndpointOwner {
+    pub wake: Waker,
+    pub execution: Option<ExecutionGuard>,
 }
 
 #[derive(Clone, Debug)]
@@ -982,6 +989,13 @@ pub(crate) struct WritePermit {
 impl WritePermit {
     pub(crate) fn is_live(&self) -> bool {
         self.authority.is_live()
+            && !self
+                .authority
+                .0
+                .endpoint
+                .as_ref()
+                .and_then(|endpoint| endpoint.execution.as_ref())
+                .is_some_and(ExecutionGuard::stopped)
             && self.grants_current()
             && self
                 .parent
@@ -1105,9 +1119,9 @@ impl Match {
             .state
             .swap(InstallState::Revoked as u8, Ordering::AcqRel);
         if previous == InstallState::Pending as u8
-            && let Some(wake) = &self.0.install_wake
+            && let Some(endpoint) = &self.0.endpoint
         {
-            wake.wake_by_ref();
+            endpoint.wake.wake_by_ref();
         }
         if previous == InstallState::Installed as u8
             && let Some(lifecycle) = self.0.lifecycle.upgrade()
@@ -1134,8 +1148,8 @@ impl Match {
         {
             return false;
         }
-        if let Some(wake) = &self.0.install_wake {
-            wake.wake_by_ref();
+        if let Some(endpoint) = &self.0.endpoint {
+            endpoint.wake.wake_by_ref();
         }
         true
     }

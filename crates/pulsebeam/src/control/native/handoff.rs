@@ -40,7 +40,7 @@ pub(crate) enum Fact {
     Resource(ResourceObservation),
 }
 
-// One control-rate wake/failure/cutoff word, never touched by media or topic forwarding.
+// Control owns the wake and cutoff bits. Socket writers only observe the terminal bits.
 #[expect(
     clippy::disallowed_types,
     reason = "Independent per-connection native control readiness state, not packet state or a multi-atomic snapshot"
@@ -53,11 +53,24 @@ struct Readiness {
 
 #[expect(
     clippy::disallowed_types,
-    reason = "Two lifetime owners of one connection-local control wake word; cloned only at connection construction, never per message or packet"
+    reason = "Connection-local wake word shared at endpoint and sink installation, never cloned per packet"
 )]
 type Signal = std::sync::Arc<Readiness>;
 
+#[derive(Clone)]
+pub(crate) struct ExecutionGuard(Signal);
+
+impl ExecutionGuard {
+    pub(crate) fn stopped(&self) -> bool {
+        self.0.execution_stopped()
+    }
+}
+
 impl Readiness {
+    fn execution_stopped(&self) -> bool {
+        self.state.load(Ordering::Acquire) & (FAILED | EXECUTION_STOPPED) != 0
+    }
+
     fn notify(&self) -> bool {
         let previous = self.state.fetch_or(READY, Ordering::AcqRel);
         if previous & FAILED != 0 {
@@ -188,7 +201,7 @@ impl ControllerHandoff {
     }
 
     pub(crate) fn command(&self, command: ExecutionCommand) -> Result<(), ExecutionCommand> {
-        if self.signal.state.load(Ordering::Acquire) & (FAILED | EXECUTION_STOPPED) != 0 {
+        if self.signal.execution_stopped() {
             return Err(command);
         }
         self.commands
@@ -250,8 +263,12 @@ impl EndpointHandoff {
             .fetch_and(!ENDPOINT_READY, Ordering::AcqRel);
     }
 
+    pub(crate) fn execution_guard(&self) -> ExecutionGuard {
+        ExecutionGuard(self.signal.clone())
+    }
+
     pub(crate) fn execution_stopped(&self) -> bool {
-        self.signal.state.load(Ordering::Acquire) & (FAILED | EXECUTION_STOPPED) != 0
+        self.signal.execution_stopped()
     }
 
     pub(crate) fn commands_pending(&mut self) -> bool {
