@@ -491,14 +491,8 @@ impl DirectRtpFixture {
         assert!(self.authorizes(handoff));
         let execution = &mut self.execution;
         execution.dispatch_staged_media(self.receiver);
-        let mut egress = ShardNetworkEgress {
-            udp: &mut execution.udp_send_batch,
-        };
-        execution
-            .registry
-            .resolve_mut(self.receiver)
-            .unwrap()
-            .drain_network(&mut egress);
+        let receiver = execution.registry.resolve_mut(self.receiver).unwrap();
+        assert!(execution.udp_send_batch.fill(receiver.udp_work()));
     }
 
     pub(crate) fn submit_udp(&mut self, handoff: Handoff, mut accept: impl FnMut(&[u8])) {
@@ -975,12 +969,8 @@ impl FabricRtpFixture {
     pub(crate) fn queue_receiver_datagrams(&mut self) {
         let execution = &mut self.execution;
         execution.dispatch_staged_media(self.receiver);
-        let mut egress = ShardNetworkEgress {
-            udp: &mut execution.udp_send_batch,
-        };
         let receiver = execution.registry.resolve_mut(self.receiver).unwrap();
-        receiver.drain_network(&mut egress);
-        assert!(!receiver.network_pending());
+        assert!(execution.udp_send_batch.fill(receiver.udp_work()));
     }
 
     #[cfg(feature = "transport-conformance")]

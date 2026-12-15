@@ -15,34 +15,8 @@ use str0m::{
 use super::*;
 use crate::participant::transport::IngressResult;
 use crate::{
-    participant::{
-        batcher::{AppendStatus, OwnedPacketQueue},
-        event::test_utils::MockParticipantSink,
-    },
-    rtp::fabric_ingress::ExtensionForm,
+    participant::event::test_utils::MockParticipantSink, rtp::fabric_ingress::ExtensionForm,
 };
-
-struct PeerEgress<'a> {
-    peer: &'a mut str0m::Rtc,
-    local: SocketAddr,
-    now: std::time::Instant,
-}
-
-impl NetworkEgress for PeerEgress<'_> {
-    fn append_udp(&mut self, packets: &mut OwnedPacketQueue) -> AppendStatus {
-        while let Some((remote, bytes)) = packets.pop_packet() {
-            let received = Receive::new(Protocol::Udp, self.local, remote, &bytes).unwrap();
-            self.peer
-                .handle_input(str0m::Input::Receive(self.now, received))
-                .unwrap();
-        }
-        AppendStatus::Drained
-    }
-
-    fn flush(&mut self) -> bool {
-        true
-    }
-}
 
 struct RtpLoss {
     primary: u32,
@@ -270,11 +244,13 @@ impl Pair {
                         connection.handle_event(now, *event, sink);
                     }
                     TransportPollOutput::Transmit => {
-                        connection.drain_network(&mut PeerEgress {
-                            peer: &mut self.peer,
-                            local: self.local,
-                            now: now.into(),
-                        });
+                        while let Some((remote, bytes)) = connection.udp_work().pop_packet() {
+                            let received =
+                                Receive::new(Protocol::Udp, self.local, remote, &bytes).unwrap();
+                            self.peer
+                                .handle_input(str0m::Input::Receive(now.into(), received))
+                                .unwrap();
+                        }
                     }
                     TransportPollOutput::Timeout(_) => break,
                     TransportPollOutput::Pending => {}
@@ -1168,7 +1144,7 @@ fn authenticated_opus_observes_the_source_clock_and_fences_retired_media() {
         false,
     );
     let mut sink = MockParticipantSink::new();
-    let mut connection = Connection::new(config, 8, std::task::Waker::noop().clone()).0;
+    let mut connection = Connection::new(config, std::task::Waker::noop().clone()).0;
     pair.connect(&mut connection);
     assert!(
         connection
@@ -2347,7 +2323,13 @@ impl NativePublisherUdp {
                 };
                 match output {
                     TransportPollOutput::Event(event) => publisher.handle_event(now, *event, sink),
-                    TransportPollOutput::Transmit => publisher.drain_network(self),
+                    TransportPollOutput::Transmit => {
+                        while let Some((destination, bytes)) = publisher.udp_work().pop_packet() {
+                            assert_eq!(destination, self.remote.local_addr());
+                            send_capped_fixture_udp(&mut self.local, destination, &bytes);
+                            self.feedback_sent += 1;
+                        }
+                    }
                     TransportPollOutput::Timeout(_) => break,
                     TransportPollOutput::Pending => {}
                     TransportPollOutput::Closed(reason) => {
@@ -2368,22 +2350,6 @@ impl NativePublisherUdp {
             self.native.deliver(bytes);
         })
         .await;
-    }
-}
-
-#[cfg(feature = "transport-conformance")]
-impl NetworkEgress for NativePublisherUdp {
-    fn append_udp(&mut self, packets: &mut OwnedPacketQueue) -> AppendStatus {
-        while let Some((destination, bytes)) = packets.pop_packet() {
-            assert_eq!(destination, self.remote.local_addr());
-            send_capped_fixture_udp(&mut self.local, destination, &bytes);
-            self.feedback_sent += 1;
-        }
-        AppendStatus::Drained
-    }
-
-    fn flush(&mut self) -> bool {
-        true
     }
 }
 

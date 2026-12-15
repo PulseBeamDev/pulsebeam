@@ -12,7 +12,7 @@ use crate::{
     keys::ParticipantHandle,
     participant::{
         ConnectionConfig,
-        batcher::{AppendStatus, GsoSendBatch, Handoff, NetworkEgress, OwnedPacketQueue},
+        batcher::{Handoff, UdpBatch},
     },
     shard::{
         events::EventPipeline,
@@ -26,32 +26,6 @@ use super::demux::Demuxer;
 use super::worker::{ShardCommand, ShardEvent, ShardFrame};
 
 const PARTICIPANT_CAPACITY_HINT: usize = 64;
-
-struct ShardNetworkEgress<'a> {
-    udp: &'a mut GsoSendBatch,
-}
-
-impl NetworkEgress for ShardNetworkEgress<'_> {
-    fn append_udp(&mut self, packets: &mut OwnedPacketQueue) -> AppendStatus {
-        if packets.is_empty() {
-            return AppendStatus::Drained;
-        }
-        if self.udp.is_full() {
-            return AppendStatus::Full;
-        }
-        let _ = self.udp.append_from(packets);
-        if packets.is_empty() {
-            AppendStatus::Drained
-        } else {
-            AppendStatus::Full
-        }
-    }
-
-    fn flush(&mut self) -> bool {
-        // The shard submits after releasing the current participant borrow.
-        false
-    }
-}
 
 pub(crate) struct ShardCore {
     execution: ShardExecution,
@@ -105,7 +79,7 @@ pub(crate) struct ShardExecution {
     writer_cutoffs: Vec<WriterCutoff>,
     pub(super) runtime: ShardRuntime,
     publisher_interests: Vec<ActivePublisherInterest>,
-    udp_send_batch: GsoSendBatch,
+    udp_send_batch: UdpBatch,
     pipeline: EventPipeline,
     wall: WallAnchor,
     global_clock: Option<crate::clock::reference::ShardClock>,
@@ -310,14 +284,14 @@ impl ShardExecution {
         let runtime = ShardRuntime::new(shard_id);
         Self {
             shard_id,
-            registry: ParticipantRegistry::new(shard_id, max_gso_segments),
+            registry: ParticipantRegistry::new(shard_id),
             socket: Demuxer::for_node(0, 0, shard_count),
             pending_replacements: std::collections::VecDeque::new(),
             writes: EndpointWrites::default(),
             writer_cutoffs: Vec::new(),
             runtime,
             publisher_interests: Vec::new(),
-            udp_send_batch: GsoSendBatch::default(),
+            udp_send_batch: UdpBatch::new(max_gso_segments),
             pipeline: EventPipeline::with_capacity(PARTICIPANT_CAPACITY_HINT),
             wall,
             global_clock: None,
@@ -349,17 +323,11 @@ impl ShardExecution {
         udp_socket: &mut pulsebeam_udp::UdpSocket,
     ) {
         self.dispatch_staged_media(key);
-        loop {
-            let Some(participant) = self.registry.resolve_mut(key) else {
-                return;
-            };
-            let mut egress = ShardNetworkEgress {
-                udp: &mut self.udp_send_batch,
-            };
-            participant.drain_network(&mut egress);
-            if !participant.network_pending() || !self.flush_udp(udp_socket) {
-                return;
+        while let Some(participant) = self.registry.resolve_mut(key) {
+            if self.udp_send_batch.fill(participant.udp_work()) {
+                break;
             }
+            self.flush_udp(udp_socket);
         }
     }
 

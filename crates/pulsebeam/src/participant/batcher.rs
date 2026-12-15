@@ -2,19 +2,9 @@ use arrayvec::ArrayVec;
 use pulsebeam_runtime::net;
 use std::{collections::VecDeque, net::SocketAddr};
 
-pub struct OwnedPacketQueue {
-    max_segments: usize,
+#[derive(Default)]
+pub(crate) struct UdpWork {
     packets: VecDeque<OwnedPacket>,
-}
-
-pub enum AppendStatus {
-    Drained,
-    Full,
-}
-
-pub trait NetworkEgress {
-    fn append_udp(&mut self, packets: &mut OwnedPacketQueue) -> AppendStatus;
-    fn flush(&mut self) -> bool;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,15 +25,7 @@ struct OwnedPacket {
     handoff: Option<Handoff>,
 }
 
-impl OwnedPacketQueue {
-    pub fn with_capacity(max_segments: usize) -> Self {
-        debug_assert_ne!(max_segments, 0);
-        Self {
-            max_segments,
-            packets: VecDeque::with_capacity(max_segments),
-        }
-    }
-
+impl UdpWork {
     pub fn push_back(&mut self, dst: SocketAddr, contents: Vec<u8>) -> bool {
         self.push_with_handoff(dst, contents, None)
     }
@@ -88,39 +70,41 @@ impl OwnedPacketQueue {
     }
 }
 
-#[derive(Default)]
-pub struct GsoSendBatch {
+pub(crate) struct UdpBatch {
+    max_segments: usize,
     packets: ArrayVec<(pulsebeam_udp::SendEntry, Option<Handoff>), { net::BATCH_SIZE }>,
 }
 
-impl GsoSendBatch {
-    pub fn is_full(&self) -> bool {
-        self.packets.is_full()
+impl UdpBatch {
+    pub(crate) fn new(max_segments: usize) -> Self {
+        Self {
+            max_segments,
+            packets: ArrayVec::new(),
+        }
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.packets.is_empty()
     }
 
-    pub fn append_from(&mut self, queue: &mut OwnedPacketQueue) -> bool {
-        if self.is_full() {
-            return false;
-        }
-        let Some(first) = queue.packets.pop_front() else {
-            return false;
-        };
-        let mut entry = pulsebeam_udp::SendEntry::new(first.dst, first.contents);
-        // Each revocable write needs its own authorization and completion.
-        if first.handoff.is_none() {
-            while let Some(next) = queue.packets.front()
-                && next.handoff.is_none()
-                && entry.try_append(next.dst, &next.contents, queue.max_segments)
-            {
-                queue.packets.pop_front();
+    pub(crate) fn fill(&mut self, work: &mut UdpWork) -> bool {
+        while !self.packets.is_full() {
+            let Some(first) = work.packets.pop_front() else {
+                return true;
+            };
+            let mut entry = pulsebeam_udp::SendEntry::new(first.dst, first.contents);
+            // Each revocable write needs its own authorization and completion.
+            if first.handoff.is_none() {
+                while let Some(next) = work.packets.front()
+                    && next.handoff.is_none()
+                    && entry.try_append(next.dst, &next.contents, self.max_segments)
+                {
+                    work.packets.pop_front();
+                }
             }
+            self.packets.push((entry, first.handoff));
         }
-        self.packets.push((entry, first.handoff));
-        true
+        work.is_empty()
     }
 
     pub(crate) fn flush_checked(
@@ -196,7 +180,7 @@ mod tests {
             id,
         };
         let addr = create_test_addr();
-        let mut queue = OwnedPacketQueue::with_capacity(4);
+        let mut queue = UdpWork::default();
         for id in 1..=3 {
             assert!(queue.push_with_handoff(
                 addr,
@@ -206,8 +190,8 @@ mod tests {
         }
         assert!(queue.push_back(addr, vec![4; 400]));
         assert!(queue.push_back(addr, vec![5; 400]));
-        let mut batch = GsoSendBatch::default();
-        while batch.append_from(&mut queue) {}
+        let mut batch = UdpBatch::new(4);
+        assert!(batch.fill(&mut queue));
         let result = batch.submit(
             |handoff| handoff.id != 1,
             |offered| {

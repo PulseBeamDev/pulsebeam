@@ -15,7 +15,7 @@ use pulsebeam_steer::ownership::{Change, Update, owns};
 use crate::bitrate::Bitrate;
 use crate::ice_tcp::{FlowRoute, TcpFlow, TcpFlowId, TcpPacket};
 use crate::media::{ChannelId, KeyframeRequest, KeyframeRequestKind, Mid, Rid, Ssrc};
-use crate::participant::batcher::{Handoff, NetworkEgress, OwnedPacketQueue};
+use crate::participant::batcher::{Handoff, UdpWork};
 
 pub(crate) const MAX_PENDING_INGRESS: usize = 256;
 const MAX_PENDING_TCP: usize = 8;
@@ -117,7 +117,7 @@ pub(crate) struct RtcDriver {
     lite_control: Option<pulsebeam_rtc::UdpRtpControlStream>,
     encodings: HashMap<Ssrc, Encoding>,
     input_observation: Option<InputObservation>,
-    udp_packets: OwnedPacketQueue,
+    pub(super) udp_packets: UdpWork,
     scoped_media: Option<ScopedMedia>,
     tcp_flows: HashMap<(SocketAddr, SocketAddr), TcpFlow>,
     pending_ingress: Inbox,
@@ -135,7 +135,6 @@ impl RtcDriver {
     pub(crate) fn new(
         wake: std::task::Waker,
         endpoint: super::EndpointRtc,
-        udp_gso_size: usize,
         now: Instant,
         #[cfg(feature = "sim")] sim_span: tracing::Span,
     ) -> (Self, Ingress) {
@@ -147,7 +146,7 @@ impl RtcDriver {
                 lite_control: endpoint.lite_control,
                 encodings: HashMap::new(),
                 input_observation: None,
-                udp_packets: OwnedPacketQueue::with_capacity(udp_gso_size),
+                udp_packets: UdpWork::default(),
                 scoped_media: None,
                 tcp_flows: HashMap::new(),
                 pending_ingress,
@@ -329,10 +328,6 @@ impl RtcDriver {
         result
     }
 
-    pub(super) fn network_pending(&self) -> bool {
-        !self.udp_packets.is_empty()
-    }
-
     #[cfg(test)]
     pub(super) fn fabric_primary_progress(&self, mid: Mid) -> Option<u64> {
         self.rtc.rtp_egress_progress(mid.as_str(), None)?.primary
@@ -353,15 +348,6 @@ impl RtcDriver {
         resolved
     }
 
-    pub(crate) fn drain_network(&mut self, egress: &mut impl NetworkEgress) {
-        loop {
-            match egress.append_udp(&mut self.udp_packets) {
-                super::batcher::AppendStatus::Drained => break,
-                super::batcher::AppendStatus::Full if !egress.flush() => break,
-                super::batcher::AppendStatus::Full => {}
-            }
-        }
-    }
     pub(super) fn set_sender_report_time(&mut self, clock: &crate::clock::reference::ShardClock) {
         let at = self.rtc_clock.into_std();
         if self.rtc.sender_report_due(at) {
@@ -1037,7 +1023,6 @@ mod tests {
             let (mut transport, port) = RtcDriver::new(
                 std::task::Waker::noop().clone(),
                 accepted.into(),
-                8,
                 Instant::now(),
                 #[cfg(feature = "sim")]
                 tracing::Span::none(),
@@ -1148,7 +1133,6 @@ mod tests {
         let (mut transport, _) = RtcDriver::new(
             std::task::Waker::noop().clone(),
             accepted.into(),
-            8,
             Instant::now(),
             #[cfg(feature = "sim")]
             tracing::Span::none(),
@@ -1241,7 +1225,6 @@ mod tests {
         let (mut transport, _) = RtcDriver::new(
             std::task::Waker::noop().clone(),
             accepted.into(),
-            8,
             Instant::now(),
             #[cfg(feature = "sim")]
             tracing::Span::none(),

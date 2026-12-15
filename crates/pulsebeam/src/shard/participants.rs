@@ -80,7 +80,6 @@ impl ParticipantIndex {
 
 pub(crate) struct ParticipantRegistry {
     shard_id: ShardId,
-    max_gso_segments: usize,
     /// Boxing keeps `SlotMap` growth from copying full participants on the
     /// shard's real-time media thread.
     participants: SlotMap<ParticipantHandle, Box<ParticipantMeta>>,
@@ -94,10 +93,9 @@ impl ParticipantRegistry {
         self.participants.len()
     }
 
-    pub fn new(shard_id: ShardId, max_gso_segments: usize) -> Self {
+    pub fn new(shard_id: ShardId) -> Self {
         Self {
             shard_id,
-            max_gso_segments,
             participants: SlotMap::with_key(),
             index: ParticipantIndex::default(),
             schedule: EndpointSchedule::default(),
@@ -125,7 +123,7 @@ impl ParticipantRegistry {
             .participants
             .try_insert_with_key(|key| {
                 let wake = self.wakes.register(key).ok_or(())?;
-                let (connection, port) = Connection::new(cfg, self.max_gso_segments, wake);
+                let (connection, port) = Connection::new(cfg, wake);
                 input = Some(port);
                 Ok::<_, ()>(Box::new(ParticipantMeta {
                     connection,
@@ -223,7 +221,7 @@ mod tests {
     /// this assertion is the place to reconsider it.
     #[test]
     fn the_registry_holds_participants_behind_a_pointer() {
-        let registry = ParticipantRegistry::new(ShardId::new(0), 1);
+        let registry = ParticipantRegistry::new(ShardId::new(0));
         assert_eq!(
             value_size(&registry.participants),
             std::mem::size_of::<usize>(),
@@ -244,7 +242,7 @@ mod tests {
         let shard = ShardId::new(0);
         let room = ProjectRoomKey::fixture(RoomId::new("stage").unwrap());
         let participant = crate::entity::fixture_participant_id();
-        let mut registry = ParticipantRegistry::new(shard, 1);
+        let mut registry = ParticipantRegistry::new(shard);
         let mut install = |scope, index| {
             let connection_id = ConnectionId::new();
             let transport = NodeTransportAddress::new(TransportRoute::new(shard, index), 1);

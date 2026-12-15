@@ -26,7 +26,7 @@ use crate::participant::event::ParticipantSink;
 use crate::shard::router::FabricSourceHandle;
 
 use crate::participant::{
-    batcher::NetworkEgress,
+    batcher::UdpWork,
     downstream::DownstreamAllocator,
     transport::{RtcDriver, TransportPollOutput},
     upstream::{UpstreamAllocator, UpstreamSlotKey},
@@ -270,7 +270,6 @@ pub(crate) enum DirectInput {
 impl Connection {
     pub(crate) fn new(
         mut cfg: ConnectionConfig,
-        udp_gso_size: usize,
         wake: std::task::Waker,
     ) -> (Self, super::transport::Ingress) {
         let rtc = cfg.rtc;
@@ -284,7 +283,6 @@ impl Connection {
         let (transport, ingress) = RtcDriver::new(
             wake.clone(),
             rtc,
-            udp_gso_size,
             now,
             #[cfg(feature = "sim")]
             sim_span,
@@ -546,8 +544,8 @@ impl Connection {
         self.authorization_expiry
     }
 
-    pub(crate) fn network_pending(&self) -> bool {
-        self.transport.network_pending()
+    pub(crate) fn udp_work(&mut self) -> &mut UdpWork {
+        &mut self.transport.udp_packets
     }
 
     pub(crate) fn handoff_pending(&self, id: u64) -> bool {
@@ -556,10 +554,6 @@ impl Connection {
 
     pub(crate) fn resolve_handoff(&mut self, id: u64, accepted: bool) -> bool {
         self.transport.resolve_handoff(id, accepted)
-    }
-
-    pub fn drain_network(&mut self, egress: &mut impl NetworkEgress) {
-        self.transport.drain_network(egress);
     }
 
     fn on_track_published(&mut self, key: TrackHandle, track: Track) {
@@ -2096,7 +2090,7 @@ mod rtc_clock_tests {
                         media.len()
                     }
                 );
-                let mut connection = Connection::new(config, 8, std::task::Waker::noop().clone()).0;
+                let mut connection = Connection::new(config, std::task::Waker::noop().clone()).0;
                 assert!(connection.disconnect_reason.is_none());
                 for section in media {
                     if profile == SignalingProtocol::State {
@@ -2172,7 +2166,6 @@ mod rtc_clock_tests {
                         rtc: rtc.into(),
                         resources,
                     },
-                    8,
                     ready.register(connection_id).unwrap(),
                 );
                 let input = |payload: &[u8], source_shard| {
@@ -2240,7 +2233,6 @@ mod rtc_clock_tests {
                 rtc: rtc.into(),
                 resources,
             },
-            8,
             std::task::Waker::noop().clone(),
         );
         let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
@@ -2279,7 +2271,6 @@ mod rtc_clock_tests {
                 rtc: rtc.into(),
                 resources,
             },
-            8,
             std::task::Waker::noop().clone(),
         );
         assert!(!participant.renewal_pending);
@@ -2439,7 +2430,6 @@ mod upstream_route_table_tests {
                 rtc: crate::control::application_only_test_connection().into(),
                 resources: NegotiatedResources::empty_for_test(),
             },
-            8,
             std::task::Waker::noop().clone(),
         );
         let mid = Mid::from("video");

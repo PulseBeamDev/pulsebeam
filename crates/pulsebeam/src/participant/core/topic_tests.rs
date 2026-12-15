@@ -15,7 +15,6 @@ fn unowned_topic_channels_cannot_create_routes() {
             rtc: crate::control::application_only_test_connection().into(),
             resources: NegotiatedResources::empty_for_test(),
         },
-        8,
         std::task::Waker::noop().clone(),
     );
     let mut sink = MockParticipantSink::new();

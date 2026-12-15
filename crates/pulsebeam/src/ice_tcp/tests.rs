@@ -409,7 +409,6 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
         let (mut transport, ingress) = crate::participant::transport::RtcDriver::new(
             std::task::Waker::noop().clone(),
             accepted.into(),
-            8,
             pulsebeam_runtime::time::Instant::now(),
             #[cfg(feature = "sim")]
             tracing::Span::none(),
