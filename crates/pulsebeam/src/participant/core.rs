@@ -299,6 +299,7 @@ pub struct Connection {
     transport: RtcDriver,
     pub(crate) wake: std::task::Waker,
     pub(crate) media_clock: Option<crate::clock::reference::MediaClock>,
+    pub(crate) fabric: Option<crate::fabric::Control>,
     downstream: DownstreamAllocator,
     // Warm: touched per poll cycle
     upstream: UpstreamAllocator,
@@ -375,6 +376,7 @@ impl Connection {
             transport,
             wake,
             media_clock: None,
+            fabric: None,
             participant_id: cfg.participant_id,
             connection_id: cfg.connection_id,
             upstream: UpstreamAllocator::new(ctx),

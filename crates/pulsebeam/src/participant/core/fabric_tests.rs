@@ -758,16 +758,16 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
     control.service(|_| None).unwrap();
     let (owner, mut sink) = shard.publisher_with_sink();
     owner.begin_native_control_turn(publisher.clock.monotonic, &mut sink);
+    assert!(fabric_confirmation(&mut control, owner, None).is_none());
     let peer_channel = peer_channel.unwrap();
     for _ in 0..32 {
         let (owner, mut sink) = shard.publisher_with_sink();
         publisher.step_with_sink(owner, None, &mut sink);
     }
     assert!(publisher.peer.channel(peer_channel).is_some());
-    assert!(fabric_confirmation(&mut control, shard.publisher(), None).is_none());
-    shard.flush_receiver_feedback();
     let live = fabric_confirmation(&mut control, shard.publisher(), None)
         .expect("the publication actor accepted the source");
+    shard.flush_receiver_feedback();
     let id = PublicationKey::Data(live.publication_id.parse().unwrap());
     let track = shard.take_published_track(id).unwrap();
     assert_eq!(track.id().as_str(), live.track.unwrap().publication_id);

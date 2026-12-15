@@ -1,3 +1,4 @@
+#[cfg(test)]
 use crate::entity::PublicationKey;
 use crate::track::{Track, TrackMeta};
 
@@ -26,10 +27,11 @@ pub(crate) trait ParticipantSink {
 
     fn fence_fabric_source(&mut self, source: crate::shard::router::FabricSourceHandle);
     fn stage_local_rtp_receiver(&mut self, reference: u64);
-    fn stage_fabric_publisher(
+    fn source_ready(
         &mut self,
-        work: crate::control::native::Preparation,
-        publication: PublicationKey,
+        meta: TrackMeta,
+        encoding: crate::route::fabric::RtpSourceEncoding,
+        source: crate::fabric::Source,
     );
 }
 
@@ -53,7 +55,7 @@ pub mod test_utils {
         pub owned_subscriptions: Vec<(u64, PublicationKey, bool)>,
         pub owned_unsubscribes: Vec<u64>,
         pub exit_count: usize,
-        pub fabric_publications: Vec<(crate::control::native::Preparation, PublicationKey)>,
+        pub fabric_publications: Vec<PublicationKey>,
     }
 
     impl MockParticipantSink {
@@ -120,12 +122,14 @@ pub mod test_utils {
 
         fn stage_local_rtp_receiver(&mut self, _reference: u64) {}
 
-        fn stage_fabric_publisher(
+        fn source_ready(
             &mut self,
-            work: crate::control::native::Preparation,
-            publication: PublicationKey,
+            meta: TrackMeta,
+            _encoding: crate::route::fabric::RtpSourceEncoding,
+            source: crate::fabric::Source,
         ) {
-            self.fabric_publications.push((work, publication));
+            assert_eq!(source.publication(), meta.id);
+            self.fabric_publications.push(meta.id);
         }
     }
 }

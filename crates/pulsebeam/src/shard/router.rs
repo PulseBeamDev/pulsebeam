@@ -350,27 +350,6 @@ impl ShardRuntime {
             .map(crate::fabric::Publisher::input)
     }
 
-    pub(super) fn direct_data_publisher(
-        &mut self,
-        track: TrackHandle,
-        emission: Emission,
-        refresh: Option<crate::fabric::RefreshSignal>,
-        packet_budget: usize,
-        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
-    ) -> Option<crate::fabric::Publisher> {
-        self.tracks
-            .get_mut(track)?
-            .publication_actor(self.fabric.as_ref()?)?
-            .create_publisher(
-                emission,
-                None,
-                Some(pulsebeam_proto::data_endpoint::SCTP_PUBLISH_INITIAL_SEQUENCE),
-                packet_budget,
-                expiry,
-                refresh,
-            )
-    }
-
     #[cfg(test)]
     pub(super) fn splice_publishers(
         &mut self,

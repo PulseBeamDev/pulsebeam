@@ -359,7 +359,6 @@ fn retain_publication(
             meta,
             facts: wire::DataTrack::topic(wire::DataDelivery::Lossy),
             enabled: false,
-            opened: false,
             installation,
             retiring: false,
             preparation: Some(work),
@@ -692,9 +691,7 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
         .publications
         .get_mut(&resource(1))
         .unwrap();
-    assert!(!pending.opened && !pending.retiring && pending.preparation.is_some());
-    assert!(!pending.admitted);
-    pending.opened = true;
+    assert!(!pending.admitted && !pending.retiring && pending.preparation.is_some());
     assert!(pending.admit());
     pending.enabled = true;
     let track = Track::opaque(pending.meta.clone(), pending.facts, None);

@@ -57,11 +57,6 @@ pub(super) enum ShardInternalEvent {
         receiver: ParticipantHandle,
         reference: u64,
     },
-    StageFabricPublisher {
-        publisher: ParticipantHandle,
-        work: crate::control::native::Preparation,
-        publication: crate::entity::PublicationKey,
-    },
     FenceFabricSource {
         publisher: ParticipantHandle,
         source: crate::shard::router::FabricSourceHandle,
@@ -96,11 +91,6 @@ impl EventPipeline {
 
     pub fn push_shard_event(&mut self, ev: ShardEvent) {
         self.shard_events.push_back(ev);
-    }
-
-    pub(super) fn defer_shard_event(&mut self, event: ShardEvent) {
-        self.participant_events
-            .push_back(ParticipantEvent::Control(event));
     }
 
     pub fn pop_shard_event(&mut self) -> Option<ShardEvent> {
@@ -255,18 +245,19 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
             ));
     }
 
-    fn stage_fabric_publisher(
+    fn source_ready(
         &mut self,
-        work: crate::control::native::Preparation,
-        publication: crate::entity::PublicationKey,
+        meta: TrackMeta,
+        encoding: crate::route::fabric::RtpSourceEncoding,
+        source: crate::fabric::Source,
     ) {
         self.pipeline
             .participant_events
-            .push_back(ParticipantEvent::Internal(
-                ShardInternalEvent::StageFabricPublisher {
-                    publisher: self.key,
-                    work,
-                    publication,
+            .push_back(ParticipantEvent::Control(
+                ShardEvent::LocalFabricRtpSourceReady {
+                    meta,
+                    encoding,
+                    source,
                 },
             ));
     }

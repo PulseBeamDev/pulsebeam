@@ -72,6 +72,7 @@ impl NativeExecution {
 }
 
 struct DirectDataSource {
+    _actor: crate::fabric::PublicationActor,
     publisher: crate::fabric::Publisher,
     binding: pulsebeam_rtc::RtpDataChannel,
     high: Option<u64>,
@@ -138,7 +139,6 @@ struct DataPublication {
     admitted: bool,
     direct: Option<DirectDataSource>,
     enabled: bool,
-    opened: bool,
     installation: pulsebeam_rtc::DataChannelInstallation,
     retiring: bool,
     preparation: Option<Preparation>,
@@ -497,13 +497,9 @@ impl Connection {
             if existing.channel != channel
                 || existing.parameters != parameters
                 || existing.facts != facts
-                || !existing.opened
+                || !existing.admitted
             {
                 self.complete_native_preparation(work, Err(ExecutionFailureKind::Conflict.into()));
-            } else if !existing.admitted {
-                existing.enabled = enabled;
-                existing.preparation = Some(work);
-                events.stage_fabric_publisher(work, existing.meta.id);
             } else {
                 self.commit_native_data(work, enabled, events);
             }
@@ -550,7 +546,6 @@ impl Connection {
                 admitted: false,
                 direct: None,
                 enabled,
-                opened: false,
                 installation,
                 retiring: false,
                 preparation: Some(work),
@@ -593,80 +588,64 @@ impl Connection {
         let expected = super::super::transport::fabric_data_config(
             pulsebeam_rtc::RtpDirection::Receive,
             publication.parameters,
-        )
-        .filter(|_| {
-            self.transport
-                .bind_rtp_data(publication.installation, publication.parameters)
-                .is_some()
-        });
-        if Some(config) != expected {
+        );
+        let Some(binding) = self
+            .transport
+            .bind_rtp_data(publication.installation, publication.parameters)
+            .filter(|_| Some(config) == expected)
+        else {
             if publication.admitted {
                 self.native_data_closed(channel, events);
             } else {
                 self.fail_native_data(reference, ExecutionFailureKind::Conflict);
             }
             return;
-        }
-        publication.opened = true;
+        };
+        let Some(work) = publication.preparation else {
+            return;
+        };
         if let Some(deadline) = publication.deadline.take() {
             self.native_data.deadlines.remove(&(deadline, reference));
         }
-        if let Some(work) = publication.preparation {
-            events.stage_fabric_publisher(work, publication.meta.id);
-        }
-    }
-
-    pub(crate) fn prepared_native_fabric_publisher(
-        &self,
-        work: Preparation,
-        id: PublicationKey,
-    ) -> Option<(pulsebeam_rtc::RtpDataChannel, wire::DataTrack)> {
-        self.native_preparation_time(work)?;
-        let publication = self.native_data.publications.get(&work.reference)?;
-        if !publication.opened
-            || publication.preparation != Some(work)
-            || publication.meta.id != id
-            || publication.admitted
-        {
-            return None;
-        }
-        self.transport
-            .bind_rtp_data(publication.installation, publication.parameters)
-            .map(|binding| (binding, publication.facts))
-    }
-
-    pub(crate) fn complete_native_fabric_publisher(
-        &mut self,
-        work: Preparation,
-        id: PublicationKey,
-        source: Option<(
-            crate::fabric::Publisher,
-            Option<crate::fabric::RefreshInbox>,
-        )>,
-        events: &mut impl ParticipantSink,
-    ) -> bool {
-        if !self
-            .native_data
-            .publications
-            .get(&work.reference)
-            .is_some_and(|publication| {
-                publication.preparation == Some(work)
-                    && publication.meta.id == id
-                    && !publication.admitted
-            })
-        {
-            return false;
-        }
-        let Some((binding, facts)) = self.prepared_native_fabric_publisher(work, id) else {
+        let id = publication.meta.id;
+        let facts = publication.facts;
+        if self.native_preparation_time(work).is_none() {
             self.drop_unpublished_native_data(work);
-            return false;
+            return;
+        }
+        let Some(actor) = self
+            .fabric
+            .as_ref()
+            .and_then(|fabric| fabric.publication_actor(id))
+        else {
+            self.fail_native_data(reference, ExecutionFailureKind::Capacity);
+            return;
         };
-        let Some((publisher, feedback)) = source else {
-            self.fail_native_data(work.reference, ExecutionFailureKind::Capacity);
-            return false;
+        let (signal, feedback) = (facts.refreshable || facts.require_descriptor)
+            .then(|| {
+                crate::fabric::RefreshInbox::channel(
+                    self.wake.clone(),
+                    facts.refreshable,
+                    facts.require_descriptor,
+                    false,
+                )
+            })
+            .unzip();
+        let Some(publisher) = crate::fabric::Emission::opaque(facts).and_then(|emission| {
+            actor.create_publisher(
+                emission,
+                None,
+                Some(pulsebeam_proto::data_endpoint::SCTP_PUBLISH_INITIAL_SEQUENCE),
+                binding.packet_budget(),
+                self.authorization_expiry,
+                signal,
+            )
+        }) else {
+            self.fail_native_data(reference, ExecutionFailureKind::Capacity);
+            return;
         };
-        let Some(publication) = self.native_data.publications.get_mut(&work.reference) else {
-            return false;
+        let Some(publication) = self.native_data.publications.get_mut(&reference) else {
+            return;
         };
         let layered = facts.require_descriptor.then(|| {
             let (mut upstream, mut descriptor) = track::new_layered_ssrcs(
@@ -681,6 +660,7 @@ impl Connection {
             Box::new((upstream, descriptor))
         });
         publication.direct = Some(DirectDataSource {
+            _actor: actor,
             feedback,
             layered,
             refresh: facts
@@ -693,12 +673,12 @@ impl Connection {
         let enabled = publication.enabled;
         if !self.commit_native_data(work, enabled, events) {
             self.drop_unpublished_native_data(work);
-            return false;
+        } else if let Some((meta, encoding, source)) = self.native_data_direct_source(reference) {
+            events.source_ready(meta, encoding, source);
         }
-        true
     }
 
-    pub(crate) fn native_data_direct_source(
+    pub(super) fn native_data_direct_source(
         &self,
         reference: u64,
     ) -> Option<(
@@ -1042,7 +1022,7 @@ impl Connection {
             .native_data
             .publications
             .get(&reference)
-            .is_some_and(|publication| !publication.opened)
+            .is_some_and(|publication| !publication.admitted)
             || self
                 .native_receivers
                 .receivers
@@ -1071,7 +1051,7 @@ impl Connection {
             .native_data
             .publications
             .get(&reference)
-            .filter(|publication| !publication.opened)
+            .filter(|publication| !publication.admitted)
             .map(|publication| publication.installation)
             .or_else(|| {
                 self.native_receivers

@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::task::Context;
 
 use crate::clock::WallAnchor;
+#[cfg(test)]
 use crate::fabric::Emission;
 use crate::route::NodeTransportAddress;
 use crate::shard::events::{ParticipantBindingEvent, ParticipantEvent, ParticipantLifecycleEvent};
@@ -361,12 +362,6 @@ impl ShardExecution {
             return None;
         }
         let publisher = self.registry.resolve_connection(identity.connection)?;
-        let track = self.runtime.track_handle(identity.publication)?;
-        if self.runtime.fabric_source_for_track(track).is_some()
-            || self.runtime.source_origin(track) != Some(publisher)
-        {
-            return None;
-        }
         self.registry
             .resolve_mut(publisher)?
             .direct_data_anchor(identity)
@@ -981,79 +976,6 @@ impl ShardExecution {
             .install_fabric_source(track, publisher, emission, encoding)
     }
 
-    fn complete_fabric_publisher_stage(
-        &mut self,
-        publisher: ParticipantHandle,
-        work: crate::control::native::Preparation,
-        publication: crate::entity::PublicationKey,
-    ) {
-        let prepared = self
-            .registry
-            .resolve_mut(publisher)
-            .and_then(|owner| owner.prepared_native_fabric_publisher(work, publication));
-        let mut reserved = false;
-        let source = prepared.and_then(|(binding, facts)| {
-            if self.runtime.track_handle(publication).is_some() {
-                return None;
-            }
-            let track = self
-                .runtime
-                .install_track(publication, None, Some(publisher), None);
-            reserved = true;
-            let owner = self.registry.resolve_mut(publisher)?;
-            let emission = Emission::opaque(facts)?;
-            let (signal, inbox) = if facts.refreshable || facts.require_descriptor {
-                let wake = owner.wake.clone();
-                Some(crate::fabric::RefreshInbox::channel(
-                    wake,
-                    facts.refreshable,
-                    facts.require_descriptor,
-                    false,
-                ))
-                .unzip()
-            } else {
-                (None, None)
-            };
-            let actor = self.runtime.direct_data_publisher(
-                track,
-                emission,
-                signal,
-                binding.packet_budget(),
-                owner.authorization_expiry(),
-            )?;
-            Some((actor, inbox))
-        });
-        let completed = if let Some(owner) = self.registry.resolve_mut(publisher) {
-            let mut sink =
-                self.pipeline
-                    .participant_sink(crate::shard::events::ParticipantBinding {
-                        participant_id: owner.participant_id,
-                        connection_id: owner.connection_id,
-                        handle: publisher,
-                    });
-            let completed =
-                owner.complete_native_fabric_publisher(work, publication, source, &mut sink);
-            if completed
-                && let Some((meta, encoding, source)) =
-                    owner.native_data_direct_source(work.reference)
-            {
-                self.pipeline
-                    .defer_shard_event(ShardEvent::LocalFabricRtpSourceReady {
-                        meta,
-                        encoding,
-                        source,
-                    });
-            }
-            self.registry.wake_rtc(publisher);
-            completed
-        } else {
-            false
-        };
-        if reserved && !completed {
-            self.runtime.retire_track(publication);
-        }
-    }
-
     fn fabric_publisher_authorized(
         &mut self,
         publisher: ParticipantHandle,
@@ -1201,13 +1123,6 @@ impl ShardExecution {
                     } => {
                         self.stage_local_rtp_receiver(receiver, reference);
                     }
-                    crate::shard::events::ShardInternalEvent::StageFabricPublisher {
-                        publisher,
-                        work,
-                        publication,
-                    } => {
-                        self.complete_fabric_publisher_stage(publisher, work, publication);
-                    }
                     crate::shard::events::ShardInternalEvent::FenceFabricSource {
                         publisher,
                         source,
@@ -1335,7 +1250,10 @@ impl ShardExecution {
         {
             return false;
         }
-        let Some((key, input)) = self.registry.insert(cfg, transport) else {
+        let Some((key, input)) = self
+            .registry
+            .insert(cfg, transport, self.runtime.fabric.as_ref())
+        else {
             return false;
         };
         self.socket.install_transport(transport, key, input);
