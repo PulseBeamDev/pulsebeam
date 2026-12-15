@@ -152,7 +152,6 @@ macro_rules! media_number {
     };
 }
 
-media_number!(SeqNo, u64);
 media_number!(Ssrc, u32);
 media_number!(Pt, u8);
 

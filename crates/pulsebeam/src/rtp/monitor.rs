@@ -10,7 +10,8 @@ use pulsebeam_runtime::time::Instant;
 use std::time::Duration;
 
 use crate::entity::TrackKind;
-use crate::rtp::RtpPacket;
+mod structure;
+pub(crate) use structure::StreamFacts;
 
 mod target_rate;
 pub(crate) use target_rate::FABRIC_SAMPLE_WINDOW;
@@ -436,15 +437,6 @@ impl StreamMonitor {
         }
     }
 
-    pub fn process_packet(&mut self, packet: &RtpPacket) {
-        self.process_transport_packet(packet);
-        self.record_target_cost(packet);
-    }
-
-    pub(crate) fn process_transport_packet(&mut self, packet: &RtpPacket) {
-        self.observe_primary(packet.arrival_ts, *packet.seq_no, packet.payload.len());
-    }
-
     pub(crate) fn observe_primary(&mut self, arrival: Instant, seq: u64, payload_len: usize) {
         let was_inactive = self.stats.is_inactive();
         let may_activate = !self.vla_inactive;
@@ -497,31 +489,6 @@ impl StreamMonitor {
         self.quality_transition_last_evidence = None;
     }
 
-    fn record_target_cost(&mut self, packet: &RtpPacket) {
-        if self.vla_inactive || packet.payload.is_empty() {
-            return;
-        }
-        let count = usize::from(self.stats.decode_target_count());
-        if !(2..=MAX_LADDER_TARGETS).contains(&count) {
-            return;
-        }
-        if let Some(dd) = packet.ext_vals.dependency_descriptor()
-            && dd.frame_dependencies.dtis.len() >= count
-        {
-            let eligible = std::array::from_fn(|dt| {
-                dt < count && (dt.saturating_add(1) == count || dd.is_in_decode_target(dt))
-            });
-            self.target_rates.record(
-                packet.arrival_ts,
-                u64::try_from(packet.payload.len()).unwrap_or(u64::MAX),
-                eligible,
-            );
-            self.stats.measured_decode_target_bps = self.target_rates.costs;
-        } else {
-            self.reset_target_rates();
-        }
-    }
-
     pub(crate) fn measure_fabric_targets(
         &mut self,
         now: Instant,
@@ -564,7 +531,7 @@ impl StreamMonitor {
                 } else if changed {
                     return false;
                 }
-                self.target_rates.record_bytes(now, bytes, Some(pictures));
+                self.target_rates.record_bytes(now, bytes, pictures);
                 self.stats.measured_decode_target_bps = self.target_rates.costs;
                 changed
             }
@@ -622,7 +589,7 @@ impl StreamMonitor {
         }
     }
 
-    pub(crate) fn apply_stream_facts(&mut self, facts: crate::rtp::normalize::StreamFacts) {
+    pub(crate) fn apply_stream_facts(&mut self, facts: StreamFacts) {
         if let Some(count) = facts.decode_targets {
             self.set_decode_target_count(count);
         }
@@ -797,8 +764,7 @@ impl StreamMonitor {
 
         self.stats.inactive = false;
         self.publish_health();
-        self.target_rates
-            .poll_with_source(now, self.fabric_target_context.is_some());
+        self.target_rates.poll(now);
         self.stats.measured_decode_target_bps = self.target_rates.costs;
 
         // Resuming from any form of inactivity: reset the measurement window so that
@@ -1056,19 +1022,10 @@ mod test {
     // Fixtures build timelines by hand; an overflow in one should fail the
     // test rather than clamp into a passing state.
     use super::*;
-    use crate::rtp::{Frequency, MediaTime};
+    use crate::fabric::{DecodeTargetRateContext, DecodeTargetSample};
     use more_asserts::{assert_ge, assert_le};
     use pulsebeam_runtime::time::Instant;
     use std::time::Duration;
-
-    fn packet(seq: u64, arrival_ts: Instant) -> RtpPacket {
-        RtpPacket {
-            seq_no: seq.into(),
-            rtp_ts: MediaTime::new(seq * 3000, Frequency::NINETY_KHZ),
-            arrival_ts,
-            ..Default::default()
-        }
-    }
 
     #[test]
     fn video_upstream_bitrate_never_falls_below_nominal_layer_rate() {
@@ -1079,7 +1036,7 @@ mod test {
 
         // First poll: no declared VLA target and bwe not warm yet (tick_bps=0).
         // The nominal floor must keep bitrate_bps at the nominal rate.
-        monitor.process_packet(&packet(1, now));
+        monitor.observe_primary(now, 1, 1200);
         monitor.poll(now + Duration::from_millis(600), false);
         assert_ge!(monitor.stats().bitrate_bps(), nominal as f64);
 
@@ -1089,7 +1046,7 @@ mod test {
         let mut t = now + Duration::from_millis(600);
         for seq in 2..20u64 {
             // One tiny packet per tick: ~80 bps — far below nominal.
-            monitor.process_packet(&packet(seq, t));
+            monitor.observe_primary(t, seq, 1200);
             t += Duration::from_millis(600);
             monitor.poll(t, false);
         }
@@ -1149,7 +1106,7 @@ mod test {
         let now = Instant::now();
 
         // Fresh packet, no VLA inactivity, no active sibling: stays active.
-        monitor.process_packet(&packet(1, now));
+        monitor.observe_primary(now, 1, 1200);
         monitor.poll(now, false);
         assert!(!monitor.stats().is_inactive());
 
@@ -1166,7 +1123,7 @@ mod test {
 
         // Sender re-activates it; fresh packets bring it back.
         monitor.apply_vla(400_000, None);
-        monitor.process_packet(&packet(2, now + Duration::from_millis(60)));
+        monitor.observe_primary(now + Duration::from_millis(60), 2, 1200);
         monitor.poll(now + Duration::from_millis(70), false);
         assert!(
             !monitor.stats().is_inactive(),
@@ -1181,13 +1138,13 @@ mod test {
         let now = Instant::now();
 
         monitor.apply_vla(0, None);
-        monitor.process_packet(&packet(1, now));
+        monitor.observe_primary(now, 1, 1200);
 
         assert!(monitor.stats().is_inactive());
         assert!(!monitor.stats().is_healthy());
 
         monitor.apply_vla(400_000, None);
-        monitor.process_packet(&packet(2, now + Duration::from_millis(10)));
+        monitor.observe_primary(now + Duration::from_millis(10), 2, 1200);
 
         assert!(!monitor.stats().is_inactive());
         assert!(monitor.stats().is_healthy());
@@ -1253,7 +1210,7 @@ mod test {
         let mut monitor = StreamMonitor::new(TrackKind::Video, "v0".into(), shared);
         let now = Instant::now();
 
-        monitor.process_packet(&packet(1, now));
+        monitor.observe_primary(now, 1, 1200);
         monitor.poll(now, false);
 
         let paused_now = now + Duration::from_millis(1100);
@@ -1275,8 +1232,8 @@ mod test {
 
         for window in 0..3u64 {
             let t = now + Duration::from_millis(window * 600);
-            monitor.process_packet(&packet(1 + window * 10, t));
-            monitor.process_packet(&packet(11 + window * 10, t + Duration::from_millis(1)));
+            monitor.observe_primary(t, 1 + window * 10, 1200);
+            monitor.observe_primary(t + Duration::from_millis(1), 11 + window * 10, 1200);
             monitor.poll(t + Duration::from_millis(600), false);
         }
         assert_eq!(monitor.stats().quality(), StreamQuality::Bad);
@@ -1300,15 +1257,15 @@ mod test {
         let mut monitor = StreamMonitor::new(TrackKind::Video, "v2".into(), shared);
         let now = Instant::now();
 
-        monitor.process_packet(&packet(1, now));
-        monitor.process_packet(&packet(11, now + Duration::from_millis(1)));
+        monitor.observe_primary(now, 1, 1200);
+        monitor.observe_primary(now + Duration::from_millis(1), 11, 1200);
         monitor.poll(now + Duration::from_millis(600), false);
 
         let after_drop = monitor.smoothed_loss_ratio;
         assert!((after_drop - 0.4).abs() < 1e-9);
 
         for seq in 12..=21 {
-            monitor.process_packet(&packet(seq, now + Duration::from_millis(700 + (seq - 12))));
+            monitor.observe_primary(now + Duration::from_millis(700 + (seq - 12)), seq, 1200);
         }
         monitor.poll(now + Duration::from_millis(1200), false);
 
@@ -1325,8 +1282,8 @@ mod test {
         // Drive quality Bad with persistent severe loss, not one report.
         for window in 0..3u64 {
             let t = now + Duration::from_millis(window * 600);
-            monitor.process_packet(&packet(1 + window * 10, t));
-            monitor.process_packet(&packet(11 + window * 10, t + Duration::from_millis(1)));
+            monitor.observe_primary(t, 1 + window * 10, 1200);
+            monitor.observe_primary(t + Duration::from_millis(1), 11 + window * 10, 1200);
             monitor.poll(t + Duration::from_millis(600), false);
         }
         assert_eq!(monitor.stats().quality(), StreamQuality::Bad);
@@ -1338,7 +1295,7 @@ mod test {
 
         // One fully clean window: smoothed decays from 0.4 * 0.8 = 0.32 — still above 0.025
         for seq in 32u64..=42 {
-            monitor.process_packet(&packet(seq, now + Duration::from_millis(1900 + seq - 32)));
+            monitor.observe_primary(now + Duration::from_millis(1900 + seq - 32), seq, 1200);
         }
         monitor.poll(now + Duration::from_millis(2400), false);
         assert_eq!(
@@ -1352,10 +1309,11 @@ mod test {
         let mut base_seq = 43u64;
         for _ in 0..100 {
             for seq in base_seq..(base_seq + 10) {
-                monitor.process_packet(&packet(
-                    seq,
+                monitor.observe_primary(
                     tick_now + Duration::from_millis(seq - base_seq),
-                ));
+                    seq,
+                    1200,
+                );
             }
             base_seq += 10;
             tick_now += Duration::from_millis(600);
@@ -1385,8 +1343,8 @@ mod test {
         // a lone report from changing upstream eligibility.
         for window in 0..3u64 {
             let t = now + Duration::from_millis(window * 600);
-            monitor.process_packet(&packet(1 + window * 10, t));
-            monitor.process_packet(&packet(11 + window * 10, t + Duration::from_millis(1)));
+            monitor.observe_primary(t, 1 + window * 10, 1200);
+            monitor.observe_primary(t + Duration::from_millis(1), 11 + window * 10, 1200);
             monitor.poll(t + Duration::from_millis(600), false);
         }
         assert_eq!(monitor.stats().quality(), StreamQuality::Bad);
@@ -1397,7 +1355,7 @@ mod test {
 
         // One clean window: EWMA = 0.40 * 0.80 = 0.32 — still above 2.5%.
         for seq in 32u64..=42 {
-            monitor.process_packet(&packet(seq, now + Duration::from_millis(1900)));
+            monitor.observe_primary(now + Duration::from_millis(1900), seq, 1200);
         }
         monitor.poll(now + Duration::from_millis(2400), false);
         assert_eq!(
@@ -1413,7 +1371,7 @@ mod test {
         let mut recovered = false;
         for _ in 0..60 {
             for i in 0..10u64 {
-                monitor.process_packet(&packet(seq + i, t + Duration::from_millis(i * 5)));
+                monitor.observe_primary(t + Duration::from_millis(i * 5), seq + i, 1200);
             }
             seq += 10;
             t += Duration::from_millis(600);
@@ -1437,8 +1395,8 @@ mod test {
 
         for window in 0..3u64 {
             let t = now + Duration::from_millis(window * 600);
-            monitor.process_packet(&packet(1 + window * 10, t));
-            monitor.process_packet(&packet(11 + window * 10, t + Duration::from_millis(1)));
+            monitor.observe_primary(t, 1 + window * 10, 1200);
+            monitor.observe_primary(t + Duration::from_millis(1), 11 + window * 10, 1200);
             monitor.poll(t + Duration::from_millis(600), false);
         }
 
@@ -1470,7 +1428,7 @@ mod test {
         // Frame 101 is lost; frame 102 arrives. 600ms later (past
         // LOSS_MEASUREMENT_WINDOW) only 2 packets are expected — below
         // MIN_LOSS_EVIDENCE_PACKETS, so the window must not evaluate yet.
-        monitor.process_packet(&packet(102, now + Duration::from_millis(500)));
+        monitor.observe_primary(now + Duration::from_millis(500), 102, 1200);
         monitor.poll(now + Duration::from_millis(600), false);
         assert_eq!(
             monitor.smoothed_loss_ratio, 0.0,
@@ -1482,7 +1440,7 @@ mod test {
         // evidence (~14%), but must not be misread as severe (30%+).
         let mut t = now + Duration::from_millis(600);
         for seq in 103..=107u64 {
-            monitor.process_packet(&packet(seq, t));
+            monitor.observe_primary(t, seq, 1200);
             t += Duration::from_millis(500);
         }
         monitor.poll(t + Duration::from_millis(100), false);
@@ -1508,16 +1466,16 @@ mod test {
 
         // The first severe observation starts, but cannot complete, a
         // degradation candidate.
-        monitor.process_packet(&packet(1, now));
-        monitor.process_packet(&packet(11, now + Duration::from_millis(1)));
+        monitor.observe_primary(now, 1, 1200);
+        monitor.observe_primary(now + Duration::from_millis(1), 11, 1200);
         monitor.poll(now + Duration::from_millis(600), false);
 
         // At this sparse cadence the next observation arrives after the
         // allowed evidence gap. It must start a new candidate instead of
         // completing the old one.
         let later = now + Duration::from_secs(4);
-        monitor.process_packet(&packet(21, later));
-        monitor.process_packet(&packet(31, later + Duration::from_millis(1)));
+        monitor.observe_primary(later, 21, 1200);
+        monitor.observe_primary(later + Duration::from_millis(1), 31, 1200);
         monitor.poll(later + Duration::from_millis(600), false);
         assert_eq!(monitor.stats().quality(), StreamQuality::Excellent);
     }
@@ -1528,19 +1486,19 @@ mod test {
 
         let audio_shared = StreamStats::new(false, 0, 0);
         let mut audio = StreamMonitor::new(TrackKind::Audio, "a0".into(), audio_shared);
-        audio.process_packet(&packet(1, now));
-        audio.process_packet(&packet(2, now + Duration::from_millis(1)));
+        audio.observe_primary(now, 1, 1200);
+        audio.observe_primary(now + Duration::from_millis(1), 2, 1200);
         audio.poll(now + Duration::from_millis(600), false);
-        audio.process_packet(&packet(3, now + Duration::from_millis(700)));
-        audio.process_packet(&packet(4, now + Duration::from_millis(701)));
+        audio.observe_primary(now + Duration::from_millis(700), 3, 1200);
+        audio.observe_primary(now + Duration::from_millis(701), 4, 1200);
         audio.poll(now + Duration::from_millis(1200), false);
-        audio.process_packet(&packet(5, now + Duration::from_millis(1300)));
-        audio.process_packet(&packet(6, now + Duration::from_millis(1301)));
+        audio.observe_primary(now + Duration::from_millis(1300), 5, 1200);
+        audio.observe_primary(now + Duration::from_millis(1301), 6, 1200);
         audio.poll(now + Duration::from_millis(1800), false);
         assert_eq!(audio.stats().quality(), StreamQuality::Excellent);
 
-        audio.process_packet(&packet(7, now + Duration::from_millis(1900)));
-        audio.process_packet(&packet(11, now + Duration::from_millis(1901)));
+        audio.observe_primary(now + Duration::from_millis(1900), 7, 1200);
+        audio.observe_primary(now + Duration::from_millis(1901), 11, 1200);
         audio.poll(now + Duration::from_millis(2400), false);
         // Audio has no simulcast layer for a loss-driven quality signal to
         // act on yet, so it's stubbed Excellent and never evaluated here —
@@ -1549,37 +1507,27 @@ mod test {
 
         let video_shared = StreamStats::new(false, 0, 0);
         let mut video = StreamMonitor::new(TrackKind::Video, "v3".into(), video_shared);
-        video.process_packet(&packet(1, now));
-        video.process_packet(&packet(2, now + Duration::from_millis(1)));
+        video.observe_primary(now, 1, 1200);
+        video.observe_primary(now + Duration::from_millis(1), 2, 1200);
         video.poll(now + Duration::from_millis(600), false);
-        video.process_packet(&packet(3, now + Duration::from_millis(700)));
-        video.process_packet(&packet(4, now + Duration::from_millis(701)));
+        video.observe_primary(now + Duration::from_millis(700), 3, 1200);
+        video.observe_primary(now + Duration::from_millis(701), 4, 1200);
         video.poll(now + Duration::from_millis(1200), false);
-        video.process_packet(&packet(5, now + Duration::from_millis(1300)));
-        video.process_packet(&packet(6, now + Duration::from_millis(1301)));
+        video.observe_primary(now + Duration::from_millis(1300), 5, 1200);
+        video.observe_primary(now + Duration::from_millis(1301), 6, 1200);
         video.poll(now + Duration::from_millis(1800), false);
-        video.process_packet(&packet(7, now + Duration::from_millis(1900)));
-        video.process_packet(&packet(8, now + Duration::from_millis(1901)));
+        video.observe_primary(now + Duration::from_millis(1900), 7, 1200);
+        video.observe_primary(now + Duration::from_millis(1901), 8, 1200);
         video.poll(now + Duration::from_millis(2400), false);
         // Four two-packet windows are insufficient to establish video
         // quality; retain the conservative initial state.
         assert_eq!(video.stats().quality(), StreamQuality::Good);
 
-        video.process_packet(&packet(9, now + Duration::from_millis(2500)));
-        video.process_packet(&packet(11, now + Duration::from_millis(2501)));
+        video.observe_primary(now + Duration::from_millis(2500), 9, 1200);
+        video.observe_primary(now + Duration::from_millis(2501), 11, 1200);
         video.poll(now + Duration::from_millis(3000), false);
         // A tiny two-packet sample is not evidence of upstream congestion.
         assert_eq!(video.stats().quality(), StreamQuality::Good);
-    }
-
-    fn make_packet(now: Instant, size_bytes: usize) -> RtpPacket {
-        let mut pkt = RtpPacket {
-            arrival_ts: now,
-            ..Default::default()
-        };
-        let payload_len = size_bytes;
-        pkt.payload = std::sync::Arc::from(vec![0; payload_len].as_slice());
-        pkt
     }
 
     fn send_tick(bwe: &mut BitrateEstimate, now: &mut Instant, tick_dur: Duration, bps: f64) {
@@ -1684,8 +1632,7 @@ mod test {
         let now = Instant::now();
 
         // Seed one measured-rate tick at a very low rate.
-        let tiny_pkt = make_packet(now, 100);
-        monitor.process_packet(&tiny_pkt);
+        monitor.observe_primary(now, 1, 100);
         monitor.poll(now + BitrateEstimate::TICK, false);
 
         // Now inject a VLA-declared target of 1 Mbit/s.
@@ -1700,27 +1647,16 @@ mod test {
         );
     }
 
-    fn target_packet(now: Instant, bytes: usize, base: bool) -> RtpPacket {
-        use pulsebeam_core::dd::{
-            DecodeTargetIndication, DependencyDescriptor, FrameDependencyTemplate,
-        };
-        let mut packet = make_packet(now, bytes);
-        let present = DecodeTargetIndication::Required;
-        let absent = DecodeTargetIndication::NotPresent;
-        packet.ext_vals.set_descriptor(DependencyDescriptor {
-            frame_dependencies: FrameDependencyTemplate {
-                dtis: if base {
-                    [present; 3]
-                } else {
-                    [absent, absent, present]
-                }
-                .into_iter()
-                .collect(),
-                ..Default::default()
+    fn sample(through: u64, bytes: [u64; 3]) -> DecodeTargetSample {
+        DecodeTargetSample::Measured {
+            context: DecodeTargetRateContext {
+                structure_origin: 1,
+                active_targets: 0b111,
             },
-            ..Default::default()
-        });
-        packet
+            through,
+            bytes,
+            pictures: [1; 3],
+        }
     }
 
     #[test]
@@ -1746,8 +1682,8 @@ mod test {
         monitor.set_decode_target_count(3);
         monitor.set_temporal_only(true);
         monitor.set_temporal_ladder(&[400, 600, 1000], 30);
-        monitor.process_packet(&target_packet(now, 200, true));
-        monitor.process_packet(&target_packet(now, 900, false));
+        monitor.measure_fabric_targets(now, sample(1, [200; 3]));
+        monitor.measure_fabric_targets(now, sample(2, [0, 0, 900]));
         assert_eq!(monitor.stats().decode_target_bps(1), 600_000);
         monitor.poll(now + RATE_FALL_TIME_CONSTANT, false);
         let measured = monitor.stats();
@@ -1757,11 +1693,14 @@ mod test {
         assert_eq!(measured.decode_target_bps(2), 1_000_000);
         assert_eq!(measured.decode_target_kbps, [400, 600, 1000]);
         assert_eq!(measured.bitrate_bps, 1_000_000);
-        monitor.process_packet(&make_packet(now + RATE_FALL_TIME_CONSTANT, 0));
+        monitor.measure_fabric_targets(now + RATE_FALL_TIME_CONSTANT, DecodeTargetSample::None);
         assert_eq!(monitor.stats().decode_target_bps(1), 533);
 
         // Unknown eligibility is not free traffic or continued measured proof.
-        monitor.process_packet(&make_packet(now + RATE_FALL_TIME_CONSTANT, 1200));
+        monitor.measure_fabric_targets(
+            now + RATE_FALL_TIME_CONSTANT,
+            DecodeTargetSample::Unknown { through: 3 },
+        );
         assert_eq!(monitor.stats().decode_target_bps(1), 600_000);
         assert_eq!(
             monitor.stats().measured_decode_target_bps,
@@ -1780,7 +1719,7 @@ mod test {
         monitor.set_temporal_ladder(&[400, 600, 1000], 30);
         for phase in 0..3 {
             let start = now + RATE_FALL_TIME_CONSTANT * phase;
-            monitor.process_packet(&target_packet(start, 1200, true));
+            monitor.measure_fabric_targets(start, sample(u64::from(phase) + 1, [1200; 3]));
             monitor.poll(start + RATE_FALL_TIME_CONSTANT, false);
             assert!(monitor.stats().measured_decode_target_bps[1] > 0);
             match phase {
@@ -1803,8 +1742,6 @@ mod test {
 
     #[test]
     fn fabric_costs_do_not_cross_structure_or_active_mask_changes() {
-        use crate::fabric::{DecodeTargetRateContext, DecodeTargetSample};
-
         let mut monitor = StreamMonitor::new(
             TrackKind::Video,
             "targets".into(),
@@ -1881,7 +1818,7 @@ mod test {
         let mut monitor = StreamMonitor::new(TrackKind::Video, "h".into(), shared);
         let now = Instant::now();
 
-        monitor.process_packet(&packet(1, now));
+        monitor.observe_primary(now, 1, 1200);
         monitor.apply_vla(875_000, None);
 
         // >1 s of silence with an active sibling — old 1 s timeout would fire.
@@ -1904,7 +1841,7 @@ mod test {
         let mut monitor = StreamMonitor::new(TrackKind::Video, "h".into(), shared);
         let now = Instant::now();
 
-        monitor.process_packet(&packet(1, now));
+        monitor.observe_primary(now, 1, 1200);
 
         // No VLA declared — 1 s timeout still applies.
         monitor.poll(now + Duration::from_millis(1200), true);
@@ -1930,7 +1867,7 @@ mod test {
         let mut t = now;
         for _ in 0..6 {
             for i in 0..10u64 {
-                monitor.process_packet(&packet(seq + i, t + Duration::from_millis(i * 5)));
+                monitor.observe_primary(t + Duration::from_millis(i * 5), seq + i, 1200);
             }
             seq += 10;
             t += Duration::from_millis(600);
@@ -1946,7 +1883,7 @@ mod test {
         // Two more clean windows — quality must not drop.
         for _ in 0..2 {
             for i in 0..10u64 {
-                monitor.process_packet(&packet(seq + i, t + Duration::from_millis(i * 5)));
+                monitor.observe_primary(t + Duration::from_millis(i * 5), seq + i, 1200);
             }
             seq += 10;
             t += Duration::from_millis(600);
@@ -1975,7 +1912,7 @@ mod test {
                 if i == 25 {
                     continue; // simulate 1 lost packet mid-window
                 }
-                monitor.process_packet(&packet(base_seq + i, t + Duration::from_millis(i * 2)));
+                monitor.observe_primary(t + Duration::from_millis(i * 2), base_seq + i, 1200);
             }
             base_seq += 50;
             t += Duration::from_millis(600);
@@ -2007,7 +1944,7 @@ mod test {
         for _ in 0..8 {
             for i in 0..30u64 {
                 if i != 15 {
-                    monitor.process_packet(&packet(base_seq + i, t + Duration::from_millis(i * 2)));
+                    monitor.observe_primary(t + Duration::from_millis(i * 2), base_seq + i, 1200);
                 }
             }
             base_seq += 30;
@@ -2029,7 +1966,7 @@ mod test {
         // Bad threshold and must not remove a layer from allocation.
         for i in 0..10u64 {
             if i != 5 {
-                monitor.process_packet(&packet(1 + i, now + Duration::from_millis(i * 10)));
+                monitor.observe_primary(now + Duration::from_millis(i * 10), 1 + i, 1200);
             }
         }
         monitor.poll(now + Duration::from_millis(600), false);
@@ -2041,7 +1978,7 @@ mod test {
         let next = now + Duration::from_millis(600);
         for i in 0..10u64 {
             if i != 5 {
-                monitor.process_packet(&packet(11 + i, next + Duration::from_millis(i * 10)));
+                monitor.observe_primary(next + Duration::from_millis(i * 10), 11 + i, 1200);
             }
         }
         monitor.poll(next + Duration::from_millis(600), false);
@@ -2050,7 +1987,7 @@ mod test {
         let third = next + Duration::from_millis(600);
         for i in 0..10u64 {
             if i != 5 {
-                monitor.process_packet(&packet(21 + i, third + Duration::from_millis(i * 10)));
+                monitor.observe_primary(third + Duration::from_millis(i * 10), 21 + i, 1200);
             }
         }
         monitor.poll(third + Duration::from_millis(600), false);
@@ -2076,7 +2013,7 @@ mod test {
                 if i == 3 || i == 5 {
                     continue;
                 }
-                monitor.process_packet(&packet(base_seq + i, t + Duration::from_millis(i * 10)));
+                monitor.observe_primary(t + Duration::from_millis(i * 10), base_seq + i, 1200);
             }
             base_seq += 10;
             t += Duration::from_millis(600);
@@ -2092,7 +2029,7 @@ mod test {
         let mut recovered = false;
         for _ in 0..60 {
             for i in 0..10u64 {
-                monitor.process_packet(&packet(base_seq + i, t + Duration::from_millis(i * 10)));
+                monitor.observe_primary(t + Duration::from_millis(i * 10), base_seq + i, 1200);
             }
             base_seq += 10;
             t += Duration::from_millis(600);
@@ -2120,7 +2057,7 @@ mod test {
         let mut t = now;
         for _ in 0..6 {
             for i in 0..10u64 {
-                monitor.process_packet(&packet(seq + i, t + Duration::from_millis(i * 5)));
+                monitor.observe_primary(t + Duration::from_millis(i * 5), seq + i, 1200);
             }
             seq += 10;
             t += Duration::from_millis(600);
@@ -2142,7 +2079,7 @@ mod test {
 
         // Resume with clean packets.
         for i in 0..10u64 {
-            monitor.process_packet(&packet(seq + i, t + Duration::from_millis(i * 5)));
+            monitor.observe_primary(t + Duration::from_millis(i * 5), seq + i, 1200);
         }
         t += Duration::from_millis(600);
         monitor.poll(t, false);
@@ -2164,7 +2101,7 @@ mod test {
 
         // Establish stream at seq 1–10.
         for seq in 1u64..=10 {
-            monitor.process_packet(&packet(seq, now + Duration::from_millis(seq * 5)));
+            monitor.observe_primary(now + Duration::from_millis(seq * 5), seq, 1200);
         }
         monitor.poll(now + Duration::from_millis(600), false);
 
@@ -2178,7 +2115,7 @@ mod test {
 
         // Resume with a large seq gap (encoder advanced by 990 during the pause).
         let resumed_at = paused_at + Duration::from_millis(50);
-        monitor.process_packet(&packet(1000, resumed_at));
+        monitor.observe_primary(resumed_at, 1000, 1200);
         monitor.poll(resumed_at + Duration::from_millis(10), false);
 
         assert!(
@@ -2197,17 +2134,17 @@ mod test {
         let shared = StreamStats::new(false, 0, 0);
         let mut monitor = StreamMonitor::new(TrackKind::Video, "resume".into(), shared);
         let now = Instant::now();
-        monitor.process_transport_packet(&packet(100, now));
+        monitor.observe_primary(now, 100, 1200);
         monitor.smoothed_loss_ratio = 0.1;
 
         let resumed = now + Duration::from_millis(250);
         monitor.restart_loss_window(resumed);
         assert_eq!(monitor.smoothed_loss_ratio, 0.1);
-        monitor.process_transport_packet(&packet(200, resumed));
-        monitor.process_transport_packet(&packet(120, resumed));
+        monitor.observe_primary(resumed, 200, 1200);
+        monitor.observe_primary(resumed, 120, 1200);
         assert_eq!(monitor.window_actual_packets, 1);
         for i in 1..100 {
-            monitor.process_transport_packet(&packet(200 + i, resumed + Duration::from_millis(i)));
+            monitor.observe_primary(resumed + Duration::from_millis(i), 200 + i, 1200);
         }
         monitor.poll(resumed + LOSS_MEASUREMENT_WINDOW, false);
         assert!(monitor.smoothed_loss_ratio < 0.1);
@@ -2224,8 +2161,8 @@ mod test {
         // First drive quality to Bad with persistent high loss.
         for window in 0..3u64 {
             let t = now + Duration::from_millis(window * 600);
-            monitor.process_packet(&packet(1 + window * 10, t));
-            monitor.process_packet(&packet(11 + window * 10, t + Duration::from_millis(1)));
+            monitor.observe_primary(t, 1 + window * 10, 1200);
+            monitor.observe_primary(t + Duration::from_millis(1), 11 + window * 10, 1200);
             monitor.poll(t + Duration::from_millis(600), false);
         }
         assert_eq!(monitor.stats().quality(), StreamQuality::Bad);
@@ -2240,7 +2177,7 @@ mod test {
         for _ in 0..20 {
             // Clean window: 10 consecutive packets.
             for i in 0..10u64 {
-                monitor.process_packet(&packet(base_seq + i, t + Duration::from_millis(i * 5)));
+                monitor.observe_primary(t + Duration::from_millis(i * 5), base_seq + i, 1200);
             }
             base_seq += 10;
             t += Duration::from_millis(600);
@@ -2252,8 +2189,8 @@ mod test {
             }
 
             // Lossy window: only first and last packet (simulate ~80% loss).
-            monitor.process_packet(&packet(base_seq, t + Duration::from_millis(1)));
-            monitor.process_packet(&packet(base_seq + 9, t + Duration::from_millis(2)));
+            monitor.observe_primary(t + Duration::from_millis(1), base_seq, 1200);
+            monitor.observe_primary(t + Duration::from_millis(2), base_seq + 9, 1200);
             base_seq += 10;
             t += Duration::from_millis(600);
             monitor.poll(t, false);
@@ -2289,7 +2226,7 @@ mod test {
         let mut t = now;
         for _ in 0..6 {
             for i in 0..10u64 {
-                monitor.process_packet(&packet(seq + i, t + Duration::from_millis(i * 5)));
+                monitor.observe_primary(t + Duration::from_millis(i * 5), seq + i, 1200);
             }
             seq += 10;
             t += Duration::from_millis(600);
@@ -2308,7 +2245,7 @@ mod test {
         for _ in 0..3 {
             for i in 0..10u64 {
                 if !(3..7).contains(&i) {
-                    monitor.process_packet(&packet(seq + i, t + Duration::from_millis(i * 5)));
+                    monitor.observe_primary(t + Duration::from_millis(i * 5), seq + i, 1200);
                 }
             }
             seq += 10;
@@ -2344,7 +2281,7 @@ mod test {
         // --- Baseline: two clean windows confirm the monitor starts healthy ---
         for _ in 0..2 {
             for i in 0..10u64 {
-                monitor.process_packet(&packet(seq + i, t + Duration::from_millis(i * 10)));
+                monitor.observe_primary(t + Duration::from_millis(i * 10), seq + i, 1200);
             }
             seq += 10;
             t += Duration::from_millis(600);
@@ -2373,14 +2310,14 @@ mod test {
 
             // Resume — step 1: one "wake" packet updates last_packet_at so the
             // next poll can exit the inactivity branch and reset the window.
-            monitor.process_packet(&packet(seq, t + Duration::from_millis(10)));
+            monitor.observe_primary(t + Duration::from_millis(10), seq, 1200);
             seq += 1;
             monitor.poll(t + Duration::from_millis(50), true); // was_inactive → reset window
 
             // Resume — step 2: 10 clean packets spanning > 500 ms from the
             // first one. The following poll fires the measurement window.
             for i in 0..10u64 {
-                monitor.process_packet(&packet(seq + i, t + Duration::from_millis(100 + i * 10)));
+                monitor.observe_primary(t + Duration::from_millis(100 + i * 10), seq + i, 1200);
             }
             seq += 10;
             t += Duration::from_millis(700); // ≥ 500 ms from first burst packet

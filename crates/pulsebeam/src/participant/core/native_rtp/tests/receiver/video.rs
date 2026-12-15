@@ -1,6 +1,5 @@
 use super::*;
 use crate::media::{Rid, SimulcastLayer};
-use crate::rtp::test_utils::H264StreamBuilder;
 
 fn receiver_spec(track: PublicationKey, room: &str, mid: &str, ssrc: u32) -> wire::ResourceSpec {
     let format = capabilities()
@@ -33,14 +32,12 @@ fn receiver_spec(track: PublicationKey, room: &str, mid: &str, ssrc: u32) -> wir
     }
 }
 
-fn feed(tx: &mut track::UpstreamTrack, frames: &mut H264StreamBuilder, height: u16) {
+fn feed(tx: &mut track::UpstreamTrack, first: u16, height: u16) {
     // One stream, one temporal target at 50 kbps. VLA dimensions are zero based.
     let [wh, wl] = height.saturating_mul(2).saturating_sub(1).to_be_bytes();
     let [hh, hl] = height.saturating_sub(1).to_be_bytes();
-    let mut last_arrival = Instant::now();
-    for (index, packet) in frames.keyframe(2).into_iter().enumerate() {
-        last_arrival = packet.arrival_ts;
-        let mut incoming = primary_packet(&packet);
+    let now = Instant::now();
+    for (index, mut incoming) in keyframe(991, first, now).enumerate() {
         if index == 0 {
             incoming.extensions.push(pulsebeam_rtc::RtpExtension {
                 uri: pulsebeam_core::vla::URI.into(),
@@ -49,7 +46,7 @@ fn feed(tx: &mut track::UpstreamTrack, frames: &mut H264StreamBuilder, height: u
         }
         tx.monitor.measure_fabric(Some(Rid::from("q")), &incoming);
     }
-    tx.poll_stats(last_arrival);
+    tx.poll_stats(now);
 }
 
 pub(super) fn check(
@@ -146,8 +143,7 @@ pub(super) fn check(
     }
     let allocated =
         |p: &NativeParticipant, mid: Mid| p.direct_selected_target(mid.into(), id, None).is_some();
-    let mut frames = H264StreamBuilder::new(991, 100, 0, Instant::now());
-    feed(&mut tx, &mut frames, 180);
+    feed(&mut tx, 100, 180);
     let mut updated = receiver_spec(id, audio.meta().room.room.as_str(), "video-a", 801);
     let Some(wire::resource_settings::Receive::Video(options)) = updated
         .settings
@@ -173,11 +169,11 @@ pub(super) fn check(
     participant.update_downstream_allocations(Instant::now());
     assert!(allocated(participant, a) && allocated(participant, b));
     assert!(participant.whole_video_allowed(resource(5)));
-    feed(&mut tx, &mut frames, 720);
+    feed(&mut tx, 103, 720);
     assert!(!participant.whole_video_allowed(resource(5)));
     assert!(participant.whole_video_allowed(resource(7)));
     participant.update_downstream_allocations(Instant::now());
-    feed(&mut tx, &mut frames, 180);
+    feed(&mut tx, 106, 180);
     assert!(!allocated(participant, a) && allocated(participant, b));
     participant.update_downstream_allocations(Instant::now());
     assert!(allocated(participant, a) && allocated(participant, b));

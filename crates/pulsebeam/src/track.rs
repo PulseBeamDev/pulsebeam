@@ -13,11 +13,7 @@ use crate::entity::{ParticipantId, TrackId, TrackKind};
 #[cfg(test)]
 use crate::media::Mid;
 use crate::media::{Rid, SimulcastLayer, Ssrc};
-use crate::rtp::normalize::{Normalization, StreamFacts, StreamNormalizer};
-use crate::rtp::{
-    RtpPacket,
-    monitor::{StreamMonitor, StreamStats},
-};
+use crate::rtp::monitor::{StreamFacts, StreamMonitor, StreamStats};
 pub use data_track::*;
 pub use pulsebeam_core::simulcast::LayerQuality;
 use pulsebeam_runtime::time::Instant;
@@ -55,13 +51,6 @@ impl Display for SourceEncoding {
 }
 
 pub type StreamId = (PublicationKey, SourceEncoding);
-
-pub struct ProcessedRtp {
-    pub first: Option<RtpPacket>,
-    pub remaining: Vec<RtpPacket>,
-    pub request_keyframe: bool,
-    pub valid_route: bool,
-}
 
 /// Leading-edge debounce interval for keyframe requests forwarded upstream.
 pub const KEYFRAME_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -154,17 +143,12 @@ pub enum SelectionPolicy {
     Allocated,
 }
 
-/// One encoding's ingest: normalize the packet, then measure it.
-///
-/// The two halves are deliberately separate objects. Normalization is the
-/// once-per-node work a future UDP ingress reuses verbatim; measurement is what
-/// the whole node shares through `StreamStats`.
 #[derive(Debug)]
 pub struct UpstreamTrackLayer {
     pub rid: Option<Rid>,
     pub encoding: SourceEncoding,
     pub quality: LayerQuality,
-    normalizer: StreamNormalizer,
+    vla_index: Option<u8>,
     pub monitor: StreamMonitor,
 }
 
@@ -181,39 +165,11 @@ impl UpstreamTrackLayer {
         self.monitor.poll(now, is_any_sibling_active);
     }
 
-    fn normalize(&mut self, pkt: RtpPacket) -> Normalization {
-        self.normalizer.normalize(pkt)
-    }
-
-    fn process_normalized(&mut self, pkt: &RtpPacket, facts: StreamFacts) {
-        self.apply_stream_facts(facts);
-        self.monitor.process_packet(pkt);
-    }
-
-    fn apply_stream_facts(&mut self, facts: StreamFacts) {
-        self.monitor.apply_stream_facts(facts);
-    }
-
-    #[cfg(test)]
-    pub fn process(&mut self, pkt: &mut RtpPacket) -> bool {
-        let normalization = self.normalize(std::mem::take(pkt));
-        let Some((packet, facts)) = normalization.first else {
-            return false;
-        };
-        if !normalization.remaining.is_empty() {
-            return false;
-        }
-        self.process_normalized(&packet, facts);
-        *pkt = packet;
-        true
-    }
-
     /// Apply a (track-wide) Video Layers Allocation to this layer using its
     /// learned stream index: the sender's declared target bitrate, resolution,
     /// and active/inactive state.
     fn apply_vla(&mut self, vla: &pulsebeam_core::vla::VideoLayersAllocation) {
-        self.normalizer.observe_vla(vla);
-        let Some(idx) = self.normalizer.vla_index().map(usize::from) else {
+        let Some(idx) = self.vla_index.map(usize::from) else {
             return;
         };
         let target_bps = vla_stream_target_bps(vla, idx).unwrap_or(0);
@@ -382,49 +338,6 @@ impl TrackMonitor {
         self.measure_spatial_dd = true;
     }
 
-    pub fn process(&mut self, rid: Option<&Rid>, packet: RtpPacket) -> ProcessedRtp {
-        let Some(index) = self
-            .encodings
-            .iter()
-            .position(|s| s.encoding.matches(packet.ssrc, rid.copied()))
-        else {
-            return ProcessedRtp {
-                first: None,
-                remaining: Vec::new(),
-                request_keyframe: false,
-                valid_route: false,
-            };
-        };
-        let normalization = self
-            .encodings
-            .get_mut(index)
-            .map(|encoding| encoding.normalize(packet));
-        let Some(normalization) = normalization else {
-            debug_assert!(false, "located encoding disappeared before normalization");
-            return ProcessedRtp {
-                first: None,
-                remaining: Vec::new(),
-                request_keyframe: false,
-                valid_route: false,
-            };
-        };
-
-        let first = normalization
-            .first
-            .map(|(packet, facts)| self.process_normalized(index, packet, facts));
-        let remaining = normalization
-            .remaining
-            .into_iter()
-            .map(|(packet, facts)| self.process_normalized(index, packet, facts))
-            .collect();
-        ProcessedRtp {
-            first,
-            remaining,
-            request_keyframe: normalization.request_keyframe,
-            valid_route: true,
-        }
-    }
-
     pub(crate) fn restart_fabric_loss_window(&mut self, ssrc: Ssrc, now: Instant) {
         if let Some(layer) = self
             .encodings
@@ -461,7 +374,7 @@ impl TrackMonitor {
             .find(|encoding| encoding.encoding.matches(ssrc, rid))
         {
             if let Some(facts) = facts {
-                encoding.apply_stream_facts(facts);
+                encoding.monitor.apply_stream_facts(facts);
             }
             encoding.monitor.measure_fabric_targets(now, sample);
         }
@@ -492,7 +405,7 @@ impl TrackMonitor {
                 .and_then(|ext| pulsebeam_core::vla::VideoLayersAllocation::parse(&ext.value).ok())
         {
             if let Some(encoding) = self.encodings.get_mut(index) {
-                encoding.normalizer.learn_vla_index(&vla);
+                encoding.vla_index = Some(vla.current_simulcast_stream_index);
             }
             for encoding in &mut self.encodings {
                 encoding.apply_vla(&vla);
@@ -508,29 +421,6 @@ impl TrackMonitor {
         );
         let stats = encoding.monitor.stats();
         !stats.is_inactive() && stats.observed_height == 0 && stats.decode_target_heights[0] == 0
-    }
-
-    fn process_normalized(
-        &mut self,
-        index: usize,
-        packet: RtpPacket,
-        facts: StreamFacts,
-    ) -> RtpPacket {
-        let Some(encoding) = self.encodings.get_mut(index) else {
-            debug_assert!(
-                false,
-                "normalization selected an encoding outside the track"
-            );
-            return packet;
-        };
-        encoding.process_normalized(&packet, facts);
-
-        if let Some(vla) = packet.ext_vals.video_layers_allocation().cloned() {
-            for encoding in &mut self.encodings {
-                encoding.apply_vla(&vla);
-            }
-        }
-        packet
     }
 
     pub fn by_rid_mut(&mut self, rid: &Option<Rid>) -> Option<&mut UpstreamTrackLayer> {
@@ -1152,7 +1042,7 @@ pub fn new_audio(meta: TrackMeta) -> (UpstreamTrack, Track) {
             rid: None,
             encoding: SourceEncoding::Rid(None),
             quality: LayerQuality::Low,
-            normalizer: StreamNormalizer::default(),
+            vla_index: None,
             monitor,
         }]),
         stats: UpstreamStats::Audio(NullStats::new()),
@@ -1214,7 +1104,7 @@ fn new_layered_encodings(
             rid,
             encoding,
             quality,
-            normalizer: StreamNormalizer::default(),
+            vla_index: None,
             monitor,
         });
         layers.push(TrackLayer {
@@ -1379,137 +1269,6 @@ mod data_track {
 }
 
 #[cfg(test)]
-mod dd_tests {
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
-    use super::*;
-    use pulsebeam_core::dd::{DependencyDescriptorWriter, MAX_DD_LEN, test_utils};
-
-    fn layer() -> UpstreamTrackLayer {
-        let state = StreamStats::new(true, 500_000, 360);
-        UpstreamTrackLayer {
-            rid: None,
-            encoding: SourceEncoding::Rid(None),
-            quality: LayerQuality::High,
-            normalizer: StreamNormalizer::default(),
-            monitor: StreamMonitor::new(TrackKind::Video, "test".to_string(), state),
-        }
-    }
-
-    fn packet_carrying(bytes: &[u8]) -> RtpPacket {
-        let mut pkt = RtpPacket::default();
-        pkt.ext_vals
-            .set_raw_descriptor(pulsebeam_core::dd::RawDependencyDescriptor(
-                bytes.iter().copied().collect(),
-            ));
-        pkt
-    }
-
-    #[test]
-    fn attaches_parsed_descriptor_to_ingress_packets() {
-        let structure = test_utils::structure_l1t3();
-        let mut writer = DependencyDescriptorWriter::new();
-        let mut buf = [0u8; MAX_DD_LEN];
-        let mut layer = layer();
-
-        let len = writer
-            .write(&test_utils::keyframe(&structure), &mut buf)
-            .unwrap();
-        let mut pkt = packet_carrying(&buf[..len]);
-        assert!(layer.process(&mut pkt));
-        assert!(pkt.ext_vals.dependency_descriptor().is_some());
-
-        // A later delta frame carries only a template id, so it is decodable
-        // only because the layer retained the structure.
-        let sent = test_utils::delta(&structure, 2, 7);
-        let len = writer.write(&sent, &mut buf).unwrap();
-        let mut pkt = packet_carrying(&buf[..len]);
-        assert!(layer.process(&mut pkt));
-
-        let got = pkt.ext_vals.dependency_descriptor();
-        assert_eq!(got, Some(&sent));
-        assert_eq!(layer.normalizer.dd_errors(), 0);
-    }
-
-    #[test]
-    fn learns_decode_target_count_from_a_scalable_keyframe() {
-        let structure = test_utils::structure_l1t3(); // three decode targets
-        let mut writer = DependencyDescriptorWriter::new();
-        let mut buf = [0u8; MAX_DD_LEN];
-        let mut layer = layer();
-        assert_eq!(
-            layer.monitor.stats().decode_target_count(),
-            1,
-            "no structure seen yet, so the encoding is one indivisible rung"
-        );
-
-        let len = writer
-            .write(&test_utils::keyframe(&structure), &mut buf)
-            .unwrap();
-        let mut pkt = packet_carrying(&buf[..len]);
-        layer.process(&mut pkt);
-
-        assert_eq!(
-            layer.monitor.stats().decode_target_count(),
-            structure.decode_target_count,
-            "the scalable keyframe's decode-target count is published for the allocator"
-        );
-    }
-
-    #[test]
-    fn derives_the_keyframe_flag_from_the_descriptor_under_an_opaque_payload() {
-        // Opaque media has no codec hint. Resolved dependencies, not structure
-        // attachment, determine whether the frame is independent.
-        let structure = test_utils::structure_l1t3();
-        let mut writer = DependencyDescriptorWriter::new();
-        let mut buf = [0u8; MAX_DD_LEN];
-        let mut layer = layer();
-        let mut independent = test_utils::keyframe(&structure);
-        independent.frame_dependencies.frame_diffs.clear();
-        independent.fields.set_custom_fdiffs(true);
-
-        let len = writer.write(&independent, &mut buf).unwrap();
-        let mut kf = packet_carrying(&buf[..len]);
-        assert!(
-            !kf.is_keyframe,
-            "opaque payload gives no keyframe signal on its own"
-        );
-        layer.process(&mut kf);
-        assert!(kf.is_keyframe, "empty dependencies mark independent media");
-
-        let mut dependent = test_utils::delta(&structure, 1, 1);
-        dependent.attached_structure = Some(Box::new(structure));
-        let len = writer.write(&dependent, &mut buf).unwrap();
-        let mut delta = packet_carrying(&buf[..len]);
-        delta.is_keyframe = true;
-        layer.process(&mut delta);
-        assert!(
-            !delta.is_keyframe,
-            "a dependent DD clears a false codec hint even with a structure refresh"
-        );
-    }
-
-    #[test]
-    fn drops_a_malformed_descriptor_before_learning_a_template() {
-        let mut layer = layer();
-        let mut pkt = packet_carrying(&[0xff; 12]);
-
-        assert!(!layer.process(&mut pkt));
-        assert!(pkt.ext_vals.dependency_descriptor().is_none());
-        assert_eq!(layer.normalizer.dd_errors(), 1);
-    }
-
-    #[test]
-    fn packets_without_a_descriptor_are_untouched() {
-        let mut layer = layer();
-        let mut pkt = RtpPacket::default();
-
-        assert!(layer.process(&mut pkt));
-        assert_eq!(layer.normalizer.dd_errors(), 0);
-    }
-}
-
-#[cfg(test)]
 mod vla_tests {
     // Convenience only: a test is not a shard, so nothing here is
     // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
@@ -1618,7 +1377,6 @@ mod simulcast_pause_tests {
     // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::*;
     use crate::media::SimulcastLayer;
-    use crate::rtp::RtpPacket;
     use std::time::Duration;
 
     /// A three-encoding video track and a starting instant.
@@ -1643,19 +1401,13 @@ mod simulcast_pause_tests {
     }
 
     fn feed_source(upstream: &mut UpstreamTrack, encoding: SourceEncoding, at: Instant) {
-        let mut pkt = RtpPacket {
-            arrival_ts: at,
-            ..Default::default()
-        };
-        let rid = match encoding {
-            SourceEncoding::Rid(rid) => rid,
-            SourceEncoding::Ssrc(ssrc) => {
-                pkt.ssrc = ssrc;
-                None
-            }
-        };
-        pkt.ext_vals.rid = rid;
-        let _ = upstream.monitor.process(rid.as_ref(), pkt);
+        let layer = upstream
+            .monitor
+            .encodings
+            .iter_mut()
+            .find(|layer| layer.encoding == encoding)
+            .unwrap();
+        layer.monitor.observe_primary(at, 1, 1200);
     }
 
     fn inactive(upstream: &UpstreamTrack) -> Vec<bool> {

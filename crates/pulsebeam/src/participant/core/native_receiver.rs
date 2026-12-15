@@ -1018,7 +1018,7 @@ impl Connection {
     pub(crate) fn observe_temporal_structure(
         &self,
         publication: PublicationKey,
-        facts: crate::rtp::normalize::StreamFacts,
+        facts: crate::rtp::monitor::StreamFacts,
     ) {
         if let Some(source) = self.native_receivers.sources.get(publication.as_bytes())
             && !source.retired

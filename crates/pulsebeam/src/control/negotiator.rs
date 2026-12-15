@@ -642,7 +642,7 @@ mod tests {
             .clear_codecs()
             // Chrome's usual ids: dependency descriptor collides with str0m's
             // default video-orientation slot.
-            .set_extension(13, crate::rtp::test_utils::dd_extension())
+            .set_extension(13, crate::rtp::dd_extension())
             .set_extension(14, Extension::VideoOrientation);
         config.codec_config().enable_h264(true);
         let mut rtc = with_candidate(config.build(std::time::Instant::now()));

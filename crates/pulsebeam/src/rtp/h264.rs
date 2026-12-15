@@ -1,34 +1,15 @@
-//! H.264 RTP payload classification.
-//!
-//! The SFU forwards payloads opaquely, but a stream switch is only decodable if
-//! the first frame the subscriber sees carries the parameter sets (SPS/PPS) that
-//! describe the new stream. Simulcast layers have different resolutions and thus
-//! different SPS, so an IDR forwarded without its parameter sets renders as
-//! garbage. This module extracts just enough NAL structure to guarantee that.
+use pulsebeam_core::h264::{NalFlags, classify};
 
-pub use pulsebeam_core::h264::{NalFlags, classify};
-
-// Constants used only by test helpers below.
-#[cfg(test)]
 const NALU_TYPE_MASK: u8 = 0x1F;
-#[cfg(test)]
 const IDR_NALU_TYPE: u8 = 5;
-#[cfg(test)]
 const SPS_NALU_TYPE: u8 = 7;
-#[cfg(test)]
 const PPS_NALU_TYPE: u8 = 8;
-#[cfg(test)]
 const STAPA_NALU_TYPE: u8 = 24;
-#[cfg(test)]
 const FUA_NALU_TYPE: u8 = 28;
-#[cfg(test)]
 const FUB_NALU_TYPE: u8 = 29;
-#[cfg(test)]
 const FUA_HEADER_SIZE: usize = 2;
-#[cfg(test)]
 const FU_START_MASK: u8 = 0x80;
 
-#[cfg(test)]
 pub mod test_utils {
     // A fixture that overflows should fail the test, not clamp into a pass.
     // Convenience only: a test is not a shard, so nothing here is
@@ -90,7 +71,6 @@ pub mod test_utils {
     }
 }
 
-#[cfg(test)]
 mod test {
     // Convenience only: a test is not a shard, so nothing here is
     // cross-core. See crates/pulsebeam/docs/thread-per-core.md.

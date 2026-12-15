@@ -435,7 +435,7 @@ fn endpoint_pair_at(
             || video_profile == Some(Profile::H264)
             || native && matches!(video_profile, Some(Profile::Vp9 | Profile::Av1)))
     {
-        config = config.set_extension(13, crate::rtp::test_utils::dd_extension());
+        config = config.set_extension(13, crate::rtp::dd_extension());
     }
     let mut peer = config.build(clock.monotonic.into());
     peer.add_local_candidate(

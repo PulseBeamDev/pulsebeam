@@ -7,20 +7,28 @@ use crate::participant::core::native_data::tests::{
 };
 use crate::participant::event::test_utils::MockParticipantSink;
 
-fn primary_packet(packet: &crate::rtp::RtpPacket) -> pulsebeam_rtc::RtpPacket {
-    pulsebeam_rtc::RtpPacket {
-        position: *packet.seq_no,
-        arrival: packet.arrival_ts.into(),
+fn keyframe(ssrc: u32, first: u16, now: Instant) -> impl Iterator<Item = pulsebeam_rtc::RtpPacket> {
+    use crate::rtp::h264::test_utils::{idr_fu_a, stap_a};
+    [
+        stap_a(&[(7, 24), (8, 6)]),
+        idr_fu_a(true, false, 1100),
+        idr_fu_a(false, true, 1100),
+    ]
+    .into_iter()
+    .zip(first..)
+    .map(move |(payload, sequence)| pulsebeam_rtc::RtpPacket {
+        position: sequence.into(),
+        arrival: now.into(),
         header: pulsebeam_rtc::RtpHeader {
-            sequence: u16::try_from(*packet.seq_no).unwrap(),
-            timestamp: u32::try_from(packet.rtp_ts.numer()).unwrap(),
-            ssrc: *packet.ssrc,
+            sequence,
+            timestamp: u32::from(first) * 1000,
+            ssrc,
             payload_type: 96,
-            marker: packet.marker,
+            marker: sequence == first + 2,
         },
-        payload: bytes::Bytes::copy_from_slice(&packet.payload),
+        payload: payload.into(),
         extensions: Vec::new(),
-    }
+    })
 }
 
 fn opus() -> wire::CodecFormat {
@@ -590,10 +598,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
             }]),
         };
         participant.handle_event(now, Event::EncodingDiscovered(info), &mut sink);
-        let mut builder = crate::rtp::test_utils::H264StreamBuilder::new(ssrc, 1000, 90_000, now);
-        for packet in builder.keyframe(2) {
-            assert!(packet.ext_vals.rid.is_none());
-            let incoming = primary_packet(&packet);
+        for incoming in keyframe(ssrc, 1000, now) {
             participant.measure_incoming_rtp(incoming, Mid::from("camera"), None, now, &mut sink);
         }
         assert_eq!(

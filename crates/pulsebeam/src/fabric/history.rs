@@ -143,8 +143,8 @@ fn excludes_temporal_base(context: &SourceContext, qualified: &Qualified) -> boo
 pub(crate) fn dd_structure(
     profile: Profile,
     qualified: &Qualified,
-) -> Option<crate::rtp::normalize::StreamFacts> {
-    use crate::rtp::{monitor::MAX_LADDER_TARGETS, normalize::StreamFacts};
+) -> Option<crate::rtp::monitor::StreamFacts> {
+    use crate::rtp::monitor::{MAX_LADDER_TARGETS, StreamFacts};
     let descriptor = &qualified.descriptor;
     let structure = descriptor.attached_structure.as_ref()?;
     if !descriptor.start_of_frame
@@ -295,7 +295,7 @@ impl DecodeTargetSample {
 
 #[derive(Default)]
 pub(crate) struct Measurement {
-    pub(crate) structure: Option<crate::rtp::normalize::StreamFacts>,
+    pub(crate) structure: Option<crate::rtp::monitor::StreamFacts>,
     pub(crate) sample: DecodeTargetSample,
 }
 
