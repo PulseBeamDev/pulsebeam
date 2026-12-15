@@ -794,13 +794,11 @@ impl Agent {
     }
     pub async fn close(&self) -> Result<(), Error> {
         self.lease.close.close();
-        self.core.close_observation();
         self.lease.finished.wait().await;
         Ok(())
     }
     pub async fn abort(&self) -> Result<(), Error> {
         self.lease.abort.close();
-        self.core.close_observation();
         self.lease.finished.wait().await;
         Ok(())
     }
@@ -1164,7 +1162,6 @@ where
                 },
             }
         }
-        self.shutdown();
     }
 
     fn wake_core(&mut self) -> bool {
@@ -2326,6 +2323,12 @@ where
         }
     }
     fn shutdown(&mut self) {
+        if self.finished.is_closed() {
+            return;
+        }
+        // A foreign read can await both state and lease retirement. Wake it
+        // from the actor alone, before revoking the owners of its final state.
+        self.core.close_observation();
         while let Ok(command) = self.commands.try_recv() {
             if let Command::RegisterPublication { publication } = command {
                 publication.inner.closed.close();
@@ -2363,7 +2366,6 @@ where
         for waiter in self.close_waiters.drain(..) {
             let _ = waiter.send(Err(Error::Closed));
         }
-        self.core.close_observation();
         self.finished.close();
     }
 }
@@ -2640,7 +2642,16 @@ mod tests {
             agent.state().error.unwrap().code,
             agent_core::ffi::ErrorCode::ConnectionFailed
         );
-        agent.lease.close.close();
+        let mut close = std::pin::pin!(agent.close());
+        std::future::poll_fn(|cx| {
+            assert!(close.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(
+            agent.state().status,
+            agent_core::ffi::AgentStatus::Recovering
+        );
         let closing = agent.snapshot();
         assert!(matches!(agent.join("forbidden".into()), Err(Error::Closed)));
         assert!(matches!(
@@ -2649,6 +2660,8 @@ mod tests {
         ));
         assert_eq!(agent.snapshot(), closing);
         actor.shutdown();
+        close.await.unwrap();
+        assert_eq!(agent.state().status, agent_core::ffi::AgentStatus::Closed);
         assert!(matches!(agent.join("forbidden".into()), Err(Error::Closed)));
     }
 
