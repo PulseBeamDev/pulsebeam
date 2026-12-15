@@ -74,24 +74,24 @@ impl ShardUpdateApplication {
                 }
                 self.pending_update_lifecycle = true;
             }
-            let mut touched = 0usize;
-            let operations = delta.interests.len();
+            let operations = delta.revocations.len();
             let end = self
                 .next_interest
                 .saturating_add(INTEREST_BUDGET)
                 .min(operations);
-            for interest in delta
-                .interests
+            for (grant, cutoff) in delta
+                .revocations
                 .get(self.next_interest..end)
                 .unwrap_or_default()
             {
-                touched = touched.saturating_add(execution.apply_fabric_interests(interest));
+                execution.revoke(grant, *cutoff);
             }
-            self.next_interest = end;
-            #[cfg(not(feature = "sim"))]
-            let _ = touched;
             #[cfg(feature = "sim")]
-            crate::sim_metrics::record_routing_work("grant_revocations", touched);
+            crate::sim_metrics::record_routing_work(
+                "grant_revocations",
+                end.saturating_sub(self.next_interest),
+            );
+            self.next_interest = end;
             if end < operations {
                 self.pending_update = Some(delta);
                 break;

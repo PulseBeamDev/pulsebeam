@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     num::NonZeroUsize,
 };
 
@@ -14,10 +14,11 @@ use crate::{
     },
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey},
     fabric::Emission,
-    id::ShardId,
     participant::ParticipantEffect,
-    route::fabric::{RtpSourceEncoding, subscriber::Target},
-    shard_update::{FabricInterests, ShardUpdateOp},
+    route::fabric::{
+        RtpSourceEncoding,
+        subscriber::{Subscriber as Grant, Target},
+    },
     track::{Track, TrackSelector},
 };
 
@@ -43,7 +44,6 @@ pub(super) struct SelectorPage {
 
 #[derive(Debug, Clone, Copy)]
 struct BoundParticipantLocation {
-    shard: ShardId,
     participant: ParticipantId,
     connection: ConnectionId,
     profile: SignalingProtocol,
@@ -65,7 +65,6 @@ impl BoundParticipantLocation {
 
     fn new(participant: ParticipantId, meta: &super::registry::ParticipantMeta) -> Option<Self> {
         meta.materialized.then_some(Self {
-            shard: meta.shard_id,
             participant,
             connection: meta.connection_id,
             profile: meta.profile,
@@ -87,22 +86,31 @@ impl BoundParticipantLocation {
 }
 
 pub(super) enum TrackLifecycleOperation {
-    Update {
-        shard: ShardId,
-        op: ShardUpdateOp,
+    Install {
+        grant: Grant,
+        source: crate::fabric::Source,
+        selected_encoding: Option<RtpSourceEncoding>,
     },
-    Interests {
-        shard: ShardId,
-        change: FabricInterests,
-    },
+    MatchImport(Grant),
+    Revoke(Grant),
     ParticipantEffect {
-        shard: ShardId,
         connection: ConnectionId,
         #[cfg(test)]
         participant: ParticipantId,
         effect: ParticipantEffect,
         lifetime: crate::keys::PublicationLifetime,
     },
+}
+
+impl TrackLifecycleOperation {
+    pub(super) fn connection(&self) -> ConnectionId {
+        match self {
+            Self::Install { grant, .. } | Self::MatchImport(grant) | Self::Revoke(grant) => {
+                grant.connection()
+            }
+            Self::ParticipantEffect { connection, .. } => *connection,
+        }
+    }
 }
 
 pub(crate) struct TrackLifecycleOutcome {
@@ -124,11 +132,6 @@ impl TrackLifecycleStager {
         }
     }
 
-    fn update(&mut self, shard: ShardId, op: ShardUpdateOp) {
-        self.operations
-            .push(TrackLifecycleOperation::Update { shard, op });
-    }
-
     fn participant(
         &mut self,
         topology: &TrackTopology,
@@ -137,7 +140,6 @@ impl TrackLifecycleStager {
     ) {
         self.operations
             .push(TrackLifecycleOperation::ParticipantEffect {
-                shard: location.shard,
                 connection: location.connection,
                 #[cfg(test)]
                 participant: location.participant,
@@ -391,7 +393,7 @@ impl TrackLifecycle {
     }
 
     /// A routed track is visible only to the connections with verified demand.
-    /// Transit can keep a shard resident without making the source discoverable.
+    /// Transit alone does not make a source discoverable.
     pub(super) fn reconcile_routed_ingress(
         &mut self,
         track: Track,
@@ -1505,38 +1507,21 @@ impl TrackLifecycle {
         }
         let publication = identity.publication_id;
         let change = self.fabric_subscribers.replace(publication, &current);
-        let mut changes = BTreeMap::new();
-        let delta = || FabricInterests {
-            publication,
-            revoke: Vec::new(),
-            cutoff: None,
-            subscribe: Vec::new(),
-        };
-        for grant in change.closed {
-            if let Some((_, meta)) = registry.get_connection(grant.connection()) {
-                changes
-                    .entry(meta.shard_id)
-                    .or_insert_with(delta)
-                    .revoke
-                    .push(grant);
-            }
-        }
-        for subscriber in change.opened {
-            if let Some((participant, meta)) = registry.get_connection(subscriber.connection())
+        stager.operations.extend(
+            change
+                .closed
+                .into_iter()
+                .map(TrackLifecycleOperation::Revoke),
+        );
+        for grant in change.opened {
+            if let Some((participant, meta)) = registry.get_connection(grant.connection())
                 && let Some(location) = BoundParticipantLocation::new(participant, meta)
                 && !desired.is_some_and(|desired| desired.direct_rtp(location))
             {
-                changes
-                    .entry(location.shard)
-                    .or_insert_with(delta)
-                    .subscribe
-                    .push(subscriber);
+                stager
+                    .operations
+                    .push(TrackLifecycleOperation::MatchImport(grant));
             }
-        }
-        for (shard, change) in changes {
-            stager
-                .operations
-                .push(TrackLifecycleOperation::Interests { shard, change });
         }
     }
 
@@ -1576,16 +1561,9 @@ impl TrackLifecycle {
         };
         let whep = desired
             .direct_whep_locations()
-            .map(|location| (location.connection.into(), location.shard));
-        let native = self
-            .direct_native_targets(identity, desired)
-            .filter_map(|target| {
-                let location = desired
-                    .locations
-                    .get(&Subscriber::Connection(target.connection))?;
-                Some((target, location.shard))
-            });
-        for (target, shard) in whep.chain(native) {
+            .map(|location| Target::from(location.connection));
+        let native = self.direct_native_targets(identity, desired);
+        for target in whep.chain(native) {
             let Some(grant) = self.fabric_subscribers.get(identity.publication_id, target) else {
                 continue;
             };
@@ -1607,15 +1585,11 @@ impl TrackLifecycle {
                     sources.len() == 1
                 };
                 if whole || selected_encoding.is_some() {
-                    stager.update(
-                        shard,
-                        ShardUpdateOp::InstallDirectRtp {
-                            shard,
-                            grant: grant.clone(),
-                            source: source.capability.clone(),
-                            selected_encoding,
-                        },
-                    );
+                    stager.operations.push(TrackLifecycleOperation::Install {
+                        grant: grant.clone(),
+                        source: source.capability.clone(),
+                        selected_encoding,
+                    });
                 }
             }
         }
@@ -1740,6 +1714,7 @@ impl TrackLifecycle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::id::ShardId;
     use crate::{
         entity::{RoomId, TrackKind},
         track::{DataLane, SelectionPolicy, Topic, TrackMeta},
@@ -1842,14 +1817,13 @@ mod tests {
             .collect()
     }
 
-    fn fabric_interest_changes(
-        outcome: &TrackLifecycleOutcome,
-    ) -> Vec<(ShardId, &FabricInterests)> {
+    fn grant_changes(outcome: &TrackLifecycleOutcome) -> Vec<&Grant> {
         outcome
             .operations
             .iter()
             .filter_map(|op| match op {
-                TrackLifecycleOperation::Interests { shard, change } => Some((*shard, change)),
+                TrackLifecycleOperation::MatchImport(grant)
+                | TrackLifecycleOperation::Revoke(grant) => Some(grant),
                 _ => None,
             })
             .collect()
@@ -1962,21 +1936,16 @@ mod tests {
         assert!(outcomes.is_empty());
 
         let (identity, outcome) = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let changes = fabric_interest_changes(&outcome);
-        let [(shard, change)] = changes.as_slice() else {
-            panic!("expected one Fabric interest change");
+        let changes = grant_changes(&outcome);
+        let [grant] = changes.as_slice() else {
+            panic!("expected one viewer grant")
         };
-        assert_eq!(*shard, ShardId::new(0));
-        assert_eq!(change.publication, identity.publication_id);
+        assert_eq!(grant.publication(), identity.publication_id);
         assert_eq!(
-            change
-                .subscribe
-                .iter()
-                .map(crate::route::fabric::subscriber::Subscriber::connection)
-                .collect::<Vec<_>>(),
-            [registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id]
+            grant.connection(),
+            registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id
         );
-        assert!(change.revoke.is_empty());
+        assert!(grant.is_live());
         assert_eq!(
             effect_kinds(&outcome),
             vec![
@@ -2339,13 +2308,12 @@ mod tests {
                     &registry,
                 )
                 .unwrap();
-            assert!(!staged.operations.iter().any(|op| matches!(
-                op,
-                TrackLifecycleOperation::Update {
-                    op: ShardUpdateOp::InstallDirectRtp { .. },
-                    ..
-                }
-            )));
+            assert!(
+                !staged
+                    .operations
+                    .iter()
+                    .any(|op| matches!(op, TrackLifecycleOperation::Install { .. }))
+            );
             high
         });
         let publisher = actor.publisher(emission, None, None).unwrap();
@@ -2356,15 +2324,10 @@ mod tests {
             .operations
             .iter()
             .filter_map(|operation| match operation {
-                TrackLifecycleOperation::Update {
-                    op:
-                        ShardUpdateOp::InstallDirectRtp {
-                            grant,
-                            selected_encoding,
-                            source,
-                            ..
-                        },
-                    ..
+                TrackLifecycleOperation::Install {
+                    grant,
+                    selected_encoding,
+                    source,
                 } => {
                     assert_eq!(source.incarnation(), publisher.source().incarnation());
                     assert_eq!(*selected_encoding, (native && selected).then_some(encoding));
@@ -2846,7 +2809,7 @@ mod tests {
     }
 
     #[test]
-    fn active_remote_shards_are_independent() {
+    fn withdrawing_one_viewer_preserves_the_other() {
         let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1), (3, 1, 2)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
@@ -2903,18 +2866,13 @@ mod tests {
             vec![EffectKind::CandidateAdded, EffectKind::Subscribed]
         );
         let connection = registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id;
-        let changes = fabric_interest_changes(&first);
-        let [(shard, change)] = changes.as_slice() else {
-            panic!("expected one Fabric interest");
+        let changes = grant_changes(&first);
+        let [held] = changes.as_slice() else {
+            panic!("one viewer owns the overlapping interests")
         };
-        assert_eq!(*shard, ShardId::new(0));
-        assert_eq!(change.publication, identity.publication_id);
-        let [held] = change.subscribe.as_slice() else {
-            panic!("one subscriber owns the overlapping interests");
-        };
+        assert_eq!(held.publication(), identity.publication_id);
         assert_eq!(held.connection(), connection);
         assert!(held.is_live());
-        assert!(change.revoke.is_empty());
 
         let second = lifecycle
             .subscribe(
@@ -2927,24 +2885,13 @@ mod tests {
             .pop()
             .unwrap();
         assert!(effect_kinds(&second).is_empty());
-        assert!(fabric_interest_changes(&second).is_empty());
-
-        let mut moved = lifecycle.desired_state(identity, &registry);
-        moved
-            .locations
-            .get_mut(&endpoint(2, 1).into())
-            .unwrap()
-            .shard = ShardId::new(1);
-        let mut stager = TrackLifecycleStager::new(second.generation);
-        lifecycle.stage_fabric_interests(identity, &registry, Some(&moved), &mut stager);
-        assert!(fabric_interest_changes(&stager.finish()).is_empty());
-
+        assert!(grant_changes(&second).is_empty());
         let remove_exact = lifecycle
             .unsubscribe(room(1), participant(2), exact, &registry)
             .pop()
             .unwrap();
         assert!(effect_kinds(&remove_exact).is_empty());
-        assert!(fabric_interest_changes(&remove_exact).is_empty());
+        assert!(grant_changes(&remove_exact).is_empty());
         assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
         assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
 
@@ -2953,15 +2900,12 @@ mod tests {
             .pop()
             .unwrap();
         assert!(!held.is_live());
-        let changes = fabric_interest_changes(&remove_last);
-        let [(_, change)] = changes.as_slice() else {
-            panic!("expected one Fabric revocation");
+        let changes = grant_changes(&remove_last);
+        let [grant] = changes.as_slice() else {
+            panic!("expected one Fabric revocation")
         };
-        assert_eq!(change.publication, identity.publication_id);
-        assert_eq!(change.revoke.len(), 1);
-        assert_eq!(change.revoke[0].connection(), connection);
-        assert!(!change.revoke[0].is_live());
-        assert!(change.subscribe.is_empty());
+        assert!(grant.same_grant(held));
+        assert!(!grant.is_live());
         assert_eq!(
             effect_kinds(&remove_last),
             vec![EffectKind::Unsubscribed, EffectKind::CandidateRemoved]
@@ -3504,16 +3448,13 @@ mod tests {
             ]
         );
         let connection = registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id;
-        let changes = fabric_interest_changes(&outcome);
-        let [(shard, change)] = changes.as_slice() else {
-            panic!("publication removal must revoke its exact interest");
+        let changes = grant_changes(&outcome);
+        let [grant] = changes.as_slice() else {
+            panic!("publication removal must revoke its exact interest")
         };
-        assert_eq!(*shard, ShardId::new(1));
-        assert_eq!(change.publication, identity.publication_id);
-        assert_eq!(change.revoke.len(), 1);
-        assert_eq!(change.revoke[0].connection(), connection);
-        assert!(!change.revoke[0].is_live());
-        assert!(change.subscribe.is_empty());
+        assert_eq!(grant.publication(), identity.publication_id);
+        assert_eq!(grant.connection(), connection);
+        assert!(!grant.is_live());
         assert!(!lifecycle.topology.contains(identity));
     }
 
@@ -3886,10 +3827,14 @@ mod tests {
             .iter()
             .find_map(|operation| match operation {
                 TrackLifecycleOperation::ParticipantEffect {
-                    shard,
+                    connection,
                     effect: ParticipantEffect::TrackCandidateAdded { track },
                     ..
-                } if *shard == ShardId::new(1) => Some(track.id()),
+                } if *connection
+                    == registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id =>
+                {
+                    Some(track.id())
+                }
                 _ => None,
             });
 

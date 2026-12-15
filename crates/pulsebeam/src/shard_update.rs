@@ -3,8 +3,8 @@
 
 use std::collections::VecDeque;
 
-use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
+use crate::{entity::ConnectionId, route::fabric::subscriber::Subscriber};
 
 use crate::route::NodeTransportAddress;
 use pulsebeam_queue as mailbox;
@@ -16,14 +16,6 @@ pub(crate) type RtcInstallReceipt = (ConnectionId, NodeTransportAddress);
 pub(crate) struct PacketCutoff {
     pub connection: ConnectionId,
     pub reference: u64,
-}
-
-#[derive(Debug)]
-pub(crate) struct FabricInterests {
-    pub publication: PublicationKey,
-    pub revoke: Vec<crate::route::fabric::subscriber::Subscriber>,
-    pub cutoff: Option<PacketCutoff>,
-    pub subscribe: Vec<crate::route::fabric::subscriber::Subscriber>,
 }
 
 #[derive(Debug, Clone)]
@@ -53,7 +45,7 @@ pub(crate) struct ShardUpdate {
         crate::keys::PublicationLifetime,
     )>,
     pub lifecycle: Vec<ShardUpdateOp>,
-    pub interests: Vec<FabricInterests>,
+    pub revocations: Vec<(Subscriber, Option<PacketCutoff>)>,
 
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub endpoint_cutoffs: Vec<(ConnectionId, oneshot::Sender<()>)>,
@@ -67,7 +59,7 @@ impl ShardUpdate {
             generation,
             participant_effects: Vec::new(),
             lifecycle: Vec::new(),
-            interests: Vec::new(),
+            revocations: Vec::new(),
 
             cutoff_acks: Vec::new(),
             endpoint_cutoffs: Vec::new(),
@@ -78,7 +70,7 @@ impl ShardUpdate {
     fn is_empty(&self) -> bool {
         self.participant_effects.is_empty()
             && self.lifecycle.is_empty()
-            && self.interests.is_empty()
+            && self.revocations.is_empty()
             && self.cutoff_acks.is_empty()
             && self.endpoint_cutoffs.is_empty()
             && self.packet_cutoffs.is_empty()
@@ -178,14 +170,19 @@ impl ShardUpdateWriter {
             .push((connection, effect, lifetime));
     }
 
-    pub fn stage_interests(&mut self, generation: u64, interests: FabricInterests) {
+    pub fn stage_revoke(
+        &mut self,
+        generation: u64,
+        grant: Subscriber,
+        cutoff: Option<PacketCutoff>,
+    ) {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
         if commit.generation != generation {
-            pulsebeam_runtime::fatal!("Fabric interests must target their shard generation");
+            pulsebeam_runtime::fatal!("grant withdrawal must target its generation");
         }
-        commit.interests.push(interests);
+        commit.revocations.push((grant, cutoff));
     }
 
     pub fn publish(&mut self) -> Option<u64> {

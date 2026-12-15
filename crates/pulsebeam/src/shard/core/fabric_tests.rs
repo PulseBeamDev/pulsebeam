@@ -6,7 +6,7 @@ use crate::{
     entity::{ConnectionId, TrackKind},
     id::ShardId,
     route::TransportRoute,
-    shard_update::{FabricInterests, ShardUpdateOp},
+    shard_update::ShardUpdateOp,
 };
 
 #[test]
@@ -331,12 +331,9 @@ impl DirectRtpFixture {
             })
             .collect();
         let change = self.grants.replace(self.publication, &targets);
-        self.execution.apply_fabric_interests(&FabricInterests {
-            publication: self.publication,
-            revoke: change.closed,
-            cutoff: None,
-            subscribe: Vec::new(),
-        });
+        for grant in change.closed {
+            self.execution.revoke(&grant, None);
+        }
         for grant in change.opened {
             self.execution
                 .apply_lifecycle_op(&ShardUpdateOp::InstallDirectRtp {
@@ -408,12 +405,9 @@ impl DirectRtpFixture {
         self.stage_udp(handoff);
         let change = self.grants.replace(self.publication, &Default::default());
         self.assert_udp_refused(handoff);
-        self.execution.apply_fabric_interests(&FabricInterests {
-            publication: self.publication,
-            revoke: change.closed,
-            cutoff: None,
-            subscribe: Vec::new(),
-        });
+        for grant in change.closed {
+            self.execution.revoke(&grant, None);
+        }
     }
 
     pub(crate) fn prove_scoped_tcp_cutoff(&mut self, handoff: Handoff, receiver: Option<u64>) {
@@ -475,15 +469,9 @@ impl DirectRtpFixture {
         let mark_revocation = receiver.is_none().then_some(key);
         let (mut updates, rx) = new_shard_update(shard);
         let mut application = crate::shard::updates::ShardUpdateApplication::new(shard, rx);
-        updates.stage_interests(
-            1,
-            FabricInterests {
-                publication: self.publication,
-                revoke: revoked.closed,
-                cutoff: mark_revocation,
-                subscribe: Vec::new(),
-            },
-        );
+        for grant in revoked.closed {
+            updates.stage_revoke(1, grant, mark_revocation);
+        }
         let mut applied = updates.stage_cutoff(1);
         let mut retired = updates.stage_packet_cutoff(1, key);
         updates.publish();
@@ -508,15 +496,7 @@ impl DirectRtpFixture {
             .unwrap()
             .authority;
         assert!(exact_successor.is_live());
-        updates.stage_interests(
-            2,
-            FabricInterests {
-                publication: self.publication,
-                revoke: vec![exact],
-                cutoff: mark_revocation,
-                subscribe: Vec::new(),
-            },
-        );
+        updates.stage_revoke(2, exact, mark_revocation);
         let mut repeated = updates.stage_packet_cutoff(2, key);
         let mut unrelated = updates.stage_packet_cutoff(
             2,

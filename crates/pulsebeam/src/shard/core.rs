@@ -367,27 +367,25 @@ impl ShardExecution {
         true
     }
 
-    pub(super) fn apply_fabric_interests(
+    pub(super) fn revoke(
         &mut self,
-        change: &crate::shard_update::FabricInterests,
-    ) -> usize {
-        for grant in &change.revoke {
-            if grant.publication() != change.publication {
-                continue;
-            }
-            let connection = grant.connection();
-            if !grant.is_live() {
-                let drained = change.cutoff.map(|key| {
-                    let (tx, receipt) = oneshot::channel();
-                    let drain = self.packet_drains.entry(key).or_default();
-                    drain.pending = drain.pending.saturating_add(1);
-                    self.packet_fences.push(PacketFence { key, receipt });
-                    tx
-                });
-                self.fence_writer(connection, WriterFence::Revoke(grant.clone(), drained));
-            }
+        grant: &crate::route::fabric::subscriber::Subscriber,
+        cutoff: Option<PacketCutoff>,
+    ) {
+        if grant.is_live() {
+            return;
         }
-        change.revoke.len()
+        let drained = cutoff.map(|key| {
+            let (tx, receipt) = oneshot::channel();
+            let drain = self.packet_drains.entry(key).or_default();
+            drain.pending = drain.pending.saturating_add(1);
+            self.packet_fences.push(PacketFence { key, receipt });
+            tx
+        });
+        self.fence_writer(
+            grant.connection(),
+            WriterFence::Revoke(grant.clone(), drained),
+        );
     }
     fn deliver_udp(&mut self, frame: ShardFrame) {
         let ShardFrame {
@@ -1018,15 +1016,7 @@ mod wrong_owner_tests {
                 &std::collections::BTreeSet::from([connection.into()]),
             );
             let withdrawn = grants.replace(publication, &Default::default());
-            writer.stage_interests(
-                1,
-                crate::shard_update::FabricInterests {
-                    publication,
-                    revoke: withdrawn.closed,
-                    subscribe: Vec::new(),
-                    cutoff: None,
-                },
-            );
+            writer.stage_revoke(1, withdrawn.closed.into_iter().next().unwrap(), None);
         }
         let mut retirement = writer.stage_cutoff(1);
         assert_eq!(writer.publish(), Some(1));

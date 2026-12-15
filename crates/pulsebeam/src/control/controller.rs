@@ -2316,8 +2316,7 @@ impl ControllerActor {
                     &self.core.registry,
                 ) {
                     self.observe_native_source(&meta, false);
-                    self.apply_track_lifecycle(outcome);
-                    self.publish_staged();
+                    self.publish_track_lifecycle(outcome);
                 }
             }
             ShardEvent::OwnedSubscriptionSet {
@@ -2585,28 +2584,24 @@ impl ControllerActor {
             // A disabled receiver can still have its exact TCP writer draining.
             *touched = Fence::Packet;
         }
-        for mut outcome in outcomes {
-            for op in &mut outcome.operations {
-                let (target, fence) = match op {
-                    TrackLifecycleOperation::Interests { shard, change }
-                        if !change.revoke.is_empty() =>
-                    {
-                        change.cutoff = Some(packet);
-                        (*shard, Fence::Packet)
-                    }
-                    TrackLifecycleOperation::Update { shard, .. }
-                    | TrackLifecycleOperation::Interests { shard, .. }
-                    | TrackLifecycleOperation::ParticipantEffect { shard, .. } => {
-                        (*shard, Fence::Applied)
-                    }
+        for outcome in outcomes {
+            for op in &outcome.operations {
+                let Some((_, owner)) = self.core.registry.get_connection(op.connection()) else {
+                    continue;
                 };
-                if let Some(touched) = affected.get_mut(target.index())
-                    && !matches!(touched, Fence::Packet)
-                {
-                    *touched = fence;
+                if let Some(touched) = affected.get_mut(owner.shard_id.index()) {
+                    if matches!(op, TrackLifecycleOperation::Revoke(_)) {
+                        *touched = Fence::Packet;
+                    } else if matches!(touched, Fence::None) {
+                        *touched = Fence::Applied;
+                    }
                 }
             }
-            self.apply_track_lifecycle(outcome);
+            let last = outcome.generation == generation;
+            self.stage_lifecycle(outcome, Some(packet));
+            if !last {
+                self.publish_staged();
+            }
         }
         if !admitted {
             // Local execution is fenced; withdraw topology even if receipt credit is unavailable.
@@ -2890,83 +2885,74 @@ impl ControllerActor {
 }
 
 impl ControllerActor {
-    fn apply_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
+    fn stage_lifecycle(
+        &mut self,
+        outcome: TrackLifecycleOutcome,
+        cutoff: Option<crate::shard_update::PacketCutoff>,
+    ) {
         if let Some(scope) = outcome.withdraw_import
             && let Some(links) = &mut self.links
         {
             links.withdraw_import(scope);
         }
         for operation in outcome.operations {
-            match operation {
-                TrackLifecycleOperation::Update { shard, op } => {
-                    self.stage_update_at(shard, outcome.generation, op);
-                }
-                TrackLifecycleOperation::Interests { shard, change } => {
-                    if !change.subscribe.is_empty()
-                        && let Some(source) = self.links.as_ref().and_then(|links| {
-                            links.imported_source(
-                                change.publication,
-                                pulsebeam_runtime::time::Instant::now(),
-                            )
-                        })
-                    {
-                        for grant in &change.subscribe {
-                            self.stage_update_at(
-                                shard,
-                                outcome.generation,
-                                crate::shard_update::ShardUpdateOp::InstallDirectRtp {
-                                    shard,
-                                    grant: grant.clone(),
-                                    source: source.clone(),
-                                    selected_encoding: None,
-                                },
-                            );
-                        }
-                    }
-                    if change.revoke.is_empty() {
-                        continue;
-                    }
-                    let Some(writer) = self.updates.get_mut(shard.index()) else {
-                        debug_assert!(false, "Fabric interests must target a live shard");
-                        continue;
-                    };
-                    writer.stage_interests(outcome.generation, change);
-                    self.mark_update_touched(shard);
-                }
-                TrackLifecycleOperation::ParticipantEffect {
-                    shard,
-                    connection,
-                    effect,
-                    lifetime,
-                    ..
-                } => self.stage_participant_at(
-                    shard,
-                    outcome.generation,
-                    connection,
-                    effect,
-                    lifetime,
-                ),
-            }
+            self.stage_operation(outcome.generation, operation, cutoff);
         }
     }
 
-    fn publish_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
-        self.apply_track_lifecycle(outcome);
-        self.publish_staged();
-    }
-
-    fn stage_update_at(
+    fn stage_operation(
         &mut self,
-        shard: ShardId,
         generation: u64,
-        op: crate::shard_update::ShardUpdateOp,
+        op: TrackLifecycleOperation,
+        cutoff: Option<crate::shard_update::PacketCutoff>,
     ) {
-        let Some(update) = self.updates.get_mut(shard.index()) else {
-            debug_assert!(false, "an update must target a live shard");
+        let connection = op.connection();
+        let Some((_, owner)) = self.core.registry.get_connection(connection) else {
             return;
         };
-        update.stage(generation, op);
+        let shard = owner.shard_id;
+        let Some(writer) = self.updates.get_mut(shard.index()) else {
+            debug_assert!(false, "endpoint has no socket owner");
+            return;
+        };
+        let install = |grant, source, selected_encoding| {
+            crate::shard_update::ShardUpdateOp::InstallDirectRtp {
+                shard,
+                grant,
+                source,
+                selected_encoding,
+            }
+        };
+        match op {
+            TrackLifecycleOperation::MatchImport(grant) => {
+                let Some(source) = self.links.as_ref().and_then(|links| {
+                    links.imported_source(
+                        grant.publication(),
+                        pulsebeam_runtime::time::Instant::now(),
+                    )
+                }) else {
+                    return;
+                };
+                writer.stage(generation, install(grant, source, None));
+            }
+            TrackLifecycleOperation::Install {
+                grant,
+                source,
+                selected_encoding,
+            } => writer.stage(generation, install(grant, source, selected_encoding)),
+            TrackLifecycleOperation::Revoke(grant) => {
+                writer.stage_revoke(generation, grant, cutoff);
+            }
+            TrackLifecycleOperation::ParticipantEffect {
+                effect, lifetime, ..
+            } => writer.stage_participant_effect(generation, connection, effect, lifetime),
+        }
         self.mark_update_touched(shard);
+    }
+
+    fn publish_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
+        self.stage_lifecycle(outcome, None);
+        self.publish_staged();
     }
 
     fn stage_peer_wan_live_receive(
@@ -2988,19 +2974,15 @@ impl ControllerActor {
             let generation = self.lifecycle.next_generation();
             let grants: Vec<_> = self.lifecycle.viewers(publication).cloned().collect();
             for grant in grants {
-                if let Some((_, owner)) = self.core.registry.get_connection(grant.connection()) {
-                    let shard = owner.shard_id;
-                    self.stage_update_at(
-                        shard,
-                        generation,
-                        crate::shard_update::ShardUpdateOp::InstallDirectRtp {
-                            shard,
-                            grant,
-                            source: source.clone(),
-                            selected_encoding: None,
-                        },
-                    );
-                }
+                self.stage_operation(
+                    generation,
+                    TrackLifecycleOperation::Install {
+                        grant,
+                        source: source.clone(),
+                        selected_encoding: None,
+                    },
+                    None,
+                );
             }
             self.publish_staged();
         }
@@ -3108,22 +3090,6 @@ impl ControllerActor {
                     .then(|| ((room, publisher.anchor), publisher.sample(None)))
             })
             .collect()
-    }
-
-    fn stage_participant_at(
-        &mut self,
-        shard: ShardId,
-        generation: u64,
-        connection: ConnectionId,
-        effect: crate::participant::ParticipantEffect,
-        lifetime: crate::keys::PublicationLifetime,
-    ) {
-        let Some(update) = self.updates.get_mut(shard.index()) else {
-            debug_assert!(false, "participant effects must target a live shard");
-            return;
-        };
-        update.stage_participant_effect(generation, connection, effect, lifetime);
-        self.mark_update_touched(shard);
     }
 
     fn publish_staged(&mut self) {
@@ -4025,7 +3991,7 @@ impl ControllerActor {
             })
             .map(|track| track.meta().clone())
             .collect();
-        let mut outcomes = self.lifecycle.remove_connection(
+        let outcomes = self.lifecycle.remove_connection(
             meta.endpoint(),
             meta.connection_id,
             &self.core.registry,
@@ -4033,24 +3999,13 @@ impl ControllerActor {
         for source in sources {
             self.observe_native_source(&source, false);
         }
-        let generation = outcomes
-            .first()
-            .map(|outcome| outcome.generation)
-            .unwrap_or_else(|| self.lifecycle.next_generation());
-        if let Some(outcome) = outcomes.first()
-            && outcome.generation == generation
-        {
-            let outcome = outcomes.remove(0);
-            self.apply_track_lifecycle(outcome);
+        for outcome in outcomes {
+            self.publish_track_lifecycle(outcome);
         }
         if remove_current {
             let _ = self
                 .core
                 .remove_incarnation(&participant, meta.connection_id);
-        }
-        self.publish_staged();
-        for outcome in outcomes {
-            self.publish_track_lifecycle(outcome);
         }
         if remove_current && let Some(endpoint) = meta.endpoint() {
             self.reconcile_peer_source_changes(
@@ -6749,13 +6704,14 @@ mod replacement_tests {
         }
         assert!(destination.cutoff_acks.is_empty());
         let (packet, drained) = destination.packet_cutoffs.pop().unwrap();
-        assert!(destination.interests.iter().any(|change| {
-            change.cutoff == Some(packet)
-                && change
-                    .revoke
-                    .iter()
-                    .any(|grant| grant.connection() == connection_id(3) && !grant.is_live())
-        }));
+        assert!(
+            destination
+                .revocations
+                .iter()
+                .any(|(grant, cutoff)| *cutoff == Some(packet)
+                    && grant.connection() == connection_id(3)
+                    && !grant.is_live())
+        );
         actor.handle_shard_event((
             ShardId::new(0),
             ShardEvent::OwnedTrackUnpublished {
@@ -7756,13 +7712,7 @@ mod replacement_tests {
         let mut withdrawn = false;
         while let Ok(update) = receiver_updates.try_recv() {
             withdrawn |= update.participant_effects.iter().any(|(connection,effect,held)| *connection == subscriber_connection && *held == lifetime && matches!(effect, ParticipantEffect::TrackUnsubscribed {publication_id} if *publication_id==low_publication));
-            assert!(
-                update
-                    .interests
-                    .iter()
-                    .flat_map(|change| &change.revoke)
-                    .all(|grant| !grant.is_live())
-            );
+            assert!(update.revocations.iter().all(|(grant, _)| !grant.is_live()));
         }
         assert!(withdrawn, "local binding survived defeat");
         let mut removed_track = false;

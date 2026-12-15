@@ -552,12 +552,12 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             index < 2
         );
         if index >= 2 {
-            assert!(outcome.operations.iter().all(|operation| match operation {
-                TrackLifecycleOperation::Update { shard, .. }
-                | TrackLifecycleOperation::Interests { shard, .. }
-                | TrackLifecycleOperation::ParticipantEffect { shard, .. } =>
-                    *shard != ShardId::new(1),
-            }));
+            assert!(
+                outcome
+                    .operations
+                    .iter()
+                    .all(|operation| operation.connection() != connection_id(3))
+            );
         }
     }
     lease.permissions = permissions(
