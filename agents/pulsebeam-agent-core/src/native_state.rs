@@ -155,33 +155,24 @@ pub(crate) struct Offer {
     pub(crate) source_revision: u64,
 }
 
+struct SelectorAssembly {
+    total: u32,
+    status: i32,
+    matches: Vec<wire::LogicalSourceAddress>,
+    bytes: usize,
+}
+
 struct Owned {
     resource: Resource,
     sent_revision: u64,
     declared_grant: u64,
     sent: wire::ResourceSpec,
     confirmed: Option<wire::ConfirmedState>,
-    selector_revision: u64,
-    selector_assembly: Option<wire::ConfirmedState>,
+    selector_assembly: Option<SelectorAssembly>,
     retiring: bool,
 }
 
 impl Owned {
-    fn assembly_bytes(state: &wire::ConfirmedState) -> usize {
-        let Some(wire::confirmed_state::Value::SubscriptionSelector(selector)) =
-            state.value.as_ref()
-        else {
-            return 0;
-        };
-        let capacity = selector
-            .membership
-            .as_ref()
-            .map_or(0, |span| span.total as usize);
-        state
-            .encoded_len()
-            .saturating_add(capacity.saturating_mul(size_of::<wire::LogicalSourceAddress>()))
-    }
-
     fn awaiting_evaluation(&self) -> bool {
         self.confirmed.as_ref().is_none_or(|state| {
             !session_effect::evaluation_covers(state.evaluated_revision, self.sent_revision)
@@ -197,7 +188,7 @@ impl Owned {
             .saturating_add(
                 self.selector_assembly
                     .as_ref()
-                    .map_or(0, Self::assembly_bytes),
+                    .map_or(0, |assembly| assembly.bytes),
             )
     }
 }
@@ -416,7 +407,6 @@ impl NativeState {
             declared_grant: previous.map_or(self.subscription_grant, |owned| owned.declared_grant),
             sent,
             confirmed: previous.and_then(|owned| owned.confirmed.clone()),
-            selector_revision: previous.map_or(0, |owned| owned.selector_revision),
             selector_assembly: None,
             retiring,
         };
@@ -438,125 +428,15 @@ impl NativeState {
     fn take_selector_assembly(
         &mut self,
         reference: u64,
-    ) -> Result<Option<wire::ConfirmedState>, SignalingError> {
+    ) -> Result<Option<SelectorAssembly>, SignalingError> {
         let assembly = self
             .owned
             .get_mut(&reference)
             .and_then(|owned| owned.selector_assembly.take());
         if let Some(assembly) = &assembly {
-            self.account(Owned::assembly_bytes(assembly), 0)?;
+            self.account(assembly.bytes, 0)?;
         }
         Ok(assembly)
-    }
-
-    fn stage_selector_slice(
-        &mut self,
-        reference: u64,
-        state: wire::ConfirmedState,
-    ) -> Result<Option<wire::ConfirmedState>, SignalingError> {
-        let Some(wire::confirmed_state::Value::SubscriptionSelector(slice)) = state.value.as_ref()
-        else {
-            self.take_selector_assembly(reference)?;
-            return Ok(Some(state));
-        };
-        let Some(span) = slice.membership.as_ref() else {
-            self.take_selector_assembly(reference)?;
-            return Ok(Some(state));
-        };
-        let owned = self
-            .owned
-            .get(&reference)
-            .ok_or(SignalingError::Invalid("unknown selector reference"))?;
-        if owned.retiring || state.evaluated_revision < owned.sent_revision {
-            return Ok(None);
-        }
-        if state.evaluated_revision > owned.sent_revision
-            || !matches!(owned.resource, Resource::SubscriptionSelector(_))
-            || !slice.spec.as_ref().is_some_and(|spec| {
-                if state.rejection.is_some() {
-                    validation::declarations_equivalent(spec, &owned.sent)
-                } else {
-                    specs_equal(spec, &owned.sent)
-                }
-            })
-            || self
-                .session
-                .as_ref()
-                .and_then(|session| session.authorization.as_ref())
-                .is_none()
-        {
-            return Err(SignalingError::Invalid("selector membership authority"));
-        }
-        let offset = span.offset as usize;
-        let total = span.total as usize;
-        if total > validation::MAX_SELECTOR_MATCHES
-            || offset.saturating_add(slice.matches.len()) > total
-            || (total != 0 && slice.matches.is_empty())
-        {
-            return Err(SignalingError::Invalid("selector membership span"));
-        }
-        if span.revision < owned.selector_revision
-            || (offset == 0 && span.revision == owned.selector_revision)
-        {
-            return Ok(None);
-        }
-        let mut assembly =
-            if offset == 0 {
-                self.take_selector_assembly(reference)?;
-                self.owned
-                    .get_mut(&reference)
-                    .ok_or(SignalingError::Invalid("unknown selector reference"))?
-                    .selector_revision = span.revision;
-                state
-            } else {
-                if span.revision != owned.selector_revision {
-                    self.take_selector_assembly(reference)?;
-                    return Ok(None);
-                }
-                let Some(mut assembly) = self.take_selector_assembly(reference)? else {
-                    return Ok(None);
-                };
-                let Some(wire::confirmed_state::Value::SubscriptionSelector(base)) =
-                    &mut assembly.value
-                else {
-                    return Err(SignalingError::Invalid("selector assembly value"));
-                };
-                if base.membership.as_ref().map(|base| base.total) != Some(span.total)
-                    || base.status != slice.status
-                    || base.spec != slice.spec
-                    || assembly.evaluated_revision != state.evaluated_revision
-                    || assembly.rejection != state.rejection
-                    || base.matches.len() != offset
-                    || base.matches.last().zip(slice.matches.first()).is_some_and(
-                        |(last, first)| selector_address_key(last) >= selector_address_key(first),
-                    )
-                {
-                    return Ok(None);
-                }
-                let Some(wire::confirmed_state::Value::SubscriptionSelector(slice)) = state.value
-                else {
-                    return Err(SignalingError::Invalid("selector continuation value"));
-                };
-                base.matches.extend(slice.matches);
-                assembly
-            };
-        let Some(wire::confirmed_state::Value::SubscriptionSelector(base)) = &mut assembly.value
-        else {
-            return Err(SignalingError::Invalid("selector assembly value"));
-        };
-        if base.matches.len() == total {
-            // Framing geometry is not exposed to projection or evaluated as a new value.
-            base.membership = None;
-            return Ok(Some(assembly));
-        }
-        base.matches
-            .reserve_exact(total.saturating_sub(base.matches.len()));
-        self.account(0, Owned::assembly_bytes(&assembly))?;
-        self.owned
-            .get_mut(&reference)
-            .ok_or(SignalingError::Invalid("unknown selector reference"))?
-            .selector_assembly = Some(assembly);
-        Ok(None)
     }
 
     fn apply_owned(
@@ -1016,15 +896,6 @@ fn source_track(state: &wire::ConfirmedState) -> Option<&wire::Track> {
         wire::confirmed_state::Value::LogicalSubscription(lookup) => lookup.source.as_ref(),
         _ => None,
     }
-}
-
-fn selector_address_key(address: &wire::LogicalSourceAddress) -> (&str, &str, i32, &str) {
-    (
-        &address.room,
-        &address.participant_id,
-        address.kind,
-        &address.track_id,
-    )
 }
 
 fn specs_equal(left: &wire::ResourceSpec, right: &wire::ResourceSpec) -> bool {

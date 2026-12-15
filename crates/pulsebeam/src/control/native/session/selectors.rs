@@ -17,6 +17,25 @@ struct Build {
     dirty: bool,
 }
 
+fn replacement(
+    previous: &wire::ConfirmedState,
+    spec: &wire::ResourceSpec,
+    status: wire::SelectorMatchStatus,
+    matches: Vec<wire::LogicalSourceAddress>,
+) -> wire::ConfirmedState {
+    wire::ConfirmedState {
+        evaluated_revision: previous.evaluated_revision,
+        rejection: previous.rejection.clone(),
+        value: Some(wire::confirmed_state::Value::SubscriptionSelector(
+            Box::new(wire::SubscriptionSelectorState {
+                spec: Some(spec.clone()),
+                status: status.into(),
+                matches,
+            }),
+        )),
+    }
+}
+
 impl Selectors {
     pub(super) fn full(&self) -> bool {
         self.by_reference.len() >= validation::MAX_SELECTOR_DECLARATIONS
@@ -74,19 +93,22 @@ impl NativeSession {
         let references: Vec<_> = self.selectors.by_reference.keys().copied().collect();
         for reference in references {
             let key = Key::Owned(reference);
-            let mut value = self
+            let previous = &self
                 .rows
                 .get(&key)
                 .ok_or(OutputError::InvalidObservation)?
-                .value
-                .clone();
-            let Some(wire::confirmed_state::Value::SubscriptionSelector(state)) = &mut value.value
+                .value;
+            let Some(wire::confirmed_state::Value::SubscriptionSelector(state)) = &previous.value
             else {
                 return Err(OutputError::InvalidObservation);
             };
-            if state.spec.as_ref().is_some_and(enabled) {
-                state.status = wire::SelectorMatchStatus::Pending as i32;
-                state.matches.clear();
+            if let Some(spec) = state.spec.as_ref().filter(|spec| enabled(spec)) {
+                let value = replacement(
+                    previous,
+                    spec,
+                    wire::SelectorMatchStatus::Pending,
+                    Vec::new(),
+                );
                 self.selectors
                     .by_reference
                     .insert(reference, Some(Build::default()));
@@ -163,13 +185,12 @@ impl NativeSession {
         };
         self.selectors.cursor = reference;
         let key = Key::Owned(reference);
-        let mut value = self
+        let previous = &self
             .rows
             .get(&key)
             .ok_or(OutputError::InvalidObservation)?
-            .value
-            .clone();
-        let Some(wire::confirmed_state::Value::SubscriptionSelector(state)) = &mut value.value
+            .value;
+        let Some(wire::confirmed_state::Value::SubscriptionSelector(state)) = &previous.value
         else {
             return Err(OutputError::InvalidObservation);
         };
@@ -215,19 +236,19 @@ impl NativeSession {
             build.after = Some(after);
             return Ok(());
         }
-        state.matches = std::mem::take(&mut build.matches);
-        state.status = if limited {
-            Overflow
-        } else if state.matches.is_empty() && !page.empty_confirmed {
-            Pending
-        } else {
-            Complete
-        } as i32;
         if build.dirty {
             // A matching name may have appeared behind this build's cursor.
             *build = Build::default();
             return Ok(());
         }
+        let status = if limited {
+            Overflow
+        } else if build.matches.is_empty() && !page.empty_confirmed {
+            Pending
+        } else {
+            Complete
+        };
+        let value = replacement(previous, spec, status, std::mem::take(&mut build.matches));
         *work = None;
         self.put(key, value)
     }

@@ -367,6 +367,55 @@ fn selector_commits_only_a_completed_current_cut_and_reopens_on_renewal() {
         code: wire::FailureCode::PermissionDenied.into(),
         diagnostic: String::new(),
     });
+    // A broken continuation cannot displace a complete set.
+    let after = client.control_deadline().unwrap();
+    let first = query(&mut client, after);
+    assert!(
+        answer(
+            &mut client,
+            first.request,
+            9,
+            page(13, 0, "duplicate"),
+            after
+        )
+        .is_empty()
+    );
+    let next = query(&mut client, after);
+    assert!(
+        answer(
+            &mut client,
+            next.request,
+            9,
+            page(13, 1, "duplicate"),
+            after
+        )
+        .is_empty()
+    );
+    assert_eq!(client.selector_snapshot(5).unwrap().matches.len(), 100);
+    let after = client.control_deadline().unwrap();
+    assert_eq!(poll(&mut client, after).intent.as_ref(), Some(&desired));
+    assert!(
+        reply(
+            &mut client,
+            after,
+            &desired,
+            17,
+            1,
+            Outcome::Selector(wire::control_result::SelectorAccepted {})
+        )
+        .is_empty()
+    );
+    assert_eq!(client.selector_snapshot(5).unwrap().matches.len(), 100);
+    let after = client.control_deadline().unwrap();
+    let reset = query(&mut client, after);
+    assert_eq!((reset.cut, reset.offset), (0, 0));
+    let empty = Page::Page(wire::ControlSelectorPage {
+        cut: 14,
+        status: wire::SelectorMatchStatus::Complete.into(),
+        ..Default::default()
+    });
+    assert_eq!(answer(&mut client, reset.request, 9, empty, after).len(), 1);
+    assert!(client.selector_snapshot(5).unwrap().matches.is_empty());
     // Renewal can precede the old grant's terminal observation.
     client.accept_subscription_grant(10);
     assert!(client.poll_web(after).unwrap().is_none());

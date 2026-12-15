@@ -651,18 +651,17 @@ fn selector_slices_bound_geometry_and_validate_membership() {
         }),
     };
     let validate = |spec: &ResourceSpec, status: SelectorMatchStatus, offset, total, matches| {
-        validation::validate_selector_state(&SubscriptionSelectorState {
-            spec: Some(spec.clone()),
+        let page = ControlSelectorPage {
+            cut: u64::MAX,
             status: status as i32,
-            membership: (status != SelectorMatchStatus::Pending).then_some(
-                SelectorMembershipSpan {
-                    revision: u64::MAX,
-                    offset,
-                    total,
-                },
-            ),
+            offset,
+            total,
             matches,
-        })
+        };
+        validation::validate_selector_page(&page)?;
+        validation::selector_page_matches(spec, None, &page)
+            .then_some(())
+            .ok_or(ValidationError::Identity)
     };
     let addresses = |count| {
         (0..count)
@@ -701,9 +700,19 @@ fn selector_slices_bound_geometry_and_validate_membership() {
     mismatch[0].kind = TrackKind::Audio as i32;
     assert!(validate(&spec, complete, 0, 1, mismatch).is_err());
     let pending = SelectorMatchStatus::Pending;
-    assert!(validate(&spec, pending, 0, 0, addresses(0)).is_ok());
+    assert!(validate(&spec, pending, 0, 0, addresses(0)).is_err());
     assert!(validate(&spec, pending, 0, 1, addresses(1)).is_err());
-    assert!(validate(&spec, SelectorMatchStatus::Overflow, 0, 1, addresses(1)).is_ok());
+    assert!(validate(&spec, SelectorMatchStatus::Overflow, 0, 1, addresses(1)).is_err());
+    assert!(
+        validate(
+            &spec,
+            SelectorMatchStatus::Overflow,
+            0,
+            wire_total,
+            addresses(1)
+        )
+        .is_ok()
+    );
     let set_selector = |spec: &mut ResourceSpec, selector| {
         spec.declaration = Some(resource_spec::Declaration::SubscriptionSelector(selector));
     };

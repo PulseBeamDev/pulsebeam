@@ -188,54 +188,59 @@ impl SubscriptionSelectorSpec {
     }
 }
 
-pub fn validate_selector_state(state: &SubscriptionSelectorState) -> Result {
-    let spec = state.spec.as_ref().ok_or(ValidationError::Confirmed)?;
-    validate_spec(spec)?;
-    let Some(resource_spec::Declaration::SubscriptionSelector(selector)) =
-        spec.declaration.as_ref()
-    else {
-        return Err(ValidationError::Confirmed);
-    };
-    let enabled = spec.settings.as_ref().and_then(|settings| settings.enabled) == Some(true);
-    match state.status() {
-        SelectorMatchStatus::Pending
-            if enabled && state.matches.is_empty() && state.membership.is_none() =>
-        {
-            return Ok(());
-        }
-        SelectorMatchStatus::Complete => {}
-        SelectorMatchStatus::Overflow if enabled => {}
-        _ => return Err(ValidationError::Confirmed),
-    }
-    let span = state
-        .membership
-        .as_ref()
-        .ok_or(ValidationError::Confirmed)?;
-    let total = span.total as usize;
-    if span.revision == 0
+pub(super) fn validate_selector_page(page: &ControlSelectorPage) -> Result {
+    let total = page.total as usize;
+    if page.cut == 0
         || total > MAX_SELECTOR_MATCHES
-        || (!enabled && total != 0)
-        || state.matches.len() > MAX_SELECTOR_SLICE_MATCHES
-        || (span.offset as usize).saturating_add(state.matches.len()) > total
-        || (total != 0 && state.matches.is_empty())
+        || !(page.status() == SelectorMatchStatus::Complete
+            || (page.status() == SelectorMatchStatus::Overflow && total == MAX_SELECTOR_MATCHES))
+        || page.matches.len() > MAX_SELECTOR_SLICE_MATCHES
+        || (page.offset as usize).saturating_add(page.matches.len()) > total
+        || (total != 0 && page.matches.is_empty())
     {
         return Err(ValidationError::Confirmed);
     }
     let mut previous = None;
-    for source in &state.matches {
+    for source in &page.matches {
         crate::catalog::validate_address(source).map_err(|_| ValidationError::Identity)?;
-        let key = (
-            source.room.as_str(),
-            source.participant_id.as_str(),
-            source.kind,
-            source.track_id.as_str(),
-        );
-        if previous.is_some_and(|previous| previous >= key) || !selector.matches_address(source) {
+        if previous.is_some_and(|last| !precedes(last, source)) {
             return Err(ValidationError::Identity);
         }
-        previous = Some(key);
+        previous = Some(source);
     }
     Ok(())
+}
+
+fn precedes(a: &LogicalSourceAddress, b: &LogicalSourceAddress) -> bool {
+    fn key(source: &LogicalSourceAddress) -> (&str, &str, i32, &str) {
+        (
+            &source.room,
+            &source.participant_id,
+            source.kind,
+            &source.track_id,
+        )
+    }
+    key(a) < key(b)
+}
+
+pub fn selector_page_matches(
+    spec: &ResourceSpec,
+    previous: Option<&LogicalSourceAddress>,
+    page: &ControlSelectorPage,
+) -> bool {
+    let Some(resource_spec::Declaration::SubscriptionSelector(selector)) =
+        spec.declaration.as_ref()
+    else {
+        return false;
+    };
+    (page.total == 0 || spec.settings.as_ref().and_then(|settings| settings.enabled) == Some(true))
+        && previous
+            .zip(page.matches.first())
+            .is_none_or(|(last, first)| precedes(last, first))
+        && page
+            .matches
+            .iter()
+            .all(|source| selector.matches_address(source))
 }
 
 pub fn matches_source_address(track: &Track, source: &LogicalSourceAddress) -> bool {

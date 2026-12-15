@@ -17,9 +17,8 @@ use super::{
     ControlOwnershipRequest, ControlOwnershipResult, ControlResult, ControlSelectorPageRequest,
     ControlSelectorPageResult, ControlSourceLookupRequest, ControlSourceLookupResult, Failure,
     FailureCode, LiteRtpInstance, ResourceObservation, ResourceRefusal, ResourceRequest,
-    ResourceSettings, SelectorMatchStatus, WebRtpInstance, control_catalog_page,
-    control_catalog_record, control_catalog_result, control_intent, control_result,
-    resource_request, resource_settings,
+    ResourceSettings, WebRtpInstance, control_catalog_page, control_catalog_record,
+    control_catalog_result, control_intent, control_result, resource_request, resource_settings,
     validation::{
         self, is_application_name, valid_successor_receipt, validate_participant, validate_track,
     },
@@ -279,22 +278,7 @@ fn valid_selector_page_result(result: &ControlSelectorPageResult) -> bool {
                 FailureCode::try_from(*code),
                 Ok(FailureCode::PermissionDenied | FailureCode::ResourceGone)
             ),
-            Some(Outcome::Page(page)) => {
-                let total = page.total as usize;
-                let offset = page.offset as usize;
-                page.cut != 0
-                    && total <= validation::MAX_SELECTOR_MATCHES
-                    && (page.status == SelectorMatchStatus::Complete as i32
-                        || page.status == SelectorMatchStatus::Overflow as i32
-                            && total == validation::MAX_SELECTOR_MATCHES)
-                    && page.matches.len() <= validation::MAX_SELECTOR_SLICE_MATCHES
-                    && offset.saturating_add(page.matches.len()) <= total
-                    && (total == 0 || !page.matches.is_empty())
-                    && page
-                        .matches
-                        .iter()
-                        .all(|source| crate::catalog::validate_address(source).is_ok())
-            }
+            Some(Outcome::Page(page)) => validation::validate_selector_page(page).is_ok(),
             _ => false,
         }
 }
@@ -993,7 +977,9 @@ mod tests {
 
     #[test]
     fn selector_pages_reject_unscoped_continuations_and_no_progress() {
-        use super::super::{ControlSelectorPage, control_selector_page_result::Outcome};
+        use super::super::{
+            ControlSelectorPage, SelectorMatchStatus, control_selector_page_result::Outcome,
+        };
         let mut request = ControlSelectorPageRequest {
             request: 3,
             grant_revision: 2,
