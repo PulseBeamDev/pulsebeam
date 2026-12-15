@@ -189,7 +189,7 @@ fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fra
     };
     let (_upstream, track) =
         crate::track::new_layered_ssrcs(meta, vec![(encoding.primary, None)], Some(facts));
-    let mut owner = Connection::new(config, 8).0;
+    let mut owner = Connection::new(config, 8, std::task::Waker::noop().clone()).0;
     peer.connect(&mut owner);
     peer.send_resource(
         &mut owner,
@@ -227,13 +227,11 @@ fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fra
         .opened
         .pop()
         .unwrap();
-    let wakes = pulsebeam_runtime::rt::EndpointWakes::new(std::num::NonZeroUsize::MIN);
     assert!(owner.install_direct_rtp(
         &fabric,
         &publisher.source(),
         crate::participant::DirectInput::Local(Some(encoding)),
         grant,
-        &wakes
     ));
     turn();
     assert_eq!(owner.take_direct_install_reports().count(), 1);

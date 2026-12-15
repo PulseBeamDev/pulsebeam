@@ -16,6 +16,7 @@ fn unowned_topic_channels_cannot_create_routes() {
             resources: NegotiatedResources::empty_for_test(),
         },
         8,
+        std::task::Waker::noop().clone(),
     );
     let mut sink = MockParticipantSink::new();
     let now = Instant::now();

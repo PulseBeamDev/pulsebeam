@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 
-use pulsebeam_runtime::rt::EndpointSchedule;
+use pulsebeam_runtime::rt::{EndpointSchedule, EndpointWakes};
 use slotmap::SlotMap;
 
 use crate::{
@@ -86,6 +86,7 @@ pub(crate) struct ParticipantRegistry {
     participants: SlotMap<ParticipantHandle, Box<ParticipantMeta>>,
     index: ParticipantIndex,
     pub(super) schedule: EndpointSchedule<ParticipantHandle>,
+    wakes: EndpointWakes<ParticipantHandle>,
 }
 
 impl ParticipantRegistry {
@@ -100,6 +101,9 @@ impl ParticipantRegistry {
             participants: SlotMap::with_key(),
             index: ParticipantIndex::default(),
             schedule: EndpointSchedule::default(),
+            wakes: EndpointWakes::new(
+                const { std::num::NonZeroUsize::new(super::worker::SHARD_EVENT_CAPACITY).unwrap() },
+            ),
         }
     }
 
@@ -107,7 +111,7 @@ impl ParticipantRegistry {
         &mut self,
         cfg: ConnectionConfig,
         ingress: NodeTransportAddress,
-    ) -> (ParticipantHandle, crate::participant::transport::Ingress) {
+    ) -> Option<(ParticipantHandle, crate::participant::transport::Ingress)> {
         debug_assert_eq!(ingress.shard(), self.shard_id);
         let endpoint = cfg.scope.endpoint(cfg.participant_id);
         let connection_id = cfg.connection_id;
@@ -116,18 +120,44 @@ impl ParticipantRegistry {
                 .and_then(|endpoint| self.resolve_endpoint(endpoint))
                 .is_none()
         );
-        let (connection, port) = Connection::new(cfg, self.max_gso_segments);
-        let handle = self.participants.insert(Box::new(ParticipantMeta {
-            connection,
-            ingress,
-        }));
+        let mut input = None;
+        let handle = self
+            .participants
+            .try_insert_with_key(|key| {
+                let wake = self.wakes.register(key).ok_or(())?;
+                let (connection, port) = Connection::new(cfg, self.max_gso_segments, wake);
+                input = Some(port);
+                Ok::<_, ()>(Box::new(ParticipantMeta {
+                    connection,
+                    ingress,
+                }))
+            })
+            .ok()?;
         self.index.install(connection_id, endpoint, handle);
         tracing::info!(%connection_id, "participant added to shard");
-        (handle, port)
+        Some((handle, input?))
     }
 
     pub(super) fn wake_rtc(&mut self, handle: ParticipantHandle) {
-        self.schedule.wake(handle);
+        if self.participants.contains_key(handle) {
+            self.schedule.wake(handle);
+        }
+    }
+
+    pub(super) async fn wait_ready(&mut self) {
+        if let Some(key) = self.wakes.next().await {
+            self.wake_rtc(key);
+        }
+    }
+
+    pub(super) fn begin(&mut self, now: pulsebeam_runtime::time::Instant, budget: usize) -> usize {
+        for _ in 0..budget {
+            let Some(key) = self.wakes.try_next() else {
+                break;
+            };
+            self.wake_rtc(key);
+        }
+        self.schedule.begin(now, budget)
     }
 
     pub fn remove(
@@ -218,18 +248,20 @@ mod tests {
         let mut install = |scope, index| {
             let connection_id = ConnectionId::new();
             let transport = NodeTransportAddress::new(TransportRoute::new(shard, index), 1);
-            let (handle, _) = registry.insert(
-                ConnectionConfig {
-                    scope,
-                    participant_id: participant,
-                    connection_id,
-                    profile: SignalingProtocol::State,
-                    authorization_expiry: None,
-                    rtc: crate::control::application_only_test_connection().into(),
-                    resources: NegotiatedResources::empty_for_test(),
-                },
-                transport,
-            );
+            let (handle, _) = registry
+                .insert(
+                    ConnectionConfig {
+                        scope,
+                        participant_id: participant,
+                        connection_id,
+                        profile: SignalingProtocol::State,
+                        authorization_expiry: None,
+                        rtc: crate::control::application_only_test_connection().into(),
+                        resources: NegotiatedResources::empty_for_test(),
+                    },
+                    transport,
+                )
+                .unwrap();
             (connection_id, transport, handle)
         };
         let roomless = ConnectionScope {

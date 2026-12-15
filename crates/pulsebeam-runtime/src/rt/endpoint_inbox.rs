@@ -32,6 +32,7 @@ impl Credits {
 /// Socket admission for one physical lifetime, never redirected on replacement.
 pub struct EndpointPort<U, T> {
     queue: Sender<EndpointInput<U, T>>,
+    wake: std::task::Waker,
     credits: Arc<Credits>,
 }
 
@@ -39,6 +40,7 @@ impl<U, T> Clone for EndpointPort<U, T> {
     fn clone(&self) -> Self {
         Self {
             queue: self.queue.clone(),
+            wake: self.wake.clone(),
             credits: self.credits.clone(),
         }
     }
@@ -57,6 +59,7 @@ impl<U, T> EndpointPort<U, T> {
             available.fetch_add(1, Relaxed);
             return false;
         }
+        self.wake.wake_by_ref();
         true
     }
 }
@@ -70,7 +73,9 @@ pub struct EndpointInbox<U, T> {
 }
 
 impl<U, T> EndpointInbox<U, T> {
-    pub fn pair<const UDP: usize, const TCP: usize>() -> (EndpointPort<U, T>, Self) {
+    pub fn pair<const UDP: usize, const TCP: usize>(
+        wake: std::task::Waker,
+    ) -> (EndpointPort<U, T>, Self) {
         let size = const {
             assert!(UDP > 0 && TCP > 0 && UDP + TCP <= usize::MAX / 2 + 1);
             NonZeroUsize::new(UDP + TCP).unwrap()
@@ -83,6 +88,7 @@ impl<U, T> EndpointInbox<U, T> {
         (
             EndpointPort {
                 queue: send,
+                wake,
                 credits: credits.clone(),
             },
             Self {
@@ -136,7 +142,7 @@ mod tests {
 
     #[test]
     fn held_batch_counts_against_its_lane_and_moves_with_the_receiver() {
-        let (socket, mut inbox) = EndpointInbox::pair::<1, 1>();
+        let (socket, mut inbox) = EndpointInbox::pair::<1, 1>(std::task::Waker::noop().clone());
         assert!(socket.offer(Udp(1)));
         let Some(Udp(cursor)) = inbox.front_mut() else {
             panic!()

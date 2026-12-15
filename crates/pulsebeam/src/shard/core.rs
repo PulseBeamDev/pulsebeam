@@ -103,7 +103,6 @@ pub(crate) struct ShardExecution {
     pending_replacements: std::collections::VecDeque<PendingRtcInstall>,
     writes: EndpointWrites<ConnectionId, TcpFrame, Option<EndpointKey>, crate::ice_tcp::TcpFlowId>,
     writer_cutoffs: Vec<WriterCutoff>,
-    fabric_wakes: pulsebeam_runtime::rt::EndpointWakes<ConnectionId>,
     pub(super) runtime: ShardRuntime,
     publisher_interests: Vec<ActivePublisherInterest>,
     udp_send_batch: GsoSendBatch,
@@ -226,9 +225,7 @@ impl ShardCore {
                 return;
             }
         };
-        if accepted {
-            self.execution.registry.wake_rtc(key);
-        } else {
+        if !accepted {
             if let Some(participant) = self.execution.registry.resolve_mut(key) {
                 participant.retire_tcp_flow(route);
             }
@@ -275,7 +272,7 @@ impl ShardCore {
     pub(super) fn begin_endpoint_turns(&mut self, now: Instant, budget: usize) -> usize {
         self.execution.fire_timers(now);
         debug_assert!(self.execution.udp_send_batch.is_empty());
-        self.execution.registry.schedule.begin(now, budget)
+        self.execution.registry.begin(now, budget)
     }
 
     pub(super) fn next_endpoint(&mut self) -> Option<(ParticipantHandle, bool)> {
@@ -319,9 +316,6 @@ impl ShardExecution {
             pending_replacements: std::collections::VecDeque::new(),
             writes: EndpointWrites::default(),
             writer_cutoffs: Vec::new(),
-            fabric_wakes: pulsebeam_runtime::rt::EndpointWakes::new(
-                const { std::num::NonZeroUsize::new(super::worker::SHARD_EVENT_CAPACITY).unwrap() },
-            ),
             runtime,
             publisher_interests: Vec::new(),
             udp_send_batch: GsoSendBatch::preallocated(),
@@ -398,16 +392,8 @@ impl ShardExecution {
         if self.poll_writer_completions(cx) {
             return std::task::Poll::Ready(());
         }
-        let mut wake = std::pin::pin!(self.fabric_wakes.next());
         use std::future::Future;
-        if let std::task::Poll::Ready(Some(connection)) = wake.as_mut().poll(cx) {
-            if let Some(handle) = self.registry.resolve_connection(connection) {
-                self.registry.wake_rtc(handle);
-            }
-            std::task::Poll::Ready(())
-        } else {
-            std::task::Poll::Pending
-        }
+        std::pin::pin!(self.registry.wait_ready()).poll(cx)
     }
 
     fn poll_writer_completions(&mut self, cx: &mut Context<'_>) -> bool {
@@ -825,7 +811,6 @@ impl ShardExecution {
                         source,
                         crate::participant::DirectInput::Local(*selected_encoding),
                         grant.clone(),
-                        &self.fabric_wakes,
                     )
                 }) {
                     self.registry.wake_rtc(receiver);
@@ -1126,7 +1111,6 @@ impl ShardExecution {
                     source,
                     crate::participant::DirectInput::Link,
                     grant.clone(),
-                    &self.fabric_wakes,
                 );
             }
             if installed {
@@ -1162,21 +1146,23 @@ impl ShardExecution {
         }
         if let Some(owner) = self.registry.resolve_mut(publisher) {
             let measure = emission.selects_dd_encoding();
-            let feedback = refresh || measure || repair;
-            let channel = feedback
-                .then(|| self.fabric_wakes.register(owner.connection_id))
-                .flatten()
-                .map(|wake| crate::fabric::RefreshInbox::channel(wake, refresh, measure, repair));
-            if !feedback || channel.is_some() {
-                let (signal, inbox) = channel.unzip();
-                if self
-                    .runtime
-                    .attach_direct_publisher(source, owner.authorization_expiry(), signal)
-                    .is_some()
-                    && let Some(inbox) = inbox
-                {
-                    owner.bind_direct_refresh(primary, inbox);
-                }
+            let (signal, inbox) = (refresh || measure || repair)
+                .then(|| {
+                    crate::fabric::RefreshInbox::channel(
+                        owner.wake.clone(),
+                        refresh,
+                        measure,
+                        repair,
+                    )
+                })
+                .unzip();
+            if self
+                .runtime
+                .attach_direct_publisher(source, owner.authorization_expiry(), signal)
+                .is_some()
+                && let Some(inbox) = inbox
+            {
+                owner.bind_direct_refresh(primary, inbox);
             }
         }
         let Some(installed) = self.runtime.direct_source(source) else {
@@ -1275,7 +1261,7 @@ impl ShardExecution {
             let owner = self.registry.resolve_mut(publisher)?;
             let emission = Emission::opaque(facts)?;
             let (signal, inbox) = if facts.refreshable || facts.require_descriptor {
-                let wake = self.fabric_wakes.register(owner.connection_id)?;
+                let wake = owner.wake.clone();
                 Some(crate::fabric::RefreshInbox::channel(
                     wake,
                     facts.refreshable,
@@ -1407,7 +1393,7 @@ impl ShardExecution {
         if address.shard() != self.shard_id {
             return;
         }
-        let Some((key, input)) = self.socket.delivery(address) else {
+        let Some((_, input)) = self.socket.delivery(address) else {
             return;
         };
         let flow = (&batch).into();
@@ -1424,7 +1410,6 @@ impl ShardExecution {
             #[cfg(feature = "sim")]
             crate::sim_metrics::record_routing_counter("shard_ingress_forwarded");
         }
-        self.registry.wake_rtc(key);
     }
 
     pub(crate) fn flush_participant_events(&mut self, budget: usize) -> usize {
@@ -1670,7 +1655,9 @@ impl ShardExecution {
         {
             return false;
         }
-        let (key, input) = self.registry.insert(cfg, transport);
+        let Some((key, input)) = self.registry.insert(cfg, transport) else {
+            return false;
+        };
         self.socket.install_transport(transport, key, input);
         self.registry.wake_rtc(key);
         true
@@ -1935,8 +1922,13 @@ mod wrong_owner_tests {
             assert_eq!(sibling.execution.socket.stun_parses(), 1);
             let mut stale = frame.clone();
             stale.address.epoch += 1;
-            core.deliver_udp(frame);
+            assert_eq!(core.next_endpoint(), Some((handle, false)));
             core.deliver_udp(stale);
+            assert_eq!(core.begin_endpoint_turns(Instant::now(), 1), 0);
+            core.deliver_udp(frame);
+            assert_eq!(core.begin_endpoint_turns(Instant::now(), 1), 1);
+            assert_eq!(core.next_endpoint(), Some((handle, false)));
+            assert_eq!(core.begin_endpoint_turns(Instant::now(), 1), 0);
             assert_eq!(core.execution.socket.stun_parses(), 0);
             assert_eq!(core.execution.socket.cached(flow), Some(address));
             core.execution
@@ -2048,6 +2040,13 @@ mod wrong_owner_tests {
             assert!(!output.contains(ROOM));
             assert!(!output.contains(PARTICIPANT));
             let old_handle = core.execution.registry.resolve_endpoint(endpoint).unwrap();
+            let late_wake = core
+                .execution
+                .registry
+                .resolve_mut(old_handle)
+                .unwrap()
+                .wake
+                .clone();
             let local = "127.0.0.1:6000".parse().unwrap();
             let remote = "127.0.0.1:5000".parse().unwrap();
             let (old_flow, _outgoing, old_drained) =
@@ -2243,6 +2242,9 @@ mod wrong_owner_tests {
             let deadline = core.next_timer_deadline().unwrap();
             assert!(deadline >= wall_now);
             assert!(deadline <= wall_now + Duration::from_millis(101));
+            late_wake.wake();
+            assert_eq!(core.begin_endpoint_turns(wall_now, 1), 0);
+            assert_eq!(core.next_timer_deadline(), Some(deadline));
 
             writer.stage(
                 3,

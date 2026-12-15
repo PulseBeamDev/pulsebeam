@@ -407,6 +407,7 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
         );
         let (accepted, _, _) = crate::control::application_only_test_connection_and_binding();
         let (mut transport, ingress) = crate::participant::transport::RtcDriver::new(
+            std::task::Waker::noop().clone(),
             accepted.into(),
             8,
             pulsebeam_runtime::time::Instant::now(),

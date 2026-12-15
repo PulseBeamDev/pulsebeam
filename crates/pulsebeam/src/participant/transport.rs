@@ -86,8 +86,8 @@ type Datagram = (RecvPacketBatch, crate::id::ShardId);
 pub(crate) type Ingress = EndpointPort<Datagram, TcpPacket>;
 pub(crate) type Inbox = EndpointInbox<Datagram, TcpPacket>;
 
-pub(crate) fn ingress() -> (Ingress, Inbox) {
-    Inbox::pair::<MAX_PENDING_INGRESS, MAX_PENDING_TCP>()
+pub(crate) fn ingress(wake: std::task::Waker) -> (Ingress, Inbox) {
+    Inbox::pair::<MAX_PENDING_INGRESS, MAX_PENDING_TCP>(wake)
 }
 pub(super) type AuthenticatedIngressObserver<'a> =
     dyn for<'packet> FnMut(pulsebeam_rtc::AuthenticatedRtp<'packet>) + 'a;
@@ -134,12 +134,13 @@ pub(crate) struct RtcDriver {
 
 impl RtcDriver {
     pub(crate) fn new(
+        wake: std::task::Waker,
         endpoint: super::EndpointRtc,
         udp_gso_size: usize,
         now: Instant,
         #[cfg(feature = "sim")] sim_span: tracing::Span,
     ) -> (Self, Ingress) {
-        let (port, pending_ingress) = ingress();
+        let (port, pending_ingress) = ingress(wake);
         (
             Self {
                 rtc: endpoint.connection,
@@ -1057,6 +1058,7 @@ mod tests {
                 1,
             );
             let (mut transport, port) = RtcDriver::new(
+                std::task::Waker::noop().clone(),
                 accepted.into(),
                 8,
                 Instant::now(),
@@ -1167,6 +1169,7 @@ mod tests {
     fn ingress_uses_accepted_encoding_formats_not_bootstrap_media() {
         let accepted = crate::control::application_only_test_connection();
         let (mut transport, _) = RtcDriver::new(
+            std::task::Waker::noop().clone(),
             accepted.into(),
             8,
             Instant::now(),
@@ -1259,6 +1262,7 @@ mod tests {
 
         let accepted = crate::control::application_only_test_connection();
         let (mut transport, _) = RtcDriver::new(
+            std::task::Waker::noop().clone(),
             accepted.into(),
             8,
             Instant::now(),

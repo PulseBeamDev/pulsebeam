@@ -228,10 +228,11 @@ impl BoundFabricIngress {
     }
 }
 
-/// Shard-owned media execution for one participant connection incarnation.
+/// Exclusive media execution for one participant connection incarnation.
 pub struct Connection {
     // Hot: touched on every packet
     transport: RtcDriver,
+    pub(crate) wake: std::task::Waker,
     downstream: DownstreamAllocator,
     // Warm: touched per poll cycle
     upstream: UpstreamAllocator,
@@ -278,6 +279,7 @@ impl Connection {
     pub(crate) fn new(
         mut cfg: ConnectionConfig,
         udp_gso_size: usize,
+        wake: std::task::Waker,
     ) -> (Self, super::transport::Ingress) {
         let rtc = cfg.rtc;
         let ctx = LogCtx {
@@ -288,6 +290,7 @@ impl Connection {
         #[cfg(feature = "sim")]
         let sim_span = tracing::info_span!("peer", connection_id = %cfg.connection_id);
         let (transport, ingress) = RtcDriver::new(
+            wake.clone(),
             rtc,
             udp_gso_size,
             now,
@@ -296,6 +299,7 @@ impl Connection {
         );
         let mut participant = Self {
             transport,
+            wake,
             participant_id: cfg.participant_id,
             connection_id: cfg.connection_id,
             upstream: UpstreamAllocator::new(ctx),
@@ -978,7 +982,6 @@ impl Connection {
         source: &crate::fabric::Source,
         input: DirectInput,
         grant: crate::route::fabric::subscriber::Subscriber,
-        wakes: &pulsebeam_runtime::rt::EndpointWakes<crate::entity::ConnectionId>,
     ) -> bool {
         if grant.connection() != self.connection_id
             || !grant.is_live()
@@ -1063,9 +1066,7 @@ impl Connection {
             }
         }
         if self.direct_rtp.is_none() {
-            let Some(wake) = wakes.register(self.connection_id) else {
-                return false;
-            };
+            let wake = self.wake.clone();
             let Some((sink, subscriber)) =
                 control.subscriber(self.connection_id, Some(wake.clone()))
             else {
@@ -2136,7 +2137,7 @@ mod rtc_clock_tests {
                         media.len()
                     }
                 );
-                let mut connection = Connection::new(config, 8).0;
+                let mut connection = Connection::new(config, 8, std::task::Waker::noop().clone()).0;
                 assert!(connection.disconnect_reason.is_none());
                 for section in media {
                     if profile == SignalingProtocol::State {
@@ -2211,6 +2212,7 @@ mod rtc_clock_tests {
                         resources,
                     },
                     8,
+                    std::task::Waker::noop().clone(),
                 );
                 let input = |payload: &[u8], source_shard| {
                     pulsebeam_runtime::rt::EndpointInput::Udp((
@@ -2275,6 +2277,7 @@ mod rtc_clock_tests {
                 resources,
             },
             8,
+            std::task::Waker::noop().clone(),
         );
         let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
 
@@ -2313,6 +2316,7 @@ mod rtc_clock_tests {
                 resources,
             },
             8,
+            std::task::Waker::noop().clone(),
         );
         assert!(!participant.renewal_pending);
         let old_scope = crate::participant::policy::ExecutionScope {
@@ -2490,6 +2494,7 @@ mod upstream_route_table_tests {
                 resources: NegotiatedResources::empty_for_test(),
             },
             8,
+            std::task::Waker::noop().clone(),
         );
         let mid = Mid::from("video");
         let rid = crate::media::Rid::from("q");

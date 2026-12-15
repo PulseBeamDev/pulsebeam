@@ -948,7 +948,6 @@ fn exercise_direct_data_match(
     assert_ne!(foreign, local);
     // No packed receiving route or DATA control receipt is needed for install.
     use crate::route::fabric::subscriber::{Interests, Target};
-    use pulsebeam_runtime::rt::EndpointWakes;
     let mut turn = || crate::fabric::turn(service);
     let mut interests = Interests::default();
     let target = Target {
@@ -957,7 +956,6 @@ fn exercise_direct_data_match(
     };
     let mut change = interests.replace(id, &[target].into());
     let grant = change.opened.pop().unwrap();
-    let wakes = EndpointWakes::new(std::num::NonZeroUsize::MIN);
     let wrong_incarnation = if track.fabric_data_source() == Some(NonZeroU64::MIN) {
         NonZeroU64::MAX
     } else {
@@ -970,14 +968,12 @@ fn exercise_direct_data_match(
         &wrong.publisher().source(),
         crate::participant::DirectInput::Link,
         grant.clone(),
-        &wakes,
     ));
     assert!(shard.receiver().install_direct_rtp(
         &fabric,
         &source,
         crate::participant::DirectInput::Link,
         grant.clone(),
-        &wakes
     ));
     assert_eq!(shard.receiver().take_direct_install_reports().count(), 0);
     turn();
@@ -1171,7 +1167,7 @@ fn authenticated_opus_observes_the_source_clock_and_fences_retired_media() {
         false,
     );
     let mut sink = MockParticipantSink::new();
-    let mut connection = Connection::new(config, 8).0;
+    let mut connection = Connection::new(config, 8, std::task::Waker::noop().clone()).0;
     pair.connect(&mut connection);
     assert!(
         connection

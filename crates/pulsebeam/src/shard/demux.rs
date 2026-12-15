@@ -441,12 +441,14 @@ mod tests {
         let replacement_handle = handles.insert(());
         let mut index = Demuxer::new();
 
-        let (old, old_inbox) = crate::participant::transport::ingress();
+        let (old, old_inbox) =
+            crate::participant::transport::ingress(std::task::Waker::noop().clone());
         index.install_transport(old_address, old_handle, old);
         assert_eq!(index.resolve_transport(old_address), Some(old_handle));
         assert_eq!(index.resolve_transport(replacement_address), None);
 
-        let (next, mut inbox) = crate::participant::transport::ingress();
+        let (next, mut inbox) =
+            crate::participant::transport::ingress(std::task::Waker::noop().clone());
         let stale = index.delivery(old_address).unwrap().1.clone();
         drop(old_inbox);
         index.install_transport(replacement_address, replacement_handle, next);
