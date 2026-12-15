@@ -1921,6 +1921,14 @@ impl Connection {
                             && self.direct_native_rtp_active(authority)
                         {
                             authority.request_refresh();
+                            let id = authority.id();
+                            if let Some(scope) = self
+                                .direct_rtp
+                                .as_mut()
+                                .and_then(|inbox| inbox.reset_selection(id))
+                            {
+                                self.discard_pending_fabric_rtp(scope);
+                            }
                         }
                     } else {
                         events.request_fabric_refresh(scope);

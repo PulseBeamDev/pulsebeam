@@ -58,6 +58,12 @@ impl Selector {
         }
     }
 
+    pub(super) fn lose_context(&mut self) {
+        if let Some(active) = &mut self.active {
+            active.branch.lose_context();
+        }
+    }
+
     pub(in crate::participant) fn demand(
         &self,
         desired: DecodeTarget,

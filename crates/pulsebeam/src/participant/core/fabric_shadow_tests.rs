@@ -80,10 +80,7 @@ struct Pair {
     resource_sequence: u16,
     data_received: Vec<str0m::channel::ChannelData>,
     refresh: Vec<str0m::media::KeyframeRequest>,
-    output_form: Option<pulsebeam_rtc::RtpExtensionForm>,
     rtp_loss: Option<RtpLoss>,
-    #[cfg(feature = "transport-conformance")]
-    udp: Option<ScopedTestUdp>,
 }
 
 #[cfg(feature = "transport-conformance")]
@@ -162,16 +159,6 @@ impl Pair {
         let now = self.clock.monotonic;
         let (receiver, mut sink) = shard.receiver_with_sink();
         self.step_with_sink(receiver, None, &mut sink);
-        #[cfg(feature = "transport-conformance")]
-        if let Some(udp) = self.udp.as_mut() {
-            udp.flush(shard, |bytes| {
-                let received = Receive::new(Protocol::Udp, self.local, self.remote, bytes).unwrap();
-                self.peer
-                    .handle_input(str0m::Input::Receive(now.into(), received))
-                    .unwrap();
-            });
-            return;
-        }
         shard.submit_receiver(|offered| {
             for datagram in offered {
                 assert_eq!(datagram.destination, self.remote);
@@ -528,9 +515,6 @@ fn endpoint_pair_at(
             .open_data_channel(clock.monotonic.into(), signaling)
             .unwrap();
     }
-    let output_form = accepted
-        .connection
-        .rtp_egress_extension_form(mid.as_str(), None);
     peer.sdp_api()
         .accept_answer(
             pending,
@@ -571,10 +555,7 @@ fn endpoint_pair_at(
         resource_sequence: 0,
         data_received: Vec::new(),
         refresh: Vec::new(),
-        output_form,
         rtp_loss: None,
-        #[cfg(feature = "transport-conformance")]
-        udp: None,
     };
     (
         (pair, config, mid, peer_mid, codec.payload_type, channel),
@@ -770,7 +751,6 @@ fn fabric_confirmation(
 
 fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
     use crate::shard::core::FabricRtpFixture;
-    use pulsebeam_core::fabric::Profile;
     use str0m::media::{Direction, MediaKind};
 
     let sid = NonZeroU16::new(2).unwrap();
@@ -791,7 +771,7 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
     let now = super::native_data::unix_now();
     let mut control = fabric_native_control(&mut config, now);
     let mut subscriber_control = fabric_native_control(&mut receiver, now);
-    let mut shard = FabricRtpFixture::new(config, receiver, Profile::Opaque, None);
+    let mut shard = FabricRtpFixture::new(config, receiver, Instant::now(), false);
     let mut fabric = crate::fabric::Control::new();
     let mut captured = fabric.capture_publication_actor();
     shard.set_fabric(fabric.clone());
@@ -1301,8 +1281,7 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
         let stream = direct.stream_tx_by_mid(tx_mid, None).unwrap();
         (stream.ssrc(), stream.rtx().expect("negotiated RTX"))
     };
-    let mut shard =
-        FabricRtpFixture::stock_udp(tx_config, rx_config, Profile::H264, Instant::now(), true);
+    let mut shard = FabricRtpFixture::new(tx_config, rx_config, Instant::now(), true);
     tx.connect(shard.publisher());
     rx.connect(shard.receiver());
     let now = tx.clock.monotonic.max(rx.clock.monotonic);
@@ -1476,51 +1455,9 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
     assert_eq!(tx.refresh[0].kind, KeyframeRequestKind::Pli);
 }
 
-#[test]
-fn filtered_fabric_dd_retries_overbudget_entry_and_rebootstraps_after_feedback() {
-    use str0m::media::{Direction, MediaKind};
-
-    prove_filtered_dd_switch(media_pair(MediaKind::Video, Direction::RecvOnly, true));
-}
-
 #[cfg(feature = "transport-conformance")]
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn filtered_fabric_dd_switch_on_installed_fid_and_nonfragmenting_socket() {
-    use str0m::media::{Direction, MediaKind};
-
-    let addr = SocketAddr::from(([127, 0, 0, 1], 0));
-    let mut options = pulsebeam_udp::BindOptions::new(addr);
-    options.nonfragmenting_max_datagram_bytes = NonZeroU16::new(1_216);
-    let local = pulsebeam_udp::bind(options)
-        .await
-        .unwrap()
-        .activate()
-        .unwrap();
-    assert_eq!(
-        local.nonfragmenting_max_datagram_bytes(),
-        NonZeroU16::new(1_216)
-    );
-    let remote = std::net::UdpSocket::bind(addr).unwrap();
-    remote.set_nonblocking(true).unwrap();
-    let ((mut peer, config, mid, peer_mid, pt, _), answer) = endpoint_pair_at(
-        MediaKind::Video,
-        Direction::RecvOnly,
-        true,
-        None,
-        false,
-        None,
-        [local.local_addr(), remote.local_addr().unwrap()],
-    );
-    let [primary, repair] = crate::stock_rtc::answer_fid(&answer, mid.as_str());
-    peer.udp = Some(ScopedTestUdp {
-        local,
-        remote,
-        primary,
-        repair: Some(repair),
-        received_primary: 0,
-        peak: 0,
-    });
-    prove_filtered_dd_switch((peer, config, mid, peer_mid, pt));
+async fn h264_dd_repair_and_structure_change_decode_on_nonfragmenting_udp() {
     decode_stock_h264_on_participant_udp(true).await;
 }
 
@@ -2559,12 +2496,12 @@ impl NativeParticipantUdp {
     ) -> Self {
         use crate::shard::core::FabricRtpFixture;
         use crate::stock_rtc::LoopbackMedia;
-        use pulsebeam_core::fabric::Profile;
         use str0m::media::{Direction, MediaKind};
-        let (profile, kind) = match media {
-            LoopbackMedia::Opus => (Profile::Opus, MediaKind::Audio),
-            LoopbackMedia::H264 | LoopbackMedia::FilteredH264 => (Profile::H264, MediaKind::Video),
-            LoopbackMedia::Av1 => (Profile::Av1, MediaKind::Video),
+        let kind = match media {
+            LoopbackMedia::Opus => MediaKind::Audio,
+            LoopbackMedia::H264 | LoopbackMedia::FilteredH264 | LoopbackMedia::Av1 => {
+                MediaKind::Video
+            }
             LoopbackMedia::OpusPublisher
             | LoopbackMedia::H264Publisher
             | LoopbackMedia::Av1Publisher => {
@@ -2619,13 +2556,7 @@ impl NativeParticipantUdp {
             },
             resources,
         };
-        let mut shard = FabricRtpFixture::stock_udp(
-            publisher_config,
-            receiver_config,
-            profile,
-            now,
-            cross_shard,
-        );
+        let mut shard = FabricRtpFixture::new(publisher_config, receiver_config, now, cross_shard);
         if let Some(mut peer) = control_peer {
             peer.connect(shard.publisher());
             now = now.max(peer.clock.monotonic);
@@ -2903,374 +2834,6 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
         "Native decoded after a lost primary was repaired on its installed FID"
     );
     assert!((1_000..=usize::from(WIRE_CAP)).contains(&endpoint.udp.peak));
-}
-
-fn prove_filtered_dd_switch(
-    (mut rx, receiver_config, mid, rx_mid, _): (Pair, ConnectionConfig, Mid, str0m::media::Mid, u8),
-) {
-    use crate::rtp::fabric_egress::{
-        AdmissionError, CaptureClock, EndpointHints, Mapping, OutputLeg, SenderLeg, SourceMetadata,
-        Vad, timeline,
-    };
-    use crate::shard::core::FabricRtpFixture;
-    use pulsebeam_core::dd::{
-        self, DependencyDescriptorReader, DependencyDescriptorWriter, RenderResolution,
-        evidence::DecodeTarget,
-    };
-    use pulsebeam_core::fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile};
-    use str0m::media::{Direction, KeyframeRequestKind, MediaKind};
-
-    let (mut tx, publisher_config, _, _, _) =
-        media_pair(MediaKind::Video, Direction::SendOnly, true);
-    let mut shard = FabricRtpFixture::with_selection(
-        publisher_config,
-        receiver_config,
-        Profile::H264,
-        None,
-        DecodeTarget::new(0),
-    );
-    tx.connect(shard.publisher());
-    rx.connect(shard.receiver());
-    let form = match rx.output_form.unwrap() {
-        pulsebeam_rtc::RtpExtensionForm::OneByte => ExtensionForm::OneByte,
-        pulsebeam_rtc::RtpExtensionForm::TwoByte => ExtensionForm::TwoByte,
-        pulsebeam_rtc::RtpExtensionForm::Mixed => ExtensionForm::Mixed,
-    };
-    let endpoint = EndpointHints::new(
-        Profile::H264,
-        form,
-        &[Mapping {
-            id: 13,
-            uri: dd::URI,
-            attributes: None,
-        }],
-    )
-    .unwrap();
-    let mut leg = SenderLeg::new(
-        OutputLeg {
-            mid,
-            primary: None,
-            max_wire_bytes: 32,
-        },
-        endpoint,
-        timeline::Timeline::new(500, 1500, 90_000, 64).unwrap(),
-    )
-    .with_dependency_descriptors(u16::MAX);
-    let source = SourceMetadata {
-        vad: Vad::On,
-        capture: CaptureClock::Unmapped,
-        same_topology: true,
-    };
-    let mut reader = DependencyDescriptorReader::new();
-    // Appendix A HF1 through HF4 descriptor and marker trace. Payloads on
-    // the two larger fragments need only be opaque to the forwarding path.
-    let payloads: [&[u8]; 4] = [
-        &[
-            0x67, 0x42, 0xc0, 0x0a, 0xda, 0x10, 0x9b, 0x01, 0x10, 0, 0, 3, 0, 0x10, 0, 0, 3, 3,
-            0xc8, 0xf1, 0x22, 0x6a,
-        ],
-        &[0x68, 0xce, 0x0f, 0xc8],
-        &[0x7c; 1100],
-        &[0x45; 1018],
-    ];
-    let descriptors: [&[u8]; 4] = [
-        &[0x80, 0, 0, 0x80, 0, 0x3b, 0x40, 0],
-        &[0, 0, 0],
-        &[0, 0, 0],
-        &[0x40, 0, 0],
-    ];
-    let packet = |sequence, timestamp, marker, raw: &[u8], payload: &[u8]| {
-        FabricPacket::new(
-            Header {
-                profile: Profile::H264,
-                marker,
-                sequence,
-                timestamp,
-            },
-            &[Extension {
-                kind: ExtensionKind::DependencyDescriptor,
-                value: raw,
-            }],
-            std::sync::Arc::from(payload),
-        )
-        .unwrap()
-    };
-    for (index, (raw, payload)) in descriptors.into_iter().zip(payloads).enumerate() {
-        let marker = index == 3;
-        let sequence = u32::try_from(index).unwrap();
-        let now = rx.clock.monotonic.max(tx.clock.monotonic);
-        rx.clock.monotonic = now;
-        if index == 1 {
-            use crate::rtp::fabric_egress::OutputEvidence;
-            use dd::{evidence::SourceContext, output::Mode};
-            let mut context = SourceContext::default();
-            let qualified = context.observe(0, Some(descriptors[0])).unwrap().unwrap();
-            let replacement = packet(0, 180_000, false, descriptors[0], payloads[0]);
-            let image = replacement.as_view();
-            let scope = pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::MAX);
-            let previous = leg.projected_epoch().unwrap();
-            leg.set_wire_budget(32);
-            assert_eq!(
-                shard.receiver().queue_fabric_rtp(
-                    &mut leg,
-                    scope,
-                    source,
-                    (
-                        0,
-                        &image,
-                        OutputEvidence {
-                            mode: Mode::Filtered(0),
-                            entry: true,
-                            reset_after: Some(0),
-                            dd: Some((0, qualified)),
-                            output_position: 0,
-                            marker: false,
-                            ingress: None,
-                            capture: None,
-                        }
-                    ),
-                    now,
-                ),
-                Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::RtpTooLarge)),
-            );
-            assert_eq!(leg.projected_epoch(), Some(previous));
-            leg.set_wire_budget(1200);
-            // The next packet is a reference in the committed, now-tested
-            // structure, not an attachment that could bootstrap it again.
-        }
-        let packet = packet(sequence, 90_000, marker, raw, payload);
-        shard.offer(now, now, u64::from(sequence), packet);
-        if index == 0 {
-            assert_eq!(
-                shard.try_write(now, &mut leg, source),
-                Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::RtpTooLarge))
-            );
-            assert_eq!(
-                shard.receiver().transport.fabric_primary_progress(mid),
-                None
-            );
-            leg.set_wire_budget(1200);
-        }
-        shard.write(now, &mut leg, source);
-        for _ in 0..200 {
-            rx.step_receiver(&mut shard);
-            if rx.received.len() > index {
-                break;
-            }
-        }
-        let received = &rx.received[index];
-        assert_eq!(
-            received.header.sequence_number,
-            500 + u16::try_from(index).unwrap()
-        );
-        assert_eq!(received.header.marker, marker);
-        assert_eq!(received.payload.as_ref(), payload);
-        let raw = received
-            .header
-            .ext_vals
-            .user_values
-            .get::<PeerDescriptor>()
-            .unwrap();
-        let qualified = reader.read(raw.as_bytes()).unwrap();
-        assert_eq!(qualified.frame_number, u16::MAX);
-        assert_eq!(reader.active_decode_targets(), 1);
-        assert_eq!(qualified.active_decode_targets, (index == 0).then_some(1));
-        assert_eq!(qualified.attached_structure.is_some(), index == 0);
-        assert_eq!(qualified.start_of_frame, index == 0);
-        assert_eq!(qualified.end_of_frame, marker);
-    }
-
-    let now = rx.clock.monotonic;
-    shard.offer(
-        now,
-        now,
-        4,
-        packet(4, 93_000, true, &[0xc0, 0, 1], b"queued before loss"),
-    );
-    rx.peer
-        .direct_api()
-        .stream_rx_by_mid(rx_mid, None)
-        .unwrap()
-        .request_keyframe(KeyframeRequestKind::Pli);
-    for _ in 0..250 {
-        rx.step_receiver(&mut shard);
-        shard.flush_receiver_feedback();
-    }
-    let now = rx.clock.monotonic;
-    assert_eq!(shard.try_write(now, &mut leg, source), Ok(None));
-    let omitted = shard.offer_report(
-        now,
-        now,
-        5,
-        packet(5, 96_000, true, &[0xc0, 0, 2], b"old context"),
-    );
-    assert_eq!((omitted.enqueued, omitted.awaiting_entry), (0, 1));
-    shard.offer(
-        now,
-        now,
-        6,
-        packet(
-            6,
-            99_000,
-            true,
-            &[0xc0, 0, 3, 0x80, 0, 0x3b, 0x40, 0],
-            b"fresh structure",
-        ),
-    );
-    shard.write(now, &mut leg, source);
-    for _ in 0..200 {
-        rx.step_receiver(&mut shard);
-        if rx.received.len() == 5 {
-            break;
-        }
-    }
-    let received = &rx.received[4];
-    assert_eq!(received.header.sequence_number, 506);
-    assert_eq!(received.payload.as_ref(), b"fresh structure");
-    assert!(received.header.marker);
-    let raw = received
-        .header
-        .ext_vals
-        .user_values
-        .get::<PeerDescriptor>()
-        .unwrap();
-    let mut reset_reader = DependencyDescriptorReader::new();
-    let dd = reset_reader.read(raw.as_bytes()).unwrap();
-    assert_eq!(dd.frame_number, 2);
-    assert_eq!(dd.active_decode_targets, Some(1));
-    assert!(dd.attached_structure.is_some());
-
-    let mut replacement = DependencyDescriptorReader::new()
-        .read(descriptors[0])
-        .unwrap();
-    replacement.frame_number = 4;
-    replacement.end_of_frame = true;
-    let structure = replacement.attached_structure.as_mut().unwrap();
-    let resolution = RenderResolution {
-        width: 640,
-        height: 480,
-    };
-    structure.resolutions =
-        std::iter::repeat_n(resolution, structure.spatial_layer_count()).collect();
-    let mut encoded = [0; dd::MAX_DD_LEN];
-    let len = DependencyDescriptorWriter::new()
-        .write(&replacement, &mut encoded)
-        .unwrap();
-    let now = rx.clock.monotonic;
-    shard.offer(
-        now,
-        now,
-        7,
-        packet(7, 102_000, true, &encoded[..len], b"new structure"),
-    );
-    shard.write(now, &mut leg, source);
-    for _ in 0..200 {
-        rx.step_receiver(&mut shard);
-        if rx.received.len() == 6 {
-            break;
-        }
-    }
-    let changed = &rx.received[5];
-    assert_eq!(changed.header.sequence_number, 507);
-    assert!(changed.header.marker);
-    assert_eq!(changed.payload.as_ref(), b"new structure");
-    let raw = changed
-        .header
-        .ext_vals
-        .user_values
-        .get::<PeerDescriptor>()
-        .unwrap();
-    let changed_dd = reset_reader.read(raw.as_bytes()).unwrap();
-    assert_eq!(changed_dd.frame_number, 3);
-    assert_ne!(changed_dd.template_id, dd.template_id);
-    assert_eq!(changed_dd.resolution, Some(resolution));
-    assert_eq!(changed_dd.active_decode_targets, Some(1));
-    assert!(changed_dd.attached_structure.is_some());
-
-    let now = rx.clock.monotonic;
-    for (sequence, frame) in [(8, 5), (9, 6)] {
-        shard.offer(
-            now,
-            now,
-            u64::from(sequence),
-            packet(
-                sequence,
-                101_000 + u32::from(frame) * 3000,
-                true,
-                &[0xc0, 0, frame],
-                b"refused at handoff",
-            ),
-        );
-        shard.write(now, &mut leg, source);
-    }
-    rx.stage_receiver_handoff(&mut shard);
-    shard.reset_output();
-    #[cfg(feature = "transport-conformance")]
-    if let Some(udp) = rx.udp.as_mut() {
-        assert!(!shard.flush_receiver_udp(&mut udp.local));
-        assert_eq!(
-            udp.receive(|_| panic!("pre-reset RTP reached the selected socket")),
-            0
-        );
-    }
-    shard.submit_receiver(|_| panic!("pre-reset RTP crossed the final handoff"));
-    for _ in 0..60 {
-        rx.step_receiver(&mut shard);
-    }
-    assert_eq!(rx.received.len(), 6);
-    assert_eq!(
-        shard.receiver().transport.fabric_primary_progress(mid),
-        Some(507)
-    );
-
-    let previous = leg.projected_epoch();
-    let replacement = shard.replace_source();
-    assert!(leg.changes_epoch(replacement));
-    assert_eq!(leg.projected_epoch(), previous);
-    let now = rx.clock.monotonic;
-    shard.offer(
-        now,
-        now,
-        12,
-        packet(
-            12,
-            8_000,
-            true,
-            &[0xc0, 0, 77, 0x80, 0, 0x3b, 0x40, 0],
-            b"new source",
-        ),
-    );
-    shard.write(now, &mut leg, source);
-    for _ in 0..200 {
-        rx.step_receiver(&mut shard);
-        if rx.received.len() == 7 {
-            break;
-        }
-    }
-    assert_eq!(leg.projected_epoch(), Some(replacement));
-    let cut = &rx.received[6];
-    assert_eq!(cut.header.sequence_number, 511);
-    assert_eq!(cut.payload.as_ref(), b"new source");
-    assert!(cut.header.marker);
-    let raw = cut
-        .header
-        .ext_vals
-        .user_values
-        .get::<PeerDescriptor>()
-        .unwrap();
-    let dd = reset_reader.read(raw.as_bytes()).unwrap();
-    assert_eq!(dd.frame_number, 6);
-    assert_eq!(dd.active_decode_targets, Some(1));
-    assert!(dd.attached_structure.is_some());
-    #[cfg(feature = "transport-conformance")]
-    if let Some(udp) = &rx.udp {
-        assert_eq!(udp.received_primary, rx.received.len());
-        assert!(
-            (1_000..=1_200).contains(&udp.peak),
-            "participant's real protected RTP peak: {}",
-            udp.peak
-        );
-    }
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -3626,6 +3189,9 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
         let ((mut tx, mut sender, _, _, tx_pt, _), _) = pair(Direction::SendOnly);
         let ((mut rx, mut receiver, answer_mid, peer_answer_mid, rx_pt, _), answer) =
             pair(Direction::RecvOnly);
+        let mut id = *receiver.connection_id.as_bytes();
+        id[..2].copy_from_slice(&u16::MAX.to_be_bytes());
+        receiver.connection_id = entity::ConnectionId::from_bytes(id);
         let caps = crate::control::rtp::capabilities();
         let format = caps
             .codecs
@@ -3733,8 +3299,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                     "native-rtc".into()
                 },
                 reduced_size: receiving
-                    && !selected
-                    && answer.lines().any(|line| line == "a=rtcp-rsize"),
+                    && (selected || answer.lines().any(|line| line == "a=rtcp-rsize")),
             }),
             header_extensions: if receiving && !selected {
                 answer_extensions.clone()
@@ -3862,7 +3427,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
             dtis: [NotPresent, NotPresent, Switch].into_iter().collect(),
             ..high.clone()
         };
-        let structure = TemplateDependencyStructure {
+        let mut structure = TemplateDependencyStructure {
             decode_target_count: targets,
             templates: [base.clone(), high.clone()]
                 .into_iter()
@@ -3882,6 +3447,10 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
         for picture in 0..23_u32 {
             let refused = picture < 19;
             let cutoff = picture == 22;
+            let after_pli = temporal && picture == 20;
+            if temporal && picture == 21 {
+                structure.resolutions[0].width = 288;
+            }
             let first = 100 + picture * fragments + u32::from(picture >= 21);
             tx.clock.monotonic += Duration::from_millis(90);
             path.receiver()
@@ -3909,7 +3478,8 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                     end_of_frame: end,
                     template_id: u8::from(index == 2),
                     frame_number: u16::try_from(first).unwrap() + u16::from(index == 2),
-                    attached_structure: (index == 0).then(|| Box::new(structure.clone())),
+                    attached_structure: (index == 0 && !after_pli)
+                        .then(|| Box::new(structure.clone())),
                     frame_dependencies: template,
                     ..Default::default()
                 };
@@ -3980,6 +3550,16 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
             if refused {
                 continue;
             }
+            if after_pli {
+                for _ in 0..16 {
+                    rx.step(path.receiver(), None);
+                    assert!(
+                        path.handoff().is_none(),
+                        "old context crossed a selected output reset"
+                    );
+                }
+                continue;
+            }
             let mut descriptors = DependencyDescriptorReader::new();
             for fragment in 0..2 {
                 let handoff = (0..24)
@@ -4000,7 +3580,8 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                 );
                 assert_eq!(packet.header.marker, fragment == 1);
                 if let Some(previous) = last_sequence.replace(packet.header.sequence_number) {
-                    let missing = u16::from(picture == 21 && fragment == 0);
+                    let missing =
+                        u16::from(picture == 21 && fragment == 0) * if temporal { 3 } else { 1 };
                     assert_eq!(
                         packet.header.sequence_number.wrapping_sub(previous),
                         1 + missing,
@@ -4014,12 +3595,31 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                     .get::<PeerDescriptor>()
                     .unwrap();
                 let dd = descriptors.read(raw.as_bytes()).unwrap();
+                if temporal {
+                    if picture == 19 {
+                        assert_eq!(dd.frame_number, u16::MAX);
+                    } else {
+                        assert_ne!(dd.frame_number, u16::MAX);
+                        assert_eq!(dd.resolution, Some(structure.resolutions[0]));
+                    }
+                    assert_eq!(dd.attached_structure.is_some(), fragment == 0);
+                }
                 assert_eq!(dd.start_of_frame, fragment == 0);
                 assert_eq!(dd.end_of_frame, fragment == 1);
                 let mask = descriptors.active_decode_targets();
                 assert_eq!(mask.count_ones(), 1);
                 if !temporal {
                     assert_eq!(mask, 1);
+                }
+            }
+            if temporal && picture == 19 {
+                rx.peer
+                    .direct_api()
+                    .stream_rx_by_mid(str0m::media::Mid::from(mid.as_str()), None)
+                    .unwrap()
+                    .request_keyframe(str0m::media::KeyframeRequestKind::Pli);
+                for _ in 0..16 {
+                    rx.step(path.receiver(), None);
                 }
             }
         }
@@ -4505,13 +4105,7 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     id[10..12].copy_from_slice(&500u16.to_be_bytes());
     id[12..].copy_from_slice(&1500u32.to_be_bytes());
     receiver_config.connection_id = entity::ConnectionId::from_bytes(id);
-    let mut shard = FabricRtpFixture::stock_udp(
-        publisher_config,
-        receiver_config,
-        profile,
-        Instant::now(),
-        true,
-    );
+    let mut shard = FabricRtpFixture::new(publisher_config, receiver_config, Instant::now(), true);
     publisher.connect(shard.publisher());
     pair.connect(shard.receiver());
     let clock_rate = profile.clock_rate();

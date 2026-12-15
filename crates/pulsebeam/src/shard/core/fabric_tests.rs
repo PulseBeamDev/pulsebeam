@@ -684,101 +684,16 @@ impl DirectRtpFixture {
     }
 }
 
-#[derive(Clone, Copy)]
-struct FixtureRtpBinding {
-    track: crate::keys::TrackHandle,
-    source: FabricSourceHandle,
-    branch: FabricLocalBranch,
-}
-
 pub(crate) struct FabricRtpFixture {
     execution: ShardExecution,
     cross_shard: Option<ShardExecution>,
     publisher: ParticipantHandle,
     receiver: ParticipantHandle,
-    emission: Emission,
-    binding: Option<FixtureRtpBinding>,
-    target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
 }
 
 impl FabricRtpFixture {
     pub(crate) fn set_fabric(&mut self, fabric: crate::fabric::Control) {
         self.execution.runtime.fabric = Some(fabric);
-    }
-
-    pub(crate) fn new(
-        publisher: ConnectionConfig,
-        receiver: ConnectionConfig,
-        profile: Profile,
-        refresh_ssrc: Option<std::num::NonZeroU32>,
-    ) -> Self {
-        Self::with_selection(publisher, receiver, profile, refresh_ssrc, None)
-    }
-
-    pub(crate) fn with_selection(
-        publisher: ConnectionConfig,
-        receiver: ConnectionConfig,
-        profile: Profile,
-        refresh_ssrc: Option<std::num::NonZeroU32>,
-        target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
-    ) -> Self {
-        let now = Instant::now();
-        let mut execution = ShardExecution::new(
-            ShardId::new(0),
-            8,
-            1,
-            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
-        );
-        let publisher_id = publisher.connection_id;
-        let receiver_id = receiver.connection_id;
-        let address =
-            |slot| NodeTransportAddress::new(TransportRoute::new(ShardId::new(0), slot), 1);
-        assert!(execution.add_participant(address(1), publisher));
-        assert!(execution.add_participant(address(2), receiver));
-        let publisher = execution.registry.resolve_connection(publisher_id).unwrap();
-        let receiver = execution.registry.resolve_connection(receiver_id).unwrap();
-        let kind = match profile {
-            Profile::Opus => TrackKind::Audio,
-            Profile::Opaque => TrackKind::Data,
-            Profile::H264 | Profile::Av1 | Profile::Vp8 | Profile::Vp9 => TrackKind::Video,
-        };
-        let publication_id = publisher_id.fixture_publication(kind, "fixture");
-        let track = execution
-            .runtime
-            .install_track(publication_id, None, Some(publisher), None);
-        execution.apply_fabric_interests(&FabricInterests::fixture(
-            publication_id,
-            Vec::new(),
-            vec![receiver_id],
-        ));
-        execution.apply_plan(&TrackPlanUpdate {
-            publication_id,
-            plan: Some(TrackPlan::default()),
-        });
-        let extensions = target.map(|_| ExtensionKind::DependencyDescriptor);
-        let emission = Emission::new(profile, extensions.as_slice()).unwrap();
-        let source = execution
-            .install_fabric_source(track, publisher, emission, refresh_ssrc)
-            .unwrap();
-        let branch = match target {
-            Some(target) => execution
-                .install_fabric_filtered_branch(track, source, receiver, emission, target, now),
-            None => execution.install_fabric_branch(track, source, receiver, emission),
-        }
-        .unwrap();
-        Self {
-            execution,
-            cross_shard: None,
-            publisher,
-            receiver,
-            emission,
-            binding: Some(FixtureRtpBinding {
-                track,
-                source,
-                branch,
-            }),
-            target,
-        }
     }
 
     pub(crate) fn anchor_clock(
@@ -791,14 +706,9 @@ impl FabricRtpFixture {
         }
     }
 
-    fn binding(&self) -> FixtureRtpBinding {
-        self.binding.expect("fixture publication is routed")
-    }
-
-    pub(crate) fn stock_udp(
+    pub(crate) fn new(
         publisher: ConnectionConfig,
         receiver: ConnectionConfig,
-        profile: Profile,
         now: Instant,
         split: bool,
     ) -> Self {
@@ -833,9 +743,6 @@ impl FabricRtpFixture {
             cross_shard,
             publisher,
             receiver,
-            emission: Emission::new(profile, &[]).unwrap(),
-            binding: None,
-            target: None,
         }
     }
 
@@ -1024,57 +931,6 @@ impl FabricRtpFixture {
         self.execution.flush_participant_events_with_clock(64, now);
     }
 
-    pub(crate) fn offer(
-        &mut self,
-        now: Instant,
-        arrival: Instant,
-        sequence: u64,
-        packet: OwnedPacket,
-    ) {
-        assert_eq!(
-            self.offer_report(now, arrival, sequence, packet).enqueued,
-            1
-        );
-    }
-
-    pub(crate) fn offer_report(
-        &mut self,
-        now: Instant,
-        arrival: Instant,
-        sequence: u64,
-        packet: OwnedPacket,
-    ) -> Offers {
-        self.execution
-            .offer_fabric(
-                self.binding().source,
-                self.publisher,
-                now,
-                arrival,
-                sequence,
-                packet,
-            )
-            .unwrap()
-    }
-
-    pub(crate) fn write(
-        &mut self,
-        now: Instant,
-        leg: &mut crate::rtp::fabric_egress::SenderLeg,
-        metadata: crate::rtp::fabric_egress::SourceMetadata,
-    ) {
-        assert_eq!(self.try_write(now, leg, metadata), Ok(Some(())));
-    }
-
-    pub(crate) fn try_write(
-        &mut self,
-        now: Instant,
-        leg: &mut crate::rtp::fabric_egress::SenderLeg,
-        metadata: crate::rtp::fabric_egress::SourceMetadata,
-    ) -> Result<Option<()>, crate::rtp::fabric_egress::AdmissionError> {
-        self.execution
-            .write_fabric_rtp(self.binding().branch, self.receiver, now, leg, metadata)
-    }
-
     pub(crate) fn receiver_handoff_staged(&mut self) -> bool {
         self.execution
             .registry
@@ -1122,45 +978,6 @@ impl FabricRtpFixture {
             send,
         );
         execution.resolve_media_submissions(submission.handoffs);
-    }
-
-    pub(crate) fn reset_output(&mut self) {
-        self.execution
-            .reset_fabric_output(self.receiver, self.binding().branch);
-    }
-
-    pub(crate) fn replace_source(&mut self) -> pulsebeam_rtc::MediaScope {
-        let FixtureRtpBinding {
-            track,
-            source: old_source,
-            ..
-        } = self.binding();
-        assert!(self.execution.runtime.retire_fabric_source(old_source));
-        let source = self
-            .execution
-            .install_fabric_source(track, self.publisher, self.emission, None)
-            .unwrap();
-        let branch = match self.target {
-            Some(target) => self.execution.install_fabric_filtered_branch(
-                track,
-                source,
-                self.receiver,
-                self.emission,
-                target,
-                Instant::now(),
-            ),
-            None => {
-                self.execution
-                    .install_fabric_branch(track, source, self.receiver, self.emission)
-            }
-        }
-        .unwrap();
-        self.binding = Some(FixtureRtpBinding {
-            track,
-            source,
-            branch,
-        });
-        branch.scope().unwrap()
     }
 }
 

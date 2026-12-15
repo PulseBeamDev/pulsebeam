@@ -321,11 +321,23 @@ impl Inbox {
         })
     }
 
+    pub(super) fn reset_selection(&mut self, id: NonZeroU64) -> Option<MediaScope> {
+        let binding = self.bindings.get_mut(&id)?;
+        binding.selected.as_mut()?.lose_context();
+        let key = binding.output.key();
+        self.remove_picture(key, id);
+        Some(scope(id))
+    }
+
     pub(super) fn revoke(&mut self, id: NonZeroU64) -> Option<(MediaScope, Output)> {
         let binding = self.bindings.remove(&id)?;
         binding.authority.revoke();
         self.held.take_if(|held| held.authority.id() == id);
-        let key = binding.output.key();
+        self.remove_picture(binding.output.key(), id);
+        Some((scope(id), binding.output))
+    }
+
+    fn remove_picture(&mut self, key: VideoOutput, id: NonZeroU64) {
         if self
             .pictures
             .get(&key)
@@ -333,7 +345,6 @@ impl Inbox {
         {
             self.pictures.remove(&key);
         }
-        Some((scope(id), binding.output))
     }
 
     fn resolve(&self, scope: MediaScope) -> Option<(&Match, Option<&Receive>)> {

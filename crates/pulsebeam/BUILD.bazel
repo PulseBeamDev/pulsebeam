@@ -873,7 +873,7 @@ rust_test(
         "link::wan_host::tests::",
         "wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_close",
         "regional_control_is_ready_before_pinned_wan_media_delivery",
-        "filtered_fabric_dd_switch_on_installed_fid_and_nonfragmenting_socket",
+        "h264_dd_repair_and_structure_change_decode_on_nonfragmenting_udp",
         "dd_free_h264_repairs_at_exact_protected_ceiling_on_participant_udp",
         "large_binary_message_crosses_capped_dtls13_udp",
         "stock_h264_repairs_and_refreshes_on_capped_udp_without_primary_growth",
