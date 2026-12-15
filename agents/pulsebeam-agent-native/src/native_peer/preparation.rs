@@ -1,7 +1,7 @@
 use super::*;
 use agent_core::{
     OperationId, SlotBinding,
-    client_sdp::{Allocation, ApplyOutcome, Bindings, Error, Executor, Preparation},
+    client_sdp::{Allocation, ApplyOutcome, Bindings, Error, Executor},
 };
 
 #[derive(Default)]
@@ -10,7 +10,6 @@ pub(super) struct MediaWork {
     created: BTreeMap<MediaSlot, rtc::SessionTransceiverId>,
     slots: Vec<SlotBinding>,
     stopped: Vec<String>,
-    retiring: bool,
     cleaning: bool,
     failure: Option<Error>,
 }
@@ -58,26 +57,6 @@ pub(super) fn sender_modes<R: rtc::SessionRuntime>(
 }
 
 impl<R: rtc::SessionRuntime> NativePeer<R> {
-    pub fn prepare_media(
-        &mut self,
-        operation: OperationId,
-        requests: Vec<Preparation>,
-    ) -> Option<HostEvent> {
-        self.sdp
-            .as_mut()
-            .ok_or(Error::CandidateState)
-            .and_then(|executor| executor.enqueue(operation, requests))
-            .err()
-            .map(|error| {
-                media_event(
-                    self.generation,
-                    operation,
-                    ApplyOutcome::NotApplied,
-                    Err(error),
-                )
-            })
-    }
-
     pub fn allocate_media(
         &mut self,
         operation: OperationId,
@@ -381,7 +360,6 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
         };
         self.media_work = Some(MediaWork {
             allocations,
-            retiring: !mids.is_empty(),
             ..Default::default()
         });
         if let Err(error) = self.stop_media(&mids).and_then(|()| self.create_media()) {
@@ -442,15 +420,6 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
             .as_ref()
             .and_then(Executor::operation)
             .ok_or_else(|| error("native media operation is absent"))?;
-        if self
-            .sdp
-            .as_ref()
-            .is_some_and(|executor| executor.should_abort(operation))
-            && !matches!(self.stage, Stage::MediaSettingRemote(_))
-            && !self.media_work.as_ref().is_some_and(|work| work.cleaning)
-        {
-            return self.repair_media(operation, Error::CandidateState, events);
-        }
         let description = match result {
             Ok(description) => description,
             Err(error) => {
@@ -516,9 +485,7 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
         let offer = &descriptions.local().ok_or(Error::Observation)?.sdp;
         let work = self.media_work.as_mut().ok_or(Error::CandidateState)?;
         let executor = self.sdp.as_mut().ok_or(Error::CandidateState)?;
-        let mut candidate = if work.cleaning {
-            executor.prepare_abandoned_allocation(operation, offer, &work.stopped)?
-        } else if !work.allocations.is_empty() {
+        if !work.cleaning && !work.allocations.is_empty() {
             let mids = work
                 .allocations
                 .iter()
@@ -537,23 +504,14 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
             for binding in &work.slots {
                 self.bindings.insert(binding.slot.clone(), binding.clone());
             }
-            executor.prepare_allocated(operation, offer, &work.slots)?
-        } else {
-            executor.prepare(operation, offer)?
-        };
-        if !work.cleaning {
-            let mids = candidate
-                .bindings()
-                .publications
-                .iter()
-                .map(|binding| binding.mid.clone())
-                .collect::<Vec<_>>();
-            for mid in mids {
-                let modes = sender_modes(&mut self.session, &self.bindings, &self.sources, &mid)?;
-                executor.prepare_sender_modes(operation, &mut candidate, &mid, &modes)?;
-            }
         }
-        Ok(candidate.answer().to_owned())
+        executor.answer(
+            operation,
+            offer,
+            &work.slots,
+            work.cleaning.then_some(work.stopped.as_slice()),
+            |mid| sender_modes(&mut self.session, &self.bindings, &self.sources, mid),
+        )
     }
 
     fn finish_media(
@@ -568,55 +526,31 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
             .take()
             .ok_or_else(|| error("native media context is absent"))?;
         let work = self.media_work.take().unwrap_or_default();
-        let finished = executor.finish(operation, applied);
-        let outcome = match &finished {
-            Ok(outcome) => *outcome,
-            Err(_) if applied => ApplyOutcome::AppliedButCancelled,
-            Err(_) => ApplyOutcome::NotApplied,
-        };
-        let mut cleaned = if applied {
-            self.prune_stopped_media(executor.context_mut())
-        } else {
-            Ok(())
-        };
-        if work.cleaning {
-            for (slot, transceiver) in &work.created {
-                if let Err(error) = self.drop_media_mapping(slot, *transceiver) {
-                    cleaned = Err(error);
+        let (outcome, preparation) = executor.complete(operation, applied, |context| {
+            let mut cleaned = if applied {
+                self.prune_stopped_media(context)
+            } else {
+                Ok(())
+            };
+            if work.cleaning {
+                for (slot, transceiver) in &work.created {
+                    if let Err(error) = self.drop_media_mapping(slot, *transceiver) {
+                        cleaned = Err(error);
+                    }
                 }
             }
-        }
-        let observed = executor
-            .context_mut()
-            .bindings()
-            .filter(|bindings| {
-                bindings
-                    .publications
-                    .iter()
-                    .all(agent_core::client_sdp::Binding::complete)
-            })
-            .cloned()
-            .ok_or(Error::CandidateState);
-        if let Err(error) = &observed {
-            tracing::warn!(
+            cleaned?;
+            failure.or(work.failure).map_or(Ok(()), Err)
+        });
+        if let Err(error) = &preparation {
+            tracing::debug!(
                 ?operation,
                 ?error,
                 applied,
-                retiring = work.retiring,
                 cleaning = work.cleaning,
-                "native applied RTP binding incomplete"
+                "native RTP preparation did not yield bindings"
             );
         }
-        let preparation = finished.and_then(|outcome| {
-            cleaned?;
-            if let Some(error) = failure.or(work.failure) {
-                return Err(error);
-            }
-            if outcome != ApplyOutcome::Applied {
-                return Err(Error::CandidateState);
-            }
-            observed
-        });
         let slots = if applied && !work.cleaning {
             work.slots
         } else {

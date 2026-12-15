@@ -1586,13 +1586,6 @@ impl RuntimeInner {
                     channel.close();
                 }
             }
-            RtcEffect::PrepareMedia {
-                generation,
-                operation,
-                requests,
-            } => {
-                self.prepare_media(generation, operation, requests);
-            }
             RtcEffect::AllocateMedia {
                 generation,
                 operation,

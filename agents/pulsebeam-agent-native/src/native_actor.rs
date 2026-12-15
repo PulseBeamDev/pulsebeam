@@ -1804,29 +1804,6 @@ where
                             ));
                         }
                     }
-                    RtcEffect::PrepareMedia {
-                        generation,
-                        operation,
-                        requests,
-                    } => {
-                        let event = match self
-                            .peer
-                            .as_mut()
-                            .filter(|peer| peer.generation == generation)
-                        {
-                            Some(peer) => peer.prepare_media(operation, requests),
-                            None => Some(HostEvent::Rtc(RtcEvent::MediaPrepared {
-                                generation,
-                                operation,
-                                slots: Vec::new(),
-                                outcome: agent_core::client_sdp::ApplyOutcome::NotApplied,
-                                preparation: Err(agent_core::client_sdp::Error::CandidateState),
-                            })),
-                        };
-                        if let Some(event) = event {
-                            self.accept(event);
-                        }
-                    }
                     RtcEffect::AllocateMedia {
                         generation,
                         operation,

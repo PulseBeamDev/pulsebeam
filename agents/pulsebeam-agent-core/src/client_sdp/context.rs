@@ -41,6 +41,9 @@ impl Candidate {
     pub const fn id(&self) -> CandidateId {
         self.id
     }
+    pub(super) fn into_answer(self) -> String {
+        self.answer
+    }
     pub fn answer(&self) -> &str {
         &self.answer
     }

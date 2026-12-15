@@ -1,7 +1,7 @@
 use super::*;
 use agent_core::{
     SlotBinding,
-    client_sdp::{Allocation, ApplyOutcome, Bindings, Error, Preparation},
+    client_sdp::{Allocation, ApplyOutcome, Bindings, Error},
 };
 
 #[derive(Default)]
@@ -11,7 +11,6 @@ struct MediaWork {
     retirements: Vec<(String, RtcRtpTransceiver)>,
     slots: Vec<SlotBinding>,
     stopped: Vec<String>,
-    allocating: bool,
     cleaning: bool,
     failure: Option<Error>,
 }
@@ -135,9 +134,7 @@ async fn apply_descriptions(
         .map_err(|error| failed("createOffer", error))?;
     {
         let inner = weak.upgrade().ok_or(Error::CandidateState)?;
-        if !inner.current_media(generation, operation)
-            || inner.should_abort_media(generation, operation)
-        {
+        if !inner.current_media(generation, operation) {
             return Err(Error::CandidateState);
         }
     }
@@ -198,30 +195,6 @@ pub(super) fn sender_modes(
 }
 
 impl RuntimeInner {
-    pub(super) fn prepare_media(
-        self: &Rc<Self>,
-        generation: Generation,
-        operation: OperationId,
-        requests: Vec<Preparation>,
-    ) {
-        let result = self
-            .peers
-            .borrow_mut()
-            .get_mut(&generation.get())
-            .and_then(|peer| peer.sdp.as_mut())
-            .ok_or(Error::CandidateState)
-            .and_then(|executor| executor.enqueue(operation, requests));
-        match result {
-            Ok(()) => self.start_media(generation),
-            Err(error) => self.send_event(event(
-                generation,
-                operation,
-                ApplyOutcome::NotApplied,
-                Err(error),
-            )),
-        }
-    }
-
     pub(super) fn allocate_media(
         self: &Rc<Self>,
         generation: Generation,
@@ -375,14 +348,6 @@ impl RuntimeInner {
             .is_some_and(|executor| executor.operation() == Some(operation))
     }
 
-    fn should_abort_media(&self, generation: Generation, operation: OperationId) -> bool {
-        self.peers
-            .borrow()
-            .get(&generation.get())
-            .and_then(|peer| peer.sdp.as_ref())
-            .is_some_and(|executor| executor.should_abort(operation))
-    }
-
     fn media_answer(
         &self,
         generation: Generation,
@@ -399,9 +364,7 @@ impl RuntimeInner {
             .ok_or(Error::Observation)?
             .sdp();
         let executor = peer.sdp.as_mut().ok_or(Error::CandidateState)?;
-        let mut candidate = if work.cleaning {
-            executor.prepare_abandoned_allocation(operation, &actual, &work.stopped)?
-        } else if work.allocating {
+        if !work.cleaning && !work.targets.is_empty() {
             let mids = work
                 .targets
                 .iter()
@@ -420,23 +383,14 @@ impl RuntimeInner {
                         .insert(slot.media_index, slot.mid.clone());
                 }
             }
-            executor.prepare_allocated(operation, &actual, &work.slots)?
-        } else {
-            executor.prepare(operation, &actual)?
-        };
-        if !work.cleaning {
-            let mids = candidate
-                .bindings()
-                .publications
-                .iter()
-                .map(|binding| binding.mid.clone())
-                .collect::<Vec<_>>();
-            for mid in mids {
-                let modes = sender_modes(&peer.transceivers, &mid)?;
-                executor.prepare_sender_modes(operation, &mut candidate, &mid, &modes)?;
-            }
         }
-        Ok(candidate.answer().into())
+        executor.answer(
+            operation,
+            &actual,
+            &work.slots,
+            work.cleaning.then_some(work.stopped.as_slice()),
+            |mid| sender_modes(&peer.transceivers, mid),
+        )
     }
 
     fn finish_media(
@@ -457,51 +411,28 @@ impl RuntimeInner {
             let Some(mut executor) = peer.sdp.take() else {
                 return;
             };
-            let finished = executor.finish(operation, applied);
-            let outcome = match &finished {
-                Ok(outcome) => *outcome,
-                Err(_) if applied => ApplyOutcome::AppliedButCancelled,
-                Err(_) => ApplyOutcome::NotApplied,
-            };
-            if applied {
-                // Applying the answer can clear a stopped transceiver's MID.
-                peer.transceivers.retain(|(_, transceiver)| {
-                    !work.retirements.iter().any(|(mid, retired)| {
-                        executor.context_mut().stopped(mid)
-                            && js_sys::Object::is(transceiver.as_ref(), retired.as_ref())
-                    })
-                });
-                peer.receiver_mids
-                    .retain(|_, mid| !executor.context_mut().stopped(mid));
-            }
-            if work.cleaning {
-                peer.transceivers.retain(|(_, transceiver)| {
-                    !work.created.iter().any(|(_, created)| {
-                        js_sys::Object::is(transceiver.as_ref(), created.as_ref())
-                    })
-                });
-                peer.receiver_mids
-                    .retain(|_, mid| !work.stopped.contains(mid));
-            }
-            let observed = executor
-                .context_mut()
-                .bindings()
-                .filter(|bindings| {
-                    bindings
-                        .publications
-                        .iter()
-                        .all(agent_core::client_sdp::Binding::complete)
-                })
-                .cloned()
-                .ok_or(Error::CandidateState);
-            let preparation = finished.and_then(|outcome| {
-                if let Some(error) = work.failure {
-                    return Err(error);
+            let (outcome, preparation) = executor.complete(operation, applied, |context| {
+                if applied {
+                    // Applying the answer can clear a stopped transceiver's MID.
+                    peer.transceivers.retain(|(_, transceiver)| {
+                        !work.retirements.iter().any(|(mid, retired)| {
+                            context.stopped(mid)
+                                && js_sys::Object::is(transceiver.as_ref(), retired.as_ref())
+                        })
+                    });
+                    peer.receiver_mids.retain(|_, mid| !context.stopped(mid));
                 }
-                if outcome != ApplyOutcome::Applied {
-                    return Err(Error::CandidateState);
+                if work.cleaning {
+                    peer.transceivers.retain(|(_, transceiver)| {
+                        !work.created.iter().any(|(_, created)| {
+                            js_sys::Object::is(transceiver.as_ref(), created.as_ref())
+                        })
+                    });
+                    peer.receiver_mids
+                        .retain(|_, mid| !work.stopped.contains(mid));
                 }
-                observed
+
+                work.failure.map_or(Ok(()), Err)
             });
             let slots = if applied && !work.cleaning {
                 work.slots
@@ -585,7 +516,6 @@ impl RuntimeInner {
                 let executor = peer.sdp.as_ref().ok_or(Error::CandidateState)?;
                 let mids = executor.retirement_targets(operation)?.to_vec();
                 let allocations = executor.allocation_targets(operation)?.to_vec();
-                work.allocating = !allocations.is_empty();
                 work.retirements = stop_media(&peer.connection, &mids)?;
                 create_media(peer, &allocations, &mut work)
             }

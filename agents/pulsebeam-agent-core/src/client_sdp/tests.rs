@@ -60,60 +60,56 @@ fn context() -> Context {
 #[test]
 fn executor_serializes_real_context_history_and_reports_cancellation_truthfully() {
     let mut ids = crate::id::IdGenerator::new();
-    let first = ids.operation();
-    let second = ids.operation();
-    let third = ids.operation();
     let mut executor = Executor::new(context());
-    executor.enqueue(first, vec![]).unwrap();
-    executor.enqueue(second, vec![]).unwrap();
-    executor.enqueue(third, vec![]).unwrap();
-    assert_eq!(executor.start(), Some(first));
-    assert_eq!(executor.start(), None);
-    let mut applied = executor.prepare(first, &bootstrap()).unwrap();
-    assert_eq!(
-        executor.prepare_sender_modes(second, &mut applied, "v", &[]),
-        Err(Error::CandidateState)
-    );
-    assert_eq!(
-        executor.prepare_sender_modes(first, &mut applied, "v", &[]),
-        Err(Error::Observation)
-    );
-    assert!(!executor.cancel(first));
-    assert_eq!(
-        executor.prepare_sender_modes(first, &mut applied, "v", &[]),
-        Err(Error::CandidateState)
-    );
-    assert!(executor.cancelled(first));
-    assert_eq!(executor.finish(second, true), Err(Error::CandidateState));
-    assert_eq!(
-        executor.finish(first, true),
-        Ok(ApplyOutcome::AppliedButCancelled)
-    );
-    assert!(executor.context_mut().bindings().is_none());
-    assert_eq!(executor.start(), Some(second));
-    assert_eq!(executor.finish(first, false), Err(Error::CandidateState));
-    let continuing = executor.prepare(second, &bootstrap()).unwrap();
-    assert_ne!(continuing.answer(), applied.answer());
-    assert_eq!(executor.finish(second, true), Ok(ApplyOutcome::Applied));
-    assert!(executor.context_mut().bindings().is_some());
-    assert_eq!(executor.start(), Some(third));
-    assert!(!executor.cancel(third));
-    assert!(executor.should_abort(third));
-    assert_eq!(
-        executor.prepare(third, &bootstrap()).unwrap_err(),
-        Error::CandidateState
-    );
-    assert_eq!(executor.finish(third, false), Ok(ApplyOutcome::NotApplied));
-    assert!(executor.context_mut().bindings().is_some());
-    assert!(executor.enqueue(first, vec![]).is_err());
     let live = ids.operation();
+    let pending = ids.operation();
+    let reception = Allocation {
+        video_codec: None,
+        slot: crate::MediaSlot::RemoteVideo(7),
+        format: Some(pulsebeam_proto::state::CodecFormat::from(
+            pulsebeam_proto::state::codec_format::Codec::Vp8(Default::default()),
+        )),
+    };
     executor
-        .enqueue(live, vec![request("old", false, true)])
+        .enqueue_allocation(live, vec![reception.clone()])
+        .unwrap();
+    executor
+        .enqueue_retirement(pending, vec!["old".into()])
         .unwrap();
     assert_eq!(executor.start(), Some(live));
+    assert_eq!(executor.start(), None);
     let active = offer("old", "recvonly", "");
-    executor.prepare(live, &active).unwrap();
-    executor.finish(live, true).unwrap();
+    let assigned =
+        assigned_slot_bindings(&active, [(reception.slot.clone(), "old".into())]).unwrap();
+    assert_eq!(
+        executor.answer(pending, &active, &assigned, None, |_| Err(
+            Error::Observation
+        )),
+        Err(Error::CandidateState)
+    );
+    let answer = executor
+        .answer(live, &active, &assigned, None, |_| Err(Error::Observation))
+        .unwrap();
+    assert_eq!(executor.finish(pending, true), Err(Error::CandidateState));
+    let (outcome, bindings) = executor.complete(live, true, |_| Ok(()));
+    assert_eq!(outcome, ApplyOutcome::Applied);
+    assert_eq!(bindings.unwrap().receptions.len(), 1);
+    assert_eq!(executor.start(), Some(pending));
+    assert_eq!(executor.finish(live, false), Err(Error::CandidateState));
+    assert!(!executor.cancel(pending));
+    assert_eq!(
+        executor.retirement_targets(pending),
+        Err(Error::CandidateState)
+    );
+    assert_eq!(
+        executor.complete(pending, false, |_| Ok(())),
+        (ApplyOutcome::NotApplied, Err(Error::CandidateState))
+    );
+    assert!(
+        executor
+            .enqueue_retirement(live, vec!["old".into()])
+            .is_err()
+    );
     let queued = ids.operation();
     executor
         .enqueue_retirement(queued, vec!["old".into()])
@@ -149,7 +145,7 @@ fn executor_serializes_real_context_history_and_reports_cancellation_truthfully(
     assert_eq!(executor.start(), Some(refused));
     assert_eq!(executor.retirement_targets(refused).unwrap(), ["old"]);
     assert_eq!(
-        executor.prepare(refused, &active).unwrap_err(),
+        executor.prepare(refused, &active, &[]).unwrap_err(),
         Error::Envelope("old".into())
     );
     assert_eq!(
@@ -168,32 +164,42 @@ fn executor_serializes_real_context_history_and_reports_cancellation_truthfully(
     let stopped = offer("old", "inactive", "").replace("a=bundle-only\r\n", "");
     assert_eq!(executor.retirement_targets(retirement).unwrap(), ["old"]);
     assert!(!executor.cancel(retirement));
-    assert!(executor.cancelled(retirement));
-    assert!(!executor.should_abort(retirement));
     assert_eq!(
         executor.retirement_targets(retirement),
         Err(Error::CandidateState)
     );
-    let candidate = executor.prepare(retirement, &stopped).unwrap();
-    assert!(candidate.bindings().receptions.is_empty());
+    let stopped_answer = executor
+        .answer(retirement, &stopped, &[], None, |_| Err(Error::Observation))
+        .unwrap();
+    assert_ne!(stopped_answer, answer);
     assert_eq!(
-        executor.finish(retirement, true),
-        Ok(ApplyOutcome::AppliedButCancelled)
+        executor.complete(retirement, true, |context| {
+            assert!(context.stopped("old"));
+            Ok(())
+        }),
+        (
+            ApplyOutcome::AppliedButCancelled,
+            Err(Error::CandidateState)
+        )
     );
     assert!(executor.context_mut().bindings().is_none());
     let next = ids.operation();
-    executor.enqueue(next, vec![]).unwrap();
+    executor
+        .enqueue_allocation(next, vec![reception.clone()])
+        .unwrap();
     assert_eq!(executor.start(), Some(next));
-    let continued = executor.prepare(next, &stopped).unwrap();
-    assert!(continued.bindings().receptions.is_empty());
-    executor.finish(next, true).unwrap();
-    assert!(
-        executor
-            .context_mut()
-            .bindings()
-            .unwrap()
-            .receptions
-            .is_empty()
+    let fresh = offer("new", "recvonly", "");
+    let slots = assigned_slot_bindings(&fresh, [(reception.slot, "new".into())]).unwrap();
+    executor
+        .answer(next, &fresh, &slots, None, |_| Err(Error::Observation))
+        .unwrap();
+    assert_eq!(
+        executor.complete(next, true, |_| Err(Error::Observation)),
+        (ApplyOutcome::Applied, Err(Error::Observation))
+    );
+    assert_eq!(
+        executor.context_mut().bindings().unwrap().receptions[0].mid,
+        "new"
     );
 }
 
@@ -202,12 +208,16 @@ fn executor_bounds_unfinished_work_and_reclaims_cancelled_queue_credit() {
     let mut ids = crate::id::IdGenerator::new();
     let mut executor = Executor::new(context());
     let first = ids.operation();
-    executor.enqueue(first, vec![]).unwrap();
+    executor
+        .enqueue_retirement(first, vec!["v".into()])
+        .unwrap();
     for _ in 1..32 {
-        executor.enqueue(ids.operation(), vec![]).unwrap();
+        executor
+            .enqueue_retirement(ids.operation(), vec!["v".into()])
+            .unwrap();
     }
     assert_eq!(
-        executor.enqueue(ids.operation(), vec![]),
+        executor.enqueue_retirement(ids.operation(), vec!["v".into()]),
         Err(Error::Capacity)
     );
     let allocation = Allocation {
@@ -275,10 +285,10 @@ fn executor_bounds_unfinished_work_and_reclaims_cancelled_queue_credit() {
         );
         assert!(!executor.ready());
     }
-    let mut preparation = request("v", true, false);
-    preparation.mid.reserve(2 * MAX_SDP_BYTES);
+    let mut mid = String::with_capacity(2 * MAX_SDP_BYTES);
+    mid.push('v');
     assert_eq!(
-        executor.enqueue(ids.operation(), vec![preparation]),
+        executor.enqueue_retirement(ids.operation(), vec![mid]),
         Err(Error::Capacity)
     );
     assert!(!executor.ready());
@@ -298,7 +308,7 @@ fn executor_bounds_unfinished_work_and_reclaims_cancelled_queue_credit() {
         Err(Error::Capacity)
     );
     assert_eq!(
-        executor.enqueue(rejected, vec![]),
+        executor.enqueue_retirement(rejected, vec!["v".into()]),
         Err(Error::CandidateState)
     );
     assert_eq!(
@@ -354,14 +364,12 @@ fn video_sender_allocation_requires_h264_even_when_vp8_is_usable() {
     let vp8 = offer("v", "sendonly", "a=ssrc:101 cname:native\r\n");
     let slots = assigned_slot_bindings(&vp8, [(slot, "v".into())]).unwrap();
     assert!(matches!(
-        executor.prepare_allocated(operation, &vp8, &slots),
+        executor.prepare(operation, &vp8, &slots),
         Err(Error::Envelope(_))
     ));
     let mixed = vp8.replace("SAVPF 96 97", "SAVPF 96 97 98")
         + "a=rtpmap:98 H264/90000\r\na=fmtp:98 packetization-mode=1\r\n";
-    let candidate = executor
-        .prepare_allocated(operation, &mixed, &slots)
-        .unwrap();
+    let candidate = executor.prepare(operation, &mixed, &slots).unwrap();
     assert_eq!(candidate.bindings().publications[0].codec.payload_type, 98);
     assert!(candidate.answer().contains("a=rtpmap:98 H264/90000"));
 }
@@ -416,8 +424,8 @@ fn allocation_lowers_only_actual_sections_and_reconciles_cancelled_physical_hist
     assert_eq!(executor.start(), Some(operation));
     assert_eq!(executor.allocation_targets(operation).unwrap(), requests);
     assert_eq!(
-        executor.prepare(operation, &actual).unwrap_err(),
-        Error::CandidateState
+        executor.prepare(operation, &actual, &[]).unwrap_err(),
+        Error::Identifier
     );
     for invalid in 0..4 {
         let mut corrupted = slots.clone();
@@ -427,22 +435,15 @@ fn allocation_lowers_only_actual_sections_and_reconciles_cancelled_physical_hist
             2 => corrupted[0].kind = MediaKind::Audio,
             _ => corrupted[0].direction = MediaDirection::ReceiveOnly,
         }
-        assert!(
-            executor
-                .prepare_allocated(operation, &actual, &corrupted)
-                .is_err()
-        );
+        assert!(executor.prepare(operation, &actual, &corrupted).is_err());
         assert!(executor.context_mut().bindings().is_none());
     }
     assert!(!executor.cancel(operation));
-    assert!(!executor.should_abort(operation));
     assert_eq!(
         executor.allocation_targets(operation).unwrap_err(),
         Error::CandidateState
     );
-    let candidate = executor
-        .prepare_allocated(operation, &actual, &slots)
-        .unwrap();
+    let candidate = executor.prepare(operation, &actual, &slots).unwrap();
     let p = &candidate.bindings().publications[0];
     let r = &candidate.bindings().receptions[0];
     assert_eq!(p.mid, "physical-send");
@@ -479,11 +480,7 @@ fn allocation_lowers_only_actual_sections_and_reconciles_cancelled_physical_hist
         executor.allocation_targets(occupied).unwrap_err(),
         Error::Envelope("physical-send".into())
     );
-    assert!(
-        executor
-            .prepare_allocated(occupied, &actual, &slots)
-            .is_err()
-    );
+    assert!(executor.prepare(occupied, &actual, &slots).is_err());
     executor.finish(occupied, false).unwrap();
     assert!(executor.context_mut().bindings().is_none());
 
@@ -511,7 +508,7 @@ fn allocation_lowers_only_actual_sections_and_reconciles_cancelled_physical_hist
         .replace("a=bundle-only\r\n", "")
         .replace("a=sendonly", "a=inactive")
         .replace("a=recvonly", "a=inactive");
-    executor.prepare(retirement, &stopped).unwrap();
+    executor.prepare(retirement, &stopped, &[]).unwrap();
     executor.finish(retirement, true).unwrap();
     assert_eq!(
         executor.context_mut().bindings(),
@@ -529,9 +526,7 @@ fn allocation_lowers_only_actual_sections_and_reconciles_cancelled_physical_hist
         .enqueue_allocation(replacement, vec![reception])
         .unwrap();
     executor.start().unwrap();
-    let next = executor
-        .prepare_allocated(replacement, &fresh, &assigned)
-        .unwrap();
+    let next = executor.prepare(replacement, &fresh, &assigned).unwrap();
     let r = &next.bindings().receptions[0];
     assert_eq!(r.mid, "physical-replacement");
     assert_eq!(r.codec.payload_type, 96);
@@ -576,9 +571,7 @@ fn allocation_lowers_only_actual_sections_and_reconciles_cancelled_physical_hist
         )
         .unwrap();
     executor.start().unwrap();
-    executor
-        .prepare_allocated(failed, &expanded, &assigned)
-        .unwrap();
+    executor.prepare(failed, &expanded, &assigned).unwrap();
     assert!(
         executor
             .prepare_abandoned_allocation(failed, &expanded, &["abandoned".into()])
@@ -701,14 +694,12 @@ fn bootstrap_capabilities_preserve_per_codec_repair_and_rtcp_modes() {
             let wrong_format = offer("v", "recvonly", "");
             assert!(
                 executor
-                    .prepare_allocated(operation, &wrong_format, &assigned)
+                    .prepare(operation, &wrong_format, &assigned)
                     .is_err()
             );
             assert!(executor.context_mut().bindings().is_none());
         }
-        let candidate = executor
-            .prepare_allocated(operation, &actual, &assigned)
-            .unwrap();
+        let candidate = executor.prepare(operation, &actual, &assigned).unwrap();
         let selected = &candidate.bindings().receptions[0];
         assert_eq!(selected.codec.repair.is_some(), repair);
         assert!(
@@ -1728,25 +1719,19 @@ fn descriptions_scale_without_count_ceilings_and_capacity_remains_non_destructiv
     let excessive = vec![requests[0].clone(); sections.len() + 1];
     let mut ids = crate::id::IdGenerator::new();
     let mut executor = Executor::new(context());
-    let invalid = ids.operation();
-    executor.enqueue(invalid, excessive.clone()).unwrap();
-    assert_eq!(executor.start(), Some(invalid));
     assert_eq!(
-        executor.prepare(invalid, &actual).unwrap_err(),
+        executor
+            .context_mut()
+            .prepare(&actual, &excessive)
+            .unwrap_err(),
         Error::Capacity
-    );
-    assert_eq!(
-        executor.finish(invalid, false),
-        Ok(ApplyOutcome::NotApplied)
     );
     assert!(executor.context_mut().bindings().is_none());
     let operation = ids.operation();
     executor.enqueue_allocation(operation, allocations).unwrap();
     assert_eq!(executor.start(), Some(operation));
     assert_eq!(executor.allocation_targets(operation).unwrap().len(), 257);
-    let candidate = executor
-        .prepare_allocated(operation, &actual, &assigned)
-        .unwrap();
+    let candidate = executor.prepare(operation, &actual, &assigned).unwrap();
     assert_eq!(candidate.bindings().publications.len(), 257);
     assert!(
         candidate
@@ -1758,12 +1743,12 @@ fn descriptions_scale_without_count_ceilings_and_capacity_remains_non_destructiv
     let answer = candidate.answer().to_owned();
     let expected = candidate.bindings().clone();
     executor.finish(operation, true).unwrap();
-    let continued = ids.operation();
-    executor.enqueue(continued, requests.clone()).unwrap();
-    assert_eq!(executor.start(), Some(continued));
-    let candidate = executor.prepare(continued, &actual).unwrap();
+    let candidate = executor.context_mut().prepare(&actual, &requests).unwrap();
     assert_eq!(candidate.bindings(), &expected);
-    executor.finish(continued, true).unwrap();
+    executor
+        .context_mut()
+        .finish(candidate.id(), ApplyOutcome::Applied)
+        .unwrap();
 
     let binding = &expected.publications[0];
     let observation = binding.encodings[0].clone();
@@ -1814,11 +1799,10 @@ fn descriptions_scale_without_count_ceilings_and_capacity_remains_non_destructiv
     assert_eq!(executor.start(), Some(retirement));
     assert_eq!(executor.retirement_targets(retirement).unwrap(), mids);
     assert!(!executor.cancel(retirement));
-    assert!(!executor.should_abort(retirement));
     let stopped = actual
         .replace("a=bundle-only\r\n", "")
         .replace("a=sendonly", "a=inactive");
-    let candidate = executor.prepare(retirement, &stopped).unwrap();
+    let candidate = executor.prepare(retirement, &stopped, &[]).unwrap();
     assert_eq!(candidate.bindings(), &Bindings::default());
     assert_eq!(
         executor.finish(retirement, true),
@@ -1826,12 +1810,12 @@ fn descriptions_scale_without_count_ceilings_and_capacity_remains_non_destructiv
     );
     assert!(executor.context_mut().bindings().is_none());
     assert!(mids.iter().all(|mid| executor.context_mut().stopped(mid)));
-    let continued = ids.operation();
-    executor.enqueue(continued, vec![]).unwrap();
-    assert_eq!(executor.start(), Some(continued));
-    let candidate = executor.prepare(continued, &stopped).unwrap();
+    let candidate = executor.context_mut().prepare(&stopped, &[]).unwrap();
     assert_eq!(candidate.bindings(), &Bindings::default());
-    assert_eq!(executor.finish(continued, true), Ok(ApplyOutcome::Applied));
+    executor
+        .context_mut()
+        .finish(candidate.id(), ApplyOutcome::Applied)
+        .unwrap();
 }
 
 #[test]

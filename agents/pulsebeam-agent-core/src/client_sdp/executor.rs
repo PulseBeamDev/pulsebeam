@@ -1,13 +1,12 @@
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 
-use super::{Allocation, ApplyOutcome, Candidate, CandidateId, Context, Error, Preparation};
+use super::{Allocation, ApplyOutcome, Bindings, Candidate, CandidateId, Context, Error};
 use crate::OperationId;
 
 const MAX_PENDING: usize = 32;
 const MAX_RETAINED_BYTES: usize = 2 * super::MAX_SDP_BYTES;
 
 enum Request {
-    Prepare(Vec<Preparation>),
     Allocate(Vec<Allocation>),
     Retire(Vec<String>),
 }
@@ -21,7 +20,6 @@ struct Work {
 impl Request {
     fn retained_bytes(&self) -> Result<usize, Error> {
         let backing = match self {
-            Self::Prepare(requests) => requests.capacity().saturating_mul(size_of::<Preparation>()),
             Self::Allocate(allocations) => allocations
                 .capacity()
                 .saturating_mul(size_of::<Allocation>()),
@@ -32,19 +30,6 @@ impl Request {
             return Err(Error::Capacity);
         }
         match self {
-            Self::Prepare(requests) => {
-                for request in requests {
-                    bytes = bytes.saturating_add(request.mid.capacity());
-                    for owner in [&request.publication, &request.reception]
-                        .into_iter()
-                        .flatten()
-                    {
-                        bytes = bytes.saturating_add(owner.key.0.capacity()).saturating_add(
-                            owner.group.as_ref().map_or(0, |group| group.0.capacity()),
-                        );
-                    }
-                }
-            }
             Self::Allocate(allocations) => {
                 for allocation in allocations {
                     if let crate::MediaSlot::LocalAudio(name) | crate::MediaSlot::LocalVideo(name) =
@@ -81,7 +66,6 @@ impl Request {
 
     fn validate(&self) -> Result<(), Error> {
         match self {
-            Self::Prepare(_) => {}
             Self::Retire(mids) => {
                 if mids.is_empty()
                     || mids.iter().any(|mid| !super::sdp::token(mid))
@@ -116,14 +100,6 @@ struct Running {
     cancelled: bool,
 }
 
-impl Running {
-    fn should_abort(&self) -> bool {
-        // Allocation and retirement change physical media. Drain their actual
-        // application so cancellation cannot forget irreversible history.
-        self.cancelled && matches!(&self.work.request, Request::Prepare(_))
-    }
-}
-
 /// Per-peer execution bookkeeping, not resource or signaling policy.
 /// Hosts supply actual descriptions and report actual platform application.
 pub struct Executor {
@@ -147,14 +123,6 @@ impl Executor {
 
     pub fn context_mut(&mut self) -> &mut Context {
         &mut self.context
-    }
-
-    pub fn enqueue(
-        &mut self,
-        operation: OperationId,
-        requests: Vec<Preparation>,
-    ) -> Result<(), Error> {
-        self.enqueue_work(operation, Request::Prepare(requests))
     }
 
     pub fn enqueue_retirement(
@@ -211,7 +179,7 @@ impl Executor {
             .filter(|running| running.work.operation == operation && !running.cancelled)
             .ok_or(Error::CandidateState)?;
         match &running.work.request {
-            Request::Prepare(_) | Request::Allocate(_) => Ok(&[]),
+            Request::Allocate(_) => Ok(&[]),
             Request::Retire(mids) => {
                 self.context.validate_retirements(mids)?;
                 Ok(mids)
@@ -230,7 +198,7 @@ impl Executor {
                 self.context.validate_allocations(allocations)?;
                 Ok(allocations)
             }
-            Request::Prepare(_) | Request::Retire(_) => Ok(&[]),
+            Request::Retire(_) => Ok(&[]),
         }
     }
 
@@ -277,19 +245,6 @@ impl Executor {
         false
     }
 
-    pub fn cancelled(&self, operation: OperationId) -> bool {
-        self.running
-            .as_ref()
-            .is_some_and(|running| running.work.operation == operation && running.cancelled)
-    }
-
-    pub fn should_abort(&self, operation: OperationId) -> bool {
-        self.running
-            .as_ref()
-            .filter(|running| running.work.operation == operation)
-            .is_some_and(Running::should_abort)
-    }
-
     /// Establish sender identities in the offer before the host applies it.
     /// Declaration still requires the normal applied prepare/finish boundary.
     pub fn prepare_local_offer(
@@ -298,60 +253,46 @@ impl Executor {
         offer: &str,
     ) -> Result<String, Error> {
         if !self.running.as_ref().is_some_and(|running| {
-            running.work.operation == operation
-                && running.candidate.is_none()
-                && !running.should_abort()
+            running.work.operation == operation && running.candidate.is_none()
         }) {
             return Err(Error::CandidateState);
         }
         self.context.prepare_local_offer(offer)
     }
 
-    /// Capture configured modes in the current transaction before applying its
-    /// answer. SDP identities are unchanged; modes are not represented in SDP.
-    pub fn prepare_sender_modes(
+    pub fn answer(
         &mut self,
         operation: OperationId,
-        candidate: &mut Candidate,
-        mid: &str,
-        modes: &[Option<String>],
-    ) -> Result<(), Error> {
-        if !self.running.as_ref().is_some_and(|running| {
-            running.work.operation == operation
-                && running.candidate == Some(candidate.id())
-                && !running.should_abort()
-        }) {
-            return Err(Error::CandidateState);
+        offer: &str,
+        slots: &[crate::SlotBinding],
+        abandoned: Option<&[String]>,
+        mut sender_modes: impl FnMut(&str) -> Result<Vec<Option<String>>, Error>,
+    ) -> Result<String, Error> {
+        if let Some(stopped) = abandoned {
+            return self
+                .prepare_abandoned_allocation(operation, offer, stopped)
+                .map(Candidate::into_answer);
         }
-        self.context.prepare_sender_modes(candidate, mid, modes)
+        let mut candidate = self.prepare(operation, offer, slots)?;
+        for index in 0..candidate.bindings().publications.len() {
+            let mid = candidate
+                .bindings()
+                .publications
+                .get(index)
+                .ok_or(Error::CandidateState)?
+                .mid
+                .clone();
+            let modes = sender_modes(&mid)?;
+            self.context
+                .prepare_sender_modes(&mut candidate, &mid, &modes)?;
+        }
+        Ok(candidate.into_answer())
     }
 
-    pub fn prepare(
+    pub(super) fn prepare(
         &mut self,
         operation: OperationId,
-        actual_offer: &str,
-    ) -> Result<Candidate, Error> {
-        let running = self
-            .running
-            .as_mut()
-            .filter(|running| running.work.operation == operation)
-            .ok_or(Error::CandidateState)?;
-        if running.should_abort() || running.candidate.is_some() {
-            return Err(Error::CandidateState);
-        }
-        let candidate = match &running.work.request {
-            Request::Prepare(requests) => self.context.prepare(actual_offer, requests)?,
-            Request::Allocate(_) => return Err(Error::CandidateState),
-            Request::Retire(mids) => self.context.prepare_retirement(actual_offer, mids)?,
-        };
-        running.candidate = Some(candidate.id());
-        Ok(candidate)
-    }
-
-    pub fn prepare_allocated(
-        &mut self,
-        operation: OperationId,
-        actual_offer: &str,
+        offer: &str,
         slots: &[crate::SlotBinding],
     ) -> Result<Candidate, Error> {
         let running = self
@@ -359,17 +300,20 @@ impl Executor {
             .as_mut()
             .filter(|running| running.work.operation == operation && running.candidate.is_none())
             .ok_or(Error::CandidateState)?;
-        let Request::Allocate(allocations) = &running.work.request else {
-            return Err(Error::CandidateState);
+        let candidate = match &running.work.request {
+            Request::Allocate(allocations) => {
+                self.context.prepare_allocation(offer, allocations, slots)?
+            }
+            Request::Retire(mids) if slots.is_empty() => {
+                self.context.prepare_retirement(offer, mids)?
+            }
+            Request::Retire(_) => return Err(Error::CandidateState),
         };
-        let candidate = self
-            .context
-            .prepare_allocation(actual_offer, allocations, slots)?;
         running.candidate = Some(candidate.id());
         Ok(candidate)
     }
 
-    pub fn prepare_abandoned_allocation(
+    pub(super) fn prepare_abandoned_allocation(
         &mut self,
         operation: OperationId,
         actual_offer: &str,
@@ -394,7 +338,40 @@ impl Executor {
         Ok(candidate)
     }
 
-    pub fn finish(&mut self, operation: OperationId, applied: bool) -> Result<ApplyOutcome, Error> {
+    /// Commit the physical outcome before releasing stopped host objects.
+    /// A cleanup failure cannot roll back an applied description.
+    pub fn complete(
+        &mut self,
+        operation: OperationId,
+        applied: bool,
+        cleanup: impl FnOnce(&Context) -> Result<(), Error>,
+    ) -> (ApplyOutcome, Result<Bindings, Error>) {
+        let finished = self.finish(operation, applied);
+        let outcome = match &finished {
+            Ok(outcome) => *outcome,
+            Err(_) if applied => ApplyOutcome::AppliedButCancelled,
+            Err(_) => ApplyOutcome::NotApplied,
+        };
+        let cleaned = cleanup(&self.context);
+        let preparation = finished.and_then(|outcome| {
+            cleaned?;
+            if outcome != ApplyOutcome::Applied {
+                return Err(Error::CandidateState);
+            }
+            self.context
+                .bindings()
+                .filter(|bindings| bindings.publications.iter().all(super::Binding::complete))
+                .cloned()
+                .ok_or(Error::CandidateState)
+        });
+        (outcome, preparation)
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        operation: OperationId,
+        applied: bool,
+    ) -> Result<ApplyOutcome, Error> {
         let running = self
             .running
             .as_ref()

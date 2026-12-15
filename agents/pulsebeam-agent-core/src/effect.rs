@@ -78,11 +78,6 @@ pub enum RtcEffect {
         generation: Generation,
         channel: ChannelId,
     },
-    PrepareMedia {
-        generation: Generation,
-        operation: OperationId,
-        requests: Vec<crate::client_sdp::Preparation>,
-    },
     AllocateMedia {
         generation: Generation,
         operation: OperationId,
