@@ -929,7 +929,8 @@ impl RtcDriver {
             .senders
             .iter()
             .find(|sender| sender.mid.as_ref() == mid.as_str())?;
-        sdp_fabric_profile(sender.codec.profile)
+        crate::control::rtp::packet_profile(sender.codec.profile)
+            .filter(|profile| *profile != pulsebeam_core::fabric::Profile::Opaque)
     }
 
     pub(super) fn local_rtp_output_form(

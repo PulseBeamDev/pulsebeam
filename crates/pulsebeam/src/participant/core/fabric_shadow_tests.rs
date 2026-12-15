@@ -1539,7 +1539,7 @@ async fn dd_free_h264_repairs_at_exact_protected_ceiling_on_participant_udp() {
 }
 
 #[cfg(feature = "transport-conformance")]
-#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn native_maximum_encoded_opus_reaches_authenticated_rtp() {
     use crate::stock_rtc::{LoopbackMedia, NativeMediaEndpoint, assert_decoded_stock_opus};
 
@@ -1616,9 +1616,8 @@ fn padded_stock_opus_packet(payload_bytes: usize) -> Vec<u8> {
 }
 
 #[cfg(feature = "transport-conformance")]
-#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
-    use crate::rtp::fabric_egress::{CaptureClock, EndpointHints, OutputLeg, Vad, timeline};
     use crate::stock_rtc::{LoopbackMedia, NativeMediaEndpoint, assert_decoded_stock_opus};
     use pulsebeam_core::fabric::Profile;
 
@@ -1679,33 +1678,11 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
         .upstream
         .slot_for_mid(mid)
         .unwrap();
-    endpoint.shard.use_negotiated_publication(publication, None);
-    assert!(
-        endpoint
-            .shard
-            .attach_publisher_ingress(binding.expect("authenticated Opus ingress binding"))
-    );
-    assert!(endpoint.shard.bind_output(
-        SenderLeg::new(
-            OutputLeg {
-                mid: endpoint.mid,
-                primary: None,
-                max_wire_bytes: usize::from(PUBLISHER_WIRE_BYTES),
-            },
-            EndpointHints::new(Profile::Opus, endpoint.form, &[]).unwrap(),
-            timeline::Timeline::new(500, 1500, 48_000, 64).unwrap(),
-        ),
-        SourceMetadata {
-            vad: Vad::On,
-            capture: CaptureClock::Unmapped,
-            same_topology: true,
-        },
-    ));
+    let (initial, timestamp, _) = endpoint.install_stock(publication, binding.unwrap());
     let endpoint_original_ssrc = endpoint.udp.primary;
     let mut input = None;
     let mut output = None;
     let mut audio = None;
-    let mut offered = 0;
     for _ in 0..20 {
         publisher
             .step(
@@ -1730,11 +1707,10 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
                 true
             })
             .await;
-        offered += endpoint.shard.flush_publisher_media(endpoint.now);
         endpoint.step(|native, bytes| {
             if let Some((ssrc, sequence)) = fixture_rtp(bytes) {
                 assert_eq!(ssrc, endpoint_original_ssrc);
-                assert_eq!(sequence, 500);
+                assert_eq!(sequence, initial);
                 assert!(output.replace(bytes.len()).is_none());
             }
             native.deliver(bytes);
@@ -1746,7 +1722,7 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
     }
     let audio = audio.unwrap_or_else(|| {
         let recv = endpoint.shard.receiver().transport.connection_stats();
-        panic!("stock Opus did not reach fresh decode: publisher={input:?} Fabric offers={offered} receiver={output:?} receiver RTC={recv:?}");
+        panic!("stock Opus did not reach fresh decode: publisher={input:?} receiver={output:?} receiver RTC={recv:?}");
     });
     assert_eq!(input, Some(usize::from(PUBLISHER_WIRE_BYTES)));
     assert!(
@@ -1755,32 +1731,26 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
     );
     assert_eq!(endpoint.udp.received_primary, 1);
     assert_eq!(audio.ssrc, endpoint.udp.primary);
-    assert_eq!(audio.rtp_timestamp, 1500);
+    assert_eq!(audio.rtp_timestamp, timestamp);
     assert_eq!(audio.data, opus);
     assert_decoded_stock_opus(audio.data, audio.rtp_timestamp);
 }
 
 #[cfg(feature = "transport-conformance")]
-#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn stock_h264_repairs_and_refreshes_on_capped_udp_without_primary_growth() {
-    prove_stock_video_on_capped_udp(pulsebeam_core::fabric::Profile::H264, false).await;
-}
-
-#[cfg(feature = "transport-conformance")]
-#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn stock_h264_crosses_shard_mailbox_and_repairs_subscriber_loss() {
     prove_stock_video_on_capped_udp(pulsebeam_core::fabric::Profile::H264, true).await;
 }
 
 #[cfg(feature = "transport-conformance")]
-#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn stock_av1_repairs_and_refreshes_on_capped_udp_without_primary_growth() {
     prove_stock_video_on_capped_udp(pulsebeam_core::fabric::Profile::Av1, false).await;
 }
 
 #[cfg(feature = "transport-conformance")]
-#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn stock_av1_crosses_shard_mailbox_and_decodes_without_primary_growth() {
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn stock_av1_crosses_workers_and_decodes_without_primary_growth() {
     prove_stock_video_on_capped_udp(pulsebeam_core::fabric::Profile::Av1, true).await;
 }
 
@@ -1789,7 +1759,6 @@ async fn prove_stock_video_on_capped_udp(
     profile: pulsebeam_core::fabric::Profile,
     cross_shard: bool,
 ) {
-    use crate::rtp::fabric_egress::{CaptureClock, EndpointHints, OutputLeg, Vad, timeline};
     use crate::stock_rtc::{
         LoopbackMedia, NativeMediaEndpoint, assert_decoded_stock_av1_keyframe,
         assert_decoded_stock_keyframe,
@@ -1899,34 +1868,8 @@ async fn prove_stock_video_on_capped_udp(
         .upstream
         .slot_for_mid(mid)
         .unwrap();
-    endpoint
-        .shard
-        .use_negotiated_publication(publication, Some(primary));
-    assert!(endpoint.shard.attach_publisher_ingress_with_clock(
-        binding.unwrap(),
-        endpoint.now,
-        pulsebeam_clock::time::GlobalInstant::from_nanos(10_000_000_000),
-    ));
+    let (mut first_output, _, mut observer) = endpoint.install_stock(publication, binding.unwrap());
     let fid = [endpoint.udp.primary, endpoint.udp.repair.unwrap()];
-    assert!(
-        endpoint.shard.bind_output(
-            SenderLeg::new(
-                OutputLeg {
-                    mid: endpoint.mid,
-                    primary: None,
-                    max_wire_bytes: 1_216,
-                },
-                EndpointHints::new(profile, endpoint.form, &[]).unwrap(),
-                timeline::Timeline::new(500, 1500, 90_000, 64).unwrap(),
-            )
-            .with_answer_fid(fid),
-            SourceMetadata {
-                vad: Vad::On,
-                capture: CaptureClock::Unmapped,
-                same_topology: true
-            },
-        )
-    );
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Recovery {
         Direct,
@@ -1934,10 +1877,13 @@ async fn prove_stock_video_on_capped_udp(
         SubscriberLoss,
         Refresh,
     }
-    let mut first_output = 500_u16;
     let mut previous_timestamp = None;
     let cases: &[_] = if cross_shard && profile == Profile::H264 {
-        &[Recovery::SubscriberLoss]
+        &[
+            Recovery::SubscriberLoss,
+            Recovery::PublisherLoss,
+            Recovery::Refresh,
+        ]
     } else if cross_shard {
         &[Recovery::Direct]
     } else {
@@ -1948,6 +1894,7 @@ async fn prove_stock_video_on_capped_udp(
         ]
     };
     for &recovery in cases {
+        let mut witness = observer.take();
         publisher.feedback_peak = 0;
         endpoint.feedback_peak = 0;
         if recovery == Recovery::Refresh {
@@ -1968,9 +1915,14 @@ async fn prove_stock_video_on_capped_udp(
                     input.receive(bytes)
                 })
                 .await;
-            endpoint.shard.flush_publisher_media(endpoint.now);
-            if cross_shard {
-                endpoint.shard.deliver_shard_fabric(endpoint.now, |packet| {
+            endpoint.step(|native, bytes| {
+                if output.receive(bytes) {
+                    native.deliver(bytes);
+                }
+            });
+            if let Some(observer) = &mut witness {
+                while let Some(delivery) = observer.try_receive() {
+                    let packet = &delivery.packet.image;
                     let header = packet.header();
                     assert_eq!(header.profile, profile);
                     crossed_payloads.push((
@@ -1978,17 +1930,7 @@ async fn prove_stock_video_on_capped_udp(
                         packet.payload().to_vec(),
                         packet.source_protected_bytes(),
                     ));
-                });
-            }
-            endpoint.step(|native, bytes| {
-                if output.receive(bytes) {
-                    native.deliver(bytes);
                 }
-            });
-            if !cross_shard {
-                endpoint
-                    .shard
-                    .flush_receiver_feedback_with_clock(|| endpoint.now);
             }
             if let Some(frame) = endpoint.native.try_next_video() {
                 decoded = Some(frame);
@@ -1999,7 +1941,7 @@ async fn prove_stock_video_on_capped_udp(
             let input_rtc = endpoint.shard.publisher().transport.connection_stats();
             let output_rtc = endpoint.shard.receiver().transport.connection_stats();
             panic!(
-                "no reassembled {profile:?} after publisher/participant UDP: {recovery:?}, input={input:?}, output={output:?}, input_rtc={input_rtc:?}, output_rtc={output_rtc:?}, shard packets={}, peak feedback={}/{}",
+                "no reassembled {profile:?} after publisher/participant UDP: {recovery:?}, input={input:?}, output={output:?}, input_rtc={input_rtc:?}, output_rtc={output_rtc:?}, actor packets={}, peak feedback={}/{}",
                 crossed_payloads.len(), publisher.feedback_peak, endpoint.feedback_peak,
             );
         });
@@ -2020,7 +1962,7 @@ async fn prove_stock_video_on_capped_udp(
             );
         }
         first_output = first_output.wrapping_add(u16::try_from(input.primary_sizes.len()).unwrap());
-        if cross_shard {
+        if witness.is_some() {
             assert_eq!(crossed_payloads.len(), input.primary_sizes.len());
             for ((sequence, payload, protected), expected_payload) in
                 crossed_payloads.iter().zip(&probe_payloads)
@@ -2065,9 +2007,6 @@ async fn prove_native_video_refresh(
 ) {
     async fn pump(publisher: &mut NativePublisherUdp, endpoint: &mut NativeParticipantUdp) {
         endpoint.step(crate::stock_rtc::NativeMediaEndpoint::deliver);
-        endpoint
-            .shard
-            .flush_receiver_feedback_with_clock(|| endpoint.now);
         let (owner, mut sink) = endpoint.shard.publisher_with_sink();
         publisher
             .step(endpoint.now, owner, &mut sink, None, |_| true)
@@ -2439,6 +2378,9 @@ impl NativePublisherUdp {
         mut observer: Option<&mut super::super::transport::AuthenticatedIngressObserver<'_>>,
         mut receive: impl FnMut(&[u8]) -> bool,
     ) {
+        if let Some(elapsed) = now.checked_duration_since(Instant::now()) {
+            pulsebeam_runtime::time::advance(elapsed).await;
+        }
         publisher.advance_rtc_clock(now, now);
         let local_addr = self.local.local_addr();
         let remote_addr = self.remote.local_addr();
@@ -2543,30 +2485,35 @@ async fn receive_capped_fixture_udp(
 ) {
     let destination = socket.local_addr();
     let cap = usize::from(socket.nonfragmenting_max_datagram_bytes().unwrap().get());
-    pulsebeam_runtime::time::timeout(Duration::from_secs(1), async {
-        let mut count = 0;
-        while count < expected {
-            socket.readable().await.unwrap();
-            match socket.try_recv_batch() {
-                Ok(batch) => {
-                    for datagram in batch.iter() {
-                        assert_eq!(
-                            (datagram.source, datagram.destination),
-                            (source, destination)
-                        );
-                        assert!((1..=cap).contains(&datagram.payload.len()));
-                        receive(datagram.payload);
-                        count += 1;
-                    }
+    // These loopback sends already completed. Let the reactor report them
+    // without auto-advancing the paused media clock to a timeout.
+    let mut count = 0;
+    let mut pending = 0;
+    while count < expected {
+        match socket.try_recv_batch() {
+            Ok(batch) => {
+                for datagram in batch.iter() {
+                    assert_eq!(
+                        (datagram.source, datagram.destination),
+                        (source, destination)
+                    );
+                    assert!((1..=cap).contains(&datagram.payload.len()));
+                    receive(datagram.payload);
+                    count += 1;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(error) => panic!("capped loopback UDP receive: {error}"),
             }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                pending += 1;
+                assert!(
+                    pending <= 128,
+                    "received {count} of {expected} loopback datagrams"
+                );
+                pulsebeam_runtime::rt::yield_now().await;
+            }
+            Err(error) => panic!("capped loopback UDP receive: {error}"),
         }
-        assert_eq!(count, expected);
-    })
-    .await
-    .expect("loopback socket receives every accepted datagram");
+    }
+    assert_eq!(count, expected);
 }
 
 #[cfg(feature = "transport-conformance")]
@@ -2588,6 +2535,7 @@ async fn bind_fixture_udp(addr: SocketAddr, cap: u16) -> pulsebeam_udp::UdpSocke
 #[cfg(feature = "transport-conformance")]
 struct NativeParticipantUdp {
     shard: crate::shard::core::FabricRtpFixture,
+    driver: Option<pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>>,
     native: crate::stock_rtc::NativeMediaEndpoint,
     udp: ScopedTestUdp,
     now: Instant,
@@ -2691,9 +2639,15 @@ impl NativeParticipantUdp {
             },
             resources,
         };
-        let mut shard = if cross_shard {
-            assert!(target.is_none() && control_peer.is_none());
-            FabricRtpFixture::across_shards(publisher_config, receiver_config, profile, now)
+        let mut shard = if control_peer.is_none() {
+            assert!(target.is_none());
+            FabricRtpFixture::stock_udp(
+                publisher_config,
+                receiver_config,
+                profile,
+                now,
+                cross_shard,
+            )
         } else {
             FabricRtpFixture::with_selection(
                 publisher_config,
@@ -2711,6 +2665,7 @@ impl NativeParticipantUdp {
             .max(shard.publisher().transport.clock())
             .max(shard.receiver().transport.clock());
         Self {
+            driver: None,
             shard,
             native,
             udp,
@@ -2721,11 +2676,32 @@ impl NativeParticipantUdp {
         }
     }
 
+    fn install_stock(
+        &mut self,
+        publication: PublicationKey,
+        binding: RtpIngress,
+    ) -> (u16, u32, Option<crate::fabric::Subscriber>) {
+        let receiver = self.shard.receiver();
+        receiver.negotiated.bind_fixture_receiver(publication);
+        let [.., a, b, c, d, e, f] = *receiver.connection_id.as_bytes();
+        let (driver, observer) = self.shard.install_stock(publication, binding);
+        self.driver = Some(driver);
+        (
+            u16::from_be_bytes([a, b]),
+            u32::from_be_bytes([c, d, e, f]),
+            observer,
+        )
+    }
+
     fn step(&mut self, mut deliver: impl FnMut(&crate::stock_rtc::NativeMediaEndpoint, &[u8])) {
         let clock = net::ReceiveTime {
             monotonic: self.now,
             wall: SystemTime::UNIX_EPOCH,
         };
+        if let Some(driver) = self.driver.as_mut() {
+            crate::fabric::turn(driver);
+            self.shard.receiver().drain_direct_rtp(self.now);
+        }
         let (receiver, mut sink) = self.shard.receiver_with_sink();
         receiver.advance_rtc_clock(self.now, self.now);
         self.native.step(self.now.into(), |bytes| {
@@ -2759,6 +2735,9 @@ impl NativeParticipantUdp {
         }
         self.udp
             .flush(&mut self.shard, |bytes| deliver(&self.native, bytes));
+        if self.driver.is_some() {
+            self.shard.poll_stock_feedback(self.now);
+        }
         self.now = self.now.checked_add(Duration::from_millis(1)).unwrap();
     }
 }

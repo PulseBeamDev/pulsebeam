@@ -1307,7 +1307,7 @@ impl ShardRuntime {
         let mut timing = None;
         let admission = input.admit(&mut media.identity, now, |arrival, timestamp| {
             let Some(clock) = &mut media.clock else {
-                return 0;
+                return timestamp;
             };
             clock.sync_host_reference(now, reference);
             let sample = clock.assign_sample(0, timestamp, arrival, now);

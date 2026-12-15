@@ -274,20 +274,6 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     assert_eq!(delayed.try_recv(), Ok(None));
 }
 
-#[cfg(feature = "transport-conformance")]
-struct CrossShardRtpFixture {
-    origin: ShardExecution,
-    clock_origin: Instant,
-    mailbox: Option<CrossShardRtpMailbox>,
-}
-
-#[cfg(feature = "transport-conformance")]
-struct CrossShardRtpMailbox {
-    binding: crate::route::fabric::ShardBinding,
-    _links: pulsebeam_link::LinkControl<ShardFrame>,
-    rx: pulsebeam_link::LinkRx<ShardFrame>,
-}
-
 pub(crate) struct FixtureRemoteRtp {
     _links: pulsebeam_link::LinkControl<ShardFrame>,
     rx: pulsebeam_link::LinkRx<ShardFrame>,
@@ -723,7 +709,7 @@ struct FixtureRtpBinding {
 pub(crate) struct FabricRtpFixture {
     execution: ShardExecution,
     #[cfg(feature = "transport-conformance")]
-    cross_shard: Option<CrossShardRtpFixture>,
+    cross_shard: Option<ShardExecution>,
     publisher: ParticipantHandle,
     receiver: ParticipantHandle,
     emission: Emission,
@@ -829,11 +815,12 @@ impl FabricRtpFixture {
     }
 
     #[cfg(feature = "transport-conformance")]
-    pub(crate) fn across_shards(
+    pub(crate) fn stock_udp(
         publisher: ConnectionConfig,
         receiver: ConnectionConfig,
         profile: Profile,
         now: Instant,
+        split: bool,
     ) -> Self {
         let origin_id = ShardId::new(1);
         let receiver_shard = ShardId::new(0);
@@ -842,23 +829,28 @@ impl FabricRtpFixture {
         let mut execution = ShardExecution::new(receiver_shard, 8, 2, anchor);
         let publisher_id = publisher.connection_id;
         let receiver_id = receiver.connection_id;
-        assert!(origin.add_participant(
-            NodeTransportAddress::new(TransportRoute::new(origin_id, 1), 1),
+        let sender = if split { &mut origin } else { &mut execution };
+        assert!(sender.add_participant(
+            NodeTransportAddress::new(TransportRoute::new(sender.shard_id, 2), 1),
             publisher,
         ));
         assert!(execution.add_participant(
             NodeTransportAddress::new(TransportRoute::new(receiver_shard, 1), 1),
             receiver,
         ));
-        let publisher = origin.registry.resolve_connection(publisher_id).unwrap();
         let receiver = execution.registry.resolve_connection(receiver_id).unwrap();
+        let (cross_shard, publisher) = if split {
+            let handle = origin.registry.resolve_connection(publisher_id).unwrap();
+            (Some(origin), handle)
+        } else {
+            (
+                None,
+                execution.registry.resolve_connection(publisher_id).unwrap(),
+            )
+        };
         Self {
             execution,
-            cross_shard: Some(CrossShardRtpFixture {
-                origin,
-                clock_origin: now,
-                mailbox: None,
-            }),
+            cross_shard,
             publisher,
             receiver,
             emission: Emission::new(profile, &[]).unwrap(),
@@ -868,137 +860,73 @@ impl FabricRtpFixture {
     }
 
     #[cfg(feature = "transport-conformance")]
-    fn install_cross_shard_publication(
+    pub(crate) fn install_stock(
         &mut self,
-        publication: crate::entity::PublicationKey,
-        refresh_ssrc: Option<std::num::NonZeroU32>,
+        publication: PublicationKey,
+        ingress: crate::rtp::fabric_ingress::RtpIngress,
+    ) -> (
+        pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>,
+        Option<crate::fabric::Subscriber>,
     ) {
-        use crate::route::{NodeRouteAddress, RouteId, fabric::ShardBinding};
-        use crate::shard_update::CompiledRoute;
-        use pulsebeam_link::{Destination, LinkControl, LinkTime};
-
-        assert!(self.binding.is_none());
-        let publisher_id = self.publisher().connection_id;
-        let receiver_id = self.receiver().connection_id;
-        let (publisher, receiver, emission) = (self.publisher, self.receiver, self.emission);
-        let execution = &mut self.execution;
-        let cross = self.cross_shard.as_mut().unwrap();
-        let origin = &mut cross.origin;
-        let source_track = origin
+        use crate::route::fabric::subscriber::Subscriber as Grant;
+        let mut control = crate::fabric::Control::new();
+        let mut spawned = control.capture_publication_actor();
+        let publisher = self.publisher;
+        let connection = self.publisher().connection_id;
+        let origin = self.publisher_execution();
+        origin.runtime.fabric = Some(control.clone());
+        let track = origin
             .runtime
             .install_track(publication, None, Some(publisher), None);
         assert!(origin.apply_participant_effect(
-            publisher_id,
+            connection,
             crate::participant::ParticipantEffect::TrackPublished {
                 publication_id: publication
-            },
+            }
         ));
-        let source = origin
-            .install_fabric_source(source_track, publisher, emission, refresh_ssrc)
+        let (handle, _) = origin
+            .install_local_rtp_ingress(track, publisher, ingress)
             .unwrap();
-        let address = NodeRouteAddress::new(RouteId::new(execution.shard_id, 1), 1);
-        let binding = ShardBinding {
-            destination: address,
-            publication,
-            origin: origin.shard_id,
-            incarnation: origin.runtime.fabric_incarnation(source).unwrap(),
-        };
-        let mut links = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
-        let (port, mailbox) = links.create_port().unwrap();
-        let (_, tx) = links
-            .bind_send(Destination {
-                port,
-                tag: crate::link::delivery_tag(address),
-            })
-            .unwrap();
-        let mut plan = TrackPlan::new(vec![address]);
-        plan.compiled_remote.push(CompiledRoute {
-            address,
-            tx,
-            clock_origin: cross.clock_origin,
+        let source = origin.runtime.direct_source(handle).unwrap();
+        let mut driver =
+            pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
+        let observer = self.cross_shard.as_ref().map(|_| {
+            assert!(self.execution.runtime.track_handle(publication).is_none());
+            let id = ConnectionId::new();
+            let (sink, subscriber) = control.subscriber(id, None).unwrap();
+            control
+                .try_install(&source, &sink, Grant::new(id, publication))
+                .unwrap();
+            subscriber
         });
-        origin.apply_plan(&TrackPlanUpdate {
-            publication_id: publication,
-            plan: Some(plan),
-        });
-        origin.apply_lifecycle_op(&ShardUpdateOp::BindShardFabricDestination { binding });
+        self.execution.runtime.fabric = Some(control);
+        let receiver = self.receiver().connection_id;
+        self.execution
+            .apply_lifecycle_op(&ShardUpdateOp::InstallDirectRtp {
+                shard: self.execution.shard_id,
+                selected_encoding: None,
+                grant: Grant::new(receiver, publication),
+                source,
+            });
+        crate::fabric::turn(&mut driver);
+        assert!(self.receiver().has_direct_whep_rtp(publication));
+        (driver, observer)
+    }
 
-        let track = execution
-            .runtime
-            .install_track(publication, None, None, None);
-        execution.apply_fabric_interests(&FabricInterests::fixture(
-            publication,
-            Vec::new(),
-            vec![receiver_id],
-        ));
-        execution.apply_plan(&TrackPlanUpdate {
-            publication_id: publication,
-            plan: Some(TrackPlan::default()),
-        });
-        execution.apply_lifecycle_op(&ShardUpdateOp::InstallRoute {
-            address,
-            publication_id: publication,
-        });
-        execution.apply_lifecycle_op(&ShardUpdateOp::InstallShardFabricSource {
-            binding,
-            encoding: None,
-            emission,
-        });
-        let imported = execution.runtime.shard_fabric_source(binding).unwrap();
-        let branch = execution
-            .install_fabric_branch(track, imported, receiver, emission)
-            .unwrap();
-        cross.mailbox = Some(CrossShardRtpMailbox {
-            binding,
-            _links: links,
-            rx: mailbox,
-        });
-        self.binding = Some(FixtureRtpBinding {
-            track,
-            source,
-            branch,
-        });
+    #[cfg(feature = "transport-conformance")]
+    pub(crate) fn poll_stock_feedback(&mut self, now: Instant) {
+        let handle = self.publisher;
+        let origin = self.publisher_execution();
+        let owner = origin.registry.resolve_mut(handle).unwrap();
+        ShardExecution::poll_direct_refreshes(&mut origin.runtime, owner, now);
     }
 
     fn publisher_execution(&mut self) -> &mut ShardExecution {
         #[cfg(feature = "transport-conformance")]
         if let Some(cross) = &mut self.cross_shard {
-            return &mut cross.origin;
+            return cross;
         }
         &mut self.execution
-    }
-
-    #[cfg(feature = "transport-conformance")]
-    pub(crate) fn deliver_shard_fabric(
-        &mut self,
-        now: Instant,
-        mut inspect: impl FnMut(&OwnedPacket),
-    ) -> usize {
-        use crate::shard::worker::bind_received_frame;
-
-        struct IngressOnly;
-        impl IngressTransport for IngressOnly {
-            fn send_frame(&self, _: ShardId, _: ShardFrame) {
-                panic!("AV1 ingress must not dispatch another shard frame");
-            }
-        }
-        let cross = self.cross_shard.as_mut().unwrap();
-        let mailbox = cross.mailbox.as_mut().unwrap();
-        let mut batch = Vec::new();
-        let received = mailbox.rx.try_recv_batch(&mut batch, 64);
-        for mut frame in batch {
-            let ShardFrame::Fabric(ref offer) = frame.packet else {
-                panic!("expected typed Fabric offer")
-            };
-            assert_eq!(offer.binding, mailbox.binding);
-            assert_eq!(offer.binding.origin, cross.origin.shard_id);
-            assert_ne!(offer.binding.origin, self.execution.shard_id);
-            inspect(&offer.packet);
-            assert!(bind_received_frame(self.execution.shard_id, &mut frame));
-            self.execution
-                .on_shard_frames([frame.packet], now, &IngressOnly);
-        }
-        received
     }
 
     pub(crate) fn sample_data_publisher_anchor(
@@ -1045,11 +973,6 @@ impl FabricRtpFixture {
         publication: crate::entity::PublicationKey,
         refresh_ssrc: Option<std::num::NonZeroU32>,
     ) {
-        #[cfg(feature = "transport-conformance")]
-        if self.cross_shard.is_some() {
-            self.install_cross_shard_publication(publication, refresh_ssrc);
-            return;
-        }
         let old = self
             .execution
             .runtime
@@ -1260,17 +1183,6 @@ impl FabricRtpFixture {
         metadata: crate::rtp::fabric_egress::SourceMetadata,
     ) -> bool {
         let branch = self.binding().branch;
-        #[cfg(feature = "transport-conformance")]
-        if let Some(cross) = &self.cross_shard {
-            // Controlled AV1 fixture only: bypass production codec admission,
-            // not the receiving shard's live branch and owner checks.
-            let expected = cross.mailbox.as_ref().unwrap().binding;
-            return matches!(self.execution.runtime.fabric_handoff_owner(branch, self.receiver),
-                Some(crate::shard::router::FabricOwner::Shard(binding)) if binding == expected)
-                && self
-                    .execution
-                    .attach_rtp_mapping(branch, self.receiver, leg, metadata);
-        }
         self.execution
             .attach_fabric_rtp_egress(branch, self.receiver, leg, metadata)
     }
