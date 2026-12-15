@@ -1,4 +1,4 @@
-"""Run the existing delayed shard ACK witness against the production controller."""
+"""Run the existing delayed endpoint ACK witness against the production controller."""
 
 import os
 from pathlib import Path

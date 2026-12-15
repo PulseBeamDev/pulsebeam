@@ -45,8 +45,8 @@ impl ShardUpdateApplication {
             for (connection, ack) in delta.endpoint_cutoffs.drain(..) {
                 execution.fence_retirement(connection, ack);
             }
-            for ack in delta.cutoff_acks.drain(..) {
-                let _ = ack.send(());
+            for (address, ack) in delta.socket_cutoffs.drain(..) {
+                execution.fence_socket(address, ack);
             }
             applied = applied.saturating_add(1);
         }

@@ -1,7 +1,7 @@
 ---------------------- MODULE ReplacementEdgeCapture ----------------------
 EXTENDS AdmissionReplacement
 
-CONSTANTS peerA, peerB, shardA, shardB
+CONSTANTS peerA, peerB, socketPart, endpointPart
 
 CaptureEnabled == TRUE
 
@@ -15,7 +15,7 @@ EdgeState ==
       reserved, proofCurrent, fresh, <<revisions[peerA], revisions[peerB]>>, generation,
       IF batch = EmptyBatch THEN None ELSE
           <<StampValue(batch.stamp), batch.requested,
-            <<StampValue(batch.observed[shardA]), StampValue(batch.observed[shardB])>>,
+            <<StampValue(batch.observed[socketPart]), StampValue(batch.observed[endpointPart])>>,
             batch.failed, batch.retired>>,
       {<<i[1], StampValue(i[2])>> : i \in issued}, RetirementValue(retirement),
       installedFrom, RetirementValue(installedRetirement), witnessed>>

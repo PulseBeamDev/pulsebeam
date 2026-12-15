@@ -63,11 +63,13 @@ def carrier_trace(witness, carrier):
         # The edge expires the failed path before the client times out. The
         # successor presents its receipt but has no live predecessor to fence.
         prior = [e for e in records if e.get("predecessor") == first["candidate"]]
-        cutoff = one(prior, "cutoff_observed")
+        cutoffs = [e for e in prior if e["event"] == "cutoff_observed"]
         retired = one(prior, "retired")
-        require(cutoff["accepted"] is True and cutoff["generation"] == retired["generation"]
-                and cutoff["shard"] == first["shard"]
-                and records.index(first) < records.index(cutoff) < records.index(retired) < records.index(second)
+        require(len(cutoffs) == 2 and {e["part"] for e in cutoffs} == {"Socket", "Endpoint"}
+                and all(e["accepted"] is True and e["generation"] == retired["generation"]
+                        and e["transport"] == first["transport"]
+                        and records.index(first) < records.index(e) < records.index(retired) for e in cutoffs)
+                and records.index(retired) < records.index(second)
                 and first["project"] == second["project"] and first["transport"] != second["transport"],
                 "Lite replacement did not follow the failed transport's cutoff")
     return candidates
@@ -79,7 +81,7 @@ def owner_trace(witness):
     peers = {peer["node"]: (index, peer["incarnation"]) for index, peer in enumerate(witness["peers"])}
     shards = witness["shards"]
     require(peers and len(peers) == len(witness["peers"]), "missing or duplicate pinned peers")
-    require(len(shards) >= 2 and len(shards) == len(set(shards)), "missing independent cutoff shards")
+    require(shards and len(shards) == len(set(shards)), "missing or duplicate socket owners")
     records = witness["events"]
     incumbent_commit = one([e for e in records if e.get("candidate") == incumbent], "committed")
     reserve, commit = install_chain(records, candidate, "native-rtc")
@@ -93,7 +95,7 @@ def owner_trace(witness):
 
     actions, origins = [], []
     fresh = {}
-    shard_ids = {shard: f"Shard{i}" for i, shard in enumerate(shards)}
+    part_ids = {"Socket": "SocketPart", "Endpoint": "EndpointPart"}
     requested, observed, failed = set(), {}, set()
     generation, model_generation = 0, 0
     reserved = retired = False
@@ -127,16 +129,17 @@ def owner_trace(witness):
             # change the model's logical owner; that happens at commit.
             continue
         elif kind in ("cutoff_requested", "cutoff_observed"):
-            shard = event["shard"]
+            part = event["part"]
             stamp = event["generation"]
-            require(reserved and not retired and event["predecessor"] == incumbent and shard in shard_ids,
-                    "cutoff outside the reserved predecessor and configured shards")
+            require(reserved and not retired and event["predecessor"] == incumbent and part in part_ids
+                    and event["transport"] == incumbent_commit["transport"],
+                    "cutoff outside the reserved predecessor and configured parts")
             require(type(stamp) is int and stamp > 0, "invalid cutoff generation")
             if kind == "cutoff_requested":
                 if stamp != generation:
                     require(stamp > generation, "cutoff generation went backwards")
                     if generation:
-                        require(observed.keys() == shard_ids.keys() and failed,
+                        require(observed.keys() == part_ids.keys() and failed,
                                 "retry lacks a fully answered failed generation")
                         # No standalone retry record: the failed batch and first
                         # newer request bracket the reset in this scoped attempt.
@@ -144,23 +147,23 @@ def owner_trace(witness):
                              origin="failed-batch-followed-by-new-generation")
                     generation, model_generation = stamp, model_generation + 1
                     requested, observed, failed = set(), {}, set()
-                require(shard not in requested, "duplicate cutoff request")
-                requested.add(shard)
-                emit("request-cutoff", shard_ids[shard], str(model_generation))
+                require(part not in requested, "duplicate cutoff request")
+                requested.add(part)
+                emit("request-cutoff", part_ids[part], str(model_generation))
             else:
-                require(stamp == generation and shard in requested and shard not in observed,
+                require(stamp == generation and part in requested and part not in observed,
                         "ACK did not name an outstanding cutoff")
                 accepted = event["accepted"]
                 require(type(accepted) is bool, "invalid ACK outcome")
-                observed[shard] = index
+                observed[part] = index
                 if not accepted:
-                    failed.add(shard)
-                emit("observe-cutoff", shard_ids[shard], "1", "Incumbent", str(model_generation),
+                    failed.add(part)
+                emit("observe-cutoff", part_ids[part], "1", "Incumbent", str(model_generation),
                      "TRUE" if accepted else "FALSE")
         elif kind == "retired":
             require(not retired and event["predecessor"] == incumbent, "wrong or duplicate retirement")
-            require(requested == shard_ids.keys(), "cutoff requests not complete")
-            require(observed.keys() == shard_ids.keys(), "cutoff observations not complete")
+            require(requested == part_ids.keys(), "cutoff requests not complete")
+            require(observed.keys() == part_ids.keys(), "cutoff observations not complete")
             require(not failed, "retirement followed a rejected cutoff ACK")
             retired = True
             emit("retire", "Incumbent")
@@ -174,8 +177,8 @@ def owner_trace(witness):
 
 def replay(tlc, model, replay_module, witness, actions, out, name, *, deadlock=False):
     peers = [f"Peer{index}" for index in range(len(witness["peers"]))]
-    shards = [f"Shard{index}" for index in range(len(witness["shards"]))]
-    constants = ["NewOwner", *peers, *shards]
+    parts = ["SocketPart", "EndpointPart"]
+    constants = ["NewOwner", *peers, *parts]
     assignments = "\n".join(f"    {symbol} = {symbol.lower()}" for symbol in constants)
     domain = lambda symbols: "{" + ", ".join(symbol.lower() for symbol in symbols) + "}"
     sequence = ",\n    ".join("<<" + ", ".join([json.dumps(action), *args]) + ">>" for action, *args in actions)
@@ -208,7 +211,7 @@ OutcomeSpec == ReplayInit /\ [][OutcomeStep]_<<vars, cursor>>
         (root / "WitnessCase.cfg").write_text(f"""SPECIFICATION OutcomeSpec
 CONSTANTS
     Peers = {domain(peers)}
-    CutoffShards = {domain(shards)}
+    CutoffParts = {domain(parts)}
     Candidates = {{newowner}}
     Incumbent = incumbent
     None = absent
@@ -306,6 +309,8 @@ def main():
         ("wrong-shard", "shard_install", "candidate", {"shard": -1}),
         ("wrong-attempt", "submitted", "candidate", {"sequence": 0}),
         ("wrong-generation", "cutoff_observed", "predecessor", {"generation": 0}),
+        ("wrong-cutoff-part", "cutoff_observed", "predecessor", {"part": "Other"}),
+        ("wrong-cutoff-transport", "cutoff_observed", "predecessor", {"transport": "other"}),
         ("rejected-ack-without-retry", "cutoff_observed", "predecessor", {"accepted": False}),
     ]:
         connection = witness["incumbent" if identity == "predecessor" else "candidate"]

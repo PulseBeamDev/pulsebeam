@@ -6,7 +6,7 @@
 //! null or tuples: pending [candidate, predecessor, pin], reserved [candidate,
 //! attempt], batch [stamp, requested, observed, failed, retired], retirement
 //! [stamp, observed], installed [reservation, retirement]. Pins and revisions
-//! are indexed by peer; issued keys are [shard, stamp]. Set members are IDs.
+//! are indexed by peer; issued keys are [part, stamp]. Set members are IDs.
 //! Run the binary with an absolute output path to reproduce the artifact.
 
 pub mod replacement_relation;
@@ -58,8 +58,8 @@ fn state(s: EdgeState) -> String {
         .enumerate()
         .filter(|&(_, bit)| bit)
         .map(|(slot, _)| {
-            let (shard, t) = edge_issued_key(slot as u32);
-            format!("[{shard}, {:?}]", stamp(t))
+            let (part, t) = edge_issued_key(slot as u32);
+            format!("[{part}, {:?}]", stamp(t))
         })
         .collect();
     let pending = optional(s.pending, |p| {
@@ -163,7 +163,7 @@ fn export(path: &Path) -> io::Result<()> {
         out,
         concat!(
             r#"{{"schema":"pulsebeam.replacement-edge-view/v1","domain":"replacement-safety-2-1-2","#,
-            r#""peers":[0,1],"shards":[0,1],"candidates":[1,2],"incumbent":0,"#,
+            r#""peers":[0,1],"parts":[0,1],"candidates":[1,2],"incumbent":0,"#,
             r#""max_attempts":2,"max_revision":1,"max_generation":2,"init":0,"labels":["#
         )
     )?;

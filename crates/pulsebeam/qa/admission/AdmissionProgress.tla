@@ -15,19 +15,19 @@ Refused == attempt = 1 /\ pending = None /\ reserved = None /\ batch = EmptyBatc
 Quiescent == Committed \/ Refused
 
 \* Reserve abstracts admitted create/materialization. ControllerActor's
-\* advance_incarnation_cutoffs services the individual shard update writers;
-\* drain_cutoffs_reporting consumes the resulting matching shard responses.
+\* advance_incarnation_cutoffs requests socket detachment and endpoint
+\* drain for one incarnation. finish_batch consumes both receipts.
 OwnerReserve == /\ {"placement", "capacity"} \subseteq available /\ Reserve
-OwnerDispatch(shard) == RequestPhysicalCutoff(shard, NextCutoffGeneration)
+OwnerDispatch(part) == RequestPhysicalCutoff(part, NextCutoffGeneration)
 
-\* Response fairness is for the matching open request on each shard. It is
+\* Response fairness is for the matching open request on each part. It is
 \* not fairness of an arbitrary acknowledgement or of the whole Next action.
-MatchingResponse(shard) == /\ "matching responses" \in available
-                          /\ OpenRequest(shard)
-                          /\ ObservePhysicalCutoff(shard, batch.stamp, TRUE)
-InterruptedResponse(shard) == /\ "matching responses" \notin available
-                             /\ OpenRequest(shard)
-                             /\ ObservePhysicalCutoff(shard, batch.stamp, FALSE)
+MatchingResponse(part) == /\ "matching responses" \in available
+                          /\ OpenRequest(part)
+                          /\ ObservePhysicalCutoff(part, batch.stamp, TRUE)
+InterruptedResponse(part) == /\ "matching responses" \notin available
+                             /\ OpenRequest(part)
+                             /\ ObservePhysicalCutoff(part, batch.stamp, FALSE)
 
 ChangeResources == /\ available' \in SUBSET Resources
                    /\ available' # available
@@ -37,7 +37,7 @@ AdmissionService == \/ \E p \in Peers, f \in BOOLEAN, r \in 0..MaxRevision : Pee
                     \/ \E c \in Candidates : Offer(c, TRUE)
                     \/ OwnerReserve
                     \/ RevokeProof
-                    \/ \E s \in CutoffShards : OwnerDispatch(s) \/ MatchingResponse(s) \/ InterruptedResponse(s)
+                    \/ \E s \in CutoffParts : OwnerDispatch(s) \/ MatchingResponse(s) \/ InterruptedResponse(s)
                     \/ RetryCutoff
                     \/ RetirePredecessor
                     \/ Abort
@@ -47,10 +47,10 @@ ProgressNext == IF Quiescent THEN UNCHANGED progressVars
                 ELSE ChangeResources \/ (AdmissionService /\ UNCHANGED available)
 
 \* The controller must keep servicing pending materializations and retirement,
-\* and each shard must keep applying enabled cutoff work. No scheduler or
+\* and each part must keep applying enabled cutoff work. No scheduler or
 \* wall-clock bound follows from these assumptions.
 ServiceFairness == /\ WF_progressVars(OwnerReserve /\ UNCHANGED available)
-                   /\ \A s \in CutoffShards :
+                   /\ \A s \in CutoffParts :
                          /\ WF_progressVars(OwnerDispatch(s) /\ UNCHANGED available)
                          /\ WF_progressVars(MatchingResponse(s) /\ UNCHANGED available)
                    /\ WF_progressVars(RetryCutoff /\ UNCHANGED available)

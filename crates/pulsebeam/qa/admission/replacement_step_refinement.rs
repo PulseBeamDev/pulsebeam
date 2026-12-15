@@ -101,7 +101,7 @@ spec fn slot_after<I>(prior: Option<Physical<I>>, next: Step<I>) -> Option<Physi
 }
 
 // These are the slot edits used by Indexes::edit, not separate spec-only phases
-// invented to stand for shard submission or retirement.
+// invented to stand for transport submission or retirement.
 proof fn physical_lifecycle<I>(i: I, received: I, occupied: bool, applied: bool)
     ensures
         occupied ==> decide(None, Edit::Bind(i), occupied) is Refused,

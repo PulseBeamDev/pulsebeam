@@ -18,13 +18,13 @@ from proof_resources import measure, measure_self
 # positions in the state and label schemas, never inferred by graph matching.
 IDENTITIES = {
     "peers": {"peerA": 0, "peerB": 1},
-    "shards": {"shardA": 0, "shardB": 1},
+    "parts": {"socketPart": 0, "endpointPart": 1},
     "owners": {"incumbent": 0, "candidateA": 1, "candidateB": 2},
 }
 BOUNDS = {"max_attempts": 2, "max_revision": 1, "max_generation": 2}
 DOMAIN = {
     "peers": list(IDENTITIES["peers"].values()),
-    "shards": list(IDENTITIES["shards"].values()),
+    "parts": list(IDENTITIES["parts"].values()),
     "candidates": [IDENTITIES["owners"][c] for c in ("candidateA", "candidateB")],
     "incumbent": IDENTITIES["owners"]["incumbent"],
     **BOUNDS,
@@ -64,7 +64,7 @@ def stamp_ids(stamp):
 def retirement_ids(proof):
     if proof is not None:
         stamp_ids(proof[0])
-        proof[1] = [identity("shards", s) for s in proof[1]]
+        proof[1] = [identity("parts", s) for s in proof[1]]
 
 
 def tlc_state_ids(state):
@@ -78,11 +78,11 @@ def tlc_state_ids(state):
     if (batch := state["batch"]) is not None:
         stamp_ids(batch[0])
         for i in (1, 3):  # requested, failed
-            batch[i] = [identity("shards", s) for s in batch[i]]
-        for stamp in batch[2]:  # each observed stamp, not just its shard
+            batch[i] = [identity("parts", s) for s in batch[i]]
+        for stamp in batch[2]:  # each observed stamp, not just its part
             stamp_ids(stamp)
     for issued in state["issued"]:
-        issued[0] = identity("shards", issued[0])
+        issued[0] = identity("parts", issued[0])
         stamp_ids(issued[1])
     retirement_ids(state["retirement"])
     if (installed := state["installed"]) is not None:
@@ -98,7 +98,7 @@ def tlc_label_key(raw):
     elif label[0] == "Offer":
         label[1] = identity("owners", label[1])
     elif label[0] in ("RequestCutoff", "ObserveCutoff"):
-        label[1] = identity("shards", label[1])
+        label[1] = identity("parts", label[1])
         if label[0] == "ObserveCutoff":
             stamp_ids(label[2])
     return key(label)
@@ -158,9 +158,9 @@ def read_executable(path):
         state["witnessed"] = []
         if (batch := state["batch"]) is not None:
             stamp, _, observed, _, _ = batch
-            require(len(set(observed)) == len(observed) and set(observed) <= set(DOMAIN["shards"]),
+            require(len(set(observed)) == len(observed) and set(observed) <= set(DOMAIN["parts"]),
                     "invalid executable observation mask")
-            batch[2] = [stamp if i in observed else None for i in DOMAIN["shards"]]
+            batch[2] = [stamp if i in observed else None for i in DOMAIN["parts"]]
         states.append(state_key(state))
     labels = list(map(key, data["labels"]))
     require(len(set(states)) == len(states) and len(set(labels)) == len(labels),
@@ -306,7 +306,7 @@ def main():
     out = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"]).resolve()
     check = replace(admission_check("replacement-tlc"), module=capture.stem, invariants=(),
                     specification="CaptureSpec")
-    identities = ''.join(f"    {name} = {name}\n" for role in ("peers", "shards") for name in IDENTITIES[role])
+    identities = ''.join(f"    {name} = {name}\n" for role in ("peers", "parts") for name in IDENTITIES[role])
     check = replace(check, constants=check.constants + identities + """\
     CaptureEdges <- CaptureEnabled
     CapturedState <- EdgeState

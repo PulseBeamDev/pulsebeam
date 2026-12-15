@@ -313,10 +313,16 @@ impl ShardExecution {
         }
     }
 
+    pub(super) fn fence_socket(&self, address: NodeTransportAddress, ack: oneshot::Sender<()>) {
+        if self.socket.delivery(address).is_none() {
+            let _ = ack.send(());
+        }
+    }
+
     pub(super) fn fence_retirement(&mut self, connection: ConnectionId, ack: oneshot::Sender<()>) {
         if let Some(retiring) = self.retiring.get_mut(&connection) {
             retiring.fence(ack);
-        } else {
+        } else if !self.registry.contains(connection) {
             let _ = ack.send(());
         }
     }
@@ -671,6 +677,8 @@ mod wrong_owner_tests {
                     address: old_address,
                 },
             );
+            let mut socket = writer.stage_socket_cutoff(2, old_address);
+            let mut still_live = writer.stage_socket_cutoff(2, new_address);
             let mut cutoff = writer.stage_endpoint_cutoff(2, old_id);
             let mut unrelated_cutoff = writer.stage_endpoint_cutoff(2, rejected_id);
             writer.publish();
@@ -687,6 +695,8 @@ mod wrong_owner_tests {
             drop(submitted);
             assert!(core.execution.socket.delivery(old_address).is_none());
             assert!(unrelated_cutoff.try_recv().is_ok());
+            assert!(socket.try_recv().is_ok());
+            assert!(matches!(still_live.try_recv(), Err(TryRecvError::Closed)));
             assert!(matches!(cutoff.try_recv(), Err(TryRecvError::Empty)));
             assert!(core.execution.registry.contains(replacement_id));
 

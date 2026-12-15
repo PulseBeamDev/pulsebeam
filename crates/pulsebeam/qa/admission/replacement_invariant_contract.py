@@ -34,7 +34,7 @@ INDUCTION = Claim(
     postcondition="replacement_safe(d, post),",
     false_postcondition="replacement_safe(d, post) && post.live.contains(post.current),",
     property_name="initialization, arbitrary-step preservation, and install retirement provenance",
-    domain="one endpoint; arbitrary nonempty eligible peer, cutoff shard and candidate sets; unbounded natural attempt, revision and generation identities",
+    domain="one endpoint; arbitrary nonempty eligible peer, cutoff part and candidate sets; unbounded natural attempt, revision and generation identities",
     trust=("pinned vstd Set and Map specifications", "authorized offer and matching issued cutoff outcomes are abstract inputs; no physical I/O or progress proof"),
 )
 
@@ -48,7 +48,7 @@ EDGE_VIEW = replace(
     postcondition="edge_decoded(out) == finite_step(edge_state(s), edge_action(a)),",
     false_postcondition="edge_decoded(out) == finite_step(edge_state(s), edge_action(a)) && out.is_some(),",
     property_name="exact labelled successors including disabled labels and self-loops; matching Init, unique state and label encodings",
-    domain="replacement-safety-2-1-2: two peers, shards, candidates and attempts; revisions 0..1; generations 0..2; incumbent=0",
+    domain="replacement-safety-2-1-2: two peers, parts, candidates and attempts; revisions 0..1; generations 0..2; incumbent=0",
     trust=(*INDUCTION.trust, "stable Verus erasure and Rust graph traversal/serialization; no TLC equivalence claim"),
     qualify_host=True,
 )
@@ -61,9 +61,9 @@ def key(value):
 def qualify_export(path):
     graph = json.loads(path.read_text())
     domain = {name: graph[name] for name in (
-        "peers", "shards", "candidates", "incumbent", "max_attempts", "max_revision", "max_generation",
+        "peers", "parts", "candidates", "incumbent", "max_attempts", "max_revision", "max_generation",
     )}
-    require(domain == dict(peers=[0, 1], shards=[0, 1], candidates=[1, 2], incumbent=0,
+    require(domain == dict(peers=[0, 1], parts=[0, 1], candidates=[1, 2], incumbent=0,
                            max_attempts=2, max_revision=1, max_generation=2), "wrong graph domain")
     require(graph["schema"] == "pulsebeam.replacement-edge-view/v1"
             and graph["domain"] == "replacement-safety-2-1-2", "wrong graph schema")
@@ -107,7 +107,7 @@ def qualify_export(path):
     require(edge(p, "Commit") is None and edge(p, "RequestCutoff", 0, 2) is None,
             "commit without retirement or generation skip")
     p = advance(p, "RequestCutoff", 0, 1)
-    require(edge(p, "ObserveCutoff", 1, first, True) is None, "unissued shard observation enabled")
+    require(edge(p, "ObserveCutoff", 1, first, True) is None, "unissued part observation enabled")
     q = advance(p, "ObserveCutoff", 0, first, True)
     r = advance(p, "ObserveCutoff", 0, first, False)
     require(q != r and states[q]["batch"] == [first, [0], [0], [], False]
@@ -135,7 +135,7 @@ def qualify_export(path):
     require(edge(installed, "Offer", 1, False) == installed and edge(installed, "Offer", 1, True) is None,
             "attempt cap filtered the refusal or allowed an out-of-domain increment")
 
-    # Same shard, different attempt: a prior completion must not apply to a new request.
+    # Same part, different attempt: a prior completion must not apply to a new request.
     old = advance(advance(p, "RevokeProof"), "Abort")
     new = advance(advance(old, "Offer", 2, True), "Reserve")
     new = advance(new, "RequestCutoff", 0, 2)

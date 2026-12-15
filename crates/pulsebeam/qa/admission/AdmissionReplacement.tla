@@ -1,10 +1,10 @@
 ---------------------- MODULE AdmissionReplacement ----------------------
 EXTENDS FiniteSets, Naturals, TLC
 
-CONSTANTS Peers, CutoffShards, Candidates, Incumbent, None,
+CONSTANTS Peers, CutoffParts, Candidates, Incumbent, None,
           MaxAttempts, MaxRevision, MaxGeneration, TrackWitnesses,
           AllowPriorGeneration, AllowPrematureCommit
-ASSUME /\ Peers # {} /\ CutoffShards # {} /\ Candidates # {}
+ASSUME /\ Peers # {} /\ CutoffParts # {} /\ Candidates # {}
        /\ Incumbent \notin Candidates /\ None \notin Candidates \cup {Incumbent}
        /\ MaxAttempts \in Nat /\ MaxRevision \in Nat /\ MaxGeneration \in Nat
        /\ TrackWitnesses \in BOOLEAN
@@ -22,12 +22,12 @@ Revisions == [Peers -> 0..MaxRevision]
 Reservations == Candidates \X (1..MaxAttempts)
 Attempts == [candidate: Candidates, predecessor: Owners, pin: Revisions]
 Stamps == [attempt: 1..MaxAttempts, predecessor: Owners, generation: 1..MaxGeneration]
-Retirements == [stamp: Stamps, observed: SUBSET CutoffShards]
+Retirements == [stamp: Stamps, observed: SUBSET CutoffParts]
 FullWitness == {"stale refusal", "invalid proof refusal", "stale release", "complete replacement"}
 Witnesses == FullWitness \cup {"abort after retirement"}
 Seen(events) == IF TrackWitnesses THEN witnessed \cup events ELSE witnessed
 
-EmptyBatch == [stamp |-> None, requested |-> {}, observed |-> [s \in CutoffShards |-> None],
+EmptyBatch == [stamp |-> None, requested |-> {}, observed |-> [s \in CutoffParts |-> None],
                failed |-> {}, retired |-> FALSE]
 
 Init == /\ current = Incumbent
@@ -50,10 +50,10 @@ TypeOK == /\ current \in Owners /\ live \subseteq Owners
           /\ fresh \subseteq Peers /\ revisions \in Revisions
           /\ generation \in 0..MaxGeneration
           /\ batch.stamp \in Stamps \cup {None}
-          /\ batch.requested \subseteq CutoffShards /\ batch.failed \subseteq batch.requested
-          /\ batch.observed \in [CutoffShards -> Stamps \cup {None}]
+          /\ batch.requested \subseteq CutoffParts /\ batch.failed \subseteq batch.requested
+          /\ batch.observed \in [CutoffParts -> Stamps \cup {None}]
           /\ batch.retired \in BOOLEAN
-          /\ \A request \in issued : request \in CutoffShards \X Stamps
+          /\ \A request \in issued : request \in CutoffParts \X Stamps
           /\ retirement \in Retirements \cup {None}
           /\ installedFrom \in Reservations \cup {None}
           /\ installedRetirement \in Retirements \cup {None}
@@ -98,32 +98,32 @@ CutoffStamp(attemptId, predecessor, cutoffGeneration) ==
     [attempt |-> attemptId, predecessor |-> predecessor, generation |-> cutoffGeneration]
 NextCutoffGeneration == IF batch = EmptyBatch THEN generation + 1 ELSE generation
 
-RequestPhysicalCutoff(shard, cutoffGeneration) ==
+RequestPhysicalCutoff(part, cutoffGeneration) ==
     /\ pending # None /\ reserved # None /\ ~batch.retired
     /\ IF batch = EmptyBatch THEN Revalidated ELSE TRUE
-    /\ shard \notin batch.requested
+    /\ part \notin batch.requested
     /\ cutoffGeneration = NextCutoffGeneration /\ cutoffGeneration <= MaxGeneration
     /\ generation' = cutoffGeneration
     /\ LET stamp == CutoffStamp(attempt, pending.predecessor, cutoffGeneration)
-       IN /\ batch' = [batch EXCEPT !.stamp = stamp, !.requested = @ \cup {shard}]
-          /\ issued' = issued \cup {<<shard, stamp>>}
+       IN /\ batch' = [batch EXCEPT !.stamp = stamp, !.requested = @ \cup {part}]
+          /\ issued' = issued \cup {<<part, stamp>>}
     /\ UNCHANGED <<current, live, attempt, pending, reserved, proofCurrent,
                    fresh, revisions, cutoffEvidence, witnessed>>
 
-OpenRequest(shard) == /\ shard \in batch.requested \ batch.failed
-                      /\ batch.observed[shard] = None /\ ~batch.retired
+OpenRequest(part) == /\ part \in batch.requested \ batch.failed
+                      /\ batch.observed[part] = None /\ ~batch.retired
 
-ObservePhysicalCutoff(shard, stamp, accepted) ==
-    /\ <<shard, stamp>> \in issued
-    /\ IF OpenRequest(shard) /\ (stamp = batch.stamp \/
+ObservePhysicalCutoff(part, stamp, accepted) ==
+    /\ <<part, stamp>> \in issued
+    /\ IF OpenRequest(part) /\ (stamp = batch.stamp \/
               (AllowPriorGeneration /\ accepted /\ stamp.attempt < attempt /\ stamp.generation < generation))
-          THEN /\ batch' = IF accepted THEN [batch EXCEPT !.observed[shard] = stamp]
-                          ELSE [batch EXCEPT !.failed = @ \cup {shard}]
+          THEN /\ batch' = IF accepted THEN [batch EXCEPT !.observed[part] = stamp]
+                          ELSE [batch EXCEPT !.failed = @ \cup {part}]
                /\ UNCHANGED <<current, live, attempt, pending, reserved, proofCurrent,
                               fresh, revisions, generation, issued, cutoffEvidence, witnessed>>
           ELSE UNCHANGED vars
 
-RetirementReported == \A s \in CutoffShards : batch.observed[s] # None \/ s \in batch.failed
+RetirementReported == \A s \in CutoffParts : batch.observed[s] # None \/ s \in batch.failed
 RetryCutoff == /\ pending # None /\ ~batch.retired /\ batch.failed # {} /\ RetirementReported
                /\ batch' = EmptyBatch
                /\ UNCHANGED <<current, live, attempt, pending, reserved, proofCurrent,
@@ -133,7 +133,7 @@ RetirePredecessor == /\ pending # None /\ ~batch.retired /\ batch.failed = {} /\
                      /\ live' = live \ {pending.predecessor}
                      /\ batch' = [batch EXCEPT !.retired = TRUE]
                      /\ retirement' = [stamp |-> batch.stamp,
-                                        observed |-> {s \in CutoffShards : batch.observed[s] # None}]
+                                        observed |-> {s \in CutoffParts : batch.observed[s] # None}]
                      /\ UNCHANGED <<current, attempt, pending, reserved, proofCurrent,
                                     fresh, revisions, generation, issued, installedFrom,
                                      installedRetirement, witnessed>>
@@ -173,7 +173,7 @@ Next == \/ \E p \in Peers, f \in BOOLEAN, r \in 0..MaxRevision :
         \/ \E c \in Candidates, v \in BOOLEAN : Offer(c, v) /\ MarkEdge(<<"Offer", c, v>>)
         \/ Reserve /\ MarkEdge(<<"Reserve">>)
         \/ RevokeProof /\ MarkEdge(<<"RevokeProof">>)
-        \/ \E s \in CutoffShards : RequestPhysicalCutoff(s, NextCutoffGeneration)
+        \/ \E s \in CutoffParts : RequestPhysicalCutoff(s, NextCutoffGeneration)
                                   /\ MarkEdge(<<"RequestCutoff", s, NextCutoffGeneration>>)
         \/ \E request \in issued, accepted \in BOOLEAN :
                ObservePhysicalCutoff(request[1], request[2], accepted)
@@ -190,7 +190,7 @@ ReservationMatchesSelected ==
 CommittedWithReservation ==
     IF current = Incumbent THEN installedFrom = None ELSE installedFrom # None /\ installedFrom[1] = current
 ObservedCutoffMatchesAttempt ==
-    \A s \in CutoffShards : batch.observed[s] # None =>
+    \A s \in CutoffParts : batch.observed[s] # None =>
         /\ s \in batch.requested /\ s \notin batch.failed
         /\ batch.observed[s] = batch.stamp
         /\ pending # None

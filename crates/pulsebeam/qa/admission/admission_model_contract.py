@@ -18,7 +18,7 @@ from proof_resources import measure
 DOMAIN = """\
 CONSTANTS
     Peers = {peerA, peerB}
-    CutoffShards = {shardA, shardB}
+    CutoffParts = {socketPart, endpointPart}
     Candidates = {candidateA, candidateB}
     Incumbent = incumbent
     None = absent
@@ -333,7 +333,7 @@ def progress_contract(tlc, model, output, imports):
             "starvation control did not reach an eligible retired predecessor awaiting commit")
     publish(output, "admission_progress", fair, result, assumptions=(
         "eventual stable matching proof, placement, credit, and responses for a named pending attempt",
-        "weak fairness of enabled owner actions and each matching shard response",
+        "weak fairness of enabled owner actions and each matching part response",
         "one attempted replacement and two bounded cutoff generations",
     ))
 

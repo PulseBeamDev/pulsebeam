@@ -4,7 +4,7 @@ verus! {
 
 pub struct Domain {
     pub peers: Set<nat>,
-    pub shards: Set<nat>,
+    pub parts: Set<nat>,
     pub candidates: Set<nat>,
     pub incumbent: nat,
 }
@@ -74,7 +74,7 @@ pub enum Action {
 }
 
 pub open spec fn valid(d: Domain) -> bool {
-    d.peers != Set::empty() && d.shards != Set::empty() && d.candidates != Set::empty()
+    d.peers != Set::empty() && d.parts != Set::empty() && d.candidates != Set::empty()
         && !d.candidates.contains(d.incumbent)
 }
 
@@ -108,17 +108,17 @@ pub open spec fn clear(s: State) -> State {
 }
 
 pub open spec fn accounted(d: Domain, batch: Batch) -> bool {
-    d.shards.subset_of(batch.observed.union(batch.failed))
+    d.parts.subset_of(batch.observed.union(batch.failed))
 }
 
 // The stamp covers one predecessor incarnation in this single-endpoint relation.
 // Abort may leave it retired; only installation consumes that physical evidence.
-pub open spec fn issued_for(s: State, shards: Set<nat>, stamp: Stamp) -> bool {
-    forall |shard: nat| #[trigger] shards.contains(shard) ==> s.issued.contains((shard, stamp))
+pub open spec fn issued_for(s: State, parts: Set<nat>, stamp: Stamp) -> bool {
+    forall |part: nat| #[trigger] parts.contains(part) ==> s.issued.contains((part, stamp))
 }
 
 pub open spec fn complete(d: Domain, s: State, proof: Retirement) -> bool {
-    proof.observed == d.shards
+    proof.observed == d.parts
         && issued_for(s, proof.observed, proof.stamp)
         && owner(d, proof.stamp.predecessor)
         && 0 < proof.stamp.generation <= s.generation
@@ -157,33 +157,33 @@ pub open spec fn step(d: Domain, s: State, action: Action) -> Option<State> {
                 Some(State { proof_current: false, ..s })
             } else { None }
         },
-        Action::RequestCutoff(shard, generation) => match s.pending {
-            Some(p) if d.shards.contains(shard) && s.reserved == Some(selected(s, p)) => {
+        Action::RequestCutoff(part, generation) => match s.pending {
+            Some(p) if d.parts.contains(part) && s.reserved == Some(selected(s, p)) => {
                 let stamp = Stamp { generation, ..current_stamp(s, p) };
                 let batch = match s.batch {
                     None if revalidated(d, s, p) && generation == s.generation + 1 => Some(Batch {
-                        stamp, requested: Set::empty().insert(shard), observed: Set::empty(),
+                        stamp, requested: Set::empty().insert(part), observed: Set::empty(),
                         failed: Set::empty(), retired: false,
                     }),
-                    Some(b) if !b.retired && b.stamp == stamp && !b.requested.contains(shard) =>
-                        Some(Batch { requested: b.requested.insert(shard), ..b }),
+                    Some(b) if !b.retired && b.stamp == stamp && !b.requested.contains(part) =>
+                        Some(Batch { requested: b.requested.insert(part), ..b }),
                     _ => None,
                 };
                 if batch.is_some() {
-                    Some(State { generation, batch, issued: s.issued.insert((shard, stamp)), ..s })
+                    Some(State { generation, batch, issued: s.issued.insert((part, stamp)), ..s })
                 } else { None }
             },
             _ => None,
         },
-        Action::ObserveCutoff(shard, stamp, accepted) => {
-            if !s.issued.contains((shard, stamp)) {
+        Action::ObserveCutoff(part, stamp, accepted) => {
+            if !s.issued.contains((part, stamp)) {
                 None
             } else {
                 match s.batch {
-                    Some(b) if !b.retired && stamp == b.stamp && b.requested.contains(shard)
-                        && !b.failed.contains(shard) && !b.observed.contains(shard) => {
-                        let b = if accepted { Batch { observed: b.observed.insert(shard), ..b } }
-                            else { Batch { failed: b.failed.insert(shard), ..b } };
+                    Some(b) if !b.retired && stamp == b.stamp && b.requested.contains(part)
+                        && !b.failed.contains(part) && !b.observed.contains(part) => {
+                        let b = if accepted { Batch { observed: b.observed.insert(part), ..b } }
+                            else { Batch { failed: b.failed.insert(part), ..b } };
                         Some(State { batch: Some(b), ..s })
                     },
                     _ => Some(s),
@@ -247,7 +247,7 @@ pub open spec fn replacement_safe(d: Domain, s: State) -> bool {
                 Some(b) => {
                     &&& s.reserved == Some(selected(s, p))
                     &&& b.stamp == current_stamp(s, p) && s.generation > 0
-                    &&& b.requested.subset_of(d.shards) && issued_for(s, b.requested, b.stamp)
+                    &&& b.requested.subset_of(d.parts) && issued_for(s, b.requested, b.stamp)
                     &&& b.observed.subset_of(b.requested) && b.failed.subset_of(b.requested)
                     &&& b.observed.disjoint(b.failed)
                     &&& (b.retired ==> s.retirement == Some(Retirement { stamp: b.stamp, observed: b.observed }))
@@ -291,10 +291,10 @@ pub proof fn replacement_induction(d: Domain, prior: Option<(State, Action)>, po
                 assert(post.revisions.dom() =~= d.peers);
                 assert(replacement_safe(d, post));
             },
-            Action::RequestCutoff(shard, _) => {
+            Action::RequestCutoff(part, _) => {
                 assert(post.generation >= s.generation);
                 let b = post.batch.unwrap();
-                assert(post.issued == s.issued.insert((shard, b.stamp)));
+                assert(post.issued == s.issued.insert((part, b.stamp)));
                 assert(issued_for(post, b.requested, b.stamp));
                 assert(replacement_safe(d, post));
             },
@@ -303,7 +303,7 @@ pub proof fn replacement_induction(d: Domain, prior: Option<(State, Action)>, po
             },
             Action::RetirePredecessor => {
                 let b = s.batch.unwrap();
-                assert(b.observed =~= d.shards);
+                assert(b.observed =~= d.parts);
                 assert(post.live =~= Set::empty());
                 assert(replacement_safe(d, post));
             },
@@ -319,8 +319,8 @@ pub proof fn replacement_induction(d: Domain, prior: Option<(State, Action)>, po
     }
 }
 
-// The finite view uses the safety model's two peers, shards and candidates,
-// two attempts, revisions 0..=1 and two cutoff generations. Peer and shard
+// The finite view uses the safety model's two peers, parts and candidates,
+// two attempts, revisions 0..=1 and two cutoff generations. Peer and part
 // identities start at 0 in separate namespaces; owner 0 is the incumbent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct EdgeStamp {
@@ -396,7 +396,7 @@ pub enum EdgeAction {
 
 pub open spec fn edge_domain() -> Domain {
     Domain {
-        peers: edge_pair((true, true)), shards: edge_pair((true, true)),
+        peers: edge_pair((true, true)), parts: edge_pair((true, true)),
         candidates: Set::empty().insert(1).insert(2), incumbent: 0,
     }
 }
@@ -405,7 +405,7 @@ proof fn edge_domain_valid()
     ensures valid(edge_domain()),
 {
     let d = edge_domain();
-    assert(d.peers.contains(0) && d.shards.contains(0) && d.candidates.contains(1));
+    assert(d.peers.contains(0) && d.parts.contains(0) && d.candidates.contains(1));
     assert(!Set::<nat>::empty().contains(0) && !Set::<nat>::empty().contains(1));
 }
 
@@ -439,8 +439,8 @@ pub open spec fn stamp_in_bounds(t: Stamp) -> bool {
     1 <= t.attempt <= 2 && t.predecessor <= 2 && 1 <= t.generation <= 2
 }
 
-pub open spec fn issued_slot(shard: nat, t: Stamp) -> int {
-    (t.generation - 1) * 12 + (t.attempt - 1) * 6 + t.predecessor * 2 + shard
+pub open spec fn issued_slot(part: nat, t: Stamp) -> int {
+    (t.generation - 1) * 12 + (t.attempt - 1) * 6 + t.predecessor * 2 + part
 }
 
 pub open spec fn issued_key(slot: int) -> (nat, Stamp) {
@@ -669,10 +669,10 @@ fn edge_revalidated(s: &EdgeState, p: EdgeSelection) -> (out: bool)
 }
 
 fn edge_accounted(o: (bool, bool), f: (bool, bool)) -> (out: bool)
-    ensures out == edge_domain().shards.subset_of(edge_pair(o).union(edge_pair(f))),
+    ensures out == edge_domain().parts.subset_of(edge_pair(o).union(edge_pair(f))),
 {
     proof {
-        let all = edge_domain().shards;
+        let all = edge_domain().parts;
         let seen = edge_pair(o).union(edge_pair(f));
         assert(all.contains(0) && all.contains(1));
         assert(seen.contains(0) == (o.0 || f.0));
@@ -979,8 +979,8 @@ pub fn edge_label(id: u32) -> (a: EdgeAction)
     else if id < 12 { EdgeAction::Offer((id - 8) / 2 + 1, id % 2 == 1) }
     else if id < 16 { EdgeAction::RequestCutoff((id - 12) / 2, id % 2 + 1) }
     else if id < 64 {
-        let (shard, stamp) = edge_issued_key((id - 16) / 2);
-        EdgeAction::ObserveCutoff(shard, stamp, id % 2 == 1)
+        let (part, stamp) = edge_issued_key((id - 16) / 2);
+        EdgeAction::ObserveCutoff(part, stamp, id % 2 == 1)
     }
     else if id == 64 { EdgeAction::Reserve }
     else if id == 65 { EdgeAction::RevokeProof }

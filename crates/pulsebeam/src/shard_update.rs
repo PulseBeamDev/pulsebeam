@@ -24,7 +24,7 @@ pub(crate) struct ShardUpdate {
     pub generation: u64,
     pub lifecycle: Vec<ShardUpdateOp>,
 
-    pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
+    pub socket_cutoffs: Vec<(NodeTransportAddress, oneshot::Sender<()>)>,
     pub endpoint_cutoffs: Vec<(ConnectionId, oneshot::Sender<()>)>,
 }
 
@@ -35,19 +35,25 @@ impl ShardUpdate {
             generation,
             lifecycle: Vec::new(),
 
-            cutoff_acks: Vec::new(),
+            socket_cutoffs: Vec::new(),
             endpoint_cutoffs: Vec::new(),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.lifecycle.is_empty() && self.cutoff_acks.is_empty() && self.endpoint_cutoffs.is_empty()
+        self.lifecycle.is_empty()
+            && self.socket_cutoffs.is_empty()
+            && self.endpoint_cutoffs.is_empty()
     }
 
     pub(crate) fn validate_for(&self, shard: ShardId, current_revision: u64) -> bool {
         self.shard == shard
             && self.generation > current_revision
             && self.lifecycle.iter().all(|op| op.is_owned_by(shard))
+            && self
+                .socket_cutoffs
+                .iter()
+                .all(|(address, _)| address.shard() == shard)
     }
 }
 
@@ -88,9 +94,10 @@ impl ShardUpdateWriter {
         commit.endpoint_cutoffs.push((connection, tx));
     }
 
-    pub(crate) fn stage_cutoff(
+    pub(crate) fn stage_socket_cutoff(
         &mut self,
         generation: u64,
+        address: NodeTransportAddress,
     ) -> pulsebeam_runtime::sync::oneshot::Receiver<()> {
         let commit = self
             .staged
@@ -99,7 +106,7 @@ impl ShardUpdateWriter {
             pulsebeam_runtime::fatal!("a cutoff fence must have its own shard generation");
         }
         let (tx, rx) = pulsebeam_runtime::sync::oneshot::channel();
-        commit.cutoff_acks.push(tx);
+        commit.socket_cutoffs.push((address, tx));
         rx
     }
     pub fn stage(&mut self, generation: u64, op: ShardUpdateOp) {
@@ -228,12 +235,13 @@ mod tests {
     fn queued_generations_remain_in_order() {
         let shard = ShardId::new(0);
         let (mut writer, mut rx) = new_shard_update(shard);
+        let address = NodeTransportAddress::new(crate::route::TransportRoute::new(shard, 1), 1);
         for generation in 1..=(crate::shard::worker::SHARD_UPDATE_CAPACITY + 1) as u64 {
-            drop(writer.stage_cutoff(generation));
+            drop(writer.stage_socket_cutoff(generation, address));
             assert_eq!(writer.publish(), Some(generation));
         }
         let fence_generation = (crate::shard::worker::SHARD_UPDATE_CAPACITY + 2) as u64;
-        let mut cutoff = writer.stage_cutoff(fence_generation);
+        let mut cutoff = writer.stage_socket_cutoff(fence_generation, address);
         assert_eq!(writer.publish(), None);
         assert!(matches!(
             cutoff.try_recv(),
@@ -254,7 +262,8 @@ mod tests {
             cutoff.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
         ));
-        for ack in fence.cutoff_acks.drain(..) {
+        for (owner, ack) in fence.socket_cutoffs.drain(..) {
+            assert_eq!(owner, address);
             ack.send(()).unwrap();
         }
         assert_eq!(cutoff.try_recv(), Ok(()));
@@ -264,9 +273,10 @@ mod tests {
     fn one_flush_attempt_never_drains_multiple_generations() {
         let shard = ShardId::new(0);
         let (mut writer, mut rx) = new_shard_update(shard);
-        drop(writer.stage_cutoff(1));
+        let address = NodeTransportAddress::new(crate::route::TransportRoute::new(shard, 1), 1);
+        drop(writer.stage_socket_cutoff(1, address));
         assert_eq!(writer.enqueue(), Some(1));
-        drop(writer.stage_cutoff(2));
+        drop(writer.stage_socket_cutoff(2, address));
         assert_eq!(writer.enqueue(), Some(2));
 
         assert!(writer.flush_one());
