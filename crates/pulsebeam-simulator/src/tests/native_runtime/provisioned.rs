@@ -221,14 +221,26 @@ fn prove_provisioned_lite(case: LiteCase) -> anyhow::Result<()> {
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
 
-    let (mut sim, [publisher, viewer, client]) = provisioned_video_pair(
-        seed,
-        Duration::from_millis(5),
-        Duration::from_secs(20),
-        root.path(),
-        RoutingFixture::Direct,
-        None,
-    )?;
+    let (mut sim, [publisher, viewer, client], regional) = if matches!(case, LiteCase::OpaqueAudio)
+    {
+        let (sim, [source, a, b, sink, client], fixture) =
+            regional::Fixture::cold_path_with_enrollment(seed, root.path(), None)?;
+        (
+            sim,
+            [source, sink, client],
+            Some((fixture, [source, a, b, sink])),
+        )
+    } else {
+        let (sim, hosts) = provisioned_video_pair(
+            seed,
+            Duration::from_millis(5),
+            Duration::from_secs(20),
+            root.path(),
+            RoutingFixture::Direct,
+            None,
+        )?;
+        (sim, hosts, None)
+    };
     let key = pulsebeam_server::insecure_dev_api_key()?;
     let expires = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -251,9 +263,17 @@ fn prove_provisioned_lite(case: LiteCase) -> anyhow::Result<()> {
     sim.start(client, async move {
         match case {
             LiteCase::OpaqueAudio => {
+                let (mut fixture, nodes) = regional.context("missing regional audio path")?;
+                pulsebeam_sim_net::set_pair(
+                    nodes[0],
+                    nodes[3],
+                    pulsebeam_sim_net::Path::Partitioned,
+                )?;
+                fixture.connect();
                 Box::pin(crate::tests::lite::paired::peer_audio(
                     client,
                     endpoints,
+                    nodes,
                     &publish.token,
                     &receive.token,
                 ))
@@ -283,7 +303,7 @@ fn prove_provisioned_lite(case: LiteCase) -> anyhow::Result<()> {
         Ok(())
     })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))
-        .map_err(|error| anyhow::anyhow!("two-node Lite: {error:#}"))
+        .map_err(|error| anyhow::anyhow!("peer Lite: {error:#}"))
 }
 
 fn provisioned_video_pair(

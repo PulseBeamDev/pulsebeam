@@ -1,9 +1,10 @@
 use super::*;
+use crate::tests::lite_media::whole_video::Endpoint;
 use packet_client::{Ordered, Samples};
 use pulsebeam_agent_lite::native_lite::{OpaqueClock, OpaqueRequirements, OpaqueService};
 use pulsebeam_runtime::net::shaper;
 use pulsebeam_udp::simulation::SendWatch;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, net::IpAddr, rc::Rc};
 
 const COUNT: u32 = 37;
 const LOST: u32 = 10;
@@ -76,19 +77,76 @@ pub(in crate::tests) fn route(
     Some((hop, ssrc))
 }
 
-fn observe(
-    edge: SocketAddr,
-    ssrcs: [[u32; 2]; 2],
-    output: Rc<RefCell<[[Wire; 2]; 2]>>,
-) -> Result<SendWatch> {
-    Ok(SendWatch::start(move |from, to, bytes| {
-        let Some((hop, ssrc)) = route(edge, from, to, bytes) else {
-            return;
-        };
-        if let Some(lane) = ssrcs[hop].iter().position(|&id| id == ssrc) {
-            output.borrow_mut()[hop][lane].record(bytes);
-        }
-    })?)
+type Hop = (SocketAddr, SocketAddr);
+
+struct AudioPath {
+    client: IpAddr,
+    endpoints: [Endpoint; 2],
+    peers: Vec<Hop>,
+}
+
+#[derive(Default)]
+struct Observation {
+    endpoints: [[Wire; 2]; 2],
+    peers: Vec<[Wire; 2]>,
+    ccfb: Vec<usize>,
+}
+
+impl AudioPath {
+    fn observe(
+        &self,
+        destination: SocketAddr,
+        ssrcs: [[u32; 2]; 2],
+        output: Rc<RefCell<Observation>>,
+    ) -> Result<SendWatch> {
+        use pulsebeam_core::fabric::Profile;
+        let [source, viewer] = self.endpoints.map(|endpoint| endpoint.edge);
+        let peers = self.peers.clone();
+        Ok(SendWatch::start(move |from, to, bytes| {
+            let mut observed = output.borrow_mut();
+            if let Some(hop) = peers.iter().position(|&path| path == (to, from))
+                && matches!(bytes, [first, 205, ..] if first & 31 == 11)
+            {
+                observed.ccfb[hop] += 1;
+            }
+            let Some((hop, ssrc)) = route(source, from, to, bytes) else {
+                if let Some(hop) = peers.iter().position(|&path| path == (from, to))
+                    && let [first, pt, ..] = bytes
+                    && first >> 6 == 2
+                    && !(64..=95).contains(&(pt & 127))
+                {
+                    let profile = Profile::from_pt(pt & 127).expect("unexpected hop PT");
+                    assert!(matches!(profile, Profile::Opus | Profile::Opaque));
+                    observed.peers[hop][usize::from(profile == Profile::Opaque)].record(bytes);
+                }
+                return;
+            };
+            let Some(lane) = ssrcs[hop].iter().position(|&id| id == ssrc) else {
+                return;
+            };
+            let pair = &mut observed.endpoints[hop];
+            pair[lane].record(bytes);
+            // Arm loss after both preceding writes, not at a guessed transit delay.
+            if hop == 1 && pair[0].writes.len() == pair[1].writes.len() {
+                let submitted = u32::try_from(pair[0].writes.len()).unwrap();
+                if submitted == LOST {
+                    shaper::set_directed_link(
+                        viewer,
+                        destination,
+                        shaper::DirectedLink {
+                            capacity: shaper::Capacity::Fixed(100_000_000),
+                            max_backlog: CADENCE,
+                            delay: Duration::ZERO,
+                            loss: shaper::Loss::Independent(1.0),
+                            reorder: shaper::Reorder::NONE,
+                        },
+                    );
+                } else if submitted == LOST + 1 {
+                    shaper::remove_directed_link(viewer, destination);
+                }
+            }
+        })?)
+    }
 }
 
 #[derive(Default)]
@@ -164,9 +222,10 @@ impl Pair {
         client: &mut Client,
         stock: LiteResource,
         custom: LiteResource,
+        budget: Duration,
     ) -> Result<Self> {
-        let (left, stock_id, primary) = installed(client, &stock).await?;
-        let (right, custom_id, other) = installed(client, &custom).await?;
+        let (left, stock_id, primary) = installed_within(client, &stock, budget).await?;
+        let (right, custom_id, other) = installed_within(client, &custom, budget).await?;
         ensure!(stock_id != custom_id && primary != other);
         let bindings = client.bindings()?;
         let (_, opus) = bindings.live_target(&stock).context("missing Opus track")?;
@@ -189,6 +248,17 @@ impl Pair {
         })
     }
 
+    fn submit(&self, tx: &mut Client, index: u32, offset: u32) -> Result<()> {
+        for (scope, custom) in self.scopes.into_iter().zip([false, true]) {
+            let mut packet = audio_packet(index, custom);
+            packet.timestamp += offset * 960;
+            tx.bindings_mut()?
+                .sender(scope)
+                .submit(Instant::now().into(), packet)?;
+        }
+        Ok(())
+    }
+
     fn lane(&self, scope: MediaScope, ssrc: u32) -> Result<usize> {
         let lane = self
             .scopes
@@ -201,93 +271,26 @@ impl Pair {
 }
 
 pub(in crate::tests) async fn peer_audio(
-    local: std::net::IpAddr,
-    [source_edge, viewer_edge]: [crate::tests::lite_media::whole_video::Endpoint; 2],
+    client: IpAddr,
+    endpoints: [Endpoint; 2],
+    nodes: [IpAddr; 4],
     publisher: &str,
     viewer: &str,
 ) -> Result<()> {
-    let mut publishing = DesiredState {
-        revision: 2,
-        connected: true,
-        ..Default::default()
+    let peers = nodes
+        .windows(2)
+        .enumerate()
+        .map(|(i, pair)| {
+            let port = 7443 + u16::try_from(i).unwrap();
+            ((pair[0], port).into(), (pair[1], port).into())
+        })
+        .collect();
+    let path = AudioPath {
+        client,
+        endpoints,
+        peers,
     };
-    let mut reading = publishing.clone();
-    let (publication, subscription) = packet_client::packet_track(
-        &mut publishing,
-        &mut reading,
-        TrackSelector {
-            room: "stage".into(),
-            participant_id: "video-publisher".into(),
-            track_id: "delta".into(),
-        },
-        OpaqueClock::Khz48,
-        OpaqueRequirements {
-            service: OpaqueService::LowDelay,
-            ..Default::default()
-        },
-    );
-    let mut tx = join_at(
-        source_edge.placement,
-        local,
-        publisher,
-        "video/h264",
-        Forwarding::Whole,
-        publishing,
-    )
-    .await?;
-    let (source, id, _) = installed(&mut tx, &publication).await?;
-    ensure!(tx.bootstrap_peer == Some(source_edge.edge));
-    let send = async {
-        let start = Instant::now();
-        for index in 0.. {
-            if let Ok(result) = timeout_at(start + CADENCE * index, drive(&mut tx)).await {
-                result?;
-            }
-            submit(&mut tx, source, audio_packet(index, true)).await?;
-        }
-        Ok(())
-    };
-    let receive = async {
-        let mut rx = join_at(
-            viewer_edge.placement,
-            local,
-            viewer,
-            "video/h264",
-            Forwarding::Whole,
-            reading,
-        )
-        .await?;
-        let (sink, selected, _) =
-            installed_within(&mut rx, &subscription, Duration::from_secs(6)).await?;
-        ensure!(rx.bootstrap_peer == Some(viewer_edge.edge) && selected == id);
-        let mut previous: Option<(u32, u64, u32)> = None;
-        loop {
-            let event = next(&mut rx).await?;
-            let Some(primary) = rx.bindings()?.primary(&event) else {
-                continue;
-            };
-            ensure!(primary.scope == sink);
-            let packet = primary.packet;
-            let block = Samples::decode(&packet.payload).context("invalid sample block")?;
-            if let Some((index, position, timestamp)) = previous {
-                ensure!(
-                    packet.position == position + 1
-                        && packet.header.timestamp == timestamp.wrapping_add(960)
-                );
-                ensure!(block == samples(index + 1));
-                return leave(&mut rx).await;
-            }
-            let index = (0..500)
-                .find(|&i| samples(i) == block)
-                .context("unsubmitted sample block")?;
-            previous = Some((index, packet.position, packet.header.timestamp));
-        }
-    };
-    pulsebeam_runtime::select! {
-        result = send => return result,
-        result = timeout(Duration::from_secs(8), receive) => result.context("opaque peer audio")??,
-    }
-    leave(&mut tx).await
+    exchange(path, publisher, viewer, false).await
 }
 
 pub(in crate::tests) async fn audio(
@@ -302,7 +305,22 @@ pub(in crate::tests) async fn audio(
     } else {
         "direct_match_same_owner"
     };
+    let path = AudioPath {
+        client: address.ip(),
+        endpoints: [Endpoint {
+            placement: address,
+            edge,
+        }; 2],
+        peers: vec![],
+    };
     let before = pulsebeam::sim_metrics::routing_counter(placement);
+    exchange(path, publisher, viewer, !split).await?;
+    ensure!(pulsebeam::sim_metrics::routing_counter(placement) >= before + 2);
+    Ok(())
+}
+
+async fn exchange(path: AudioPath, publisher: &str, viewer: &str, check_raw: bool) -> Result<()> {
+    let [source, sink] = path.endpoints;
     let mut reading = DesiredState {
         revision: 2,
         connected: true,
@@ -311,7 +329,12 @@ pub(in crate::tests) async fn audio(
     let mut publishing = reading.clone();
     let select = |label: &str| TrackSelector {
         room: "stage".into(),
-        participant_id: "alice".into(),
+        participant_id: if path.peers.is_empty() {
+            "alice"
+        } else {
+            "video-publisher"
+        }
+        .into(),
         track_id: label.into(),
     };
     publishing.publications.push(super::audio("voice"));
@@ -326,12 +349,74 @@ pub(in crate::tests) async fn audio(
             ..Default::default()
         },
     );
-    let mut tx = join(address, publisher, publishing.clone()).await?;
+    let mut tx = join_at(
+        source.placement,
+        path.client,
+        publisher,
+        "video/h264",
+        Forwarding::Whole,
+        publishing.clone(),
+    )
+    .await?;
+    ensure!(tx.bootstrap_peer == Some(source.edge));
     let stock = LiteResource::MediaPublication(MediaSlot::LocalAudio("voice".into()));
-    let sources = Pair::install(&mut tx, stock, opaque).await?;
-    let mut rx = join(address, viewer, reading.clone()).await?;
-    let audio = LiteResource::AudioSubscription(sources.ids[0].clone());
-    let sinks = Pair::install(&mut rx, audio, selected).await?;
+    let sources = Pair::install(&mut tx, stock, opaque, Duration::from_secs(2)).await?;
+    let regional = !path.peers.is_empty();
+    let mut offset = 0;
+    // A live source anchors the regional windows before there is viewer demand.
+    let mut rate = false;
+    let warm = async {
+        if !regional {
+            return std::future::pending().await;
+        }
+        let start = Instant::now();
+        loop {
+            while let Ok(event) = timeout_at(start + CADENCE * offset, next(&mut tx)).await {
+                if let Some(Feedback::Budget(estimate)) = tx.bindings()?.feedback(&event?) {
+                    rate |= estimate.as_bps() > 0;
+                }
+            }
+            sources.submit(&mut tx, offset, 0)?;
+            offset += 1;
+        }
+    };
+    let receive = async {
+        let mut rx = join_at(
+            sink.placement,
+            path.client,
+            viewer,
+            "video/h264",
+            Forwarding::Whole,
+            reading.clone(),
+        )
+        .await?;
+        ensure!(rx.bootstrap_peer == Some(sink.edge));
+        let audio = LiteResource::AudioSubscription(sources.ids[0].clone());
+        let budget = Duration::from_secs(if regional { 6 } else { 2 });
+        let sinks = Pair::install(&mut rx, audio, selected, budget).await?;
+        if regional {
+            let mut seen = [false; 2];
+            while seen.contains(&false) {
+                let event = next(&mut rx).await?;
+                if let Some(primary) = rx.bindings()?.primary(&event) {
+                    seen[sinks.lane(primary.scope, primary.packet.header.ssrc)?] = true;
+                }
+            }
+        }
+        anyhow::Ok((rx, sinks))
+    };
+    let (mut rx, sinks) = pulsebeam_runtime::select! {
+        result = warm => return result,
+        result = timeout(Duration::from_secs(10), receive) => result.context("paired receiver startup")??,
+    };
+    if regional {
+        // Drain the five 5 ms flights before observing the paired loss trace.
+        pulsebeam_runtime::select! {
+            result = drive(&mut tx) => return result,
+            result = drive(&mut rx) => return result,
+            _ = pulsebeam_runtime::time::sleep(CADENCE * 2) => {}
+        }
+    }
     ensure!(sources.ids == sinks.ids);
     let budget = tx
         .bindings_mut()?
@@ -344,9 +429,8 @@ pub(in crate::tests) async fn audio(
             .payload_budget(&[])
             == Some(budget)
     );
-    compare_audio(&mut tx, &mut rx, edge, &sources, &sinks).await?;
-    ensure!(pulsebeam::sim_metrics::routing_counter(placement) >= before + 2);
-    if !split {
+    compare_audio(&mut tx, &mut rx, &path, &sources, &sinks, rate, offset).await?;
+    if check_raw {
         let mut packet = audio_packet(COUNT, false);
         packet.payload = vec![0xf8; budget + 1].into();
         let rejected = tx
@@ -384,18 +468,44 @@ pub(in crate::tests) async fn audio(
 async fn compare_audio(
     tx: &mut Client,
     rx: &mut Client,
-    edge: SocketAddr,
+    path: &AudioPath,
     sources: &Pair,
     sinks: &Pair,
+    mut rate: bool,
+    offset: u32,
 ) -> Result<()> {
-    let wire = Rc::new(RefCell::new(Default::default()));
-    let watch = observe(edge, [sources.ssrcs, sinks.ssrcs], wire.clone())?;
+    let edge = path.endpoints[1].edge;
     let destination = SocketAddr::new(
-        edge.ip(),
+        path.client,
         rx.carrier(rx.active()?)?.socket.local_addr().port(),
     );
+    let wire = Rc::new(RefCell::new(Observation {
+        peers: path.peers.iter().map(|_| Default::default()).collect(),
+        ccfb: vec![0; path.peers.len()],
+        ..Default::default()
+    }));
+    for &(from, to) in &path.peers {
+        // Give the first datagram propagation delay too. Two 68-byte packets
+        // then share a delivery tick without bypassing serialization or queueing.
+        shaper::set_directed_link(
+            from,
+            to,
+            shaper::DirectedLink {
+                capacity: shaper::Capacity::Fixed(2_000_000),
+                max_backlog: CADENCE,
+                delay: Duration::from_micros(100),
+                loss: shaper::Loss::Independent(0.0),
+                reorder: shaper::Reorder::NONE,
+            },
+        );
+    }
+    let watch = path.observe(destination, [sources.ssrcs, sinks.ssrcs], wire.clone())?;
+    let low_delay = || {
+        ["fabric_wan_opus_intake", "fabric_wan_opus_sent"]
+            .map(pulsebeam::sim_metrics::routing_counter)
+    };
+    let before = low_delay();
     let start = Instant::now();
-    let mut rate = false;
     let mut rr = [Vec::new(), Vec::new()];
     let send = async {
         let mut index = 0;
@@ -419,26 +529,7 @@ async fn compare_audio(
                 }
                 continue;
             }
-            if index == LOST {
-                shaper::set_directed_link(
-                    edge,
-                    destination,
-                    shaper::DirectedLink {
-                        capacity: shaper::Capacity::Fixed(100_000_000),
-                        max_backlog: CADENCE,
-                        delay: Duration::ZERO,
-                        loss: shaper::Loss::Independent(1.0),
-                        reorder: shaper::Reorder::NONE,
-                    },
-                );
-            } else if index == LOST + 1 {
-                shaper::remove_directed_link(edge, destination);
-            }
-            for (scope, custom) in sources.scopes.into_iter().zip([false, true]) {
-                tx.bindings_mut()?
-                    .sender(scope)
-                    .submit(Instant::now().into(), audio_packet(index, custom))?;
-            }
+            sources.submit(tx, index, offset)?;
             index += 1;
         }
     };
@@ -516,6 +607,7 @@ async fn compare_audio(
         format!(
             "paired audio: writes {:?}, observations {:?}, RR {rr:?}, loss {}",
             wire.borrow()
+                .endpoints
                 .each_ref()
                 .map(|hop| hop.each_ref().map(|lane| lane.writes.len())),
             traces
@@ -526,7 +618,32 @@ async fn compare_audio(
     })??;
     ensure!(rate, "missing CCFB rate estimate");
     ensure!(shaper::directed_stats(edge, destination).dropped_loss >= 2);
-    for (hop, [stock, custom]) in wire.take().into_iter().enumerate() {
+    let observations = wire.take();
+    for (hop, &(from, to)) in path.peers.iter().enumerate() {
+        let stats = shaper::directed_stats(from, to);
+        ensure!(
+            stats.dropped_overflow == 0 && stats.admitted_udp_bytes >= u64::from(COUNT) * 2 * 60,
+            "hop {hop}: {stats:?}"
+        );
+        ensure!(
+            observations.ccfb[hop] > 0,
+            "no protected feedback on {from}->{to}"
+        );
+        shaper::remove_directed_link(from, to);
+    }
+    for (n, initial) in low_delay().into_iter().zip(before) {
+        ensure!(
+            n - initial == u64::from(COUNT) * 2 * path.peers.len() as u64,
+            "wrong low-delay admission or submission count: {}",
+            n - initial
+        );
+    }
+    for (hop, [stock, custom]) in observations
+        .endpoints
+        .into_iter()
+        .chain(observations.peers)
+        .enumerate()
+    {
         if hop == 0 {
             for (reports, sent) in rr.iter_mut().zip([&stock, &custom]) {
                 let first = sent.origin.context("no submission")?.0;
@@ -540,8 +657,12 @@ async fn compare_audio(
                 "missing receiver progress: {rr:?}"
             );
         }
-        assert_eq!(stock.writes, custom.writes);
-        ensure!(stock.writes.len() == COUNT as usize);
+        assert_eq!(stock.writes, custom.writes, "hop {hop}");
+        ensure!(
+            stock.writes.len() == COUNT as usize,
+            "hop {hop}: {} writes",
+            stock.writes.len()
+        );
     }
     let [stock, custom] = traces;
     assert_eq!(stock.arrivals, custom.arrivals);

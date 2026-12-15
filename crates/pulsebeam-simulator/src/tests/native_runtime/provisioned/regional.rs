@@ -71,7 +71,7 @@ impl Fixture {
         Ok((sim, [publisher, viewer, client], fixture))
     }
 
-    fn cold_path_with_enrollment(
+    pub(super) fn cold_path_with_enrollment(
         seed: u64,
         root: &std::path::Path,
         enrollment: Option<recovery::Enrollment>,
