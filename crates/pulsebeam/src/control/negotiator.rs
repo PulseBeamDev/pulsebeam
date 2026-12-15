@@ -283,7 +283,7 @@ impl Negotiator {
                 limits: pulsebeam_rtc::ConnectionLimits {
                     #[cfg(test)]
                     max_retransmission_bytes: self.max_retransmission_bytes,
-                    allow_dcep: false,
+
                     max_inbound_data_message_bytes:
                         pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES.into(),
                     ..Default::default()

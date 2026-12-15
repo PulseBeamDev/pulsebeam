@@ -13,16 +13,16 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     net::SocketAddr,
-    sync::{Arc, OnceLock},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use pulsebeam_rtc::{
     ConnectionConfig, ConnectionEntropy, ConnectionLimits, DataChannelConfig, DataChannelEvent,
-    DataChannelId, DataChannelPriority, DataMessage, DataReliability, Event as ConnectionEvent,
-    LocalCandidate, MediaPayloadBitrate, NetworkInput, Output as ConnectionOutput, RejectedRtp,
-    RtcConnection, RtpPacket, RtpWrite, SdpOffer, TransmitTarget, WriteError,
+    DataChannelId, Event as ConnectionEvent, LocalCandidate, MediaPayloadBitrate, NetworkInput,
+    Output as ConnectionOutput, RejectedRtp, RtcConnection, RtpPacket, RtpWrite, SdpOffer,
+    TransmitTarget, WriteError,
 };
 use pulsebeam_rtc_simulation::{
     ControlledSimulatedNetwork, DataChannelConfiguration, DataChannelMessage,
@@ -1042,7 +1042,7 @@ impl<M> PeerFixture<M> {
                 .install_data_channel(
                     now,
                     DataChannelConfig {
-                        id: Some(DataChannelId::from_value(1)),
+                        id: DataChannelId::from_value(1),
                         framing: pulsebeam_rtc::DataChannelFraming::Resource(
                             pulsebeam_rtc::SctpResourceRtp::new(
                                 pulsebeam_rtc::ResourceSender::Client,
@@ -1050,12 +1050,6 @@ impl<M> PeerFixture<M> {
                             )
                             .expect("resource budget"),
                         ),
-                        label: Arc::from("resource"),
-                        protocol: Arc::from(""),
-                        ordered: false,
-                        negotiated: true,
-                        priority: DataChannelPriority::LOW,
-                        reliability: DataReliability::MaxRetransmits(0),
                     },
                 )
                 .expect("reserve control stream before transport readiness");
@@ -2686,7 +2680,7 @@ pub enum FixtureDataEvent {
     ConnectionOpened(pulsebeam_rtc::DataChannelInstallation),
     ConnectionMessage {
         channel: pulsebeam_rtc::DataChannelInstallation,
-        message: DataMessage,
+        message: Bytes,
     },
     ConnectionClosed(pulsebeam_rtc::DataChannelInstallation),
     PeerOpened,

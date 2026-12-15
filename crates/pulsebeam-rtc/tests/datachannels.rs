@@ -6,7 +6,7 @@
 
 mod support;
 
-use pulsebeam_rtc::{CloseReason, DataMessage, Output};
+use pulsebeam_rtc::{CloseReason, Output};
 use std::time::Duration;
 use support::{FixtureCoexistenceEvent, FixtureDataEvent, PeerFixture, control_packet};
 
@@ -32,7 +32,7 @@ fn passive_tcp_peer_exchanges_authenticated_rtp_and_channels() {
         .send_installed_data(
             fixture.at(),
             channel.expect("opened channel"),
-            DataMessage::Binary(control_packet(2, b"tcp-channel")),
+            control_packet(2, b"tcp-channel"),
         )
         .expect("send TCP data");
     for _ in 0..32 {
@@ -63,7 +63,7 @@ fn queued_control_reply_reaches_peer_during_bounded_graceful_close() {
         .send_installed_data(
             fixture.at(),
             channel,
-            DataMessage::Binary(control_packet(2, b"terminal-control-reply")),
+            control_packet(2, b"terminal-control-reply"),
         )
         .expect("send channel message");
     let deadline = fixture.at() + Duration::from_secs(1);
@@ -106,16 +106,12 @@ fn negotiated_control_exchanges_bounded_packets_and_fences_close() {
         let request = control_packet(1, body);
         fixture.peer_send(true, &request);
         assert!(
-            matches!(fixture.next_data_event(),FixtureDataEvent::ConnectionMessage{channel,message:DataMessage::Binary(bytes)} if channel==installation && bytes==request)
+            matches!(fixture.next_data_event(),FixtureDataEvent::ConnectionMessage{channel,message:bytes} if channel==installation && bytes==request)
         );
         let response = control_packet(2, body);
         fixture
             .connection
-            .send_installed_data(
-                fixture.at(),
-                installation,
-                DataMessage::Binary(response.clone()),
-            )
+            .send_installed_data(fixture.at(), installation, response.clone())
             .expect("bounded reply");
         assert!(
             matches!(fixture.next_data_event(),FixtureDataEvent::PeerMessage{binary:true,payload} if payload==response)
@@ -176,11 +172,7 @@ fn packet_channels_and_rtp_share_service_without_cross_accounting_starvation() {
             let id = u8::try_from(index * 4 + part).expect("packet index");
             fixture
                 .connection
-                .send_installed_data(
-                    fixture.at(),
-                    channel,
-                    DataMessage::Binary(control_packet(2, &[id; 1024])),
-                )
+                .send_installed_data(fixture.at(), channel, control_packet(2, &[id; 1024]))
                 .expect("queue full packet");
         }
     }
@@ -196,7 +188,7 @@ fn packet_channels_and_rtp_share_service_without_cross_accounting_starvation() {
                     assert!(
                         fixture
                             .connection
-                            .data_channel_queued_payload_bytes(channel.channel())
+                            .data_channel_queued_payload_bytes(channel)
                             .is_some_and(|bytes| bytes > 0),
                         "RTP did not resume until the SCTP send queue drained"
                     );
@@ -224,11 +216,7 @@ fn packet_channels_and_rtp_share_service_without_cross_accounting_starvation() {
     let at = fixture.at();
     fixture
         .connection
-        .send_installed_data(
-            at,
-            channel,
-            DataMessage::Binary(control_packet(2, b"pending")),
-        )
+        .send_installed_data(at, channel, control_packet(2, b"pending"))
         .expect("queue work before closing");
     assert!(fixture.connection.stats().connection.buffered_data_bytes >= b"pending".len());
     fixture.connection.abort();

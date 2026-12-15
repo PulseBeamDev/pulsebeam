@@ -438,10 +438,10 @@ fn endpoint_pair_at(
         })
     });
     let signaling = native.then(|| crate::participant::signaling::web_resource_config().unwrap());
-    let resource_channel = signaling.as_ref().map(|signaling| {
+    let resource_channel = signaling.map(|_| {
         changes.add_channel_with_config(str0m::channel::ChannelConfig {
-            label: signaling.label.to_string(),
-            protocol: signaling.protocol.to_string(),
+            label: pulsebeam_core::rtp_wire::resource::SCTP_RESOURCE_LABEL.to_string(),
+            protocol: String::new(),
             negotiated: Some(pulsebeam_core::rtp_wire::resource::SCTP_RESOURCE_CHANNEL),
             ordered: false,
             reliability: str0m::channel::Reliability::MaxRetransmits { retransmits: 0 },
@@ -2156,9 +2156,7 @@ fn native_loopback_admission(
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn maximum_control_packets_cross_capped_dtls13_udp() {
     use crate::stock_rtc::{FixtureDataEvent, PeerFixture, control_packet};
-    use pulsebeam_rtc::{
-        DataChannelEvent, DataMessage, Event, NetworkInput, Output, TransmitTarget,
-    };
+    use pulsebeam_rtc::{DataChannelEvent, Event, NetworkInput, Output, TransmitTarget};
     use pulsebeam_rtc_simulation::{
         DataChannelEvent as NativeDataEvent, DataChannelMessage, DataChannelMessageKind,
         DataChannelSendResult,
@@ -2208,7 +2206,7 @@ async fn maximum_control_packets_cross_capped_dtls13_udp() {
             .unwrap(),
         DataChannelSendResult::Sent
     );
-    rtc.send_installed_data(now, channel, DataMessage::Binary(response.clone()))
+    rtc.send_installed_data(now, channel, response.clone())
         .unwrap();
 
     let (mut native_peak, mut edge_peak) = (0, 0);
@@ -2249,7 +2247,7 @@ async fn maximum_control_packets_cross_capped_dtls13_udp() {
                 }
                 Output::Event(Event::DataChannel(DataChannelEvent::Message {
                     installation: received,
-                    message: DataMessage::Binary(payload),
+                    message: payload,
                     ..
                 })) => {
                     assert_eq!(received, channel);

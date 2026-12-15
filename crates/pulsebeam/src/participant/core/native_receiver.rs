@@ -440,7 +440,7 @@ impl Connection {
                     pulsebeam_rtc::RtpDirection::Send,
                     fabric.parameters,
                 )
-                .and_then(|config| config.id) else {
+                .map(|config| config.id) else {
                     return Err(ExecutionFailureKind::Invalid);
                 };
                 if self.native_data.channels.contains_key(&channel)
@@ -552,7 +552,7 @@ impl Connection {
     pub(super) fn receive_channel_feedback(
         &self,
         installation: pulsebeam_rtc::DataChannelInstallation,
-        message: &DataMessage,
+        message: &[u8],
     ) {
         let Some(&reference) = self.native_receivers.channels.get(&installation.channel()) else {
             return;

@@ -4,8 +4,8 @@
 )]
 
 use crate::{
-    DataChannelConfig, DataChannelId, DataChannelPriority, DataMessage, DataReliability, MediaKind,
-    MediaPayloadBitrate, RtpPacket, RtpWrite, SenderReport,
+    DataChannelConfig, DataChannelId, MediaKind, MediaPayloadBitrate, RtpPacket, RtpWrite,
+    SenderReport,
 };
 use std::{sync::Arc, time::Instant};
 use thiserror::Error;
@@ -36,7 +36,7 @@ pub struct RejectedRtp<P = RtpWrite> {
 #[error("{reason}")]
 pub struct RejectedData {
     pub reason: WriteError,
-    pub message: DataMessage,
+    pub message: bytes::Bytes,
 }
 
 #[derive(Debug)]
@@ -129,7 +129,7 @@ pub enum DataChannelEvent {
     Message {
         /// Exact owner of this authenticated message, even if retained across a reset.
         installation: crate::DataChannelInstallation,
-        message: DataMessage,
+        message: bytes::Bytes,
     },
     /// A managed request failed before physical admission. This exact-token fact
     /// is independent of an older lifetime still resetting on the same SID.
@@ -201,8 +201,6 @@ pub enum WriteError {
     UnknownStream,
     #[error("unknown RTP encoding")]
     UnknownEncoding,
-    #[error("unknown data channel {0:?}")]
-    UnknownDataChannel(DataChannelId),
     #[error("invalid RTP write or extension value")]
     InvalidRtp,
     #[error("protected primary or negotiated RTX exceeds the RTP leg size limit")]
@@ -211,8 +209,6 @@ pub enum WriteError {
     IndexExhausted,
     #[error("operation is invalid in the current state")]
     InvalidState,
-    #[error("data channel stream reset is still pending")]
-    ResetPending,
     #[error("data channel message is too large")]
     MessageTooLarge,
     #[error("connection has reached a configured buffer limit")]
@@ -233,7 +229,6 @@ pub struct StatsSnapshot {
     pub connection: ConnectionStats,
     pub senders: Vec<SenderStats>,
     pub encodings: Vec<EncodingStats>,
-    pub data_channels: Vec<DataChannelStats>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -276,16 +271,4 @@ pub struct EncodingStats {
     pub kind: MediaKind,
     pub received_packets: u64,
     pub retired: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DataChannelStats {
-    pub channel: DataChannelId,
-    pub priority: DataChannelPriority,
-    pub reliability: DataReliability,
-    pub buffered_amount: usize,
-    /// SCTP payload bytes not yet packetized by the association.
-    pub queued_payload_bytes: usize,
-    pub sent_messages: u64,
-    pub received_messages: u64,
 }

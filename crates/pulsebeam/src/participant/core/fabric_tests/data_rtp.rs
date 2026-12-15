@@ -9,9 +9,8 @@ use pulsebeam_core::{
     identity::PublicationId,
 };
 use pulsebeam_rtc::{
-    DataChannelConfig, DataChannelId, DataChannelInstallation, DataChannelPriority,
-    DataReliability, NetworkInput, Output, PrimaryRtp, RtcConnection, RtpDataChannel, Transmit,
-    WriteError,
+    DataChannelConfig, DataChannelId, DataChannelInstallation, NetworkInput, Output, PrimaryRtp,
+    RtcConnection, RtpDataChannel, Transmit, WriteError,
 };
 use pulsebeam_runtime::rt::ManagedService;
 
@@ -36,13 +35,7 @@ impl Endpoint {
             .install_data_channel(
                 pair.clock.monotonic.into(),
                 DataChannelConfig {
-                    id: Some(DataChannelId::from_value(sid.get())),
-                    label: "fabric-test".into(),
-                    protocol: "".into(),
-                    ordered: false,
-                    reliability: DataReliability::MaxRetransmits(0),
-                    priority: DataChannelPriority::MEDIUM,
-                    negotiated: true,
+                    id: DataChannelId::from_value(sid.get()),
                     framing: pulsebeam_rtc::DataChannelFraming::Primary(
                         match direction {
                             str0m::media::Direction::SendOnly => {

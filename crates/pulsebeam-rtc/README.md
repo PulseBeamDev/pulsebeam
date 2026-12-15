@@ -81,8 +81,9 @@ Then use the connection directly:
 * `write_rtp(now, mid, packet)` writes to a negotiated outbound media section.
   `RtpWrite` supplies the extended primary sequence, timestamp, its associated
   monotonic `wallclock`, marker, payload, and negotiated media extension values.
-* `open_data_channel`, `send_data`, and `close_data_channel` operate directly on
-  channels. Backpressure returns caller-owned work.
+* Use `install_data_channel`, `send_installed_data` and
+  `cancel_data_channel_installation` for negotiated packet channels. A rejected
+  send returns the packet to the caller.
 * `set_desired_bitrate` sets one optional aggregate demand hint. `stats` and
   `Event::BandwidthEstimate` expose the native media-payload rate estimate.
 * `discard_pending_rtp` discards uncommitted originals for a stream without
@@ -91,40 +92,25 @@ Then use the connection directly:
 
 ## Data channel lifetimes
 
-`data_channel_capacity()` reports the actual negotiated bidirectional SCTP
-stream count once connected, not the number of free channels. Native defaults
-advertise the full `u16` stream count in each direction without per-stream fixed
-storage. The peer can negotiate fewer streams; capacity is the minimum of the
-negotiated incoming and outgoing counts. Explicit and automatically selected IDs
-must be below that count, including the highest valid ID `u16::MAX - 1` when both
-counts are maximal. DCEP allocation still respects its directional parity.
-Channel admission uses funded storage, not a separate channel count. Configure
-`max_data_runtime_bytes` for channel configuration, resets, queued events and
-lifecycle records. Stream negotiation, SID bounds and reset barriers apply
-independently of available credit.
+Install a negotiated stream with `install_data_channel(now, config)`. Both
+peers must agree on its ID and framing. Use stream 1 for `Resource` control RTP
+and IDs from 2 through 65,534 for `Primary` RTP and RTCP. Each binary message
+contains one packet or RTCP compound. Channels are unordered with zero
+retransmissions. RTC checks the direction, identity, framing and size before
+sending or queuing a completed packet. Invalid inbound messages reset their
+stream, not its siblings.
 
-`open_data_channel` can reserve a negotiated channel with an explicit ID before
-SCTP connects. Channel/configuration storage, reset state and future notices are
-funded immediately; no DCEP OPEN is sent. Activation rechecks the peer's actual
-stream capacity before `Opened` or message delivery. Notifications progress in
-bounded turns. DATA received before COOKIE ACK completes the association stays
-in dcSCTP's receive queue until negotiated stream facts are available. The first
-inbound DATA then activates its declaration before queuing delivery, preserving
-`Opened` before `Message`. Pending declarations cannot send. Cancellation, reset-all and shutdown fence activation. A canceled
-or unrepresentable never-opened declaration reports closure/reset failure and
-releases its full configuration, retaining only a funded non-reuse guard until
-teardown because no reset barrier completed. In-band and automatically assigned
-channels still require connected SCTP.
+Keep the returned `DataChannelInstallation` for sends and cancellation. It
+identifies both the association and this particular use of the stream. Admission
+prepays channel, reset and notification storage. It can precede connection or
+completion of a previous reset. A rejected installation returns its configuration.
 
-For an exact explicitly identified negotiated configuration, use
-`install_data_channel(now, config)` instead of a caller-owned reset/reopen loop.
-The returned `DataChannelInstallation` fences both the association and the
-installation lifetime. RTC prepays the pending configuration, channel, reset and
-notification storage before accepting it, then waits locally for SCTP connection
-and the previous SID's complete reset barrier. Rejected admission returns the
-unchanged configuration. Pending installations cannot send and do not hold up
-other application operations. In-band and automatically assigned channels keep
-the direct `open_data_channel` API.
+`data_channel_capacity()` reports the smaller negotiated stream count once
+connected, not the number of free channels. Activation requires an ID below
+that count. Early DATA stays in the native FIFO until COOKIE ACK supplies the
+stream limits. RTC queues `Opened` before the first `Message`. Only an open
+installation can send. Send success means admission, not delivery.
+
 
 Use ordinary channel events as wakeups and query `data_channel_installation(token)`
 before attaching a completion. An `InstallationFailed` event retains the exact
@@ -139,44 +125,18 @@ request or closes the exact installed lifetime. Stale cancellation cannot close 
 replacement; `Closed` still does not permit SID reuse. Terminal pending-request
 reclamation and its retained failure facts also progress in bounded polling turns.
 
-SDP `max-message-size` advertises our receive ceiling, not the offer's value.
-With `ConnectionLimits::allow_dcep`, the ceiling covers the larger of the
-application limit and a DCEP OPEN (12 header bytes and two independently
-length-prefixed fields, up to 131,082 bytes total). Without DCEP, only
-negotiated channels are allowed and the ceiling is the application limit,
-or one byte for empty messages. The edge uses negotiated channels and
-advertises the packet limit.
-
-Use `DataChannelFraming::Messages` for ordinary text and binary messages.
-For negotiated unordered channels with zero retransmissions, `Primary` binds
-an exact RTP scope and `Resource` identifies the inbound control sender.
-RTC validates each completed packet's PPID, framing and size before queuing
-an event. A violation closes that stream. Queued messages must still match the
-open installation at delivery. Incomplete messages share the association
-window, not a separate allowance per stream.
-
-The peer's advertised maximum independently bounds every outbound SCTP user
-message, including DCEP. An omitted peer attribute means 64 KiB; zero means no
-peer-imposed maximum, not unlimited local storage. A non-negotiated OPEN that
-would exceed the peer maximum returns its configuration with `InvalidState`
-before changing channel state or consuming its lifetime. Negotiated channels
-send no OPEN and can still be admitted under a smaller peer maximum.
-Empty text/binary messages consume one SCTP wire byte but zero caller-payload
-bytes. See [RFC 8841 section 6.1](https://www.rfc-editor.org/rfc/rfc8841.html#section-6.1),
-[section 10.3](https://www.rfc-editor.org/rfc/rfc8841.html#section-10.3), and
-[RFC 8831 section 6.6](https://www.rfc-editor.org/rfc/rfc8831.html#section-6.6).
-Each DCEP label and protocol must fit 65,535 UTF-8 bytes, not characters. Large OPENs need sufficient peer
-message capacity and funded local configuration/event/reset storage; the format
-bound overrides neither. In particular, an omitted peer attribute still prevents
-OPENs above 64 KiB. Negotiated channels send no OPEN but retain the per-field
-bounds and configuration-storage admission. See
-[RFC 8832 section 5.1](https://www.rfc-editor.org/rfc/rfc8832.html#section-5.1).
+SDP `max-message-size` advertises the local receive ceiling. The edge advertises
+1,058 bytes and reserves 1,024 payload bytes for control. A local receive limit
+of zero admits no packets and advertises one byte, since zero on the wire means
+unlimited. An absent peer attribute means 64 KiB. Neither case overrides local
+storage credit. RTC rejects configurations whose packet budget exceeds either
+direction's limit. See [RFC 8841 section 6.1](https://www.rfc-editor.org/rfc/rfc8841.html#section-6.1).
 
 `ConnectionLimits::max_buffered_data_bytes` provides independent outbound and
 inbound payload allowances. Outbound caller payload bytes stay charged until the
 native SCTP lifecycle ends. Inbound completed messages charge their retained `Vec`
-capacity, including spare capacity, while queued for local delivery. Empty-message
-PPIDs retain no payload allocation. Inbound payload exhaustion resets the offending
+capacity, including spare capacity, while queued for local delivery. Inbound
+payload exhaustion resets the offending
 stream without closing healthy streams. Dequeue, including stale-lifetime drops,
 ends that charge; caller-retained deliveries are outside the queue's scope.
 Explicit abort discards queued backing even after the association has stopped.
@@ -184,8 +144,8 @@ Native socket/reassembly buffers and event/index storage are separate, not cover
 by this payload ledger. Channel admission has no additional count ceiling.
 
 The default inbound-message and buffered-payload limits are 1 MiB and 8 MiB.
-The native send buffer covers the outbound payload allowance plus DCEP when
-enabled. The native receive window covers the advertised message plus one
+The native send buffer covers the outbound payload allowance. The native
+receive window covers the advertised message plus one
 eighth, with a 64 KiB floor. This lets a whole message fit before dcSCTP
 stops admitting fragments at its 90% watermark. Both windows must fit `u32`.
 
@@ -199,14 +159,14 @@ own association's window. This reservation lasts until socket destruction.
 It is independent of the application queue, which charges the actual payload
 capacity once a completed message leaves the socket.
 
-Remaining credit funds local SCTP lifecycle-map records, including empty sends,
+Remaining credit funds local SCTP lifecycle-map records
 until native lifecycle completion or map cleanup. Admission checks record
 storage before copying caller payloads, sending to the socket or advancing
 the lifecycle identity. Insufficient storage returns `WouldBlock` with the caller's message
 unchanged. Native lifecycle completion or map cleanup releases the record charge;
-channel closure alone does not. This replaces the local 4,096-message ceiling.
+channel closure alone does not.
 The same allowance prepays one reset-map key/value and ready-set member per
-admitted channel, before advancing its lifetime or sending DCEP. Closing consumes
+admitted channel, before advancing its lifetime. Closing consumes
 that promise without needing free bytes. Both reset directions and the native
 receive-FIFO drain barrier must complete before the reservation is released;
 failed resets retain it until teardown. Unknown-SID resets reserve their own pair
@@ -214,29 +174,15 @@ of payloads and one future reset-outcome notice, even without a local channel
 declaration. Duplicates reuse that credit. If an unknown reset barrier cannot
 be retained, the association stops rather than permitting unsafe SID reuse.
 Explicit abort releases all reset credit, even after stop.
-Channel-map key/value payloads and configuration-lease payloads also use this
-allowance. Label and protocol UTF-8 contents are reserved per admitted
-configuration, once across the channel and its queued `Opened` event. Distinct
-configurations reserve their own contents even when caller-provided Arc strings
-share backing. Local admission checks the channel, configuration and reset costs
-before advancing its lifetime or sending DCEP; insufficient storage returns the
-unchanged configuration with `WouldBlock`. Remote admission checks before
-installing a channel or acknowledging DCEP. Channel removal releases its record,
-but shared configuration credit lasts until the final native channel/event
-holder leaves. Dequeue, stale drop or abort ends the event's hold; caller-retained
-configurations are outside this owner scope.
-Event-deque backing also uses this allowance, charged by actual capacity times
-the native queued-record size. Channel admission prepays slots for `Opened`,
-`Closed` and one reset outcome before lifetime or DCEP mutation. Closing before
-open cancels the unused `Opened` promise. Received messages reserve storage without
-displacing those notifications; exhaustion resets only their stream, including
-for empty messages. Prospective growth uses the same fallible, staged buffer
-reservation as ingress: allocation failure or insufficient credit leaves the
-old buffer unchanged. Capacity is reused while notifications remain possible,
-and released when both queued events and future promises are empty, or on abort.
-The allowance excludes tree, allocator and Arc headers and private socket
-implementation overhead. It is not an RSS bound. Local and remote channel
-admission use the same credit without a separate count ceiling.
+
+Channel records and event-deque backing also use this allowance. Admission
+reserves slots for `Opened`, `Closed` and one reset outcome. A failed pending
+installation uses a reserved slot to report failure. Received packets cannot
+displace those notifications. If the deque cannot grow within credit, RTC
+resets the offending stream. The deque releases its storage when queued events
+and future reservations are both empty, or on abort. These charges exclude
+allocator, tree and private socket overhead. They do not bound RSS.
+
 
 `ConnectionLimits::max_transport_output_bytes` independently funds the SCTP
 plaintext outgoing stage as well as the protected transport queue. These are
@@ -245,8 +191,7 @@ SCTP packet admission checks retained `Vec` capacity, including spare bytes, plu
 actual packet-deque backing through the staged buffer-reservation helper. It
 neither copies nor shrinks a packet to fit. Transfer out of this stage ends the
 packet charge; live channels reuse the funded deque backing, which is released
-when no channels or packets remain, or on abort. This replaces the SCTP
-256-packet backlog ceiling; `MAX_WORK_PER_CALL` remains only a work quantum.
+when no channels or packets remain, or on abort.
 The native socket has already committed emitted packets, so inability to retain
 one fails the association closed rather than silently losing it. Prepaid cutoff
 notifications use their separate runtime allowance and remain deliverable.
@@ -267,9 +212,9 @@ stages nor an aggregate transport, provider-handshake or RSS bound.
 Closing a channel fences queued delivery immediately. `DataChannelEvent::Closed`
 is a cutoff notification, not permission to reuse its stream ID. Reuse requires
 `ResetComplete`: both reset directions have completed and the native receive
-queue has drained. An explicit open before that barrier returns `ResetPending`
-with the unchanged configuration; retry after `ResetComplete`. `ResetFailed` keeps
-that stream unavailable with `InvalidState` until association teardown. Late queued events and send-completion accounting remain attached to
+queue has drained. RTC holds a funded replacement until then. `ResetFailed`
+keeps that stream unavailable until association teardown. Late queued events
+and send-completion accounting remain attached to
 their original channel lifetime. Callers must also fence callbacks and messages
 already handed to their application before retiring its logical handle.
 

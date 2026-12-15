@@ -55,10 +55,9 @@ pub use rtp::{
 pub use sctp::{DataChannelInstallation, DataChannelInstallationState};
 pub use session::{
     CodecInfo, CodecProfile, ConnectionConfig, ConnectionLimits, DataChannelConfig,
-    DataChannelConfigError, DataChannelFraming, DataChannelPriority, DataMessage, DataReliability,
-    InboundMediaInfo, LocalCandidate, LocalIceCredentials, MediaDirection, MediaKind,
-    MediaPayloadBitrate, MediaSectionKind, OfferedMediaSection, PacketFeedbackKind, PlayoutDelay,
-    PlayoutDelayError, RtpExtensionInfo, RtpTemplate, SdpAnswer, SdpOffer, SenderInfo, SessionInfo,
-    UnknownExtensionPolicy,
+    DataChannelFraming, InboundMediaInfo, LocalCandidate, LocalIceCredentials, MediaDirection,
+    MediaKind, MediaPayloadBitrate, MediaSectionKind, OfferedMediaSection, PacketFeedbackKind,
+    PlayoutDelay, PlayoutDelayError, RtpExtensionInfo, RtpTemplate, SdpAnswer, SdpOffer,
+    SenderInfo, SessionInfo, UnknownExtensionPolicy,
 };
 pub use time::ConnectionEntropy;

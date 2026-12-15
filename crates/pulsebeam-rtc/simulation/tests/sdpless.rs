@@ -235,7 +235,8 @@ struct Pump<'a> {
     output_sources: BTreeMap<String, Vec<u8>>,
     received: Vec<(String, pulsebeam_rtc::RtpPacket)>,
     encodings: BTreeMap<u32, pulsebeam_rtc::EncodingInfo>,
-    data: Vec<pulsebeam_rtc::DataMessage>,
+    control: pulsebeam_rtc::DataChannelInstallation,
+    control_packets: usize,
     feedback: usize,
     connected: bool,
     drop_primary: Option<(u8, u32)>,
@@ -345,7 +346,8 @@ impl Pump<'_> {
                             ..
                         },
                     )) => {
-                        self.data.push(message.clone());
+                        assert_eq!(installation, self.control);
+                        self.control_packets += 1;
                         self.connection
                             .send_installed_data(self.now(), installation, super::echo(&message))
                             .unwrap();
@@ -387,7 +389,7 @@ impl Pump<'_> {
 }
 
 #[test]
-fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
+fn negotiated_control_survives_dynamic_media_and_repair_without_server_sdp() {
     let world = ControlledWorld::acquire(37, Duration::from_secs(10)).unwrap();
     let network = world.create_network().unwrap();
     let client_endpoint = network
@@ -409,7 +411,7 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
             .all(|m| m.kind == client::Kind::Application)
     );
     let local = socket.local_address();
-    let accepted = RtcConnection::accept(
+    let mut accepted = RtcConnection::accept(
         ConnectionConfig {
             local_candidates: vec![LocalCandidate::Udp(SocketAddr::new(
                 local.ip(),
@@ -434,6 +436,8 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
     )
     .unwrap();
     apply_answer(&world, &mut session, peer, accepted.answer.as_str());
+    let start = Instant::now();
+    let control = super::install_control(&mut accepted.connection, start);
     let mut pump = Pump {
         session,
         peer,
@@ -441,22 +445,21 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
         network: &network,
         socket: &socket,
         connection: accepted.connection,
-        start: Instant::now(),
+        start,
         origin: world.now(),
         echo_mids: BTreeMap::new(),
         echo_sequences: BTreeMap::new(),
         output_sources: BTreeMap::new(),
         received: vec![],
         encodings: BTreeMap::new(),
-        data: vec![],
+        control,
+        control_packets: 0,
         feedback: 0,
         connected: false,
         drop_primary: None,
         dropped_primary: None,
         repair_packets: vec![],
     };
-    let now = pump.now();
-    super::install_control(&mut pump.connection, now);
     pump.connection
         .set_rtp_capabilities(server_profile)
         .unwrap();
@@ -471,7 +474,7 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
         DataChannelSendResult::Sent
     );
     pump.drive(100);
-    assert_eq!(pump.data.len(), 1);
+    assert_eq!(pump.control_packets, 1);
     let (source, transceiver) = publish_opus(
         &mut pump.session,
         peer,
@@ -600,7 +603,7 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
         DataChannelSendResult::Sent
     );
     pump.drive(100);
-    assert_eq!(pump.data.len(), 2);
+    assert_eq!(pump.control_packets, 2);
     pump.connection
         .update_rtp(RtpConfigurationPatch {
             outbound: configuration.outbound.clone(),
@@ -632,7 +635,7 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
         configuration.outbound[0].encodings[0].primary
     );
     assert!(stats.connection.rtp_bytes_in_flight < stats.connection.transmitted_rtp_bytes);
-    assert_eq!(pump.data.len(), 2);
+    assert_eq!(pump.control_packets, 2);
     let mut echoed = Vec::new();
     while let Some(event) = pump.session.try_channel_event(channel).unwrap() {
         if let DataChannelEvent::Message(message) = event {
@@ -671,7 +674,7 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
         echoed,
         vec![super::control(2, 3, b"after encodings and repair")]
     );
-    assert_eq!(pump.data.len(), 3);
+    assert_eq!(pump.control_packets, 3);
     let mut reference_frames = 0;
     while let Some(frame) = pump.session.try_audio_frame(sink).unwrap() {
         assert_eq!(frame.data, [0xf8, 0xff, 0xfe, 0]);

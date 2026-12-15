@@ -8,7 +8,7 @@ mod native_rtp;
 mod topic_tests;
 use crate::media::{Direction, MediaKind, Mid, Ssrc};
 use ahash::{HashMap, HashMapExt};
-use pulsebeam_rtc::{DataChannelEvent, DataMessage, Event};
+use pulsebeam_rtc::{DataChannelEvent, Event};
 #[cfg(test)]
 use pulsebeam_runtime::net;
 use pulsebeam_runtime::time::Instant;
@@ -1852,9 +1852,8 @@ impl Connection {
                     if matches!(
                         self.transport.data_channel_installation(installation),
                         Some(pulsebeam_rtc::DataChannelInstallationState::Open { .. })
-                    ) && super::signaling::web_resource_config().is_some_and(|expected| {
-                        super::signaling::matches_resource_channel(&expected, config)
-                    }) {
+                    ) && super::signaling::web_resource_config() == Some(config)
+                    {
                         self.web_resource_channel = self.negotiated.web_resource_channel.take();
                     } else {
                         self.disconnect(DisconnectReason::SignalingInput);
@@ -1900,12 +1899,11 @@ impl Connection {
             }) => {
                 if Some(installation) == self.web_resource_channel {
                     use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
-                    if let DataMessage::Binary(bytes) = message
-                        && let Some(payload) = SctpResourceRtp::new(
-                            ResourceSender::Client,
-                            pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES,
-                        )
-                        .and_then(|profile| profile.payload(&bytes))
+                    if let Some(payload) = SctpResourceRtp::new(
+                        ResourceSender::Client,
+                        pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES,
+                    )
+                    .and_then(|profile| profile.payload(&message))
                         && let Some(handoff) = &self.native_handoff
                         && !handoff.input_datagram(payload)
                     {

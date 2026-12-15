@@ -1,8 +1,7 @@
 use std::{fmt, ops::Deref, str::FromStr};
 
 pub use pulsebeam_rtc::{
-    DataChannelConfig as ChannelConfig, DataChannelId as ChannelId, DataReliability as Reliability,
-    MediaKind,
+    DataChannelConfig as ChannelConfig, DataChannelId as ChannelId, MediaKind,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -6,7 +6,6 @@
 
 mod support;
 
-use pulsebeam_rtc::DataMessage;
 use support::{FixtureDataEvent, PeerFixture};
 
 #[test]
@@ -42,7 +41,7 @@ fn application_only_peer_exchanges_messages_without_rtp_accounting() {
         .send_installed_data(
             fixture.at(),
             channel.expect("application-only channel"),
-            DataMessage::Binary(support::control_packet(2, b"from connection")),
+            support::control_packet(2, b"from connection"),
         )
         .expect("send application-only message");
     let mut peer_received = false;
@@ -69,10 +68,7 @@ fn application_only_peer_exchanges_messages_without_rtp_accounting() {
         if peer_received && connection_received.is_some() {
             assert_eq!(
                 connection_received,
-                Some(DataMessage::Binary(support::control_packet(
-                    1,
-                    b"from peer"
-                )))
+                Some(support::control_packet(1, b"from peer"))
             );
             return;
         }

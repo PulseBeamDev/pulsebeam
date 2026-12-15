@@ -274,12 +274,12 @@ keyframes and explicitly retire an ingress SSRC using direct operations.
 
 ## Channels
 
-`open_data_channel(now, config)`, `send_data(now, channel, message)`, and
-`close_data_channel(now, channel)` operate directly. An open rejection returns
-its configuration; a send rejection returns its message. Count, message, and
-buffer bounds apply before consuming application work. Channel open/message/
-close facts are events, with ordinary reliability and ordering settings. RTP and
-SCTP share bounded service without sharing acknowledgment or capacity accounting.
+Each explicitly negotiated stream carries binary packets, unordered and
+without retransmissions. Stream 1 carries resource control; other installed
+streams use their negotiated RTP and RTCP identities. `send_installed_data`
+accepts only an open installation and returns rejected bytes to the caller.
+RTP and SCTP share bounded service without sharing acknowledgment or capacity
+accounting.
 
 `install_data_channel` accepts an exact explicitly identified negotiated config
 with finite prepaid channel/config/reset/notification storage. RTC owns waiting

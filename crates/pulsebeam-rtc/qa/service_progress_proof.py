@@ -17,7 +17,7 @@ WITNESSES = {
         "scheduler::tests::scheduler_serves_backlogged_senders_without_target_weights",
         "connection::tests::retired_sender_cleanup_progresses_without_transport_send_readiness",
         "ingress::tests::retirement_fences_queued_delivery_and_reclaims_receiver_without_rid_reassociation",
-        "sctp::tests::stopped_association_reclaims_pending_installations_in_bounded_turns",
+        "sctp::tests::stopped_association_reclaims_installations_in_bounded_turns",
     ),
     "datachannels": ("packet_channels_and_rtp_share_service_without_cross_accounting_starvation",),
     "connection_lifecycle": ("graceful_close_is_idempotent_and_honors_an_immediate_deadline",),

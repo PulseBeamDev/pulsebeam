@@ -1,35 +1,28 @@
 use super::{
-    CHANNEL_NOTIFICATIONS, DtlsRole,
+    CHANNEL_NOTIFICATIONS,
     ownership::{self, Delivery, Generation, StreamUse},
 };
 
-fn streams(ignore_local_parity: bool, ignore_peer_count: bool) -> (usize, usize) {
+fn streams(allow_reserved: bool, ignore_peer_count: bool) -> (usize, usize) {
     let mut cases = 0;
     let mut differences = 0;
-    for (role, local_offset) in [(DtlsRole::Active, 0), (DtlsRole::Passive, 1)] {
-        for count in [None, Some(0), Some(1), Some(8), Some(u16::MAX)] {
-            for sid in 0..=u16::MAX {
-                let negotiated = count.is_some_and(|count| sid < count);
-                let parity = sid & 1;
-                for (kind, expect) in [
-                    (
-                        StreamUse::Declare,
-                        count.map_or(sid < u16::MAX, |_| negotiated),
-                    ),
-                    (StreamUse::ActivateDeclaration, negotiated),
-                    (StreamUse::LocalDcep, negotiated && parity == local_offset),
-                    (StreamUse::PeerDcep, negotiated && parity != local_offset),
-                ] {
-                    let actual = match kind {
-                        StreamUse::LocalDcep if ignore_local_parity => negotiated,
-                        StreamUse::ActivateDeclaration if ignore_peer_count => {
-                            sid < u16::MAX && count.is_some()
-                        }
-                        _ => ownership::admits_stream(sid, count, role, kind),
-                    };
-                    cases += 1;
-                    differences += usize::from(actual != expect);
-                }
+    for count in [None, Some(0), Some(1), Some(8), Some(u16::MAX)] {
+        for sid in 0..=u16::MAX {
+            let valid = (1..u16::MAX).contains(&sid);
+            for (kind, expect) in [
+                (StreamUse::Declare, valid && count.is_none_or(|n| sid < n)),
+                (
+                    StreamUse::ActivateDeclaration,
+                    valid && count.is_some_and(|n| sid < n),
+                ),
+            ] {
+                let actual = match kind {
+                    StreamUse::Declare if allow_reserved => count.is_none_or(|n| sid < n),
+                    StreamUse::ActivateDeclaration if ignore_peer_count => valid && count.is_some(),
+                    _ => ownership::admits_stream(sid, count, kind),
+                };
+                cases += 1;
+                differences += usize::from(actual != expect);
             }
         }
     }
@@ -48,16 +41,18 @@ fn limits(swap_directions: bool) -> (usize, usize) {
         65_535,
         65_536,
         65_537,
-        131_081,
-        131_082,
+        1036,
+        1058,
         usize::MAX,
     ];
     for n in bytes {
         for peer in bytes {
             for local in bytes {
                 for buffered in [0, 1, 65_536, usize::MAX] {
-                    let wire = if n == 0 { 1 } else { n };
-                    let expected = (wire <= peer && n <= buffered, n <= local);
+                    let expected = (
+                        (1..=peer.min(buffered)).contains(&n),
+                        (1..=local).contains(&n),
+                    );
                     let actual = (
                         ownership::fits_outbound(
                             n,
@@ -68,21 +63,6 @@ fn limits(swap_directions: bool) -> (usize, usize) {
                     );
                     cases += 1;
                     differences += usize::from(actual != expected);
-                }
-            }
-        }
-    }
-    for label in bytes {
-        for protocol in bytes {
-            for peer in bytes {
-                for negotiated in [false, true] {
-                    let expected = u16::try_from(label).is_ok()
-                        && u16::try_from(protocol).is_ok()
-                        && (negotiated || (12 + label as u128 + protocol as u128) <= peer as u128);
-                    cases += 1;
-                    differences += usize::from(
-                        ownership::fits_config(label, protocol, negotiated, peer) != expected,
-                    );
                 }
             }
         }
@@ -185,7 +165,7 @@ fn bounded_owner_relation_rejects_semantic_controls() {
         println!("sctp-owner-cases {property} {cases}");
     }
     for (mutation, (_, differences)) in [
-        ("ignore_local_dcep_parity", streams(true, false)),
+        ("allow_reserved_streams", streams(true, false)),
         ("skip_peer_capacity_recheck", streams(false, true)),
         ("use_local_bound_for_outbound", limits(true)),
         ("accept_one_sided_reset", resets(true, false)),

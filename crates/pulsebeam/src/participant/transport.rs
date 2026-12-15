@@ -2,8 +2,8 @@ use std::{collections::hash_map::Entry, net::SocketAddr, time::Duration};
 
 use ahash::{HashMap, HashMapExt};
 use pulsebeam_rtc::{
-    AuthenticatedPath, DataMessage, EcnCodepoint, Event, NetworkInput, NetworkProtocol, Output,
-    RtcConnection, SessionInfo, TransmitTarget,
+    AuthenticatedPath, EcnCodepoint, Event, NetworkInput, NetworkProtocol, Output, RtcConnection,
+    SessionInfo, TransmitTarget,
 };
 use pulsebeam_runtime::{
     net::{Ecn, RecvPacketBatch},
@@ -50,14 +50,8 @@ pub(super) fn fabric_data_config(
 ) -> Option<pulsebeam_rtc::DataChannelConfig> {
     let stream = parameters.stream_id;
     Some(pulsebeam_rtc::DataChannelConfig {
-        protocol: "".into(),
         framing: pulsebeam_rtc::DataChannelFraming::Primary(direction, fabric_wire(parameters)?),
-        id: Some(ChannelId::from_value(stream)),
-        label: "".into(),
-        negotiated: true,
-        ordered: false,
-        reliability: pulsebeam_rtc::DataReliability::MaxRetransmits(0),
-        priority: pulsebeam_rtc::DataChannelPriority::MEDIUM,
+        id: ChannelId::from_value(stream),
     })
 }
 
@@ -507,7 +501,7 @@ impl RtcDriver {
         &self,
         binding: pulsebeam_rtc::RtpDataChannel,
         installation: pulsebeam_rtc::DataChannelInstallation,
-        message: &'a pulsebeam_rtc::DataMessage,
+        message: &'a [u8],
     ) -> Option<pulsebeam_rtc::ChannelMessage<'a>> {
         self.rtc.read_rtp_data(binding, installation, message)
     }
@@ -524,11 +518,7 @@ impl RtcDriver {
         };
         let sent = self
             .rtc
-            .send_installed_data(
-                self.rtc_clock.into(),
-                installation,
-                DataMessage::Binary(compound.into()),
-            )
+            .send_installed_data(self.rtc_clock.into(), installation, compound.into())
             .is_ok();
         self.rtc_needs_drain |= sent;
         sent
@@ -629,7 +619,7 @@ impl RtcDriver {
         installation: pulsebeam_rtc::DataChannelInstallation,
         bytes: Vec<u8>,
     ) {
-        let message = DataMessage::Binary(bytes.into());
+        let message = bytes.into();
         let accepted = self
             .rtc
             .send_installed_data(self.rtc_clock.into(), installation, message)

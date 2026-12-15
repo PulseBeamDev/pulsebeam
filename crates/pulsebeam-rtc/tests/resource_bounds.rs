@@ -8,7 +8,7 @@
 
 mod support;
 
-use pulsebeam_rtc::{AcceptError, ConnectionLimits, DataMessage, WriteError};
+use pulsebeam_rtc::{AcceptError, ConnectionLimits, WriteError};
 use support::{FixtureDataEvent, PeerFixture, rtp_write};
 
 #[test]
@@ -16,7 +16,6 @@ fn byte_allowances_respect_native_sctp_buffer_widths() {
     let defaults = ConnectionLimits::default();
     assert_eq!(defaults.validate(), Ok(defaults));
     let large = ConnectionLimits {
-        allow_dcep: true,
         max_inbound_data_message_bytes: 32 * 1024 * 1024,
         max_buffered_data_bytes: 128 * 1024 * 1024,
         max_data_runtime_bytes: usize::MAX,
@@ -110,7 +109,7 @@ fn data_channel_admission_is_independent_of_buffered_payload_backpressure() {
         .send_installed_data(
             fixture.at(),
             channel,
-            DataMessage::Binary(support::control_packet(2, &[7; 1024])),
+            support::control_packet(2, &[7; 1024]),
         )
         .expect("exact buffer capacity");
     assert_eq!(
@@ -121,23 +120,15 @@ fn data_channel_admission_is_independent_of_buffered_payload_backpressure() {
     let storage = one_more.as_ptr();
     let rejected = fixture
         .connection
-        .send_installed_data(fixture.at(), channel, DataMessage::Binary(one_more))
+        .send_installed_data(fixture.at(), channel, one_more)
         .expect_err("data buffer full");
     assert_eq!(rejected.reason, WriteError::WouldBlock);
-    let DataMessage::Binary(payload) = &rejected.message else {
-        panic!("message kind preserved");
-    };
+    let payload = &rejected.message;
     assert_eq!(payload.as_ref(), support::control_packet(2, b"x").as_ref());
     assert_eq!(payload.as_ptr(), storage);
     let wire = pulsebeam_rtc::PrimaryRtp::new(7, 102, 1036).expect("primary");
     let config = pulsebeam_rtc::DataChannelConfig {
-        id: Some(pulsebeam_rtc::DataChannelId::from_value(2)),
-        label: "second".into(),
-        protocol: "".into(),
-        ordered: false,
-        negotiated: true,
-        priority: pulsebeam_rtc::DataChannelPriority::MEDIUM,
-        reliability: pulsebeam_rtc::DataReliability::MaxRetransmits(0),
+        id: pulsebeam_rtc::DataChannelId::from_value(2),
         framing: pulsebeam_rtc::DataChannelFraming::Primary(
             pulsebeam_rtc::RtpDirection::Send,
             pulsebeam_rtc::ChannelWire::new(wire, 9, true).expect("channel"),
@@ -157,9 +148,7 @@ fn data_channel_admission_is_independent_of_buffered_payload_backpressure() {
         .send_installed_data(fixture.at(), channel, rejected.message)
         .expect_err("closed connection");
     assert_eq!(rejected.reason, WriteError::Closed);
-    let DataMessage::Binary(payload) = rejected.message else {
-        panic!("message kind preserved");
-    };
+    let payload = rejected.message;
     assert_eq!(payload.as_ref(), support::control_packet(2, b"x").as_ref());
     assert_eq!(payload.as_ptr(), storage);
 }

@@ -2,7 +2,7 @@ use crate::{ChannelMessage, ChannelPacket, ChannelWire};
 use bytes::Bytes;
 use std::time::Instant;
 
-use crate::{DataChannelInstallation, DataMessage, RtcConnection, RtpDirection, WriteError};
+use crate::{DataChannelInstallation, RtcConnection, RtpDirection, WriteError};
 
 /// A primary RTP scope on one installed unordered, zero-retransmit channel.
 /// It does not confer publication or subscription authority.
@@ -90,15 +90,12 @@ impl RtcConnection {
         &self,
         binding: RtpDataChannel,
         installation: DataChannelInstallation,
-        message: &'a DataMessage,
+        bytes: &'a [u8],
     ) -> Option<ChannelMessage<'a>> {
         if installation != binding.installation {
             return None;
         }
         let (direction, wire) = self.sctp.as_ref()?.primary(installation)?;
-        let DataMessage::Binary(bytes) = message else {
-            return None;
-        };
         if wire != binding.wire {
             return None;
         }
@@ -131,7 +128,7 @@ impl RtcConnection {
             if !authorized() {
                 return Err((accepted, WriteError::InvalidState));
             }
-            self.send_installed_data(at, binding.installation, DataMessage::Binary(packet))
+            self.send_installed_data(at, binding.installation, packet)
                 .map_err(|rejected| (accepted, rejected.reason))?;
         }
         Ok(())
@@ -154,7 +151,7 @@ impl RtcConnection {
             return Err(WriteError::InvalidState);
         }
         let packet = binding.encode(data)?;
-        self.send_installed_data(at, binding.installation, DataMessage::Binary(packet))
+        self.send_installed_data(at, binding.installation, packet)
             .map_err(|rejected| rejected.reason)
     }
 }

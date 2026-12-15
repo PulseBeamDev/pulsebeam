@@ -19,10 +19,7 @@ fn unowned_topic_channels_cannot_create_routes() {
     let mut sink = PipelineSinkRef::new(&mut reports, &connection);
     let now = Instant::now();
     let config = crate::participant::signaling::web_resource_config().unwrap();
-    let installation = connection
-        .transport
-        .install_data_channel(config.clone())
-        .unwrap();
+    let installation = connection.transport.install_data_channel(config).unwrap();
     connection.handle_event(
         now,
         Event::DataChannel(DataChannelEvent::Opened {

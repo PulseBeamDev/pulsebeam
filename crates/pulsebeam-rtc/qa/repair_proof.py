@@ -34,7 +34,7 @@ WITNESSES = {
         "socket::bindings::fabric_tests::wan_publisher_refresh_requires_a_live_exact_route_and_budget",
     ),
     "//crates/pulsebeam-rtc/simulation:interop": (
-        "sdpless::sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp",
+        "sdpless::negotiated_control_survives_dynamic_media_and_repair_without_server_sdp",
     ),
     SIMULATOR: (
         "tests::video::stable_receiver_decodes_after_the_first_pli_response_is_lost_test",

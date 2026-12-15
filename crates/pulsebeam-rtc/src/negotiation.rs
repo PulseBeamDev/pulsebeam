@@ -124,7 +124,6 @@ pub(crate) struct SctpSessionFacts {
     pub(crate) port: u16,
     pub(crate) max_message_size: Option<usize>,
     pub(crate) unlimited_message_size: bool,
-    pub(crate) local_dtls_role: DtlsRole,
 }
 
 impl NegotiatedSessionFacts {
@@ -142,7 +141,6 @@ impl NegotiatedSessionFacts {
                 port: sctp.port,
                 max_message_size: sctp.max_message_size,
                 unlimited_message_size: sctp.unlimited_message_size,
-                local_dtls_role: self.local_dtls_role,
             })
         })
     }
@@ -2781,7 +2779,7 @@ mod tests {
                 .lines()
                 .filter(|line| line.starts_with("a=max-message-size:"))
                 .collect::<Vec<_>>(),
-            ["a=max-message-size:131082"]
+            ["a=max-message-size:1"]
         );
         assert!(!accepted.answer.as_str().contains("m=audio"));
         assert!(!accepted.answer.as_str().contains("m=video"));

@@ -14,21 +14,21 @@ OWNER = "//crates/pulsebeam-rtc:sctp_lifetime_proof"
 MODEL = "sctp::ownership_proof::bounded_owner_relation_rejects_semantic_controls"
 WITNESSES = tuple(f"sctp::tests::{name}" for name in (
     "data_channel_admission_uses_actual_association_stream_capacity",
-    "data_channel_open_events_expose_assigned_identity_and_complete_configuration",
-    "dcep_open_enforces_dtls_role_for_explicit_ids",
+    "data_channel_failed_reset_and_exhausted_counters_never_reuse_a_lifetime",
+    "activation_is_bounded_and_fenced_by_reset_all",
     "managed_installation_owns_funded_waiting_cancellation_and_reset_progress",
     "bounded_fragment_reassembly_fences_only_the_installed_stream",
     "data_channel_reuse_waits_for_both_resets_and_discards_old_lifetime_events",
-    "data_channel_negotiated_stream_preserves_empty_message_boundaries",
+    "packet_limits_follow_direction_and_reject_unsupported_framing",
 ))
 DOMAINS = {
-    "stream_admission": 2 * 5 * 65_536 * 4,
-    "directional_limits": 11**3 * (4 + 2),
+    "stream_admission": 5 * 65_536 * 2,
+    "directional_limits": 11**3 * 4,
     "reset_and_native_drain": 64,
     "notifications_and_event_credit": 3 * 3 * 2 * 2 + 6 * 6 * 3,
 }
 CONTROLS = (
-    "ignore_local_dcep_parity",
+    "allow_reserved_streams",
     "skip_peer_capacity_recheck",
     "use_local_bound_for_outbound",
     "accept_one_sided_reset",
@@ -76,14 +76,14 @@ def main(binary, sources):
     )
     write_receipt(
         Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"]), identity,
-        domain="All u16 SIDs for two DTLS roles and five capacity representatives; boundary grid for "
-               "directional sizes and DCEP configuration; Boolean reset/drain facts; current, absent "
-               "and stale generations and bounded/overflow queue credits; six concrete owner traces.",
+        domain="All u16 SIDs for reservation and activation at five capacities; boundary grid for "
+               "directional sizes and reserved stream IDs; Boolean reset/drain facts; current, absent "
+               "and stale generations and bounded/overflow queue credits; paired owner traces.",
         trust=("Predicates are compiled from the shipping SCTP owner; reference relations and seeded "
                "controls are bounded, not a refinement proof for arbitrary histories.",
                "Native dcSCTP supplies association metrics, reset callbacks and FIFO progress in the "
-               "ordinary paired witnesses. No native implementation proof or hostile wire input.",
-               "Credits cover the tracked local queue, config, reset and payload records, not allocator "
+               "ordinary paired witnesses. No proof of the native implementation or arbitrary wire input.",
+               "Credits cover the tracked local queue, channel, reset and payload records, not allocator "
                "overhead, native reassembly or outputs the caller already consumed."),
         cost={**cases, **{f"control_{name}_mismatches": count for name, count in controls.items()},
               "semantic_controls": len(controls), "native_witnesses": len(WITNESSES)},

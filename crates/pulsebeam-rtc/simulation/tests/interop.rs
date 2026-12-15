@@ -28,12 +28,15 @@ fn native_control() -> DataChannelConfiguration {
     }
 }
 
-fn install_control(connection: &mut RtcConnection, now: Instant) {
+fn install_control(
+    connection: &mut RtcConnection,
+    now: Instant,
+) -> pulsebeam_rtc::DataChannelInstallation {
     connection
         .install_data_channel(
             now,
             pulsebeam_rtc::DataChannelConfig {
-                id: Some(pulsebeam_rtc::DataChannelId::from_value(1)),
+                id: pulsebeam_rtc::DataChannelId::from_value(1),
                 framing: pulsebeam_rtc::DataChannelFraming::Resource(
                     pulsebeam_rtc::SctpResourceRtp::new(
                         pulsebeam_rtc::ResourceSender::Client,
@@ -41,15 +44,9 @@ fn install_control(connection: &mut RtcConnection, now: Instant) {
                     )
                     .unwrap(),
                 ),
-                negotiated: true,
-                ordered: false,
-                reliability: pulsebeam_rtc::DataReliability::MaxRetransmits(0),
-                priority: pulsebeam_rtc::DataChannelPriority::LOW,
-                label: "resource".into(),
-                protocol: "".into(),
             },
         )
-        .unwrap();
+        .unwrap()
 }
 
 // The independent peer supplies and checks the fixed RTP header itself.
@@ -59,21 +56,16 @@ fn control(ssrc: u8, sequence: u8, body: &[u8]) -> DataChannelMessage {
     DataChannelMessage::binary(bytes)
 }
 
-fn echo(message: &pulsebeam_rtc::DataMessage) -> pulsebeam_rtc::DataMessage {
-    let pulsebeam_rtc::DataMessage::Binary(packet) = message else {
-        panic!("expected control RTP")
-    };
+fn echo(packet: &[u8]) -> bytes::Bytes {
     let input =
         pulsebeam_rtc::SctpResourceRtp::new(pulsebeam_rtc::ResourceSender::Client, 1024).unwrap();
     let payload = input.payload(packet).unwrap();
     let sequence = u16::from_be_bytes([packet[2], packet[3]]);
-    pulsebeam_rtc::DataMessage::Binary(
-        input
-            .opposite()
-            .packet(sequence, 0, payload)
-            .unwrap()
-            .into(),
-    )
+    input
+        .opposite()
+        .packet(sequence, 0, payload)
+        .unwrap()
+        .into()
 }
 
 type Native = Session<ManagedRuntime>;
@@ -180,7 +172,7 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
         Some(RtpTransceiverDirectionValue::SendReceive)
     );
     let mut connection = accepted.connection;
-    install_control(&mut connection, point(world.now()));
+    let control_token = install_control(&mut connection, point(world.now()));
 
     let mut connected = false;
     let mut peer_connected = false;
@@ -260,6 +252,7 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
                     message,
                     ..
                 })) => {
+                    assert_eq!(installation, control_token);
                     server_data.push(message.clone());
                     connection
                         .send_installed_data(point(world.now()), installation, echo(&message))
@@ -357,7 +350,7 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
     ];
     assert_eq!(server_data.len(), requests.len());
     for request in requests {
-        assert!(server_data.contains(&pulsebeam_rtc::DataMessage::Binary(request.bytes.into())));
+        assert!(server_data.contains(&bytes::Bytes::from(request.bytes)));
     }
     assert_eq!(client_data.len(), 2);
     assert!(client_data.contains(&control(2, 1, b"controlled text")));

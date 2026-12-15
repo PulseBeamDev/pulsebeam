@@ -17,10 +17,9 @@ pub use data_rtp::{RtpDataBatch, RtpDataChannel};
 
 use crate::{
     AcceptError, AuthenticatedRtp, CloseReason, ConnectionConfig, ConnectionEntropy,
-    ConnectionState, ConnectionStats, ConnectionWarning, DataChannelConfig, DataChannelId,
-    DataMessage, Event, MediaPayloadBitrate, NetworkInput, Output, PacketFeedbackKind,
-    ReceiveError, RejectedData, RejectedRtp, RtpWrite, SdpAnswer, SdpOffer, SessionInfo,
-    StatsSnapshot, Transmit, WriteError,
+    ConnectionState, ConnectionStats, ConnectionWarning, DataChannelConfig, Event,
+    MediaPayloadBitrate, NetworkInput, Output, PacketFeedbackKind, ReceiveError, RejectedData,
+    RejectedRtp, RtpWrite, SdpAnswer, SdpOffer, SessionInfo, StatsSnapshot, Transmit, WriteError,
     egress::{MediaEgress, MediaLayout, PrepareResult},
     ingress::IngressOwner,
     negotiation,
@@ -976,28 +975,13 @@ impl RtcConnection {
     /// Unsent SCTP payload bytes for one known channel, without a stats snapshot.
     /// Excludes payload already in flight and is not the retained send-credit charge.
     /// Returns None when the association or channel is absent.
-    pub fn data_channel_queued_payload_bytes(&self, channel: DataChannelId) -> Option<usize> {
-        self.sctp.as_ref()?.channel_queued_payload_bytes(channel)
-    }
-
-    /// Reserve an explicitly identified negotiated channel even before SCTP connects.
-    /// `Opened` reports activation after peer stream-capacity checks; admission alone
-    /// does not permit sending. In-band channels still require connected SCTP.
-    /// A retiring SID returns `ResetPending` with the unchanged configuration.
-    /// Retry after `ResetComplete`; a failed reset remains `InvalidState` until teardown.
-    pub fn open_data_channel(
-        &mut self,
-        at: Instant,
-        config: DataChannelConfig,
-    ) -> Result<(), (WriteError, DataChannelConfig)> {
-        let at = self.time.observe(at);
-        if let Err(reason) = self.check_writable() {
-            return Err((reason, config));
-        }
-        let Some(sctp) = self.sctp.as_mut() else {
-            return Err((WriteError::InvalidState, config));
-        };
-        sctp.open(at, config)
+    pub fn data_channel_queued_payload_bytes(
+        &self,
+        installation: crate::DataChannelInstallation,
+    ) -> Option<usize> {
+        self.sctp
+            .as_ref()?
+            .channel_queued_payload_bytes(installation)
     }
 
     /// Install an exact explicitly identified negotiated channel. RTC retains a
@@ -1043,32 +1027,13 @@ impl RtcConnection {
             .cancel_installation(at, installation)
     }
 
-    pub fn send_data(
-        &mut self,
-        at: Instant,
-        channel: DataChannelId,
-        message: DataMessage,
-    ) -> Result<(), RejectedData> {
-        self.send_data_on(at, channel, None, message)
-    }
-
     /// Accept one message only on this open installation lifetime. Success is
     /// SCTP send admission, not delivery to the peer.
     pub fn send_installed_data(
         &mut self,
         at: Instant,
         installation: crate::DataChannelInstallation,
-        message: DataMessage,
-    ) -> Result<(), RejectedData> {
-        self.send_data_on(at, installation.channel(), Some(installation), message)
-    }
-
-    fn send_data_on(
-        &mut self,
-        at: Instant,
-        channel: DataChannelId,
-        installation: Option<crate::DataChannelInstallation>,
-        message: DataMessage,
+        message: bytes::Bytes,
     ) -> Result<(), RejectedData> {
         let at = self.time.observe(at);
         if let Err(reason) = self.check_writable() {
@@ -1076,28 +1041,12 @@ impl RtcConnection {
         }
         let Some(sctp) = self.sctp.as_mut() else {
             return Err(RejectedData {
-                reason: WriteError::UnknownDataChannel(channel),
+                reason: WriteError::InvalidState,
                 message,
             });
         };
-        let result = match installation {
-            Some(installation) => sctp.send_installed(at, installation, message),
-            None => sctp.send(at, channel, message),
-        };
-        result.map_err(|(reason, message)| RejectedData { reason, message })
-    }
-
-    pub fn close_data_channel(
-        &mut self,
-        at: Instant,
-        channel: DataChannelId,
-    ) -> Result<(), WriteError> {
-        let at = self.time.observe(at);
-        self.check_writable()?;
-        self.sctp
-            .as_mut()
-            .ok_or(WriteError::UnknownDataChannel(channel))?
-            .close_channel(at, channel)
+        sctp.send_installed(at, installation, message)
+            .map_err(|(reason, message)| RejectedData { reason, message })
     }
 
     pub fn close(&mut self, at: Instant, deadline: Instant) -> Result<(), WriteError> {
@@ -1377,14 +1326,8 @@ impl RtcConnection {
             Lifecycle::ClosedPending(_) | Lifecycle::Closed(_)
         ) && let Some(prepared) = self.transport.poll_prepared()
         {
-            let sctp_wire_len = (prepared.kind == DatagramKind::Sctp).then_some(prepared.wire_len);
             return match self.commit.commit_transport(at, prepared, None) {
-                Ok(transmit) => {
-                    if let (Some(sctp), Some(wire_len)) = (self.sctp.as_mut(), sctp_wire_len) {
-                        sctp.commit_transport_bytes(wire_len);
-                    }
-                    Output::Transmit(transmit)
-                }
+                Ok(transmit) => Output::Transmit(transmit),
                 Err(_) => {
                     self.lifecycle = Lifecycle::Closed(CloseReason::TransportFailure);
                     Output::Closed(CloseReason::TransportFailure)
@@ -1610,14 +1553,8 @@ impl RtcConnection {
             self.lifecycle = Lifecycle::Closed(CloseReason::TransportFailure);
             return Some(Output::Closed(CloseReason::TransportFailure));
         };
-        let wire_len = prepared.wire_len;
         match self.commit.commit_transport(at, prepared, None) {
-            Ok(transmit) => {
-                if let Some(sctp) = self.sctp.as_mut() {
-                    sctp.commit_transport_bytes(wire_len);
-                }
-                Some(Output::Transmit(transmit))
-            }
+            Ok(transmit) => Some(Output::Transmit(transmit)),
             Err(_) => {
                 self.lifecycle = Lifecycle::Closed(CloseReason::TransportFailure);
                 Some(Output::Closed(CloseReason::TransportFailure))
@@ -1633,7 +1570,6 @@ impl RtcConnection {
     pub fn stats(&self) -> StatsSnapshot {
         let (egress, senders) = self.egress.stats();
         let history = self.commit.history.counters();
-        let sctp = self.sctp.as_ref().map(Association::stats);
         let (state, close_reason) = match self.lifecycle {
             Lifecycle::Open => (ConnectionState::Open, None),
             Lifecycle::Closing { .. } => (ConnectionState::Closing, None),
@@ -1652,7 +1588,10 @@ impl RtcConnection {
                 bandwidth_estimate: MediaPayloadBitrate::from_bps(egress.bandwidth_estimate),
                 pacing_bitrate: egress.pacing_bitrate,
                 queued_media_bytes: egress.queued_transport_bytes,
-                buffered_data_bytes: sctp.map_or(0, |stats| stats.buffered_payload_bytes),
+                buffered_data_bytes: self
+                    .sctp
+                    .as_ref()
+                    .map_or(0, Association::buffered_payload_bytes),
                 transmitted_rtp_bytes: committed.rtp_bytes,
                 transmitted_rtcp_bytes: committed.rtcp_bytes,
                 transmitted_sctp_bytes: committed.sctp_bytes,
@@ -1669,10 +1608,6 @@ impl RtcConnection {
             },
             senders,
             encodings: self.ingress.stats(),
-            data_channels: self
-                .sctp
-                .as_ref()
-                .map_or_else(Vec::new, Association::channel_stats),
         }
     }
 

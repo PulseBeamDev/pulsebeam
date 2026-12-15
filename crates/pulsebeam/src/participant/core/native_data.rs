@@ -486,7 +486,7 @@ impl Connection {
             pulsebeam_rtc::RtpDirection::Receive,
             parameters,
         )
-        .and_then(|config| config.id) else {
+        .map(|config| config.id) else {
             self.complete_native_preparation(work, Err(ExecutionFailureKind::Invalid.into()));
             return;
         };
@@ -792,7 +792,7 @@ impl Connection {
     pub(super) fn receive_direct_data(
         &mut self,
         installation: pulsebeam_rtc::DataChannelInstallation,
-        message: &DataMessage,
+        message: &[u8],
     ) {
         let Some(&reference) = self.native_data.channels.get(&installation.channel()) else {
             self.receive_channel_feedback(installation, message);

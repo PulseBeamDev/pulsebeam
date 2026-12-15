@@ -3,7 +3,7 @@
     reason = "the v3 public value contract uses immutable Arc-backed strings, slices, and Bytes"
 )]
 
-use std::{fmt, net::SocketAddr, num::NonZeroU16, sync::Arc, time::Duration};
+use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
 use crate::id::SenderId;
 use crate::{AcceptError, DataChannelId};
@@ -295,8 +295,6 @@ impl fmt::Debug for LocalIceCredentials {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConnectionLimits {
-    /// Allow in-band Data Channel Establishment Protocol OPEN/ACK messages.
-    pub allow_dcep: bool,
     /// Local per-message policy. Together with buffered bytes, the derived
     /// native receive window and send buffer must fit their u32 window fields.
     pub max_inbound_data_message_bytes: usize,
@@ -308,18 +306,15 @@ pub struct ConnectionLimits {
     pub max_buffered_data_bytes: usize,
     /// The association first reserves its receive window, one input packet of
     /// overshoot, fragment and stream slots. Remaining bytes fund local SCTP
-    /// lifecycle-map key/value payloads, including empty sends, held
+    /// lifecycle-map key/value payloads, held
     /// until native lifecycle completion or map cleanup. Each admitted channel
     /// also prepays its reset-record and ready-set payloads until safe reset
     /// completion or cleanup; unknown-SID resets need independent credit.
-    /// Includes channel-map payloads, config-lease payloads and label/protocol
-    /// contents reserved per configuration, once across the channel and queued
-    /// Opened event. Config credit lasts until the last native holder leaves;
-    /// caller-retained deliveries are outside scope. Includes actual event-deque
+    /// Includes channel-map payloads and actual event-deque
     /// capacity: admission prepays Opened, Closed and one reset outcome; received
     /// messages cannot displace those notifications. Buffer credit lasts until
     /// idle with no future notifications, or abort. Independent of payload
-    /// allowances. Excludes allocator/tree/Arc headers and private socket
+    /// allowances. Excludes allocator/tree headers and private socket
     /// implementation overhead; not an RSS bound.
     pub max_data_runtime_bytes: usize,
     /// For ingress, retained RTP Vec capacity, once across shared payload and
@@ -425,7 +420,6 @@ impl ConnectionLimits {
 impl Default for ConnectionLimits {
     fn default() -> Self {
         Self {
-            allow_dcep: true,
             max_inbound_data_message_bytes: Self::DEFAULT_MAX_INBOUND_DATA_MESSAGE_BYTES,
             max_buffered_data_bytes: Self::DEFAULT_MAX_BUFFERED_DATA_BYTES,
             max_data_runtime_bytes: Self::DEFAULT_MAX_DATA_RUNTIME_BYTES,
@@ -570,70 +564,12 @@ pub enum PlayoutDelayError {
 /// Framing checked at completion, before an application event is queued.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DataChannelFraming {
-    Messages,
     Primary(crate::RtpDirection, crate::ChannelWire),
     Resource(crate::SctpResourceRtp),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DataChannelConfig {
-    pub id: Option<DataChannelId>,
-    pub label: Arc<str>,
-    pub protocol: Arc<str>,
-    pub ordered: bool,
-    pub reliability: DataReliability,
-    pub priority: DataChannelPriority,
-    pub negotiated: bool,
+    pub id: DataChannelId,
     pub framing: DataChannelFraming,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DataReliability {
-    Reliable,
-    MaxRetransmits(u16),
-    MaxLifetime(Duration),
-}
-
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct DataChannelPriority(NonZeroU16);
-
-impl DataChannelPriority {
-    pub const VERY_LOW: Self = Self::new_const(128);
-    pub const LOW: Self = Self::new_const(256);
-    pub const MEDIUM: Self = Self::new_const(512);
-    pub const HIGH: Self = Self::new_const(1024);
-
-    #[allow(
-        clippy::unreachable,
-        reason = "all callers pass statically known nonzero priority constants"
-    )]
-    const fn new_const(weight: u16) -> Self {
-        match NonZeroU16::new(weight) {
-            Some(weight) => Self(weight),
-            None => unreachable!(),
-        }
-    }
-
-    pub fn new(weight: u16) -> Result<Self, DataChannelConfigError> {
-        NonZeroU16::new(weight)
-            .map(Self)
-            .ok_or(DataChannelConfigError::PriorityOutOfRange)
-    }
-
-    pub const fn weight(self) -> u16 {
-        self.0.get()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum DataChannelConfigError {
-    PriorityOutOfRange,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DataMessage {
-    Text(bytes::Bytes),
-    Binary(bytes::Bytes),
 }
