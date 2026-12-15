@@ -1136,8 +1136,8 @@ fn prepare_fabric_test_subscription(
     assert!(fabric_confirmation(control, shard.receiver(), Some(track)).is_none());
 }
 
-#[test]
-fn authenticated_opus_observes_the_source_clock_and_fences_retired_media() {
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media() {
     let (mut pair, config, mid, peer_mid, payload_type) = media_pair(
         str0m::media::MediaKind::Audio,
         str0m::media::Direction::SendOnly,
@@ -1226,22 +1226,25 @@ fn authenticated_opus_observes_the_source_clock_and_fences_retired_media() {
     assert!(connection.attach_fabric_media_source(publisher.input(), None, ingress, source));
     crate::fabric::turn(&mut driver);
     write(&mut pair, 60, &[0xf8, 0xff, 0xfe]);
-    let received = (0..200)
-        .find_map(|_| {
-            pair.step_with_sink(&mut connection, None, &mut sink);
-            crate::fabric::turn(&mut driver);
-            subscriber.try_receive()
-        })
-        .unwrap();
+    let mut received = None;
+    for _ in 0..200 {
+        pair.step_with_sink(&mut connection, None, &mut sink);
+        drive_publication_at(&mut driver, pair.clock.monotonic).await;
+        if let Some(delivery) = subscriber.try_receive() {
+            received = Some(delivery);
+            break;
+        }
+    }
+    let received = received.unwrap();
     assert_eq!(received.packet.image.payload(), &[0xf8, 0xff, 0xfe]);
     connection.fence_fabric_media(source);
     assert!(!connection.fabric_source_authorized(source));
     write(&mut pair, 80, &[0xf8, 0xff, 0xfe]);
     for _ in 0..200 {
         pair.step_with_sink(&mut connection, None, &mut sink);
+        drive_publication_at(&mut driver, pair.clock.monotonic).await;
+        assert!(subscriber.try_receive().is_none());
     }
-    crate::fabric::turn(&mut driver);
-    assert!(subscriber.try_receive().is_none());
 }
 
 async fn drive_publication_at(
