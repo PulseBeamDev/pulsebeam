@@ -21,8 +21,8 @@ pub(crate) use super::permissions::ResourcePermissions;
 
 pub(crate) use session::track_descriptor;
 pub(crate) use session::{
-    ExecutionAction, ExecutionCommand, InputError, LookupInterestChange, NativeSession,
-    OutputError, Preparation, Refusal, failure,
+    ExecutionAction, ExecutionCommand, InputError, NativeSession, OutputError, Preparation,
+    Refusal, failure,
 };
 
 pub(crate) struct ReceiverTarget {

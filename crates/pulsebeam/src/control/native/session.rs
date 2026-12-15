@@ -35,13 +35,6 @@ pub(crate) enum OutputError {
     AuthorizationExpired,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LookupInterestChange {
-    pub(crate) reference: u64,
-    pub(crate) address: wire::LogicalSourceAddress,
-    pub(crate) active: bool,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Preparation {
     pub(crate) reference: u64,
@@ -154,6 +147,13 @@ struct Row {
 }
 
 impl Row {
+    fn subscription(&self) -> Option<&wire::SubscriptionSpec> {
+        match self.owned.as_ref()?.declaration.declaration.as_ref()? {
+            wire::resource_spec::Declaration::Subscription(spec) => Some(spec),
+            _ => None,
+        }
+    }
+
     fn receiver_source(&self) -> Option<(&wire::Participant, &wire::Track)> {
         // Preparation releases its source reservation once the confirmed row owns it.
         if let Some(source) = self.owned.as_ref()?.receiver_source.as_ref() {
@@ -202,8 +202,7 @@ pub(crate) struct NativeSession {
     execution_sequence: u64,
     version: u64,
     ordinal: u64,
-    lookup_interests: BTreeMap<u64, wire::LogicalSourceAddress>,
-    lookup_changes: VecDeque<LookupInterestChange>,
+    lookup_changes: BTreeSet<u64>,
     grant_revision: u64,
     permissions: ResourcePermissions,
     permission_sweep: Option<PermissionSweep>,
@@ -235,8 +234,7 @@ impl NativeSession {
             execution_sequence: 0,
             version: 0,
             ordinal: 0,
-            lookup_interests: BTreeMap::new(),
-            lookup_changes: VecDeque::new(),
+            lookup_changes: BTreeSet::new(),
             grant_revision: 0,
             permissions: ResourcePermissions::Denied,
             permission_sweep: None,
@@ -268,22 +266,35 @@ impl NativeSession {
     }
 
     fn put(&mut self, key: Key, value: wire::ConfirmedState) -> Result<(), OutputError> {
-        if self.rows.get(&key).is_some_and(|row| row.value == value) {
+        let row = self.rows.get(&key);
+        if row.is_some_and(|row| row.value == value) {
             return Ok(());
         }
+        let previous = row.map_or(0, |row| confirmed_bytes(&row.value));
+        let overhead = if row.is_some() { 0 } else { ROW_BYTES };
+        let changed = match (&key, row) {
+            (Key::Owned(reference), Some(row))
+                if row.subscription().is_some()
+                    && active_execution(&row.value) != active_execution(&value)
+                    && !self.lookup_changes.contains(reference) =>
+            {
+                Some(*reference)
+            }
+            _ => None,
+        };
         if matches!(key, Key::Session) {
             self.source_wait_changed();
         }
-        let previous = self
-            .rows
-            .get(&key)
-            .map_or(0, |row| confirmed_bytes(&row.value));
-        let overhead = if self.rows.contains_key(&key) {
-            0
-        } else {
-            ROW_BYTES
-        };
-        self.charge(previous, confirmed_bytes(&value).saturating_add(overhead))?;
+        let pending = changed.map_or(0, |_| size_of::<u64>());
+        self.charge(
+            previous,
+            confirmed_bytes(&value)
+                .saturating_add(overhead)
+                .saturating_add(pending),
+        )?;
+        if let Some(reference) = changed {
+            self.lookup_changes.insert(reference);
+        }
         let version = self.next_version()?;
         if let Some(row) = self.rows.get_mut(&key) {
             if let (Some(context), Key::Owned(owned)) = (self.connection_identity, &key) {
@@ -335,11 +346,7 @@ impl NativeSession {
         };
         if !super::receiver_target(&owned.declaration)
             .is_ok_and(|target| target.source == execution.source)
-            || owned
-                .declaration
-                .settings
-                .and_then(|settings| settings.enabled)
-                != Some(execution.enabled)
+            || active_execution(&row.value) != execution.enabled
         {
             return Ok(());
         }
@@ -348,8 +355,7 @@ impl NativeSession {
             return Ok(());
         };
         live.execution = Self::receiver_status(execution) as i32;
-        self.put(key, value)?;
-        self.sync_lookup_interest(reference)
+        self.put(key, value)
     }
 
     pub(crate) fn observe_resource(
@@ -647,72 +653,29 @@ impl NativeSession {
         self.collect(&key)
     }
 
-    fn lookup_interest_bytes(address: &wire::LogicalSourceAddress) -> usize {
-        std::mem::size_of::<(u64, wire::LogicalSourceAddress)>()
-            .saturating_add(address.room.len())
-            .saturating_add(address.participant_id.len())
-            .saturating_add(address.track_id.len())
-    }
-
-    fn sync_lookup_interest(&mut self, reference: u64) -> Result<(), OutputError> {
-        let next = self.rows.get(&Key::Owned(reference)).and_then(|row| {
-            let owned = row.owned.as_ref()?;
-            if owned.retired {
-                return None;
-            }
-            let value = row.value.value.as_ref()?;
-            let spec = &owned.declaration;
-            if !enabled(spec) || !self.permissions.permits_intent(spec) {
-                return None;
-            }
-            if let wire::confirmed_state::Value::Owned(live) = value
-                && let wire::resource_spec::Declaration::Subscription(subscription) =
-                    spec.declaration.as_ref()?
-            {
-                if !matches!(
-                    live.execution(),
-                    wire::ExecutionStatus::Installed | wire::ExecutionStatus::WaitingForSource
-                ) {
-                    return None;
-                }
-                let track = live.track.as_ref()?;
-                let address = wire::LogicalSourceAddress {
-                    room: track.room_id.clone(),
-                    participant_id: track.participant_id.clone(),
-                    kind: subscription.kind,
-                    track_id: track.track_id.clone(),
-                };
-                return (track.publication_id == subscription.publication_id
-                    && self.permissions.can_lookup_source(&address))
-                .then_some(address);
-            }
-            None
-        });
-        let previous = self.lookup_interests.get(&reference).cloned();
-        if previous == next {
-            return Ok(());
+    // A rejected policy change leaves the prior installation and its demand intact.
+    fn active_receiver(&self, reference: u64) -> Option<(&wire::Track, crate::entity::TrackKind)> {
+        let row = self.rows.get(&Key::Owned(reference))?;
+        let owned = row.owned.as_ref()?;
+        if owned.retired || !active_execution(&row.value) {
+            return None;
         }
-        let previous_bytes = previous.as_ref().map_or(0, Self::lookup_interest_bytes);
-        let next_bytes = next.as_ref().map_or(0, Self::lookup_interest_bytes);
-        let queued_bytes = previous_bytes.saturating_add(next_bytes);
-        self.charge(previous_bytes, next_bytes.saturating_add(queued_bytes))?;
-        if let Some(address) = previous {
-            self.lookup_interests.remove(&reference);
-            self.lookup_changes.push_back(LookupInterestChange {
-                reference,
-                address,
-                active: false,
-            });
+        let subscription = row.subscription()?;
+        let wire::confirmed_state::Value::Owned(live) = row.value.value.as_ref()? else {
+            return None;
+        };
+        let track = live.track.as_ref()?;
+        if track.publication_id != subscription.publication_id
+            || track.room_id != subscription.source_room
+            || !self.permissions.can_subscribe(
+                &subscription.source_room,
+                live.participant.as_ref()?,
+                track,
+            )
+        {
+            return None;
         }
-        if let Some(address) = next {
-            self.lookup_interests.insert(reference, address.clone());
-            self.lookup_changes.push_back(LookupInterestChange {
-                reference,
-                address,
-                active: true,
-            });
-        }
-        Ok(())
+        Some((track, super::track_kind(subscription.kind)?))
     }
 
     pub(in crate::control) fn receives_publication(
@@ -720,40 +683,39 @@ impl NativeSession {
         reference: u64,
         publication: &str,
     ) -> bool {
-        self.lookup_interests.contains_key(&reference)
-            && self.rows.get(&Key::Owned(reference)).is_some_and(|row| {
-                row.owned.as_ref().is_some_and(|owned| !owned.retired)
-                    && row
-                        .receiver_source()
-                        .is_some_and(|(_, track)| track.publication_id == publication)
-            })
+        self.active_receiver(reference)
+            .is_some_and(|(track, _)| track.publication_id == publication)
     }
 
     pub(in crate::control) fn wants_media(&self, reference: u64) -> bool {
-        self.rows.get(&Key::Owned(reference)).is_some_and(|row| {
-            if row.owned.as_ref().is_none_or(|owned| owned.retired) {
-                return false;
-            }
-            if matches!(
-                row.value.value,
-                Some(wire::confirmed_state::Value::Owned(_))
-            ) {
-                return self.lookup_interests.contains_key(&reference);
-            }
-            matches!(
-                row.value.value.as_ref(),
-                Some(wire::confirmed_state::Value::SubscriptionSelector(_))
-            )
-        })
+        self.active_receiver(reference).is_some()
+            || self.rows.get(&Key::Owned(reference)).is_some_and(|row| {
+                row.owned.as_ref().is_some_and(|owned| !owned.retired)
+                    && matches!(
+                        row.value.value,
+                        Some(wire::confirmed_state::Value::SubscriptionSelector(_))
+                    )
+            })
     }
 
-    pub(crate) fn take_lookup_changes(&mut self) -> Vec<LookupInterestChange> {
-        let changes = self.lookup_changes.drain(..).collect::<Vec<_>>();
-        let bytes = changes.iter().fold(0usize, |total, change| {
-            total.saturating_add(Self::lookup_interest_bytes(&change.address))
-        });
-        let _ = self.charge(bytes, 0);
-        changes
+    pub(in crate::control) fn take_lookup_changes(
+        &mut self,
+    ) -> impl Iterator<Item = (u64, Option<crate::control::topology::NamedTrack>)> + '_ {
+        let changes = std::mem::take(&mut self.lookup_changes);
+        self.retained_bytes = self
+            .retained_bytes
+            .saturating_sub(changes.len().saturating_mul(size_of::<u64>()));
+        changes.into_iter().map(|reference| {
+            let name = self.active_receiver(reference).and_then(|(track, kind)| {
+                Some(crate::control::topology::NamedTrack {
+                    room: crate::entity::RoomId::new(&track.room_id).ok()?,
+                    participant: crate::entity::ParticipantId::new(&track.participant_id).ok()?,
+                    kind,
+                    track: crate::entity::TrackId::new(&track.track_id).ok()?,
+                })
+            });
+            (reference, name)
+        })
     }
 
     fn project_selector(&mut self, reference: u64, revision: u64) -> Result<(), OutputError> {
@@ -1384,7 +1346,6 @@ impl NativeSession {
         self.put(key, value)?;
         self.release_receiver_source(work.reference)?;
         self.release_label(work.reference);
-        self.sync_lookup_interest(work.reference)?;
         self.collect(&Key::Owned(work.reference))?;
         Ok(true)
     }
@@ -1583,7 +1544,6 @@ impl NativeSession {
         let key = Key::Owned(reference);
         self.put(key.clone(), value)?;
         self.release_label(reference);
-        self.sync_lookup_interest(reference)?;
         self.collect(&key)
     }
 
@@ -1647,6 +1607,11 @@ impl NativeSession {
 
 const ROW_BYTES: usize =
     std::mem::size_of::<Row>() + 2 * std::mem::size_of::<Key>() + std::mem::size_of::<u64>();
+
+fn active_execution(value: &wire::ConfirmedState) -> bool {
+    matches!(&value.value, Some(wire::confirmed_state::Value::Owned(live))
+        if matches!(live.execution(), wire::ExecutionStatus::Installed | wire::ExecutionStatus::WaitingForSource))
+}
 
 fn confirmed(value: wire::confirmed_state::Value) -> wire::ConfirmedState {
     wire::ConfirmedState {

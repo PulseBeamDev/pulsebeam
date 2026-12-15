@@ -1,6 +1,6 @@
 use super::{NativeSession, wire};
 use crate::{
-    entity::{ConnectionId, ProjectId, PublicationId, TrackKind},
+    entity::{ConnectionId, ProjectId, PublicationId},
     log::subscription_event,
 };
 
@@ -16,35 +16,16 @@ enum Phase {
     Waiting(&'static str),
 }
 
-fn subscription(
-    value: &wire::ConfirmedState,
-    binding: Option<&super::Owned>,
-) -> Option<(TrackKind, Phase)> {
-    use wire::confirmed_state::Value;
-    let (kind, phase) = match value.value.as_ref()? {
-        Value::Owned(live) => {
-            let wire::resource_spec::Declaration::Subscription(spec) =
-                binding?.declaration.declaration.as_ref()?
-            else {
-                return None;
-            };
-            let phase = match live.execution() {
-                wire::ExecutionStatus::Installed => Phase::Bound(spec.publication_id.parse().ok()?),
-                wire::ExecutionStatus::WaitingForSource => Phase::Waiting("source_unavailable"),
-                wire::ExecutionStatus::Disabled => Phase::Waiting("disabled"),
-                _ => return None,
-            };
-            (spec.kind(), phase)
-        }
-        _ => return None,
+fn phase(value: &wire::ConfirmedState, spec: &wire::SubscriptionSpec) -> Option<Phase> {
+    let wire::confirmed_state::Value::Owned(live) = value.value.as_ref()? else {
+        return None;
     };
-    let kind = match kind {
-        wire::TrackKind::Audio => TrackKind::Audio,
-        wire::TrackKind::Video => TrackKind::Video,
-        wire::TrackKind::Data => TrackKind::Data,
-        _ => return None,
-    };
-    Some((kind, phase))
+    match live.execution() {
+        wire::ExecutionStatus::Installed => Some(Phase::Bound(spec.publication_id.parse().ok()?)),
+        wire::ExecutionStatus::WaitingForSource => Some(Phase::Waiting("source_unavailable")),
+        wire::ExecutionStatus::Disabled => Some(Phase::Waiting("disabled")),
+        _ => None,
+    }
 }
 
 pub(super) fn subscription_changed(
@@ -53,13 +34,19 @@ pub(super) fn subscription_changed(
     row: &super::Row,
     next: &wire::ConfirmedState,
 ) {
-    let previous = subscription(&row.value, row.owned.as_ref());
-    let current = subscription(next, row.owned.as_ref());
+    let Some(spec) = row.subscription() else {
+        return;
+    };
+    let Some(kind) = super::super::track_kind(spec.kind) else {
+        return;
+    };
+    let previous = phase(&row.value, spec);
+    let current = phase(next, spec);
     if current == previous {
         return;
     }
-    let Some((kind, phase)) = current else {
-        if let (Some((kind, _)), Some(wire::confirmed_state::Value::Absent(absent))) =
+    let Some(phase) = current else {
+        if let (Some(_), Some(wire::confirmed_state::Value::Absent(absent))) =
             (previous, &next.value)
         {
             let reason = match absent.reason() {
@@ -84,7 +71,7 @@ pub(super) fn subscription_changed(
     }
     match phase {
         Phase::Bound(publication) => {
-            let event = if matches!(previous, Some((_, Phase::Bound(_)))) {
+            let event = if matches!(previous, Some(Phase::Bound(_))) {
                 "subscription_replaced"
             } else {
                 "subscription_bound"

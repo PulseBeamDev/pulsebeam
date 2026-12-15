@@ -1708,11 +1708,34 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
     assert!(session.wants_media(1));
     assert!(session.receives_publication(1, &track.publication_id));
     assert!(
-        matches!(session.take_lookup_changes().as_slice(),[change] if change.active && change.reference==1)
+        matches!(session.take_lookup_changes().collect::<Vec<_>>().as_slice(),[(1,Some(name))] if name.track.as_str()=="literal" && name.room.as_str()=="room" && name.participant.as_str()=="owner" && name.kind==crate::entity::TrackKind::Data)
     );
     let mut disabled = spec;
     disabled.settings.as_mut().unwrap().enabled = Some(false);
     assert!(resolve(&mut session, 1, 2, disabled.clone(), 100).is_none());
+    let work = session.take_preparation().unwrap().unwrap();
+    assert!(
+        session
+            .complete(work, Err(failure(wire::FailureCode::Incompatible)), 100)
+            .unwrap()
+    );
+    assert!(session.receives_publication(1, &track.publication_id));
+    session
+        .observe_receiver_execution(
+            1,
+            &crate::participant::policy::ReceiverExecution {
+                ready: false,
+                ..execution
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(&session.rows[&Key::Owned(1)].value.value,Some(wire::confirmed_state::Value::Owned(live)) if live.execution()==wire::ExecutionStatus::WaitingForSource)
+    );
+    assert!(session.wants_media(1));
+    session.observe_receiver_execution(1, &execution).unwrap();
+    assert!(session.take_lookup_changes().next().is_none());
+    assert!(resolve(&mut session, 1, 3, disabled.clone(), 100).is_none());
     let work = session.take_preparation().unwrap().unwrap();
     let before_policy = session.retained_bytes;
     let before_policy_sequence = session.rows[&Key::Owned(1)]
@@ -1804,10 +1827,8 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
     assert_eq!(session.control_result(1, 100), Some(paused));
     assert!(!session.wants_media(1));
     assert!(!session.receives_publication(1, &source_id.as_str()));
-    assert!(
-        matches!(session.take_lookup_changes().as_slice(),[change] if !change.active && change.reference==1)
-    );
-    assert!(resolve(&mut session, 1, 3, disabled.clone(), 100).is_none());
+    assert!(session.take_lookup_changes().eq([(1, None)]));
+    assert!(resolve(&mut session, 1, 4, disabled.clone(), 100).is_none());
     let work = session.take_preparation().unwrap().unwrap();
     assert!(matches!(
         session
@@ -1816,13 +1837,13 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
         ExecutionDisposition::Rejected
     ));
     let row = &session.rows[&Key::Owned(1)];
-    assert_eq!(row.value.evaluated_revision, 3);
+    assert_eq!(row.value.evaluated_revision, 4);
     assert_eq!(
         row.value.rejection.as_ref().unwrap().code,
         wire::FailureCode::ResourceGone as i32
     );
     assert!(row.owned.as_ref().unwrap().active.is_none());
-    assert!(resolve(&mut session, 1, 4, disabled, 100).is_none());
+    assert!(resolve(&mut session, 1, 5, disabled, 100).is_none());
     let work = session.take_preparation().unwrap().unwrap();
     let before_rejection_sequence = session.rows[&Key::Owned(1)]
         .owned
@@ -1839,7 +1860,7 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
             .is_none()
     );
     let value = &session.rows[&Key::Owned(1)].value;
-    assert_eq!(value.evaluated_revision, 4);
+    assert_eq!(value.evaluated_revision, 5);
     assert_eq!(
         session.rows[&Key::Owned(1)]
             .owned
@@ -1861,7 +1882,7 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
             .is_none()
     );
     assert!(session.take_preparation().unwrap().is_none());
-    cutoff(&mut session, 1, 5);
+    cutoff(&mut session, 1, 6);
     session.cutoff_complete(1).unwrap();
     session.reserve_execution(1, 0).unwrap();
     assert!(!session.rows.contains_key(&Key::Owned(1)));

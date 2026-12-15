@@ -208,20 +208,6 @@ impl SourceLookupIndex {
         deadline
     }
 
-    fn change(
-        &mut self,
-        connection: ConnectionId,
-        source_room: ProjectRoomKey,
-        change: crate::control::native::LookupInterestChange,
-    ) {
-        let next = change
-            .active
-            .then(|| SourceLookupKey::from_address(source_room, &change.address))
-            .flatten()
-            .map(InterestKey::Exact);
-        self.set_owner((connection, change.reference), next);
-    }
-
     fn set_owner(&mut self, owner: (ConnectionId, u64), next: Option<InterestKey>) {
         let id = (owner.0, InterestOwner::Resource(owner.1));
         if self.by_owner.get(&id).copied() == next {
@@ -827,11 +813,20 @@ impl ControllerActor {
                 )
             }) {
             Ok(()) => {
-                for change in native.model.take_lookup_changes() {
-                    if let Some(source_room) = self.source_room(connection, &change.address.room) {
-                        self.source_lookup_index
-                            .change(connection, source_room, change);
-                    }
+                for (reference, name) in native.model.take_lookup_changes() {
+                    let next = name.map(|name| {
+                        InterestKey::Exact(SourceLookupKey {
+                            room: ProjectRoomKey {
+                                project,
+                                room: name.room,
+                            },
+                            participant: name.participant,
+                            kind: name.kind,
+                            track_id: name.track,
+                        })
+                    });
+                    self.source_lookup_index
+                        .set_owner((connection, reference), next);
                 }
                 self.source_lookup_index.sync_selectors(
                     connection,
@@ -1113,12 +1108,6 @@ mod source_lookup_index_tests {
             kind: pulsebeam_proto::state::TrackKind::Data as i32,
             track_id: String::from("topic"),
         };
-        let change = |reference, active| crate::control::native::LookupInterestChange {
-            reference,
-            address: address.clone(),
-            active,
-        };
-
         let room = ProjectRoomKey {
             project: crate::entity::ProjectId::new(),
             room: crate::entity::RoomId::new(&address.room).unwrap(),
@@ -1135,12 +1124,12 @@ mod source_lookup_index_tests {
         assert!(index.by_source.is_empty());
         assert!(index.read_owner(first, key, 2, now).is_none());
         assert!(index.read_owner(first, key, 1, expires).is_none());
-        index.change(first, room, change(1, true));
+        index.set_owner((first, 1), Some(InterestKey::Exact(key)));
         index.refresh_reads(first, 1, expires, vec![key]);
         assert_ne!(index.read_owner(first, key, 1, expires).unwrap(), read);
         assert_eq!(index.by_owner.len(), 2);
         assert_eq!(index.refresh_reads(first, 2, expires, vec![]), None);
-        index.change(second, room, change(2, true));
+        index.set_owner((second, 2), Some(InterestKey::Exact(key)));
         index.source_changed(SourceLookupKey {
             room: other_project_room,
             ..key
@@ -1164,7 +1153,7 @@ mod source_lookup_index_tests {
         assert_eq!(selector.kind.literal(), Some(key.kind));
         assert_eq!(selector.track.literal(), Some(key.track_id));
 
-        index.change(first, room, change(1, false));
+        index.set_owner((first, 1), None);
         assert_eq!(index.by_source.values().next().unwrap().len(), 1);
         index.remove_connection(second);
         assert!(index.by_source.is_empty());
