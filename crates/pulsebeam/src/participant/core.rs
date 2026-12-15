@@ -609,8 +609,25 @@ impl Connection {
         true
     }
 
-    pub(crate) fn retire_tcp_flow(&mut self, route: crate::ice_tcp::FlowRoute) {
-        self.transport.retire_tcp_flow(route);
+    pub(crate) fn adopt_tcp(
+        &mut self,
+        adoption: crate::ice_tcp::Adoption,
+        port: &super::transport::Ingress,
+    ) {
+        let crate::ice_tcp::Adoption {
+            flow,
+            first_stun,
+            reply,
+        } = adoption;
+        let route = flow.route;
+        if first_stun.route != route || reply.is_closed() || !self.bind_tcp_flow(flow) {
+            return;
+        }
+        if !port.offer(pulsebeam_runtime::rt::EndpointInput::Tcp(first_stun))
+            || reply.send(port.clone()).is_err()
+        {
+            self.transport.retire_tcp_flow(route);
+        }
     }
 
     #[cfg(test)]
@@ -750,6 +767,7 @@ impl Connection {
     }
 
     fn poll_slow(&mut self, now: Instant, events: &mut impl ParticipantSink) {
+        self.transport.reap_closed_tcp();
         // Measure before allocating: the monitors produce this tick's numbers,
         // and running the allocator first would decide against last tick's.
         self.upstream.poll_slow(now);

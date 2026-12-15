@@ -148,54 +148,13 @@ impl ShardCore {
         self.execution.deliver_udp(frame);
     }
 
-    pub(crate) fn on_tcp_ingress(&mut self, event: crate::ice_tcp::TcpIngress) {
-        use crate::ice_tcp::TcpIngress;
-        let route = match &event {
-            TcpIngress::Adopt { flow, .. } => flow.route,
-            TcpIngress::Frame(packet) => packet.route,
-            TcpIngress::Closed { route } => *route,
-        };
-        if route.address.shard() != self.execution.shard_id {
-            return;
-        }
-        let Some((key, port)) = self.execution.socket.delivery(route.address) else {
-            return;
-        };
-        let (accepted, reply) = match event {
-            TcpIngress::Adopt {
-                flow,
-                first_stun,
-                reply,
-            } => {
-                let port = port.clone();
-                if first_stun.route != route || !self.execution.bind_tcp_flow(key, *flow) {
-                    let _ = reply.send(false);
-                    return;
-                }
-                (
-                    port.offer(pulsebeam_runtime::rt::EndpointInput::Tcp(first_stun)),
-                    Some(reply),
-                )
-            }
-            TcpIngress::Frame(packet) => (
-                port.offer(pulsebeam_runtime::rt::EndpointInput::Tcp(packet)),
-                None,
-            ),
-            TcpIngress::Closed { .. } => {
-                if let Some(participant) = self.execution.registry.resolve_mut(key) {
-                    participant.retire_tcp_flow(route);
-                }
-                return;
-            }
-        };
-        if !accepted {
-            if let Some(participant) = self.execution.registry.resolve_mut(key) {
-                participant.retire_tcp_flow(route);
-            }
-            metrics::counter!("participant_tcp_ingress_close", "reason" => "full").increment(1);
-        }
-        if let Some(reply) = reply {
-            let _ = reply.send(accepted);
+    pub(crate) fn adopt_tcp(&mut self, adoption: crate::ice_tcp::Adoption) {
+        let route = adoption.flow.route;
+        if route.address.shard() == self.execution.shard_id
+            && let Some((key, port)) = self.execution.socket.delivery(route.address)
+            && let Some(owner) = self.execution.registry.resolve_mut(key)
+        {
+            owner.adopt_tcp(adoption, port);
         }
     }
 
@@ -270,6 +229,7 @@ impl ShardExecution {
         }
     }
 
+    #[cfg(test)]
     fn bind_tcp_flow(&mut self, key: ParticipantHandle, flow: crate::ice_tcp::TcpFlow) -> bool {
         self.registry
             .resolve_mut(key)

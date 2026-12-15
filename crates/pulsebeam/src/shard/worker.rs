@@ -637,7 +637,7 @@ impl ShardWorker {
                 let Ok(event) = inbox.receiver.try_recv() else {
                     break;
                 };
-                self.core.on_tcp_ingress(event);
+                self.core.adopt_tcp(event);
             }
         }
         Ok(())

@@ -165,10 +165,15 @@ impl RtcDriver {
         )
     }
 
+    pub(super) fn reap_closed_tcp(&mut self) {
+        self.tcp_flows.retain(|_, flow| flow.is_open());
+    }
+
     pub(crate) fn bind_tcp_flow(&mut self, flow: TcpFlow) -> bool {
         if !flow.is_open() {
             return false;
         }
+        self.reap_closed_tcp();
         let next = flow.route;
         let entry = self.tcp_flows.entry((next.local, next.remote));
         let current = match &entry {

@@ -204,22 +204,18 @@ metrics listeners are independent. Default configuration retains passive TCP;
 `IceTcpLimits`. External candidate addresses must be reachable at their
 advertised TCP ports. Direct ICE-TCP is not HTTPS, TURN or TLS multiplexing.
 
-TCP admission caps pending, active, per-IP and total connection tasks. The total
-task cap also bounds delayed terminal notices. Each enabled shard has a separate
-TCP inbox drained after UDP and normal shard work, with at most eight items and
-65,535 payload bytes per tick. A frame quota follows input through deferred RTC
-processing, so removing an inbox item cannot escape its byte limit. Initial
-limits use a 1,500-byte frame cap and 32-frame ingress/outbound queues. Configure
-a larger frame cap explicitly for endpoints that require it. These are finite
-defaults, not deployment capacity guarantees; configure them to fit the
-node's resource budget.
+TCP admission caps pending, active, per-IP and total connection tasks. The
+listener uses the first STUN ufrag only as a routing hint. The socket owner
+checks the route epoch and the endpoint admits the first frame before returning
+its input port. Subsequent frames go straight to that port. RTC authenticates
+the traffic. A replacement endpoint never inherits an old flow's port or writes.
 
-TCP frames do not pass through the controller. First-STUN ufrags are
-untrusted routing hints; the destination shard checks the current route epoch
-and RTC performs authentication. Adoption precedes subsequent input, and flow
-incarnations fence delayed frames, replies and close events. Full ingress or
-egress closes that flow instead of dropping middle frames or blocking a shard.
-Sockets and admission release before bounded terminal-notice waits.
+The default frame cap is 1,500 bytes. Each ingress lane has 32 frame permits
+shared across flows, and each endpoint reserves up to eight TCP inputs. A
+permit stays with a frame through deferred RTC input. Each flow has a separate
+32-frame outbound queue. Full ingress or egress closes that flow rather than
+dropping middle frames. Socket release signals the writer drain directly, even
+when all input slots are occupied.
 
 Observe `ice_tcp_pending`, `ice_tcp_active`, `ice_tcp_rejected`,
 `ice_tcp_ingress_close`, `ice_tcp_egress_close`,

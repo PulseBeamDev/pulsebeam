@@ -27,6 +27,12 @@ fn host() -> IpAddr {
     pulsebeam_runtime::testing::test_host_ip("192.168.250.101")
 }
 
+fn accept(reply: oneshot::Sender<Ingress>) -> crate::participant::transport::Inbox {
+    let (ingress, inbox) = crate::participant::transport::ingress(std::task::Waker::noop().clone());
+    assert!(reply.send(ingress).is_ok());
+    inbox
+}
+
 async fn start(limits: Limits) -> (Service, SocketAddr, Inbox) {
     let (sender, inbox) = inbox(limits.inbox_capacity, limits.max_frame_bytes).unwrap();
     let (service, bound) = Service::start(
@@ -63,14 +69,11 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
         write.send(&[]).await.unwrap();
         write.send(&binding).await.unwrap();
         write.send(b"next").await.unwrap();
-        let Some(TcpIngress::Adopt {
-            flow,
+        let Adoption {
+            mut flow,
             first_stun,
             reply,
-        }) = inbox.receiver.recv().await
-        else {
-            panic!("missing adoption");
-        };
+        } = inbox.receiver.recv().await.unwrap();
         assert_eq!(first_stun.packet, binding);
         assert_eq!(first_stun.route.address, address(1));
         let route = flow.route;
@@ -80,8 +83,12 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
                 .await
                 .is_err()
         );
-        reply.send(true).unwrap();
-        let Some(TcpIngress::Frame(packet)) = inbox.receiver.recv().await else {
+        let mut wakes = pulsebeam_runtime::rt::EndpointWakes::new(std::num::NonZeroUsize::MIN);
+        let (port, mut frames) =
+            crate::participant::transport::ingress(wakes.register(route.id).unwrap());
+        assert!(reply.send(port).is_ok());
+        assert_eq!(wakes.next().await, Some(route.id));
+        let Some(EndpointInput::Tcp(packet)) = frames.pop() else {
             panic!("missing following frame");
         };
         assert_eq!(packet.route, route);
@@ -92,10 +99,9 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
         assert!(flow.is_open());
         assert!(flow.try_send(b"reply".to_vec()));
         assert_eq!(&read.recv().await.unwrap().unwrap()[..], b"reply");
+        let drained = flow.take_drain().unwrap();
         drop(flow);
-        assert!(
-            matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed }) if closed == route)
-        );
+        drained.await.unwrap();
 
         use pulsebeam_runtime::io::{AsyncReadExt, AsyncWriteExt};
         let mut client = TcpStream::connect(bound).await.unwrap();
@@ -104,28 +110,23 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
             .await
             .unwrap();
         client.write_all(&binding).await.unwrap();
-        let Some(TcpIngress::Adopt {
-            flow,
+        let Adoption {
+            mut flow,
             first_stun,
             reply,
-        }) = inbox.receiver.recv().await
-        else {
-            panic!("missing replacement adoption");
-        };
+        } = inbox.receiver.recv().await.unwrap();
         assert_eq!(first_stun.packet, binding);
         drop(first_stun);
         assert_eq!(flow.route.address, route.address);
         assert_ne!(flow.route.id, route.id);
-        reply.send(true).unwrap();
+        let _frames = accept(reply);
         assert!(flow.try_send(b"fresh".to_vec()));
         let mut wire = [0; 7];
         client.read_exact(&mut wire).await.unwrap();
         assert_eq!(&wire, b"\0\x05fresh");
-        let replacement = flow.route;
+        let drained = flow.take_drain().unwrap();
         drop(flow);
-        assert!(
-            matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed }) if closed == replacement)
-        );
+        drained.await.unwrap();
         assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
         service.finish().await.unwrap();
     });
@@ -427,19 +428,10 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
         let remote = SocketAddr::new(host(), 5000);
         let (flow, _outgoing) = fixture(address(1), local, remote, 1);
         let route = flow.route;
-        let (sender, mut inbox) = inbox(1, 128).unwrap();
+        let (sender, _inbox) = inbox(1, 128).unwrap();
         let packet = sender
             .packet(route, b"pending", ReceiveTime::now())
             .unwrap();
-        assert!(sender.channel.try_send(TcpIngress::Frame(packet)).is_ok());
-        let Some(TcpIngress::Frame(packet)) = inbox.receiver.recv().await else {
-            panic!("missing packet");
-        };
-        assert!(
-            sender
-                .packet(route, b"overflow", ReceiveTime::now())
-                .is_err()
-        );
         let (accepted, _, _) = crate::control::application_only_test_connection_and_binding();
         let (mut transport, ingress) = crate::participant::transport::RtcDriver::new(
             std::task::Waker::noop().clone(),
@@ -450,7 +442,7 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
         );
         assert!(transport.bind_tcp_flow(flow));
         assert!(ingress.offer(pulsebeam_runtime::rt::EndpointInput::Tcp(packet)));
-        // Removing an inbox item does not free its frame quota before RTC consumes it.
+        // Admission does not free the frame quota before RTC consumes it.
         assert!(
             sender
                 .packet(route, b"overflow", ReceiveTime::now())
@@ -476,7 +468,7 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
 }
 
 #[test]
-fn full_inbox_releases_socket_before_fifo_close_and_shutdown_cancels_notice_wait() {
+fn full_endpoint_releases_socket_without_waiting_for_the_frame_consumer() {
     pulsebeam_runtime::testing::run_local(host(), async {
         for shutdown_while_full in [false, true] {
             let limits = Limits {
@@ -488,36 +480,32 @@ fn full_inbox_releases_socket_before_fifo_close_and_shutdown_cancels_notice_wait
             let client = TcpStream::connect(bound).await.unwrap();
             let (mut read, mut write) = pulsebeam_runtime::net::tcp::split(client, 128).unwrap();
             write.send(&stun(address(1))).await.unwrap();
-            let Some(TcpIngress::Adopt {
-                flow,
+            let Adoption {
+                mut flow,
                 first_stun,
                 reply,
-            }) = inbox.receiver.recv().await
-            else {
-                panic!("missing adoption");
-            };
+            } = inbox.receiver.recv().await.unwrap();
             let route = flow.route;
             drop(first_stun);
-            reply.send(true).unwrap();
+            let mut frames = accept(reply);
             for packet in [b"one".as_slice(), b"two", b"overflow"] {
                 write.send(packet).await.unwrap();
             }
-            // No consumer space is available for Closed yet, but the socket is already retired.
+            // The two frame permits are still held by the endpoint.
             assert!(matches!(read.recv().await, Ok(None) | Err(_)));
+            flow.take_drain().unwrap().await.unwrap();
             assert!(!flow.is_open());
             if shutdown_while_full {
                 service.finish().await.unwrap();
             } else {
                 for expected in [b"one".as_slice(), b"two"] {
-                    let Some(TcpIngress::Frame(packet)) = inbox.receiver.recv().await else {
+                    let Some(EndpointInput::Tcp(packet)) = frames.pop() else {
                         panic!("missing accepted frame");
                     };
                     assert_eq!(packet.route, route);
                     assert_eq!(packet.packet, expected);
                 }
-                assert!(
-                    matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed }) if closed == route)
-                );
+                assert!(frames.pop().is_none());
                 service.finish().await.unwrap();
             }
         }
@@ -542,16 +530,13 @@ fn admission_caps_and_first_stun_deadline_release_capacity() {
                 pulsebeam_runtime::net::tcp::split(client, 128).unwrap();
             let flow = if active_cap == 1 {
                 first_write.send(&stun(address(1))).await.unwrap();
-                let Some(TcpIngress::Adopt {
+                let Adoption {
                     flow,
                     first_stun,
                     reply,
-                }) = inbox.receiver.recv().await
-                else {
-                    panic!("missing adoption");
-                };
+                } = inbox.receiver.recv().await.unwrap();
                 drop(first_stun);
-                reply.send(true).unwrap();
+                let _frames = accept(reply);
                 Some(flow)
             } else {
                 // Keep one connection pending, without a complete first STUN.
@@ -563,29 +548,24 @@ fn admission_caps_and_first_stun_deadline_release_capacity() {
                 pulsebeam_runtime::net::tcp::split(second, 128).unwrap();
             let _ = second_write.send(&stun(address(1))).await;
             assert!(matches!(second_read.recv().await, Ok(None) | Err(_)));
-            if active_cap == 1 {
-                let route = flow.as_ref().unwrap().route;
+            if let Some(mut flow) = flow {
+                let drained = flow.take_drain().unwrap();
                 drop(flow);
-                assert!(
-                    matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed }) if closed == route)
-                );
+                drained.await.unwrap();
             } else {
                 assert!(matches!(first_read.recv().await, Ok(None) | Err(_)));
             }
             let third = TcpStream::connect(bound).await.unwrap();
             let (_, mut third_write) = pulsebeam_runtime::net::tcp::split(third, 128).unwrap();
             third_write.send(&stun(address(2))).await.unwrap();
-            let Some(TcpIngress::Adopt {
+            let Adoption {
                 first_stun,
                 reply,
                 flow,
-            }) = inbox.receiver.recv().await
-            else {
-                panic!("capacity was not released");
-            };
+            } = inbox.receiver.recv().await.unwrap();
             assert_eq!(flow.route.address, address(2));
             drop(first_stun);
-            reply.send(true).unwrap();
+            let _frames = accept(reply);
             drop(flow);
             service.finish().await.unwrap();
         }
@@ -669,22 +649,29 @@ fn stalled_partial_reader_and_writer_close_with_virtual_time() {
             let (service, bound, mut inbox) = start(limits).await;
             let mut client = TcpStream::connect(bound).await.unwrap();
             let binding = stun(address(1));
-            client.write_all(&u16::try_from(binding.len()).unwrap().to_be_bytes()).await.unwrap();
+            client
+                .write_all(&u16::try_from(binding.len()).unwrap().to_be_bytes())
+                .await
+                .unwrap();
             client.write_all(&binding).await.unwrap();
-            let Some(TcpIngress::Adopt { flow, first_stun, reply }) = inbox.receiver.recv().await else { panic!("missing adoption"); };
-            let route = flow.route;
+            let Adoption {
+                mut flow,
+                first_stun,
+                reply,
+            } = inbox.receiver.recv().await.unwrap();
             drop(first_stun);
-            reply.send(true).unwrap();
+            let _frames = accept(reply);
             if stalled_writer {
                 assert!(flow.try_send(vec![1; usize::from(u16::MAX)]));
             } else {
                 client.write_all(&[0]).await.unwrap();
             }
-            assert!(matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed }) if closed == route));
+            flow.take_drain().unwrap().await.unwrap();
             assert!(!flow.is_open());
             service.finish().await.unwrap();
         }
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     sim.run().unwrap();
 }
