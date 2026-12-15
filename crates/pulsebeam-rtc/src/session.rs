@@ -399,28 +399,11 @@ pub struct ConnectionLimits {
 }
 
 impl ConnectionLimits {
-    /// Legacy compatibility value, no longer a source-admission policy.
-    pub const DEFAULT_MAX_UNSIGNALED_ENCODINGS: u16 = 32;
-    /// Legacy compatibility value, no longer a source-admission policy.
-    pub const HARD_MAX_UNSIGNALED_ENCODINGS: u16 = 1024;
-    /// Legacy compatibility value, no longer an RTC channel-admission policy.
-    pub const DEFAULT_MAX_DATA_CHANNELS: u16 = 256;
-    /// Legacy compatibility value matching the native u16 stream-count width,
-    /// not a separate local channel-admission policy.
-    pub const HARD_MAX_DATA_CHANNELS: u16 = u16::MAX;
     pub const DEFAULT_MAX_INBOUND_DATA_MESSAGE_BYTES: usize = 1024 * 1024;
-    /// Legacy compatibility value, no longer a configuration-validation ceiling.
-    pub const HARD_MAX_INBOUND_DATA_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
     pub const DEFAULT_MAX_BUFFERED_DATA_BYTES: usize = 8 * 1024 * 1024;
-    /// Legacy compatibility value, no longer a configuration-validation ceiling.
-    pub const HARD_MAX_BUFFERED_DATA_BYTES: usize = 64 * 1024 * 1024;
     pub const DEFAULT_MAX_DATA_RUNTIME_BYTES: usize = 64 * 1024 * 1024;
     pub const DEFAULT_MAX_QUEUED_MEDIA_BYTES: usize = 8 * 1024 * 1024;
-    /// Legacy compatibility value, no longer a configuration-validation ceiling.
-    pub const HARD_MAX_QUEUED_MEDIA_BYTES: usize = 64 * 1024 * 1024;
     pub const DEFAULT_MAX_RETRANSMISSION_BYTES: usize = 16 * 1024 * 1024;
-    /// Legacy compatibility value, no longer a configuration-validation ceiling.
-    pub const HARD_MAX_RETRANSMISSION_BYTES: usize = 128 * 1024 * 1024;
     pub const DEFAULT_MAX_RECEIVE_RUNTIME_BYTES: usize = 64 * 1024 * 1024;
     pub const DEFAULT_MAX_SEND_RUNTIME_BYTES: usize = 64 * 1024 * 1024;
     pub const DEFAULT_MAX_SENT_HISTORY_BYTES: usize = 8 * 1024 * 1024;

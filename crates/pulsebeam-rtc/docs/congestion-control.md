@@ -82,13 +82,13 @@ not erase the nominal target. The caller still owns allocation and frame QoS.
 Desired rate and public estimate use RTP media-payload bits/s. Payload excludes
 headers/extensions, RTX OSN, padding, SRTP, RTCP, SCTP, DTLS, ICE, RFC 4571 framing
 and outer network headers. Native flight, send-window and pacing accounting use
-emitted RTP transport bytes. At the public boundary, a transport unit is exactly
-`Transmit.payload.len()`, including TCP framing when present, not unobservable
-IP, UDP/TCP, tunnel or link overhead. Admission estimates protection/framing
-conservatively until the actual committed size is known.
+emitted RTP transport bytes. The socket adapter adds RFC 4571 framing outside
+`Transmit.payload`. Budget for that prefix on TCP. Exclude IP, UDP/TCP, tunnel
+and link overhead.
 
-Returning `Transmit` commits identity, departure time, transport bytes,
-classification, pacing service and counters. Prepared work is not departure.
+Returning `Transmit` commits the send. With `poll_for_handoff`, protected media
+instead commits on accepted writer completion for the current path. Prepared
+work is not departure.
 Local socket loss cannot undo a returned commit. Every credited byte must refer
 to committed output. Caller-supplied primary sequence indices can contain gaps,
 wrap and valid late holes, but cannot reuse an accepted index under one sender

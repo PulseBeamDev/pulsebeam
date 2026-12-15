@@ -2712,10 +2712,10 @@ mod tests {
         )
         .expect("reuse released stream");
         assert!(left.channels.contains_key(&stream));
-        let live = usize::from(ConnectionLimits::DEFAULT_MAX_DATA_CHANNELS) + 1;
+        let live = MAX_WORK_PER_CALL + 1;
         for _ in 1..live {
             left.open(at(now, start), config(DataReliability::Reliable, true))
-                .expect("funded local admission beyond the former default count");
+                .expect("funded channels can span multiple turns");
         }
         drive(
             &mut left,
@@ -3492,8 +3492,7 @@ mod tests {
                 DataMessage::Binary(Bytes::new()),
             )
             .expect("healthy stream still sends after offending queue reset");
-        let records =
-            usize::from(ConnectionLimits::DEFAULT_MAX_DATA_CHANNELS) * 2 + MAX_WORK_PER_CALL + 1;
+        let records = MAX_WORK_PER_CALL * 3 + 1;
         right.max_runtime_bytes = right.test_runtime_bytes() + records * EVENT_BYTES;
         right
             .prepare_events(0, records)
@@ -3505,7 +3504,7 @@ mod tests {
         assert_eq!(
             right.events.len(),
             records,
-            "funded event storage exceeds the former derived count ceiling"
+            "funded events can outlive one processing turn"
         );
         assert!(right.channels[&StreamId(6)].state == ChannelState::Open);
         right.test_runtime_bytes();

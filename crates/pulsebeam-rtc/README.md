@@ -75,6 +75,9 @@ Then use the connection directly:
 * `poll(now)` services protocol work and due timers, returning an event,
   committed transmit, next wakeup, or terminal close. Honor an immediate wakeup
   as runnable work. A caller can yield after a bounded output batch.
+* Use `poll_for_handoff` instead when a separate writer can refuse media.
+  Check the path and your grant before submission. Resolve each `Handoff`
+  once with the actual writer result before polling again.
 * `write_rtp(now, mid, packet)` writes to a negotiated outbound media section.
   `RtpWrite` supplies the extended primary sequence, timestamp, its associated
   monotonic `wallclock`, marker, payload, and negotiated media extension values.
@@ -95,13 +98,10 @@ storage. The peer can negotiate fewer streams; capacity is the minimum of the
 negotiated incoming and outgoing counts. Explicit and automatically selected IDs
 must be below that count, including the highest valid ID `u16::MAX - 1` when both
 counts are maximal. DCEP allocation still respects its directional parity.
-Channel admission uses funded storage, not a separate live-row quota. This
-breaking pre-v1 API removes `ConnectionLimits::max_data_channels`; configure
-`max_data_runtime_bytes` for the retained channel/config/reset/event/lifecycle
-payloads described below. Peer negotiation, SID bounds and reset barriers still
-apply, independently of available credit. The public `DEFAULT_MAX_DATA_CHANNELS`
-(256) and `HARD_MAX_DATA_CHANNELS` (`u16::MAX`) constants remain only as legacy
-compatibility values, not configured or enforced admission ceilings.
+Channel admission uses funded storage, not a separate channel count. Configure
+`max_data_runtime_bytes` for channel configuration, resets, queued events and
+lifecycle records. Stream negotiation, SID bounds and reset barriers apply
+independently of available credit.
 
 `open_data_channel` can reserve a negotiated channel with an explicit ID before
 SCTP connects. Channel/configuration storage, reset state and future notices are
@@ -165,8 +165,7 @@ Empty text/binary messages consume one SCTP wire byte but zero caller-payload
 bytes. See [RFC 8841 section 6.1](https://www.rfc-editor.org/rfc/rfc8841.html#section-6.1),
 [section 10.3](https://www.rfc-editor.org/rfc/rfc8841.html#section-10.3), and
 [RFC 8831 section 6.6](https://www.rfc-editor.org/rfc/rfc8831.html#section-6.6).
-The former combined 64 KiB DCEP codec ceiling is removed. Each label and protocol
-still must fit 65,535 UTF-8 bytes, not characters. Large OPENs need sufficient peer
+Each DCEP label and protocol must fit 65,535 UTF-8 bytes, not characters. Large OPENs need sufficient peer
 message capacity and funded local configuration/event/reset storage; the format
 bound overrides neither. In particular, an omitted peer attribute still prevents
 OPENs above 64 KiB. Negotiated channels send no OPEN but retain the per-field
@@ -399,14 +398,8 @@ owners. Backend staging preflights fact, index, source-state, guard and notifica
 storage before committing; a failed stage preserves the accepted set and unused
 identities. Wire, codec, extension and capability constraints still apply.
 
-`RtpConfigurationLimits::max_active_encodings` has been removed in this pre-v1
-API change. Remove that field from struct initializers and configure the byte
-allowances above instead. `ConnectionLimits::max_unsignaled_encodings` has also
-been removed. Bootstrap discovery uses receive-runtime, event, replay and
-queued-media allowances instead of a source-count quota; strict typed source
-matching is unchanged. Remove that field from initializers as well. The legacy
-`DEFAULT_MAX_UNSIGNALED_ENCODINGS` and `HARD_MAX_UNSIGNALED_ENCODINGS` constants
-remain compatibility values, not admission limits.
+Bootstrap discovery uses receive-runtime, event, replay and queued-media
+allowances rather than a source count. Typed bindings require an exact match.
 
 Inbound replay state has separate `ConnectionLimits::max_rtp_replay_state_bytes`
 and `max_rtcp_replay_state_bytes` allowances, each 1 MiB by default. These account
@@ -417,16 +410,11 @@ checks the resulting byte allowance before committing; rejection preserves the
 accepted configuration. New incoming replay state that exceeds its allowance is
 dropped without closing the transport or blocking existing admitted traffic.
 Terminal RTP retirement installs a permanent SSRC fence before releasing its
-window; SRTCP replay windows remain scoped to the key lifetime. The fixed
-512-state crypto ceiling is removed, but this is not complete RTP memory
-accounting: runtime/index/guard storage belongs to its separate owner ledgers,
-and allocator/RSS exclusions still apply.
+window. SRTCP replay windows remain scoped to the key lifetime. Runtime, index
+and guard storage have separate budgets.
 
-The media queue and retransmission allowances keep their 8 MiB and 16 MiB
-defaults, but configuration is no longer capped at 64 MiB and 128 MiB.
-`ConnectionLimits::HARD_MAX_QUEUED_MEDIA_BYTES` and
-`ConnectionLimits::HARD_MAX_RETRANSMISSION_BYTES` remain legacy compatibility
-values, not validation ceilings. Increasing the queue allowance also raises the
+The media queue and retransmission allowances default to 8 MiB and 16 MiB
+respectively. Increasing the queue allowance also raises the
 ingress RTP/RTCP input-length policy described below. Encoded outgoing packet-width
 constraints and independent runtime storage budgets are unchanged.
 

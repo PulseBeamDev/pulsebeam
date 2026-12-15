@@ -133,19 +133,20 @@ datagram. ICE-TCP input and output carry one RFC 4571 body without its length
 prefix. The socket adapter handles framing. RTC counts malformed packet bodies
 as drops rather than emitting media events.
 
-Call `poll(now)` for protocol progress, including due timers. Its owned result
-is one of:
+Call `poll(now)` for immediate commits or `poll_for_handoff` for explicit
+writer acceptance of protected media and Sender Reports. Both drive timers.
 
 | Output | Caller obligation |
 | --- | --- |
 | `Event` | Consume the connection, RTP, Sender Report, keyframe, estimate, encoding, or channel fact. |
 | `Transmit` | Submit the already committed bytes promptly, or treat them as local loss. |
+| `Handoff` | Check `handoff_pending` and socket and grant authority. Resolve the ID with the writer result before polling again. |
 | `Idle { next_wakeup }` | Schedule that wakeup; a due-now wakeup means runnable continuation. |
 | `Closed` | Observe the terminal reason once; later polls are idle. |
 
 `Event::AuthenticatedPath` reports an ICE-authenticated protocol/local/remote
 tuple and the arrival observation of the input that proved it. It does not
-identify a socket incarnation or a shard. Preserve adapter input attribution
+identify a socket binding or a worker. Preserve adapter input attribution
 until consuming the fact; neither the latest input nor `Connected` is a route
 proof. Unauthenticated route hints do not produce this event.
 
@@ -155,10 +156,11 @@ to idle. Service finalized output promptly before requesting more finalized
 work from that connection. Blocked sends must not create a busy loop; pending
 protocol work must not disappear from the next wakeup.
 
-Returning `Transmit` is the irrevocable send commit for continuity, sent history,
-bytes in flight, pacing, and byte counters. There is no departure receipt or
-rollback API. Unsent UDP datagrams may receive bounded adapter retry or be
-counted as local loss. An accepted batch prefix must never be replayed.
+`Transmit` is already committed, including protocol and SCTP output.
+`Handoff` is not. Call `resolve_handoff(id, accepted)` with the actual local
+result. Acceptance on the current path records sent history and flight bytes.
+Refusal cannot restore a spent protection index. Retry only the retained image,
+never an accepted batch prefix. Neither result proves remote delivery.
 
 `close(now, deadline)` rejects new application work and drains required shutdown
 traffic to a bounded deadline. `abort()` discards pending work and publishes one

@@ -4,9 +4,9 @@ use std::{
 };
 
 use pulsebeam_rtc::{
-    AcceptError, ConnectionConfig, ConnectionLimits, LocalCandidate, LocalIceCredentials,
-    NetworkInput, Output, PlayoutDelay, PlayoutDelayError, ReceiveError, RtcConnection, RtpPacket,
-    RtpWrite, StatsSnapshot,
+    AcceptError, ConnectionConfig, LocalCandidate, LocalIceCredentials, NetworkInput, Output,
+    PlayoutDelay, PlayoutDelayError, ReceiveError, RtcConnection, RtpPacket, RtpWrite,
+    StatsSnapshot,
 };
 
 fn assert_send<T: Send>() {}
@@ -66,11 +66,6 @@ fn negotiated_codec_facts_are_public_and_directional() {
                 [192, 0, 2, 1],
                 5000,
             )))],
-            limits: ConnectionLimits {
-                max_queued_media_bytes: ConnectionLimits::HARD_MAX_QUEUED_MEDIA_BYTES + 1,
-                max_retransmission_bytes: ConnectionLimits::HARD_MAX_RETRANSMISSION_BYTES + 1,
-                ..ConnectionLimits::default()
-            },
             ..ConnectionConfig::default()
         },
         SdpOffer::new(offer),
@@ -166,34 +161,6 @@ fn offer_facts_retain_inactive_disabled_and_bidirectional_sections() {
             }
         );
     }
-}
-
-#[test]
-fn legacy_limit_constants_do_not_cap_configuration() {
-    let defaults = ConnectionLimits::default();
-    assert_eq!(defaults.validate(), Ok(defaults));
-
-    assert_eq!(ConnectionLimits::DEFAULT_MAX_UNSIGNALED_ENCODINGS, 32);
-    assert_eq!(ConnectionLimits::HARD_MAX_UNSIGNALED_ENCODINGS, 1024);
-
-    assert_eq!(ConnectionLimits::DEFAULT_MAX_DATA_CHANNELS, 256);
-    assert_eq!(ConnectionLimits::HARD_MAX_DATA_CHANNELS, u16::MAX);
-
-    let expanded_payload = ConnectionLimits {
-        max_inbound_data_message_bytes: ConnectionLimits::HARD_MAX_INBOUND_DATA_MESSAGE_BYTES + 1,
-        max_buffered_data_bytes: ConnectionLimits::HARD_MAX_BUFFERED_DATA_BYTES + 1,
-        ..defaults
-    };
-    assert_eq!(expanded_payload.validate(), Ok(expanded_payload));
-
-    let expanded_media = ConnectionLimits {
-        max_queued_media_bytes: ConnectionLimits::HARD_MAX_QUEUED_MEDIA_BYTES + 1,
-        max_retransmission_bytes: ConnectionLimits::HARD_MAX_RETRANSMISSION_BYTES + 1,
-        ..defaults
-    };
-    assert_eq!(expanded_media.validate(), Ok(expanded_media));
-
-    assert!(ConnectionConfig::default().validate().is_ok());
 }
 
 #[test]
