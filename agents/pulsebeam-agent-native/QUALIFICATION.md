@@ -97,7 +97,7 @@ to select affected checks and reuse unchanged evidence.
 | Native API, admission, controls and lifecycle components | `//agents/pulsebeam-agent-native:unit_tests`, `:format`, `:clippy` |
 | Direct generated Node/Python concrete objects, async operations and owned source/data boundaries without network delivery | `//agents/pulsebeam-agent-native:generated_api_contract` |
 | Real-SFU I420 media and retirement with stock native discovery | `//crates/pulsebeam-cli:production_native` |
-| Installed Node archive and Python wheel, real-SFU connection, owned binary data, decoded video and close | `//crates/pulsebeam-cli:installed_foreign` (also `//agents/pulsebeam-agent-native:node_consumer` and `:python_consumer`) |
+| Installed Node archive and Python wheel, real-SFU connection, owned binary data, decoded video and close | `//crates/pulsebeam-cli:installed_foreign` |
 | Concurrent real IPv4/IPv6 ICE selection and bidirectional application topics | `//crates/pulsebeam:transport_conformance` |
 | Generated bindings, native library variants and distribution archives | `//agents/pulsebeam-agent-native:bindings`, `:native_static`, `:pulsebeam-agent-native-sim`, `:node_package.pack`, `:python_wheel` |
 | Shared controlled/native RTC interoperability | `//crates/pulsebeam-rtc/simulation:interop` |

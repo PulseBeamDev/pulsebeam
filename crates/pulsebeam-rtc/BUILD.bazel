@@ -55,9 +55,6 @@ rust_test(
     
 )
 
-# The receiver report gate reuses the production crate's owner tests.
-test_suite(name = "receiver_report_proof", tests = [":unit_tests"])
-
 REPAIR_PROOF_OWNERS = [
     ":unit_tests",
     ":integration_tests_tests/sender_cleanup_test",

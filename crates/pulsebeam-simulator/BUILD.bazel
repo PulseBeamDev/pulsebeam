@@ -298,8 +298,6 @@ py_test(
     visibility = ["//crates/pulsebeam:__pkg__"],
 )
 
-test_suite(name = "property_corpus_contract", tests = [":media_fast"])
-
 py_test(
     name = "scenario_driver_contract",
     srcs = ["scripts/scenario_driver_contract.py"],

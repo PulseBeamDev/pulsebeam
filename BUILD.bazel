@@ -16,7 +16,7 @@ RUST_OWNERS = [
     "crates/pulsebeam", "crates/pulsebeam-cli", "crates/pulsebeam-auth", "crates/pulsebeam-core", "crates/pulsebeam-membership", "crates/pulsebeam-feedback", "crates/pulsebeam-clock", "crates/pulsebeam-dtls",
     "crates/pulsebeam-proto", "crates/pulsebeam-steer", "crates/pulsebeam-rtc", "crates/pulsebeam-cc", "crates/pulsebeam-libwebrtc-sys",
     "crates/pulsebeam-sim-net", "crates/pulsebeam-runtime", "crates/pulsebeam-queue", "crates/pulsebeam-link", "crates/pulsebeam-transport", "crates/pulsebeam-tcp", "crates/pulsebeam-udp", "crates/pulsebeam-testdata",
-    "agents/pulsebeam-agent-core", "agents/pulsebeam-agent-native", "agents/pulsebeam-agent-web",
+    "agents/pulsebeam-agent-core", "agents/pulsebeam-agent-lite", "agents/pulsebeam-agent-native", "agents/pulsebeam-agent-web",
 ]
 
 build_test(
@@ -24,7 +24,7 @@ build_test(
     targets = [
         "//crates/pulsebeam:server", "//crates/pulsebeam-cli:pulsebeam-cli",
         "//agents/pulsebeam-agent-native:native", "//agents/pulsebeam-agent-native:node_package.pack", "//agents/pulsebeam-agent-native:python_wheel", "//agents/pulsebeam-agent-web:package",
-        "//agents/react:package",
+        "//agents/pulsebeam-agent-lite:packet_client", "//agents/react:package",
         "//apps/meet:export", "//docs:site",
         "//server/typescript:package.pack", "//server/go:package", "//server/python:package", "//server/rust:package",
         "//crates/pulsebeam-simulator:replay", "//crates/pulsebeam-simulator:sweep",
@@ -55,7 +55,7 @@ test_suite(
         "//release/npm:contract", "//release/npm:agent_synthetic", "//release/pypi:contract_test",
         "//release:regional_qualification_contract", "//release:regional_stage_contract",
         "//tools:qa_cost_contract", "//tools:release_qa_evidence_contract",
-        "//tools/native_licenses:generator_test", "//tools/native_licenses:aspect_test", "//tools/native_addon_licenses:inventory_test", "//agents/pulsebeam-agent-native:node_addon_elf", "//agents/pulsebeam-agent-native:node_bindings_contract", "//crates/pulsebeam-cli:installed_foreign",
+        "//tools/native_licenses:generator_test", "//tools/native_licenses:aspect_test", "//tools/native_addon_licenses:inventory_test", "//agents/pulsebeam-agent-native:node_addon_elf", "//crates/pulsebeam-cli:installed_foreign",
     ],
 )
 

@@ -236,8 +236,6 @@ copy_to_directory(
     replace_prefixes = {"node-javascript/": ""},
 )
 
-test_suite(name = "node_bindings_contract", tests = [":generated_node_contract"])
-
 js_binary(
     name = "installed_node_witness",
     testonly = True,
@@ -296,10 +294,6 @@ npm_package(
     replace_prefixes = {"node_assets/": "dist/"},
     packable = True,
 )
-
-# Both installed languages share one owned local-SFU fixture.
-test_suite(name = "node_consumer", tests = ["//crates/pulsebeam-cli:installed_foreign"])
-test_suite(name = "python_consumer", tests = ["//crates/pulsebeam-cli:installed_foreign"])
 
 js_run_binary(
     name = "contract_javascript",

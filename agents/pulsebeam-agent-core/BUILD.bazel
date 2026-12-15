@@ -68,8 +68,6 @@ rust_shared_library(
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 
-test_suite(name = "data_mode_proof", tests = [":unit_tests"])
-
 verus_proof_test(
     name = "session_effect_transition_proof",
     main = "qa/session_effect_contract.py",
