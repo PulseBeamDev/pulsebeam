@@ -732,9 +732,16 @@ impl Connection {
 
             let now = self.transport.clock();
             let slow = self.slow_deadline();
-            if slow.is_some_and(|at| at <= now) {
+            if let Some(at) = slow.filter(|at| *at <= now) {
                 self.poll_slow(now);
-                self.last_slow_poll = now;
+                // Skip idle intervals without shifting the sampling phase on resume.
+                self.last_slow_poll = now
+                    .saturating_duration_since(at)
+                    .as_nanos()
+                    .checked_rem(SLOW_POLL_INTERVAL.as_nanos())
+                    .and_then(|ns| u64::try_from(ns).ok())
+                    .and_then(|ns| now.checked_sub(Duration::from_nanos(ns)))
+                    .unwrap_or(now);
                 continue;
             }
 
