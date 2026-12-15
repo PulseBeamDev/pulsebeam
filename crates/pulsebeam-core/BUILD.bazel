@@ -151,7 +151,6 @@ standalone_kani_test(
     main = "qa/fabric_projection_contract.py",
     sources = {
         "harness": "qa/fabric_projection_proof.rs",
-        "negotiation": "src/fabric/packet/negotiation.rs",
         "window-bits": "src/fabric/wan/window_bits.rs",
     },
     deps = ["//tools:kani_runner"],

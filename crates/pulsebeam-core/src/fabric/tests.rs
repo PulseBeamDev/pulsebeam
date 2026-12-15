@@ -32,7 +32,7 @@ fn source_content_includes_timestamp() {
 fn projections_preserve_every_legal_extension_subset() {
     use std::num::NonZeroU32;
 
-    // Test the actual codecs after the constructor sorts reversed input.
+    // The constructor sorts the reversed input before RTP projection.
     // Profile masks below are independent of the production registry lookup.
     let kinds = [
         DependencyDescriptor,
@@ -44,7 +44,6 @@ fn projections_preserve_every_legal_extension_subset() {
         ColorSpace,
         PlayoutDelay,
     ];
-    let mut native = [0xff; packet::MAX_PACKET_BYTES];
     let mut rtp = [0xff; MAX_GCM_RTP_BYTES];
     for (profile, permitted) in [
         (Opus, 0b0000_0111),
@@ -54,9 +53,6 @@ fn projections_preserve_every_legal_extension_subset() {
         (Vp8, 0b1111_1011),
         (Vp9, 0b1111_1011),
     ] {
-        let offer = packet::Offer::current(profile, 0);
-        let agreement = packet::Agreement::negotiate(profile, offer, offer).unwrap();
-        assert_eq!(agreement.extension_mask(), permitted << 2);
         let payload = &[0x65; 22][..];
         for position in [0xffff_ffff, 0x1_0000_0000, u64::MAX] {
             let header = Header {
@@ -97,14 +93,6 @@ fn projections_preserve_every_legal_extension_subset() {
                         .iter()
                         .map(|ext| usize::from(width) + ext.value.len())
                         .sum();
-                    let native_len = agreement.write(&source, &mut native).unwrap();
-                    assert_eq!(native_len, 12 + metadata + payload.len());
-                    assert_eq!(native[1], u8::from(header.marker) + if two { 2 } else { 0 });
-                    let decoded = agreement.decode(&native[..native_len]).unwrap();
-                    assert_eq!(decoded.header(), header);
-                    assert_eq!(decoded.payload(), payload);
-                    assert!(decoded.extensions().eq(expected.iter().copied()));
-
                     let window = wan::Window::new(
                         profile,
                         wan::Window::start_for(position),
@@ -113,7 +101,7 @@ fn projections_preserve_every_legal_extension_subset() {
                         mask << 2,
                     )
                     .unwrap();
-                    let len = window.write(position, &decoded, &mut rtp).unwrap();
+                    let len = window.write(position, &source, &mut rtp).unwrap();
                     assert_eq!(rtp[0], if mask == 0 { 0x80 } else { 0x90 });
                     assert_eq!(rtp[1], profile as u8 | (u8::from(header.marker) << 7));
                     if mask != 0 {
@@ -121,7 +109,6 @@ fn projections_preserve_every_legal_extension_subset() {
                         let words = metadata.div_ceil(4);
                         assert_eq!(rtp[12..14], rtp_profile);
                         assert_eq!(rtp[14..16], u16::try_from(words).unwrap().to_be_bytes());
-                        assert_eq!(rtp[16..16 + metadata], native[12..12 + metadata]);
                         assert!(
                             rtp[16 + metadata..16 + 4 * words]
                                 .iter()
@@ -133,7 +120,9 @@ fn projections_preserve_every_legal_extension_subset() {
                     }
                     let (received, image) = window.decode(&rtp[..len]).unwrap();
                     assert_eq!(received, position);
-                    assert!(image.same_content(&decoded));
+                    assert_eq!(image.header(), header);
+                    assert_eq!(image.payload(), payload);
+                    assert!(image.extensions().eq(expected.iter().copied()));
                 }
             }
         }
@@ -141,11 +130,9 @@ fn projections_preserve_every_legal_extension_subset() {
 }
 
 #[test]
-fn both_decoders_reject_duplicate_or_descending_ids_in_both_forms() {
+fn wan_rejects_duplicate_or_descending_ids_in_both_forms() {
     use std::num::NonZeroU32;
 
-    let offer = packet::Offer::current(Data, 0);
-    let agreement = packet::Agreement::negotiate(Data, offer, offer).unwrap();
     let window = wan::Window::new(Data, 0, 3, NonZeroU32::MIN, 0x000c).unwrap();
     for (two, block) in [
         (false, &[0x22, 0, 0, 0, 0x22, 0, 0, 0][..]),
@@ -170,12 +157,6 @@ fn both_decoders_reject_duplicate_or_descending_ids_in_both_forms() {
         // An otherwise valid short DD is non-minimal in DATA, not in media.
         (true, &[2, 3, 0, 0, 0][..]),
     ] {
-        let mut native = vec![99, if two { 2 } else { 0 }, 0, 0, 0, 0, 0, 0, 0, 0];
-        native.extend(u16::try_from(block.len()).unwrap().to_be_bytes());
-        native.extend_from_slice(block);
-        native.extend([0; 22]);
-        assert_eq!(agreement.decode(&native), Err(WireError::ExtensionLayout));
-
         let words = block.len().div_ceil(4);
         let mut rtp = vec![0x90, 99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         rtp.extend(if two { [0x10, 0] } else { [0xbe, 0xde] });

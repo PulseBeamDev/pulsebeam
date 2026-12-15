@@ -173,15 +173,8 @@ fn check_envelope(profile: Profile, cap: usize) {
             assert_eq!(Window::protected_len(&packet), Ok(len + GCM_TAG_BYTES));
             let mut out = [0; MAX_GCM_RTP_BYTES];
             assert_eq!(window.write(position, &packet, &mut out), Ok(len));
-            let repair_label = NonZeroU32::new(12).unwrap();
-            let repair = window.repair_window(position, repair_label).unwrap();
-            let mut repaired = [0; MAX_GCM_RTP_BYTES];
-            assert_eq!(repair.write(position, &packet, &mut repaired), Ok(len));
-
             assert_eq!(out[..len], image);
-            image[8..12].copy_from_slice(&repair_label.get().to_be_bytes());
-            assert_eq!(repaired[..len], image);
-            assert_eq!(repair.decode(&repaired[..len]), window.decode(&out[..len]));
+            assert_eq!(window.decode(&out[..len]), Ok((position, packet)));
         }
     }
 }

@@ -1,5 +1,4 @@
-//! Typed Fabric packets shared by shard mailboxes, canonical endpoint bindings,
-//! and the authenticated WAN projection.
+//! Typed packet images and their authenticated WAN RTP projection.
 
 use std::num::NonZeroU16;
 
@@ -138,11 +137,6 @@ impl ExtensionKind {
     pub const fn bit(self) -> u16 {
         1_u16.wrapping_shl(self as u32)
     }
-
-    /// Dependency and timing facts must not be erased by a downgrade.
-    const fn can_omit(self) -> bool {
-        !matches!(self, Self::DependencyDescriptor | Self::AbsoluteCaptureTime)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,12 +159,6 @@ pub enum WireError {
     Oversize,
     #[error("invalid Fabric packet header")]
     Header,
-    #[error("no supported Fabric packet version for this binding")]
-    Version,
-    #[error("binding cannot preserve a required Fabric feature")]
-    RequiredFeature,
-    #[error("extension was not negotiated for this Fabric binding")]
-    UnnegotiatedExtension,
     #[error("unexpected WAN SSRC")]
     RouteKey,
     #[error("unassigned Fabric payload type")]
@@ -373,7 +361,7 @@ impl<P: AsRef<[u8]>, E: AsRef<[u8]>> FabricPacket<P, E> {
     }
 
     /// Associate the authenticated publisher primary size with this in-process copy.
-    /// Neither Fabric wire codec carries this evidence.
+    /// WAN RTP does not carry this local measurement.
     pub fn with_source_protected_bytes(mut self, bytes: NonZeroU16) -> Self {
         self.source_protected_bytes = Some(bytes);
         self
@@ -469,7 +457,6 @@ impl Form {
 }
 
 pub mod media_source;
-pub mod packet;
 pub mod wan;
 
 #[cfg(test)]

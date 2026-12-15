@@ -1,41 +1,45 @@
 # FabricPacket reference
 
-Fabric uses a typed packet image to share payloads and metadata across
-forwarding decisions. Decode a serialized image only with the installed
-profile and direction. The image is not an RTP packet or an SCTP header.
-WebRTC media uses negotiated RTP. A topic on a WebRTC data channel carries
-one RTP packet per binary message, not a serialized FabricPacket.
+A `FabricPacket` is an in-memory image, not a wire format. It holds a profile,
+marker, low 32 bits of the source position, sampling timestamp, ordered extension
+values and opaque payload bytes. The publication owns the extended position.
+The installed output owns the projected sequence, SSRC and payload type.
 
-## Packet layout (major 1)
+## Link RTP
 
-All multibyte fields are big-endian. Offsets are in bytes.
+Use the installed `wan::Window` to write or read a primary. Link sends RTP v2
+with a 12-byte base header, no CSRCs or RTP padding, and an optional RFC 8285
+extension block. The window selects one aligned range of 32,768 positions.
+Only one position in that range can match the 16-bit RTP sequence. Reject
+a sequence outside the range, a different SSRC or a mismatched payload type.
 
-| Offset | Size | Field |
-| --- | --- | --- |
-| 0 | 1 | Profile ID |
-| 1 | 1 | Flags: bit 0 is the marker; bit 1 selects two-byte extension headers. Other bits must be zero. |
-| 2 | 4 | Full 32-bit packet sequence, independent of application message numbering |
-| 6 | 4 | Full 32-bit media timestamp, in the profile clock and wrapping modulo 2³² |
-| 10 | 2 | Extension block length in bytes |
-| 12 | Variable | Extension block, followed immediately by the payload to the end of the image |
+The table lists primary payload types on Link, not endpoint assignments.
+When RTX is installed, its payload type is the primary value plus eight.
+The associated RTX SSRC has its own sequence space. Its payload starts with
+the original two-byte sequence number. Reserve that space when admitting
+a repairable primary. A 1,232-byte path with a 16-byte GCM tag leaves at
+most 1,216 bytes for the complete plaintext RTP packet.
 
-There is no padding. The entire image is at most 1,280 bytes. This is a logical bound, not a UDP size or a guarantee that the WAN RTP projection fits. There are no embedded route, SSRC, hop, binding, generation, or direction fields. The native envelope selects the binding; authenticated binding state owns source identity, sequence ownership, lifetime and routing. A decoded image must still pass source normalization. In particular, the edge validates the profile payload and binding state and assigns admitted timing before routing; decoding alone never authorizes data or media.
 
-| Profile ID | Payload | Clock |
+| Primary PT | Payload | Clock |
 | --- | --- | --- |
 | 96 | Opus RTP payload | 48 kHz |
 | 97 | H.264 RTP payload | 90 kHz |
-| 98 | AV1 RTP payload (existing Fabric assignment, not a native endpoint capability) | 90 kHz |
+| 98 | AV1 RTP payload | 90 kHz |
 | 99 | Peer Data | 90 kHz |
 | 100 | VP8 RTP payload | 90 kHz |
 | 101 | VP9 RTP payload | 90 kHz |
-| 102 | Topic RTP payload | 90 kHz |
+| 102 | Opaque application bytes | 48 or 90 kHz, as installed |
 
 The marker is profile-specific. Topic endpoints interpret it as the end of a message. Fabric does not decode message fragments or exchange application receipts.
 
 ## Extension registry
 
-Extensions are ordered by strictly increasing ID, with no duplicates or padding. Use a one-byte header if every value is at most 16 bytes. The high nibble is the ID and the low nibble is the value length minus one. Otherwise use a two-byte header for every element: ID, then value length. An empty block uses the one-byte form flag. IDs 0 and 1 are not assigned here. IDs and meanings below do not change between registry revisions.
+The window's emission mask uses bit *n* for ID *n*. Check each element against
+the mask and the profile. IDs must increase strictly. A one-byte element header
+encodes the ID and the length minus one in four bits each. A two-byte header
+uses one byte each for ID and length. The form must be enabled on the window.
+Use only enough zero padding to align the block to a four-byte boundary.
 
 | ID | Minimum revision | Profiles | Value |
 | --- | --- | --- | --- |
@@ -48,12 +52,11 @@ Extensions are ordered by strictly increasing ID, with no duplicates or padding.
 | 8 | 1 | Video | Color space, 4 or 28 bytes |
 | 9 | 1 | Video | Playout delay, two packed 12-bit values (minimum ≤ maximum), 3 bytes |
 
-## Binding compatibility
+## Forwarding evidence
 
-For each direction, both sides must agree on one profile and major. The binding selects the highest implemented registry revision in the overlapping inclusive ranges. It intersects the advertised supported masks with the selected profile and revision's registry. Bit *n* denotes ID *n* in the 16-bit mask. Every required bit from either offer must be in the result or installation fails. This rule rejects unsupported required features even when their names are unknown to the implementation. Required bits require capability, not occurrence on every packet; per-packet presence rules are set by the profile and source binding. Registry negotiation is not WAN timing negotiation.
-
-Ignore unknown supported-only bits during negotiation. Never skip an unknown or unnegotiated extension received on an installed binding. A sender projecting onto another binding may omit unnegotiated advisory metadata (IDs 4 to 9) if not required there, and must recompute the shortest extension header form. It must not omit a present Dependency Descriptor or Absolute Capture Time; if the destination cannot represent either, projection fails. A non-overlapping revision range, incompatible major, or missing required feature must not trigger guessing or fallback to an older native framing.
-
-Directional video DD negotiation distinguishes a source that emits no DD from one that emits DD on every nonempty packet. A destination that accepts DD can bind either source; a destination that requires DD can bind only an emitting source. An emitting source cannot bind a destination that does not accept DD. Emitting agreements require extension 2 on every nonempty video packet. Do not infer a source's dependency graph from an RTP marker or from its scalability-mode name.
+Extension support alone does not prove a packet is safe to discard. For a
+descriptor-required encoding, validate Dependency Descriptors against the
+source context and require them on every non-padding primary. Absolute Capture
+Time is timing evidence, not an expiry deadline.
 
 Video payloads keep their negotiated packetization: H.264 single NAL, STAP-A, or FU-A; VP8 and VP9 RTP payload descriptors; or AV1 RTP aggregation headers with OBU elements. Later spatial frames can share the same timestamp as the first. The marker terminates the transmitted picture; DD first and last flags delimit individual frames. A filtered projection preserves required ancestors and rewrites DD in the destination frame-number space rather than attaching a second descriptor.

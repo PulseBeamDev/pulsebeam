@@ -1,4 +1,4 @@
-"""Check Kani's negotiated-mask and WAN window proofs against shipped Rust leaves."""
+"""Check Kani's WAN window proofs against the shipped Rust leaf."""
 
 import argparse
 import json
@@ -14,10 +14,6 @@ from proof_receipt import proof_identity, write_receipt
 from proof_resources import measure
 
 CLAIMS = {
-    "required_bits": (
-        ("exact required capability intersection",),
-        ("highest bit supported", "highest required bit unknown"),
-    ),
     "window_coordinates": (
         ("exact aligned window start", "exact low sequence bits",
          "exact full position in the selected half-window"),
@@ -32,23 +28,22 @@ CLAIMS = {
 FLAGS = ("--exact", "-Z", "unstable-options")
 PATHS = (
     "qa/fabric_projection_proof.rs",
-    "src/fabric/packet/negotiation.rs",
     "src/fabric/wan/window_bits.rs",
 )
 
 
-def stage(cwd, inputs, digests, *, missing_high_bit=False):
+def stage(cwd, inputs, digests, *, extra_high_bit=False):
     staged = tuple(cwd / path for path in PATHS)
     for source, dest in zip(inputs, staged, strict=True):
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, dest)
-    source, negotiation, window_bits = staged
-    if missing_high_bit:
-        original = negotiation.read_text()
-        require(original.count("a_required | b_required") == 1, "missing required-bit control anchor")
-        negotiation.write_text(original.replace("a_required | b_required", "a_required | (b_required & 0x7fff)"))
-        digests = (digests[0], sha256(negotiation), digests[2])
-    return Binding(source, negotiation, *digests[:2], ((window_bits, digests[2]),))
+    source, window_bits = staged
+    if extra_high_bit:
+        original = window_bits.read_text()
+        require(original.count("0x03fc") == 1, "missing extension mask control anchor")
+        window_bits.write_text(original.replace("0x03fc", "0x83fc"))
+        digests = (digests[0], sha256(window_bits))
+    return Binding(source, window_bits, *digests)
 
 
 def evaluate(bin_dir, env, receipts, name, harness, binding, *, negative=False):
@@ -66,12 +61,12 @@ def evaluate(bin_dir, env, receipts, name, harness, binding, *, negative=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    add_tool_arguments(parser, "harness", "negotiation", "window-bits")
+    add_tool_arguments(parser, "harness", "window-bits")
     args = parser.parse_args()
     root = Path(os.environ["TEST_TMPDIR"]).absolute()
     receipts = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"]).absolute()
     bin_dir, env = stage_toolchain(args, root, receipts)
-    inputs = (args.harness, args.negotiation, args.window_bits)
+    inputs = (args.harness, args.window_bits)
     digests = tuple(map(sha256, inputs))
     cost = {}
 
@@ -89,14 +84,14 @@ def main():
             require(check["status"] == status, f"{harness}: unresolved obligation: {check}")
         cost.update({f"{harness}_{key}": value for key, value in measured.items()})
 
-    control = "dropped_required_high_bit"
-    harness = "required_bits"
-    binding = stage(root / control, inputs, digests, missing_high_bit=True)
+    control = "admitted_unregistered_extension"
+    harness = "window_policy"
+    binding = stage(root / control, inputs, digests, extra_high_bit=True)
     checks, _ = evaluate(bin_dir, env, receipts, control, harness, binding, negative=True)
     expected = named_checks(checks, binding.source, harness, "assertion", json.dumps(CLAIMS[harness][0][0]))
     require(len(expected) == 1 and [check for check in checks if check["status"] == "Failure"] == expected
             and all(check["status"] in {"Failure", "Success", "Satisfied"} for check in checks),
-            f"{control}: did not refute exactly the required capability intersection")
+            f"{control}: did not refute exactly the WAN registry mask")
 
     identity = proof_identity(
         owner="//crates/pulsebeam-core:fabric_projection_bits", engine="kani",
@@ -109,7 +104,7 @@ def main():
     )
     write_receipt(
         receipts, identity, cost=cost,
-        domain="all u16 capability masks, all u8 forms/u16 emissions, and all u64 positions/starts and u16 RTP sequences",
+        domain="all u8 forms/u16 emissions, and all u64 positions/starts and u16 RTP sequences",
         trust=("Kani compiler and CBMC machine model", "scalar projection leaves only; codec wiring and byte layout use core unit_tests"),
     )
 

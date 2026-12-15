@@ -1,43 +1,5 @@
-#[path = "../src/fabric/packet/negotiation.rs"]
-mod negotiation;
 #[path = "../src/fabric/wan/window_bits.rs"]
 mod window_bits;
-
-#[kani::proof]
-#[kani::unwind(17)]
-fn required_bits() {
-    let registered: u16 = kani::any();
-    let a: (u16, u16) = kani::any();
-    let b: (u16, u16) = kani::any();
-    let result = negotiation::extensions(registered, a, b);
-    let mut allowed = 0_u16;
-    let mut missing = false;
-    // Visit each power of two representable as a u16 once. The sum of
-    // any subset fits in u16, and the next bit (at most 65536) fits in u32.
-    let mut bit = 1_u32;
-    while bit <= u32::from(u16::MAX) {
-        let mask = bit as u16;
-        let has = |word: u16| word & mask != 0;
-        if has(registered) && has(a.0) && has(b.0) {
-            allowed = allowed.wrapping_add(mask);
-        } else {
-            missing |= has(a.1) || has(b.1);
-        }
-        bit = bit.wrapping_mul(2);
-    }
-    assert!(
-        result == if missing { None } else { Some(allowed) },
-        "exact required capability intersection"
-    );
-    kani::cover!(
-        result == Some(0x8000) && a.1 == 0x8000,
-        "highest bit supported"
-    );
-    kani::cover!(
-        result.is_none() && b.1 == 0x8000 && registered < 0x8000,
-        "highest required bit unknown"
-    );
-}
 
 #[kani::proof]
 fn window_coordinates() {

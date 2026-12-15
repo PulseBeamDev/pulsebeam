@@ -1,5 +1,3 @@
-//! PRODUCTION WIRE CONTRACT — EDIT WITH EXTREME CARE. Changes can break deployed clients, mixed-version nodes, and production traffic. Require compatibility review and wire-vector tests.
-//!
 //! Fabric WAN RTP timing revision 1, based on [RFC #275 §9.1][rfc].
 //! The authenticated route
 //! selects the profile, SSRC, aligned 32,768-position window and allowed RTP
@@ -8,8 +6,8 @@
 //! uses ascending IDs 2–9 and minimum zero padding. The projected sequence is
 //! the RTP sequence. Plaintext is at most 1,216 bytes before the 16-byte SRTP tag.
 //!
-//! Association authorization, SRTP, DATA record projection and DD context are
-//! caller-owned. The literal vectors in `wan/tests.rs` pin this layout.
+//! The caller owns association authorization, SRTP and DD context.
+//! The literal vectors in `wan/tests.rs` pin this layout.
 //!
 //! [rfc]: https://github.com/PulseBeamDev/pulsebeam/issues/275
 
@@ -50,8 +48,7 @@ fn check_size(
         .ok_or(WireError::Oversize)
 }
 
-/// Immutable wire facts for one installed forward or repair window. The owner
-/// also binds its association, direction, purpose and key lifetime.
+/// Wire facts for an installed primary. The association owns the RTX pairing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Window {
     start: u64,
@@ -162,20 +159,6 @@ impl Window {
             k,
             l,
         ]
-    }
-
-    /// Reuse the exact profile and extension policy for a distinct repair SSRC.
-    pub fn repair_window(self, position: u64, ssrc: NonZeroU32) -> Result<Self, WireError> {
-        if ssrc == self.ssrc {
-            return Err(WireError::RouteKey);
-        }
-        Self::new(
-            self.profile,
-            Self::start_for(position),
-            self.forms,
-            ssrc,
-            self.emission,
-        )
     }
 
     pub const fn ssrc(self) -> NonZeroU32 {

@@ -86,11 +86,9 @@ PROOFS = {
          "extend_across_wrap: cover: sequence wrap reached")),
     "//crates/pulsebeam-core:fabric_projection_bits": Proof("kani", (
         "crates/pulsebeam-core/qa/fabric_projection_proof.rs",
-        "crates/pulsebeam-core/src/fabric/packet/negotiation.rs",
         "crates/pulsebeam-core/src/fabric/wan/window_bits.rs"),
-        (*KANI_FLAGS, *KANI_TARGET, "required_bits", "window_coordinates", "window_policy"), KANI_TOOLS,
-        ("required_bits: exact required capability intersection", "required_bits: highest bit supported",
-         "required_bits: highest required bit unknown", "window_coordinates: exact aligned window start",
+        (*KANI_FLAGS, *KANI_TARGET, "window_coordinates", "window_policy"), KANI_TOOLS,
+        ("window_coordinates: exact aligned window start",
          "window_coordinates: exact low sequence bits", "window_coordinates: exact full position in the selected half-window",
          "window_coordinates: final position without overflow", "window_coordinates: rollover rejected in previous window",
          "window_coordinates: rollover admitted in next window", "window_policy: exact WAN form and registry bit boundaries",
