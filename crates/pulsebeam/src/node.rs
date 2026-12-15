@@ -36,7 +36,7 @@ enum ListenerSource {
 }
 
 pub(crate) use pulsebeam_runtime::net::tcp::bind as bind_tcp_listener;
-use pulsebeam_runtime::rt::{DataExecutor, ExecutionConfig, Profile};
+use pulsebeam_runtime::rt::DataExecutor;
 
 type SteeringFactory =
     Box<dyn FnOnce(&[pulsebeam_udp::BoundUdpSocket]) -> Result<Box<dyn Steering>> + Send>;
@@ -85,12 +85,7 @@ pub struct NodeBuilder {
     sim_standby_control: Option<
         pulsebeam_runtime::sync::mpsc::Sender<crate::control::controller::SimStandbyControl>,
     >,
-    // Data-plane topology
-    //
-    // `data_threads` is physical executor width. Logical shard count is derived
-    // from it and `shard_runtime`.
-    data_threads: usize,
-    shard_runtime: ExecutionConfig,
+    workers: usize,
 
     // Configuration
     local_addr: Option<SocketAddr>,
@@ -154,8 +149,7 @@ impl NodeBuilder {
             sim_regional_boot: None,
             #[cfg(feature = "sim")]
             sim_standby_control: None,
-            data_threads: 1,
-            shard_runtime: ExecutionConfig::default(),
+            workers: 1,
             local_addr: None,
             external_addrs: Vec::new(),
             advertise_bound_udp: false,
@@ -259,69 +253,12 @@ impl NodeBuilder {
         self
     }
 
-    /// Set the number of physical data-plane executor threads.
-    ///
-    /// In thread-per-core mode this is also the number of logical shards. In
-    /// work-stealing mode the logical shard count is this value multiplied by
-    /// `shards_per_worker`.
-    pub fn data_threads(mut self, data_threads: usize) -> Self {
-        assert!(data_threads > 0, "a node needs at least one data thread");
-        self.data_threads = data_threads;
-        self.shard_runtime.workers = data_threads;
+    /// Start one UDP socket owner on each data worker.
+    pub fn workers(mut self, workers: usize) -> Self {
+        assert!(workers > 0, "a node needs at least one worker");
+        self.workers = workers;
         self
     }
-
-    /// Backward-compatible alias for `data_threads`.
-    ///
-    /// Prefer `data_threads`: a Tokio work-stealing worker is no longer the same
-    /// thing as a logical PulseBeam shard.
-    pub fn workers(self, workers: usize) -> Self {
-        self.data_threads(workers)
-    }
-
-    /// Execute one logical shard per dedicated OS thread/current-thread runtime.
-    pub fn thread_per_core(mut self) -> Self {
-        self.shard_runtime = ExecutionConfig::new(Profile::ThreadPerCore, self.data_threads, 1);
-        self
-    }
-
-    /// Execute oversharded logical shards on a Tokio multi-thread work-stealing runtime.
-    ///
-    /// For example, `data_threads(4).work_stealing(16)` creates four Tokio
-    /// scheduler workers and sixty-four independently owned logical shards.
-    pub fn work_stealing(mut self, shards_per_worker: usize) -> Self {
-        assert!(
-            shards_per_worker > 0,
-            "a work-stealing worker must own at least one shard"
-        );
-        self.shard_runtime =
-            ExecutionConfig::new(Profile::WorkStealing, self.data_threads, shards_per_worker);
-        self
-    }
-
-    /// Run shards as local tasks on the caller's runtime.
-    ///
-    /// This is retained for simulation. It deliberately does not mean
-    /// work-stealing: `spawn_local` tasks stay on the local executor thread.
-    pub fn with_current_runtime(mut self) -> Self {
-        self.shard_runtime = ExecutionConfig::on_current_runtime(self.data_threads);
-        self
-    }
-
-    /// Select a restart-time process runtime profile and logical oversharding.
-    pub fn runtime_profile(mut self, profile: Profile, shards_per_worker: usize) -> Self {
-        self.shard_runtime = ExecutionConfig::new(profile, self.data_threads, shards_per_worker);
-        self
-    }
-
-    pub fn adaptive(self, shards_per_worker: usize) -> Self {
-        self.runtime_profile(Profile::Adaptive, shards_per_worker)
-    }
-
-    fn configured_shard_count(&self) -> std::io::Result<usize> {
-        self.shard_runtime.shard_count()
-    }
-
     /// Set the local bind address for UDP/TCP transports.
     /// Ignored if transports are injected manually.
     pub fn local_addr(mut self, addr: SocketAddr) -> Self {
@@ -441,7 +378,7 @@ impl NodeBuilder {
     }
 
     /// Configure media ICE-TCP explicitly. A disabled fallback creates no media
-    /// TCP listener, executor, tasks, shard inboxes or candidates.
+    /// TCP listener, executor, tasks, socket inboxes or candidates.
     pub fn ice_tcp(mut self, config: IceTcpConfig) -> Self {
         self.udp_only = matches!(config, IceTcpConfig::Disabled);
         if self.udp_only {
@@ -459,7 +396,7 @@ impl NodeBuilder {
         self
     }
 
-    /// Inject the simulator's Unix clock, using the same authority and shard handoff.
+    /// Inject the simulator's Unix clock, using the same authority and endpoint handoff.
     #[cfg(feature = "sim")]
     pub fn sim_utc_clock(mut self, unix_nanos: fn() -> i64) -> Self {
         self.time_source = crate::clock::reference::Source::Virtual { unix_nanos };
@@ -581,7 +518,7 @@ impl NodeBuilder {
         let udp_sockets = bind_udp_sockets(
             local_addr,
             advertised_addrs.first().copied(),
-            self.configured_shard_count()?,
+            u16::try_from(self.workers).context("too many UDP socket owners")?,
             self.udp_mode,
         )
         .await?;
@@ -646,9 +583,11 @@ impl NodeBuilder {
         ownership_mode: crate::control::controller::OwnershipMode,
         relay_node: Option<crate::log::RelayNode>,
     ) -> Result<()> {
-        let data_threads = self.data_threads;
-        let shard_runtime = self.shard_runtime;
-        let requested_shard_count = self.configured_shard_count()?;
+        let workers = udp_sockets.len();
+        anyhow::ensure!(
+            workers == self.workers,
+            "one UDP socket is required per data worker"
+        );
         let local_addr = self
             .local_addr
             .unwrap_or_else(|| SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0));
@@ -673,18 +612,7 @@ impl NodeBuilder {
             None => None,
         };
 
-        let spare_core = pulsebeam_runtime::rt::spare_core(data_threads);
-
-        debug_assert!(!udp_sockets.is_empty());
-        let shard_count = udp_sockets.len();
-
-        if shard_count != requested_shard_count {
-            tracing::warn!(
-                requested = requested_shard_count,
-                running = shard_count,
-                "node is running fewer logical shards than configured"
-            );
-        }
+        let spare_core = pulsebeam_runtime::rt::spare_core(workers);
 
         let steering = match self.steering {
             Some(attach) => Some(attach(&udp_sockets).context("attaching UDP steering")?),
@@ -693,22 +621,18 @@ impl NodeBuilder {
 
         // This is the only owner of data-plane execution. The caller runtime
         // remains the control runtime for controller/API/metrics tasks.
-        tracing::info!(profile = %shard_runtime.profile, workers = data_threads, shards = shard_count, "starting node runtime");
-        const PUBLICATIONS_PER_WORKER: usize = 1024;
-        let mut shard_executor = DataExecutor::with_additional_services(
-            shard_runtime,
-            shutdown.clone(),
-            PUBLICATIONS_PER_WORKER,
-        )
-        .await?;
+        tracing::info!(workers, "starting node runtime");
+        const ADDITIONAL_SERVICES: usize = 1024;
+        let mut executor =
+            DataExecutor::new(workers, ADDITIONAL_SERVICES, shutdown.clone()).await?;
         let fabric = crate::fabric::Control::with_launchers(
-            (0..shard_executor.worker_count())
-                .map(|worker| shard_executor.service_launcher(worker, PUBLICATIONS_PER_WORKER))
+            (0..workers)
+                .map(|worker| executor.service_launcher(worker))
                 .collect::<std::io::Result<_>>()?,
         );
         #[cfg(all(test, feature = "transport-conformance"))]
         if let Some(control) = self.runtime_control
-            && let Some(handle) = shard_executor.migration_handle()
+            && let Some(handle) = executor.migration_handle()
         {
             let _ = control.send(handle);
         }
@@ -716,7 +640,7 @@ impl NodeBuilder {
         let mut tcp_service = None;
         let mut boot_results = Vec::new();
         let result: Result<()> = async {
-        let mut tcp_rxs = Vec::with_capacity(shard_count);
+        let mut tcp_rxs = Vec::with_capacity(workers);
         let mut tcp_txs = Vec::new();
         let tcp_config = self.ice_tcp.unwrap_or_else(|| {
             if self.udp_only {
@@ -737,12 +661,12 @@ impl NodeBuilder {
         }
         tcp_service = match tcp_config {
             IceTcpConfig::Disabled => {
-                tcp_rxs.resize_with(shard_count, || None);
+                tcp_rxs.resize_with(workers, || None);
                 None
             }
             IceTcpConfig::Passive { bind, limits } => {
-                limits.validate(shard_count)?;
-                for _ in 0..shard_count {
+                limits.validate(workers)?;
+                for _ in 0..workers {
                     let (tx, rx) =
                         crate::ice_tcp::inbox(limits.inbox_capacity, limits.max_frame_bytes)?;
                     tcp_txs.push(tx);
@@ -754,7 +678,7 @@ impl NodeBuilder {
                     crate::ice_tcp::Routing {
                         cluster_id: 0,
                         node_id: 0,
-                        shard_count,
+                        workers,
                     },
                     limits,
                     tcp_txs,
@@ -790,7 +714,7 @@ impl NodeBuilder {
 
         let (clock_updates, clock) = pulsebeam_runtime::sync::watch::channel(global_clock.snapshot());
 
-        let mut socket_commands = Vec::with_capacity(shard_count);
+        let mut socket_commands = Vec::with_capacity(workers);
 
         // Bounded control lane shared with HTTPS admission and other low-rate work.
         let (controller_command_tx, controller_command_rx) =
@@ -799,7 +723,7 @@ impl NodeBuilder {
         for (socket_index, ((udp_sock, tcp_rx), redirects)) in udp_sockets
             .into_iter()
             .zip(tcp_rxs)
-            .zip(crate::socket::driver::Redirects::for_sockets(shard_count))
+            .zip(crate::socket::driver::Redirects::for_sockets(workers))
             .enumerate()
         {
             let socket_id = SocketId::try_from(socket_index)?;
@@ -811,8 +735,7 @@ impl NodeBuilder {
             );
             let endpoint_event_tx = endpoint_event_tx.clone();
             let clock = clock.clone();
-            let worker = crate::control::placement::initial_worker(socket_id, shard_executor.worker_count())
-                .context("missing dataplane workers")?;
+            let worker = socket_index;
             let fabric = fabric.on_worker(worker);
             let launcher = fabric.launcher().context("missing endpoint worker")?;
 
@@ -835,7 +758,7 @@ impl NodeBuilder {
                     Ok(pulsebeam_runtime::rt::ManagedService::new(socket, udp_sock))
                 };
 
-            shard_executor.spawn_on(socket_id.index(), worker, launch).await?;
+            executor.spawn_on(socket_id.index(), worker, launch).await?;
 
             socket_commands.push(socket_command_tx);
         }
@@ -848,9 +771,8 @@ impl NodeBuilder {
 
         // Lower control priority only after production data threads have been
         // created, so they do not inherit the control-plane scheduling policy.
-        if shard_executor.should_tune_control_thread() {
-            tune_current_control_thread();
-        }
+        #[cfg(not(feature = "sim"))]
+        pulsebeam_runtime::rt::tune_control_thread();
 
         let mut controller = ControllerActor::new(
             controller_rng,
@@ -869,7 +791,7 @@ impl NodeBuilder {
         if let Some(node) = relay_node {
             controller.set_link_node(node);
         }
-        let mut link_ids = shard_count..usize::MAX;
+        let mut link_ids = workers..usize::MAX;
         let member = |(node, generation)| crate::cluster::mesh::Member { node, generation };
         if let Some(tree) = &self.region_tree {
             let identity = self.provisioned_peers.first().map(|local| (member(local.local), &local.receipt_key));
@@ -923,7 +845,7 @@ impl NodeBuilder {
                 #[cfg(feature = "sim")]
                 let remote = peer.remote.0;
                 let provisioner = crate::link::wan_host::Service::launch(
-                    &mut shard_executor, link_ids.next().context("Link identity exhausted")?, &fabric,
+                    &mut executor, link_ids.next().context("Link identity exhausted")?, &fabric,
                     peer.listen, clock_origin, peer.protected_egress_bps, shutdown.child_token(),
                 ).await.context("starting enrolled Fabric WAN UDP")?;
                 let credentials = MediaCredentials::new(peer.transport, boot.media.clone(), boot.member.node, peer.remote.0);
@@ -995,7 +917,7 @@ impl NodeBuilder {
                 port
             };
             let provisioner = crate::link::wan_host::Service::launch(
-                &mut shard_executor, link_ids.next().context("Link identity exhausted")?, &fabric,
+                &mut executor, link_ids.next().context("Link identity exhausted")?, &fabric,
                 peer.listen, clock_origin, peer.protected_egress_bps, shutdown.child_token(),
             ).await.context("starting provisioned Fabric WAN UDP")?;
             if scope.is_some_and(|scope| scope.is_border()) {
@@ -1008,7 +930,7 @@ impl NodeBuilder {
         }
         #[cfg(feature = "sim")]
         anyhow::ensure!(sim_regional_ports.is_empty() && sim_enrolled_ports.is_empty(), "simulated regional port requires a provisioned adjacency");
-        controller.set_execution(shard_executor.migration_handle());
+        controller.set_execution(executor.migration_handle());
         controller.set_steering(steering);
         if let Some(ready) = self.link_control {
             let _ = ready.send(crate::link::Control::new(controller_command_tx.clone()));
@@ -1118,7 +1040,7 @@ impl NodeBuilder {
         } else {
             Ok(())
         };
-        let data_result = shard_executor.finish().await;
+        let data_result = executor.finish().await;
         result?;
         tcp_result?;
         data_result?;
@@ -1178,16 +1100,16 @@ async fn bind_udp_socket(
     local_addr: SocketAddr,
     mode: UdpMode,
     advertised_addr: Option<SocketAddr>,
-    shard_index: u16,
+    socket_index: u16,
 ) -> std::io::Result<pulsebeam_udp::BoundUdpSocket> {
     #[cfg(feature = "sim")]
     {
-        pulsebeam_runtime::net::bind_udp_socket(local_addr, mode, advertised_addr, shard_index)
+        pulsebeam_runtime::net::bind_udp_socket(local_addr, mode, advertised_addr, socket_index)
             .await
     }
     #[cfg(not(feature = "sim"))]
     {
-        let _ = (advertised_addr, shard_index);
+        let _ = (advertised_addr, socket_index);
         let mut options = pulsebeam_udp::BindOptions::new(local_addr);
         options.reuse_port = true;
         options.max_datagram_bytes = pulsebeam_udp::MAX_DATAGRAM_BYTES;
@@ -1204,30 +1126,14 @@ async fn bind_udp_socket(
 async fn bind_udp_sockets(
     mut local_addr: SocketAddr,
     advertised_addr: Option<SocketAddr>,
-    shards: usize,
+    workers: u16,
     mode: UdpMode,
 ) -> Result<Vec<pulsebeam_udp::BoundUdpSocket>> {
-    let mut sockets = Vec::with_capacity(shards);
-
-    for shard_index in 0..shards {
-        let shard_index = u16::try_from(shard_index).unwrap_or(u16::MAX);
-        let socket = match bind_udp_socket(local_addr, mode, advertised_addr, shard_index).await {
-            Ok(s) => s,
-            Err(e) if sockets.is_empty() => {
-                return Err(anyhow::Error::new(e).context("failed to bind first udp socket"));
-            }
-            Err(e) => {
-                // Shedding workers here is not a capacity trade-off: a
-                // single-shard node never executes a cross-shard path at all.
-                tracing::warn!(
-                    requested = shards,
-                    running = sockets.len(),
-                    "SO_REUSEPORT unavailable or failed after the first bind; running fewer \
-                     shards than requested: {e}"
-                );
-                break;
-            }
-        };
+    let mut sockets = Vec::with_capacity(usize::from(workers));
+    for index in 0..workers {
+        let socket = bind_udp_socket(local_addr, mode, advertised_addr, index)
+            .await
+            .with_context(|| format!("binding UDP socket {index}"))?;
         if local_addr.port() == 0 {
             local_addr.set_port(socket.local_addr().port());
         }
@@ -1258,11 +1164,6 @@ fn udp_advertisement(
 pub async fn ignore<T>(fut: impl Future<Output = T>) {
     let _ = fut.await;
 }
-
-pub use pulsebeam_runtime::rt::{
-    tune_control_thread as tune_current_control_thread,
-    tune_data_thread as tune_current_data_thread,
-};
 
 mod internal {
     use super::*;
@@ -1512,21 +1413,13 @@ mod transport_conformance;
 
 #[cfg(test)]
 mod tests {
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::*;
 
-    /// The defaults are the deployment nobody configures, so they are a contract.
-    ///
-    /// `run()` is orchestration the simulation covers end to end; what a unit test can hold is the
-    /// configuration it starts from, where a silent change turns into a differently-shaped node
-    /// with every test still green.
     #[test]
-    fn the_defaults_describe_a_single_thread_per_core_shard() {
+    fn the_default_node_has_one_socket_owner() {
         let builder = NodeBuilder::new();
 
-        assert_eq!(builder.data_threads, 1);
-        assert_eq!(builder.configured_shard_count().unwrap(), 1);
+        assert_eq!(builder.workers, 1);
         assert!(builder.local_addr.is_none());
         assert!(builder.external_addrs.is_empty());
         assert!(builder.http_api.is_none(), "no API is exposed unless asked");
@@ -1538,7 +1431,6 @@ mod tests {
         assert!(builder.steering.is_some());
         #[cfg(not(feature = "sim"))]
         assert!(builder.steering.is_none());
-        assert_eq!(builder.shard_runtime.profile, Profile::Adaptive);
     }
 
     #[cfg(feature = "sim")]
@@ -1553,7 +1445,6 @@ mod tests {
             let (notification, mut ready) = pulsebeam_runtime::sync::mpsc::channel(1);
             let shutdown = CancellationToken::new();
             let builder = NodeBuilder::new()
-                .with_current_runtime()
                 .local_addr(media)
                 .external_addrs(vec![media])
                 .ice_tcp(IceTcpConfig::Disabled)
@@ -1571,57 +1462,15 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_and_current_runtime_preserve_explicit_topology() {
-        let adaptive = NodeBuilder::new().data_threads(2).adaptive(16);
-        assert_eq!(adaptive.shard_runtime.profile, Profile::Adaptive);
-        assert_eq!(adaptive.configured_shard_count().unwrap(), 32);
-        let current = adaptive.with_current_runtime();
-        assert!(current.shard_runtime.is_current_runtime());
-        assert_eq!(current.configured_shard_count().unwrap(), 2);
-        assert!(
-            NodeBuilder::new()
-                .runtime_profile(Profile::ThreadPerCore, 16)
-                .configured_shard_count()
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn work_stealing_overshards_each_scheduler_worker() {
-        let builder = NodeBuilder::new().data_threads(4).work_stealing(16);
-
-        assert_eq!(builder.data_threads, 4);
-        assert_eq!(builder.configured_shard_count().unwrap(), 64);
-        assert_eq!(builder.shard_runtime.profile, Profile::WorkStealing);
-        assert_eq!(builder.shard_runtime.shards_per_worker, 16);
-    }
-
-    #[test]
-    fn thread_per_core_keeps_one_shard_per_data_thread() {
-        let builder = NodeBuilder::new().data_threads(8).thread_per_core();
-
-        assert_eq!(builder.data_threads, 8);
-        assert_eq!(builder.configured_shard_count().unwrap(), 8);
-    }
-
-    #[test]
-    fn the_workers_alias_still_sets_data_threads() {
-        let builder = NodeBuilder::new().workers(6);
-
-        assert_eq!(builder.data_threads, 6);
-        assert_eq!(builder.configured_shard_count().unwrap(), 6);
-    }
-
-    #[test]
     fn the_builder_records_what_it_was_asked_for() {
         let addr: SocketAddr = "127.0.0.1:7070".parse().unwrap();
         let builder = NodeBuilder::new()
-            .data_threads(4)
+            .workers(4)
             .local_addr(addr)
             .external_addrs(vec![addr])
             .tcp_only();
 
-        assert_eq!(builder.data_threads, 4);
+        assert_eq!(builder.workers, 4);
         assert_eq!(builder.local_addr, Some(addr));
         assert_eq!(builder.external_addrs, vec![addr]);
         assert!(builder.tcp_only);
@@ -1631,24 +1480,16 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "at least one data thread")]
-    fn a_node_must_have_a_data_thread() {
-        let _ = NodeBuilder::new().data_threads(0);
+    #[should_panic(expected = "at least one worker")]
+    fn a_node_must_have_a_worker() {
+        let _ = NodeBuilder::new().workers(0);
     }
-
-    #[test]
-    #[should_panic(expected = "at least one shard")]
-    fn a_work_stealing_worker_must_have_a_shard() {
-        let _ = NodeBuilder::new().work_stealing(0);
-    }
-
     /// `Default` and `new` must not drift: one is what most callers get and the other is what the
     /// tests above pin down.
     #[test]
     fn default_is_new() {
         let (a, b) = (NodeBuilder::default(), NodeBuilder::new());
-        assert_eq!(a.data_threads, b.data_threads);
-        assert_eq!(a.shard_runtime, b.shard_runtime);
+        assert_eq!(a.workers, b.workers);
         assert_eq!(a.tcp_only, b.tcp_only);
         assert_eq!(a.udp_only, b.udp_only);
     }

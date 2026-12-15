@@ -1,6 +1,6 @@
 # `pulsebeam-runtime`
 
-Execution resources for PulseBeam services: process profiles, control
+Execution resources for PulseBeam services: control
 bootstrap, dataplane workers, movable services, clocks, cancellation, task joins,
 TCP/HTTP adapters and host-owned network simulation. Tokio implements these APIs;
 application scheduling policy does not depend on its handles or builders.
@@ -15,9 +15,9 @@ uses the same executor and deadline mechanism as a socket owner. Read the
 [shard-owned dataplane contract](../pulsebeam/docs/shard-owned-dataplane.md)
 before changing an ownership or synchronization boundary.
 
-`rt::ExecutionConfig` defaults to one adaptive worker and one logical service.
-Adaptive workers own current-thread runtimes. The executor publishes complete
-low-rate execution observations and executes explicit placement requests; the
+Each native data worker owns a current-thread runtime. On multi-worker Linux
+nodes, `rt::DataExecutor` publishes complete low-rate execution observations
+and executes explicit placement requests; the
 SFU node controller owns placement policy. Consumers borrow observations rather
 than maintaining another residency registry. Poll occupancy and runnable-to-poll
 delay stay local until publication. Each service observation carries its own
@@ -37,11 +37,8 @@ before adoption, the service returns to its source once, with a new generation.
 A retired ID cannot address a new service, even if it uses the same worker slot.
 `DataExecutor::finish` joins owned workers and accounts for queued handoffs.
 
-`work-stealing` and `thread-per-core` profiles remain restart-time alternatives.
-Synthetic sockets use `ExecutionConfig::on_current_runtime` and never leave the
-simulation thread. Cross-reactor migration is native Linux only; other native
-platforms retain local-worker execution without automatic moves. This default
-cutover is correctness-qualified, not evidence of improved latency or efficiency.
+Simulated workers share the host's paused runtime. Synthetic sockets never
+leave the simulation thread. Only native Linux supports cross-reactor moves.
 
 UDP implementations preserve complete-packet receive clock samples through
 batching and simulated steering queues. Keep `RecvPacketBatch.received_at`

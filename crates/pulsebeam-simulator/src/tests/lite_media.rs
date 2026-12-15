@@ -783,7 +783,6 @@ async fn witness(scenario: Scenario) -> Result<()> {
     let shutdown = CancellationToken::new();
     let builder = NodeBuilder::new()
         .sim_utc_clock(crate::sim_unix_nanos)
-        .with_current_runtime()
         .local_addr(if rtc_address.is_some() {
             "0.0.0.0:8443".parse()?
         } else {

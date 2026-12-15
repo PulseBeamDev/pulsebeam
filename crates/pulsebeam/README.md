@@ -14,30 +14,18 @@ Read these contracts before changing the corresponding subsystem:
 - [Linux server requirements](docs/linux-only.md)
 - [Architecture diagram](docs/architecture.svg)
 
-Shared mutable packet state, cross-shard handles, blocking calls, and
-multi-atomic snapshots are architectural regressions. Cross-shard and
-cross-node coordination uses owned messages.
+## Execution and placement
 
-## Runtime profiles
+The server starts one data worker per available CPU. Each worker owns a
+current-thread runtime and one UDP socket. When embedding a node,
+`NodeBuilder::workers` sets the worker count and defaults to one. Startup
+requires all socket binds to succeed. Control and optional TCP I/O run
+separately.
 
-`--rt adaptive` is the process default. Each dataplane worker has a current-thread
-runtime and normally hosts several logical shards. The server defaults to
-16 shards per worker; `--shards` changes that factor. The library default remains
-one worker and one shard. `NodeBuilder::adaptive`, `runtime_profile`,
-`work_stealing`, `thread_per_core`, `data_threads` and `workers` are explicit
-configuration operations backed by `pulsebeam-runtime`.
-
-Restart with `--rt work-stealing` to use the dedicated multithreaded scheduler,
-or `--rt thread-per-core` for one shard per dedicated worker. The latter defaults
-to one shard per worker and rejects an explicit incompatible `--shards` value.
-Profiles cannot change in a running process. Control and optional TCP roles
-remain separate from dataplane execution.
-
-The controller chooses a socket owner for each connection independently of
-room membership. It prefers lower measured worker load. When measurements are
-absent or comparable, it counts occupied transport slots, including pending
-installs. Retiring a transport releases its load immediately while its slot
-remains quarantined.
+The controller chooses a socket owner independently of room membership.
+It prefers lower measured worker load. For comparable or unknown loads it
+counts live transports, including pending installs. Retiring a transport
+releases its reservation. A replacement gets a new binding identity.
 
 A publication starts beside its endpoint or Link host when capacity permits.
 When an endpoint moves, existing publications can follow independently after
@@ -46,10 +34,8 @@ transfers one socketless service between polls, preserving its identity, input,
 history, fanout cursor and deadlines. UDP sockets, Link hosts and ICE-TCP
 writers stay on their original workers.
 
-Simulation retains `with_current_runtime()` with synthetic thread-local sockets
-and virtual time, without launching native dataplane threads. Cross-reactor
-migration requires Linux. The default cutover is qualified by correctness;
-comparative latency and efficiency have not been measured.
+Simulation runs the workers on the host's virtual clock without starting
+native worker threads. Cross-reactor migration requires Linux.
 
 ## Native signaling ownership
 
@@ -62,8 +48,8 @@ than an endpoint visibility catalog or default room-wide subscriptions.
 The endpoint owns applied bindings, eligible source descriptors, layer
 selection and adaptive allocation. Input, control and writer receipts wake the
 same service. Its next absolute deadline covers work that must progress without
-input. The service returns outstanding TCP writes to the socket owner on close.
-A replacement waits for actual frame disposition and socket release.
+input. On close, the endpoint waits for its outstanding writes to settle and
+signals completion to the socket owner before the binding can retire.
 RTC remains the sole owner of installed transport state, physical identity reuse,
 and cancellable data-channel progression.
 
@@ -85,7 +71,7 @@ Run `./bazel test --config=local //crates/pulsebeam:admission_model` to check
 the finite TLC model of admission and replacement at a single endpoint. It
 keeps the logical incumbent separate from physical liveness, retains a
 candidate-specific reservation, and distinguishes fresh views of pinned
-peers from physical cutoff acknowledgements by local shards. A cutoff action
+peers from physical cutoff acknowledgements by socket owners. A cutoff action
 represents evidence for the current attempt and predecessor, not receipt
 parsing or network delivery.
 
@@ -195,7 +181,7 @@ cache or NIC work. `CAP_SYS_NICE` is not required: the dataplane's
 `SCHED_IDLE` policy does not require that capability.
 
 `NodeBuilder::ice_tcp(IceTcpConfig::Disabled)` and `udp_only()` create no media
-TCP listener, executor, tasks, shard inboxes or candidate. HTTP signaling and
+TCP listener, executor, tasks, socket inboxes or candidate. HTTP signaling and
 metrics listeners are independent. Default configuration retains passive TCP;
 `IceTcpConfig::Passive { bind, limits }` supplies an explicit listener and
 `IceTcpLimits`. External candidate addresses must be reachable at their
@@ -221,29 +207,26 @@ control-plane metrics. Thread CPU is sampled on the TCP executor in production,
 not estimated from simulation time.
 
 Nodes require an NTP/PTP-disciplined host wall clock in a common NTP-compatible
-time domain. Controller admission and shard service refresh paired host-clock
+time domain. Controller admission and endpoint services refresh paired host-clock
 samples instead of extrapolating a startup-only anchor. Backward wall-clock steps
 plateau execution time until the host catches up; ordinary clock slewing is
 followed. `clock::full_ntp_micros` converts wall-clock samples to microseconds
 since 1900 without truncating to the NTP 32.32 wire era. Packet receive samples
 remain separate and unchanged
-through queueing and shard handoffs.
+through queueing and worker handoffs.
 
 UDP sockets use [`pulsebeam-udp`](../pulsebeam-udp/README.md). Advertised ICE
 candidates belong to the node, not to physical socket identity or destination
-metadata. The host accepts the full legal UDP payload range and copies compatible
-logical datagrams into bounded owned batches for shard handoff, preserving source,
-destination and arrival identity without charging the shard budget per GRO segment.
-The host accounts only the exact submitted prefix of a UDP batch;
-unsubmitted irrevocable RTC output is discarded as local loss, never retried or
-credited as a UDP submission. RTC remains decoupled and assumes its emitted
-output will be sent; there is no socket receipt or rollback API into RTC.
+metadata. A socket owner preserves source, destination, arrival and ECN when
+it hands an input to the installed endpoint. It reports the actual submitted
+prefix of a protected UDP batch. The endpoint settles only those submissions;
+queue admission does not imply transmission or delivery.
 
 Run focused crate tests while iterating. Before handoff, run root `./bazel test //:check`
 and `./bazel test //:test`. The production-configured owner target
 `//crates/pulsebeam:transport_conformance` reuses two concurrent threaded native
 SDK peers per UDP/TCP witness. It requires actual IPv4/IPv6 HTTP candidate
-advertisements, selected-pair statistics, completed adaptive moves and distinct
+advertisements, selected-pair statistics, completed service moves and distinct
 bidirectional application topic payloads before, during and after handoff,
 followed by owned graph/node cleanup. UDP descriptors remain once-bound.
 Its explicit loopback interface enumeration is test-only, not qualification of

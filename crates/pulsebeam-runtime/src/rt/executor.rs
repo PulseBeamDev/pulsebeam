@@ -1,5 +1,5 @@
 use super::{
-    ExecutionConfig, ManagedService, Profile, Service, ServiceKind,
+    ManagedService, Service, ServiceKind,
     managed::ServiceFuture,
     migration_ownership::{
         MoveStamp, Runnable, Transit, accepts_move, matches_move, next_generation,
@@ -147,7 +147,9 @@ type Factory = Box<dyn FnOnce() -> io::Result<ServiceFuture> + Send>;
 const CONTROL_CAPACITY: usize = 64;
 const SCOPED_ID_START: usize = 1 << (usize::BITS - 1);
 
+#[cfg(feature = "sim")]
 type LocalFactory = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = io::Result<()>>>> + Send>;
+#[cfg(feature = "sim")]
 type LocalStart = (LocalFactory, OwnedSemaphorePermit);
 
 /// Bounded launch capability for socketless lifetimes on one data worker.
@@ -155,14 +157,12 @@ type LocalStart = (LocalFactory, OwnedSemaphorePermit);
 pub struct ServiceLauncher {
     ids: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     slots: std::sync::Arc<Semaphore>,
-    target: LaunchTarget,
-}
-
-#[derive(Clone)]
-enum LaunchTarget {
-    Local(usize, mpsc::Sender<LocalStart>),
     #[cfg(not(feature = "sim"))]
-    Worker(mpsc::Sender<Command>),
+    starts: mpsc::Sender<Command>,
+    #[cfg(feature = "sim")]
+    starts: mpsc::Sender<LocalStart>,
+    #[cfg(feature = "sim")]
+    worker: usize,
 }
 
 impl ServiceLauncher {
@@ -188,43 +188,30 @@ impl ServiceLauncher {
             let Ok(slot) = worker.slots.clone().try_acquire_owned() else {
                 continue;
             };
-            let allocate = || {
-                worker
-                    .ids
-                    .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
-                    .map_err(|_| io::Error::other("service identity exhausted"))
+            let Ok(permit) = worker.starts.try_reserve() else {
+                continue;
             };
-            match &worker.target {
-                LaunchTarget::Local(index, commands) => {
-                    let Ok(permit) = commands.try_reserve() else {
-                        continue;
-                    };
-                    let id = allocate()?;
-                    let mut service = service;
-                    service.placed(id, *index);
-                    permit.send((
-                        Box::new(move || Box::pin(ManagedService::without_socket(service))),
-                        slot,
-                    ));
-                    return Ok(id);
-                }
-                #[cfg(not(feature = "sim"))]
-                LaunchTarget::Worker(commands) => {
-                    let Ok(permit) = commands.try_reserve() else {
-                        continue;
-                    };
-                    let id = allocate()?;
-                    permit.send(Command::Start {
-                        id,
-                        factory: Box::new(move || {
-                            Ok(Box::pin(ManagedService::without_socket(service)))
-                        }),
-                        slot,
-                        ready: None,
-                    });
-                    return Ok(id);
-                }
+            let id = worker
+                .ids
+                .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
+                .map_err(|_| io::Error::other("service identity exhausted"))?;
+            #[cfg(feature = "sim")]
+            {
+                let mut service = service;
+                service.placed(id, worker.worker);
+                permit.send((
+                    Box::new(move || Box::pin(ManagedService::without_socket(service))),
+                    slot,
+                ));
             }
+            #[cfg(not(feature = "sim"))]
+            permit.send(Command::Start {
+                id,
+                factory: Box::new(move || Ok(Box::pin(ManagedService::without_socket(service)))),
+                slot,
+                ready: None,
+            });
+            return Ok(id);
         }
         Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -233,6 +220,7 @@ impl ServiceLauncher {
     }
 }
 
+#[cfg(feature = "sim")]
 async fn run_local_services(
     mut starts: mpsc::Receiver<LocalStart>,
     shutdown: CancellationToken,
@@ -377,6 +365,7 @@ async fn envelope(
     }
 }
 
+#[cfg(feature = "sim")]
 async fn run_current(
     future: impl Future<Output = io::Result<()>>,
     stop: CancellationToken,
@@ -582,12 +571,13 @@ struct Worker {
 
 /// Owns data workers, service tasks, execution control and their complete joins.
 pub struct DataExecutor {
-    config: ExecutionConfig,
     started: HashSet<usize>,
     control: Option<MigrationHandle>,
     workers: Vec<Worker>,
+    #[cfg(feature = "sim")]
     local: JoinSet<io::Result<()>>,
-    local_launchers: HashMap<usize, ServiceLauncher>,
+    #[cfg(feature = "sim")]
+    local_launchers: Vec<ServiceLauncher>,
     scoped_ids: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     coordinator: Option<tokio::task::JoinHandle<io::Result<()>>>,
     shutdown: CancellationToken,
@@ -600,47 +590,50 @@ impl Drop for DataExecutor {
 }
 
 impl DataExecutor {
-    pub async fn new(config: ExecutionConfig, shutdown: CancellationToken) -> io::Result<Self> {
-        Self::with_additional_services(config, shutdown, 0).await
-    }
-
-    /// Reserve room for data services in addition to the configured socket
-    /// owners, including their possible co-residence on one worker.
-    pub async fn with_additional_services(
-        config: ExecutionConfig,
-        shutdown: CancellationToken,
+    /// Each worker reserves one pinned socket slot plus the requested service capacity.
+    pub async fn new(
+        count: usize,
         additional_services: usize,
+        shutdown: CancellationToken,
     ) -> io::Result<Self> {
-        let service_capacity = config
-            .shard_count()?
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "at least one data worker is required",
+            ));
+        }
+        let service_capacity = 1usize
             .checked_add(additional_services)
             .filter(|&count| count <= Semaphore::MAX_PERMITS)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "excess data services"))?;
-        #[cfg(feature = "sim")]
-        if !config.is_current_runtime() {
-            return Err(io::Error::other(
-                "a simulated node must use .with_current_runtime()",
-            ));
-        }
         let mut executor = Self {
-            config,
             started: HashSet::new(),
             control: None,
             workers: Vec::new(),
+            #[cfg(feature = "sim")]
             local: JoinSet::new(),
-            local_launchers: HashMap::new(),
+            #[cfg(feature = "sim")]
+            local_launchers: Vec::new(),
             scoped_ids: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(SCOPED_ID_START)),
             coordinator: None,
             shutdown,
         };
-        if config.is_current_runtime() {
+        if cfg!(feature = "sim") {
+            #[cfg(feature = "sim")]
+            for worker in 0..count {
+                let (starts, receiver) = mpsc::channel(CONTROL_CAPACITY);
+                executor
+                    .local
+                    .spawn_local(run_local_services(receiver, executor.shutdown.clone()));
+                executor.local_launchers.push(ServiceLauncher {
+                    ids: executor.scoped_ids.clone(),
+                    worker,
+                    slots: std::sync::Arc::new(Semaphore::new(service_capacity)),
+                    starts,
+                });
+            }
             return Ok(executor);
         }
-        let count = if config.profile == Profile::WorkStealing {
-            1
-        } else {
-            config.workers
-        };
         let (events, receiver) = mpsc::channel(CONTROL_CAPACITY);
         let cores = core_affinity::get_core_ids().unwrap_or_default();
         for index in 0..count {
@@ -653,26 +646,10 @@ impl DataExecutor {
                 .checked_rem(cores.len())
                 .and_then(|i| cores.get(i))
                 .copied();
-            let core_ids = cores.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("pb-data-{index}"))
                 .spawn(move || {
-                    let mut builder = if config.profile == Profile::WorkStealing {
-                        let mut builder = tokio::runtime::Builder::new_multi_thread();
-                        builder.worker_threads(config.workers).thread_name("pb-data").disable_lifo_slot();
-                        let next = std::sync::atomic::AtomicUsize::new(0);
-                        builder.on_thread_start(move || {
-                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if index < config.workers {
-                                let core = index.checked_rem(core_ids.len()).and_then(|i| core_ids.get(i)).copied();
-                                let realtime = super::process::tune_data_thread(core);
-                                metrics::gauge!("data_worker_realtime", "worker" => index.to_string()).set(f64::from(realtime));
-                            }
-                        });
-                        builder
-                    } else {
-                        tokio::runtime::Builder::new_current_thread()
-                    };
+                    let mut builder = tokio::runtime::Builder::new_current_thread();
                     let runtime = match builder.enable_all().enable_alt_timer().build() {
                         Ok(runtime) => runtime,
                         Err(error) => {
@@ -680,10 +657,9 @@ impl DataExecutor {
                             return Ok(());
                         }
                     };
-                    if config.profile != Profile::WorkStealing {
-                        let realtime = super::process::tune_data_thread(core);
-                        metrics::gauge!("data_worker_realtime", "worker" => index.to_string()).set(f64::from(realtime));
-                    }
+                    let realtime = super::process::tune_data_thread(core);
+                    metrics::gauge!("data_worker_realtime", "worker" => index.to_string())
+                        .set(f64::from(realtime));
                     if ready.send(Ok(())).is_err() {
                         return Ok(());
                     }
@@ -713,7 +689,7 @@ impl DataExecutor {
                 }
             }
         }
-        if cfg!(target_os = "linux") && config.profile == Profile::Adaptive && config.workers > 1 {
+        if cfg!(target_os = "linux") && count > 1 {
             let (requests, relocations) = mpsc::channel(1);
             let (observations, observed) = watch::channel(None);
             executor.control = Some(MigrationHandle { requests, observed });
@@ -749,17 +725,33 @@ impl DataExecutor {
         launch: impl FnOnce() -> io::Result<ManagedService<S>> + Send + 'static,
     ) -> io::Result<()> {
         self.check_identity(id)?;
-        self.check_worker(worker)?;
-        if self.config.is_current_runtime() {
-            let future = launch()?;
-            let stop = self.shutdown.clone();
-            self.local.spawn_local(run_current(future, stop));
-            self.started.insert(id);
-            Ok(())
-        } else {
-            self.spawn_factory(id, worker, Box::new(move || Ok(Box::pin(launch()?))))
-                .await
+        let worker = self
+            .workers
+            .get(worker)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown data worker"))?;
+        let slot = worker
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(io::Error::other)?;
+        let (ready, started) = oneshot::channel();
+        worker
+            .commands
+            .send(Command::Start {
+                id,
+                factory: Box::new(move || Ok(Box::pin(launch()?))),
+                slot,
+                ready: Some(ready),
+            })
+            .await
+            .map_err(|_| io::Error::other("data worker stopped"))?;
+        // After enqueue, cancellation cannot prove that the worker did not install the service.
+        self.started.insert(id);
+        let launched = started.await.map_err(io::Error::other)?;
+        if launched.is_err() {
+            self.started.remove(&id);
         }
+        launched
     }
 
     #[cfg(feature = "sim")]
@@ -770,59 +762,31 @@ impl DataExecutor {
         launch: impl FnOnce() -> io::Result<ManagedService<S>> + 'static,
     ) -> io::Result<()> {
         self.check_identity(id)?;
-        self.check_worker(worker)?;
+        let slot = self
+            .service_launcher(worker)?
+            .slots
+            .try_acquire_owned()
+            .map_err(io::Error::other)?;
         let future = launch()?;
         let stop = self.shutdown.clone();
-        self.local.spawn_local(run_current(future, stop));
+        self.local.spawn_local(async move {
+            let _slot = slot;
+            run_current(future, stop).await
+        });
         self.started.insert(id);
         Ok(())
     }
 
-    pub fn service_launcher(
-        &mut self,
-        worker: usize,
-        local_capacity: usize,
-    ) -> io::Result<ServiceLauncher> {
-        self.check_worker(worker)?;
+    pub fn service_launcher(&self, worker: usize) -> io::Result<ServiceLauncher> {
         #[cfg(not(feature = "sim"))]
-        if let Some(worker) = self.workers.get(worker) {
-            return Ok(ServiceLauncher {
-                slots: worker.slots.clone(),
-                ids: self.scoped_ids.clone(),
-                target: LaunchTarget::Worker(worker.commands.clone()),
-            });
-        }
-        if !(1..=Semaphore::MAX_PERMITS).contains(&local_capacity) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid service capacity",
-            ));
-        }
-        Ok(self
-            .local_launchers
-            .entry(worker)
-            .or_insert_with(|| {
-                let (starts, receiver) = mpsc::channel(CONTROL_CAPACITY);
-                self.local
-                    .spawn_local(run_local_services(receiver, self.shutdown.clone()));
-                ServiceLauncher {
-                    slots: std::sync::Arc::new(Semaphore::new(local_capacity)),
-                    ids: self.scoped_ids.clone(),
-                    target: LaunchTarget::Local(worker, starts),
-                }
-            })
-            .clone())
-    }
-
-    fn check_worker(&self, worker: usize) -> io::Result<()> {
-        if worker < self.worker_count() {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unknown data worker",
-            ))
-        }
+        let launcher = self.workers.get(worker).map(|worker| ServiceLauncher {
+            slots: worker.slots.clone(),
+            ids: self.scoped_ids.clone(),
+            starts: worker.commands.clone(),
+        });
+        #[cfg(feature = "sim")]
+        let launcher = self.local_launchers.get(worker).cloned();
+        launcher.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown data worker"))
     }
 
     fn check_identity(&self, id: usize) -> io::Result<()> {
@@ -837,48 +801,14 @@ impl DataExecutor {
         }
     }
 
-    #[cfg(not(feature = "sim"))]
-    async fn spawn_factory(
-        &mut self,
-        id: usize,
-        worker: usize,
-        factory: Factory,
-    ) -> io::Result<()> {
-        let worker = self
-            .workers
-            .get(worker)
-            .ok_or_else(|| io::Error::other("no data worker"))?;
-        let slot = worker
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(io::Error::other)?;
-        let (ready, started) = oneshot::channel();
-        worker
-            .commands
-            .send(Command::Start {
-                id,
-                factory,
-                slot,
-                ready: Some(ready),
-            })
-            .await
-            .map_err(|_| io::Error::other("data worker stopped"))?;
-        // After enqueue the worker may install the owner even if the caller goes away.
-        // Only an explicit launch failure releases this identity for retry.
-        self.started.insert(id);
-        let launched = started.await.map_err(io::Error::other)?;
-        if launched.is_err() {
-            self.started.remove(&id);
-        }
-        launched
-    }
-
     pub fn worker_count(&self) -> usize {
-        if self.config.is_current_runtime() {
-            self.config.workers
-        } else {
+        #[cfg(not(feature = "sim"))]
+        {
             self.workers.len()
+        }
+        #[cfg(feature = "sim")]
+        {
+            self.local_launchers.len()
         }
     }
 
@@ -886,18 +816,18 @@ impl DataExecutor {
         self.control.clone()
     }
 
-    pub fn should_tune_control_thread(&self) -> bool {
-        !self.config.is_current_runtime()
-    }
-
     /// Joining acknowledges service/socket destruction, including queued transfers.
     pub async fn finish(mut self) -> io::Result<()> {
         self.shutdown.cancel();
-        let mut local_error = None;
-        while let Some(result) = self.local.join_next().await {
-            if let Err(error) = result.map_err(io::Error::other).and_then(|result| result) {
-                local_error.get_or_insert(error);
+        #[cfg(feature = "sim")]
+        if self.workers.is_empty() {
+            let mut error = None;
+            while let Some(result) = self.local.join_next().await {
+                if let Err(e) = result.map_err(io::Error::other).and_then(|result| result) {
+                    error.get_or_insert(e);
+                }
             }
+            return error.map_or(Ok(()), Err);
         }
         let threads: Vec<_> = self
             .workers
@@ -921,13 +851,12 @@ impl DataExecutor {
         })
         .await
         .map_err(io::Error::other)?;
-        // Close command channels before joining the non-adaptive event drain.
+        // Close command channels before joining the single-worker event drain.
         self.workers.clear();
         if let Some(coordinator) = self.coordinator.take() {
             coordinator.await.map_err(io::Error::other)??;
         }
-        joined?;
-        local_error.map_or(Ok(()), Err)
+        joined
     }
 }
 
@@ -1052,7 +981,7 @@ async fn coordinate_execution(
                     snapshots.clear();
                     observations.send_replace(None);
                     let _ = move_request.reply.send(Ok(()));
-                    metrics::counter!("runtime_shard_moves").increment(1);
+                    metrics::counter!("runtime_service_moves").increment(1);
                 }
                 Some(event @ (Event::Rejected(stamp) | Event::RolledBack(stamp))) => {
                     if !pending.as_ref().is_some_and(|request| matches_move(request.stamp, stamp)) { continue; }

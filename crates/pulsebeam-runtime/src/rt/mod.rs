@@ -1,6 +1,5 @@
-//! Owned process execution and movable shard services.
+//! Pinned socket services and movable endpoint and publication services.
 
-mod config;
 mod endpoint_inbox;
 mod endpoint_retirement;
 mod endpoint_wake;
@@ -18,7 +17,6 @@ mod monitor;
 pub use monitor::monitor;
 mod process;
 
-pub use config::{ExecutionConfig, Profile};
 pub use endpoint_inbox::{EndpointInbox, EndpointInput, EndpointPort};
 pub use endpoint_retirement::{EndpointWrites, FrameCompletion, FrameReceipt, Retirement};
 pub use endpoint_wake::EndpointWake;

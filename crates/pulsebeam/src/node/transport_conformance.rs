@@ -44,40 +44,34 @@ impl Protocol {
 
 #[derive(Clone, Copy)]
 enum DataWitness {
-    LiveUdp { cross_shard: bool },
-    ReliableUdp { cross_shard: bool },
+    LiveUdp,
+    ReliableUdp { split: bool },
     LiveTcp,
 }
 
 impl DataWitness {
     fn needs_migration(self) -> bool {
-        matches!(self, Self::LiveUdp { cross_shard: false } | Self::LiveTcp)
+        matches!(self, Self::LiveUdp | Self::LiveTcp)
     }
 
     fn checks_fresh_reconnect(self) -> bool {
-        matches!(
-            self,
-            Self::ReliableUdp { cross_shard: false } | Self::LiveTcp
-        )
+        matches!(self, Self::ReliableUdp { split: false } | Self::LiveTcp)
     }
 
-    fn crosses_shards(self) -> bool {
-        matches!(
-            self,
-            Self::LiveUdp { cross_shard: true } | Self::ReliableUdp { cross_shard: true }
-        )
+    fn split_workers(self) -> bool {
+        !matches!(self, Self::ReliableUdp { split: false })
     }
 
     fn protocol(self) -> Protocol {
         match self {
-            Self::LiveUdp { .. } | Self::ReliableUdp { .. } => Protocol::Udp,
+            Self::LiveUdp | Self::ReliableUdp { .. } => Protocol::Udp,
             Self::LiveTcp => Protocol::Tcp,
         }
     }
 
     fn topic_mode(self) -> DataDelivery {
         match self {
-            Self::LiveUdp { .. } | Self::LiveTcp => DataDelivery::Latest,
+            Self::LiveUdp | Self::LiveTcp => DataDelivery::Latest,
             Self::ReliableUdp { .. } => DataDelivery::Reliable,
         }
     }
@@ -715,7 +709,7 @@ async fn witness(
             };
             Box::pin(lite::witness(endpoint, certificate.as_ref(), rtc_probe, relocate)).await?;
         }
-        let lossy = if matches!(candidate, DataWitness::LiveUdp { .. }) {
+        let lossy = if matches!(candidate, DataWitness::LiveUdp) {
             const LOSSY_TOPIC: &str = "dual-stack-lossy";
             let leg_a = DataLeg::open(a, sender_b, LOSSY_TOPIC, DataDelivery::Unreliable)?;
             let leg_b = DataLeg::open(b, sender_a, LOSSY_TOPIC, DataDelivery::Unreliable)?;
@@ -786,11 +780,11 @@ async fn witness(
         }
         if migration.is_some() {
             tracing::info!(
-                "EXERCISED two completed same-future adaptive moves and fresh delivery on both families"
+                "EXERCISED independent publication and endpoint moves and fresh delivery on both families"
             );
         } else {
             tracing::info!(
-                cross_shard = candidate.crosses_shards(),
+                split_workers = candidate.split_workers(),
                 ?mode,
                 bytes = size,
                 "EXERCISED DATA boundary payload on the selected pair"
@@ -890,7 +884,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
         .context("bind dual-stack UDP conformance listener with the required socket policy")?;
     let port = first.local_addr().port();
     let mut sockets = vec![first];
-    if candidate.needs_migration() || candidate.crosses_shards() {
+    if candidate.split_workers() {
         sockets.push(
             bind(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port))
                 .await
@@ -902,12 +896,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
     let endpoint = format!("http://{http_addr}");
     let (control, runtime_control) = pulsebeam_runtime::sync::oneshot::channel();
     let mut builder = NodeBuilder::new()
-        .data_threads(if candidate.crosses_shards() {
-            1
-        } else {
-            sockets.len()
-        })
-        .adaptive(if candidate.crosses_shards() { 2 } else { 1 })
+        .workers(sockets.len())
         .local_addr(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port))
         .external_addrs(vec![Family::V4.address(port), Family::V6.address(port)])
         .rng(pulsebeam_runtime::rand::os_rng())
@@ -930,7 +919,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
         Protocol::Tcp => builder.tcp_only(),
     };
     let shutdown = CancellationToken::new();
-    let placement = if matches!(candidate, DataWitness::LiveUdp { cross_shard: false }) {
+    let placement = if matches!(candidate, DataWitness::LiveUdp) {
         let tls = placement::tls()?;
         let https = TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("https://{}", https.local_addr()?);
@@ -954,7 +943,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
         let migration = pulsebeam_runtime::time::timeout(CONNECT, async {
             spawn_peers(&endpoint, port, candidate, &mut agents, &mut answers).await?;
             let migration = match runtime_control {
-                Some(control) => Some(control.await.context("adaptive runtime control missing")?),
+                Some(control) => Some(control.await.context("missing migration handle")?),
                 None => None,
             };
             anyhow::Ok(migration)
@@ -980,13 +969,8 @@ async fn run(candidate: DataWitness) -> Result<()> {
             }
         }
         let original = answer_routes(&answers, port)?;
-        if !candidate.needs_migration() {
-            let [a, b] = original.map(|address|address.socket);
-            ensure!(
-                (a != b) == candidate.crosses_shards(),
-                "unexpected DATA placement: {a:?}, {b:?}"
-            );
-        }
+let [a,b]=original.map(|address|address.socket);
+ensure!((a!=b)==candidate.split_workers(),"unexpected socket assignment: {a:?}, {b:?}");
         if candidate.checks_fresh_reconnect() {
             pulsebeam_runtime::time::timeout(CLEANUP, close_agents(&agents))
                 .await
@@ -1064,28 +1048,21 @@ async fn run(candidate: DataWitness) -> Result<()> {
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn concurrent_dual_stack_sdk_payloads() -> Result<()> {
     pulsebeam_runtime::task::LocalSet::new()
-        .run_until(run(DataWitness::LiveUdp { cross_shard: false }))
+        .run_until(run(DataWitness::LiveUdp))
         .await
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn cross_shard_dual_stack_latest_and_lossy_sdk_payloads() -> Result<()> {
+async fn single_worker_dual_stack_ordered_sdk_payloads() -> Result<()> {
     pulsebeam_runtime::task::LocalSet::new()
-        .run_until(run(DataWitness::LiveUdp { cross_shard: true }))
+        .run_until(run(DataWitness::ReliableUdp { split: false }))
         .await
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn same_shard_dual_stack_ordered_sdk_payloads() -> Result<()> {
+async fn split_worker_dual_stack_ordered_sdk_payloads() -> Result<()> {
     pulsebeam_runtime::task::LocalSet::new()
-        .run_until(run(DataWitness::ReliableUdp { cross_shard: false }))
-        .await
-}
-
-#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn cross_shard_dual_stack_ordered_sdk_payloads() -> Result<()> {
-    pulsebeam_runtime::task::LocalSet::new()
-        .run_until(run(DataWitness::ReliableUdp { cross_shard: true }))
+        .run_until(run(DataWitness::ReliableUdp { split: true }))
         .await
 }
 

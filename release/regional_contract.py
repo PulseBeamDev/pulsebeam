@@ -133,7 +133,7 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
         ))
         with log.open("ab") as output, subprocess.Popen([
             str(binary), "--config", str(path / "server.toml"), "--data-dir", str(path / "state"),
-            "--iface", "lo", "--shards", "1", "--rtc-port", str(ports["rtc"]), "--utc-policy", str(policy),
+            "--iface", "lo", "--rtc-port", str(ports["rtc"]), "--utc-policy", str(policy),
             "--http-listen", f"127.0.0.1:{ports['http']}",
             "--internal-listen", f"127.0.0.1:{ports['internal']}",
             *clock_flags,

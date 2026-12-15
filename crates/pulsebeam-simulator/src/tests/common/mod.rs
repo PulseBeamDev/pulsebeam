@@ -141,7 +141,6 @@ pub fn sfu_node_builder(
             )
             .expect("development registry is valid"),
         )
-        .with_current_runtime()
         .sim_utc_clock(crate::sim_unix_nanos)
 }
 

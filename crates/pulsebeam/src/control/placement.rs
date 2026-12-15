@@ -23,10 +23,6 @@ const RELATIVE_GAIN: f64 = 0.20;
 const MOVE_RESERVE: f64 = 0.05;
 const ADMISSION_BAND: f64 = 0.05;
 
-pub(crate) fn initial_worker(shard: SocketId, workers: usize) -> Option<usize> {
-    shard.index().checked_rem(workers)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ServiceMove {
     pub id: usize,
@@ -131,55 +127,20 @@ impl Placement {
         now: Instant,
     ) -> Option<SocketId> {
         let counts = core.socket_load();
-        let shards = counts.len();
-        let execution = execution.filter(|snapshot| observed(now, snapshot, shards).is_some());
-        let measured = execution.and_then(|snapshot| self.estimates(now, snapshot));
-        let worker_counts: Vec<_> = execution
-            .into_iter()
-            .flat_map(|snapshot| &snapshot.workers)
-            .map(|worker| {
-                worker
-                    .services
-                    .iter()
-                    .filter_map(|service| counts.get(service.id))
-                    .sum::<usize>()
-            })
-            .collect();
-        let score = |shard: usize, count: usize| {
-            let worker = execution.and_then(|snapshot| {
-                snapshot
-                    .workers
-                    .iter()
-                    .position(|worker| worker.services.iter().any(|service| service.id == shard))
-            });
-            let worker_count = worker
-                .and_then(|worker| worker_counts.get(worker))
-                .copied()
-                .unwrap_or(count);
-            let worker_load = worker
-                .and_then(|worker| measured.as_ref()?.get(worker))
-                .map_or(0.0, |load| load.upper);
-            let shard_load = measured
+        let measured = execution
+            .filter(|snapshot| observed(now, snapshot, counts.len()).is_some())
+            .and_then(|snapshot| self.estimates(now, snapshot));
+        let load_band = |index: usize| {
+            measured
                 .as_ref()
-                .and_then(|_| self.history.get(&shard))
-                .and_then(Demand::bounds)
-                .map_or(0.0, |load| load.upper);
-            (
-                (worker_load / ADMISSION_BAND).ceil(),
-                worker_count,
-                (shard_load / ADMISSION_BAND).ceil(),
-                count,
-                shard,
-            )
+                .and_then(|loads| loads.get(index))
+                .map_or(0.0, |load| (load.upper / ADMISSION_BAND).ceil())
         };
-        let (owner, _) = counts.iter().enumerate().min_by(|&(a, &ac), &(b, &bc)| {
-            let a = score(a, ac);
-            let b = score(b, bc);
-            a.0.total_cmp(&b.0)
-                .then(a.1.cmp(&b.1))
-                .then(a.2.total_cmp(&b.2))
-                .then(a.3.cmp(&b.3))
-                .then(a.4.cmp(&b.4))
+        let (owner, _) = counts.iter().enumerate().min_by(|&(a, ac), &(b, bc)| {
+            load_band(a)
+                .total_cmp(&load_band(b))
+                .then(ac.cmp(bc))
+                .then(a.cmp(&b))
         })?;
         SocketId::try_from(owner).ok()
     }
@@ -188,13 +149,13 @@ impl Placement {
         &mut self,
         now: Instant,
         snapshot: &ExecutionSnapshot,
-        shards: usize,
+        sockets: usize,
     ) -> Option<ServiceMove> {
         if snapshot.epoch == self.last_epoch {
             return None;
         }
         let Some(live) =
-            observed(now, snapshot, shards).filter(|_| snapshot.epoch > self.last_epoch)
+            observed(now, snapshot, sockets).filter(|_| snapshot.epoch > self.last_epoch)
         else {
             self.history.clear();
             self.candidate = None;
@@ -370,7 +331,8 @@ fn observed(
 ) -> Option<HashMap<usize, (usize, ServiceKind)>> {
     if snapshot.at > now
         || now.saturating_duration_since(snapshot.at) > MAX_OBSERVATION_AGE
-        || snapshot.workers.is_empty()
+        || snapshot.workers.len() != sockets
+        || sockets == 0
     {
         return None;
     }
@@ -390,7 +352,7 @@ fn observed(
     }
     // Fixed socket owners are the required minimum, not the whole cohort.
     (0..sockets)
-        .all(|id| live.contains_key(&id))
+        .all(|id| live.get(&id) == Some(&(id, ServiceKind::Pinned)))
         .then_some(live)
 }
 

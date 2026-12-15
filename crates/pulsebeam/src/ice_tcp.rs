@@ -61,7 +61,7 @@ impl Limits {
             .filter(|tasks| *tasks <= Semaphore::MAX_PERMITS)
     }
 
-    pub(crate) fn validate(&self, shards: usize) -> io::Result<()> {
+    pub(crate) fn validate(&self, workers: usize) -> io::Result<()> {
         let invalid = self.max_connections == 0
             || self.max_pending == 0
             || self.max_per_ip == 0
@@ -76,7 +76,7 @@ impl Limits {
             .and_then(|_| self.outbound_capacity.checked_mul(self.max_connections))
             .and_then(|outbound| {
                 self.inbox_capacity
-                    .checked_mul(shards)?
+                    .checked_mul(workers)?
                     .checked_add(outbound)
             })
             .and_then(|frames| frames.checked_mul(self.max_frame_bytes));
@@ -298,7 +298,7 @@ pub(crate) struct InboxSender {
     channel: mailbox::Sender<Adoption>,
     #[allow(
         clippy::disallowed_types,
-        reason = "TCP-only frame quota spans the I/O executor and owning shard; UDP never touches it"
+        reason = "TCP-only frame quota spans the I/O executor and socket owner; UDP never touches it"
     )]
     frames: std::sync::Arc<Semaphore>,
 }
@@ -335,7 +335,7 @@ pub(crate) struct Inbox {
 
 #[allow(
     clippy::disallowed_types,
-    reason = "create the TCP-only frame quota once per enabled shard at startup"
+    reason = "create the TCP-only frame quota once per socket owner at startup"
 )]
 pub(crate) fn inbox(capacity: usize, max_frame_bytes: usize) -> io::Result<(InboxSender, Inbox)> {
     let slots = core::num::NonZeroUsize::new(capacity).ok_or_else(|| {
@@ -358,7 +358,7 @@ pub(crate) fn inbox(capacity: usize, max_frame_bytes: usize) -> io::Result<(Inbo
 pub(crate) struct Routing {
     pub cluster_id: u16,
     pub node_id: u16,
-    pub shard_count: usize,
+    pub workers: usize,
 }
 
 impl Routing {
@@ -366,7 +366,7 @@ impl Routing {
         let scope = pulsebeam_steer::NodeScope {
             cluster_id: self.cluster_id,
             node_id: self.node_id,
-            socket_count: u16::try_from(self.shard_count).ok()?,
+            socket_count: u16::try_from(self.workers).ok()?,
         };
         match pulsebeam_steer::classify_bootstrap(packet, scope) {
             pulsebeam_steer::Bootstrap::Candidate(binding) => Some(binding),
@@ -393,7 +393,7 @@ impl Service {
         spare_core: Option<usize>,
         shutdown: CancellationToken,
     ) -> io::Result<(Self, SocketAddr)> {
-        limits.validate(routing.shard_count)?;
+        limits.validate(routing.workers)?;
         let stop = shutdown.clone();
         let (role, bound) =
             IdleRole::start("pb-ice-tcp", spare_core, shutdown, move || async move {
@@ -421,7 +421,7 @@ fn observe_cpu(previous: &mut u64) {
 
 #[allow(
     clippy::disallowed_types,
-    reason = "semaphores are confined to the low-priority TCP executor and cloned at admission, not on UDP/shard packet paths"
+    reason = "semaphores are confined to the low-priority TCP executor and cloned at admission, not on UDP packet paths"
 )]
 async fn accept_loop(
     listener: TcpListener,

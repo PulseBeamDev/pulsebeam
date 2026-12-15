@@ -41,7 +41,7 @@ async fn start(limits: Limits) -> (Service, SocketAddr, Inbox) {
         Routing {
             cluster_id: 0,
             node_id: 0,
-            shard_count: 1,
+            workers: 1,
         },
         limits,
         vec![sender],
@@ -593,7 +593,7 @@ fn routing_hint_and_pre_auth_nulls_are_untrusted_and_bounded() {
         let routing = Routing {
             cluster_id: 0,
             node_id: 0,
-            shard_count: 1,
+            workers: 1,
         };
         let valid = stun(address(1));
         assert_eq!(routing.hint(&valid), Some(address(1)));
@@ -615,7 +615,7 @@ fn routing_hint_and_pre_auth_nulls_are_untrusted_and_bounded() {
         );
         assert!(
             Routing {
-                shard_count: 0,
+                workers: 0,
                 ..routing
             }
             .hint(&valid)

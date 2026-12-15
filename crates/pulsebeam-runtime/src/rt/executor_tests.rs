@@ -598,7 +598,6 @@ async fn observations_do_not_move_services_without_an_explicit_request() {
 async fn cancelled_start_keeps_the_enqueued_identity_reserved() {
     let (commands, mut incoming) = mpsc::channel(2);
     let mut executor = DataExecutor {
-        config: ExecutionConfig::new(Profile::ThreadPerCore, 1, 1),
         started: HashSet::new(),
         control: None,
         workers: vec![Worker {
@@ -606,8 +605,6 @@ async fn cancelled_start_keeps_the_enqueued_identity_reserved() {
             slots: Arc::new(Semaphore::new(2)),
             thread: None,
         }],
-        local: JoinSet::new(),
-        local_launchers: HashMap::new(),
         scoped_ids: Arc::new(std::sync::atomic::AtomicUsize::new(SCOPED_ID_START)),
         coordinator: None,
         shutdown: CancellationToken::new(),
@@ -655,13 +652,10 @@ async fn scoped_service_runs_on_selected_worker_and_releases_capacity() {
         }
     }
 
-    let mut executor = DataExecutor::new(
-        ExecutionConfig::new(Profile::Adaptive, 2, 1),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    let launcher = executor.service_launcher(1, 1).unwrap();
+    let executor = DataExecutor::new(2, 1, CancellationToken::new())
+        .await
+        .unwrap();
+    let launcher = executor.service_launcher(1).unwrap();
     let (notice, started) = oneshot::channel();
     let (release, wait) = oneshot::channel();
     let id = launcher
@@ -678,7 +672,7 @@ async fn scoped_service_runs_on_selected_worker_and_releases_capacity() {
         "pb-data-1"
     );
     assert_eq!(launcher.slots.available_permits(), 1);
-    let destination = executor.service_launcher(0, 1).unwrap();
+    let destination = executor.service_launcher(0).unwrap();
     let control = executor.migration_handle().unwrap();
     // Advance only the coordinator clock. The real data workers stay on their own runtimes.
     async fn sample() {
@@ -752,76 +746,65 @@ async fn scoped_service_runs_on_selected_worker_and_releases_capacity() {
 
 #[tokio::test]
 async fn repeated_instances_and_failed_service_start_are_joined() {
-    for profile in [
-        Profile::Adaptive,
-        Profile::WorkStealing,
-        Profile::ThreadPerCore,
-    ] {
-        let healthy_shutdown = CancellationToken::new();
-        let mut healthy = DataExecutor::new(
-            ExecutionConfig::new(profile, 1, 1),
-            healthy_shutdown.clone(),
-        )
+    let healthy_shutdown = CancellationToken::new();
+    let mut healthy = DataExecutor::new(1, 0, healthy_shutdown.clone())
         .await
         .unwrap();
-        let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
-            "127.0.0.1:0".parse().unwrap(),
-        ))
+    let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
+        "127.0.0.1:0".parse().unwrap(),
+    ))
+    .await
+    .unwrap();
+    let (send, inbox) = mpsc::channel(8);
+    let (observed, mut reports) = mpsc::unbounded_channel();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let drop_counter = dropped.clone();
+    healthy
+        .spawn_on(0, 0, move || {
+            Ok(ManagedService::new(
+                Probe {
+                    inbox,
+                    observed,
+                    dropped: drop_counter,
+                    deadline: Instant::now() + Duration::from_secs(3600),
+                    timer_fired: false,
+                },
+                socket.activate()?,
+            ))
+        })
         .await
         .unwrap();
-        let (send, inbox) = mpsc::channel(8);
-        let (observed, mut reports) = mpsc::unbounded_channel();
-        let dropped = Arc::new(AtomicUsize::new(0));
-        let drop_counter = dropped.clone();
+    send.send(1).await.unwrap();
+    let (address, value) = reports.recv().await.unwrap();
+    assert_eq!(value, 1);
+    assert_eq!(
         healthy
-            .spawn_on(0, 0, move || {
-                Ok(ManagedService::new(
-                    Probe {
-                        inbox,
-                        observed,
-                        dropped: drop_counter,
-                        deadline: Instant::now() + Duration::from_secs(3600),
-                        timer_fired: false,
-                    },
-                    socket.activate()?,
-                ))
-            })
+            .spawn_on::<Probe>(0, 0, || panic!("duplicate launch must not run"))
             .await
-            .unwrap();
-        send.send(1).await.unwrap();
-        let (address, value) = reports.recv().await.unwrap();
-        assert_eq!(value, 1);
-        assert_eq!(
-            healthy
-                .spawn_on::<Probe>(0, 0, || panic!("duplicate launch must not run"))
-                .await
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::AlreadyExists
-        );
-        assert_eq!(
-            healthy
-                .spawn_on::<Probe>(2, 1, || panic!("invalid worker launch must not run"))
-                .await
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        for _ in 0..2 {
-            let shutdown = CancellationToken::new();
-            let mut executor = DataExecutor::new(ExecutionConfig::new(profile, 2, 1), shutdown)
-                .await
-                .unwrap();
-            let result = executor
-                .spawn_on::<Probe>(0, 0, || Err(io::Error::other("failed service startup")))
-                .await;
-            assert!(result.is_err());
-            executor.finish().await.unwrap();
-            assert!(!healthy_shutdown.is_cancelled());
-            send.send(2).await.unwrap();
-            assert_eq!(reports.recv().await.unwrap(), (address, 2));
-        }
-        healthy.finish().await.unwrap();
-        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        healthy
+            .spawn_on::<Probe>(2, 1, || panic!("invalid worker launch must not run"))
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    for _ in 0..2 {
+        let shutdown = CancellationToken::new();
+        let mut executor = DataExecutor::new(2, 0, shutdown).await.unwrap();
+        let result = executor
+            .spawn_on::<Probe>(0, 0, || Err(io::Error::other("failed service startup")))
+            .await;
+        assert!(result.is_err());
+        executor.finish().await.unwrap();
+        assert!(!healthy_shutdown.is_cancelled());
+        send.send(2).await.unwrap();
+        assert_eq!(reports.recv().await.unwrap(), (address, 2));
     }
+    healthy.finish().await.unwrap();
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
 }
