@@ -348,12 +348,7 @@ async fn next_boot(reports: &mut mpsc::Receiver<Online>) -> anyhow::Result<Onlin
 
 fn watch_summary(watch: &Watch) -> String {
     let state = watch.state();
-    let rows = state.participants.map(|participants| {
-        participants
-            .iter()
-            .map(|participant| (participant.id(), participant.tracks()))
-            .collect::<Vec<_>>()
-    });
+    let rows = state.page.map(|page| page.participants());
     format!(
         "catalog {:?} revision {} rows {rows:?}",
         state.status, state.observation_revision
@@ -372,7 +367,9 @@ async fn catalog_partial(watch: &Watch, after: u64) -> anyhow::Result<u64> {
             if state.observation_revision > after && state.status == core_ffi::WatchStatus::Partial
             {
                 anyhow::ensure!(
-                    state.participants.is_some_and(|rows| rows.is_empty()),
+                    state
+                        .page
+                        .is_some_and(|page| page.participants().is_empty()),
                     "partial catalog retained a routed row"
                 );
                 return Ok(state.observation_revision);

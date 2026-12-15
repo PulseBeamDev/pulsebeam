@@ -64,13 +64,13 @@ async def witness(endpoint, token, reader_token, catalog_token, room, package):
         assert reader.state().status == core.AgentStatus.IDLE
         assert reader.state().room is None and reader.state().desired_room is None
         initial = await watch_updates.next()
-        assert initial.status == core.WatchStatus.LOADING and initial.participants is None
+        assert initial.status == core.WatchStatus.LOADING and initial.page is None
 
         async def catalog_page(predicate):
             while True:
                 state = await watch_updates.next()
                 assert state is not None and state.error is None, state
-                if state.participants is not None and predicate(state.participants):
+                if state.page is not None and predicate(state.page.participants()):
                     assert state.status == core.WatchStatus.LIVE
                     return state
 
@@ -79,17 +79,19 @@ async def witness(endpoint, token, reader_token, catalog_token, room, package):
         catalog_agent.join(room)
         await joined(catalog_agent)
         first_page = await catalog_page(lambda participants: any(
-            participant.id() == "publisher" and any(
+            participant.id == "publisher" and any(
                 publication.track_id == "production-camera" and publication.kind.is_VIDEO()
-                for publication in participant.tracks()
+                for publication in participant.publications
             ) for participant in participants
         ) and any(
-            participant.id() == "foreign-catalog" and not participant.tracks()
+            participant.id == "foreign-catalog" and not participant.publications
             for participant in participants
         ))
-        assert not first_page.has_more and not first_page.next_cursor
-        assert all(participant.id() != "foreign" for participant in first_page.participants)
-        publisher_entry = next(entry for entry in first_page.participants if entry.id() == "publisher")
+        assert not first_page.page.has_more() and not first_page.page.next_cursor()
+        first_entries = first_page.page.participants()
+        assert all(participant.id != "foreign" for participant in first_entries)
+        publisher_entry = next(entry for entry in first_entries if entry.id == "publisher")
+        assert not hasattr(publisher_entry, "video")
 
         async def settled_page(view):
             updates = view.updates()
@@ -107,14 +109,14 @@ async def witness(endpoint, token, reader_token, catalog_token, room, package):
         head = await settled_page(catalog_room.watch(core.WatchConfig(
             limit=1, cursor=b"",
         )))
-        assert head.status == core.WatchStatus.LIVE and head.has_more
-        assert len(head.participants) == 1
-        cursor = bytes(head.next_cursor)
-        assert cursor
+        assert head.status == core.WatchStatus.LIVE and head.page.has_more()
+        assert len(head.page.participants()) == 1
+        cursor = bytes(head.page.next_cursor())
+        assert cursor and head.page.cursor_expires_at_unix_seconds() == 0  # Bound to the view, not wall time.
         tail = await settled_page(catalog_room.watch(core.WatchConfig(limit=2, cursor=cursor)))
-        assert tail.status == core.WatchStatus.LIVE and len(tail.participants) == 1
-        assert not tail.has_more and not tail.next_cursor
-        assert {head.participants[0].id(), tail.participants[0].id()} == {
+        assert tail.status == core.WatchStatus.LIVE and len(tail.page.participants()) == 1
+        assert not tail.page.has_more() and not tail.page.next_cursor()
+        assert {head.page.participants()[0].id, tail.page.participants()[0].id} == {
             "foreign-catalog", "publisher",
         }
 
@@ -134,21 +136,22 @@ async def witness(endpoint, token, reader_token, catalog_token, room, package):
         agent.join(room)
         await asyncio.gather(joined(agent), joined(reader))
         changed_page = await catalog_page(lambda participants: any(
-            participant.id() == "foreign" and
-            {publication.track_id for publication in participant.tracks()} == {"foreign-camera", "foreign-bytes"}
+            participant.id == "foreign" and
+            {publication.track_id for publication in participant.publications} == {"foreign-camera", "foreign-bytes"}
             for participant in participants
         ))
         assert changed_page.observation_revision > first_page.observation_revision
         stale = await settled_page(catalog_room.watch(core.WatchConfig(limit=1, cursor=cursor)))
-        assert stale.status == core.WatchStatus.RESET_REQUIRED and stale.participants is None
+        assert stale.status == core.WatchStatus.RESET_REQUIRED and stale.page is None
         assert stale.error.code == core.ErrorCode.CLOSED
-        assert all(participant.id() != "foreign" for participant in first_page.participants)
+        assert first_page.page.participants() == first_entries
+        assert changed_page.page.revision() != first_page.page.revision()
         await watch.close()
         final_watch = await watch_updates.next()
-        assert final_watch.status == core.WatchStatus.CLOSED and final_watch.participants is None
+        assert final_watch.status == core.WatchStatus.CLOSED and final_watch.page is None
         assert await watch_updates.next() is None
         watch_updates.close()
-        address = publisher_entry.video("production-camera").subscribe()
+        address = catalog_room.participant(publisher_entry.id).video("production-camera").subscribe()
         selector = address.state().selector
         assert (selector.room, selector.participant_id, selector.track_id) == (room, "publisher", "production-camera")
         await address.close()

@@ -111,10 +111,7 @@ export function scriptSdk() {
     owner.close = async (...args) => {
       scope.change({
         status: WatchStatus.Closed,
-        participants: undefined,
-        hasMore: undefined,
-        nextCursor: undefined,
-        cursorExpiresAtUnixSeconds: undefined,
+        page: undefined,
       });
       await close(...args);
     };

@@ -62,19 +62,18 @@ references replace unpinned `Agent.participant(id)` lookup. The descriptor and
 
 `const watch = room.watch()` owns one bounded live page. Read
 `watch.state()` and observe its current-first, coalesced `watch.updates()` cursor.
-Distinguish `WatchStatus.Loading`, `Live`, `Failed` and `Closed`; loading is not an
-empty result. A Live snapshot exposes `state.participants` with
-application identity from `id()` and metadata from `tracks()`, including presence-only entries.
+While `state.status` is `WatchStatus.Loading`, the result is unknown, not empty.
+For `WatchStatus.Live`, read `state.page.participants()`. Each row has an
+application `id` and a `publications` array, which may be empty.
 
 The default limit is 100, maximum 500, with eight pending/live watches per Agent.
-Use `state.hasMore` and `state.nextCursor` to explicitly replace the watch for the
-next page with the same room and limit. Do not automatically accumulate every
-page. Continuations expire after 60 seconds; invalid/expired/wrong-scope cursors
-fail explicitly. Offer a first-page restart without a cursor. Retained page
+When `page.hasMore()` is true, pass `page.nextCursor()` to a new watch on
+the same room. The cursor belongs to that view and session. If the status
+becomes `WatchStatus.ResetRequired`, restart without a cursor. Retained page
 values stay stable while the SDK retains only its current page.
 
 Discover and Subscribe are independent permissions. Convert selected metadata to
-pinned references using `room.participant(info.id())` and the publication's
+pinned references using `room.participant(info.id)` and the publication's
 kind and `trackId`; lookup does not subscribe. Known-address reception does not
 need Discover. When rendering a receive collection, omit self tracks from the
 UI rather than coupling reception to the Agent's current participant state. There is no global participant

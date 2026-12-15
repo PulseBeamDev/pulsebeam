@@ -79,9 +79,9 @@ async fn receive_regional(client: IpAddr, ingress: IpAddr, egress: IpAddr) -> an
                 state = updates.next() => {
                     let state = state?.context("regional public catalog closed")?;
                     anyhow::ensure!(!state.status.is_terminal(), "regional catalog failed: {:?}", state.error);
-                    if let Some(track) = state.participants.into_iter().flatten()
-                        .find(|participant| participant.id() == sdp::CAMERA_OWNER)
-                        .and_then(|participant| participant.tracks().into_iter().find(|track| track.track_id == "whip-h264"))
+                    if let Some(track) = state.page.into_iter().flat_map(|page| page.participants())
+                        .find(|participant| participant.id == sdp::CAMERA_OWNER)
+                        .and_then(|participant| participant.publications.into_iter().find(|track| track.track_id == "whip-h264"))
                     {
                         break Ok::<_, anyhow::Error>(track.id);
                     }

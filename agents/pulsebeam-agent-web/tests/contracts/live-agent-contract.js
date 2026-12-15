@@ -363,8 +363,9 @@
   const discoveredPublications = () =>
     discoveryWatch
       ?.state()
-      .participants?.find((participant) => participant.id() === "web-sender")
-      ?.tracks() ?? [];
+      .page?.participants()
+      .find((participant) => participant.id === "web-sender")?.publications ??
+    [];
   let handoffAttachment;
   let handoffVideo;
   let videoPublication;
@@ -620,7 +621,7 @@
       "bounded watch video discovery",
     );
     assert(
-      discoveryWatch.state().hasMore === false,
+      discoveryWatch.state().page?.hasMore() === false,
       "fixture fits one bounded page",
     );
     const publication = discoveredPublications().find(

@@ -38,7 +38,9 @@ export async function watchLifecycle() {
       firstRender = false;
     }
     return (
-      <output>{current?.state().participants?.length ?? "loading"}</output>
+      <output>
+        {current?.state().page?.participants().length ?? "loading"}
+      </output>
     );
   }
   const render = (name: string | null, config?: WatchConfig) =>

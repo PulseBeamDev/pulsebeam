@@ -108,8 +108,10 @@ async def witness():
         assert isinstance(watch, native.Watch) and not inspect.isawaitable(watch)
         watch_state = watch.state()
         assert watch_state.room == "room" and watch_state.limit == 100
-        assert watch_state.status == core.WatchStatus.LOADING and watch_state.participants is None
-        assert watch_state.has_more is None and watch_state.next_cursor is None
+        assert isinstance(watch_state, core.WatchState)
+        assert watch_state.status == core.WatchStatus.LOADING and watch_state.page is None
+        assert not hasattr(watch_state, "participants") and not hasattr(watch_state, "next_cursor")
+        assert not hasattr(native, "CatalogParticipant") and not hasattr(native, "CatalogWatchState")
         watch_updates = watch.updates()
         assert isinstance(watch_updates, native.WatchUpdates)
         assert (await watch_updates.next()).observation_revision == watch_state.observation_revision

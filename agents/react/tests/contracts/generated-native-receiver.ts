@@ -616,7 +616,7 @@ export async function receiveGenerated(config: {
         if (
           state?.status !== WatchStatus.Failed ||
           state.error?.code !== ErrorCode.PermissionDenied ||
-          state.participants !== undefined
+          state.page !== undefined
         ) {
           throw new Error("Subscribe-only token gained catalog access");
         }
@@ -641,50 +641,48 @@ export async function receiveGenerated(config: {
         const state = await rosterUpdates.next();
         if (!state || state.error)
           throw new Error("generated catalog did not synchronize");
-        if (!state.participants) continue;
-        const entries = state.participants;
-        const publisher = entries.find(
-          (entry) => entry.id() === "native-publisher",
-        );
+        const publisher = state.page
+          ?.participants()
+          .find((entry) => entry.id === "native-publisher");
+        if (
+          !publisher?.publications.some((track) => track.trackId === "camera")
+        )
+          continue;
+        await roster.close();
+        const participant = rosterRoom.participant(publisher.id);
+        const cameraRef = participant.video("camera");
+        const interest = cameraRef.subscribe();
+        const states = interest.updates();
         try {
-          if (!publisher?.tracks().some((track) => track.trackId === "camera"))
-            continue;
-          await roster.close();
-          const cameraRef = publisher.video("camera");
-          const interest = cameraRef.subscribe();
-          const states = interest.updates();
-          try {
-            const { selector } = interest.state();
-            if (
-              selector.room !== config.sourceRoom ||
-              selector.participantId !== publisher.id() ||
-              selector.trackId !== "camera"
-            ) {
-              throw new Error(
-                "generated catalog entry did not retain its exact track address",
-              );
-            }
-            while (true) {
-              const state = await states.next();
-              if (!state || state.closed || state.sourceTrackId)
-                throw new Error("Discover-only token gained video reception");
-              if (state.error) {
-                if (state.error.code !== ErrorCode.PermissionDenied)
-                  throw new Error("Unexpected Discover-only reception error");
-                break;
-              }
-            }
-          } finally {
-            states.close();
-            states.uniffiDestroy();
-            await interest.close();
-            interest.uniffiDestroy();
-            cameraRef.uniffiDestroy();
+          const { selector } = interest.state();
+          if (
+            selector.room !== config.sourceRoom ||
+            selector.participantId !== publisher.id ||
+            selector.trackId !== "camera"
+          ) {
+            throw new Error(
+              "room lookup did not retain the selected catalog address",
+            );
           }
-          break;
+          while (true) {
+            const state = await states.next();
+            if (!state || state.closed || state.sourceTrackId)
+              throw new Error("Discover-only token gained video reception");
+            if (state.error) {
+              if (state.error.code !== ErrorCode.PermissionDenied)
+                throw new Error("Unexpected Discover-only reception error");
+              break;
+            }
+          }
         } finally {
-          for (const entry of entries) entry.uniffiDestroy();
+          states.close();
+          states.uniffiDestroy();
+          await interest.close();
+          interest.uniffiDestroy();
+          cameraRef.uniffiDestroy();
+          participant.uniffiDestroy();
         }
+        break;
       }
     } finally {
       rosterUpdates.close();

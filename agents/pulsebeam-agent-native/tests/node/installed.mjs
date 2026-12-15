@@ -57,12 +57,16 @@ try {
     } while (page.status !== WatchStatus.Live);
     const snapshot = watch.state();
     for (const view of [page, snapshot]) {
-      assert.ok(Object.isFrozen(view.participants));
-      const publisher = view.participants.find(p => p.id() === "publisher");
-      assert.ok(publisher && !Object.isFrozen(publisher));
-      const camera = publisher.video("production-camera");
-      assert.equal(publisher.video("production-camera"), camera);
-      assert.notEqual(publisher.video("Production-camera"), camera);
+      const entries = view.page.participants();
+      assert.equal(view.page.participants(), entries);
+      assert.ok(Object.isFrozen(entries));
+      const publisher = entries.find(p => p.id === "publisher");
+      assert.ok(publisher && Object.isFrozen(publisher) && Object.isFrozen(publisher.publications));
+      assert.ok(!("video" in publisher));
+      const remote = agent.room(room).participant(publisher.id);
+      const camera = remote.video("production-camera");
+      assert.equal(remote.video("production-camera"), camera);
+      assert.notEqual(remote.video("Production-camera"), camera);
     }
   } finally {
     pages.close();

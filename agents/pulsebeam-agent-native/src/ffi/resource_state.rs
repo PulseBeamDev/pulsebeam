@@ -38,25 +38,7 @@ macro_rules! updates {
     };
 }
 
-#[derive(uniffi::Object)]
-pub struct WatchUpdates {
-    pub(super) runtime: agent_core::observer::WatchUpdates,
-    pub(super) room: crate::RoomRef,
-}
-
-#[uniffi::export(async_runtime = "tokio")]
-impl WatchUpdates {
-    pub async fn next(&self) -> Result<Option<CatalogWatchState>, NativeError> {
-        let next = self.runtime.next()?;
-        Ok(next
-            .await
-            .map(|state| CatalogWatchState::new(state, &self.room)))
-    }
-
-    pub fn close(&self) {
-        self.runtime.close();
-    }
-}
+updates!(WatchUpdates, WatchState);
 updates!(VideoSubscriptionUpdates, VideoSubscriptionState);
 updates!(AudioSubscriptionUpdates, AudioSubscriptionState);
 updates!(DataSubscriptionUpdates, DataSubscriptionState);

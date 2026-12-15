@@ -42,13 +42,12 @@ export async function observeCatalog(config: {
       "output",
       { id: "catalog", "data-status": state?.status },
       state?.error?.message ??
-        state?.participants
-          ?.flatMap((participant) =>
-            participant
-              .tracks()
-              .map(
-                (publication) => `${participant.id()}/${publication.trackId}`,
-              ),
+        state?.page
+          ?.participants()
+          .flatMap((participant) =>
+            participant.publications.map(
+              (publication) => `${participant.id}/${publication.trackId}`,
+            ),
           )
           .join(","),
     );

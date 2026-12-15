@@ -121,8 +121,8 @@ const watchState = watch.state();
 const watchUpdates = watch.updates();
 if (!Watch.instanceOf(watch) || !WatchUpdates.instanceOf(watchUpdates) ||
     watch.state() !== watchState || watchState.room !== "room" || watchState.limit !== 100 ||
-    watchState.status !== WatchStatus.Loading || watchState.participants !== undefined ||
-    watchState.hasMore !== undefined || watchState.nextCursor !== undefined ||
+    watchState.status !== WatchStatus.Loading || watchState.page !== undefined ||
+    "participants" in watchState || "nextCursor" in watchState ||
     (await watchUpdates.next())?.observationRevision !== watchState.observationRevision) {
   throw new Error("missing concrete default catalog watch state");
 }
@@ -135,6 +135,7 @@ if ((await watchUpdates.next())?.status !== WatchStatus.Closed ||
 }
 watchUpdates.close();
 const scopedWatch = room.watch(WatchConfig.create({ limit: 3, cursor: new Uint8Array([7, 8]) }));
+scopedWatch.state().cursor.fill(0);
 if (scopedWatch.state().limit !== 3 || scopedWatch.state().cursor[0] !== 7 ||
     scopedWatch.state().cursor[1] !== 8) throw new Error("watch scope was not retained");
 await scopedWatch.close();

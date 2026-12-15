@@ -11,6 +11,8 @@ import {
   VideoSource,
   WatchStatus,
   type AgentConfig,
+  type CatalogPage,
+  type CatalogParticipantInfo,
   type AudioSubscriptionOptions,
   type VideoCollectionEntry,
   type VideoObservation,
@@ -49,10 +51,21 @@ await grid.close();
 await room.audio().subscribe().close();
 
 const watch: Catalog = room.watch({ limit: 10, cursor: new Uint8Array() });
-const page = watch.state();
-const participants =
-  watch.state().status === WatchStatus.Live ? page.participants : undefined;
-const cursor: Uint8Array | undefined = page.nextCursor;
+const state = watch.state();
+const page: CatalogPage | undefined =
+  state.status === WatchStatus.Live ? state.page : undefined;
+const participants: CatalogParticipantInfo[] | undefined = page?.participants();
+const cursor: Uint8Array | undefined = page?.nextCursor();
+if (page) {
+  const revision: bigint = page.revision();
+  const expires: bigint = page.cursorExpiresAtUnixSeconds();
+  void [revision, expires];
+}
+for (const entry of participants ?? []) {
+  room.participant(entry.id).video("camera");
+  // @ts-expect-error Catalog rows are metadata, not participant handles.
+  entry.video("camera");
+}
 const local = agent.video("camera");
 declare const media: MediaStreamTrack;
 const source = VideoSource.fromTrack(media);
@@ -179,5 +192,5 @@ agent.data("data").subscribe();
 // @ts-expect-error Data must be bytes, not an implicit JSON codec.
 await data.send({ test: true });
 
-// @ts-expect-error Catalog metadata and continuation are fields on the snapshot itself.
-watch.state().page;
+// @ts-expect-error Rows and continuation belong to one optional page.
+watch.state().participants;

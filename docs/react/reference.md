@@ -228,19 +228,22 @@ are copied and compared by value. Omit the cursor for the first page.
 | Value | Contract |
 | --- | --- |
 | `WatchStatus.Loading` | No complete page yet; not a successful empty result. |
-| `WatchStatus.Live` | `state.participants` is the participant list for one complete immutable page. An empty participant array is valid. |
+| `WatchStatus.Live` | `state.page` holds one complete immutable page. An empty participant array is valid. |
 | `WatchStatus.Failed` | Inspect `state.error`; correct the cause and create a new watch. |
 | `WatchStatus.Closed` | Final healthy close state; its page is cleared. A prior failure remains a failure on close. |
-| `state.participants` | Ordered participant metadata: application `id()` and `tracks()`. Presence-only participants have no publications. |
+| `WatchStatus.Partial`, `WatchStatus.Stale` | Results are incomplete or not current. A missing row does not prove absence. |
+| `WatchStatus.ResetRequired` | The continuation is no longer valid. Start again without a cursor. |
+| `page.revision()` | Identifies the catalog view, not the revision of the watch observer. |
+| `page.participants()` | Ordered rows with an application `id` and a `publications` array. Presence-only participants have no publications. |
 | `publication.trackId`, `publication.id` | Application track name and exact admitted publication ID, respectively. Use `trackId` for logical lookup. |
-| `publication.kind.tag` | `Video`, `Audio`, or `Data`; data also carries `kind.inner.delivery`. |
-| `state.hasMore`, `state.nextCursor` | Explicit continuation. Replace the watch to request the next page; do not append every page automatically. |
-| `state.cursorExpiresAtUnixSeconds` | Continuation expiry. Invalid, expired or wrong-scope cursors fail explicitly; offer a first-page restart. |
+| `publication.kind.tag` | `Video`, `Audio`, or `Data`; message tracks expose `kind.inner.topicDelivery` on the Data variant. |
+| `page.hasMore()`, `page.nextCursor()` | Explicit continuation. Replace the watch to request the next page; do not append every page automatically. |
+| `page.cursorExpiresAtUnixSeconds()` | `0n` means the cursor expires with the view, not at a wall-clock deadline. |
 
 The default limit is 100 participants, with a maximum of 500. An Agent owns at
 most eight pending/live watches. Each watch retains one current page and allows
-32 independent update cursors, with one pending `next()` per cursor. The server's
-opaque continuation expires after 60 seconds and is bound to the room and limit;
+32 independent update cursors, with one pending `next()` per cursor. The SDK's
+opaque continuation is bound to the room, view and session, not the page limit;
 it does not confer permission. Retained application snapshots remain stable when
 a newer page replaces the current page.
 
@@ -261,7 +264,7 @@ participant.data(trackId): RemoteDataTrack
 ```
 
 Lookup is inert. Use an application-known address or a publication from the
-current Watch page, passing the participant's `id()` and the publication's `trackId`.
+current Watch page, passing the participant's `id` and the publication's `trackId`.
 These logical handles survive temporary absence and replacement but stay pinned
 to their literal room. They do not enumerate participants or publications:
 `agent.participants`, `participant.tracks` and global snapshot catalog/mapping/media

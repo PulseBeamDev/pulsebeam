@@ -495,15 +495,12 @@ async fn catalog_feed(
             if state.status != core_ffi::WatchStatus::Live || state.observation_revision <= after {
                 continue;
             }
-            anyhow::ensure!(state.room == ROOM && state.has_more == Some(false));
-            let participants = state.participants.context("live catalog had no page")?;
+            let page = state.page.context("live catalog had no page")?;
+            anyhow::ensure!(state.room == ROOM && !page.has_more());
             let mut publication = None;
-            for participant in participants {
-                anyhow::ensure!(
-                    participant.id() == "alice",
-                    "unexpected catalog participant"
-                );
-                for track in participant.tracks() {
+            for participant in page.participants() {
+                anyhow::ensure!(participant.id == "alice", "unexpected catalog participant");
+                for track in participant.publications {
                     anyhow::ensure!(
                         publication.is_none() && track.track_id == "feed" && !track.id.is_empty(),
                         "unexpected catalog publication: {track:?}"

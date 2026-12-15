@@ -399,7 +399,6 @@ impl RoomRef {
     #[uniffi::method(default(config = None))]
     pub fn watch(&self, config: Option<core_ffi::WatchConfig>) -> Result<Arc<Watch>, NativeError> {
         Ok(Arc::new(Watch {
-            room: self.runtime.clone(),
             runtime: self.runtime.watch(config.unwrap_or_default())?,
         }))
     }
@@ -444,104 +443,20 @@ impl DataSetRef {
 #[derive(uniffi::Object)]
 pub struct Watch {
     runtime: crate::Watch,
-    room: crate::RoomRef,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 impl Watch {
-    pub fn state(&self) -> CatalogWatchState {
-        CatalogWatchState::new(self.runtime.state(), &self.room)
+    pub fn state(&self) -> core_ffi::WatchState {
+        self.runtime.state()
     }
     pub fn updates(&self) -> Result<Arc<WatchUpdates>, NativeError> {
         Ok(Arc::new(WatchUpdates {
-            room: self.room.clone(),
             runtime: self.runtime.updates()?,
         }))
     }
     pub async fn close(&self) {
         self.runtime.close();
-    }
-}
-
-#[derive(uniffi::Record)]
-pub struct CatalogWatchState {
-    pub observation_revision: u64,
-    pub room: String,
-    pub limit: u32,
-    pub cursor: Vec<u8>,
-    pub status: core_ffi::WatchStatus,
-    pub participants: Option<Vec<Arc<CatalogParticipant>>>,
-    pub has_more: Option<bool>,
-    pub next_cursor: Option<Vec<u8>>,
-    pub cursor_expires_at_unix_seconds: Option<i64>,
-    pub error: Option<core_ffi::ErrorInfo>,
-}
-
-impl CatalogWatchState {
-    fn new(state: core_ffi::WatchState, room: &crate::RoomRef) -> Self {
-        Self {
-            observation_revision: state.observation_revision,
-            room: state.room,
-            limit: state.limit,
-            cursor: state.cursor,
-            status: state.status,
-            participants: state.page.as_ref().map(|page| {
-                page.participants()
-                    .into_iter()
-                    .map(|entry| {
-                        Arc::new(CatalogParticipant {
-                            entry,
-                            room: room.clone(),
-                        })
-                    })
-                    .collect()
-            }),
-            has_more: state.page.as_ref().map(|page| page.has_more()),
-            next_cursor: state.page.as_ref().map(|page| page.next_cursor()),
-            cursor_expires_at_unix_seconds: state
-                .page
-                .as_ref()
-                .map(|page| page.cursor_expires_at_unix_seconds()),
-            error: state.error,
-        }
-    }
-}
-
-#[derive(uniffi::Object)]
-pub struct CatalogParticipant {
-    entry: core_ffi::CatalogParticipantInfo,
-    room: crate::RoomRef,
-}
-
-#[uniffi::export]
-impl CatalogParticipant {
-    pub fn id(&self) -> String {
-        self.entry.id.clone()
-    }
-
-    pub fn tracks(&self) -> Vec<core_ffi::CatalogPublicationInfo> {
-        self.entry.publications.clone()
-    }
-
-    pub fn video(&self, label: String) -> Result<Arc<media::RemoteVideoTrack>, NativeError> {
-        Participant {
-            runtime: self.room.participant(self.entry.id.clone())?,
-        }
-        .video(label)
-    }
-
-    pub fn audio(&self, label: String) -> Result<Arc<media::RemoteAudioTrack>, NativeError> {
-        Participant {
-            runtime: self.room.participant(self.entry.id.clone())?,
-        }
-        .audio(label)
-    }
-
-    pub fn data(&self, label: String) -> Result<Arc<RemoteDataTrack>, NativeError> {
-        Participant {
-            runtime: self.room.participant(self.entry.id.clone())?,
-        }
-        .data(label)
     }
 }
 

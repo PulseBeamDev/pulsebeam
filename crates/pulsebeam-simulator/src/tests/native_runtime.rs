@@ -1805,13 +1805,14 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
                     .next()
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("watch closed"))?;
-                let Some(participants) = state.participants else {
+                let Some(page) = state.page else {
                     continue;
                 };
+                let participants = page.participants();
                 if participants.iter().any(|entry| {
-                    entry.id() == "present-publisher"
+                    entry.id == "present-publisher"
                         && entry
-                            .tracks()
+                            .publications
                             .iter()
                             .any(|track| track.track_id == "events")
                 }) {

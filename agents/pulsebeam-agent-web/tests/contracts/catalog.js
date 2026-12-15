@@ -25,7 +25,7 @@ export async function catalogContract({
       "WASM catalog page",
     );
     const initial = catalogWatch.state();
-    const page = initial;
+    const page = initial.page;
     assert(
       (await catalogFirst.next()).observationRevision ===
         initial.observationRevision,
@@ -40,23 +40,33 @@ export async function catalogContract({
       catalogWatch.state() === initial,
       "state reads share page projection",
     );
-    const metadata = page.participants.find(
-      (participant) => participant.id() === "web-sender",
-    );
+    const entries = page.participants();
+    const metadata = entries.find((entry) => entry.id === "web-sender");
     assert(
-      metadata
-        ?.tracks()
-        .some((publication) => publication.trackId === initialTrack),
+      metadata?.publications.some(
+        (publication) => publication.trackId === initialTrack,
+      ),
       "catalog contains real publication metadata",
     );
-    const presence = page.participants.find(
-      (participant) => participant.id() === "web-catalog-observer",
+    const presence = entries.find(
+      (entry) => entry.id === "web-catalog-observer",
     );
     assert(
-      presence?.tracks().length === 0,
+      presence?.publications.length === 0,
       "Discover-only observer has presence without publication",
     );
-    assert(Object.isFrozen(initial), "catalog state snapshot is immutable");
+    assert(
+      typeof page.revision() === "bigint" &&
+        page.participants() === entries &&
+        Object.isFrozen(initial) &&
+        Object.isFrozen(entries) &&
+        Object.isFrozen(metadata) &&
+        Object.isFrozen(metadata.publications) &&
+        Object.isFrozen(metadata.publications[0]) &&
+        Object.isFrozen(metadata.publications[0].kind) &&
+        !("video" in metadata),
+      "one immutable metadata projection per page, without action handles",
+    );
     const firstPage = catalogAgent
       .room(room)
       .watch({ limit: 1, cursor: new Uint8Array() });
@@ -66,26 +76,32 @@ export async function catalogContract({
         () => firstPage.state().status === WatchStatus.Live,
         "limited catalog page",
       );
-      const limited = firstPage.state();
+      const limited = firstPage.state().page;
+      const cursor = limited.nextCursor();
       assert(
-        limited.hasMore &&
-          limited.participants.length === 1 &&
-          limited.nextCursor?.length > 0,
+        limited.hasMore() &&
+          limited.participants().length === 1 &&
+          cursor.length > 0 &&
+          limited.cursorExpiresAtUnixSeconds() === 0n,
         "public watch returns a usable continuation",
       );
-      continuation = catalogAgent
-        .room(room)
-        .watch({ limit: 100, cursor: limited.nextCursor });
+      const copy = limited.nextCursor();
+      copy[0] ^= 1;
+      assert(
+        cursor[0] === limited.nextCursor()[0] && copy[0] !== cursor[0],
+        "cursor returned by value",
+      );
+      continuation = catalogAgent.room(room).watch({ limit: 100, cursor });
       await until(
         () => continuation.state().status === WatchStatus.Live,
         "public catalog continuation",
       );
-      const rest = continuation.state();
+      const rest = continuation.state().page;
       assert(
-        !rest.hasMore &&
+        !rest.hasMore() &&
           [limited, rest]
-            .flatMap((page) => page.participants.map((p) => p.id()))
-            .join() === initial.participants.map((p) => p.id()).join(),
+            .flatMap((page) => page.participants().map((p) => p.id))
+            .join() === entries.map((p) => p.id).join(),
         "continuation returns the exact remaining rows",
       );
     } finally {
@@ -93,9 +109,8 @@ export async function catalogContract({
       await firstPage.close();
     }
     const serializePage = (page) =>
-      JSON.stringify(
-        page.participants.map((p) => [p.id(), p.tracks()]),
-        (_, value) => (typeof value === "bigint" ? String(value) : value),
+      JSON.stringify(page.participants(), (_, value) =>
+        typeof value === "bigint" ? String(value) : value,
       );
     const retained = serializePage(page);
     metadataPublication = sender.data("catalog-metadata").publish();
@@ -103,12 +118,11 @@ export async function catalogContract({
       () =>
         catalogWatch
           .state()
-          .participants?.some((participant) =>
-            participant
-              .tracks()
-              .some(
-                (publication) => publication.trackId === "catalog-metadata",
-              ),
+          .page?.participants()
+          .some((participant) =>
+            participant.publications.some(
+              (publication) => publication.trackId === "catalog-metadata",
+            ),
           ),
       "WASM catalog metadata replacement",
     );

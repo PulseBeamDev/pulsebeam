@@ -6,13 +6,19 @@ function immutable(value: unknown): unknown {
   if (value instanceof UniffiAbstractObject) return handle(value);
   if (value === null || typeof value !== "object" || ArrayBuffer.isView(value))
     return value;
-  // Only traverse record and array storage lifted for this observation.
+  // Only traverse records, arrays and generated variants lifted for this observation.
   if (
     !Array.isArray(value) &&
-    Object.getPrototypeOf(value) !== Object.prototype
+    Object.getPrototypeOf(value) !== Object.prototype &&
+    !(uniffiTypeNameSymbol in value)
   )
     return value;
   for (const [key, item] of Object.entries(value)) {
+    if (item instanceof Uint8Array) {
+      // Typed arrays cannot be frozen. Keep the lifted bytes private.
+      Object.defineProperty(value, key, { get: () => Uint8Array.from(item) });
+      continue;
+    }
     const child = immutable(item);
     if (child !== item) Reflect.set(value, key, child);
   }
@@ -41,9 +47,7 @@ function isLookup(type: unknown, method: string) {
   if (method === "room") return type === "Agent";
   return (
     (method === "audio" || method === "video" || method === "data") &&
-    (type === "Agent" ||
-      type === "Participant" ||
-      type === "CatalogParticipant")
+    (type === "Agent" || type === "Participant")
   );
 }
 
@@ -54,11 +58,15 @@ function handle(
   const type: unknown = Reflect.get(raw, uniffiTypeNameSymbol);
   let children: Children | undefined;
   let current: Observation | undefined;
+  let participants: unknown;
   const wrapped = new Proxy(raw, {
     get(target, key, receiver) {
       const method: unknown = Reflect.get(target, key, receiver);
       if (typeof method !== "function" || Object.hasOwn(target, key))
         return method;
+      if (key === "participants" && type === "CatalogPage") {
+        return () => (participants ??= immutable(method.call(target)));
+      }
       if (key === "state") {
         return () => {
           const next: Observation = method.call(target);
@@ -72,6 +80,7 @@ function handle(
       if (key === "uniffiDestroy") {
         return () => {
           current = undefined;
+          participants = undefined;
           children?.clear();
           const owner = parents.get(wrapped);
           if (owner) {

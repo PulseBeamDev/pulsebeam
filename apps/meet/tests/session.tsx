@@ -3,7 +3,12 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { MeetApp } from "../components/MeetApp";
 import { AgentStatus, WatchStatus, DataDelivery } from "@pulsebeam/react";
-import { AgentError, ErrorCode, type CatalogParticipant } from "@pulsebeam/web";
+import {
+  AgentError,
+  ErrorCode,
+  CatalogPublicationKind,
+  type CatalogParticipantInfo,
+} from "@pulsebeam/web";
 import {
   captures,
   displays,
@@ -240,17 +245,36 @@ await flush(() =>
   }),
 );
 const activeWatch = () => sdk.watches().at(-1)!;
-const firstParticipants = [
+const topic = (topicDelivery: DataDelivery) =>
+  new CatalogPublicationKind.Data({
+    clockRate: 90000,
+    lowDelay: false,
+    dependencyDescriptor: false,
+    requireDescriptor: false,
+    captureTime: false,
+    requireCaptureTime: false,
+    refreshable: false,
+    topicDelivery,
+  });
+const firstParticipants: CatalogParticipantInfo[] = [
   {
     id: "admitted-alice",
     publications: [
       {
         id: "self-chat",
         trackId: "chat",
-        kind: { tag: "Data", inner: { delivery: DataDelivery.Reliable } },
+        kind: topic(DataDelivery.Reliable),
       },
-      { id: "self-audio", trackId: "microphone", kind: { tag: "Audio" } },
-      { id: "self-video", trackId: "camera", kind: { tag: "Video" } },
+      {
+        id: "self-audio",
+        trackId: "microphone",
+        kind: new CatalogPublicationKind.Audio(),
+      },
+      {
+        id: "self-video",
+        trackId: "camera",
+        kind: new CatalogPublicationKind.Video(),
+      },
     ],
   },
   {
@@ -259,16 +283,28 @@ const firstParticipants = [
       {
         id: "remote-chat",
         trackId: "chat",
-        kind: { tag: "Data", inner: { delivery: DataDelivery.Reliable } },
+        kind: topic(DataDelivery.Reliable),
       },
       {
         id: "remote-reactions",
         trackId: "reactions",
-        kind: { tag: "Data", inner: { delivery: DataDelivery.Unreliable } },
+        kind: topic(DataDelivery.Unreliable),
       },
-      { id: "remote-audio", trackId: "microphone", kind: { tag: "Audio" } },
-      { id: "remote-camera", trackId: "camera", kind: { tag: "Video" } },
-      { id: "remote-screen", trackId: "screen", kind: { tag: "Video" } },
+      {
+        id: "remote-audio",
+        trackId: "microphone",
+        kind: new CatalogPublicationKind.Audio(),
+      },
+      {
+        id: "remote-camera",
+        trackId: "camera",
+        kind: new CatalogPublicationKind.Video(),
+      },
+      {
+        id: "remote-screen",
+        trackId: "screen",
+        kind: new CatalogPublicationKind.Video(),
+      },
     ],
   },
   { id: "quiet-observer", publications: [] },
@@ -279,15 +315,16 @@ const continuation = Object.freeze(
 const page = (participants = firstParticipants, hasMore = true) =>
   flush(() => {
     const watch = activeWatch();
+    const revision = watch.state().observationRevision + 1n;
     watch.change({
       status: WatchStatus.Live,
-      participants: participants.map((participant) => ({
-        id: () => participant.id,
-        tracks: () => participant.publications,
-      })) as unknown as CatalogParticipant[],
-      hasMore,
-      nextCursor: Uint8Array.from(hasMore ? continuation : []),
-      cursorExpiresAtUnixSeconds: 1000n,
+      page: {
+        revision: () => revision,
+        participants: () => participants,
+        hasMore: () => hasMore,
+        nextCursor: () => Uint8Array.from(hasMore ? continuation : []),
+        cursorExpiresAtUnixSeconds: () => 0n,
+      },
     });
   });
 assert.match(document.body.textContent!, /Loading participants/);
@@ -354,9 +391,7 @@ await flush(() => {
       code: ErrorCode.InvalidArgument,
       message: "Catalog cursor expired",
     },
-    participants: undefined,
-    hasMore: undefined,
-    nextCursor: undefined,
+    page: undefined,
   });
 });
 assert.match(document.body.textContent!, /continuation is invalid or expired/);

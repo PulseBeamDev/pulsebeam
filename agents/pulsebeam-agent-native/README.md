@@ -77,16 +77,17 @@ decoder, including when the local input is already encoded.
 ## Discover one bounded live page
 
 Use `agent.room(name).watch()` to own a live catalog page independently of media
-subscriptions. Node and Python expose `Watch`, `CatalogWatchState`,
+subscriptions. Node and Python expose `Watch`, `WatchState`,
 `WatchUpdates`, `WatchConfig` and `WatchStatus`.
 The default limit is 100 participants, maximum 500; an Agent can own eight
 pending/live watches. Supply a `WatchConfig` to select the immutable limit and
 cursor. State starts Loading, not as a successful empty page.
 
-A Live state's page contains participant IDs, application external IDs and
-publication metadata, including participants with no publications. In generated
-Python, read `state.participants`, `state.has_more` and `state.next_cursor`;
-Node uses the corresponding camelCase properties.
+For a Live state, read `state.page.participants()`. Each row contains an
+application `id` and a `publications` list, which may be empty. Use
+`room.participant(entry.id)` to look up a participant for media or data.
+Python exposes `page.has_more()` and `page.next_cursor()`; Node uses
+`page.hasMore()` and `page.nextCursor()`.
 Retained page values stay stable across updates. The SDK retains one current page
 per watch, not a history or every continuation.
 

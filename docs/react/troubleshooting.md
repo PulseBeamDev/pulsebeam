@@ -100,12 +100,12 @@ participant ID, kind, and track ID.
 | --- | --- |
 | Loading roster | No complete page is available yet. Check session connectivity; do not display loading as an empty successful roster. |
 | Permission failure | Check Discover for the exact watched room. Subscribe grants do not authorize metadata. Correct authorization and create a new watch. |
-| Expired or invalid continuation | Choose First page, omitting the cursor. A token belongs to one room and limit and expires after 60 seconds; do not reuse it with a changed scope. |
+| Expired or invalid continuation | Choose First page, omitting the cursor. A cursor belongs to one room view and session. Restart on `WatchStatus.ResetRequired`. |
 | Eight-watch capacity error | Release unused watch owners. Closing only an update cursor does not release its watch. |
 | Participant without publications | Presence-only participants are valid. Do not invent subscriptions or hide the participant because the publication list is empty. |
 | Media continues after watch close | Expected for an independently held subscription. Close the receive owner separately when it is no longer needed. |
 
-Use `state.hasMore` to enable Next page. Do not retry expired continuations in a
+Use `state.page?.hasMore()` to enable Next page. Do not retry expired continuations in a
 loop or traverse all pages to reconstruct a global roster. See the
 [bounded roster example](/react/guides#remote-discovery-and-video-receive-policy).
 

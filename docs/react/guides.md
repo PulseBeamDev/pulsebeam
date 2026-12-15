@@ -109,15 +109,15 @@ fetch every page or receive every publication:
 <<< ./Roster.tsx
 
 Mount this roster with a key containing `roomName` when changing rooms, so its
-continuation resets. A cursor is short-lived and bound to the room and limit.
+continuation resets. A cursor belongs to one room view and session.
 If a continuation expires, First page creates a fresh first-page watch. For an
 initial permission failure, correct authorization and remount the roster rather
 than treating failure as an empty page. Old application-retained pages stay
 stable; the SDK retains only its current page.
 
 Select publications only from the displayed page. A `Video` metadata entry maps
-to `room.participant(info.id()).video(publication.trackId)`; use `.audio` or
-`.data` for the other kinds. Skip `info.id() === agent.state().participantId` before
+to `room.participant(info.id).video(publication.trackId)`; use `.audio` or
+`.data` for the other kinds. Skip `info.id === agent.state().participantId` before
 creating receive owners. Presence-only entries still belong in the roster.
 Equivalent lookups already preserve ownership across renders.
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   AgentError,
   AgentStatus,
@@ -105,8 +105,9 @@ export function Room({
   const watch = useWatch(pinnedRoom, { limit: 100, cursor });
   const catalogState = watch?.state();
   const page =
-    catalogState?.status === WatchStatus.Live ? catalogState : undefined;
-  const participants = useMemo(() => page?.participants ?? [], [page]);
+    catalogState?.status === WatchStatus.Live ? catalogState.page : undefined;
+  const participants = page?.participants() ?? [];
+  const hasMore = page?.hasMore() ?? false;
   const firstPage = () => {
     setCatalogScope({ room, cursor: new Uint8Array() });
   };
@@ -459,10 +460,10 @@ export function Room({
             </Button>
             <Button
               size="small"
-              disabled={!page?.hasMore}
+              disabled={!hasMore}
               onClick={() => {
-                if (page?.hasMore && page.nextCursor)
-                  setCatalogScope({ room, cursor: page.nextCursor });
+                if (page && hasMore)
+                  setCatalogScope({ room, cursor: page.nextCursor() });
               }}
             >
               Next page
@@ -471,7 +472,8 @@ export function Room({
           {!catalogState || catalogState.status === WatchStatus.Loading ? (
             <Typography role="status">Loading participants…</Typography>
           ) : null}
-          {catalogState?.status === WatchStatus.Failed && (
+          {(catalogState?.status === WatchStatus.Failed ||
+            catalogState?.status === WatchStatus.ResetRequired) && (
             <Alert severity="error">
               {cursor?.length
                 ? "This continuation is invalid or expired. Return to the First page."
@@ -481,7 +483,7 @@ export function Room({
           )}
           {page && (
             <Typography variant="caption">
-              {page.hasMore
+              {hasMore
                 ? "More participants are available."
                 : "End of this page list."}
             </Typography>
@@ -491,15 +493,11 @@ export function Room({
             spacing={1}
             sx={{ overflow: "auto", flex: 1, minHeight: 0 }}
           >
-            {participants.map((participant) => (
+            {participants.map(({ id }) => (
               <Chip
-                key={participant.id()}
+                key={id}
                 size="small"
-                label={
-                  participant.id() === participantId
-                    ? `${participant.id()} (you)`
-                    : participant.id()
-                }
+                label={id === participantId ? `${id} (you)` : id}
               />
             ))}
             {spotlight && tile(null)}

@@ -73,7 +73,6 @@ pub struct CatalogParticipantInfo {
 pub struct CatalogPage {
     pub(crate) revision: u64,
     pub(crate) participants: Vec<CatalogParticipantInfo>,
-    pub(crate) has_more: bool,
     pub(crate) next_cursor: Vec<u8>,
     pub(crate) cursor_expires_at_unix_seconds: i64,
 }
@@ -93,7 +92,7 @@ impl CatalogPage {
         self.participants.clone()
     }
     pub fn has_more(&self) -> bool {
-        self.has_more
+        !self.next_cursor.is_empty()
     }
     pub fn next_cursor(&self) -> Vec<u8> {
         self.next_cursor.clone()

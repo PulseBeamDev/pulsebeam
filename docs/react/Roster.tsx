@@ -14,7 +14,10 @@ export function Roster({
   const first = () => setCursor(undefined);
   if (!state || state.status === WatchStatus.Loading)
     return <p>Loading roster…</p>;
-  if (state.status === WatchStatus.Failed) {
+  if (
+    state.status === WatchStatus.Failed ||
+    state.status === WatchStatus.ResetRequired
+  ) {
     return (
       <section>
         <p role="alert">{state.error?.message ?? "Roster unavailable"}</p>
@@ -22,28 +25,30 @@ export function Roster({
       </section>
     );
   }
-  const { participants, hasMore, nextCursor } = state;
-  if (!participants) return <p>Roster closed</p>;
+  const { page } = state;
+  if (!page || state.status !== WatchStatus.Live)
+    return <p>Roster unavailable</p>;
+  const participants = page.participants();
   return (
     <section>
       {participants.length === 0 && <p>No participants on this page.</p>}
       <ul>
-        {participants.map((participant) => (
-          <li key={participant.id()}>
-            {participant.id()}
-            {participant.tracks().length === 0
+        {participants.map(({ id, publications }) => (
+          <li key={id}>
+            {id}
+            {publications.length === 0
               ? " · present, no publications"
-              : ` · ${participant
-                  .tracks()
-                  .map((track) => track.trackId)
-                  .join(", ")}`}
+              : ` · ${publications.map((track) => track.trackId).join(", ")}`}
           </li>
         ))}
       </ul>
       <button onClick={first} disabled={!cursor}>
         First page
       </button>
-      <button disabled={!hasMore} onClick={() => setCursor(nextCursor)}>
+      <button
+        disabled={!page.hasMore()}
+        onClick={() => setCursor(page.nextCursor())}
+      >
         Next page
       </button>
     </section>

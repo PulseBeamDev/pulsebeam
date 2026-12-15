@@ -226,7 +226,7 @@ assert.throws(
 const watch = room.watch();
 assert.equal(watch.state().status, WatchStatus.Loading);
 assert.equal(
-  watch.state().participants,
+  watch.state().page,
   undefined,
   "pending is not an empty admitted page",
 );
@@ -237,6 +237,12 @@ assert.equal(
   continuation.state().cursor[1],
   1,
   "owner does not alias the caller's cursor",
+);
+continuation.state().cursor.fill(0);
+assert.equal(
+  continuation.state().cursor[1],
+  1,
+  "cached scope bytes are private",
 );
 const watchUpdates = watch.updates();
 assert.equal((await watchUpdates.next()).status, WatchStatus.Loading);

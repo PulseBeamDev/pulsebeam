@@ -146,7 +146,6 @@ impl Catalogs {
                 CatalogPage {
                     revision: page.revision,
                     participants,
-                    has_more: false,
                     next_cursor: Vec::new(),
                     cursor_expires_at_unix_seconds: 0,
                 }
@@ -260,7 +259,6 @@ impl Catalogs {
                             CatalogPage {
                                 revision: view.view_revision,
                                 participants,
-                                has_more: !next_cursor.is_empty(),
                                 next_cursor,
                                 cursor_expires_at_unix_seconds: 0,
                             }
