@@ -311,28 +311,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-stream"
-version = "0.3.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b5a71a6f37880a80d1d7f19efd781e4b5de42c88f0722cc13bcb6cc2cfe8476"
-dependencies = [
- "async-stream-impl",
- "futures-core",
- "pin-project-lite",
-]
-
-[[package]]
-name = "async-stream-impl"
-version = "0.3.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7c24de15d275a1ecfd47a380fb4d5ec9bfe0933f309ed5e705b775596a3574d"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
-]
-
-[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -427,28 +405,6 @@ dependencies = [
  "mime",
  "pin-project-lite",
  "sync_wrapper",
- "tower-layer",
- "tower-service",
- "tracing",
-]
-
-[[package]]
-name = "axum-extra"
-version = "0.12.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be44683b41ccb9ab2d23a5230015c9c3c55be97a25e4428366de8873103f7970"
-dependencies = [
- "axum",
- "axum-core",
- "bytes",
- "futures-core",
- "futures-util",
- "headers",
- "http",
- "http-body",
- "http-body-util",
- "mime",
- "pin-project-lite",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -1113,7 +1069,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tinytemplate",
- "tokio",
  "walkdir",
 ]
 
@@ -1827,19 +1782,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "futures-concurrency"
-version = "7.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "175cd8cca9e1d45b87f18ffa75088f2099e3c4fe5e2f83e42de112560bea8ea6"
-dependencies = [
- "fixedbitset 0.5.7",
- "futures-core",
- "futures-lite",
- "pin-project",
- "smallvec",
-]
-
-[[package]]
 name = "futures-core"
 version = "0.3.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2118,30 +2060,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f467dd6dccf739c208452f8014c75c18bb8301b050ad1cfb27153803edb0f51"
 dependencies = [
  "foldhash 0.2.0",
-]
-
-[[package]]
-name = "headers"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3314d5adb5d94bcdf56771f2e50dbbc80bb4bdf88967526706205ac9eff24eb"
-dependencies = [
- "base64",
- "bytes",
- "headers-core",
- "http",
- "httpdate",
- "mime",
- "sha1 0.10.6",
-]
-
-[[package]]
-name = "headers-core"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54b4a22553d4242c49fddb9ba998a99962b5cc6f22cb5a3482bec22522403ce4"
-dependencies = [
- "http",
 ]
 
 [[package]]
@@ -2490,7 +2408,7 @@ dependencies = [
  "crc",
  "hmac 0.13.0",
  "serde",
- "sha1 0.11.0",
+ "sha1",
  "str0m-proto",
  "subtle",
  "tracing",
@@ -3099,9 +3017,6 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
-dependencies = [
- "parking_lot_core",
-]
 
 [[package]]
 name = "once_cell_polyfill"
@@ -3721,7 +3636,6 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "axum",
- "axum-extra",
  "base32",
  "base64",
  "bytes",
@@ -3732,12 +3646,10 @@ dependencies = [
  "futures-lite",
  "hex",
  "hyper",
- "indexmap",
  "metrics",
  "metrics-exporter-prometheus",
  "mimalloc",
  "more-asserts",
- "parking_lot",
  "pprof",
  "prost 0.14.4",
  "pulsebeam-agent-core",
@@ -3784,7 +3696,6 @@ dependencies = [
  "utoipa",
  "uuid",
  "vstd",
- "zerocopy",
 ]
 
 [[package]]
@@ -3846,13 +3757,11 @@ dependencies = [
  "pulsebeam-server",
  "pulsebeam-testdata",
  "serde",
- "serde-wasm-bindgen",
  "serde_json",
  "spin 0.10.0",
  "thirtyfour",
  "thiserror 2.0.20",
  "tokio",
- "tokio-util",
  "uniffi",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -3897,7 +3806,6 @@ dependencies = [
  "pulsebeam",
  "pulsebeam-agent-native",
  "pulsebeam-core",
- "pulsebeam-proto",
  "pulsebeam-runtime",
  "pulsebeam-server",
  "pulsebeam-testdata",
@@ -3907,7 +3815,6 @@ dependencies = [
  "tachyonix",
  "time",
  "tokio",
- "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]
@@ -3971,7 +3878,6 @@ dependencies = [
  "pulsebeam-core",
  "tokio",
  "tokio-util",
- "tracing",
 ]
 
 [[package]]
@@ -4032,37 +3938,27 @@ dependencies = [
 name = "pulsebeam-runtime"
 version = "0.3.2"
 dependencies = [
- "async-stream",
  "axum",
- "backtrace",
  "bytes",
  "core_affinity",
- "criterion",
  "futures",
- "futures-concurrency",
- "futures-lite",
  "futures-test",
  "libc",
  "metrics",
- "once_cell",
- "parking_lot",
  "pulsebeam-core",
  "pulsebeam-queue",
  "pulsebeam-sim-net",
  "pulsebeam-steer",
- "pulsebeam-tcp",
  "pulsebeam-udp",
  "rand 0.10.2",
  "rustix",
  "socket2",
  "systemstat",
- "thiserror 2.0.20",
  "thread-priority",
  "tokio",
  "tokio-util",
  "tracing",
  "vstd",
- "zerocopy",
 ]
 
 [[package]]
@@ -4092,7 +3988,6 @@ version = "0.3.2"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64",
  "bolero-generator",
  "bytes",
  "chitchat",
@@ -4106,7 +4001,6 @@ dependencies = [
  "libc",
  "openh264",
  "opus",
- "opusic-sys",
  "pulsebeam",
  "pulsebeam-agent-core",
  "pulsebeam-agent-lite",
@@ -4123,8 +4017,6 @@ dependencies = [
  "pulsebeam-udp",
  "rand 0.10.2",
  "rand_chacha 0.9.0",
- "rcgen",
- "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -4141,14 +4033,6 @@ name = "pulsebeam-steer"
 version = "0.3.2"
 dependencies = [
  "base32",
-]
-
-[[package]]
-name = "pulsebeam-tcp"
-version = "0.3.2"
-dependencies = [
- "bytes",
- "tokio",
 ]
 
 [[package]]
@@ -4879,17 +4763,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde-wasm-bindgen"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8302e169f0eddcc139c70f139d19d6467353af16f9fce27e8c30158036a1e16b"
-dependencies = [
- "js-sys",
- "serde",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "serde_core"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4964,17 +4837,6 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
-]
-
-[[package]]
-name = "sha1"
-version = "0.10.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3bf829a2d51ab4a5ddf1352d8470c140cadc8301b2ae1789db023f01cedd6ba"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
 ]
 
 [[package]]
@@ -5947,7 +5809,7 @@ dependencies = [
  "rand 0.10.2",
  "rustls",
  "rustls-pki-types",
- "sha1 0.11.0",
+ "sha1",
  "thiserror 2.0.20",
 ]
 

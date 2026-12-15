@@ -15,4 +15,3 @@ chitchat = "=0.13.0"
 pulsebeam-core = { path = "../pulsebeam-core", default-features = false }
 tokio.workspace = true
 tokio-util.workspace = true
-tracing.workspace = true

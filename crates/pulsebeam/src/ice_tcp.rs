@@ -278,7 +278,9 @@ pub(crate) struct TcpPacket {
 impl TcpPacket {
     pub(crate) fn fixture(route: FlowRoute, packet: &[u8]) -> Self {
         let (sender, _) = inbox(1, usize::from(u16::MAX)).unwrap();
-        sender.packet(route, packet, ReceiveTime::now()).unwrap()
+        sender
+            .packet(route, packet.to_vec(), ReceiveTime::now())
+            .unwrap()
     }
 }
 
@@ -311,7 +313,7 @@ impl InboxSender {
     fn packet(
         &self,
         route: FlowRoute,
-        packet: &[u8],
+        packet: Vec<u8>,
         received_at: ReceiveTime,
     ) -> io::Result<TcpPacket> {
         let slot = self
@@ -321,7 +323,7 @@ impl InboxSender {
             .map_err(|_| io::Error::other("ICE-TCP ingress frame quota full"))?;
         Ok(TcpPacket {
             route,
-            packet: packet.to_vec(),
+            packet,
             received_at,
             _slot: slot,
         })
@@ -574,7 +576,7 @@ async fn flow(
             cancel: cancel.clone(),
             max_frame_bytes: limits.max_frame_bytes,
         };
-        let first_stun = sender.packet(route, &first, received_at)?;
+        let first_stun = sender.packet(route, first, received_at)?;
         sender
             .channel
             .try_send(Adoption {
@@ -615,7 +617,7 @@ async fn flow(
             }
             nulls = 0;
             if !sender
-                .packet(route, &packet, ReceiveTime::now())
+                .packet(route, packet, ReceiveTime::now())
                 .is_ok_and(|packet| port.offer(EndpointInput::Tcp(TcpInput::Frame(packet))))
             {
                 metrics::counter!("ice_tcp_ingress_close", "reason" => "full_or_closed")

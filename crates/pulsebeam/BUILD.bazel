@@ -956,7 +956,7 @@ test_suite(
     tests = [
         # Run the real ICE-TCP pair once, under the native owner's resource reservation.
         ":transport_conformance",
-        "//crates/pulsebeam-tcp:unit_tests",
+        "//crates/pulsebeam-runtime:unit_tests",
         "//crates/pulsebeam-udp:transport_conformance",
     ],
 )

@@ -1,9 +1,12 @@
 use std::{
-    sync::atomic::Ordering,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, Wake, Waker},
 };
 
-use crate::sync::{Arc, AtomicWaker, atomic::AtomicBool};
+use futures::task::AtomicWaker;
 
 /// One stable producer waker per endpoint lifetime. The current executor
 /// registers anew after every move; producers never learn a worker address.

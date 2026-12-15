@@ -20,7 +20,6 @@ js-sys = "0.3.104"
 log = "0.4"
 spin = "0.10.0"
 serde = { version = "1", features = ["derive"] }
-serde-wasm-bindgen = "0.6"
 thiserror.workspace = true
 uniffi = { version = "=0.31.0", default-features = false, features = ["wasm-unstable-single-threaded"] }
 wasm-bindgen = "0.2.127"
@@ -65,7 +64,6 @@ pulsebeam-agent-lite = { path = "../pulsebeam-agent-lite" }
 pulsebeam-testdata = { path = "../../crates/pulsebeam-testdata" }
 pulsebeam = { path = "../../crates/pulsebeam" }
 pulsebeam-runtime = { path = "../../crates/pulsebeam-runtime" }
-tokio-util.workspace = true
 pulsebeam-server = { path = "../../server/rust" }
 pulsebeam-core = { path = "../../crates/pulsebeam-core" }
 pulsebeam-proto = { path = "../../crates/pulsebeam-proto" }

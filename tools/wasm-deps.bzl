@@ -8,7 +8,6 @@ WASM_DEPS = {
         "@wasm_crates//:log",
         "@wasm_crates//:spin",
         "@wasm_crates//:serde",
-        "@wasm_crates//:serde-wasm-bindgen",
         "@wasm_crates//:thiserror",
         "@wasm_crates//:uniffi",
         "@wasm_crates//:wasm-bindgen",

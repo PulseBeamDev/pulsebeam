@@ -12,7 +12,6 @@ js-sys = { version = "0.3.104", default-features = true, features = [] }
 log = { version = "0.4", default-features = true, features = [] }
 spin = { version = "0.10.0", default-features = true, features = [] }
 serde = { version = "1", default-features = true, features = ["derive"] }
-serde-wasm-bindgen = { version = "0.6", default-features = true, features = [] }
 thiserror = { version = "2.0", default-features = true, features = [] }
 uniffi = { version = "=0.31.0", default-features = false, features = ["wasm-unstable-single-threaded"] }
 wasm-bindgen = { version = "0.2.127", default-features = true, features = [] }

@@ -428,7 +428,7 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
         let route = flow.route;
         let (sender, _inbox) = inbox(1, 128).unwrap();
         let packet = sender
-            .packet(route, b"pending", ReceiveTime::now())
+            .packet(route, b"pending".to_vec(), ReceiveTime::now())
             .unwrap();
         let (accepted, _, _) = crate::control::application_only_test_connection_and_binding();
         let (mut transport, ingress) = crate::participant::transport::RtcDriver::new(
@@ -449,12 +449,12 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
         // Admission does not free the frame quota before RTC consumes it.
         assert!(
             sender
-                .packet(route, b"overflow", ReceiveTime::now())
+                .packet(route, b"overflow".to_vec(), ReceiveTime::now())
                 .is_err()
         );
         transport.receive_pending();
         let queued = sender
-            .packet(route, b"deferred", ReceiveTime::now())
+            .packet(route, b"deferred".to_vec(), ReceiveTime::now())
             .unwrap();
         assert!(
             adopted
@@ -465,7 +465,7 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
         transport.disconnect();
         assert!(
             sender
-                .packet(route, b"released", ReceiveTime::now())
+                .packet(route, b"released".to_vec(), ReceiveTime::now())
                 .is_ok()
         );
         let (flow, _outgoing) = fixture(address(1), local, remote, 1);

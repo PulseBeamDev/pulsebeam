@@ -19,11 +19,10 @@ rust_library(
     srcs = glob(["src/**/*.rs"], exclude = ["src/bin/**"]),
     compile_data = glob(["README.md", "src/**"], exclude = ["src/**/*.rs"]),
     edition = crate_edition(),
-    crate_features = ["parking_lot", "http"],
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = _RUNTIME_DEPS + ["//crates/pulsebeam-tcp:pulsebeam-tcp", "//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-core:pulsebeam-core", "//crates/pulsebeam-udp:pulsebeam-udp"],
+    deps = _RUNTIME_DEPS + ["//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-core:pulsebeam-core", "//crates/pulsebeam-udp:pulsebeam-udp"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 
@@ -35,12 +34,12 @@ rust_library(
     srcs = glob(["src/**/*.rs"], exclude = ["src/bin/**"]),
     compile_data = glob(["README.md", "src/**"], exclude = ["src/**/*.rs"]),
     edition = crate_edition(),
-    crate_features = ["parking_lot", "sim", "http"],
+    crate_features = ["sim"],
     rustc_flags = ["-Copt-level=2", "-Cdebug-assertions=yes", "-Coverflow-checks=yes"],
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = _RUNTIME_DEPS + ["//crates/pulsebeam-sim-net", "//crates/pulsebeam-tcp:pulsebeam-tcp", "//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-core", "//crates/pulsebeam-steer:pulsebeam-steer", "//crates/pulsebeam-udp:pulsebeam-udp-sim"],
+    deps = _RUNTIME_DEPS + ["//crates/pulsebeam-sim-net", "//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-core", "//crates/pulsebeam-steer:pulsebeam-steer", "//crates/pulsebeam-udp:pulsebeam-udp-sim"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 
@@ -54,18 +53,16 @@ verus_proof_test(
 rust_test(
     name = "unit_tests",
     crate = ":pulsebeam-runtime",
-    crate_features = ["parking_lot", "http"],
     lint_config = ":lints",
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True),
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    
 )
 
 rust_test(
     name = "steering_tests",
     crate = ":pulsebeam-runtime-sim",
-    crate_features = ["parking_lot", "sim", "http"],
+    crate_features = ["sim"],
     args = ["net::bound_udp::tests::", "net::udp_sim::tests::"],
     lint_config = ":lints",
     aliases = aliases(normal_dev = True, proc_macro_dev = True),

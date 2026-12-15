@@ -7,7 +7,7 @@ use tokio::{
 
 pub struct DestinationServer {
     address: SocketAddr,
-    shutdown: tokio_util::sync::CancellationToken,
+    shutdown: pulsebeam_runtime::sync::CancellationToken,
     thread: Option<std::thread::JoinHandle<TestResult<()>>>,
 }
 
@@ -39,7 +39,7 @@ impl DestinationServer {
         let listener = socket.listen(128)?;
         let address = listener.local_addr()?;
         let listener = listener.into_std()?;
-        let shutdown = tokio_util::sync::CancellationToken::new();
+        let shutdown = pulsebeam_runtime::sync::CancellationToken::new();
         let cancellation = shutdown.clone();
         let utc_policy = std::env::var_os("PULSEBEAM_TEST_UTC_POLICY").map_or_else(
             || std::path::Path::new(file!()).with_file_name("leap-seconds.list"),

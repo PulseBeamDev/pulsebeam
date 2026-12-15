@@ -20,7 +20,6 @@ mimalloc = { version = "0.1.52" }
 pulsebeam-agent-native = { path = "../../agents/pulsebeam-agent-native" }
 pulsebeam-core = { path = "../pulsebeam-core" }
 pulsebeam-server = { path = "../../server/rust" }
-pulsebeam-proto.workspace = true
 pulsebeam-testdata = { path = "../pulsebeam-testdata" }
 rand.workspace = true
 reqwest = "0.13.4"
@@ -34,7 +33,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 [dev-dependencies]
 pulsebeam = { path = "../pulsebeam" }
 pulsebeam-runtime = { path = "../pulsebeam-runtime" }
-tokio-util.workspace = true
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 # tikv-jemallocator = { version = "0.7.0", features = [

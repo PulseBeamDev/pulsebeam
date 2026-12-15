@@ -17,7 +17,6 @@ pub mod buggify;
 pub mod collections;
 pub mod fatal;
 pub mod net;
-pub mod prelude;
 pub mod rand;
 pub mod role;
 pub mod rt;

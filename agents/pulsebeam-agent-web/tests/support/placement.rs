@@ -20,7 +20,7 @@ impl DestinationServer {
                 listener,
                 tls.https,
                 address,
-                tokio_util::sync::CancellationToken::new(),
+                pulsebeam_runtime::sync::CancellationToken::new(),
             ));
             Ok(node)
         })

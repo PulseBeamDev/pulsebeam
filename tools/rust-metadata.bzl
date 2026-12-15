@@ -18,7 +18,6 @@ CARGO_METADATA_INPUTS = [
     "//crates/pulsebeam-queue:cargo_metadata_inputs",
     "//crates/pulsebeam-link:cargo_metadata_inputs",
     "//crates/pulsebeam-transport:cargo_metadata_inputs",
-    "//crates/pulsebeam-tcp:cargo_metadata_inputs",
     "//crates/pulsebeam-udp:cargo_metadata_inputs",
     "//crates/pulsebeam-sim-net:cargo_metadata_inputs",
     "//crates/pulsebeam-simulator:cargo_metadata_inputs",

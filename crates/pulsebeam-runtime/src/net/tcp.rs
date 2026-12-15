@@ -1,11 +1,13 @@
-//! TCP sockets, framed connections, and optional HTTP serving at the runtime boundary.
+//! TCP listeners, HTTP serving and RFC 4571 media framing.
 
-#[cfg(feature = "http")]
-use std::future::Future;
 use std::{
+    future::{Future, poll_fn},
     io,
     net::{SocketAddr, SocketAddrV6},
+    pin::Pin,
+    task::{Context, Poll},
 };
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 #[cfg(feature = "sim")]
 use pulsebeam_sim_net::net as simulated;
@@ -38,7 +40,7 @@ impl TcpListener {
     }
 }
 
-#[cfg(all(feature = "sim", feature = "http"))]
+#[cfg(feature = "sim")]
 impl axum::serve::Listener for TcpListener {
     type Io = TcpStream;
     type Addr = SocketAddr;
@@ -96,17 +98,182 @@ fn bind_native(addr: SocketAddr, ipv6_only: bool) -> io::Result<TcpListener> {
     TcpListener::from_std(socket.into())
 }
 
-/// A framed TCP connection. Framing limits and protocol policy belong to the caller.
-pub type Connection = TcpStream;
-pub type Reader = pulsebeam_tcp::FrameReader<OwnedReadHalf>;
-pub type Writer<W = OwnedWriteHalf> = pulsebeam_tcp::FrameWriter<W>;
-
-pub fn split(connection: Connection, max_frame_bytes: usize) -> io::Result<(Reader, Writer)> {
-    pulsebeam_tcp::framed(connection.into_split(), max_frame_bytes)
+/// A cancellation-safe, bounded RFC 4571 frame reader.
+pub struct Reader<R> {
+    io: R,
+    max: usize,
+    header: [u8; 2],
+    header_read: usize,
+    payload: Vec<u8>,
+    payload_read: usize,
+    ended: bool,
 }
 
+/// An RFC 4571 frame writer. Retire the stream if a send is cancelled or fails.
+pub struct Writer<W> {
+    io: W,
+    max: usize,
+}
+
+/// Split a TCP flow into independent RFC 4571 halves with the same frame limit.
+pub fn split(
+    stream: TcpStream,
+    max_frame_bytes: usize,
+) -> io::Result<(Reader<OwnedReadHalf>, Writer<OwnedWriteHalf>)> {
+    let (read, write) = stream.into_split();
+    let writer = Writer::new(write, max_frame_bytes)?;
+    Ok((Reader::new(read, max_frame_bytes), writer))
+}
+
+impl<R: AsyncRead + Unpin> Reader<R> {
+    fn new(io: R, max: usize) -> Self {
+        Self {
+            io,
+            max,
+            header: [0; 2],
+            header_read: 0,
+            payload: Vec::new(),
+            payload_read: 0,
+            ended: false,
+        }
+    }
+
+    /// Whether an incomplete frame has consumed any stream bytes.
+    /// Callers can use this to distinguish an idle peer from a stalled frame.
+    pub fn is_partial(&self) -> bool {
+        self.header_read != 0
+    }
+
+    /// Receive a complete frame. `None` is clean EOF; an empty frame is legal.
+    ///
+    /// Partial headers/payloads at EOF are errors. Invalid lengths are rejected
+    /// before allocation. After an error the reader is terminal.
+    pub async fn recv(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if self.ended {
+            return Ok(None);
+        }
+        let result = self.recv_inner().await;
+        if result.is_err() || matches!(result, Ok(None)) {
+            self.ended = true;
+        }
+        result
+    }
+
+    async fn recv_inner(&mut self) -> io::Result<Option<Vec<u8>>> {
+        while self.header_read < 2 {
+            let remaining = self
+                .header
+                .get_mut(self.header_read..)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            let n = self.io.read(remaining).await?;
+            if n == 0 {
+                return if self.header_read == 0 {
+                    Ok(None)
+                } else {
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                };
+            }
+            self.header_read = self
+                .header_read
+                .checked_add(n)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            if self.header_read == 2 {
+                let len = usize::from(u16::from_be_bytes(self.header));
+                if len > self.max {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "RFC 4571 frame exceeds limit",
+                    ));
+                }
+                self.payload.resize(len, 0);
+            }
+        }
+        while self.payload_read < self.payload.len() {
+            let remaining = self
+                .payload
+                .get_mut(self.payload_read..)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            let n = self.io.read(remaining).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.payload_read = self
+                .payload_read
+                .checked_add(n)
+                .ok_or(io::ErrorKind::InvalidData)?;
+        }
+        self.header_read = 0;
+        self.payload_read = 0;
+        Ok(Some(std::mem::take(&mut self.payload)))
+    }
+}
+
+impl<W: AsyncWrite + Unpin> Writer<W> {
+    pub fn new(io: W, max: usize) -> io::Result<Self> {
+        if max > usize::from(u16::MAX) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RFC 4571 limit exceeds u16",
+            ));
+        }
+        Ok(Self { io, max })
+    }
+
+    /// Write one complete frame, preserving FIFO order across completed sends.
+    ///
+    /// Cancellation or an I/O error can leave a partial frame on the wire. The
+    /// caller must retire the stream, never retry or send another frame on it.
+    pub async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
+        self.send_checked(packet, |_| true).await.map(|_| ())
+    }
+
+    /// Check permission before each underlying write. `Ok(false)` means no bytes
+    /// were written and the next frame may proceed. Any error requires retirement.
+    pub async fn send_checked(
+        &mut self,
+        packet: &[u8],
+        mut allowed: impl FnMut(&mut Context<'_>) -> bool,
+    ) -> io::Result<bool> {
+        let len = u16::try_from(packet.len())
+            .ok()
+            .filter(|_| packet.len() <= self.max)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "RFC 4571 frame exceeds limit")
+            })?;
+        let mut started = false;
+        for mut remaining in [len.to_be_bytes().as_slice(), packet] {
+            while !remaining.is_empty() {
+                let Some(written) = poll_fn(|cx| {
+                    if !allowed(cx) {
+                        return Poll::Ready(Ok(None));
+                    }
+                    Pin::new(&mut self.io)
+                        .poll_write(cx, remaining)
+                        .map_ok(Some)
+                })
+                .await?
+                else {
+                    return if started {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    } else {
+                        Ok(false)
+                    };
+                };
+                started = true;
+                if written == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                remaining = remaining.get(written..).ok_or(io::ErrorKind::InvalidData)?;
+            }
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod framing_tests;
+
 /// Serve an SFU-owned router until the supplied shutdown future resolves.
-#[cfg(feature = "http")]
 pub async fn serve_http(
     listener: TcpListener,
     router: axum::Router,

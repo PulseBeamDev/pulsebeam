@@ -19,7 +19,6 @@ chitchat = "=0.13.0"
 pulsebeam-membership = { path = "../pulsebeam-membership" }
 pulsebeam-server = { path = "../../server/rust" }
 anyhow.workspace = true
-base64 = "0.22.1"
 bytes = "1"
 fastrand.workspace = true
 ctor = "1.0.10"
@@ -29,10 +28,8 @@ http-body-util = "0.1"  # Crucial for .collect().await
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1"] }
 libc = "0.2"
-rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "aws_lc_rs"] }
 openh264.workspace = true
 opus.workspace = true
-opusic-sys.workspace = true
 pulsebeam-sim-net = { path = "../pulsebeam-sim-net" }
 rand.workspace = true
 bolero-generator = "=0.13.6"
@@ -48,7 +45,6 @@ pulsebeam-rtc-simulation = { path = "../pulsebeam-rtc/simulation" }
 pulsebeam-runtime = { path = "../pulsebeam-runtime", features = ["sim"] }
 pulsebeam-testdata = { path = "../pulsebeam-testdata" }
 pulsebeam-udp = { path = "../pulsebeam-udp", features = ["sim"] }
-reqwest = "0.13.4"
 serde.workspace = true
 serde_json = "1.0.150"
 sha2.workspace = true
@@ -58,7 +54,3 @@ tokio-util.workspace = true
 tower = { version = "0.5.3", features = ["util"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
-
-[features]
-default = ["parking_lot"]
-parking_lot = ["pulsebeam-runtime/parking_lot", "pulsebeam/parking_lot"]

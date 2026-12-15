@@ -42,12 +42,17 @@ leave the simulation thread. Only native Linux supports cross-reactor moves.
 
 UDP implementations preserve complete-packet receive clock samples through
 batching and simulated steering queues. Keep `RecvPacketBatch.received_at`
-unchanged through application handoffs. Media TCP is not a UDP batch backend:
-[`pulsebeam-tcp`](../pulsebeam-tcp/README.md) owns RFC 4571 framing, and the
-server's private `ice_tcp` integration owns admission and bounded flow policy.
-`role::IdleRole` owns the optional low-priority executor and its joined lifecycle;
-`net::tcp` owns native/simulated listener binding, framing adaptation and optional
-HTTP serving. Pass pre-bound listeners directly to the node builder.
+unchanged through application handoffs.
+
+Use `net::tcp::split(stream, max_frame_bytes)` for RFC 4571 media. Empty frames
+are distinct from EOF. Cancelling a read preserves partial input; check
+`Reader::is_partial` to distinguish a stalled frame from an idle flow. Retire
+the flow after a cancelled or failed write because it may have sent a prefix.
+The server's `ice_tcp` integration owns admission and bounded flow policy.
+
+`role::IdleRole` owns the optional low-priority executor and its joined lifecycle.
+`net::tcp` binds native and simulated listeners and serves HTTP. Pass pre-bound
+listeners directly to the node builder.
 
 The simulation adapter supplies UDP device I/O to `pulsebeam-udp`. It owns
 reuseport membership, routing classification, and network shaping. Entries are

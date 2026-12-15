@@ -37,7 +37,6 @@ MEDIA_TEST_BINARIES = {"control": "test_binary"} | {variant: "test_binary_" + va
         "//crates/pulsebeam-testdata:live_video_replay_inputs",
     ],
     edition = crate_edition(),
-    crate_features = ["parking_lot"],
     lint_config = ":lints",
     rustc_env_files = [":cargo_env"],
     rustc_flags = ["-Copt-level=2", "-Cdebug-assertions=yes", "-Coverflow-checks=yes"],
