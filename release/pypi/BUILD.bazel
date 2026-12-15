@@ -29,4 +29,5 @@ py_test(
     name = "contract_test",
     srcs = ["release.py", "release_test.py"],
     main = "release_test.py",
+    visibility = ["//:__pkg__"],
 )

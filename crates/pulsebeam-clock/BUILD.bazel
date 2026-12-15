@@ -27,6 +27,7 @@ rust_test(
     crate = ":pulsebeam-clock",
     compile_data = [AFFINE_VECTORS],
     lint_config = ":lints",
+    visibility = ["//:__pkg__"],
 )
 
 AFFINE_PROOF = "qa/affine_time_proof.py"
@@ -53,9 +54,6 @@ py_test(
     deps = ["//tools:proof_receipt", "//tools:proof_resources"],
 )
 
-# The caller-clocked lifecycle gate reuses the production crate's owner tests.
-test_suite(name = "clock_domain_proof", tests = [":unit_tests"])
-
-rustfmt_test(name = "format", targets = [":pulsebeam-clock", ":unit_tests"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-clock", ":unit_tests"])
+rustfmt_test(name = "format", targets = [":pulsebeam-clock", ":unit_tests"], visibility = ["//:__pkg__"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-clock", ":unit_tests"], visibility = ["//:__pkg__"])
 test_suite(name = "test", tests = [":unit_tests", ":format", ":clippy"])
