@@ -68,24 +68,33 @@ impl Bookkeeping {
         )
     }
 
-    pub(super) fn admission_bytes(&self, limits: &Limits) -> Result<usize, Error> {
+    pub(super) fn reserve_result(&self, limits: &Limits) -> Result<ResultReservation, Error> {
+        self.admission_bytes(limits, self.result_budget.available_permits())?;
+        self.result_budget.reserve()
+    }
+
+    fn admission_bytes(&self, limits: &Limits, permits: usize) -> Result<usize, Error> {
         admission_credit::admission_credit(
             self.result_bytes,
             limits.result_bytes,
             self.ledger.in_flight(),
             limits.in_flight,
-            self.result_budget.available_permits(),
+            permits,
         )
         .ok_or(Error::Capacity)
     }
 
-    pub(super) fn start(&mut self, ticket: &Ticket, limits: &Limits) -> Result<(), Error> {
-        let approved = self.admission_bytes(limits)?;
+    pub(super) fn start(
+        &mut self,
+        ticket: &Ticket,
+        limits: &Limits,
+        reservation: ResultReservation,
+    ) -> Result<(), Error> {
+        let approved = self.admission_bytes(limits, reservation.capacity())?;
         if !self.ledger.reserve_work(&ticket.principal) {
             return Err(Error::Capacity);
         }
         self.indexes.try_reserve().map_err(|_| Error::Capacity)?;
-        let reservation = self.result_budget.reserve()?;
         let before = self.ledger.in_flight();
         if !matches!(
             self.apply(
@@ -113,7 +122,7 @@ impl Bookkeeping {
         &mut self,
         ticket: &Ticket,
         binding: RequestBinding,
-        bytes: Vec<u8>,
+        image: super::Image,
         now: Instant,
     ) -> Result<(), Error> {
         let record = self
@@ -132,7 +141,7 @@ impl Bookkeeping {
         if record.pins() != 1 || record.data.accepted.is_some() {
             return Err(Error::QuiescencePending);
         }
-        if bytes.len() > MAX_RESULT_BYTES {
+        if image.as_ref().len() > super::MAX_IMAGE_BYTES {
             return Err(Error::ResultTooLarge);
         }
         let deadline = now.checked_add(RESULT_LIFETIME).ok_or(Error::Capacity)?;
@@ -148,8 +157,8 @@ impl Bookkeeping {
         ) {
             pulsebeam_runtime::fatal!("ownership commit lost pending ledger work");
         }
-        let bytes = reservation.finish(bytes);
-        let size = bytes.len();
+        let bytes = reservation.finish(image);
+        let size = bytes.charge();
         self.record_mut(&ticket.principal).accepted = Some(Accepted {
             key: ticket.key,
             binding,
@@ -231,7 +240,7 @@ impl Bookkeeping {
                 .accepted
                 .take()
                 .and_then(|accepted| accepted.result)
-                .map_or(0, |result| result.bytes.len())
+                .map_or(0, |result| result.bytes.charge())
         } else {
             0
         };
@@ -297,7 +306,7 @@ impl Bookkeeping {
                 before,
                 Charge::Release {
                     pending: false,
-                    cached: result.bytes.len(),
+                    cached: result.bytes.charge(),
                 },
             );
         }

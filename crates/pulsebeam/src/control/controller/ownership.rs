@@ -17,12 +17,14 @@ pub(crate) mod ticket_ledger;
 use ticket_ledger::retirement;
 pub(crate) mod wire;
 
+use crate::control::api::creation::Image;
 use crate::{
     SocketBinding,
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectId, RoomId},
 };
 pub(crate) use admission_credit::MAX_RESULT_BYTES;
 use result::CachedResult;
+pub(in crate::control) use result::MAX_IMAGE_BYTES;
 pub(crate) use result::ResultBytes;
 
 use bookkeeping::{Bookkeeping, WorkData};
@@ -180,15 +182,16 @@ impl Ticket {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) struct PreparedStart {
     ticket: Ticket,
     binding: RequestBinding,
     base: u64,
+    reservation: result::ResultReservation,
     deadline: Option<Instant>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum Admission {
     Start(PreparedStart),
     Pending,
@@ -371,8 +374,8 @@ impl Authority {
             self.reschedule(principal);
             Some(deadline)
         };
-        self.book.admission_bytes(&self.limits)?;
         Ok(Admission::Start(PreparedStart {
+            reservation: self.book.reserve_result(&self.limits)?,
             ticket,
             binding,
             base,
@@ -386,6 +389,7 @@ impl Authority {
 
     pub(super) fn start(&mut self, prepared: PreparedStart, now: Instant) -> Result<Ticket, Error> {
         let PreparedStart {
+            reservation,
             ticket,
             binding,
             base,
@@ -400,7 +404,7 @@ impl Authority {
             return Err(Error::Replaced);
         }
         let generation = base.checked_add(1).ok_or(Error::Capacity)?;
-        self.book.start(&ticket, &self.limits)?;
+        self.book.start(&ticket, &self.limits, reservation)?;
         self.book.select(
             &ticket.principal,
             generation,
@@ -457,7 +461,7 @@ impl Authority {
         &mut self,
         ticket: &Ticket,
         incarnation: Incarnation,
-        bytes: Vec<u8>,
+        bytes: Image,
         now: Instant,
     ) -> Result<(), Error> {
         if !self.can_commit_install(ticket, incarnation) {
@@ -473,15 +477,10 @@ impl Authority {
         bytes: Vec<u8>,
         now: Instant,
     ) -> Result<(), Error> {
-        self.commit_result(ticket, bytes, now)
+        self.commit_result(ticket, Image::fixture(bytes), now)
     }
 
-    fn commit_result(
-        &mut self,
-        ticket: &Ticket,
-        bytes: Vec<u8>,
-        now: Instant,
-    ) -> Result<(), Error> {
+    fn commit_result(&mut self, ticket: &Ticket, bytes: Image, now: Instant) -> Result<(), Error> {
         self.expire_principal(&ticket.principal, now);
         let binding = self.selection(ticket)?.binding;
         self.book.commit(ticket, binding, bytes, now)?;
@@ -875,15 +874,15 @@ mod tests {
         assert_eq!(authority.start(rival, now), Err(Error::Replaced));
         start(&mut authority, &principal, id(2), now);
         authority.retire(&first, now);
-        assert_eq!(
+        assert!(matches!(
             authority.decide(&principal, id(1), rtc_binding(2), now),
             Err(Error::ChangedAttempt)
-        );
+        ));
         for key in [id(1), id(3)] {
-            assert_eq!(
+            assert!(matches!(
                 authority.decide(&principal, key, rtc_binding(1), now),
                 Err(Error::Replaced)
-            );
+            ));
         }
         let stale = prepare(&mut authority, &principal, id(4), now);
         let expired = now + FRESH_LIFETIME;
@@ -969,7 +968,7 @@ mod tests {
                 cached += accepted
                     .result
                     .as_ref()
-                    .map_or(0, |result| result.bytes.len());
+                    .map_or(0, |result| result.bytes.charge());
             }
             for (&key, work) in record.works() {
                 let ticket = Ticket {
@@ -1065,10 +1064,10 @@ mod tests {
         let third = start(&mut authority, &alice, id(3), now);
         assert_eq!(authority.ledger().in_flight(), 3);
         authority.retry_failed_materialization(&third);
-        assert_eq!(
+        assert!(matches!(
             authority.decide(&alice, id(3), rtc_binding(1), now),
             Err(Error::QuiescencePending)
-        );
+        ));
         authority.retire(&third, now);
         authority.retire(&third, now);
         let later = now + FRESH_LIFETIME;
@@ -1076,10 +1075,10 @@ mod tests {
         assert_eq!(authority.ledger().fresh(), 3);
         assert_eq!(authority.expire(later, 1), 1);
         assert_eq!(authority.ledger().fresh(), 0);
-        assert_eq!(
+        assert!(matches!(
             authority.decide(&alice, id(1), rtc_binding(1), later),
             Err(Error::Replaced)
-        );
+        ));
         assert_eq!(authority.ledger().record(&alice).unwrap().pins(), 2);
         assert_eq!(authority.ledger().in_flight(), 2);
         assert!(authority.work(&first).is_some() && authority.work(&second).is_some());
@@ -1093,14 +1092,14 @@ mod tests {
         let now = Instant::now();
         let a = id(1);
         let old = start(&mut authority, &principal, a, now);
-        assert_eq!(
+        assert!(matches!(
             authority.decide(&principal, a, rtc_binding(1), now),
             Ok(Admission::Pending)
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             authority.decide(&principal, a, rtc_binding(9), now),
             Err(Error::ChangedAttempt)
-        );
+        ));
         authority
             .commit(&old, b"first answer".to_vec(), now)
             .unwrap();
@@ -1108,9 +1107,8 @@ mod tests {
             authority.result(&old, now).unwrap().as_ref(),
             b"first answer"
         );
-        assert_eq!(
-            authority.decide(&principal, a, rtc_binding(1), now),
-            Ok(Admission::Replay(old.clone()))
+        assert!(
+            matches!(authority.decide(&principal, a, rtc_binding(1), now), Ok(Admission::Replay(replayed)) if replayed == old)
         );
         let b = id(2);
         prepare(&mut authority, &principal, b, now);
@@ -1120,9 +1118,8 @@ mod tests {
         );
         let new = start(&mut authority, &principal, b, now);
         assert!(authority.is_current(&old));
-        assert_eq!(
-            authority.decide(&principal, a, rtc_binding(1), now),
-            Ok(Admission::Replay(old.clone()))
+        assert!(
+            matches!(authority.decide(&principal, a, rtc_binding(1), now), Ok(Admission::Replay(replayed)) if replayed == old)
         );
         authority.retry_failed_materialization(&new);
         authority.retire(&new, now);
@@ -1139,10 +1136,10 @@ mod tests {
         authority.retire(&old, now);
         authority.commit(&new, b"new answer".to_vec(), now).unwrap();
         assert!(authority.is_current(&new));
-        assert_eq!(
+        assert!(matches!(
             authority.decide(&principal, a, rtc_binding(1), now),
             Err(Error::Replaced)
-        );
+        ));
         authority.retire(&old, now);
         assert!(
             authority.is_current(&new),
@@ -1180,10 +1177,10 @@ mod tests {
         assert_eq!(authority.next_retirement(), Some((ticket.clone(), old)));
         check(&authority);
         authority.retire(&ticket, now);
-        assert_eq!(
+        assert!(matches!(
             authority.decide(&principal, key, rtc_binding(1), now),
             Err(Error::QuiescencePending)
-        );
+        ));
         authority.start_retirement(&ticket);
         assert!(!authority.finish_retirement(&ticket, old, false, now));
         assert!(authority.has_incarnation(old));
@@ -1205,18 +1202,17 @@ mod tests {
         check_result_credit(&authority, 0, 0);
         check(&authority);
         assert!(authority.retiring_claims().next().is_none());
-        assert_eq!(
+        assert!(matches!(
             authority.decide(&principal, key, rtc_binding(2), now),
             Err(Error::ChangedAttempt)
-        );
+        ));
         assert_eq!(start(&mut authority, &principal, key, now), ticket);
         let current = incarnation(&principal, 2);
         attach(&mut authority, current);
         check(&authority);
         authority.commit(&ticket, b"answer".to_vec(), now).unwrap();
-        assert_eq!(
-            authority.decide(&principal, key, rtc_binding(1), now),
-            Ok(Admission::Replay(ticket.clone()))
+        assert!(
+            matches!(authority.decide(&principal, key, rtc_binding(1), now), Ok(Admission::Replay(replayed)) if replayed == ticket)
         );
         authority.retry_failed_materialization(&ticket);
         authority.queue_retirement(current);
@@ -1227,14 +1223,14 @@ mod tests {
             authority.has_incarnation(current),
             "old cutoff cannot retire the retried incarnation"
         );
-        check_result_credit(&authority, b"answer".len(), b"answer".len());
+        check_result_credit(&authority, charge(b"answer"), charge(b"answer"));
         check(&authority);
         assert!(authority.finish_retirement(&ticket, current, true, due));
         check_result_credit(&authority, 0, 0);
-        assert_eq!(
+        assert!(matches!(
             authority.decide(&principal, key, rtc_binding(1), due),
             Err(Error::ReplayUnavailable)
-        );
+        ));
         check(&authority);
     }
 
@@ -1299,7 +1295,7 @@ mod tests {
         );
         assert!(authority.can_commit_install(&next, replacement));
         assert_eq!(
-            authority.commit_install(&next, rejected, Vec::new(), now),
+            authority.commit_install(&next, rejected, Image::fixture(Vec::new()), now),
             Err(Error::InvalidTransition)
         );
         assert!(authority.can_commit_install(&next, replacement));
@@ -1354,11 +1350,11 @@ mod tests {
         authority.start_retirement(&ticket);
         assert!(!authority.finish_retirement(&ticket, incarnation, false, pinned_at));
         let due = pinned_at + FRESH_LIFETIME;
-        let all = MAX_RESULT_BYTES + b"first".len() + b"second image".len();
+        let all = MAX_RESULT_BYTES + charge(b"first") + charge(b"second image");
         assert_eq!(authority.expire(due, 0), 0);
         check_result_credit(&authority, all, all);
         assert_eq!(authority.expire(due, 1), 1);
-        let remaining = MAX_RESULT_BYTES + b"second image".len();
+        let remaining = MAX_RESULT_BYTES + charge(b"second image");
         check_result_credit(&authority, remaining, remaining);
         assert!(matches!(
             authority
@@ -1401,7 +1397,7 @@ mod tests {
         );
         authority.retire(&old, now);
         assert_eq!(
-            authority.commit(&current, vec![0; MAX_RESULT_BYTES + 1], now),
+            authority.commit(&current, vec![0; MAX_IMAGE_BYTES + 1], now),
             Err(Error::ResultTooLarge)
         );
         check(&authority);
@@ -1409,10 +1405,10 @@ mod tests {
         let later = now + RESULT_LIFETIME;
         assert_eq!(authority.expire(later, 1), 1);
         assert!(authority.is_current(&current));
-        assert_eq!(
+        assert!(matches!(
             authority.decide(&principal, id(2), rtc_binding(1), later),
             Err(Error::ReplayUnavailable)
-        );
+        ));
         authority.retire(&current, later);
         let gone = later + IDLE_LIFETIME;
         assert_eq!(authority.expire(gone, 1), 1);
@@ -1426,6 +1422,10 @@ mod tests {
         check(&authority);
     }
 
+    fn charge(body: &[u8]) -> usize {
+        result::FIXED_BYTES + body.len()
+    }
+
     fn check_result_credit(
         authority: &Authority,
         pending_and_cached: usize,
@@ -1436,7 +1436,7 @@ mod tests {
         assert_eq!(
             available,
             authority.limits.result_bytes - pending_and_live,
-            "payload credit counts each live allocation once"
+            "allocation credit counts each live allocation once"
         );
     }
 
@@ -1453,18 +1453,18 @@ mod tests {
         let ticket = start(&mut authority, &alice, key, now);
         check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
         assert_eq!(
-            authority.commit(&ticket, vec![0; MAX_RESULT_BYTES + 1], now),
+            authority.commit(&ticket, vec![0; MAX_IMAGE_BYTES + 1], now),
             Err(Error::ResultTooLarge)
         );
         check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
         assert!(authority.work(&ticket).unwrap().data.has_reservation());
 
         authority
-            .commit(&ticket, vec![0; MAX_RESULT_BYTES], now)
+            .commit(&ticket, vec![0; MAX_IMAGE_BYTES], now)
             .unwrap();
         assert!(!authority.work(&ticket).unwrap().data.has_reservation());
         assert_eq!(
-            authority.result(&ticket, now).unwrap().len(),
+            authority.result(&ticket, now).unwrap().charge(),
             MAX_RESULT_BYTES
         );
         // One byte of undercharging at this boundary is not an underflow.
@@ -1500,10 +1500,10 @@ mod tests {
         let old = start(&mut authority, &alice, a, now);
         check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
         let b = id(1);
-        assert_eq!(
+        assert!(matches!(
             authority.decide(&bob, b, rtc_binding(1), now),
             Err(Error::Capacity)
-        );
+        ));
         assert_eq!(authority.ledger().records()[&bob].data.generation, 0);
         let mut oversized_allocation = Vec::with_capacity(2 * MAX_RESULT_BYTES);
         oversized_allocation.extend_from_slice(b"answer");
@@ -1514,30 +1514,34 @@ mod tests {
         let frame = delivery.next().await.unwrap().unwrap();
         let last_frame = frame.clone();
         drop(delivery);
-        check_result_credit(&authority, b"answer".len(), b"answer".len());
-        assert_eq!(
-            authority.decide(&bob, b, rtc_binding(1), now),
-            Err(Error::Capacity),
+        check_result_credit(&authority, charge(b"answer"), charge(b"answer"));
+        assert!(
+            matches!(
+                authority.decide(&bob, b, rtc_binding(1), now),
+                Err(Error::Capacity)
+            ),
             "cached bytes also count"
         );
         let next = id(2);
-        assert_eq!(
+        assert!(matches!(
             authority.decide(&alice, next, rtc_binding(1), now),
             Err(Error::Capacity)
-        );
+        ));
         assert!(
             authority.is_current(&old),
             "delivery pressure cannot displace the incumbent"
         );
         drop(frame);
-        assert_eq!(
+        assert!(matches!(
             authority.decide(&alice, next, rtc_binding(1), now),
             Err(Error::Capacity)
-        );
+        ));
         drop(last_frame);
-        assert_eq!(
-            authority.decide(&alice, next, rtc_binding(1), now),
-            Err(Error::Capacity),
+        assert!(
+            matches!(
+                authority.decide(&alice, next, rtc_binding(1), now),
+                Err(Error::Capacity)
+            ),
             "an admitted replay image is not evicted to fund its contender"
         );
         let now = now + RESULT_LIFETIME;
@@ -1555,7 +1559,7 @@ mod tests {
             axum::body::Body::from(held_result.clone().into_bytes()).into_data_stream();
         let held_frame = delivery.next().await.unwrap().unwrap();
         drop(delivery);
-        check_result_credit(&authority, b"final answer".len(), b"final answer".len());
+        check_result_credit(&authority, charge(b"final answer"), charge(b"final answer"));
         let later = now + FRESH_LIFETIME;
         assert_eq!(authority.expire(later, 0), 0);
         assert_eq!(authority.expire(later, 2), 2);
@@ -1566,14 +1570,16 @@ mod tests {
             authority.result(&new, later).unwrap_err(),
             Error::ReplayUnavailable
         );
-        check_result_credit(&authority, 0, b"final answer".len());
+        check_result_credit(&authority, 0, charge(b"final answer"));
         drop(held_result);
-        check_result_credit(&authority, 0, b"final answer".len());
+        check_result_credit(&authority, 0, charge(b"final answer"));
         assert_eq!(held_frame.as_ref(), b"final answer");
         let fresh_b = id(1);
-        assert_eq!(
-            authority.decide(&bob, fresh_b, rtc_binding(1), later),
-            Err(Error::Capacity),
+        assert!(
+            matches!(
+                authority.decide(&bob, fresh_b, rtc_binding(1), later),
+                Err(Error::Capacity)
+            ),
             "cache expiry cannot reclaim a delivered frame's allocation"
         );
         assert_eq!(authority.ledger().records()[&bob].data.generation, 0);
@@ -1623,20 +1629,20 @@ mod tests {
         for n in 0..ticket_ledger::FRESH_PER_PRINCIPAL {
             prepare(&mut authority, &principal, id(n as u128), now);
         }
-        assert_eq!(
+        assert!(matches!(
             authority.decide(&principal, key, binding, now),
             Err(Error::Capacity)
-        );
+        ));
         check(&authority);
         let mut full = Authority::new(Limits {
             records: 1,
             ..Limits::default()
         });
         prepare(&mut full, &principal, key, now);
-        assert_eq!(
+        assert!(matches!(
             full.decide(&self::principal("other"), key, binding, now),
             Err(Error::Capacity)
-        );
+        ));
         check(&full);
     }
 }

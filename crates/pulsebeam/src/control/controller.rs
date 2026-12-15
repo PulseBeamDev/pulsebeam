@@ -327,7 +327,7 @@ impl AdmissionCommand {
     pub(super) fn create_http(
         message: OwnedRtcCreate,
         key: uuid::Uuid,
-        location: axum::http::HeaderValue,
+        base_path: axum::http::HeaderValue,
         binding: ownership::RequestBinding,
         successor_receipt: Option<Vec<u8>>,
         reply: OwnedReply,
@@ -337,7 +337,7 @@ impl AdmissionCommand {
             attempt: OwnershipAttempt {
                 key: ownership::AttemptId(key),
                 binding,
-                location,
+                base_path,
                 successor_receipt,
             },
             reply,
@@ -488,7 +488,7 @@ enum StagedAnswer {
 
 struct OwnedMaterialization {
     ticket: ownership::Ticket,
-    image: Vec<u8>,
+    image: creation::Image,
     successor_receipt: Option<Vec<u8>>,
 }
 
@@ -518,37 +518,37 @@ impl PendingMaterialization {
 struct OwnershipAttempt {
     key: ownership::AttemptId,
     binding: ownership::RequestBinding,
-    location: axum::http::HeaderValue,
+    base_path: axum::http::HeaderValue,
     successor_receipt: Option<Vec<u8>>,
 }
 
 impl PendingMaterialization {
-    fn creation_response<'a>(
-        &'a self,
-        location: &'a axum::http::HeaderValue,
-    ) -> Result<creation::PreparedCreation<'a>, OwnedAdmissionError> {
+    fn creation_response(
+        &self,
+        base_path: &axum::http::HeaderValue,
+    ) -> Result<creation::Image, OwnedAdmissionError> {
         let authority = &self.authorization.authority;
         let response = match &self.answer {
             StagedAnswer::Web {
                 answer,
                 resources,
                 capabilities,
-            } => creation::CreationResponse::native(
-                location,
+            } => creation::Image::native(
+                base_path,
                 authority,
                 self.connection_id(),
                 capabilities,
                 answer,
-                Some(resources),
+                resources,
             ),
             StagedAnswer::Lite(bootstrap) => {
-                creation::CreationResponse::lite(location, bootstrap, authority)
+                creation::Image::encode(base_path, authority, self.connection_id(), 0, bootstrap)
             }
             StagedAnswer::Whip(_) | StagedAnswer::Whep(_) => {
                 return Err(ControllerError::ServiceUnavailable.into());
             }
         };
-        response.validate().map_err(OwnedAdmissionError::Image)
+        response.map_err(OwnedAdmissionError::Image)
     }
 }
 
@@ -1166,29 +1166,17 @@ impl ControllerActor {
             key,
             binding,
             successor_receipt,
-            location,
+            base_path,
         } = attempt;
         let OwnedRtcCreate {
             mut state,
             bootstrap,
         } = message;
-        let location = match endpoint_for_authorization(&state.authorization.authority)
+        if let Some(connection) = endpoint_for_authorization(&state.authorization.authority)
             .and_then(|endpoint| self.reserved_handoff_connection(endpoint))
         {
-            Some(connection) => {
-                let suffix = format!("/{}", state.connection_id);
-                let prefix = location
-                    .to_str()
-                    .ok()
-                    .and_then(|location| location.strip_suffix(&suffix))
-                    .ok_or(ControllerError::ServiceUnavailable)?;
-                let location = axum::http::HeaderValue::from_str(&format!("{prefix}/{connection}"))
-                    .map_err(|_| ControllerError::ServiceUnavailable)?;
-                state.connection_id = connection;
-                location
-            }
-            None => location,
-        };
+            state.connection_id = connection;
+        }
         if !self
             .receipt_trust
             .as_ref()
@@ -1250,8 +1238,8 @@ impl ControllerActor {
             OwnedBootstrap::Lite(request) => self.begin_lite_participant(state, *request),
         }?;
         pending.claim = claim;
-        let prepared = match pending.creation_response(&location) {
-            Ok(prepared) => prepared,
+        let image = match pending.creation_response(&base_path) {
+            Ok(image) => image,
             Err(error) => {
                 self.discard_materialization(pending, DeleteWaiters::new());
                 return Err(error);
@@ -1270,7 +1258,6 @@ impl ControllerActor {
                 return Err(error.into());
             }
         };
-        let image = prepared.encode();
         let live = self.ownership.live_predecessor(&ticket);
         self.fence_predecessors(&ticket, claim, live);
         self.advance_materializations();
@@ -4938,7 +4925,7 @@ mod replacement_tests {
                 whep_bindings: Default::default(),
                 owned: Some(OwnedMaterialization {
                     ticket: old_ticket.clone(),
-                    image: Vec::new(),
+                    image: creation::Image::fixture(Vec::new()),
                     successor_receipt: None,
                 }),
             },
@@ -4992,7 +4979,7 @@ mod replacement_tests {
         let wall_now = SystemTime::now();
         let attempt = |key, receipt| OwnershipAttempt {
             key: ownership::AttemptId(key),
-            location: axum::http::HeaderValue::from_static("https://edge.test/native/first"),
+            base_path: axum::http::HeaderValue::from_static("/api/v1"),
             successor_receipt: receipt,
             binding: ownership::RequestBinding::for_native(offer.as_bytes(), "next credential")
                 .unwrap(),
@@ -5030,7 +5017,7 @@ mod replacement_tests {
             AdmissionCommand::create_http(
                 message,
                 key,
-                request.location,
+                request.base_path,
                 request.binding,
                 request.successor_receipt,
                 reply,
@@ -5040,7 +5027,7 @@ mod replacement_tests {
             actor.begin_owned_create(
                 message(connection_id(3), &offer),
                 OwnershipAttempt {
-                    location: axum::http::HeaderValue::from_bytes(&vec![
+                    base_path: axum::http::HeaderValue::from_bytes(&vec![
                         b'x';
                         ownership::MAX_RESULT_BYTES
                     ],)
@@ -5052,10 +5039,10 @@ mod replacement_tests {
             Err(OwnedAdmissionError::Image(creation::Error::TooLarge))
         ));
         assert!(!actor.materializations.front().unwrap().superseded);
-        assert_eq!(
+        assert!(matches!(
             actor.ownership.decide(&principal, original, binding, now),
             Ok(ownership::Admission::Pending)
-        );
+        ));
         assert!(
             !actor
                 .materializations
@@ -5070,10 +5057,10 @@ mod replacement_tests {
             wall_now,
         );
         assert!(!actor.materializations.front().unwrap().superseded);
-        assert_eq!(
+        assert!(matches!(
             actor.ownership.decide(&principal, original, binding, now),
             Ok(ownership::Admission::Pending)
-        );
+        ));
 
         let saturated: Vec<_> = (0..creation::MAX_DELIVERIES)
             .map(|_| actor.delivery_budget.reserve().unwrap())
@@ -5087,10 +5074,10 @@ mod replacement_tests {
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
         assert!(!actor.materializations.front().unwrap().superseded);
-        assert_eq!(
+        assert!(matches!(
             actor.ownership.decide(&principal, original, binding, now),
             Ok(ownership::Admission::Pending)
-        );
+        ));
         drop(saturated);
         let (reply, mut unsent_response) = oneshot::channel();
         actor.process_admission(
@@ -5135,7 +5122,7 @@ mod replacement_tests {
         assert_eq!(next_transport.socket, SocketId::new(1));
         assert!(!actor.core.reserved(unsent_transport));
         assert!(actor.core.reserved(next_transport));
-        let expected_image = next.owned.as_ref().unwrap().image.clone();
+        let expected_image = next.owned.as_ref().unwrap().image.as_ref().to_vec();
         let (reply, _duplicate) = oneshot::channel();
         assert!(matches!(
             actor.submit_owned_create(
@@ -5507,18 +5494,13 @@ mod replacement_tests {
             let lost_response = creating.await.unwrap();
             assert_eq!(lost_response.status(), StatusCode::CREATED);
             let expected_headers = lost_response.headers().clone();
-            drop(lost_response);
+            let lost_body = lost_response.into_body();
             assert!(actor.current_incarnation(http_participant, http_connection));
             let image = actor
                 .ownership
                 .result(&http_ticket, pulsebeam_runtime::time::Instant::now())
                 .unwrap();
-            let expected = crate::control::api::creation::into_response(creation::Delivery::new(
-                image.clone(),
-                actor.delivery_budget.reserve().unwrap(),
-            ))
-            .unwrap();
-            let expected_body = to_bytes(expected.into_body(), ownership::MAX_RESULT_BYTES)
+            let expected_body = to_bytes(lost_body, ownership::MAX_RESULT_BYTES)
                 .await
                 .unwrap();
             creation::check_delivery_lifetime(
@@ -6664,7 +6646,7 @@ mod replacement_tests {
         let attempt = |key, body: &[u8]| OwnershipAttempt {
             key,
             binding: RequestBinding::for_native(body, "credential").unwrap(),
-            location: axum::http::HeaderValue::from_static("https://receiver.test/native/resource"),
+            base_path: axum::http::HeaderValue::from_static("/api/v1"),
             successor_receipt: Some(receipt.proof.clone()),
         };
         let mut invalid = attempt(receiver_attempt, b"request");
@@ -7920,10 +7902,7 @@ mod replacement_tests {
                 OwnershipAttempt {
                     key: ownership::AttemptId(uuid::Uuid::from_u128(key)),
                     binding: RequestBinding::for_native(b"successor offer", "credential").unwrap(),
-                    location: axum::http::HeaderValue::from_str(&format!(
-                        "https://receiver.test/native/{proposed}"
-                    ))
-                    .unwrap(),
+                    base_path: axum::http::HeaderValue::from_static("/api/v1"),
                     successor_receipt: None,
                 },
                 wall_now,
@@ -7933,6 +7912,8 @@ mod replacement_tests {
             panic!("fresh target admission");
         };
         assert_eq!(pending.connection_id(), target.connection);
+        let retained = pending.owned.as_ref().unwrap().image.as_ref();
+        assert!(retained.starts_with(format!("/api/v1/native/{}", target.connection).as_bytes()));
         assert!(
             successor
                 .receive_publisher_handoff(session, Frame::Offer(proof))

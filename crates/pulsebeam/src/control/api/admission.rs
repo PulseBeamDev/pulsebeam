@@ -91,9 +91,8 @@ pub(super) async fn create(
             )
         }
     };
-    let path = format!("/native/{}", message.state.connection_id);
-    let location = format!("{}{path}", state.api_config.base_path);
-    let location = HeaderValue::from_str(&location).map_err(|_| ApiError::BadUrl)?;
+    let base_path =
+        HeaderValue::from_str(&state.api_config.base_path).map_err(|_| ApiError::BadUrl)?;
     let (reply, received) = pulsebeam_runtime::sync::oneshot::channel();
     let binding =
         match controller::ownership::RequestBinding::for_native(&body, bearer_token(&headers)?) {
@@ -108,7 +107,7 @@ pub(super) async fn create(
     let command = controller::AdmissionCommand::create_http(
         message,
         key,
-        location,
+        base_path,
         binding,
         successor_receipt,
         reply,

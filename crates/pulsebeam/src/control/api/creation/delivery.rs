@@ -4,7 +4,7 @@ use pulsebeam_runtime::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::control::controller::ownership::ResultBytes;
 
-// Matches the current 16 prepared materializations with four waiting callers each.
+// Includes cached replays and HTTP frames retained after cache eviction.
 pub(crate) const MAX_DELIVERIES: usize = 64;
 
 #[allow(
@@ -42,6 +42,10 @@ impl Delivery {
             image,
             _permit: permit,
         }
+    }
+
+    pub(super) fn image(&self) -> &super::Image {
+        self.image.image()
     }
 
     #[allow(

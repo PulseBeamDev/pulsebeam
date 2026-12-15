@@ -262,9 +262,9 @@ impl From<controller::OwnedAdmissionError> for ProblemResponse {
             OwnedAdmissionError::Authority(Error::ResultTooLarge)
             | OwnedAdmissionError::Image(creation::Error::TooLarge) => ApiError::PayloadTooLarge,
             OwnedAdmissionError::Authority(Error::InvalidTransition)
-            | OwnedAdmissionError::Image(
-                creation::Error::Serialization | creation::Error::InvalidImage,
-            ) => ApiError::Unknown("owned admission failed".to_owned()),
+            | OwnedAdmissionError::Image(creation::Error::Serialization) => {
+                ApiError::Unknown("owned admission failed".to_owned())
+            }
         }
         .into_problem()
     }
@@ -573,7 +573,12 @@ pub(super) fn owned_native_router(
     router(controller, cfg, registry)
 }
 
+const INITIAL_GRANT_ETAG: HeaderValue = HeaderValue::from_static("\"auth-1\"");
+
 fn grant_etag(revision: u64) -> Result<HeaderValue, ApiError> {
+    if revision == 1 {
+        return Ok(INITIAL_GRANT_ETAG);
+    }
     HeaderValue::from_str(&format!("\"auth-{revision}\""))
         .map_err(|_| ApiError::Unknown("failed to construct grant precondition".to_owned()))
 }
@@ -1319,7 +1324,7 @@ mod tests {
     async fn native_post_requires_authenticated_ownership_admission() {
         let (controller, mut commands) =
             pulsebeam_queue::bounded(const { core::num::NonZeroUsize::new(1).unwrap() });
-        let app = router(controller, cfg(), auth_registry());
+
         let token = live_token();
         let body = serde_json::to_vec(&serde_json::json!({
             "profile": "pulsebeam.media.v1",
@@ -1328,6 +1333,22 @@ mod tests {
         }))
         .unwrap();
 
+        let invalid = AppState {
+            controller: controller.clone(),
+            api_config: ApiConfig {
+                base_path: "/api\r\ninjected: true".to_owned(),
+                ..cfg()
+            },
+            key_registry: auth_registry(),
+        };
+        let malformed = create_native_webrtc(State(invalid), native_post(&token, body.clone()));
+        assert!(matches!(
+            futures_lite::future::poll_once(malformed).await,
+            Some(Err(ApiError::BadUrl))
+        ));
+        assert!(commands.try_recv().is_err());
+
+        let app = router(controller, cfg(), auth_registry());
         let mut missing_key = native_post(&token, body.clone());
         missing_key.headers_mut().remove("Idempotency-Key");
         let response = app.clone().oneshot(missing_key).await.unwrap();
@@ -1367,18 +1388,38 @@ mod tests {
             authorization.room_id.as_ref().unwrap().as_str()
         );
         assert!(response_body.get("room_external_id").is_none());
-        let long_location = HeaderValue::from_bytes(&vec![b'a'; 300_000]).unwrap();
-        let escaped = "\0".repeat(MAX_NATIVE_SDP_BYTES);
-        assert!(matches!(
-            creation::CreationResponse::native(
-                &long_location,
+        let base_path = HeaderValue::from_static("/api/v1");
+        let encode = |body: &String| {
+            creation::Image::encode(
+                &base_path,
                 &authorization,
                 message.state.connection_id,
-                &capabilities,
-                &escaped,
-                None,
+                0,
+                body,
             )
-            .validate(),
+        };
+        let limit = controller::ownership::MAX_IMAGE_BYTES;
+        let overhead = encode(&String::new()).unwrap().as_ref().len();
+        let mut boundary = "x".repeat(limit - overhead);
+        assert_eq!(encode(&boundary).unwrap().as_ref().len(), limit);
+        boundary.push('x');
+        assert!(matches!(encode(&boundary), Err(creation::Error::TooLarge)));
+        let long_path = HeaderValue::from_bytes(&vec![b'a'; 300_000]).unwrap();
+        let escaped = "\0".repeat(MAX_NATIVE_SDP_BYTES);
+        assert!(matches!(
+            creation::Image::encode(
+                &long_path,
+                &authorization,
+                message.state.connection_id,
+                escaped.len(),
+                &NativeResponse::new(
+                    &authorization,
+                    message.state.connection_id,
+                    &capabilities,
+                    &escaped,
+                    None
+                ),
+            ),
             Err(creation::Error::TooLarge)
         ));
         let mut invalid = token;
@@ -2348,10 +2389,6 @@ mod tests {
             (creation::Error::TooLarge, StatusCode::PAYLOAD_TOO_LARGE),
             (
                 creation::Error::Serialization,
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ),
-            (
-                creation::Error::InvalidImage,
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
         ] {

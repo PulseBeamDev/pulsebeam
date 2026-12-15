@@ -20,7 +20,9 @@ use pulsebeam_core::{
 use pulsebeam_proto::state::RtpCapabilities;
 
 use super::NativeResponse;
-use crate::{control::controller::ownership::MAX_RESULT_BYTES, entity::ConnectionId};
+#[cfg(test)]
+use crate::control::controller::ownership::MAX_RESULT_BYTES;
+use crate::{control::controller::ownership::MAX_IMAGE_BYTES, entity::ConnectionId};
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum PreflightError {
@@ -99,172 +101,139 @@ pub(crate) fn require_identity(headers: &HeaderMap) -> Result<(), PreflightError
     Ok(())
 }
 
-const NATIVE_PREFIX: &[u8] = b"HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-encoding: identity\r\nlocation: ";
-const SEPARATOR: &[u8] = b"\r\n\r\n";
-const DISCLOSURE_LINE: &[u8] = b"\r\npulsebeam-catalog-disclosure: ";
-
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum Error {
     #[error("complete creation response exceeds its byte limit")]
     TooLarge,
     #[error("creation response cannot be serialized")]
     Serialization,
-    #[error("invalid cached creation response")]
-    InvalidImage,
 }
 
-enum CreationBody<'a> {
-    Native(NativeResponse<'a>),
-    Lite(&'a pulsebeam_proto::native_lite::Bootstrap),
+#[derive(Clone, Copy)]
+struct Offsets {
+    location_end: usize,
+    disclosure_end: usize,
+    body_start: usize,
 }
 
-pub(crate) struct CreationResponse<'a> {
-    location: &'a HeaderValue,
-    disclosure: Option<CatalogDisclosure>,
-    body: CreationBody<'a>,
+pub(in crate::control) struct Image {
+    bytes: Box<[u8]>,
+    offsets: Offsets,
 }
 
-pub(crate) struct PreparedCreation<'a> {
-    response: CreationResponse<'a>,
-    size: usize,
+impl AsRef<[u8]> for Image {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
-impl<'a> CreationResponse<'a> {
-    pub(crate) fn native(
-        location: &'a HeaderValue,
-        authorization: &'a VerifiedAuthorization,
+impl Image {
+    pub(in crate::control) fn native(
+        base_path: &HeaderValue,
+        authorization: &VerifiedAuthorization,
         connection: ConnectionId,
-        capabilities: &'a RtpCapabilities,
-        answer: &'a str,
-        resources: Option<&'a pulsebeam_proto::native_lite::WebResourceBootstrap>,
-    ) -> Self {
-        Self {
-            location,
-            disclosure: resources.map(|_| {
-                catalog_disclosure(
-                    authorization.project_id,
-                    &authorization.participant_id,
-                    &authorization.grants,
-                )
-            }),
-            body: CreationBody::Native(NativeResponse::new(
+        capabilities: &RtpCapabilities,
+        answer: &str,
+        resources: &pulsebeam_proto::native_lite::WebResourceBootstrap,
+    ) -> Result<Self, Error> {
+        Self::encode(
+            base_path,
+            authorization,
+            connection,
+            answer.len(),
+            &NativeResponse::new(
                 authorization,
                 connection,
                 capabilities,
                 answer,
-                resources,
-            )),
-        }
+                Some(resources),
+            ),
+        )
     }
 
-    pub(crate) fn lite(
-        location: &'a HeaderValue,
-        bootstrap: &'a pulsebeam_proto::native_lite::Bootstrap,
-        authorization: &'a VerifiedAuthorization,
-    ) -> Self {
+    pub(in crate::control) fn encode(
+        base_path: &HeaderValue,
+        authorization: &VerifiedAuthorization,
+        connection: ConnectionId,
+        sdp_bytes: usize,
+        body: &impl serde::Serialize,
+    ) -> Result<Self, Error> {
+        let capacity = sdp_bytes.saturating_add(2048).min(MAX_IMAGE_BYTES);
+        let mut writer = LimitedWriter(Vec::with_capacity(capacity));
+        writer
+            .write_all(base_path.as_bytes())
+            .map_err(|_| Error::TooLarge)?;
+        write!(&mut writer, "/native/{connection}").map_err(|_| Error::TooLarge)?;
+        let location_end = writer.0.len();
+        let disclosure = catalog_disclosure(
+            authorization.project_id,
+            &authorization.participant_id,
+            &authorization.grants,
+        );
+        writer.json(&disclosure)?;
+        if writer.0.len().saturating_sub(location_end) > MAX_CATALOG_DISCLOSURE_BYTES {
+            writer.0.truncate(location_end);
+        }
+        let disclosure_end = writer.0.len();
+        writer
+            .write_all(super::INITIAL_GRANT_ETAG.as_bytes())
+            .map_err(|_| Error::TooLarge)?;
+        let body_start = writer.0.len();
+        writer.json(body)?;
+        Ok(Self {
+            bytes: writer.0.into_boxed_slice(),
+            offsets: Offsets {
+                location_end,
+                disclosure_end,
+                body_start,
+            },
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::control) fn fixture(bytes: Vec<u8>) -> Self {
         Self {
-            location,
-            disclosure: Some(catalog_disclosure(
-                authorization.project_id,
-                &authorization.participant_id,
-                &authorization.grants,
-            )),
-            body: CreationBody::Lite(bootstrap),
+            bytes: bytes.into_boxed_slice(),
+            offsets: Offsets {
+                location_end: 0,
+                disclosure_end: 0,
+                body_start: 0,
+            },
         }
     }
+}
 
-    pub(crate) fn validate(self) -> Result<PreparedCreation<'a>, Error> {
-        if self.location.is_empty() {
-            return Err(Error::Serialization);
-        }
-        let mut writer = LimitedWriter::new(io::sink(), MAX_RESULT_BYTES);
-        self.write_to(&mut writer).map_err(|_| {
-            if writer.exceeded {
+struct LimitedWriter(Vec<u8>);
+
+impl LimitedWriter {
+    fn json(&mut self, value: &impl serde::Serialize) -> Result<(), Error> {
+        serde_json::to_writer(self, value).map_err(|err| {
+            if err.io_error_kind() == Some(io::ErrorKind::WriteZero) {
                 Error::TooLarge
             } else {
                 Error::Serialization
             }
-        })?;
-        Ok(PreparedCreation {
-            response: self,
-            size: writer.size,
         })
     }
-
-    fn write_to(&self, writer: &mut impl Write) -> io::Result<()> {
-        writer.write_all(NATIVE_PREFIX)?;
-        writer.write_all(self.location.as_bytes())?;
-        if let Some(disclosure) = self.disclosure.as_ref().and_then(disclosure_header) {
-            writer.write_all(DISCLOSURE_LINE)?;
-            writer.write_all(disclosure.as_bytes())?;
-        }
-        writer.write_all(SEPARATOR)?;
-        match &self.body {
-            CreationBody::Native(response) => {
-                serde_json::to_writer(writer, response).map_err(io::Error::other)
-            }
-            CreationBody::Lite(response) => {
-                serde_json::to_writer(writer, response).map_err(io::Error::other)
-            }
-        }
-    }
 }
 
-impl PreparedCreation<'_> {
-    // Validate before claiming ownership, then encode these same immutable facts under its reservation.
-    pub(crate) fn encode(self) -> Vec<u8> {
-        let mut writer = LimitedWriter::new(Vec::with_capacity(self.size), self.size);
-        self.response.write_to(&mut writer).unwrap_or_else(|_| {
-            pulsebeam_runtime::fatal!(
-                "validated immutable creation response changed during encoding"
-            );
-        });
-        if writer.size != self.size {
-            pulsebeam_runtime::fatal!("validated creation response changed its encoded length");
-        }
-        writer.target
-    }
-}
-
-struct LimitedWriter<W> {
-    target: W,
-    size: usize,
-    limit: usize,
-    exceeded: bool,
-}
-
-impl<W> LimitedWriter<W> {
-    fn new(target: W, limit: usize) -> Self {
-        Self {
-            target,
-            size: 0,
-            limit,
-            exceeded: false,
-        }
-    }
-}
-
-impl<W: Write> Write for LimitedWriter<W> {
+impl Write for LimitedWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self
-            .size
-            .checked_add(bytes.len())
-            .is_none_or(|size| size > self.limit)
-        {
-            self.exceeded = true;
-            return Err(io::Error::other("creation response byte limit exceeded"));
+        let needed = self.0.len().saturating_add(bytes.len());
+        if needed > MAX_IMAGE_BYTES {
+            return Err(io::ErrorKind::WriteZero.into());
         }
-        let written = self.target.write(bytes)?;
-        self.size = self
-            .size
-            .checked_add(written)
-            .filter(|size| *size <= self.limit)
-            .ok_or_else(|| io::Error::other("creation response writer exceeded its byte limit"))?;
-        Ok(written)
+        // Do not let Vec's geometric growth exceed the reserved credit.
+        if needed > self.0.capacity() && self.0.capacity() > MAX_IMAGE_BYTES / 2 {
+            self.0
+                .reserve_exact(MAX_IMAGE_BYTES.saturating_sub(self.0.len()));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.target.flush()
+        Ok(())
     }
 }
 
@@ -291,54 +260,25 @@ pub(super) fn disclosure_header(disclosure: &CatalogDisclosure) -> Option<Header
 }
 
 pub(crate) fn into_response(result: Delivery) -> Result<Response, Error> {
-    if result.as_ref().len() > MAX_RESULT_BYTES {
-        return Err(Error::InvalidImage);
-    }
+    let Offsets {
+        location_end,
+        disclosure_end,
+        body_start,
+    } = result.image().offsets;
     let encoded = result.into_bytes();
-    if !encoded.starts_with(NATIVE_PREFIX) {
-        return Err(Error::InvalidImage);
-    }
-    let location_start = NATIVE_PREFIX.len();
-    let headers_end = encoded
-        .get(location_start..)
-        .ok_or(Error::InvalidImage)?
-        .windows(SEPARATOR.len())
-        .position(|bytes| bytes == SEPARATOR)
-        .and_then(|offset| location_start.checked_add(offset))
-        .ok_or(Error::InvalidImage)?;
-    let suffix = encoded
-        .get(location_start..headers_end)
-        .ok_or(Error::InvalidImage)?;
-    let disclosure = suffix
-        .windows(DISCLOSURE_LINE.len())
-        .position(|bytes| bytes == DISCLOSURE_LINE);
-    let location_end = location_start
-        .checked_add(disclosure.unwrap_or(suffix.len()))
-        .ok_or(Error::InvalidImage)?;
-    let body_start = headers_end
-        .checked_add(SEPARATOR.len())
-        .ok_or(Error::InvalidImage)?;
-    if body_start == encoded.len() {
-        return Err(Error::InvalidImage);
-    }
+    let header = |range: std::ops::Range<usize>| {
+        HeaderValue::from_maybe_shared(encoded.slice(range)).map_err(|_| Error::Serialization)
+    };
     let mut headers = HeaderMap::new();
-    headers.insert(
-        LOCATION,
-        HeaderValue::from_maybe_shared(encoded.slice(location_start..location_end))
-            .map_err(|_| Error::InvalidImage)?,
-    );
-    if disclosure.is_some() {
-        let start = location_end
-            .checked_add(DISCLOSURE_LINE.len())
-            .ok_or(Error::InvalidImage)?;
-        let mut header = HeaderValue::from_maybe_shared(encoded.slice(start..headers_end))
-            .map_err(|_| Error::InvalidImage)?;
-        header.set_sensitive(true);
-        headers.insert(CATALOG_DISCLOSURE_HEADER, header);
+    headers.insert(LOCATION, header(0..location_end)?);
+    if location_end < disclosure_end {
+        let mut disclosure = header(location_end..disclosure_end)?;
+        disclosure.set_sensitive(true);
+        headers.insert(CATALOG_DISCLOSURE_HEADER, disclosure);
     }
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(ETAG, super::grant_etag(1).map_err(|_| Error::InvalidImage)?);
+    headers.insert(ETAG, header(disclosure_end..body_start)?);
     // The cached byte owner must survive delivery, rather than a compressor copying it into uncharged storage.
     headers.insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
     Ok((
