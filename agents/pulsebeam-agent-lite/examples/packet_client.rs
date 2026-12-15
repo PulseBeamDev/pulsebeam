@@ -335,7 +335,7 @@ impl Planes {
 
     pub fn decode(
         &mut self,
-        frame: &pulsebeam_agent_lite::assembly::Frame<Fragment>,
+        frame: &pulsebeam_agent_lite::assembly::Frame<impl AsRef<[u8]>>,
     ) -> Option<Vec<u8>> {
         let predicted = self.predict(&frame.start)?;
         let pixels: Vec<_> = frame

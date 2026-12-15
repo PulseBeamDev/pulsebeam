@@ -65,6 +65,7 @@ pub(in crate::tests) struct Encoder {
     pub(super) resume: Option<Instant>,
     dd: pulsebeam_agent_lite::media::descriptor::Reader,
     codec: Option<Planes>,
+    portable_payload: Option<usize>,
     origin: Option<u32>,
     offset: usize,
     refresh: Vec<Instant>,
@@ -75,7 +76,7 @@ impl Encoder {
         &mut self,
         timestamp: u32,
         dd: &[u8],
-        payload: &mut [u8],
+        payload: &mut Vec<u8>,
         refresh: bool,
     ) -> Result<()> {
         if refresh {
@@ -87,6 +88,10 @@ impl Encoder {
                 self.offset = 0;
             }
             let ticks = timestamp.wrapping_sub(*self.origin.get_or_insert(timestamp));
+            // Choose plane size before encoding. Never trim an encoded payload.
+            if let Some(limit) = self.portable_payload {
+                payload.truncate(limit);
+            }
             let colors = pixels(ticks, frame.spatial_id(), self.offset, payload.len());
             for (byte, pixel) in payload.iter_mut().zip(colors) {
                 *byte = pixel;
@@ -106,7 +111,7 @@ enum Decoder {
 }
 
 impl Decoder {
-    fn decode(&mut self, ticks: u32, picture: Picture<packet_client::Fragment>) -> Result<u8> {
+    fn decode(&mut self, ticks: u32, picture: Picture<impl AsRef<[u8]>>) -> Result<u8> {
         let count = u8::try_from(picture.frames.len())?;
         ensure!((1..=2).contains(&count));
         let mut vp9 = SpatialPicture {
@@ -165,21 +170,14 @@ impl Decoder {
     }
 }
 
-pub(in crate::tests) async fn exchange(
-    path: Path,
+async fn publish(
+    path: &Path,
     publisher: &str,
-    viewer: &str,
     custom: bool,
-) -> Result<Trace> {
-    // Installation starts the refresh debounce, so match discovery as well as media.
-    let [ingress, egress] = path.endpoints;
-    let edge = egress.edge;
+    portable_bytes: Option<std::num::NonZeroU16>,
+) -> Result<(Box<Client>, Source, u32, DesiredState, LiteResource)> {
+    let ingress = path.endpoints[0];
     let regional = !path.peers.is_empty();
-    let publish_at = Instant::now() + Duration::from_millis(if regional { 2250 } else { 650 });
-    // Advertise a measured GOP, then start the comparison on a fresh
-    // attachment after the three independent routing leases converge.
-    let resume = regional.then(|| publish_at + Duration::from_millis(1800));
-    let start = resume.map_or(publish_at, |at| at + Duration::from_millis(2400));
     let mut reading = DesiredState {
         revision: 2,
         connected: true,
@@ -200,6 +198,7 @@ pub(in crate::tests) async fn exchange(
             OpaqueRequirements {
                 forwarding: OpaqueForwarding::Described,
                 refreshable: true,
+                portable_bytes,
                 ..Default::default()
             },
         );
@@ -228,11 +227,140 @@ pub(in crate::tests) async fn exchange(
         publisher,
         "video/vp9",
         Forwarding::DescriptorRequired,
-        publishing.clone(),
+        publishing,
     )
     .await?;
     let (scope, id, primary) = lite::installed(&mut tx, &publication).await?;
     ensure!(tx.bootstrap_peer == Some(ingress.edge));
+    Ok((tx, Source { id, scope }, primary, reading, subscription))
+}
+
+pub(in crate::tests) async fn receive_sctp(
+    path: Path,
+    publisher: &str,
+    subscription: &pulsebeam_agent_native::ffi::PacketSubscription,
+) -> Result<()> {
+    use pulsebeam_agent_core::PacketEvent;
+    use pulsebeam_agent_lite::{
+        assembly::Assembler,
+        jitter::{Input, Usage},
+    };
+    use pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES as LIMIT;
+    let (mut tx, source, ..) =
+        publish(&path, publisher, true, std::num::NonZeroU16::new(LIMIT)).await?;
+    let mut encoder = Encoder {
+        codec: Some(Planes::default()),
+        portable_payload: Some(
+            pulsebeam_core::rtp_wire::channel::projected_payload_budget(LIMIT, true, None)
+                .context("channel budget")?,
+        ),
+        ..Default::default()
+    };
+    let mut send = Box::pin(replay(
+        &mut tx,
+        &source,
+        Replay::Layered(Instant::now() + Duration::from_secs(2), &mut encoder),
+    ));
+    let receive = async {
+        let ready = subscription
+            .next()
+            .await?
+            .context("subscription ended before installation")?;
+        let PacketEvent::Ready {
+            publication_id,
+            clock_rate: 90_000,
+            packet_bytes: LIMIT,
+            require_descriptor: true,
+            refreshable: true,
+            ..
+        } = ready
+        else {
+            anyhow::bail!("wrong installation: {ready:?}");
+        };
+        ensure!(publication_id == source.id);
+        let mut assembler = Assembler::new(
+            (),
+            Usage {
+                packets: 64,
+                bytes: 80_000,
+            },
+            Duration::from_millis(250),
+        );
+        let mut decoder = Decoder::Custom(Planes::default());
+        let mut first = None;
+        let mut count = 0;
+        while let Some(event) = subscription.next().await? {
+            let PacketEvent::Primary {
+                position,
+                arrival_micros,
+                packet,
+            } = event
+            else {
+                ensure!(
+                    matches!(event, PacketEvent::SenderReport { .. }),
+                    "unexpected {event:?}"
+                );
+                continue;
+            };
+            let at = Duration::from_micros(arrival_micros);
+            let dd = packet.descriptor.context("missing DD")?;
+            let fragment = Input {
+                retained_bytes: std::num::NonZeroUsize::new(packet.payload.capacity())
+                    .context("empty plane")?,
+                packet: packet.payload,
+                source: (),
+                sequence: position,
+                timestamp: packet.timestamp,
+                arrived_at: at,
+            };
+            if let Some(picture) = assembler
+                .push(at, fragment, packet.marker, &dd)
+                .map_err(|reason| anyhow::anyhow!("SCTP picture: {reason:?}"))?
+            {
+                let ticks = picture
+                    .timestamp
+                    .wrapping_sub(*first.get_or_insert(picture.timestamp));
+                // The second spatial layer enters at the independent
+                // picture 24. Check every picture through the end of this GOP.
+                ensure!(ticks == count * 3000);
+                ensure!(decoder.decode(ticks + 24 * 3000, picture)? == 1);
+                count += 1;
+                if count == 12 {
+                    return anyhow::Ok(());
+                }
+            }
+        }
+        anyhow::bail!("subscription ended after {count} pictures")
+    };
+    tokio::select! {
+        result = &mut send => {
+            result?;
+            anyhow::bail!("publisher stopped before decode")
+        },
+        result = timeout(Duration::from_secs(10), receive) => result.context("SCTP decode timeout")??,
+    }
+    subscription.close().await?;
+    Ok(())
+}
+
+pub(in crate::tests) async fn exchange(
+    path: Path,
+    publisher: &str,
+    viewer: &str,
+    custom: bool,
+) -> Result<Trace> {
+    // Installation starts the refresh debounce, so match discovery as well as media.
+    let [_, egress] = path.endpoints;
+    let edge = egress.edge;
+    let regional = !path.peers.is_empty();
+    let publish_at = Instant::now() + Duration::from_millis(if regional { 2250 } else { 650 });
+    // Advertise a measured GOP, then start the comparison on a fresh
+    // attachment after the three independent routing leases converge.
+    let resume = regional.then(|| publish_at + Duration::from_millis(1800));
+    let start = resume.map_or(publish_at, |at| at + Duration::from_millis(2400));
+    let (mut tx, source, primary, mut reading, subscription) =
+        publish(&path, publisher, custom, None).await?;
+    let scope = source.scope;
     let missing = RtpPayload {
         timestamp: 0,
         marker: true,
@@ -252,7 +380,6 @@ pub(in crate::tests) async fn exchange(
         codec: custom.then(Planes::default),
         ..Default::default()
     };
-    let source = Source { id, scope };
     let mut send = Box::pin(replay(
         &mut tx,
         &source,
@@ -584,8 +711,11 @@ pub(in crate::tests) async fn exchange(
     );
     let stats = shaper::directed_stats(edge, destination);
     ensure!(stats.admitted_udp_bytes > 0 && stats.dropped_loss > 0);
-    publishing.publications.clear();
-    publishing.opaque_publications.clear();
+    let mut publishing = DesiredState {
+        revision: 2,
+        connected: true,
+        ..Default::default()
+    };
     lite::replace(&mut tx, &mut publishing).await?;
     ensure!(!tx.bindings()?.authorizes(scope));
     let rejected = tx

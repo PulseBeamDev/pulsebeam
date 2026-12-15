@@ -216,8 +216,14 @@ fn regional_wan_layered_opaque_matches_vp9() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn regional_wan_layered_opaque_to_native_sctp() -> anyhow::Result<()> {
+    prove_provisioned_lite(LiteCase::NativePackets)
+}
+
 enum LiteCase {
     OpaqueAudio,
+    NativePackets,
     Layered(bool, tokio::sync::oneshot::Sender<paired::Trace>),
     Whole(Capture),
     Projected(Graph),
@@ -236,26 +242,28 @@ fn prove_provisioned_lite(case: LiteCase) -> anyhow::Result<()> {
     fastrand::seed(seed);
     let root = tempfile::tempdir()?;
 
-    let (mut sim, [publisher, viewer, client], regional) =
-        if matches!(case, LiteCase::OpaqueAudio | LiteCase::Layered(..)) {
-            let (sim, [source, a, b, sink, client], fixture) =
-                regional::Fixture::cold_path_with_enrollment(seed, root.path(), None)?;
-            (
-                sim,
-                [source, sink, client],
-                Some((fixture, [source, a, b, sink])),
-            )
-        } else {
-            let (sim, hosts) = provisioned_video_pair(
-                seed,
-                Duration::from_millis(5),
-                Duration::from_secs(20),
-                root.path(),
-                RoutingFixture::Direct,
-                None,
-            )?;
-            (sim, hosts, None)
-        };
+    let (mut sim, [publisher, viewer, client], regional) = if matches!(
+        case,
+        LiteCase::OpaqueAudio | LiteCase::Layered(..) | LiteCase::NativePackets
+    ) {
+        let (sim, [source, a, b, sink, client], fixture) =
+            regional::Fixture::cold_path_with_enrollment(seed, root.path(), None)?;
+        (
+            sim,
+            [source, sink, client],
+            Some((fixture, [source, a, b, sink])),
+        )
+    } else {
+        let (sim, hosts) = provisioned_video_pair(
+            seed,
+            Duration::from_millis(5),
+            Duration::from_secs(20),
+            root.path(),
+            RoutingFixture::Direct,
+            None,
+        )?;
+        (sim, hosts, None)
+    };
     let key = pulsebeam_server::insecure_dev_api_key()?;
     let expires = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -290,6 +298,23 @@ fn prove_provisioned_lite(case: LiteCase) -> anyhow::Result<()> {
             })
             .transpose()?;
         match case {
+            LiteCase::NativePackets => {
+                let host = NativeHost::bind(client)?;
+                let (viewer, runtime) = native_agent(&host, viewer, receive.token, false)?;
+                let subscription = viewer
+                    .room("stage".into())?
+                    .participant("video-publisher".into())?
+                    .data("planes".into())?
+                    .subscribe_packets(Some(1))?;
+                runtime.connect().await?;
+                Box::pin(paired::receive_sctp(
+                    path.context("regional packets")?,
+                    &publish.token,
+                    &subscription,
+                ))
+                .await?;
+                viewer.close().await?;
+            }
             LiteCase::Layered(custom, result) => {
                 let trace = Box::pin(paired::exchange(
                     path.context("regional video")?,
@@ -651,6 +676,30 @@ impl AudioProgress {
     }
 }
 
+fn native_agent(
+    host: &NativeHost,
+    ip: IpAddr,
+    token: String,
+    encoded_opus: bool,
+) -> anyhow::Result<(Arc<Agent>, RuntimeAgent)> {
+    let mut config = Config::new(pulsebeam_agent_core::AgentConfig {
+        endpoint: format!("http://{ip}:7070"),
+        token,
+        retry: Default::default(),
+        log_level: Default::default(),
+    });
+    if encoded_opus {
+        config.media.audio_input = AudioInput::EncodedOpus { channels: 2 };
+    }
+    let host = host.clone();
+    let (runtime, actor) =
+        RuntimeAgent::managed_with_services(config, Host::new(create_http_client()), move || {
+            host.runtime()
+        })?;
+    tokio::task::spawn_local(actor);
+    Ok((Agent::from_runtime(runtime.clone()), runtime))
+}
+
 async fn observe_shared_hop_opus(
     host: &NativeHost,
     ingress: IpAddr,
@@ -672,23 +721,7 @@ async fn observe_shared_hop_opus(
             identity,
             expires,
         )?;
-        let mut config = Config::new(pulsebeam_agent_core::AgentConfig {
-            endpoint: format!("http://{ip}:7070"),
-            token: signed.token,
-            retry: Default::default(),
-            log_level: Default::default(),
-        });
-        if publishing {
-            config.media.audio_input = AudioInput::EncodedOpus { channels: 2 };
-        }
-        let host = host.clone();
-        let (runtime, actor) = RuntimeAgent::managed_with_services(
-            config,
-            Host::new(create_http_client()),
-            move || host.runtime(),
-        )?;
-        tokio::task::spawn_local(actor);
-        let agent = Agent::from_runtime(runtime);
+        let (agent, _) = native_agent(host, ip, signed.token, publishing)?;
         agent.join("stage".into())?;
         Ok(agent)
     };
@@ -1870,24 +1903,13 @@ async fn prove_payload(
         )
     };
     let client = NativeHost::bind(client_ip)?;
-    let agent_for = |ip, token| -> anyhow::Result<_> {
-        let host = client.clone();
-        let mut config = Config::new(pulsebeam_agent_core::AgentConfig {
-            endpoint: format!("http://{ip}:7070"),
+    let agent_for = |ip, token| {
+        native_agent(
+            &client,
+            ip,
             token,
-            retry: Default::default(),
-            log_level: Default::default(),
-        });
-        if ip == publisher_ip && exercise_media_repair {
-            config.media.audio_input = AudioInput::EncodedOpus { channels: 2 };
-        }
-        let (runtime, task) = RuntimeAgent::managed_with_services(
-            config,
-            Host::new(create_http_client()),
-            move || host.runtime(),
-        )?;
-        tokio::task::spawn_local(task);
-        Ok((Agent::from_runtime(runtime.clone()), runtime))
+            ip == publisher_ip && exercise_media_repair,
+        )
     };
     let local = publisher_ip == viewer_ip;
     let viewer_permissions: &[&str] = if local {
