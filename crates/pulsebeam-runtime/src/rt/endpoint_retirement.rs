@@ -214,34 +214,36 @@ impl<K: Copy + Eq + Hash, T, V, F: Eq> EndpointWrites<K, T, V, F> {
         true
     }
 
-    /// Withdraw the exact ticket's authority and acknowledge after its disposition
-    /// is reported by `poll`. Repeated fences join the same disposition. A fence
-    /// for a missing or different ticket is already satisfied.
-    pub fn fence_frame(&mut self, key: K, flow: &F, ticket: &T, cutoff: oneshot::Sender<()>)
-    where
-        T: Eq,
-    {
-        if let Some(writers) = self.entries.get_mut(&key)
-            && let Some(frame) = writers.frame.as_mut()
-            && &frame.socket.flow == flow
-            && &frame.ticket == ticket
+    pub fn withdraw_frame(&mut self, key: K, matches: impl FnOnce(&mut T) -> bool) {
+        if let Some(frame) = self
+            .entries
+            .get_mut(&key)
+            .and_then(|entry| entry.frame.as_mut())
+            && matches(&mut frame.ticket)
+        {
+            frame.withdraw();
+        }
+    }
+
+    /// Repeated fences join the same disposition. A fence for a missing
+    /// or different ticket is already satisfied.
+    pub fn fence_frame(
+        &mut self,
+        key: K,
+        matches: impl FnOnce(&F, &T) -> bool,
+        cutoff: oneshot::Sender<()>,
+    ) {
+        if let Some(frame) = self
+            .entries
+            .get_mut(&key)
+            .and_then(|entry| entry.frame.as_mut())
+            && matches(&frame.socket.flow, &frame.ticket)
         {
             frame.cutoffs.push(cutoff);
             frame.withdraw();
         } else {
             let _ = cutoff.send(());
         }
-    }
-
-    pub fn frame_ticket_mut(&mut self, key: K) -> Option<&mut T> {
-        Some(&mut self.entries.get_mut(&key)?.frame.as_mut()?.ticket)
-    }
-
-    pub fn flow_frames(&self) -> impl Iterator<Item = (K, &F, &T)> {
-        self.entries.iter().filter_map(|(&key, writers)| {
-            let frame = writers.frame.as_ref()?;
-            Some((key, &frame.socket.flow, &frame.ticket))
-        })
     }
 
     pub fn frame_pending(&self, key: K) -> bool {
@@ -376,11 +378,11 @@ mod tests {
         assert!(writes.frame_pending(1));
 
         let (ack, mut first) = oneshot::channel();
-        writes.fence_frame(1, &Flow(1), &7, ack);
+        writes.fence_frame(1, |flow, ticket| *flow == Flow(1) && *ticket == 7, ack);
         let (ack, mut second) = oneshot::channel();
-        writes.fence_frame(1, &Flow(1), &7, ack);
+        writes.fence_frame(1, |flow, ticket| *flow == Flow(1) && *ticket == 7, ack);
         let (ack, mut wrong_flow) = oneshot::channel();
-        writes.fence_frame(1, &Flow(2), &7, ack);
+        writes.fence_frame(1, |flow, ticket| *flow == Flow(2) && *ticket == 7, ack);
         assert_eq!(wrong_flow.try_recv(), Ok(()));
         assert!(!writes.poll(
             &mut cx,
@@ -412,7 +414,7 @@ mod tests {
         let (complete, receipt) = FrameReceipt::channel();
         assert!(writes.track_flow_frame(1, Flow(4), 7, receipt));
         let (ack, mut stale) = oneshot::channel();
-        writes.fence_frame(1, &Flow(1), &7, ack);
+        writes.fence_frame(1, |flow, ticket| *flow == Flow(1) && *ticket == 7, ack);
         assert_eq!(stale.try_recv(), Ok(()));
         unrelated_release.send(()).unwrap();
         assert!(!writes.poll(
@@ -441,7 +443,7 @@ mod tests {
         assert!(writes.track_flow_frame(1, Flow(1), 7, receipt));
         complete.finish(true);
         let (ack, mut accepted) = oneshot::channel();
-        writes.fence_frame(1, &Flow(1), &7, ack);
+        writes.fence_frame(1, |flow, ticket| *flow == Flow(1) && *ticket == 7, ack);
         assert!(writes.poll(
             &mut cx,
             |_| unreachable!(),
@@ -454,11 +456,11 @@ mod tests {
         let (complete, receipt) = FrameReceipt::channel();
         assert!(writes.track_flow_frame(1, Flow(1), 8, receipt));
         let (ack, mut stale) = oneshot::channel();
-        writes.fence_frame(1, &Flow(1), &7, ack);
+        writes.fence_frame(1, |flow, ticket| *flow == Flow(1) && *ticket == 7, ack);
         assert_eq!(stale.try_recv(), Ok(()));
         assert_eq!(cancelled.try_recv(), Err(TryRecvError::Empty));
         let (ack, mut rejected) = oneshot::channel();
-        writes.fence_frame(1, &Flow(1), &8, ack);
+        writes.fence_frame(1, |flow, ticket| *flow == Flow(1) && *ticket == 8, ack);
         assert!(complete.cancel.is_closed());
         assert_eq!(cancelled.try_recv(), Err(TryRecvError::Empty));
         assert!(!writes.poll(

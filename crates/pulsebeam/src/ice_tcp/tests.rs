@@ -316,7 +316,11 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                             old_receipt.take().unwrap()
                         ));
                         let (fence, mut fenced) = oneshot::channel();
-                        writes.fence_frame(1, &old.route.id, &1, fence);
+                        writes.fence_frame(
+                            1,
+                            |flow, ticket| *flow == old.route.id && *ticket == 1,
+                            fence,
+                        );
                         let mut outcome = None;
                         let mut poll =
                             |writes: &mut EndpointWrites<_, _, _, _>, cx: &mut Context<'_>| {

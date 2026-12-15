@@ -69,7 +69,7 @@ pub(crate) struct TrackPlanUpdate {
     pub plan: Option<TrackPlan>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PacketCutoff {
     pub connection: ConnectionId,
     pub reference: u64,

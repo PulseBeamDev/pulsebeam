@@ -8,6 +8,7 @@ use crate::clock::WallAnchor;
 use crate::fabric::Emission;
 use crate::route::NodeTransportAddress;
 use crate::shard::events::{ParticipantBindingEvent, ParticipantEvent, ParticipantLifecycleEvent};
+use crate::shard_update::PacketCutoff;
 use crate::{
     keys::ParticipantHandle,
     participant::{
@@ -49,25 +50,16 @@ struct PendingRtcInstall {
         Option<pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>>,
 }
 
-#[derive(Clone)]
 struct TcpFrame {
     handoff: Handoff,
     grant: Option<crate::route::fabric::subscriber::Subscriber>,
-    cutoff: Option<crate::shard_update::PacketCutoff>,
+    cutoff: Option<PacketCutoff>,
 }
 
-impl PartialEq for TcpFrame {
-    fn eq(&self, other: &Self) -> bool {
-        self.handoff == other.handoff
-    }
-}
-impl Eq for TcpFrame {}
-
-struct WriterCutoff {
-    key: crate::shard_update::PacketCutoff,
-    waiting: Vec<oneshot::Receiver<()>>,
+#[derive(Default)]
+struct PacketDrain {
+    outstanding: usize,
     completed: Vec<oneshot::Sender<()>>,
-    failed: bool,
 }
 
 pub(crate) struct ShardExecution {
@@ -76,7 +68,7 @@ pub(crate) struct ShardExecution {
     registry: ParticipantRegistry,
     pending_replacements: std::collections::VecDeque<PendingRtcInstall>,
     writes: EndpointWrites<ConnectionId, TcpFrame, Option<EndpointKey>, crate::ice_tcp::TcpFlowId>,
-    writer_cutoffs: Vec<WriterCutoff>,
+    packet_drains: std::collections::HashMap<PacketCutoff, PacketDrain>,
     pub(super) runtime: ShardRuntime,
     publisher_interests: Vec<ActivePublisherInterest>,
     pipeline: EventPipeline,
@@ -271,7 +263,7 @@ impl ShardExecution {
             socket: Demuxer::for_node(0, 0, shard_count),
             pending_replacements: std::collections::VecDeque::new(),
             writes: EndpointWrites::default(),
-            writer_cutoffs: Vec::new(),
+            packet_drains: Default::default(),
             runtime,
             publisher_interests: Vec::new(),
             pipeline: EventPipeline::with_capacity(PARTICIPANT_CAPACITY_HINT),
@@ -339,15 +331,28 @@ impl ShardExecution {
         let progressed = self.writes.poll(
             cx,
             |frame| Self::authorize_media_handoff(&mut self.registry, frame.handoff),
-            |frame, accepted| settled.push((frame.handoff, accepted)),
+            |frame, accepted| settled.push((frame, accepted)),
             |_, retirement| drained.push(retirement),
         );
-        for (handoff, accepted) in settled {
+        for (frame, accepted) in settled {
+            let handoff = frame.handoff;
             // A scope change may already have invalidated the engine ticket.
             // The endpoint still needs a turn now that the host's slot is free.
             if let Some(participant) = self.registry.resolve_mut(handoff.participant) {
                 participant.resolve_handoff(handoff.id, accepted);
                 self.registry.wake_rtc(handoff.participant);
+            }
+            if let Some(key) = frame.cutoff
+                && let std::collections::hash_map::Entry::Occupied(mut entry) =
+                    self.packet_drains.entry(key)
+            {
+                if entry.get().outstanding > 1 {
+                    entry.get_mut().outstanding = entry.get().outstanding.saturating_sub(1);
+                } else {
+                    for ack in entry.remove().completed {
+                        let _ = ack.send(());
+                    }
+                }
             }
         }
         for retirement in drained {
@@ -357,73 +362,28 @@ impl ShardExecution {
                 }
             });
         }
-        use oneshot::error::TryRecvError;
-        for cutoff in self.writer_cutoffs.extract_if(.., |cutoff| {
-            cutoff
-                .waiting
-                .retain_mut(|receipt| match receipt.try_recv() {
-                    Err(TryRecvError::Empty) => true,
-                    Err(TryRecvError::Closed) => {
-                        cutoff.failed = true;
-                        false
-                    }
-                    Ok(()) => false,
-                });
-            cutoff.waiting.is_empty()
-        }) {
-            if !cutoff.failed {
-                for complete in cutoff.completed {
-                    let _ = complete.send(());
-                }
-            }
-        }
         progressed
     }
 
     pub(super) fn fence_packet_writers(
         &mut self,
-        cutoff: crate::shard_update::PacketCutoff,
+        cutoff: PacketCutoff,
         completed: oneshot::Sender<()>,
     ) {
-        if let Some(existing) = self
-            .writer_cutoffs
-            .iter_mut()
-            .find(|pending| pending.key == cutoff)
-        {
-            existing.completed.push(completed);
+        if let Some(drain) = self.packet_drains.get_mut(&cutoff) {
+            drain.completed.push(completed);
             return;
         }
-        let frames: Vec<_> = self
-            .writes
-            .flow_frames()
-            .filter(|(_, _, frame)| {
-                frame.cutoff == Some(cutoff)
-                    || frame.grant.as_ref().is_some_and(|grant| {
-                        !grant.is_live()
-                            && grant.connection() == cutoff.connection
-                            && grant.target().receiver == Some(cutoff.reference)
-                    })
-            })
-            .map(|(connection, flow, frame)| (connection, *flow, frame.clone()))
-            .collect();
-        if frames.is_empty() {
-            let _ = completed.send(());
-            return;
-        }
-        let waiting = frames
-            .into_iter()
-            .map(|(connection, flow, frame)| {
-                let (ack, receipt) = oneshot::channel();
-                self.writes.fence_frame(connection, &flow, &frame, ack);
-                receipt
-            })
-            .collect();
-        self.writer_cutoffs.push(WriterCutoff {
-            key: cutoff,
-            waiting,
-            completed: vec![completed],
-            failed: false,
-        });
+        // A receiver can have been disabled before its physical cutoff was requested.
+        self.writes.fence_frame(
+            cutoff.connection,
+            |_, frame| {
+                frame.grant.as_ref().is_some_and(|grant| {
+                    !grant.is_live() && grant.target().receiver == Some(cutoff.reference)
+                })
+            },
+            completed,
+        );
     }
 
     fn authorize_media_handoff(registry: &mut ParticipantRegistry, handoff: Handoff) -> bool {
@@ -931,15 +891,24 @@ impl ShardExecution {
                 continue;
             }
             let connection = grant.connection();
-            if !grant.is_live()
-                && let Some(cutoff) = change.cutoff
-                && let Some(frame) = self.writes.frame_ticket_mut(connection)
-                && frame
-                    .grant
-                    .as_ref()
-                    .is_some_and(|current| current.same_grant(grant))
-            {
-                frame.cutoff = Some(cutoff);
+            if !grant.is_live() {
+                self.writes.withdraw_frame(connection, |frame| {
+                    if !frame
+                        .grant
+                        .as_ref()
+                        .is_some_and(|current| current.same_grant(grant))
+                    {
+                        return false;
+                    }
+                    if frame.cutoff.is_none()
+                        && let Some(key) = change.cutoff
+                    {
+                        frame.cutoff = Some(key);
+                        let drain = self.packet_drains.entry(key).or_default();
+                        drain.outstanding = drain.outstanding.saturating_add(1);
+                    }
+                    true
+                });
             }
             if let Some(destination) = self.registry.resolve_connection(connection) {
                 if !grant.is_live()
