@@ -256,8 +256,6 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
     use crate::control::sdp::{self, Selection};
     let mut actor = actor();
     let shard = ShardId::new(0);
-    let (writer, mut updates) = new_shard_update(shard);
-    actor.updates[0] = writer;
     actor.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
         "127.0.0.1:6000".parse().unwrap(),
     )]);
@@ -339,7 +337,6 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
             actor.handle_shard_event((connection, ShardEvent::TrackPublished(track)));
         }
     }
-    while updates.try_recv().is_ok() {}
 
     let grant = |room: RoomId, publisher: ParticipantId, kind, label: &str| {
         Grant::new(

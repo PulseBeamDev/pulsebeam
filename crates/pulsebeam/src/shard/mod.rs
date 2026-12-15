@@ -7,6 +7,5 @@ pub(crate) mod events;
 pub mod metrics;
 pub(crate) mod participants;
 pub(crate) mod recorder;
-mod updates;
 pub(crate) mod worker;
 pub(crate) use worker::ShardContext;

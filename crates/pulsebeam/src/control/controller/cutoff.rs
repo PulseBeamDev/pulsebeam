@@ -4,10 +4,7 @@ use super::{
     API_COMMAND_BUDGET, ControllerActor, NativeDeletionCompletion, PENDING_NATIVE_DELETE_BYTES,
     ownership::{Authority, Incarnation, RetirementCompletion, Ticket},
 };
-use crate::{
-    log,
-    shard_update::{ShardUpdate, ShardUpdateWriter},
-};
+use crate::{log, shard::worker::ShardCommand};
 use ack::AckSlot;
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
@@ -73,39 +70,36 @@ impl ControllerActor {
                 break;
             };
             let shard = incarnation.transport.shard();
-            let bytes = std::mem::size_of::<ShardUpdate>()
+            let bytes = std::mem::size_of::<[ShardCommand; 2]>()
                 .saturating_add(std::mem::size_of::<[Receipt; 2]>())
                 .saturating_add(std::mem::size_of::<NativeDeletionCompletion>().saturating_mul(2))
                 .saturating_add(ticket.retained_bytes());
             if self.deletion_bytes.saturating_add(bytes) > PENDING_NATIVE_DELETE_BYTES
-                || self
-                    .updates
-                    .get(shard.index())
-                    .is_none_or(ShardUpdateWriter::is_closed)
+                || self.router.is_closed(shard)
             {
                 break;
             }
             self.ownership.start_retirement(&ticket);
             self.deletion_bytes = self.deletion_bytes.saturating_add(bytes);
-            self.publish_staged();
             let generation = self.lifecycle.next_generation();
-            let Some(writer) = self.updates.get_mut(shard.index()) else {
-                pulsebeam_runtime::fatal!("cutoff lost its physical owner");
-            };
             let issued = [Part::Socket, Part::Endpoint].map(|part| {
-                let applied = match part {
-                    Part::Socket => writer.stage_socket_cutoff(generation, incarnation.transport),
-                    Part::Endpoint => {
-                        writer.stage_endpoint_cutoff(generation, incarnation.connection)
-                    }
+                let (ack, applied) = oneshot::channel();
+                let command = match part {
+                    Part::Socket => ShardCommand::FenceSocket {
+                        address: incarnation.transport,
+                        ack,
+                    },
+                    Part::Endpoint => ShardCommand::FenceEndpoint {
+                        connection: incarnation.connection,
+                        ack,
+                    },
                 };
+                self.command_backlog.push_back((shard, command));
                 tracing::trace!(target: log::ADMISSION_REFINEMENT,
                     event = "cutoff_requested", predecessor = %incarnation.connection,
                     transport = %incarnation.transport, ?part, generation);
                 Receipt { part, applied }
             });
-            self.mark_update_touched(shard);
-            self.publish_staged();
             let completed = self.deletion_tx.clone();
             pulsebeam_runtime::task::spawn(async move {
                 let completion = finish_batch(ticket, incarnation, generation, issued).await;

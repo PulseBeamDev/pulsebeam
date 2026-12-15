@@ -47,10 +47,7 @@ pub(crate) const SHARD_EVENT_CAPACITY: usize = 65_536;
 /// drift apart at their call sites.
 pub(crate) const SHARD_COMMAND_CAPACITY: usize = 1024;
 
-pub(crate) const SHARD_UPDATE_CAPACITY: usize = 1024;
-
 pub(crate) const SHARD_COMMAND_BUDGET: usize = 64;
-pub(crate) const SHARD_UPDATE_OP_BUDGET: usize = 256;
 pub(crate) const SHARD_EVENT_BUDGET: usize = 1024;
 pub(crate) const SHARD_UDP_BATCH_BUDGET: usize = 256;
 pub(super) const UDP_WRITE_BUDGET: usize = 64;
@@ -139,8 +136,7 @@ pub(crate) enum ShardError {
     ManagerDisconnected,
 }
 
-/// The only imperative operations the controller may request from a shard.
-/// Topology and lifecycle changes are published through `ShardUpdate`.
+/// One FIFO per socket owner orders installation, removal and drain receipts.
 #[derive(Debug)]
 pub(crate) enum ShardCommand {
     MaterializeParticipant {
@@ -150,6 +146,18 @@ pub(crate) enum ShardCommand {
         ack: pulsebeam_runtime::sync::oneshot::Sender<
             crate::control::controller::ownership::Incarnation,
         >,
+    },
+    Retire {
+        connection: crate::entity::ConnectionId,
+        address: crate::route::NodeTransportAddress,
+    },
+    FenceSocket {
+        address: crate::route::NodeTransportAddress,
+        ack: pulsebeam_runtime::sync::oneshot::Sender<()>,
+    },
+    FenceEndpoint {
+        connection: crate::entity::ConnectionId,
+        ack: pulsebeam_runtime::sync::oneshot::Sender<()>,
     },
     AuthenticateTransport {
         flow: super::demux::UdpFlow,
@@ -376,7 +384,6 @@ impl ShardWorker {
         max_gso_segments: usize,
         tcp_inbox: Option<crate::ice_tcp::Inbox>,
         command_rx: mailbox::Receiver<ShardCommand>,
-        update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
         event_tx: mailbox::Sender<ShardEventMessage>,
         launcher: pulsebeam_runtime::rt::ServiceLauncher,
         fabric: crate::fabric::Control,
@@ -387,7 +394,7 @@ impl ShardWorker {
         clock: crate::clock::reference::ClockFeed,
     ) -> Self {
         let shard_count = redirects.destinations.len();
-        let mut core = ShardCore::new(shard_id, shard_count, wall, update_rx);
+        let mut core = ShardCore::new(shard_id, shard_count, wall);
         core.set_clock_feed(clock);
         core.launch_endpoints(fabric, launcher, event_tx);
         let recorder = ShardRecorder::shared();
@@ -460,7 +467,7 @@ impl ShardWorker {
         // Block until at least one source is ready.
         pulsebeam_runtime::select! {
             biased;
-            true = self.core.update_readable() => {}
+            () = self.core.wait_for_work() => {}
             ready = io.udp_ready(deadline, false) => { ready?; }
             true = self.redirects.incoming.readable() => {}
             true = async {
@@ -483,21 +490,13 @@ impl ShardWorker {
     ) -> std::io::Result<()> {
         self.core.observe_execution_time(at);
         // phase 1: input
-        let mut commands: usize = 0;
-        for _ in 0..SHARD_COMMAND_BUDGET {
-            let Ok(cmd) = self.command_rx.try_recv() else {
-                break;
-            };
-            commands = commands.saturating_add(1);
-            self.core.on_command(cmd);
-        }
-        if commands == SHARD_COMMAND_BUDGET {
+        if self
+            .core
+            .apply_commands(&mut self.command_rx, SHARD_COMMAND_BUDGET, cx)
+            == SHARD_COMMAND_BUDGET
+        {
             self.tick_budget_hit("commands");
         }
-        if self.core.apply_update_batch(SHARD_UPDATE_OP_BUDGET) >= SHARD_UPDATE_OP_BUDGET {
-            self.tick_budget_hit("shard_update");
-        }
-        self.core.poll_retirements(cx);
         for _ in 0..SHARD_UDP_BATCH_BUDGET {
             let Ok(frame) = self.redirects.incoming.try_recv() else {
                 break;

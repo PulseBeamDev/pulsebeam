@@ -414,7 +414,7 @@ impl DirectRtpFixture {
 
     pub(crate) fn prove_scoped_tcp_cutoff(&mut self, handoff: Handoff, receiver: Option<u64>) {
         use crate::route::fabric::subscriber::Target;
-        use pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty;
+        use pulsebeam_runtime::sync::oneshot::{self, error::TryRecvError::Empty};
 
         assert!(self.authorizes(handoff));
         let connection = self.receiver().connection_id;

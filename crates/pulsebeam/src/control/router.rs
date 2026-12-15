@@ -81,6 +81,12 @@ impl ShardRouter {
         self.shard_loads.len()
     }
 
+    pub fn is_closed(&self, owner: ShardId) -> bool {
+        self.shard_contexts
+            .get(owner.index())
+            .is_none_or(|ctx| ctx.command_tx.is_closed())
+    }
+
     pub fn try_send(
         &mut self,
         shard_id: ShardId,

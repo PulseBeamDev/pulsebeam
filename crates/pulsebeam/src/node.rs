@@ -826,7 +826,6 @@ impl NodeBuilder {
             None => (None, None),
         };
 
-        let mut view_writers = Vec::with_capacity(shard_count);
         // Bounded control lane shared with HTTPS admission and other low-rate work.
         let (controller_command_tx, controller_command_rx) =
             mailbox::bounded(const { core::num::NonZeroUsize::new(16).unwrap() });
@@ -838,8 +837,6 @@ impl NodeBuilder {
             .enumerate()
         {
             let shard_id = ShardId::new(shard_idx);
-            let (update_writer, update_reader) = crate::shard_update::new_shard_update(shard_id);
-            view_writers.push(update_writer);
             let (shard_command_tx, shard_command_rx) = mailbox::bounded(
                 const {
                     core::num::NonZeroUsize::new(crate::shard::worker::SHARD_COMMAND_CAPACITY)
@@ -868,7 +865,6 @@ impl NodeBuilder {
                         udp_sock.capabilities().max_gso_segments,
                         tcp_rx,
                         shard_command_rx,
-                        update_reader,
                         shard_event_tx,
                         launcher,
                         fabric,
@@ -909,7 +905,6 @@ impl NodeBuilder {
             controller_rng,
             shard_contexts,
             candidates,
-            view_writers,
         );
         controller.set_ownership_mode(ownership_mode);
         if let Some(store) = self.publisher_handoff_store {

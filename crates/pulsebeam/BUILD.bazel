@@ -715,7 +715,7 @@ py_test(
         "control::topology::tests::owned_exact_binding_does_not_follow_a_republished_key",
         "shard::demux::tests::stale_retirement_cannot_detach_the_replacement_inbox",
         "control::lifecycle::tests::unpublish_revokes_the_exact_remote_grant",
-        "shard_update::tests::queued_generations_remain_in_order",
+        "control::controller::replacement_tests::command_egress_services_ready_destinations_without_reordering_a_blocked_one",
         "control::controller::replacement_tests::owned_cutoff_waits_only_for_exact_endpoint_writers",
         "shard::core::wrong_owner_tests::prepared_transport_is_independent_of_the_retiring_writer",
         "participant::core::fabric_tests::authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_publisher",

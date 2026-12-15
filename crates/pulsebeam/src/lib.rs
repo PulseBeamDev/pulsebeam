@@ -48,7 +48,6 @@ pub mod participant;
 pub mod route;
 pub mod rtp;
 pub mod shard;
-pub(crate) mod shard_update;
 #[cfg(feature = "sim")]
 pub mod sim_metrics;
 pub mod track;

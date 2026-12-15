@@ -20,7 +20,6 @@ use crate::{
     },
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
     fabric::Emission,
-    id::ShardId,
     link::wan_host,
     shard::{ShardContext, metrics::ShardMetrics},
 };
@@ -288,7 +287,6 @@ fn issue_control_identities(root: &Path, dirs: [&Path; 2]) {
 )]
 fn actor() -> ControllerActor {
     let (command_tx, _commands) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
-    let (update, _updates) = crate::shard_update::new_shard_update(ShardId::new(0));
     ControllerActor::new(
         pulsebeam_runtime::rand::seeded_rng(50),
         vec![ShardContext {
@@ -296,7 +294,6 @@ fn actor() -> ControllerActor {
             metrics: std::sync::Arc::new(ShardMetrics::new()),
         }],
         vec![],
-        vec![update],
     )
 }
 

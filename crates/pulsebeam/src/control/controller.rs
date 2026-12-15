@@ -451,7 +451,6 @@ const SHARD_EVENT_BUDGET: usize = 1_024;
 const API_COMMAND_BUDGET: usize = 16;
 const MAX_PENDING_MATERIALIZATIONS: usize = API_COMMAND_BUDGET;
 const SHARD_COMMAND_EGRESS_BUDGET: usize = 64;
-const SHARD_UPDATE_EGRESS_BUDGET: usize = 64;
 const PENDING_NATIVE_DELETE_BYTES: usize = 64 * 1024;
 const NATIVE_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 type DeleteWaiters = arrayvec::ArrayVec<oneshot::Sender<()>, 4>;
@@ -718,10 +717,6 @@ pub struct ControllerActor {
     clock: crate::clock::WallAnchor,
     cluster_id: u16,
     node_id: u16,
-    updates: Vec<crate::shard_update::ShardUpdateWriter>,
-    update_touched: Vec<bool>,
-    pending_updates: VecDeque<ShardId>,
-    update_queued: Vec<bool>,
     egress_ready: bool,
     lifecycle: TrackLifecycle,
     command_backlog: CommandBacklog,
@@ -771,10 +766,8 @@ impl ControllerActor {
         ownership_entropy: pulsebeam_runtime::rand::Rng,
         shard_contexts: Vec<ShardContext>,
         candidates: Vec<LocalCandidate>,
-        updates: Vec<crate::shard_update::ShardUpdateWriter>,
     ) -> Self {
         let shard_count = shard_contexts.len();
-        debug_assert_eq!(updates.len(), shard_count);
         let (native_ready_tx, native_ready_rx) =
             mailbox::bounded(const { std::num::NonZeroUsize::new(16_384).unwrap() });
         let (deletion_tx, deletion_rx) = pulsebeam_runtime::sync::mpsc::channel(API_COMMAND_BUDGET);
@@ -789,11 +782,7 @@ impl ControllerActor {
             clock: crate::clock::WallAnchor::from(pulsebeam_runtime::net::ReceiveTime::now()),
             cluster_id: 0,
             node_id: 0,
-            update_touched: vec![false; shard_count],
-            pending_updates: VecDeque::new(),
-            update_queued: vec![false; shard_count],
             egress_ready: false,
-            updates,
             lifecycle: TrackLifecycle::new(),
             command_backlog: CommandBacklog::new(shard_count),
             authorization_expiries: BTreeSet::new(),
@@ -1037,9 +1026,7 @@ impl ControllerActor {
         catalog.service(self);
         self.catalog = catalog;
         self.advance_incarnation_cutoffs();
-        let commands_ready = self.flush_command_backlog();
-        let updates_ready = self.flush_update_backlogs();
-        self.egress_ready = commands_ready || updates_ready;
+        self.egress_ready = self.flush_command_backlog();
         metrics::histogram!("control_tick_us").record(started.elapsed().as_micros() as f64);
     }
 
@@ -2123,23 +2110,17 @@ impl ControllerActor {
             ..
         } = incarnation;
         let shard = transport.shard();
-        self.publish_staged();
-        let generation = self.lifecycle.next_generation();
-        let Some(update) = self.updates.get_mut(shard.index()) else {
-            pulsebeam_runtime::fatal!("transport cleanup has no owning shard");
-        };
-        update.stage(
-            generation,
-            crate::shard_update::ShardUpdateOp::RemoveParticipant {
+        self.command_backlog.push_back((
+            shard,
+            ShardCommand::Retire {
                 connection,
                 address: transport,
             },
-        );
-        for cutoff in cutoffs {
-            update.fence_endpoint(generation, connection, cutoff);
+        ));
+        for ack in cutoffs {
+            self.command_backlog
+                .push_back((shard, ShardCommand::FenceEndpoint { connection, ack }));
         }
-        self.mark_update_touched(shard);
-        self.publish_staged();
         self.core
             .release_transport(transport, pulsebeam_runtime::time::Instant::now());
         self.ownership.queue_retirement(incarnation);
@@ -2592,9 +2573,7 @@ impl ControllerActor {
         }
         let connection = request.connection_id;
         let bytes = std::mem::size_of::<ControllerCommand>()
-            .saturating_add(
-                std::mem::size_of::<crate::shard_update::ShardUpdate>().saturating_mul(2),
-            )
+            .saturating_add(std::mem::size_of::<ShardCommand>().saturating_mul(2))
             .saturating_add(std::mem::size_of::<DeleteWaiters>())
             .saturating_add(std::mem::size_of::<oneshot::Receiver<()>>().saturating_mul(2));
         if self.deletion_bytes.saturating_add(bytes) > PENDING_NATIVE_DELETE_BYTES {
@@ -2630,11 +2609,7 @@ impl ControllerActor {
             (meta.transport, None)
         };
         let shard = transport.shard();
-        if self
-            .updates
-            .get(shard.index())
-            .is_none_or(crate::shard_update::ShardUpdateWriter::is_closed)
-        {
+        if self.router.is_closed(shard) {
             return Err(ControllerError::ServiceUnavailable);
         }
         let (tx, receipt) = oneshot::channel();
@@ -2644,13 +2619,13 @@ impl ControllerActor {
                 .map_err(|_| ControllerError::ServiceUnavailable)?;
         } else {
             self.remove_incarnation(verified.participant_id, connection);
-            let generation = self.lifecycle.next_generation();
-            let Some(writer) = self.updates.get_mut(shard.index()) else {
-                pulsebeam_runtime::fatal!("installed endpoint lost its socket owner");
-            };
-            writer.fence_endpoint(generation, connection, tx);
-            self.mark_update_touched(shard);
-            self.publish_staged();
+            self.command_backlog.push_back((
+                shard,
+                ShardCommand::FenceEndpoint {
+                    connection,
+                    ack: tx,
+                },
+            ));
         }
         self.deletion_bytes = self.deletion_bytes.saturating_add(bytes);
         Ok((bytes, vec![receipt]))
@@ -2939,44 +2914,6 @@ impl ControllerActor {
             .collect()
     }
 
-    fn publish_staged(&mut self) {
-        for index in 0..self.updates.len() {
-            let Some(touched) = self.update_touched.get_mut(index) else {
-                debug_assert!(false, "every update writer must have a touched flag");
-                continue;
-            };
-            if !std::mem::take(touched) {
-                continue;
-            }
-            let Some(update) = self.updates.get_mut(index) else {
-                debug_assert!(false, "every touched update writer must exist");
-                continue;
-            };
-            let _ = update.publish();
-            if update.has_backlog() {
-                self.schedule_update(ShardId::new(index));
-            }
-        }
-    }
-
-    fn mark_update_touched(&mut self, shard: ShardId) {
-        let Some(touched) = self.update_touched.get_mut(shard.index()) else {
-            debug_assert!(false, "an update must target a configured shard");
-            return;
-        };
-        *touched = true;
-    }
-
-    fn schedule_update(&mut self, shard: ShardId) {
-        let Some(queued) = self.update_queued.get_mut(shard.index()) else {
-            debug_assert!(false, "a scheduled update must target a configured shard");
-            return;
-        };
-        if !std::mem::replace(queued, true) {
-            self.pending_updates.push_back(shard);
-        }
-    }
-
     fn flush_command_backlog(&mut self) -> bool {
         let (attempts, progressed) = self
             .command_backlog
@@ -2985,46 +2922,8 @@ impl ControllerActor {
         progressed
     }
 
-    fn flush_update_backlogs(&mut self) -> bool {
-        let mut attempts: usize = 0;
-        let mut sent = false;
-        let mut blocked = Vec::new();
-        for _ in 0..SHARD_UPDATE_EGRESS_BUDGET {
-            let Some(shard) = self.pending_updates.pop_front() else {
-                break;
-            };
-            attempts = attempts.saturating_add(1);
-            let Some(queued) = self.update_queued.get_mut(shard.index()) else {
-                debug_assert!(false, "scheduled update must have a queue flag");
-                continue;
-            };
-            debug_assert!(*queued, "scheduled update must set its queue flag");
-            *queued = false;
-            let Some(update) = self.updates.get_mut(shard.index()) else {
-                debug_assert!(false, "scheduled update must target a configured shard");
-                continue;
-            };
-            let flushed = update.flush_one();
-            sent |= flushed;
-            if update.has_backlog() {
-                if flushed {
-                    self.schedule_update(shard);
-                } else {
-                    blocked.push(shard);
-                }
-            }
-        }
-        for shard in blocked {
-            self.schedule_update(shard);
-        }
-        self.record_budget_hit("shard_updates", attempts, SHARD_UPDATE_EGRESS_BUDGET);
-        sent
-    }
-
     fn has_ready_egress(&self) -> bool {
-        self.catalog.has_work()
-            || self.egress_ready
-                && (!self.command_backlog.is_empty() || !self.pending_updates.is_empty())
+        self.catalog.has_work() || self.egress_ready && !self.command_backlog.is_empty()
     }
 
     fn record_budget_hit(&self, phase: &'static str, used: usize, budget: usize) {
@@ -3563,7 +3462,6 @@ impl ControllerActor {
                 },
             );
         }
-        self.publish_staged();
         for (_, &(source_room, track)) in pending.whep_bindings.iter() {
             let Some(reference) = whep_reference(track.kind()) else {
                 continue;
@@ -4011,7 +3909,6 @@ mod replacement_tests {
     use super::*;
     use crate::{
         control::registry::CommitCandidateError, entity::RoomId, shard::metrics::ShardMetrics,
-        shard_update::new_shard_update,
     };
 
     mod catalog_tests;
@@ -4155,9 +4052,8 @@ mod replacement_tests {
             mailbox::bounded(const { std::num::NonZeroUsize::new(16_384).unwrap() });
         let (deletion_tx, deletion_rx) = pulsebeam_runtime::sync::mpsc::channel(API_COMMAND_BUDGET);
         let mut contexts = Vec::new();
-        let mut updates = Vec::new();
         let mut receivers = Vec::new();
-        for index in 0..shard_count {
+        for _ in 0..shard_count {
             let (command_tx, command_rx) =
                 mailbox::bounded(const { core::num::NonZeroUsize::new(4).unwrap() });
             receivers.push(command_rx);
@@ -4165,8 +4061,6 @@ mod replacement_tests {
                 command_tx,
                 metrics: std::sync::Arc::new(ShardMetrics::new()),
             });
-            let (update, _update_rx) = new_shard_update(ShardId::new(index));
-            updates.push(update);
         }
         (
             ControllerActor {
@@ -4180,10 +4074,6 @@ mod replacement_tests {
                 clock: crate::clock::WallAnchor::from(pulsebeam_runtime::net::ReceiveTime::now()),
                 cluster_id: 0,
                 node_id: 0,
-                updates,
-                update_touched: vec![false; shard_count],
-                pending_updates: VecDeque::new(),
-                update_queued: vec![false; shard_count],
                 egress_ready: false,
                 lifecycle: TrackLifecycle::new(),
                 command_backlog: CommandBacklog::new(shard_count),
@@ -5197,10 +5087,9 @@ mod replacement_tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn native_delete_fences_former_owners_without_touching_the_replacement() {
-        let mut actor = actor_with_shards(2);
-        let (writer, mut current_rx) = new_shard_update(ShardId::new(0));
-        let (former_writer, mut former_rx) = new_shard_update(ShardId::new(1));
-        actor.updates = vec![writer, former_writer];
+        let (mut actor, mut receivers) = actor_with_receivers(2);
+        let mut former_rx = receivers.pop().unwrap();
+        let mut current_rx = receivers.pop().unwrap();
         let room_id = RoomId::new("delete").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
         let now = Instant::now();
@@ -5286,14 +5175,19 @@ mod replacement_tests {
         actor.deletion_bytes = 0;
         let (bytes, acks) = actor.begin_native_delete(request(), UNIX_EPOCH).unwrap();
         assert_eq!(acks.len(), 1);
+        assert!(!actor.flush_command_backlog());
         assert!(current_rx.try_recv().is_err());
         assert!(former_rx.try_recv().is_err());
         pulsebeam_runtime::time::advance(Duration::from_millis(100)).await;
         actor.service_native_connections();
-        let mut old = former_rx.try_recv().unwrap();
+        assert!(actor.flush_command_backlog());
         assert!(
-            matches!(old.lifecycle.as_slice(), [crate::shard_update::ShardUpdateOp::RemoveParticipant {connection,address }] if *address == old_address && *connection==connection_id(1))
+            matches!(former_rx.try_recv().unwrap(),ShardCommand::Retire{connection,address} if address==old_address && connection==connection_id(1))
         );
+        let ShardCommand::FenceEndpoint { connection, ack } = former_rx.try_recv().unwrap() else {
+            panic!("missing endpoint cutoff")
+        };
+        assert_eq!(connection, connection_id(1));
         assert!(former_rx.try_recv().is_err());
         let (reply, mut response) = oneshot::channel();
         let task = pulsebeam_runtime::task::spawn(complete_native_delete(
@@ -5322,9 +5216,7 @@ mod replacement_tests {
                 .unwrap(),
             2
         );
-        for (_, ack) in old.endpoint_cutoffs.drain(..) {
-            ack.send(()).unwrap();
-        }
+        ack.send(()).unwrap();
         assert!(response.await.unwrap().is_ok());
         task.await.unwrap();
         let released = actor.deletion_rx.recv().await.unwrap();
@@ -5349,6 +5241,7 @@ mod replacement_tests {
                 .is_none()
         );
         assert_eq!(acks.len(), 1);
+        assert!(actor.flush_command_backlog());
         assert!(current_rx.try_recv().is_ok());
         assert!(former_rx.try_recv().is_err());
     }
@@ -5356,24 +5249,24 @@ mod replacement_tests {
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn native_delete_waits_for_late_materialization_and_applied_cleanup() {
         let now = pulsebeam_runtime::time::Instant::now();
-        let (mut actor, _commands) = actor_with_receivers(2);
+        let (mut actor, mut sockets) = actor_with_receivers(2);
         actor.core = ControllerCore::with_shards(2);
         actor.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
             "127.0.0.1:6000".parse().unwrap(),
         )]);
-        actor.updates.clear();
         let mut shards = Vec::new();
         for index in 0..2 {
             let shard = ShardId::new(index);
-            let (writer, updates) = new_shard_update(shard);
-            actor.updates.push(writer);
             shards.push(crate::shard::core::ShardCore::new(
                 shard,
                 2,
                 crate::clock::WallAnchor::new(UNIX_EPOCH, now),
-                updates,
             ));
         }
+        let apply = |socket: &mut crate::shard::core::ShardCore,
+                     rx: &mut mailbox::Receiver<ShardCommand>| {
+            socket.apply_commands(rx, 64, &mut Context::from_waker(std::task::Waker::noop()))
+        };
         let config = |participant_id, connection_id, room_id| {
             let mut resources = crate::control::NegotiatedResources::empty_for_test();
             let handoff =
@@ -5822,8 +5715,8 @@ mod replacement_tests {
             actor.deletion_tx.clone(),
             bytes,
         ));
-        for shard in &mut shards {
-            assert_eq!(shard.apply_updates(1), 0);
+        for (socket, rx) in shards.iter_mut().zip(&mut sockets) {
+            assert_eq!(apply(socket, rx), 0);
         }
         pulsebeam_runtime::task::yield_now().await;
         assert!(matches!(
@@ -5844,8 +5737,9 @@ mod replacement_tests {
             old_response.try_recv().unwrap(),
             Err(ControllerError::Superseded)
         ));
+        assert!(actor.flush_command_backlog());
         assert!(actor.command_backlog.is_empty());
-        assert_eq!(shards[1].apply_updates(1), 0);
+        assert_eq!(apply(&mut shards[1], &mut sockets[1]), 0);
         pulsebeam_runtime::task::yield_now().await;
         assert!(
             matches!(
@@ -5854,7 +5748,7 @@ mod replacement_tests {
             ),
             "queuing cleanup is not an applied receipt"
         );
-        assert_eq!(shards[0].apply_updates(1), 1);
+        assert_eq!(apply(&mut shards[0], &mut sockets[0]), 2);
         assert_eq!(shards[0].participant_count(), 0);
         assert!(response.await.unwrap().is_ok());
         task.await.unwrap();
@@ -5889,7 +5783,8 @@ mod replacement_tests {
         actor.advance_incarnation_cutoffs();
         assert!(actor.deletion_bytes > 0);
         assert!(actor.ownership.next_retirement().is_none());
-        assert_eq!(shards[1].apply_updates(1), 0);
+        assert!(actor.flush_command_backlog());
+        assert_eq!(apply(&mut shards[1], &mut sockets[1]), 0);
         pulsebeam_runtime::task::yield_now().await;
         assert!(matches!(
             actor.deletion_rx.try_recv(),
@@ -5905,7 +5800,7 @@ mod replacement_tests {
             next_response.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        assert_eq!(shards[0].apply_updates(1), 1);
+        assert_eq!(apply(&mut shards[0], &mut sockets[0]), 2);
         let completed = actor.deletion_rx.recv().await.unwrap();
         let (ticket, predecessor, generation) = completed.ownership.as_ref().unwrap().binding();
         assert_eq!(ticket, &old_ticket);
@@ -6406,14 +6301,15 @@ mod replacement_tests {
                     .await
                     .is_none()
             );
-            while shards[1 - owner].apply_updates(64) != 0 {}
+            assert!(actor.flush_command_backlog());
+            assert_eq!(apply(&mut shards[1 - owner], &mut sockets[1 - owner]), 0);
             pulsebeam_runtime::task::yield_now().await;
             assert!(
                 futures_lite::future::poll_once(&mut deleting)
                     .await
                     .is_none()
             );
-            while shards[owner].apply_updates(64) != 0 {}
+            assert_eq!(apply(&mut shards[owner], &mut sockets[owner]), 2);
             assert_eq!(deleting.await.unwrap().status(), StatusCode::NO_CONTENT);
             let completed = actor.deletion_rx.recv().await.unwrap();
             actor.release_deletion(completed);
@@ -7379,8 +7275,11 @@ mod replacement_tests {
                 )
                 .unwrap();
         };
-        let mut left = actor_with_shards(2);
-        let mut right = actor();
+        let (mut left, mut left_sockets) = actor_with_receivers(2);
+        let (mut right, mut right_sockets) = actor_with_receivers(1);
+        let mut subscriber_commands = left_sockets.pop().unwrap();
+        let mut left_commands = left_sockets.pop().unwrap();
+        let mut right_commands = right_sockets.pop().unwrap();
         let link = pulsebeam_link::LinkControl::new().unwrap();
         left.links = Some(crate::control::link::Links::new(link, now));
         admit(&mut left, connection_id(1));
@@ -7399,29 +7298,19 @@ mod replacement_tests {
             wall_now,
         )
         .unwrap();
-        let (writer, mut receiver_updates) = new_shard_update(subscriber_shard);
-        left.updates[1] = writer;
         let mut left_effects = left.core.registry.capture(connection_id(1));
         let mut right_effects = right.core.registry.capture(connection_id(2));
         let mut receiver_effects = left.core.registry.capture(subscriber_connection);
         let shutdown = CancellationToken::new();
-        let shard = ShardId::new(0);
-        let start = |mut actor: ControllerActor| {
-            let (update_writer, updates) = new_shard_update(shard);
-            actor.updates[0] = update_writer;
+        let start = |actor: ControllerActor| {
             let (command_tx, command_rx) = mailbox::bounded(NonZeroUsize::MIN);
             let (event_tx, event_rx) = mailbox::bounded(NonZeroUsize::new(4).unwrap());
             let task =
                 pulsebeam_runtime::task::spawn(actor.run(command_rx, event_rx, shutdown.clone()));
-            (
-                peer_ownership::Control::new(command_tx),
-                event_tx,
-                updates,
-                task,
-            )
+            (peer_ownership::Control::new(command_tx), event_tx, task)
         };
-        let (left, left_events, mut left_updates, left_task) = start(left);
-        let (right, right_events, mut right_updates, right_task) = start(right);
+        let (left, left_events, left_task) = start(left);
+        let (right, right_events, right_task) = start(right);
         let left_view = left.read().await.unwrap();
         let right_view = right.read().await.unwrap();
         let [(endpoint, low)] = left_view.as_ref() else {
@@ -7487,7 +7376,6 @@ mod replacement_tests {
             }
         }
         let lifetime = subscribed.expect("subscriber must be bound before defeat");
-        use crate::shard_update::ShardUpdateOp;
         for (inbox, publication) in [
             (&mut left_effects, low_publication),
             (&mut right_effects, high_publication),
@@ -7543,15 +7431,12 @@ mod replacement_tests {
                 _ => {}
             }
         }
-        assert!(receiver_updates.try_recv().is_err());
+        assert!(subscriber_commands.try_recv().is_err());
         assert!(withdrawn, "local binding survived defeat");
         let removed_track=left_effects.effects().any(|(effect,_)|matches!(effect,ParticipantEffect::TrackUnpublished{publication_id} if publication_id==low_publication));
         let mut retired_transport = false;
-        while let Ok(update) = left_updates.try_recv() {
-            retired_transport |= update
-                .lifecycle
-                .iter()
-.any(|op| matches!(op, ShardUpdateOp::RemoveParticipant {connection,..} if *connection==connection_id(1)));
+        while let Ok(command) = left_commands.try_recv() {
+            retired_transport |= matches!(command,ShardCommand::Retire{connection,..} if connection==connection_id(1));
         }
         assert!(
             removed_track && retired_transport,
@@ -7562,13 +7447,8 @@ mod replacement_tests {
                 .effects()
                 .any(|(effect, _)| matches!(effect, ParticipantEffect::TrackUnpublished { .. }))
         );
-        while let Ok(update) = right_updates.try_recv() {
-            assert!(
-                !update
-                    .lifecycle
-                    .iter()
-                    .any(|op| matches!(op, ShardUpdateOp::RemoveParticipant { .. }))
-            );
+        while let Ok(command) = right_commands.try_recv() {
+            assert!(!matches!(command, ShardCommand::Retire { .. }));
         }
 
         left.close(from_right).await.unwrap();
@@ -7584,7 +7464,7 @@ mod replacement_tests {
         publish(&left_events, connection_id(1));
         assert!(left.read().await.unwrap().is_empty());
         assert!(
-            left_updates.try_recv().is_err(),
+            left_commands.try_recv().is_err(),
             "late publication cannot recreate a defeated transport's state"
         );
         shutdown.cancel();
