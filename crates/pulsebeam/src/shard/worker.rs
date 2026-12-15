@@ -167,11 +167,6 @@ pub(crate) enum ShardCommand {
         flow: super::demux::UdpFlow,
         address: crate::route::NodeTransportAddress,
     },
-    PublicationCutoffResult {
-        connection_id: crate::entity::ConnectionId,
-        reference: u64,
-        success: bool,
-    },
 }
 
 /// A datagram received on another worker's socket before steering settled.

@@ -656,7 +656,7 @@ impl Connection {
         self.native_resource_ended(reference);
     }
 
-    pub(crate) fn complete_native_resource_cutoff(&mut self, reference: u64, success: bool) {
+    pub(super) fn complete_native_resource_cutoff(&mut self, reference: u64, success: bool) {
         let Some(source) = self.native_rtp.publications.get(&reference) else {
             self.complete_native_data_cutoff(reference, success);
             return;

@@ -2486,20 +2486,15 @@ impl ControllerActor {
             }
         }
         if let Some(result) = completed.publication
-            && let Some(meta) = self
+            && self
                 .core
                 .registry
                 .get_incarnation(result.participant, result.connection_id)
-            && self.native_connections.contains_key(&result.connection_id)
+                .is_some()
+            && let Some(service) = self.native_connections.get_mut(&result.connection_id)
         {
-            self.command_backlog.push_back((
-                meta.shard_id,
-                ShardCommand::PublicationCutoffResult {
-                    connection_id: result.connection_id,
-                    reference: result.reference,
-                    success: result.success,
-                },
-            ));
+            let queued = service.handler.cutoff(result.reference, result.success);
+            self.finish_native_observation(result.connection_id, queued);
         }
     }
 
@@ -5366,10 +5361,15 @@ mod replacement_tests {
         let (mut actor, mut receivers) = actor_with_receivers(2);
         let blocked = ShardId::new(0);
         let ready = ShardId::new(1);
-        let command = |reference| ShardCommand::PublicationCutoffResult {
-            connection_id: connection_id(1),
-            reference,
-            success: true,
+        let command = |epoch| ShardCommand::AuthenticateTransport {
+            flow: crate::shard::demux::UdpFlow {
+                source: "127.0.0.1:5000".parse().unwrap(),
+                destination: "127.0.0.1:6000".parse().unwrap(),
+            },
+            address: crate::route::NodeTransportAddress::new(
+                crate::route::TransportRoute::new(ready, 1),
+                epoch,
+            ),
         };
         for reference in 1..=4 {
             actor.router.try_send(blocked, command(reference)).unwrap();
@@ -5380,7 +5380,7 @@ mod replacement_tests {
         assert!(actor.flush_command_backlog());
         for expected in [7, 8] {
             assert!(
-                matches!(receivers[1].try_recv(), Ok(ShardCommand::PublicationCutoffResult { reference, .. }) if reference == expected)
+                matches!(receivers[1].try_recv(), Ok(ShardCommand::AuthenticateTransport { address, .. }) if address.epoch == expected)
             );
         }
         assert!(receivers[1].try_recv().is_err());
@@ -5391,13 +5391,13 @@ mod replacement_tests {
         );
         for expected in 1..=4 {
             assert!(
-                matches!(receivers[0].try_recv(), Ok(ShardCommand::PublicationCutoffResult { reference, .. }) if reference == expected)
+                matches!(receivers[0].try_recv(), Ok(ShardCommand::AuthenticateTransport { address, .. }) if address.epoch == expected)
             );
         }
         assert!(actor.flush_command_backlog());
         for expected in [5, 6] {
             assert!(
-                matches!(receivers[0].try_recv(), Ok(ShardCommand::PublicationCutoffResult { reference, .. }) if reference == expected)
+                matches!(receivers[0].try_recv(), Ok(ShardCommand::AuthenticateTransport { address, .. }) if address.epoch == expected)
             );
         }
         assert!(actor.command_backlog.is_empty());
@@ -7009,10 +7009,15 @@ mod replacement_tests {
             let completed = actor.deletion_rx.recv().await.unwrap();
             actor.release_deletion(completed);
         }
+        actor.service_native_connections();
         for _ in 0..2 {
-            assert!(
-                matches!(actor.command_backlog.pop_front(), Some((shard, ShardCommand::PublicationCutoffResult { connection_id: connection, reference: 1, success: true })) if shard == ShardId::new(0) && connection == connection_id(1))
-            );
+            assert!(matches!(
+                endpoints[0].command().unwrap().into_action(),
+                crate::control::native::ExecutionAction::Cutoff {
+                    reference: 1,
+                    success: true
+                }
+            ));
         }
         assert_eq!(actor.deletion_bytes, 0);
 
@@ -7061,9 +7066,14 @@ mod replacement_tests {
             let completed = actor.deletion_rx.recv().await.unwrap();
             actor.release_deletion(completed);
         }
-        assert!(
-            matches!(actor.command_backlog.pop_front(), Some((shard, ShardCommand::PublicationCutoffResult { connection_id: connection, reference: 2, success: true })) if connection == connection_id(3) && shard == ShardId::new(1))
-        );
+        actor.service_native_connections();
+        assert!(matches!(
+            endpoints[1].command().unwrap().into_action(),
+            crate::control::native::ExecutionAction::Cutoff {
+                reference: 2,
+                success: true
+            }
+        ));
         assert_eq!(actor.deletion_bytes, 0);
         actor.handle_shard_event((
             ShardId::new(0),
@@ -7087,16 +7097,13 @@ mod replacement_tests {
             },
         ));
         assert_eq!(actor.deletion_bytes, PENDING_NATIVE_DELETE_BYTES);
+        actor.service_native_connections();
         assert!(matches!(
-            actor.command_backlog.pop_front(),
-            Some((
-                _,
-                ShardCommand::PublicationCutoffResult {
-                    reference: 3,
-                    success: false,
-                    ..
-                }
-            ))
+            endpoints[0].command().unwrap().into_action(),
+            crate::control::native::ExecutionAction::Cutoff {
+                reference: 3,
+                success: false
+            }
         ));
         assert!(
             actor
@@ -7156,7 +7163,8 @@ mod replacement_tests {
             let completed = actor.deletion_rx.recv().await.unwrap();
             actor.release_deletion(completed);
         }
-        assert!(actor.command_backlog.is_empty());
+        actor.service_native_connections();
+        assert!(endpoints[0].command().is_none());
         assert_eq!(actor.deletion_bytes, 0);
         actor.handle_shard_event((
             ShardId::new(0),
@@ -7166,7 +7174,8 @@ mod replacement_tests {
             },
         ));
         assert_eq!(actor.deletion_bytes, 0);
-        assert!(actor.command_backlog.is_empty());
+        actor.service_native_connections();
+        assert!(endpoints[0].command().is_none());
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]

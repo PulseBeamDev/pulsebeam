@@ -79,11 +79,19 @@ pub(crate) enum ExecutionAction {
         resource: crate::control::native::PreparedResource,
     },
     Retire(crate::participant::policy::ExecutionScope),
+    Cutoff {
+        reference: u64,
+        success: bool,
+    },
 }
 
 impl ExecutionCommand {
     pub(crate) fn into_action(self) -> ExecutionAction {
         self.action
+    }
+
+    pub(super) fn cutoff(reference: u64, success: bool) -> Self {
+        Self::restrictive(ExecutionAction::Cutoff { reference, success })
     }
 
     fn restrictive(action: ExecutionAction) -> Self {

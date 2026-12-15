@@ -343,6 +343,14 @@ impl StateProtocolHandler {
         Ok(())
     }
 
+    pub(in crate::control) fn cutoff(
+        &mut self,
+        reference: u64,
+        success: bool,
+    ) -> Result<(), OutputError> {
+        self.retain(ExecutionCommand::cutoff(reference, success))
+    }
+
     fn retain(&mut self, command: ExecutionCommand) -> Result<(), OutputError> {
         if self.commands.len() == PENDING_COMMANDS {
             return Err(OutputError::Capacity);

@@ -452,6 +452,9 @@ impl Connection {
                 self.execute_native_resource(work, resource, events);
             }
             ExecutionAction::Retire(scope) => self.apply_native_retirement(scope, events),
+            ExecutionAction::Cutoff { reference, success } => {
+                self.complete_native_resource_cutoff(reference, success);
+            }
         }
     }
 
