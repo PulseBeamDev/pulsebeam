@@ -8,6 +8,7 @@ use crate::{
     control::controller::{SignalingProtocol, ownership::ClaimRank},
     entity::{ConnectionId, ConnectionScope, EndpointKey, ParticipantId, ProjectRoomKey},
     route::NodeTransportAddress,
+    shard::endpoint::Control,
 };
 
 /// Control-plane state owned by one physical connection.
@@ -35,8 +36,13 @@ struct RoomParticipants {
     ordered: BTreeMap<String, ParticipantId>,
 }
 
+struct Registered {
+    meta: ParticipantMeta,
+    control: Control,
+}
+
 pub struct RoomRegistry {
-    connections: HashMap<ConnectionId, ParticipantMeta>,
+    connections: HashMap<ConnectionId, Registered>,
     endpoints: HashMap<EndpointKey, ConnectionId>,
     participants_by_room: HashMap<ProjectRoomKey, RoomParticipants>,
     catalog_version: u64,
@@ -80,7 +86,7 @@ impl RoomRegistry {
     }
 
     pub(super) fn connections(&self) -> impl Iterator<Item = &ParticipantMeta> {
-        self.connections.values()
+        self.connections.values().map(|record| &record.meta)
     }
 
     #[cfg(test)]
@@ -103,17 +109,29 @@ impl RoomRegistry {
     }
 
     pub(super) fn get_endpoint(&self, endpoint: EndpointKey) -> Option<&ParticipantMeta> {
-        self.connections.get(self.endpoints.get(&endpoint)?)
+        Some(&self.connections.get(self.endpoints.get(&endpoint)?)?.meta)
     }
 
     pub(super) fn get_connection(
         &self,
         connection: ConnectionId,
     ) -> Option<(ParticipantId, &ParticipantMeta)> {
-        let meta = self.connections.get(&connection)?;
+        let meta = &self.connections.get(&connection)?.meta;
         Some((meta.participant_id, meta))
     }
 
+    pub(super) fn control(&self, connection: ConnectionId) -> Option<&Control> {
+        self.connections
+            .get(&connection)
+            .map(|record| &record.control)
+    }
+
+    #[cfg(test)]
+    pub(super) fn capture(&mut self, connection: ConnectionId) -> crate::shard::endpoint::Inbox {
+        let (control, inbox) = Control::pair();
+        self.connections.get_mut(&connection).unwrap().control = control;
+        inbox
+    }
     pub(super) fn get_incarnation(
         &self,
         participant: ParticipantId,
@@ -204,7 +222,7 @@ impl RoomRegistry {
         self.commit_ranked_candidate(
             participant_id,
             room_id,
-            transport,
+            (transport, Control::pair().0),
             ClaimRank::root(connection_id),
             profile,
         )
@@ -216,7 +234,7 @@ impl RoomRegistry {
         &mut self,
         participant_id: ParticipantId,
         room_id: ProjectRoomKey,
-        transport: NodeTransportAddress,
+        (transport, control): (NodeTransportAddress, Control),
         claim: ClaimRank,
         profile: SignalingProtocol,
     ) -> Result<Option<ParticipantMeta>, CommitCandidateError> {
@@ -236,6 +254,7 @@ impl RoomRegistry {
 
         let previous = self.install_joined(
             endpoint,
+            control,
             ParticipantMeta {
                 participant_id,
                 scope: room_id.into(),
@@ -258,7 +277,7 @@ impl RoomRegistry {
         &mut self,
         project: crate::entity::ProjectId,
         participant_id: ParticipantId,
-        transport: NodeTransportAddress,
+        (transport, control): (NodeTransportAddress, Control),
         connection_id: ConnectionId,
         profile: SignalingProtocol,
     ) -> Result<(), CommitCandidateError> {
@@ -267,24 +286,27 @@ impl RoomRegistry {
         let Entry::Vacant(entry) = self.connections.entry(connection_id) else {
             return Err(CommitCandidateError::Superseded);
         };
-        entry.insert(ParticipantMeta {
-            participant_id,
-            scope: ConnectionScope {
-                project,
-                room: None,
+        entry.insert(Registered {
+            control,
+            meta: ParticipantMeta {
+                participant_id,
+                scope: ConnectionScope {
+                    project,
+                    room: None,
+                },
+                transport,
+                connection_id,
+                profile,
+                native_rtc: false,
+                authorization: None,
+                claim: None,
             },
-            transport,
-            connection_id,
-            profile,
-            native_rtc: false,
-            authorization: None,
-            claim: None,
         });
         Ok(())
     }
 
     pub(super) fn mark_native_rtc(&mut self, connection: ConnectionId) {
-        if let Some(meta) = self.connections.get_mut(&connection) {
+        if let Some(Registered { meta, .. }) = self.connections.get_mut(&connection) {
             meta.native_rtc = true;
         }
     }
@@ -292,11 +314,15 @@ impl RoomRegistry {
     fn install_joined(
         &mut self,
         endpoint: EndpointKey,
+        control: Control,
         meta: ParticipantMeta,
     ) -> Option<ParticipantMeta> {
         let previous = self.endpoints.insert(endpoint, meta.connection_id);
-        self.connections.insert(meta.connection_id, meta);
-        previous.and_then(|connection| self.connections.remove(&connection))
+        self.connections
+            .insert(meta.connection_id, Registered { meta, control });
+        previous
+            .and_then(|connection| self.connections.remove(&connection))
+            .map(|record| record.meta)
     }
 
     #[cfg(test)]
@@ -316,7 +342,7 @@ impl RoomRegistry {
         connection_id: ConnectionId,
     ) -> Option<ParticipantMeta> {
         self.get_incarnation(*participant_id, connection_id)?;
-        let meta = self.connections.remove(&connection_id)?;
+        let meta = self.connections.remove(&connection_id)?.meta;
         if let Some(endpoint) = meta.endpoint() {
             self.endpoints.remove(&endpoint);
             self.unindex_participant(endpoint.room, *participant_id);
@@ -330,7 +356,7 @@ impl RoomRegistry {
         connection_id: ConnectionId,
         authorization: super::controller::AuthorizationLease,
     ) {
-        if let Some(meta) = self.connections.get_mut(&connection_id)
+        if let Some(Registered { meta, .. }) = self.connections.get_mut(&connection_id)
             && meta.participant_id == *participant_id
         {
             meta.authorization = Some(authorization);
@@ -372,7 +398,7 @@ mod tests {
             .commit_unjoined(
                 joined.project,
                 participant,
-                address,
+                (address, Control::pair().0),
                 connection,
                 SignalingProtocol::State,
             )
@@ -382,7 +408,7 @@ mod tests {
                 .commit_unjoined(
                     joined.project,
                     participant,
-                    address,
+                    (address, Control::pair().0),
                     connection,
                     SignalingProtocol::State
                 )
@@ -810,7 +836,7 @@ mod tests {
             registry.commit_ranked_candidate(
                 participant,
                 room,
-                transport(0, epoch),
+                (transport(0, epoch), Control::pair().0),
                 claim,
                 SignalingProtocol::State,
             )

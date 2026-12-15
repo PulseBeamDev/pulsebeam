@@ -2,7 +2,6 @@ use std::{
     collections::VecDeque,
     io,
     num::NonZeroUsize,
-    pin::Pin,
     task::{Context, Poll, ready},
 };
 
@@ -28,21 +27,72 @@ pub(super) struct Host {
     pub udp: Sender<UdpWork>,
 }
 
-pub(super) struct Port {
+#[derive(Clone)]
+pub(crate) struct Control {
     changes: Sender<EndpointChange>,
-    stop: Option<oneshot::Sender<()>>,
-    pub returned: oneshot::Receiver<Writes>,
+    stop: Sender<()>,
 }
 
-impl Port {
-    pub(super) fn offer(&mut self, change: EndpointChange) {
+pub(crate) struct Inbox {
+    control: Control,
+    changes: Receiver<EndpointChange>,
+    stop: Receiver<()>,
+}
+
+impl std::fmt::Debug for Inbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Inbox").finish_non_exhaustive()
+    }
+}
+
+impl Control {
+    pub(crate) fn pair() -> (Self, Inbox) {
+        let (changes, rx) = pulsebeam_queue::bounded(const { NonZeroUsize::new(CHANGES).unwrap() });
+        let (stop, stopped) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
+        let control = Self { changes, stop };
+        (
+            control.clone(),
+            Inbox {
+                control,
+                changes: rx,
+                stop: stopped,
+            },
+        )
+    }
+    pub(crate) fn offer(&self, change: EndpointChange) {
         // Losing a lifecycle change would leave a half-installed connection.
-        // Stop only this lifetime, independently of both bounded input lanes.
-        if self.changes.try_send(change).is_err()
-            && let Some(stop) = self.stop.take()
-        {
-            let _ = stop.send(());
+        // Stop this lifetime independently of both bounded input lanes.
+        if self.changes.try_send(change).is_err() {
+            let _ = self.stop.try_send(());
         }
+    }
+}
+
+#[cfg(test)]
+impl Inbox {
+    pub(crate) fn effects(
+        &mut self,
+    ) -> impl Iterator<
+        Item = (
+            crate::participant::ParticipantEffect,
+            crate::keys::PublicationLifetime,
+        ),
+    > + '_ {
+        std::iter::from_fn(|| self.changes.try_recv().ok()).filter_map(|change| match change {
+            EndpointChange::Effect(effect, lifetime) => Some((effect, lifetime)),
+            _ => None,
+        })
+    }
+}
+
+pub(super) struct Port {
+    pub control: Control,
+    pub returned: oneshot::Receiver<Writes>,
+}
+impl Port {
+    pub(super) fn retire(self) -> oneshot::Receiver<Writes> {
+        self.control.stop.close();
+        self.returned
     }
 }
 
@@ -50,35 +100,38 @@ struct Driver {
     active: Option<(Box<Connection>, oneshot::Sender<Writes>)>,
     wakes: EndpointWake,
     changes: Receiver<EndpointChange>,
-    stop: oneshot::Receiver<()>,
+    stop: Receiver<()>,
     reports: EventPort,
     events: VecDeque<ShardEvent>,
     udp: Sender<UdpWork>,
 }
 
 impl Host {
-    pub(super) fn launch(&self, connection: Box<Connection>, wakes: EndpointWake) -> Option<Port> {
-        let (changes, inbox) =
-            pulsebeam_queue::bounded(const { NonZeroUsize::new(CHANGES).unwrap() });
-        let (stop, stopped) = oneshot::channel();
+    pub(super) fn launch(
+        &self,
+        connection: Box<Connection>,
+        wakes: EndpointWake,
+        inbox: Inbox,
+    ) -> Option<Port> {
+        let Inbox {
+            control,
+            changes,
+            stop,
+        } = inbox;
         let (result, returned) = oneshot::channel();
         let origin = connection.connection_id;
         self.launcher
             .try_launch(Driver {
                 active: Some((connection, result)),
                 wakes,
-                changes: inbox,
-                stop: stopped,
+                changes,
+                stop,
                 reports: EventPort::new(origin, self.events.clone()),
                 events: VecDeque::new(),
                 udp: self.udp.clone(),
             })
             .ok()?;
-        Some(Port {
-            changes,
-            stop: Some(stop),
-            returned,
-        })
+        Some(Port { control, returned })
     }
 }
 
@@ -107,7 +160,7 @@ impl Service for Driver {
 
     fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.active.is_some()
-            && let Poll::Ready(reason) = Pin::new(&mut self.stop).poll(cx)
+            && let Poll::Ready(reason) = std::pin::pin!(self.stop.recv()).poll(cx)
             && let Some((mut owner, result)) = self.active.take()
         {
             self.changes.close();
@@ -122,7 +175,7 @@ impl Service for Driver {
             };
             drop(owner);
             let _ = result.send(writes);
-            if reason.is_err() {
+            if reason.is_none() {
                 return Poll::Ready(Ok(()));
             }
             self.events.clear();

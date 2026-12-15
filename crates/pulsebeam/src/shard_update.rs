@@ -34,11 +34,6 @@ pub(crate) enum ShardUpdateOp {
 pub(crate) struct ShardUpdate {
     pub shard: ShardId,
     pub generation: u64,
-    pub participant_effects: Vec<(
-        ConnectionId,
-        crate::participant::ParticipantEffect,
-        crate::keys::PublicationLifetime,
-    )>,
     pub lifecycle: Vec<ShardUpdateOp>,
     pub revocations: Vec<(Subscriber, Option<PacketCutoff>)>,
 
@@ -52,7 +47,6 @@ impl ShardUpdate {
         Self {
             shard,
             generation,
-            participant_effects: Vec::new(),
             lifecycle: Vec::new(),
             revocations: Vec::new(),
 
@@ -63,8 +57,7 @@ impl ShardUpdate {
     }
 
     fn is_empty(&self) -> bool {
-        self.participant_effects.is_empty()
-            && self.lifecycle.is_empty()
+        self.lifecycle.is_empty()
             && self.revocations.is_empty()
             && self.cutoff_acks.is_empty()
             && self.endpoint_cutoffs.is_empty()
@@ -145,24 +138,6 @@ impl ShardUpdateWriter {
             pulsebeam_runtime::fatal!("a shard generation cannot mix lifecycle generations");
         }
         commit.lifecycle.push(op);
-    }
-
-    pub fn stage_participant_effect(
-        &mut self,
-        generation: u64,
-        connection: ConnectionId,
-        effect: crate::participant::ParticipantEffect,
-        lifetime: crate::keys::PublicationLifetime,
-    ) {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation {
-            pulsebeam_runtime::fatal!("a shard generation cannot mix participant effects");
-        }
-        commit
-            .participant_effects
-            .push((connection, effect, lifetime));
     }
 
     pub fn stage_revoke(

@@ -13,7 +13,7 @@ use crate::{
     route::NodeTransportAddress,
 };
 
-pub(super) enum EndpointChange {
+pub(crate) enum EndpointChange {
     Effect(
         crate::participant::ParticipantEffect,
         crate::keys::PublicationLifetime,
@@ -26,7 +26,7 @@ pub(super) enum EndpointChange {
     Fence(WriterFence),
 }
 
-pub(super) enum WriterFence {
+pub(crate) enum WriterFence {
     Revoke(Subscriber, Option<oneshot::Sender<()>>),
     Receiver(u64, oneshot::Sender<()>),
 }
@@ -195,6 +195,7 @@ impl ParticipantRegistry {
         &mut self,
         cfg: ConnectionConfig,
         ingress: NodeTransportAddress,
+        inbox: super::endpoint::Inbox,
     ) -> Option<crate::participant::transport::Ingress> {
         debug_assert_eq!(ingress.shard(), self.shard_id);
         let connection_id = cfg.connection_id;
@@ -209,7 +210,7 @@ impl ParticipantRegistry {
             .clone()
             .map(crate::clock::reference::MediaClock::new);
         let owner = match &self.host {
-            Some(host) => Owner::Launched(host.launch(Box::new(connection), wakes)?),
+            Some(host) => Owner::Launched(host.launch(Box::new(connection), wakes, inbox)?),
             #[cfg(test)]
             None => Owner::Captured(Box::new(connection), wakes),
             #[cfg(not(test))]
@@ -231,7 +232,7 @@ impl ParticipantRegistry {
             return false;
         };
         match &mut meta.owner {
-            Owner::Launched(port) => port.offer(change),
+            Owner::Launched(port) => port.control.offer(change),
             #[cfg(test)]
             Owner::Captured(owner, _) => change.apply(owner, events),
         }
@@ -262,7 +263,7 @@ impl ParticipantRegistry {
         };
         let meta = entry.remove();
         let returned = match meta.owner {
-            Owner::Launched(port) => port.returned,
+            Owner::Launched(port) => port.retire(),
             #[cfg(test)]
             Owner::Captured(mut connection, _) => {
                 let (tx, rx) = oneshot::channel();
@@ -321,6 +322,7 @@ mod tests {
                         resources: NegotiatedResources::empty_for_test(),
                     },
                     transport,
+                    crate::shard::endpoint::Control::pair().1,
                 )
                 .unwrap();
             (connection_id, transport)

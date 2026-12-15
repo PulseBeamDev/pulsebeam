@@ -184,7 +184,11 @@ impl DirectRtpOrigin {
         let mut execution = ShardExecution::new(shard, 2, anchor);
         let id = sender.connection_id;
         let address = NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
-        assert!(execution.add_participant(address, sender));
+        assert!(execution.add_participant(
+            address,
+            sender,
+            crate::shard::endpoint::Control::pair().1
+        ));
         Self {
             execution,
             handle: id,
@@ -243,7 +247,11 @@ impl DirectRtpFixture {
         let receiver_id = receiver.connection_id;
         receiver.resources.bind_fixture_receiver(publication);
         let address = NodeTransportAddress::new(TransportRoute::new(execution.shard_id, 1), 1);
-        assert!(execution.add_participant(address, receiver));
+        assert!(execution.add_participant(
+            address,
+            receiver,
+            crate::shard::endpoint::Control::pair().1
+        ));
         let receiver = receiver_id;
         assert_ne!(origin.handle, receiver);
         let mut control = crate::fabric::Control::new();
@@ -566,10 +574,12 @@ impl FabricRtpFixture {
         assert!(sender.add_participant(
             NodeTransportAddress::new(TransportRoute::new(sender.shard_id, 2), 1),
             publisher,
+            crate::shard::endpoint::Control::pair().1,
         ));
         assert!(execution.add_participant(
             NodeTransportAddress::new(TransportRoute::new(receiver_shard, 1), 1),
             receiver,
+            crate::shard::endpoint::Control::pair().1,
         ));
         let receiver = receiver_id;
         let publisher = publisher_id;

@@ -37,6 +37,8 @@ use crate::{
     log::{self, ConnectionEnd},
     shard::{
         ShardContext,
+        endpoint::Control as EndpointControl,
+        participants::EndpointChange,
         worker::{ShardCommand, ShardEvent, ShardEventMessage},
     },
 };
@@ -481,6 +483,7 @@ struct NativeDeletionCompletion {
 struct PendingMaterialization {
     native: Option<StateProtocolHandler>,
     command: Option<ShardCommand>,
+    control: EndpointControl,
     ack: Option<oneshot::Receiver<ownership::Incarnation>>,
     participant: ParticipantId,
     claim: ownership::ClaimRank,
@@ -2843,7 +2846,35 @@ impl ControllerActor {
         op: TrackLifecycleOperation,
         cutoff: Option<crate::shard_update::PacketCutoff>,
     ) {
-        let connection = op.connection();
+        let (grant, install) =
+            match op {
+                TrackLifecycleOperation::ParticipantEffect {
+                    connection,
+                    effect,
+                    lifetime,
+                    ..
+                } => {
+                    if let Some(control) = self.core.registry.control(connection) {
+                        control.offer(EndpointChange::Effect(effect, lifetime));
+                    }
+                    return;
+                }
+                TrackLifecycleOperation::MatchImport(grant) => {
+                    let Some(source) = self.links.as_ref().and_then(|links| {
+                        links.imported_source(grant.publication(), Instant::now())
+                    }) else {
+                        return;
+                    };
+                    (grant, Some((source, None)))
+                }
+                TrackLifecycleOperation::Install {
+                    grant,
+                    source,
+                    selected_encoding,
+                } => (grant, Some((source, selected_encoding))),
+                TrackLifecycleOperation::Revoke(grant) => (grant, None),
+            };
+        let connection = grant.connection();
         let Some((_, owner)) = self.core.registry.get_connection(connection) else {
             return;
         };
@@ -2852,37 +2883,18 @@ impl ControllerActor {
             debug_assert!(false, "endpoint has no socket owner");
             return;
         };
-        let install = |grant, source, selected_encoding| {
-            crate::shard_update::ShardUpdateOp::InstallDirectRtp {
-                shard,
-                grant,
-                source,
-                selected_encoding,
-            }
-        };
-        match op {
-            TrackLifecycleOperation::MatchImport(grant) => {
-                let Some(source) = self.links.as_ref().and_then(|links| {
-                    links.imported_source(
-                        grant.publication(),
-                        pulsebeam_runtime::time::Instant::now(),
-                    )
-                }) else {
-                    return;
-                };
-                writer.stage(generation, install(grant, source, None));
-            }
-            TrackLifecycleOperation::Install {
-                grant,
-                source,
-                selected_encoding,
-            } => writer.stage(generation, install(grant, source, selected_encoding)),
-            TrackLifecycleOperation::Revoke(grant) => {
-                writer.stage_revoke(generation, grant, cutoff);
-            }
-            TrackLifecycleOperation::ParticipantEffect {
-                effect, lifetime, ..
-            } => writer.stage_participant_effect(generation, connection, effect, lifetime),
+        if let Some((source, selected_encoding)) = install {
+            writer.stage(
+                generation,
+                crate::shard_update::ShardUpdateOp::InstallDirectRtp {
+                    shard,
+                    grant,
+                    source,
+                    selected_encoding,
+                },
+            );
+        } else {
+            writer.stage_revoke(generation, grant, cutoff);
         }
         self.mark_update_touched(shard);
     }
@@ -3527,10 +3539,13 @@ impl ControllerActor {
         };
         let config = ControllerCore::prepare_participant(rtc, resources, state, scope);
         let (ack_tx, ack_rx) = oneshot::channel();
+        let (control, inbox) = EndpointControl::pair();
         Ok(PendingMaterialization {
             native,
+            control,
             command: Some(ShardCommand::MaterializeParticipant {
                 transport: address,
+                inbox,
                 config: Box::new(config),
                 ack: ack_tx,
             }),
@@ -3597,7 +3612,7 @@ impl ControllerActor {
             self.commit_candidate(
                 participant_id,
                 room,
-                installed.transport,
+                (installed.transport, pending.control),
                 pending.claim,
                 pending.authorization.take(),
                 pending.profile,
@@ -3619,12 +3634,12 @@ impl ControllerActor {
                 .commit_unjoined(
                     pending.scope.project,
                     participant_id,
-                    installed.transport,
+                    (installed.transport, pending.control),
                     installed.connection,
                     pending.profile,
                 )
                 .map_err(|_| ControllerError::Superseded)?;
-            self.record_admitted_authorization(participant_id, pending.connection_id(), lease);
+            self.record_admitted_authorization(participant_id, installed.connection, lease);
             None
         };
         if let Some(previous) = previous {
@@ -3633,17 +3648,17 @@ impl ControllerActor {
                 participant_id,
                 previous,
                 false,
-                ConnectionEnd::Replaced(Some(pending.connection_id())),
+                ConnectionEnd::Replaced(Some(installed.connection)),
             );
         }
         if let Some(mut native) = pending.native.take() {
-            self.core.registry.mark_native_rtc(pending.connection_id());
+            self.core.registry.mark_native_rtc(installed.connection);
             native
                 .model
-                .identify(pending.scope.project, pending.connection_id());
+                .identify(pending.scope.project, installed.connection);
             let _ = native.handoff.rearm();
             self.native_connections.insert(
-                pending.connection_id(),
+                installed.connection,
                 NativeService {
                     handler: native,
                     deadline: None,
@@ -3656,7 +3671,7 @@ impl ControllerActor {
                 continue;
             };
             let outcomes = self.lifecycle.set_owned_subscription(
-                pending.connection_id(),
+                installed.connection,
                 super::topology::OwnedSubscription {
                     source_room,
                     subscriber: participant_id,
@@ -3684,7 +3699,7 @@ impl ControllerActor {
         &mut self,
         participant_id: ParticipantId,
         room: ProjectRoomKey,
-        transport: crate::route::NodeTransportAddress,
+        binding: (crate::route::NodeTransportAddress, EndpointControl),
         claim: ownership::ClaimRank,
         authorization: Option<AuthorizationLease>,
         profile: SignalingProtocol,
@@ -3721,7 +3736,7 @@ impl ControllerActor {
         let previous = self
             .core
             .registry
-            .commit_ranked_candidate(participant_id, room, transport, claim, profile)
+            .commit_ranked_candidate(participant_id, room, binding, claim, profile)
             .map_err(|_| ControllerError::Superseded)?;
         if let Some(lease) = authorization {
             self.record_admitted_authorization(participant_id, connection_id, lease);
@@ -4134,7 +4149,7 @@ mod replacement_tests {
             self.commit_candidate(
                 participant_id,
                 room,
-                transport,
+                (transport, EndpointControl::pair().0),
                 ownership::ClaimRank::root(connection_id),
                 authorization,
                 profile,
@@ -5093,6 +5108,7 @@ mod replacement_tests {
             replies.push(response);
             actor.materializations.push_back(MaterializationWork {
                 pending: PendingMaterialization {
+                    control: EndpointControl::pair().0,
                     native: None,
                     command: None,
                     ack: None,
@@ -5571,11 +5587,14 @@ mod replacement_tests {
         let offer = permissions::publishing_offer();
         let (ack, received) = oneshot::channel();
         let (reply, mut old_response) = oneshot::channel();
+        let (control, inbox) = EndpointControl::pair();
         actor.start_materialization(RequiredAction::Materialize {
             pending: PendingMaterialization {
+                control,
                 native: None,
                 command: Some(ShardCommand::MaterializeParticipant {
                     transport,
+                    inbox,
                     config: old_config,
                     ack,
                 }),
@@ -5611,6 +5630,7 @@ mod replacement_tests {
         let (ack, other_ready) = oneshot::channel();
         shards[1].on_command(ShardCommand::MaterializeParticipant {
             transport: other_transport,
+            inbox: EndpointControl::pair().1,
             config: other_config,
             ack,
         });
@@ -7330,7 +7350,7 @@ mod replacement_tests {
             .commit_candidate(
                 participant,
                 endpoint.room,
-                transport,
+                (transport, EndpointControl::pair().0),
                 successor,
                 Some(lease),
                 SignalingProtocol::State,
@@ -7496,6 +7516,9 @@ mod replacement_tests {
         .unwrap();
         let (writer, mut receiver_updates) = new_shard_update(subscriber_shard);
         left.updates[1] = writer;
+        let mut left_effects = left.core.registry.capture(connection_id(1));
+        let mut right_effects = right.core.registry.capture(connection_id(2));
+        let mut receiver_effects = left.core.registry.capture(subscriber_connection);
         let shutdown = CancellationToken::new();
         let shard = ShardId::new(0);
         let start = |mut actor: ControllerActor| {
@@ -7572,25 +7595,19 @@ mod replacement_tests {
         let from_right = left.open(right_node, one).await.unwrap();
         use crate::participant::ParticipantEffect;
         let mut subscribed = None;
-        while let Ok(update) = receiver_updates.try_recv() {
-            for (connection, effect, lifetime) in update.participant_effects {
-                if connection == subscriber_connection
-                    && matches!(effect,ParticipantEffect::TrackSubscribed {publication_id} if publication_id==low_publication)
-                {
-                    assert!(subscribed.replace(lifetime).is_none());
-                }
+        for (effect, lifetime) in receiver_effects.effects() {
+            if matches!(effect,ParticipantEffect::TrackSubscribed {publication_id} if publication_id==low_publication)
+            {
+                assert!(subscribed.replace(lifetime).is_none());
             }
         }
         let lifetime = subscribed.expect("subscriber must be bound before defeat");
         use crate::shard_update::ShardUpdateOp;
-        for (updates, publication) in [
-            (&mut left_updates, low_publication),
-            (&mut right_updates, high_publication),
+        for (inbox, publication) in [
+            (&mut left_effects, low_publication),
+            (&mut right_effects, high_publication),
         ] {
-            let mut installed = false;
-            while let Ok(update) = updates.try_recv() {
-                installed |= update.participant_effects.iter().any(|(_,effect,_)| matches!(effect, ParticipantEffect::TrackPublished {publication_id} if *publication_id == publication));
-            }
+            let installed=inbox.effects().any(|(effect,_)|matches!(effect,ParticipantEffect::TrackPublished{publication_id} if publication_id==publication));
             assert!(
                 installed,
                 "both isolated publications must be installed before reconciliation"
@@ -7630,16 +7647,14 @@ mod replacement_tests {
             .await
             .unwrap();
         assert!(left.read().await.unwrap().is_empty());
-        let mut withdrawn = false;
+        let withdrawn=receiver_effects.effects().any(|(effect,held)|held==lifetime && matches!(effect,ParticipantEffect::TrackUnsubscribed{publication_id} if publication_id==low_publication));
         while let Ok(update) = receiver_updates.try_recv() {
-            withdrawn |= update.participant_effects.iter().any(|(connection,effect,held)| *connection == subscriber_connection && *held == lifetime && matches!(effect, ParticipantEffect::TrackUnsubscribed {publication_id} if *publication_id==low_publication));
             assert!(update.revocations.iter().all(|(grant, _)| !grant.is_live()));
         }
         assert!(withdrawn, "local binding survived defeat");
-        let mut removed_track = false;
+        let removed_track=left_effects.effects().any(|(effect,_)|matches!(effect,ParticipantEffect::TrackUnpublished{publication_id} if publication_id==low_publication));
         let mut retired_transport = false;
         while let Ok(update) = left_updates.try_recv() {
-            removed_track |= update.participant_effects.iter().any(|(_,effect,_)| matches!(effect, ParticipantEffect::TrackUnpublished {publication_id} if *publication_id == low_publication));
             retired_transport |= update
                 .lifecycle
                 .iter()
@@ -7649,16 +7664,12 @@ mod replacement_tests {
             removed_track && retired_transport,
             "defeat publishes a cutoff for the local publication and transport"
         );
+        assert!(
+            !right_effects
+                .effects()
+                .any(|(effect, _)| matches!(effect, ParticipantEffect::TrackUnpublished { .. }))
+        );
         while let Ok(update) = right_updates.try_recv() {
-            assert!(
-                !update
-                    .participant_effects
-                    .iter()
-                    .any(|(_, effect, _)| matches!(
-                        effect,
-                        ParticipantEffect::TrackUnpublished { .. }
-                    ))
-            );
             assert!(
                 !update
                     .lifecycle
@@ -7919,6 +7930,7 @@ mod replacement_tests {
             )
             .unwrap();
         let prepared = |connection_id, transport| PendingMaterialization {
+            control: EndpointControl::pair().0,
             native: None,
             command: None,
             ack: None,

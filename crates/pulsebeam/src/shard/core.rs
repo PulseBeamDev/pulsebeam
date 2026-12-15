@@ -324,6 +324,7 @@ impl ShardExecution {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn apply_participant_effect(
         &mut self,
         connection: crate::entity::ConnectionId,
@@ -391,6 +392,7 @@ impl ShardExecution {
             ShardCommand::MaterializeParticipant {
                 transport,
                 config,
+                inbox,
                 ack,
             } => {
                 if transport.shard() != self.shard_id {
@@ -412,7 +414,7 @@ impl ShardExecution {
                     crate::control::controller::SignalingProtocol::State => "native-rtc",
                     _ => "rtc",
                 };
-                let accepted = self.add_participant(transport, *config);
+                let accepted = self.add_participant(transport, *config, inbox);
                 tracing::trace!(target: crate::log::ADMISSION_REFINEMENT,
             event = "shard_install", %candidate, shard = self.shard_id.index(),
             %transport, carrier, accepted);
@@ -441,14 +443,19 @@ impl ShardExecution {
         }
     }
 
-    fn add_participant(&mut self, transport: NodeTransportAddress, cfg: ConnectionConfig) -> bool {
+    fn add_participant(
+        &mut self,
+        transport: NodeTransportAddress,
+        cfg: ConnectionConfig,
+        inbox: super::endpoint::Inbox,
+    ) -> bool {
         debug_assert_eq!(transport.shard(), self.shard_id);
         if self.retiring.contains_key(&cfg.connection_id)
             || self.socket.delivery(transport).is_some()
         {
             return false;
         }
-        let Some(input) = self.registry.insert(cfg, transport) else {
+        let Some(input) = self.registry.insert(cfg, transport, inbox) else {
             return false;
         };
         self.socket.install_transport(transport, input);
@@ -540,6 +547,7 @@ mod wrong_owner_tests {
                 let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
                 core.on_command(ShardCommand::MaterializeParticipant {
                     transport: address,
+                    inbox: crate::shard::endpoint::Control::pair().1,
                     config: Box::new(ConnectionConfig {
                         scope: crate::entity::ProjectRoomKey::fixture(room_id).into(),
                         participant_id,
@@ -679,6 +687,7 @@ mod wrong_owner_tests {
                 let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
                 core.on_command(ShardCommand::MaterializeParticipant {
                     transport: address,
+                    inbox: crate::shard::endpoint::Control::pair().1,
                     config: Box::new(config),
                     ack,
                 });

@@ -49,9 +49,6 @@ impl ShardUpdateApplication {
                 debug_assert!(false, "a readable view delta must be retained");
                 break;
             };
-            for (connection, effect, lifetime) in delta.participant_effects.drain(..) {
-                execution.apply_participant_effect(connection, effect, lifetime);
-            }
             let operations = delta.revocations.len();
             let end = self
                 .next_interest

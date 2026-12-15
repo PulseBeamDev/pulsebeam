@@ -147,6 +147,7 @@ pub(crate) enum ShardCommand {
     MaterializeParticipant {
         transport: crate::route::NodeTransportAddress,
         config: Box<ConnectionConfig>,
+        inbox: super::endpoint::Inbox,
         ack: pulsebeam_runtime::sync::oneshot::Sender<
             crate::control::controller::ownership::Incarnation,
         >,
