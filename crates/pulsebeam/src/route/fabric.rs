@@ -1,25 +1,13 @@
 use pulsebeam_core::rtp_window::{Receipts, Repeated};
 use std::num::NonZeroU64;
 
-use pulsebeam_runtime::time::Instant;
-
-use crate::{entity::PublicationKey, id::ShardId, route::NodeRouteAddress};
+use crate::{entity::PublicationKey, route::NodeRouteAddress};
 
 pub mod local;
 pub(crate) mod network_repair;
 pub(crate) mod relay;
 pub(crate) mod subscriber;
 pub(crate) mod target_demand;
-
-/// The destination installs this exact source incarnation before accepting
-/// in-process offers. No publishing or receiving shard handle crosses the lane.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ShardBinding {
-    pub destination: NodeRouteAddress,
-    pub publication: PublicationKey,
-    pub origin: ShardId,
-    pub incarnation: NonZeroU64,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RtpSourceEncoding {
@@ -88,16 +76,6 @@ impl WindowTiming {
         (self.position == position && self.timestamp == packet.header().timestamp)
             .then_some(self.capture)
     }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct ShardOffer {
-    pub binding: ShardBinding,
-    pub interests_through: u64,
-    pub arrival: Instant,
-    pub ready_at: Option<std::time::Instant>,
-    pub sequence: u64,
-    pub packet: local::OwnedPacket,
 }
 
 const POSITIONS: u64 = Receipts::<64>::SPAN as u64;

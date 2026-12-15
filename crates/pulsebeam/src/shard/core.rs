@@ -193,13 +193,8 @@ impl ShardCore {
         result
     }
 
-    pub(crate) fn on_shard_frames(
-        &mut self,
-        frames: impl IntoIterator<Item = ShardFrame>,
-        now: Instant,
-        router: &impl IngressTransport,
-    ) {
-        self.execution.on_shard_frames(frames, now, router);
+    pub(crate) fn on_shard_frame(&mut self, frame: ShardFrame) {
+        self.execution.on_shard_frame(frame);
     }
 
     pub(crate) fn on_udp_batch_routed(
@@ -255,12 +250,8 @@ impl ShardCore {
         self.execution.flush_stream_buffers(now, budget)
     }
 
-    pub(crate) fn flush_participant_events(
-        &mut self,
-        router: &impl IngressTransport,
-        budget: usize,
-    ) -> usize {
-        self.execution.flush_participant_events(router, budget)
+    pub(crate) fn flush_participant_events(&mut self, budget: usize) -> usize {
+        self.execution.flush_participant_events(budget)
     }
 
     pub(crate) fn has_pending_events(&self) -> bool {
@@ -576,7 +567,6 @@ impl ShardExecution {
             Some(FabricOwner::Local(publisher)) => registry
                 .resolve_mut(publisher)
                 .is_some_and(|owner| owner.fabric_source_authorized(branch.source())),
-            Some(FabricOwner::Shard(_)) => true,
             Some(FabricOwner::Network) | None => false,
         };
         allowed
@@ -855,16 +845,7 @@ impl ShardExecution {
             .then_some((participant, source))
     }
 
-    #[cfg(test)]
     pub(super) fn apply_lifecycle_op(&mut self, op: &crate::shard_update::ShardUpdateOp) {
-        self.apply_lifecycle_op_at(op, 1);
-    }
-
-    pub(super) fn apply_lifecycle_op_at(
-        &mut self,
-        op: &crate::shard_update::ShardUpdateOp,
-        generation: u64,
-    ) {
         debug_assert!(op.is_owned_by(self.shard_id));
         match op {
             crate::shard_update::ShardUpdateOp::InstallRoute {
@@ -902,26 +883,6 @@ impl ShardExecution {
                 } else {
                     tracing::debug!(connection = %grant.connection(), publication = %grant.publication(), "direct RTP binding not ready");
                 }
-            }
-            crate::shard_update::ShardUpdateOp::InstallShardFabricSource {
-                binding,
-                encoding,
-                emission,
-            } => {
-                if let Some(track) = self.runtime.track_handle(binding.publication)
-                    && self
-                        .runtime
-                        .install_shard_fabric_source(*binding, *encoding, *emission, generation)
-                        .is_some()
-                    && Self::local_rtp_profile_enabled(emission.profile())
-                {
-                    self.wake_installed_fabric_receivers(track, binding.publication);
-                }
-            }
-            crate::shard_update::ShardUpdateOp::BindShardFabricDestination { binding } => {
-                let _ = self
-                    .runtime
-                    .bind_shard_fabric_destination(*binding, generation);
             }
             crate::shard_update::ShardUpdateOp::RetireRoute { address } => {
                 let _ = self.runtime.routes.retire(*address);
@@ -1128,18 +1089,9 @@ impl ShardExecution {
         cost
     }
 
-    #[cfg(test)]
     pub(super) fn apply_fabric_interests(
         &mut self,
         change: &crate::shard_update::FabricInterests,
-    ) -> usize {
-        self.apply_fabric_interests_at(change, 1)
-    }
-
-    pub(super) fn apply_fabric_interests_at(
-        &mut self,
-        change: &crate::shard_update::FabricInterests,
-        generation: u64,
     ) -> usize {
         let track = self.runtime.track_handle(change.publication);
         let mut revoke = Vec::new();
@@ -1192,7 +1144,7 @@ impl ShardExecution {
             }
         }
         self.runtime
-            .change_fabric_interests(track, &revoke, &subscribe, generation);
+            .change_fabric_interests(track, &revoke, &subscribe);
         self.update_fabric_demand(track, change.publication, previous);
         for (destination, _) in subscribe {
             self.bind_fabric_rtp_receiver(track, change.publication, destination);
@@ -1627,21 +1579,6 @@ impl ShardExecution {
         })
     }
 
-    fn send_shard_fabric_refresh(
-        &mut self,
-        destination: ParticipantHandle,
-        branch: FabricLocalBranch,
-        now: Instant,
-        router: &impl IngressTransport,
-    ) {
-        if let Some(binding) = self
-            .runtime
-            .prepare_shard_fabric_refresh(branch, destination, now)
-        {
-            router.send_frame(binding.origin, ShardFrame::FabricRefresh(binding));
-        }
-    }
-
     fn local_rtp_profile_enabled(profile: pulsebeam_core::fabric::Profile) -> bool {
         use pulsebeam_core::fabric::Profile;
         profile == Profile::Opus || profile.is_video()
@@ -1749,9 +1686,7 @@ impl ShardExecution {
         if (requires_dd && selected.is_none()) || (managed && vp9_dd && !requires_dd) {
             return;
         }
-        if self.runtime.source_origin(track).is_none()
-            && !self.runtime.is_shard_fabric_source(source)
-        {
+        if self.runtime.source_origin(track).is_none() {
             return;
         }
         let reuse = committed.filter(|&branch| {
@@ -1898,25 +1833,7 @@ impl ShardExecution {
                                         "fabric_whep_rtp_enqueued",
                                     );
                                 }
-                                if self.runtime.is_shard_fabric_source(source) {
-                                    crate::sim_metrics::record_routing_counter(
-                                        "fabric_rtp_shard_enqueued",
-                                    );
-                                    use pulsebeam_core::fabric::Profile;
-                                    match _profile {
-                                        Profile::Opus => {
-                                            crate::sim_metrics::record_routing_counter(
-                                                "fabric_rtp_opus_shard_enqueued",
-                                            );
-                                        }
-                                        Profile::H264 => {
-                                            crate::sim_metrics::record_routing_counter(
-                                                "fabric_rtp_h264_shard_enqueued",
-                                            );
-                                        }
-                                        _ => {}
-                                    }
-                                } else if matches!(
+                                if matches!(
                                     self.runtime.fabric_handoff_owner(branch, destination),
                                     Some(crate::shard::router::FabricOwner::Local(_))
                                 ) {
@@ -2126,7 +2043,7 @@ impl ShardExecution {
         if address.shard() != self.shard_id {
             router.send_frame(
                 address.shard(),
-                ShardFrame::Ingress {
+                ShardFrame {
                     batch,
                     address,
                     source_shard: self.shard_id,
@@ -2199,17 +2116,12 @@ impl ShardExecution {
         processed
     }
 
-    pub(crate) fn flush_participant_events(
-        &mut self,
-        router: &impl IngressTransport,
-        budget: usize,
-    ) -> usize {
-        self.flush_participant_events_with_clock(router, budget, Instant::now)
+    pub(crate) fn flush_participant_events(&mut self, budget: usize) -> usize {
+        self.flush_participant_events_with_clock(budget, Instant::now)
     }
 
     fn flush_participant_events_with_clock(
         &mut self,
-        router: &impl IngressTransport,
         budget: usize,
         now: impl Fn() -> Instant,
     ) -> usize {
@@ -2303,14 +2215,6 @@ impl ShardExecution {
                         if self.fabric_refresh_receiver_authorized(destination) {
                             self.reset_fabric_output(destination, branch);
                             match self.runtime.fabric_handoff_owner(branch, destination) {
-                                Some(crate::shard::router::FabricOwner::Shard(_)) => {
-                                    self.send_shard_fabric_refresh(
-                                        destination,
-                                        branch,
-                                        now(),
-                                        router,
-                                    );
-                                }
                                 Some(crate::shard::router::FabricOwner::Local(_)) => {
                                     self.request_fabric_refresh(destination, branch, now());
                                 }
@@ -2431,71 +2335,23 @@ impl ShardExecution {
         Some(())
     }
 
-    pub(crate) fn on_shard_frames(
-        &mut self,
-        frames: impl IntoIterator<Item = ShardFrame>,
-        now: Instant,
-        router: &impl IngressTransport,
-    ) {
-        for frame in frames {
-            self.on_shard_frame(frame, now, router);
+    fn on_shard_frame(&mut self, frame: ShardFrame) {
+        let ShardFrame {
+            batch,
+            address,
+            source_shard,
+        } = frame;
+        debug_assert_ne!(
+            source_shard, self.shard_id,
+            "a shard cannot forward to itself"
+        );
+        metrics::counter!("shard_ingress_forwarded").increment(1);
+        #[cfg(feature = "sim")]
+        crate::sim_metrics::record_routing_counter("shard_ingress_forwarded");
+        if self.registry.resolve_transport(address).is_some() {
+            self.registry.learn_addr(batch.src, address);
         }
-    }
-
-    fn on_shard_frame(&mut self, frame: ShardFrame, now: Instant, router: &impl IngressTransport) {
-        match frame {
-            ShardFrame::Ingress {
-                batch,
-                address,
-                source_shard,
-            } => {
-                // A datagram that reached the node on another shard's socket.
-                // Ordinary while a flow is bootstrapping — the steering map is
-                // a cache, and a miss lands on whatever the kernel's tuple hash
-                // picked. A rate that does not fall once flows are established
-                // means the map is not being populated.
-                debug_assert_ne!(
-                    source_shard, self.shard_id,
-                    "a shard cannot forward to itself"
-                );
-                metrics::counter!("shard_ingress_forwarded").increment(1);
-                #[cfg(feature = "sim")]
-                crate::sim_metrics::record_routing_counter("shard_ingress_forwarded");
-                if self.registry.resolve_transport(address).is_some() {
-                    self.registry.learn_addr(batch.src, address);
-                }
-                self.on_owned_udp_batch(batch, address, source_shard);
-            }
-            ShardFrame::Fabric(offer) => {
-                let binding = offer.binding;
-                if let Ok(report) = self.runtime.offer_shard_fabric(now, offer)
-                    && let Some(source) = self.runtime.shard_fabric_source(binding)
-                {
-                    self.drain_fabric_rtp(source, now);
-                    if let Some((branch, destination)) =
-                        self.awaiting_fabric_refresh(source, &report)
-                    {
-                        self.send_shard_fabric_refresh(destination, branch, now, router);
-                    }
-                }
-            }
-            ShardFrame::FabricRefresh(binding) => {
-                let registry = &mut self.registry;
-                let delivered = self.runtime.request_shard_fabric_refresh(
-                    binding,
-                    now,
-                    |source, publisher, ssrc| {
-                        Self::deliver_fabric_refresh(registry, source, publisher, ssrc)
-                    },
-                );
-                #[cfg(not(feature = "sim"))]
-                let _ = delivered;
-                #[cfg(feature = "sim")]
-                if delivered {
-                    crate::sim_metrics::record_routing_counter("fabric_rtp_shard_refresh");
-                }
-            }
-        }
+        self.on_owned_udp_batch(batch, address, source_shard);
     }
 
     fn finish_replacement(&mut self, endpoint: EndpointKey) {
@@ -2742,7 +2598,7 @@ mod wrong_owner_tests {
         assert_eq!(frames.len(), 1);
         let (dst, frame) = frames.pop().expect("wrong-owner ingress must be forwarded");
         assert_eq!(dst, ShardId::new(3));
-        assert!(matches!(frame, ShardFrame::Ingress { source_shard, .. } if source_shard == shard));
+        assert_eq!(frame.source_shard, shard);
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -2883,7 +2739,7 @@ mod wrong_owner_tests {
                     handle,
                 })
                 .connected(source, destination, ingress);
-            assert_eq!(core.flush_participant_events(&router, 1), 1);
+            assert_eq!(core.flush_participant_events(1), 1);
             assert!(matches!(
                 core.pop_shard_event(),
                 Some(ShardEvent::TransportAuthenticated {
@@ -3276,11 +3132,7 @@ mod wrong_owner_tests {
                 tag: crate::link::delivery_tag(address),
             })
             .unwrap();
-        let local = crate::shard_update::CompiledRoute {
-            address,
-            tx,
-            clock_origin: origin,
-        };
+        let local = crate::shard_update::CompiledRoute { address, tx };
         let plan = crate::shard_update::TrackPlan {
             remote: vec![local.address],
             compiled_remote: vec![local.clone()],

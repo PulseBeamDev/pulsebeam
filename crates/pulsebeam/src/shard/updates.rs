@@ -70,14 +70,14 @@ impl ShardUpdateApplication {
                     .iter()
                     .filter(|op| matches!(op, ShardUpdateOp::InsertTrackRuntime { .. }))
                 {
-                    self.apply_lifecycle_op(execution, op, delta.generation);
+                    self.apply_lifecycle_op(execution, op);
                 }
                 for op in delta.lifecycle.iter().filter(|op| {
                     !is_retire(op)
                         && !is_fabric_binding(op)
                         && !matches!(op, ShardUpdateOp::InsertTrackRuntime { .. })
                 }) {
-                    self.apply_lifecycle_op(execution, op, delta.generation);
+                    self.apply_lifecycle_op(execution, op);
                 }
                 self.pending_update_lifecycle = true;
             }
@@ -93,9 +93,7 @@ impl ShardUpdateApplication {
                 .get(self.pending_plan_index.min(interests)..end.min(interests))
                 .unwrap_or_default()
             {
-                touched = touched.saturating_add(
-                    execution.apply_fabric_interests_at(interest, delta.generation),
-                );
+                touched = touched.saturating_add(execution.apply_fabric_interests(interest));
             }
             for plan in delta
                 .plans
@@ -117,10 +115,10 @@ impl ShardUpdateApplication {
                 break;
             }
             for op in delta.lifecycle.iter().filter(|op| is_fabric_binding(op)) {
-                self.apply_lifecycle_op(execution, op, delta.generation);
+                self.apply_lifecycle_op(execution, op);
             }
             for op in delta.lifecycle.iter().filter(|op| is_retire(op)) {
-                self.apply_lifecycle_op(execution, op, delta.generation);
+                self.apply_lifecycle_op(execution, op);
             }
             self.generation = delta.generation;
             self.apply_pending_participant_effects(execution);
@@ -171,13 +169,8 @@ impl ShardUpdateApplication {
         }
     }
 
-    fn apply_lifecycle_op(
-        &mut self,
-        execution: &mut ShardExecution,
-        op: &ShardUpdateOp,
-        generation: u64,
-    ) {
-        execution.apply_lifecycle_op_at(op, generation);
+    fn apply_lifecycle_op(&mut self, execution: &mut ShardExecution, op: &ShardUpdateOp) {
+        execution.apply_lifecycle_op(op);
         if let ShardUpdateOp::RemoveParticipant { connection, .. } = op {
             self.pending_participant_effects
                 .retain(|(pending, _)| *pending != *connection);
@@ -192,12 +185,7 @@ impl ShardUpdateApplication {
 }
 
 fn is_fabric_binding(op: &ShardUpdateOp) -> bool {
-    matches!(
-        op,
-        ShardUpdateOp::InstallDirectRtp { .. }
-            | ShardUpdateOp::InstallShardFabricSource { .. }
-            | ShardUpdateOp::BindShardFabricDestination { .. }
-    )
+    matches!(op, ShardUpdateOp::InstallDirectRtp { .. })
 }
 
 fn is_retire(op: &ShardUpdateOp) -> bool {

@@ -423,13 +423,8 @@ impl WirePeer {
             "Native demand changed source"
         );
         assert_opus_gcm(&mut self.session, self.peer, &media.mid)?;
-        let legacy_enqueues = || {
-            [
-                "fabric_rtp_opus_shard_enqueued",
-                "fabric_rtp_opus_local_enqueued",
-            ]
-            .map(pulsebeam::sim_metrics::routing_counter)
-        };
+        let legacy_enqueues =
+            || pulsebeam::sim_metrics::routing_counter("fabric_rtp_opus_local_enqueued");
         let before = legacy_enqueues();
         let udp = self._host.observe_udp_rtp(server);
         // Opus code 3 padding fills the qualified endpoint layout with one 20 ms frame.

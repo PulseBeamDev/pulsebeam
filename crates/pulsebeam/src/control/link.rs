@@ -156,11 +156,7 @@ impl Links {
             .unwrap_or_else(|error| {
                 pulsebeam_runtime::fatal!("Link route capacity exhausted: {error:?}")
             });
-        let route = CompiledRoute {
-            address,
-            tx,
-            clock_origin: self.clock_origin,
-        };
+        let route = CompiledRoute { address, tx };
         self.routes.insert(address, (binding, route.clone()));
         route
     }
@@ -240,7 +236,7 @@ impl Links {
 mod tests {
     use super::*;
     use crate::id::ShardId;
-    use pulsebeam_link::{LinkTime, SendErrorKind};
+    use pulsebeam_link::LinkTime;
 
     #[test]
     fn late_installation_ack_cannot_resurrect_a_retired_destination() {
@@ -266,47 +262,25 @@ mod tests {
     }
 
     #[test]
-    fn route_binding_retires_only_after_destination_cutoff_and_fences_queued_work() {
+    fn route_binding_retires_only_after_destination_cutoff() {
         let mut control = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
-        let (port, mut rx) = control.create_port().unwrap();
+        let (port, _rx) = control.create_port().unwrap();
         let mut links = Links::new(control, vec![port], Instant::now());
         let address =
             NodeRouteAddress::new(crate::route::RouteId::new(crate::id::ShardId::new(0), 1), 1);
         let compiled = links.compile(address);
         assert_eq!(compiled.tx, links.compile(address).tx);
-        let frame = || {
-            ShardFrame::FabricRefresh(crate::route::fabric::ShardBinding {
-                destination: address,
-                publication: crate::entity::ConnectionId::from_bytes([5; 16])
-                    .fixture_publication(crate::entity::TrackKind::Video, "retired"),
-                origin: ShardId::new(0),
-                incarnation: std::num::NonZeroU64::MIN,
-            })
-        };
+        let cutoff = compiled.tx.cutoff().unwrap();
         let (ack, wait) = oneshot::channel();
         links.retire_after(address, || wait);
         links.reap();
-        assert!(
-            compiled
-                .tx
-                .try_send(frame(), LinkTime::from_nanos(u64::MAX))
-                .is_ok()
-        );
+        assert!(cutoff.is_live());
         ack.send(()).unwrap();
         links.reap();
-        assert!(
-            matches!(compiled.tx.try_send(frame(), LinkTime::from_nanos(u64::MAX)), Err(error) if error.kind == SendErrorKind::Stale)
-        );
+        assert!(!cutoff.is_live());
         let replacement = links.compile(address);
         assert_ne!(compiled.tx, replacement.tx);
-        assert!(
-            replacement
-                .tx
-                .try_send(frame(), LinkTime::from_nanos(u64::MAX))
-                .is_ok()
-        );
-        let mut batch = Vec::new();
-        assert_eq!(rx.try_recv_batch(&mut batch, 2), 1);
-        assert_eq!(rx.drop_counts().stale, 1);
+        assert!(replacement.tx.is_live());
+        assert!(!cutoff.is_live());
     }
 }

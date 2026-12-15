@@ -20,7 +20,7 @@ use pulsebeam_runtime::{
     time::{Duration, Instant},
 };
 
-use super::{LiveAdmissions, LiveOffer, POSITIONS, ShardOffer};
+use super::{LiveAdmissions, LiveOffer, POSITIONS};
 use crate::{
     fabric::{Packet, SharedPacket, observe_descriptor, spatial_filtered_marker},
     keys::ParticipantHandle,
@@ -240,18 +240,6 @@ pub struct Offers {
     pub awaiting_entry: usize,
 }
 
-impl Offers {
-    pub(crate) fn record(&mut self, outcome: LiveOffer) {
-        let count = match outcome {
-            LiveOffer::Enqueued => &mut self.enqueued,
-            LiveOffer::Refused => &mut self.full,
-            LiveOffer::Duplicate => &mut self.duplicates,
-            LiveOffer::Stale | LiveOffer::AheadOfSource => return,
-        };
-        *count = count.saturating_add(1);
-    }
-}
-
 /// One installed source incarnation. The owning router must discard this
 /// object on source retirement; destination retirement removes its branch.
 pub struct SourceFanout {
@@ -260,7 +248,6 @@ pub struct SourceFanout {
     fates: BTreeMap<u64, Frozen>,
     branches: IndexMap<FabricBranchHandle, Branch>,
     last_branch: u64,
-    publisher_interests_through: u64,
     fenced: bool,
     evidence: Option<Box<SourceEvidence>>,
 }
@@ -292,16 +279,9 @@ impl SourceEvidence {
     }
 }
 
-#[derive(Clone, Copy)]
-enum LiveIngress<'a> {
-    Publisher(Option<&'a MediaIdentity<SharedPacket>>),
-    Shard { interests_through: u64 },
-}
-
 struct Frozen {
     packet: SharedPacket,
     ready_at: Option<std::time::Instant>,
-    interests_through: u64,
 }
 
 /// A live position validated by the installed source owner. Every branch
@@ -324,14 +304,6 @@ impl LiveWork {
         })
     }
 
-    pub(crate) fn sequence(self) -> u64 {
-        self.sequence
-    }
-
-    pub(crate) fn arrival(self) -> Instant {
-        self.arrival
-    }
-
     pub(crate) fn enqueue(
         self,
         now: Instant,
@@ -345,17 +317,9 @@ impl LiveWork {
     }
 }
 
-pub(crate) struct Transit<'a> {
-    pub(crate) interests_through: u64,
-    pub work: LiveWork,
-    pub packet: &'a SharedPacket,
-    pub ready_at: Option<std::time::Instant>,
-}
-
 struct Branch {
     destination: ParticipantHandle,
     subscriber: Option<super::subscriber::Subscriber>,
-    interest_start: u64,
     admissions: LiveAdmissions,
     inbox: EndpointInbox<Queued>,
     filter: Option<Box<FilteredBranch>>,
@@ -387,7 +351,6 @@ impl SourceFanout {
             fates: BTreeMap::new(),
             branches: IndexMap::new(),
             last_branch: 0,
-            publisher_interests_through: 0,
             fenced: false,
             evidence: None,
         }
@@ -453,7 +416,6 @@ impl SourceFanout {
             Branch {
                 destination,
                 subscriber,
-                interest_start: 0,
                 admissions: LiveAdmissions::default(),
                 inbox: EndpointInbox::preallocated(QUEUE_PACKETS),
                 qualified_whole,
@@ -465,16 +427,6 @@ impl SourceFanout {
             },
         );
         Some(handle)
-    }
-
-    pub(crate) fn advance_publisher_interests(&mut self, through: u64) {
-        self.publisher_interests_through = self.publisher_interests_through.max(through);
-    }
-
-    pub(crate) fn set_branch_interest_start(&mut self, branch: FabricBranchHandle, start: u64) {
-        if let Some(branch) = self.branches.get_mut(&branch) {
-            branch.interest_start = start;
-        }
     }
 
     pub(crate) fn branch_target(&self, branch: FabricBranchHandle) -> Option<DecodeTarget> {
@@ -576,24 +528,8 @@ impl SourceFanout {
             now,
             sequence,
             Packet::local(packet, sequence, arrival).into(),
-            LiveIngress::Publisher(None),
             None,
-        )
-    }
-
-    pub(crate) fn offer_from_shard(
-        &mut self,
-        now: Instant,
-        offer: ShardOffer,
-    ) -> Result<Offers, Rejection> {
-        self.offer_from(
-            now,
-            offer.sequence,
-            Packet::local(offer.packet, offer.sequence, offer.arrival).into(),
-            LiveIngress::Shard {
-                interests_through: offer.interests_through,
-            },
-            offer.ready_at,
+            None,
         )
     }
 
@@ -604,13 +540,7 @@ impl SourceFanout {
         ready_at: std::time::Instant,
         identity: &MediaIdentity<SharedPacket>,
     ) -> Result<Offers, Rejection> {
-        self.offer_from(
-            now,
-            packet.position,
-            packet,
-            LiveIngress::Publisher(Some(identity)),
-            Some(ready_at),
-        )
+        self.offer_from(now, packet.position, packet, Some(identity), Some(ready_at))
     }
 
     fn fence(&mut self) {
@@ -634,13 +564,9 @@ impl SourceFanout {
         now: Instant,
         sequence: u64,
         packet: SharedPacket,
-        origin: LiveIngress<'_>,
+        identity: Option<&MediaIdentity<SharedPacket>>,
         ready_at: Option<std::time::Instant>,
     ) -> Result<Offers, Rejection> {
-        let (interests_through, identity) = match origin {
-            LiveIngress::Publisher(identity) => (self.publisher_interests_through, identity),
-            LiveIngress::Shard { interests_through } => (interests_through, None),
-        };
         if self.fenced {
             return Err(Rejection::Fenced);
         }
@@ -692,20 +618,10 @@ impl SourceFanout {
             None
         };
 
-        let interests_through = if let Some(original) = original {
-            original.interests_through
-        } else {
+        if original.is_none() {
             self.retire_before(oldest);
-            self.fates.insert(
-                sequence,
-                Frozen {
-                    packet,
-                    ready_at,
-                    interests_through,
-                },
-            );
-            interests_through
-        };
+            self.fates.insert(sequence, Frozen { packet, ready_at });
+        }
         self.high = Some(high);
         if ordered {
             return Ok(self.offer_ordered_dd(now, high, identity));
@@ -716,9 +632,6 @@ impl SourceFanout {
         let mut report = Offers::default();
         for branch in self.branches.values_mut() {
             branch.discard_stale(now, &self.fates);
-            if branch.interest_start > interests_through {
-                continue;
-            }
             branch.offer(now, work, qualified.as_ref(), sequence == high, &mut report);
         }
         Ok(report)
@@ -770,9 +683,6 @@ impl SourceFanout {
                 continue;
             };
             for branch in self.branches.values_mut() {
-                if branch.interest_start > frozen.interests_through {
-                    continue;
-                }
                 branch.discard_stale(now, &self.fates);
                 branch.offer(now, work, qualified.as_ref(), true, &mut report);
             }
@@ -788,16 +698,6 @@ impl SourceFanout {
                 .get(&high)
                 .is_some_and(|frozen| frozen.packet.live(now)))
         .then_some(high)
-    }
-
-    pub(crate) fn transit(&self, sequence: u64) -> Option<Transit<'_>> {
-        let frozen = self.fates.get(&sequence)?;
-        Some(Transit {
-            interests_through: frozen.interests_through,
-            work: LiveWork::new(self.high?, &frozen.packet)?,
-            packet: &frozen.packet,
-            ready_at: frozen.ready_at,
-        })
     }
 
     /// Last cancellable local handoff: recheck exact branch incarnation, age,

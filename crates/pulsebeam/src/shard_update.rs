@@ -16,46 +16,11 @@ pub(crate) type RtcInstallReceipt = (ConnectionId, NodeTransportAddress);
 pub(crate) struct CompiledRoute {
     pub address: NodeRouteAddress,
     pub tx: pulsebeam_link::LinkTx<crate::shard::worker::ShardFrame>,
-    pub clock_origin: pulsebeam_runtime::time::Instant,
-}
-
-#[cfg(test)]
-thread_local! {
-    static FORBID_SHARD_OFFERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl CompiledRoute {
-    #[cfg(test)]
-    pub(crate) fn without_shard_offers<T>(turn: impl FnOnce() -> T) -> T {
-        FORBID_SHARD_OFFERS.with(|forbidden| {
-            struct Restore<'a>(&'a std::cell::Cell<bool>, bool);
-            impl Drop for Restore<'_> {
-                fn drop(&mut self) {
-                    self.0.set(self.1);
-                }
-            }
-            let _restore = Restore(forbidden, forbidden.replace(true));
-            turn()
-        })
-    }
-
     pub(crate) fn targets_local_route(&self) -> bool {
         self.tx.delivery_tag() == crate::link::delivery_tag(self.address)
-    }
-
-    pub(crate) fn offer_fabric(&self, offer: crate::route::fabric::ShardOffer) -> bool {
-        #[cfg(test)]
-        assert!(
-            !FORBID_SHARD_OFFERS.get(),
-            "direct RTP must not use CompiledRoute"
-        );
-        offer.binding.destination == self.address
-            && self.targets_local_route()
-            && crate::shard::worker::send_link_frame(
-                &self.tx,
-                self.clock_origin,
-                crate::shard::worker::ShardFrame::Fabric(offer),
-            )
     }
 }
 
@@ -171,14 +136,6 @@ pub(crate) enum ShardUpdateOp {
         grant: crate::route::fabric::subscriber::Subscriber,
         source: crate::fabric::Source,
         selected_encoding: Option<crate::route::fabric::RtpSourceEncoding>,
-    },
-    InstallShardFabricSource {
-        binding: crate::route::fabric::ShardBinding,
-        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
-        emission: crate::route::fabric::local::Emission,
-    },
-    BindShardFabricDestination {
-        binding: crate::route::fabric::ShardBinding,
     },
     RetireRoute {
         address: NodeRouteAddress,
@@ -584,8 +541,6 @@ impl ShardUpdateOp {
     pub(crate) fn is_owned_by(&self, shard: ShardId) -> bool {
         match self {
             Self::InstallDirectRtp { shard: owner, .. } => *owner == shard,
-            Self::InstallShardFabricSource { binding, .. } => binding.destination.shard() == shard,
-            Self::BindShardFabricDestination { binding } => binding.origin == shard,
             Self::InstallRoute { address, .. } | Self::RetireRoute { address } => {
                 address.shard() == shard
             }

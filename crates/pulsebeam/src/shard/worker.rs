@@ -186,24 +186,12 @@ pub(crate) enum ShardCommand {
     },
 }
 
-/// Everything one shard sends another: the data plane.
-///
-/// Best-effort by construction. Cross-node this becomes a UDP datagram, so
-/// nothing that must not be dropped is representable here — topology travels
-/// the control plane ([`ShardCommand`] / [`ShardEvent`]) and never this way.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "typed shard work retains owned payloads for core-local processing"
-)]
+/// A datagram received on another worker's socket before steering settled.
 #[derive(Clone, Debug)]
-pub(crate) enum ShardFrame {
-    Ingress {
-        batch: RecvPacketBatch,
-        address: crate::route::NodeTransportAddress,
-        source_shard: ShardId,
-    },
-    Fabric(crate::route::fabric::ShardOffer),
-    FabricRefresh(crate::route::fabric::ShardBinding),
+pub(crate) struct ShardFrame {
+    pub batch: RecvPacketBatch,
+    pub address: crate::route::NodeTransportAddress,
+    pub source_shard: ShardId,
 }
 
 pub(crate) type ShardEventMessage = (ShardId, ShardEvent);
@@ -296,18 +284,13 @@ impl LinkTransport {
     }
 }
 
-pub(crate) fn send_link_frame(
+fn send_link_frame(
     tx: &pulsebeam_link::LinkTx<ShardFrame>,
     clock_origin: Instant,
     ev: ShardFrame,
 ) -> bool {
-    let (monotonic, wall) = match &ev {
-        ShardFrame::Ingress { batch, .. } => {
-            (batch.received_at.monotonic, Some(batch.received_at.wall))
-        }
-        ShardFrame::Fabric(offer) => (offer.arrival, None),
-        ShardFrame::FabricRefresh(_) => (Instant::now(), None),
-    };
+    let monotonic = ev.batch.received_at.monotonic;
+    let wall = Some(ev.batch.received_at.wall);
     let received_at = pulsebeam_link::ReceiveTime {
         monotonic: pulsebeam_link::LinkTime::from_nanos(
             u64::try_from(monotonic.saturating_duration_since(clock_origin).as_nanos())
@@ -321,27 +304,6 @@ pub(crate) fn send_link_frame(
         pulsebeam_link::LinkTime::from_nanos(u64::MAX),
     )
     .is_ok()
-}
-
-pub(super) fn bind_received_frame(
-    shard: ShardId,
-    received: &mut pulsebeam_link::Received<ShardFrame>,
-) -> bool {
-    let tagged_route =
-        || crate::link::delivery_address(received.tag).filter(|address| address.shard() == shard);
-    match &mut received.packet {
-        ShardFrame::Fabric(offer) => tagged_route() == Some(offer.binding.destination),
-        ShardFrame::FabricRefresh(binding) => {
-            binding.origin == shard
-                && binding.destination.shard() != shard
-                && received.tag == shard_tag(shard)
-        }
-        ShardFrame::Ingress { .. } => true,
-    }
-}
-
-fn shard_tag(shard: ShardId) -> pulsebeam_link::DeliveryTag {
-    pulsebeam_link::DeliveryTag::from_raw(u64::try_from(shard.index()).unwrap_or(u64::MAX))
 }
 
 impl IngressTransport for LinkTransport {
@@ -606,7 +568,7 @@ impl ShardWorker {
         udp_socket: &mut pulsebeam_udp::UdpSocket,
         cx: &mut Context<'_>,
     ) -> std::io::Result<()> {
-        let now = self.core.observe_execution_time(at).monotonic;
+        self.core.observe_execution_time(at);
         if let Ok(snapshot) = self.clock_rx.try_recv() {
             self.core.set_global_clock(snapshot);
         }
@@ -630,12 +592,8 @@ impl ShardWorker {
         let frames = self
             .frame_rx
             .try_recv_batch(&mut self.frame_batch, SHARD_FRAME_BUDGET);
-        for mut received in self.frame_batch.drain(..) {
-            if !bind_received_frame(self.router.shard_id, &mut received) {
-                continue;
-            }
-            self.core
-                .on_shard_frames(std::iter::once(received.packet), now, &self.router);
+        for received in self.frame_batch.drain(..) {
+            self.core.on_shard_frame(received.packet);
         }
         if frames == SHARD_FRAME_BUDGET {
             self.tick_budget_hit("frames");
@@ -673,11 +631,7 @@ impl ShardWorker {
         }
         self.core.poll_writer_completions(cx);
         self.drive_endpoints(now, udp_socket);
-        if self
-            .core
-            .flush_participant_events(&self.router, SHARD_PIPELINE_BUDGET)
-            == SHARD_PIPELINE_BUDGET
-        {
+        if self.core.flush_participant_events(SHARD_PIPELINE_BUDGET) == SHARD_PIPELINE_BUDGET {
             self.tick_budget_hit("participant_events");
         }
 

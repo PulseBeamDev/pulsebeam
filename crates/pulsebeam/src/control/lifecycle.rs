@@ -1900,10 +1900,6 @@ impl TrackLifecycle {
                 }
             }
         }
-        let rtp = sources
-            .iter()
-            .filter(|source| source.emission.profile() != pulsebeam_core::fabric::Profile::Opaque)
-            .map(|source| (source.incarnation, Some(source.encoding), source.emission));
         for shard in desired.candidate_remote_shards() {
             let destination = self
                 .placements
@@ -1924,29 +1920,6 @@ impl TrackLifecycle {
                 },
             );
             self.set_resident(identity, shard, true);
-            let Some(origin) = desired.origin.filter(|_| active.contains(&shard)) else {
-                continue;
-            };
-            for (incarnation, encoding, emission) in rtp.clone() {
-                let binding = crate::route::fabric::ShardBinding {
-                    destination: destination.placement.route,
-                    publication: destination.placement.publication_id,
-                    origin: origin.shard,
-                    incarnation,
-                };
-                stager.update(
-                    shard,
-                    ShardUpdateOp::InstallShardFabricSource {
-                        binding,
-                        encoding,
-                        emission,
-                    },
-                );
-                stager.update(
-                    origin.shard,
-                    ShardUpdateOp::BindShardFabricDestination { binding },
-                );
-            }
         }
     }
 
@@ -3158,10 +3131,7 @@ mod tests {
                     Some(grant.clone())
                 }
                 TrackLifecycleOperation::Update {
-                    op:
-                        ShardUpdateOp::InstallShardFabricSource { .. }
-                        | ShardUpdateOp::BindShardFabricDestination { .. }
-                        | ShardUpdateOp::InstallRoute { .. },
+                    op: ShardUpdateOp::InstallRoute { .. },
                     ..
                 } => panic!("direct RTP must not compile a shard handoff"),
                 _ => None,
@@ -3205,7 +3175,7 @@ mod tests {
     }
 
     #[test]
-    fn rtp_shard_bindings_follow_committed_source_and_destination_plan() {
+    fn publisher_anchor_requires_a_committed_source_and_live_publication() {
         use pulsebeam_core::fabric::Profile;
         let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
         let connection = registry.get_endpoint(endpoint(1, 1)).unwrap().connection_id;
@@ -3227,7 +3197,7 @@ mod tests {
             &registry,
             now,
         );
-        let unqualified = lifecycle.activate(
+        lifecycle.activate(
             room(1),
             participant(1),
             identity.publication_id,
@@ -3235,32 +3205,7 @@ mod tests {
             &registry,
             now,
         );
-        let fabric_ops = |outcome: &TrackLifecycleOutcome| {
-            outcome
-                .operations
-                .iter()
-                .filter_map(|operation| match operation {
-                    TrackLifecycleOperation::Update {
-                        shard,
-                        op:
-                            ShardUpdateOp::InstallShardFabricSource {
-                                binding, emission, ..
-                            },
-                        ..
-                    } => {
-                        assert_eq!(emission.profile(), Profile::Opus);
-                        Some((*shard, *binding))
-                    }
-                    TrackLifecycleOperation::Update {
-                        shard,
-                        op: ShardUpdateOp::BindShardFabricDestination { binding },
-                        ..
-                    } => Some((*shard, *binding)),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        assert!(fabric_ops(&unqualified).is_empty());
+        assert!(anchor(&lifecycle).is_none());
         let meta = lifecycle.topology.track(identity).unwrap().meta().clone();
         let incarnation = std::num::NonZeroU64::new(27).unwrap();
         let encoding = RtpSourceEncoding {
@@ -3281,7 +3226,7 @@ mod tests {
                 )
                 .is_none()
         );
-        let qualified = lifecycle
+        lifecycle
             .set_local_rtp_source(
                 &meta,
                 encoding,
@@ -3302,16 +3247,6 @@ mod tests {
                     emission: emission(Profile::Opus),
                 }
             ))
-        );
-        let binding = crate::route::fabric::ShardBinding {
-            destination: destination(&lifecycle, identity, 1).placement.route,
-            publication: identity.publication_id,
-            origin: ShardId::new(0),
-            incarnation,
-        };
-        assert_eq!(
-            fabric_ops(&qualified),
-            [(ShardId::new(1), binding), (ShardId::new(0), binding)]
         );
         assert!(
             lifecycle
