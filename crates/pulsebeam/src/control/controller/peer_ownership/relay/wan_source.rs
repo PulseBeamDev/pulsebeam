@@ -254,13 +254,13 @@ impl WanSourceWindow {
     }
 
     pub(in crate::control) fn with_ladder(mut self, ladder: Option<MeasuredTargetLadder>) -> Self {
-        self.ladder = match (self.publisher.emission.profile(), ladder) {
-            (Profile::Vp9, Some(value))
+        self.ladder = match (self.publisher.emission.spatial_targets(), ladder) {
+            (true, Some(value))
                 if Window::start_for(value.through) == self.window_start && value.valid() =>
             {
                 Some(LadderSample::Measured(value))
             }
-            (Profile::Vp9, None) => Some(LadderSample::Unavailable),
+            (true, None) => Some(LadderSample::Unavailable),
             _ => None,
         };
         self
@@ -277,13 +277,10 @@ impl WanSourceWindow {
             Some(LadderSample::Unavailable) => None,
             None => return,
         };
-        let Some(video) = track.as_video() else {
-            return;
-        };
-        let _refreshed = video.refresh_wan_ladder(self.publisher, ladder, expires, now);
+        let _refreshed = track.refresh_wan_ladder(self.publisher, ladder, expires, now);
         #[cfg(feature = "sim")]
-        if _refreshed && video.wan_ladder(now).is_some() {
-            crate::sim_metrics::record_routing_counter("wan_vp9_ladder_installed");
+        if _refreshed && ladder.is_some() {
+            crate::sim_metrics::record_routing_counter("wan_spatial_ladder_installed");
         }
     }
 

@@ -560,7 +560,7 @@ async fn observe_shared_hop_budget((from, to): (SocketAddr, SocketAddr)) -> anyh
 
     let counters = || {
         [
-            "fabric_wan_vp9_budget_published",
+            "fabric_wan_spatial_budget_published",
             "fabric_wan_vp9_over_budget_ladder",
             "fabric_wan_vp9_excluded_target_bps_sum",
             "fabric_wan_vp9_applied_share_bps_sum",
@@ -760,7 +760,7 @@ fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()
         None,
     )?;
     let counter = pulsebeam::sim_metrics::routing_counter;
-    let ladder_before = counter("wan_vp9_ladder_installed");
+    let ladder_before = counter("wan_spatial_ladder_installed");
     sim.start(client, async move {
         let key = pulsebeam_server::insecure_dev_api_key()?;
         let expires = std::time::SystemTime::now()
@@ -798,7 +798,7 @@ fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()
             )
             .await?;
             tokio::time::timeout(Duration::from_secs(5), async {
-                while counter("wan_vp9_ladder_installed") <= ladder_before {
+                while counter("wan_spatial_ladder_installed") <= ladder_before {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })

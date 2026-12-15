@@ -728,7 +728,7 @@ impl ShardExecution {
             return None;
         }
         let mut position = self.runtime.fabric_sequence_anchor(source, now)?;
-        if publisher.emission.profile() == pulsebeam_core::fabric::Profile::Vp9
+        if publisher.emission.spatial_targets()
             && let Some((_, encoding)) = self.runtime.fabric_dd_source(source)
             && let Some(owner) = self.registry.resolve_mut(participant)
         {

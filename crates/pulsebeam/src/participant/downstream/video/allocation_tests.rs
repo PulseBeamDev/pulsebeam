@@ -118,7 +118,7 @@ fn spatial_allocation_uses_fresh_publisher_costs_and_ranks_by_geometry() {
     };
     let now = Instant::now();
     let expiry = now + Duration::from_secs(1);
-    assert!(video.refresh_wan_ladder(publisher, Some(ladder), expiry, now));
+    assert!(track.refresh_wan_ladder(publisher, Some(ladder), expiry, now));
     let mut states = track_states(&track, now);
     let layer = &track.layers()[0];
     let stats = state_of_mut(&mut states, layer);

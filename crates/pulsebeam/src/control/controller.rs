@@ -3099,10 +3099,12 @@ impl ControllerActor {
         }) else {
             return;
         };
-        if let Some(crate::track::Track::Video(video)) =
-            self.lifecycle.source_exact(ack.room, ack.publication)
+        if let Some(stats) = self
+            .lifecycle
+            .source_exact(ack.room, ack.publication)
+            .and_then(crate::track::Track::stats)
         {
-            video.refresh_wan_video_budget(
+            stats.refresh_wan_video_budget(
                 ack.incarnation,
                 cutoff,
                 budget.bps,

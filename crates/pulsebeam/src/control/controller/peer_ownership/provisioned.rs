@@ -813,7 +813,7 @@ impl Association {
                     .iter()
                     .filter(|source| source.scope() == key)
                     .all(|source| {
-                        source.publisher.emission.profile() == pulsebeam_core::fabric::Profile::Vp9
+                        source.publisher.emission.spatial_targets()
                             && !matches!(
                                 source.ladder,
                                 Some(super::relay::wan_source::LadderSample::Measured(_))

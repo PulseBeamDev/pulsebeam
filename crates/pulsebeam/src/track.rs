@@ -541,19 +541,6 @@ impl VideoTrack {
             })
     }
 
-    #[cfg(any(test, feature = "sim"))]
-    pub(crate) fn wan_ladder(
-        &self,
-        now: Instant,
-    ) -> Option<crate::rtp::monitor::MeasuredTargetLadder> {
-        self.stats
-            .0
-            .load()
-            .wan_ladder
-            .filter(|lease| now < lease.expires)
-            .map(|lease| lease.ladder)
-    }
-
     // A temporal structure describes one encoding. Spatial costs and target
     // restrictions still require the measured, leased WAN ladder.
     pub(crate) fn observe_temporal_structure(&self, facts: StreamFacts) {
@@ -575,7 +562,9 @@ impl VideoTrack {
             }));
         }
     }
+}
 
+impl VideoStats {
     pub(crate) fn refresh_wan_video_budget(
         &self,
         incarnation: std::num::NonZeroU64,
@@ -584,7 +573,7 @@ impl VideoTrack {
         expires: Instant,
         now: Instant,
     ) {
-        let current = self.stats.0.load();
+        let current = self.0.load();
         if now >= expires
             || !cutoff.is_live()
             || current.wan_ladder.is_none_or(|lease| {
@@ -605,10 +594,25 @@ impl VideoTrack {
             // remains installed for late packets. Its upgrade history ends here.
             _ => wan_budget::Lease::new(cutoff, bps, expires),
         };
-        self.stats.0.store(Arc::new(VideoStatsSnapshot {
+        self.0.store(Arc::new(VideoStatsSnapshot {
             wan_budget: Some(next),
             ..(**current).clone()
         }));
+    }
+}
+
+impl Track {
+    #[cfg(test)]
+    pub(crate) fn wan_ladder(
+        &self,
+        now: Instant,
+    ) -> Option<crate::rtp::monitor::MeasuredTargetLadder> {
+        self.stats()?
+            .0
+            .load()
+            .wan_ladder
+            .filter(|lease| now < lease.expires)
+            .map(|lease| lease.ladder)
     }
 
     pub(crate) fn refresh_wan_ladder(
@@ -619,25 +623,39 @@ impl VideoTrack {
         now: Instant,
     ) -> bool {
         if now >= expires
-            || self.meta.id != publisher.publication
-            || self.meta.connection_id != publisher.connection
-            || publisher.emission.profile() != pulsebeam_core::fabric::Profile::Vp9
-            || !publisher.emission.carries_video_dd()
+            || self.id() != publisher.publication
+            || self.meta().connection_id != publisher.connection
+            || !publisher.emission.spatial_targets()
             || ladder.is_some_and(|ladder| !ladder.valid())
-            || self.layers.len() != 1
-            || !self
-                .format
-                .as_ref()
-                .is_some_and(|format| format.mime_type.eq_ignore_ascii_case("video/vp9"))
         {
             return false;
         }
+        let state = match self {
+            Self::Video(video)
+                if publisher.emission.profile() == pulsebeam_core::fabric::Profile::Vp9
+                    && video.format.as_ref().is_some_and(|format| {
+                        format.mime_type.eq_ignore_ascii_case("video/vp9")
+                    }) =>
+            {
+                &video.stats
+            }
+            Self::Data(data)
+                if data.fabric_source == Some(publisher.incarnation)
+                    && crate::fabric::Emission::opaque(data.facts) == Some(publisher.emission) =>
+            {
+                let Some(layers) = &data.layers else {
+                    return false;
+                };
+                &layers.1
+            }
+            _ => return false,
+        };
         let next = ladder.map(|ladder| WanLadderLease {
             publisher,
             ladder,
             expires,
         });
-        let current = self.stats.0.load();
+        let current = state.0.load();
         if let (Some(old), Some(new)) = (current.wan_ladder, next)
             && old.publisher == new.publisher
             && new.ladder.through < old.ladder.through
@@ -649,7 +667,7 @@ impl VideoTrack {
         };
         if current.wan_ladder != next || !stats.spatial_dd {
             stats.spatial_dd = true;
-            self.stats.0.store(Arc::new(VideoStatsSnapshot {
+            state.0.store(Arc::new(VideoStatsSnapshot {
                 layers: vec![(encoding, stats)],
                 wan_ladder: next,
                 wan_budget: match (current.wan_ladder, next) {
@@ -758,7 +776,6 @@ mod fabric_video_monitor_tests {
             panic!("expected video")
         };
         video.format = pulsebeam_proto::state::CodecFormat::stock("video/vp9");
-        let reader = video.clone();
         let publisher = PublisherAnchor {
             publication: video.meta.id,
             connection: video.meta.connection_id,
@@ -777,8 +794,9 @@ mod fabric_video_monitor_tests {
         };
         let now = Instant::now();
         let deadline = now + Duration::from_secs(1);
-        assert!(video.refresh_wan_ladder(publisher, Some(ladder), deadline, now));
-        assert!(!video.refresh_wan_ladder(
+        let reader = track.clone();
+        assert!(track.refresh_wan_ladder(publisher, Some(ladder), deadline, now));
+        assert!(!track.refresh_wan_ladder(
             publisher,
             Some(MeasuredTargetLadder {
                 through: 119,
@@ -789,7 +807,7 @@ mod fabric_video_monitor_tests {
         ));
         assert_eq!(reader.wan_ladder(now), Some(ladder));
         assert_eq!(reader.wan_ladder(deadline), None);
-        assert!(video.refresh_wan_ladder(publisher, None, deadline, now));
+        assert!(track.refresh_wan_ladder(publisher, None, deadline, now));
         assert_eq!(reader.wan_ladder(now), None);
     }
 }
@@ -850,8 +868,18 @@ impl Track {
         facts: pulsebeam_proto::state::DataTrack,
         fabric_source: Option<std::num::NonZeroU64>,
     ) -> Self {
+        let layers = facts.require_descriptor.then(|| {
+            let layers = vec![TrackLayer {
+                meta: meta.clone(),
+                encoding: SourceEncoding::Rid(None),
+                rid: None,
+                quality: LayerQuality::High,
+            }];
+            let stats = VideoStats::new(&layers);
+            Box::new((layers, stats))
+        });
         Self::Data(DataTrack {
-            layers: None,
+            layers,
             meta,
             topic: None,
             fabric_source,

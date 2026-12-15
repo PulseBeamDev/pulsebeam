@@ -113,6 +113,10 @@ impl Emission {
         self.selectable
     }
 
+    pub(crate) fn spatial_targets(self) -> bool {
+        self.selectable && matches!(self.profile, Profile::Vp9 | Profile::Av1 | Profile::Opaque)
+    }
+
     pub(crate) fn supports_wan_rtp(self) -> bool {
         match self.profile {
             Profile::Opus | Profile::H264 | Profile::Opaque => true,

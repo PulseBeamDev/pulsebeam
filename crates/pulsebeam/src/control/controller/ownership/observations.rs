@@ -55,9 +55,12 @@ impl PublicationFact {
         Some(Self {
             descriptor: crate::control::native::track_descriptor(track)?,
             fabric_data_source: track.fabric_data_source(),
+            // Only stock video advertises physical encodings. Described
+            // Data has one implicit encoding, independent of its local SSRC.
             layers: track
-                .layers()
-                .iter()
+                .as_video()
+                .into_iter()
+                .flat_map(|video| &video.layers)
                 .map(|layer| (layer.encoding, layer.rid, layer.quality))
                 .collect(),
         })

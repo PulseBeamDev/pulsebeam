@@ -532,8 +532,7 @@ impl WanTx {
         };
         self.is_live()
             && gate.0.installed.get().is_some_and(|(source, ordinal)| {
-                source.profile() == pulsebeam_core::fabric::Profile::Vp9
-                    && source.update_demand(*ordinal, update)
+                source.emission().spatial_targets() && source.update_demand(*ordinal, update)
             })
     }
 
@@ -865,18 +864,16 @@ impl Egress {
             let flows = self
                 .routes
                 .values()
-                .filter(|active| {
-                    active.ready()
-                        && now.into_std() < active.expires()
-                        && active.route.descriptor().profile()
-                            == pulsebeam_core::fabric::Profile::Vp9
-                })
+                .filter(|active| active.ready() && now.into_std() < active.expires())
                 .filter(|active| {
                     let Some(source) = active.parent.as_ref().and_then(SendParent::source) else {
-                        return true;
+                        return false;
                     };
-                    let publication = source.publication();
-                    sources.insert((publication.publication_id(), active.route.spec().authority))
+                    source.emission().spatial_targets()
+                        && sources.insert((
+                            source.publication().publication_id(),
+                            active.route.spec().authority,
+                        ))
                 })
                 .count();
             let share = (floor? / 100)
@@ -898,7 +895,7 @@ impl Egress {
         });
         #[cfg(feature = "sim")]
         if budget.as_ref().is_some_and(|budget| budget.expires > now) {
-            crate::sim_metrics::record_routing_counter("fabric_wan_vp9_budget_published");
+            crate::sim_metrics::record_routing_counter("fabric_wan_spatial_budget_published");
         }
         inbox.budget.send_replace(budget);
     }

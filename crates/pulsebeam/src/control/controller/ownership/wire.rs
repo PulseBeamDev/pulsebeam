@@ -513,6 +513,19 @@ mod tests {
         ));
     }
 
+    fn spatial_ladder(anchor: u64) -> crate::rtp::monitor::MeasuredTargetLadder {
+        crate::rtp::monitor::MeasuredTargetLadder {
+            context: crate::fabric::DecodeTargetRateContext {
+                structure_origin: anchor,
+                active_targets: 0b101,
+            },
+            through: anchor + 1,
+            heights: [180, 0, 720],
+            payload_bps: [100_000, 0, 1_000_000],
+            fps: [30, 0, 30],
+        }
+    }
+
     #[test]
     fn wan_video_window_requires_exact_codec_and_single_stream() {
         let mut endpoints = snapshot();
@@ -605,16 +618,7 @@ mod tests {
         };
         video.format = CodecFormat::stock("video/vp9");
         assert!(matches!(encode(&endpoints, bare_vp9), Err(Error::Invalid)));
-        let ladder = crate::rtp::monitor::MeasuredTargetLadder {
-            context: crate::fabric::DecodeTargetRateContext {
-                structure_origin: vp9.sequence_anchor,
-                active_targets: 0b101,
-            },
-            through: vp9.sequence_anchor + 1,
-            heights: [180, 0, 720],
-            payload_bps: [100_000, 0, 1_000_000],
-            fps: [30, 0, 30],
-        };
+        let ladder = spatial_ladder(vp9.sequence_anchor);
         assert!(h264.with_ladder(Some(ladder)).ladder.is_none());
         assert!(
             vp9.with_ladder(Some(crate::rtp::monitor::MeasuredTargetLadder {
@@ -655,10 +659,10 @@ mod tests {
         for window in [sources[0], rollover[2], rollover[0]] {
             window.refresh_track_ladder(&routed, expires, now);
         }
-        assert_eq!(video.wan_ladder(now), Some(ladder));
+        assert_eq!(routed.wan_ladder(now), Some(ladder));
         let withdrawn = plan_windows(vec![current.with_ladder(None)], &rollover, 2);
         withdrawn[1].refresh_track_ladder(&routed, expires, now);
-        assert_eq!(video.wan_ladder(now), None);
+        assert_eq!(routed.wan_ladder(now), None);
         assert!(validate_wan_sources(&[offered, rollover[1]], &endpoints).is_err());
 
         let bare_vp8 = source(Profile::Vp8, publication);
@@ -927,6 +931,8 @@ mod tests {
             .unwrap();
         let window =
             WanSourceWindow::from_sample(endpoint.room, publisher, u64::from(u32::MAX) + 7);
+        let ladder = spatial_ladder(window.sequence_anchor);
+        let window = window.with_ladder(Some(ladder));
         let bytes = encode(
             NonZeroU64::MIN,
             authority(),
@@ -945,6 +951,18 @@ mod tests {
             .media_track(*endpoint, owner.claim.connection())
             .unwrap();
         assert_eq!(advertised.fabric_data_source(), source);
+        assert_eq!(advertised.layers().len(), 1);
+        let fact = PublicationFact::from_track(&advertised).unwrap();
+        assert!(fact.layers.is_empty());
+        let now = pulsebeam_runtime::time::Instant::now();
+        let expires = now + std::time::Duration::from_secs(1);
+        let installed = decoded.wan.sources[0];
+        installed.refresh_track_ladder(&advertised, expires, now);
+        assert_eq!(advertised.wan_ladder(now), Some(ladder));
+        let mut stale = installed.with_ladder(None);
+        stale.publisher.incarnation = NonZeroU64::MIN;
+        stale.refresh_track_ladder(&advertised, expires, now);
+        assert_eq!(advertised.wan_ladder(now), Some(ladder));
         let mut invalid: WanImage = serde_json::from_slice(&bytes).unwrap();
         let mut mismatched = snapshot;
         mismatched[0].1.publications[0].descriptor.kind =

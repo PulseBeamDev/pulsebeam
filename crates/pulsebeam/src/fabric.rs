@@ -420,7 +420,7 @@ impl Source {
         };
         let projection = if tx.is_protected_base() && tx.upstream_binding().is_none() {
             LinkProjection::Base
-        } else if self.profile() == Profile::Vp9 {
+        } else if self.emission().spatial_targets() {
             LinkProjection::Selected(Demand::default(), SendProjection::default())
         } else {
             LinkProjection::Whole
@@ -1014,7 +1014,7 @@ impl std::fmt::Debug for Match {
 
 impl Match {
     pub(crate) fn samples_viewer(&self) -> bool {
-        self.profile() == Profile::Vp9
+        self.source().emission().spatial_targets()
             && matches!(self.source().0.refresh, Some(RefreshSignal::Link(_)))
     }
 

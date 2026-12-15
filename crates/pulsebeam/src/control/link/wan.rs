@@ -1,6 +1,6 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
-use pulsebeam_core::fabric::{self, wan::Window};
+use pulsebeam_core::fabric::wan::Window;
 use pulsebeam_link::{BindError, BindingCutoff, FabricIngress};
 
 use super::*;
@@ -167,7 +167,7 @@ impl Receive {
     fn can_sample_projection(&self, now: Instant) -> bool {
         now < self.expires()
             && self.pending.is_none()
-            && self.window.profile() == fabric::Profile::Vp9
+            && self.live.source.publisher.emission.spatial_targets()
             && self.bindings.iter().all(BindingCutoff::is_live)
     }
 
