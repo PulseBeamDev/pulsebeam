@@ -580,7 +580,7 @@ impl ShardWorker {
         if self.core.apply_update_batch(SHARD_UPDATE_OP_BUDGET) >= SHARD_UPDATE_OP_BUDGET {
             self.tick_budget_hit("shard_update");
         }
-        self.core.poll_writer_completions(cx);
+        self.core.poll_retirements(cx);
         self.frame_batch.clear();
         let frames = self
             .frame_rx
@@ -625,9 +625,10 @@ impl ShardWorker {
 
         // Input can install a transport newer than the turn's input timestamp.
         let now = Instant::now();
-        self.drive_endpoints(now, udp_socket);
-        self.core.poll_writer_completions(cx);
-        self.drive_endpoints(now, udp_socket);
+        // The first UDP flush can wake senders with their write results.
+        for _ in 0..2 {
+            self.drive_endpoints(now, udp_socket);
+        }
         if self.core.flush_participant_events(SHARD_PIPELINE_BUDGET) == SHARD_PIPELINE_BUDGET {
             self.tick_budget_hit("participant_events");
         }

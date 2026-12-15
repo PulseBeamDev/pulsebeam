@@ -303,34 +303,30 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                     }
                     Ending::Close => {
                         use pulsebeam_runtime::rt::EndpointWrites;
-                        let mut writes = EndpointWrites::<u8, u8, (), TcpFlowId>::default();
+                        let mut writes = EndpointWrites::<u8, TcpFlowId>::default();
                         let (closed, drained) = oneshot::channel();
                         let cancel = old.cancellation();
-                        writes.track_flow_socket(1, old.route.id, drained, move || {
+                        writes.track_flow_socket(old.route.id, drained, move || {
                             cancel.cancel();
                         });
                         assert!(writes.track_flow_frame(
-                            1,
                             old.route.id,
                             1,
                             old_receipt.take().unwrap()
                         ));
                         let (fence, mut fenced) = oneshot::channel();
                         writes.fence_frame(
-                            1,
                             |flow, ticket| *flow == old.route.id && *ticket == 1,
                             fence,
                         );
                         let mut outcome = None;
-                        let mut poll =
-                            |writes: &mut EndpointWrites<_, _, _, _>, cx: &mut Context<'_>| {
-                                writes.poll(
-                                    cx,
-                                    |_| panic!("fenced frame must not recheck authority"),
-                                    |_, accepted| outcome = Some(accepted),
-                                    |_, _| unreachable!(),
-                                )
-                            };
+                        let mut poll = |writes: &mut EndpointWrites<_, _>, cx: &mut Context<'_>| {
+                            writes.poll(
+                                cx,
+                                |_| panic!("fenced frame must not recheck authority"),
+                                |_, accepted| outcome = Some(accepted),
+                            )
+                        };
                         poll(&mut writes, &mut cx);
                         let fully_written = cut == old_frame.len();
                         assert_eq!(fenced.try_recv().is_ok(), fully_written);

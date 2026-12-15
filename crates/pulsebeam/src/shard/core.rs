@@ -1,7 +1,14 @@
 use crate::entity::{ConnectionId, EndpointKey};
+#[cfg(test)]
+use crate::participant::batcher::Handoff;
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::time::Instant;
-use pulsebeam_runtime::{net, rt::EndpointWrites, sync::oneshot};
+use pulsebeam_runtime::{
+    net,
+    rt::{EndpointWrites, Retirement},
+    sync::oneshot,
+};
+use std::collections::HashMap;
 use std::task::Context;
 
 use crate::clock::WallAnchor;
@@ -13,7 +20,7 @@ use crate::{
     keys::ParticipantHandle,
     participant::{
         ConnectionConfig,
-        batcher::{Handoff, UdpWork},
+        batcher::{TcpFrame, UdpWork},
     },
     shard::{
         events::EventPipeline,
@@ -50,11 +57,7 @@ struct PendingRtcInstall {
         Option<pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>>,
 }
 
-struct TcpFrame {
-    handoff: Handoff,
-    grant: Option<crate::route::fabric::subscriber::Subscriber>,
-    cutoff: Option<PacketCutoff>,
-}
+type TcpRetirement = Retirement<TcpFrame, crate::ice_tcp::TcpFlowId, Option<EndpointKey>>;
 
 #[derive(Default)]
 struct PacketDrain {
@@ -67,8 +70,8 @@ pub(crate) struct ShardExecution {
     socket: Demuxer,
     registry: ParticipantRegistry,
     pending_replacements: std::collections::VecDeque<PendingRtcInstall>,
-    writes: EndpointWrites<ConnectionId, TcpFrame, Option<EndpointKey>, crate::ice_tcp::TcpFlowId>,
-    packet_drains: std::collections::HashMap<PacketCutoff, PacketDrain>,
+    retiring: HashMap<ConnectionId, TcpRetirement>,
+    packet_drains: HashMap<PacketCutoff, PacketDrain>,
     pub(super) runtime: ShardRuntime,
     publisher_interests: Vec<ActivePublisherInterest>,
     pipeline: EventPipeline,
@@ -108,12 +111,12 @@ impl ShardCore {
     #[cfg(test)]
     pub(crate) fn apply_updates(&mut self, budget: usize) -> usize {
         let applied = self.apply_update_batch(budget);
-        self.poll_writer_completions(&mut Context::from_waker(std::task::Waker::noop()));
+        self.poll_retirements(&mut Context::from_waker(std::task::Waker::noop()));
         applied
     }
 
-    pub(super) fn poll_writer_completions(&mut self, cx: &mut Context<'_>) -> bool {
-        self.execution.poll_writer_completions(cx)
+    pub(super) fn poll_retirements(&mut self, cx: &mut Context<'_>) -> bool {
+        self.execution.poll_retirements(cx)
     }
 
     pub(super) fn enable_fabric(&mut self, fabric: crate::fabric::Control) {
@@ -262,7 +265,7 @@ impl ShardExecution {
             registry: ParticipantRegistry::new(shard_id),
             socket: Demuxer::for_node(0, 0, shard_count),
             pending_replacements: std::collections::VecDeque::new(),
-            writes: EndpointWrites::default(),
+            retiring: HashMap::new(),
             packet_drains: Default::default(),
             runtime,
             publisher_interests: Vec::new(),
@@ -272,90 +275,56 @@ impl ShardExecution {
         }
     }
 
-    fn bind_tcp_flow(&mut self, key: ParticipantHandle, mut flow: crate::ice_tcp::TcpFlow) -> bool {
-        let Some(participant) = self.registry.resolve_mut(key) else {
-            return false;
-        };
-        let id = flow.route.id;
-        let cancel = flow.cancellation();
-        let Some(drain) = flow.take_drain() else {
-            return false;
-        };
-        if !participant.bind_tcp_flow(flow) {
-            return false;
-        }
-        self.writes
-            .track_flow_socket(participant.connection_id, id, drain, move || {
-                cancel.cancel();
-            });
-        true
+    fn bind_tcp_flow(&mut self, key: ParticipantHandle, flow: crate::ice_tcp::TcpFlow) -> bool {
+        self.registry
+            .resolve_mut(key)
+            .is_some_and(|participant| participant.bind_tcp_flow(flow))
     }
 
-    fn dispatch_staged_media(&mut self, key: ParticipantHandle) {
-        if let Some(handoff) = self
-            .registry
-            .resolve_mut(key)
-            .and_then(|participant| participant.staged_handoff(key))
-        {
-            let authorized = Self::authorize_media_handoff(&mut self.registry, handoff);
-            if let Some(participant) = self.registry.resolve_mut(key)
-                && let Some(submission) = participant.dispatch_handoff(handoff, authorized)
-                && !self.writes.track_flow_frame(
-                    participant.connection_id,
-                    submission.flow,
-                    TcpFrame {
-                        handoff,
-                        grant: submission.grant,
-                        cutoff: None,
-                    },
-                    submission.completion,
-                )
-            {
-                participant.resolve_handoff(handoff.id, false);
-                self.registry.wake_rtc(key);
-            }
+    fn writes_for<'a>(
+        registry: &'a mut ParticipantRegistry,
+        retiring: &'a mut HashMap<ConnectionId, TcpRetirement>,
+        connection: ConnectionId,
+    ) -> Option<&'a mut EndpointWrites<TcpFrame, crate::ice_tcp::TcpFlowId>> {
+        if let Some(handle) = registry.resolve_connection(connection) {
+            return Some(&mut registry.resolve_mut(handle)?.writes);
         }
+        Some(retiring.get_mut(&connection)?.writes())
     }
 
     fn poll_other_inputs(&mut self, cx: &mut Context<'_>) -> std::task::Poll<()> {
-        if self.poll_writer_completions(cx) {
+        if self.poll_retirements(cx) {
             return std::task::Poll::Ready(());
         }
         use std::future::Future;
         std::pin::pin!(self.registry.wait_ready()).poll(cx)
     }
 
-    fn poll_writer_completions(&mut self, cx: &mut Context<'_>) -> bool {
-        let mut settled = Vec::new();
-        let mut drained = Vec::new();
-        let progressed = self.writes.poll(
-            cx,
-            |frame| Self::authorize_media_handoff(&mut self.registry, frame.handoff),
-            |frame, accepted| settled.push((frame, accepted)),
-            |_, retirement| drained.push(retirement),
-        );
-        for (frame, accepted) in settled {
-            let handoff = frame.handoff;
-            // A scope change may already have invalidated the engine ticket.
-            // The endpoint still needs a turn now that the host's slot is free.
-            if let Some(participant) = self.registry.resolve_mut(handoff.participant) {
-                participant.resolve_handoff(handoff.id, accepted);
-                self.registry.wake_rtc(handoff.participant);
-            }
-            if let Some(key) = frame.cutoff
-                && let std::collections::hash_map::Entry::Occupied(mut entry) =
-                    self.packet_drains.entry(key)
-            {
-                if entry.get().outstanding > 1 {
-                    entry.get_mut().outstanding = entry.get().outstanding.saturating_sub(1);
-                } else {
-                    for ack in entry.remove().completed {
-                        let _ = ack.send(());
-                    }
+    fn settle_frame(drains: &mut HashMap<PacketCutoff, PacketDrain>, frame: TcpFrame) {
+        if let Some(key) = frame.cutoff
+            && let std::collections::hash_map::Entry::Occupied(mut entry) = drains.entry(key)
+        {
+            if entry.get().outstanding > 1 {
+                entry.get_mut().outstanding = entry.get().outstanding.saturating_sub(1);
+            } else {
+                for ack in entry.remove().completed {
+                    let _ = ack.send(());
                 }
             }
         }
-        for retirement in drained {
+    }
+
+    fn poll_retirements(&mut self, cx: &mut Context<'_>) -> bool {
+        let drained: Vec<_> = self
+            .retiring
+            .extract_if(|_, retirement| {
+                retirement.poll(cx, |frame, _| {
+                    Self::settle_frame(&mut self.packet_drains, frame);
+                })
+            })
+            .collect();
+        let progressed = !drained.is_empty();
+        for (_, retirement) in drained {
             retirement.finish(|endpoint| {
                 if let Some(endpoint) = endpoint {
                     self.finish_replacement(endpoint);
@@ -375,8 +344,13 @@ impl ShardExecution {
             return;
         }
         // A receiver can have been disabled before its physical cutoff was requested.
-        self.writes.fence_frame(
-            cutoff.connection,
+        let Some(writes) =
+            Self::writes_for(&mut self.registry, &mut self.retiring, cutoff.connection)
+        else {
+            let _ = completed.send(());
+            return;
+        };
+        writes.fence_frame(
             |_, frame| {
                 frame.grant.as_ref().is_some_and(|grant| {
                     !grant.is_live() && grant.target().receiver == Some(cutoff.reference)
@@ -384,21 +358,6 @@ impl ShardExecution {
             },
             completed,
         );
-    }
-
-    fn authorize_media_handoff(registry: &mut ParticipantRegistry, handoff: Handoff) -> bool {
-        if handoff
-            .scope
-            .expires()
-            .is_some_and(|expires| Instant::now().into_std() >= expires)
-        {
-            return false;
-        }
-        registry
-            .resolve_mut(handoff.participant)
-            .is_some_and(|owner| {
-                owner.direct_rtp_authorizes(handoff.scope) && owner.handoff_pending(handoff.id)
-            })
     }
 
     pub(super) fn install_live_network_child(
@@ -719,10 +678,11 @@ impl ShardExecution {
                 {
                     self.runtime.retire_fabric_participant(handle);
                 }
-                if let Some(removed) = self.registry.remove(*connection, *address) {
+                if let Some(mut removed) = self.registry.remove(*connection, *address) {
                     self.socket.retire_transport(*address);
                     let endpoint = removed.scope.endpoint(removed.participant_id);
-                    self.writes.retire(*connection, endpoint);
+                    let writes = std::mem::take(&mut removed.writes);
+                    self.retiring.insert(*connection, writes.retire(endpoint));
                     drop(removed);
                 }
             }
@@ -891,8 +851,11 @@ impl ShardExecution {
                 continue;
             }
             let connection = grant.connection();
-            if !grant.is_live() {
-                self.writes.withdraw_frame(connection, |frame| {
+            if !grant.is_live()
+                && let Some(writes) =
+                    Self::writes_for(&mut self.registry, &mut self.retiring, connection)
+            {
+                writes.withdraw_frame(|frame| {
                     if !frame
                         .grant
                         .as_ref()
@@ -1429,8 +1392,9 @@ impl ShardExecution {
                 let prepared = if endpoint.is_some_and(|endpoint| {
                     self.registry.resolve_endpoint(endpoint).is_some()
                         || self
-                            .writes
-                            .any_retiring(|retiring| *retiring == Some(endpoint))
+                            .retiring
+                            .values()
+                            .any(|retiring| *retiring.outcome() == Some(endpoint))
                 }) {
                     // Materialization and plan updates use independent mailboxes. The
                     // controller acknowledges this command before it can stage old
@@ -1505,7 +1469,11 @@ impl ShardExecution {
     }
 
     pub(super) fn fence_retirement(&mut self, connection: ConnectionId, ack: oneshot::Sender<()>) {
-        self.writes.fence(connection, ack);
+        if let Some(retiring) = self.retiring.get_mut(&connection) {
+            retiring.fence(ack);
+        } else {
+            let _ = ack.send(());
+        }
     }
 
     fn install_rtc(&mut self, pending: PendingRtcInstall, deferred: bool) -> bool {
@@ -1581,7 +1549,14 @@ impl ShardExecution {
             self.pipeline
                 .push_shard_event(ShardEvent::DirectRtpMatchSettled(report));
         }
-        if self.writes.frame_pending(participant.connection_id) || !participant.poll_udp_receipt() {
+        participant.poll_tcp_receipt(|frame| Self::settle_frame(&mut self.packet_drains, frame));
+        if participant.writes.frame_pending() {
+            if let Some(deadline) = participant.tcp_deadline(now) {
+                self.registry.schedule.arm(key, deadline);
+            }
+            return UdpWork::default();
+        }
+        if !participant.poll_udp_receipt() {
             return UdpWork::default();
         }
         let who = crate::shard::events::ParticipantBinding {
@@ -1599,16 +1574,21 @@ impl ShardExecution {
             .chain(direct_deadline)
             .chain(refresh_deadline)
             .min();
-        self.dispatch_staged_media(key);
-        if let Some(deadline) = deadline
-            && !self.writes.frame_pending(who.connection_id)
+        participant.dispatch_staged_media();
+        if participant.poll_tcp_receipt(|frame| Self::settle_frame(&mut self.packet_drains, frame))
         {
+            participant.wake.wake_by_ref();
+        }
+        let deadline = if participant.writes.frame_pending() {
+            participant.tcp_deadline(now)
+        } else {
+            deadline
+        };
+        let work = participant.take_udp_work();
+        if let Some(deadline) = deadline {
             self.registry.schedule.arm(key, deadline);
         }
-        self.registry
-            .resolve_mut(key)
-            .map(|participant| participant.take_udp_work())
-            .unwrap_or_default()
+        work
     }
 }
 
@@ -1937,20 +1917,25 @@ mod wrong_owner_tests {
                 assert!(core.execution.bind_tcp_flow(old_handle, flow));
             }
             let (mut submitted, completion) = pulsebeam_runtime::rt::FrameReceipt::channel();
-            assert!(core.execution.writes.track_flow_frame(
-                old_id,
-                live_id,
-                TcpFrame {
-                    handoff: Handoff {
-                        participant: old_handle,
-                        scope: pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::MIN),
-                        id: 1,
-                    },
-                    grant: None,
-                    cutoff: None,
-                },
-                completion,
-            ));
+            assert!(
+                core.execution
+                    .registry
+                    .resolve_mut(old_handle)
+                    .unwrap()
+                    .writes
+                    .track_flow_frame(
+                        live_id,
+                        TcpFrame {
+                            handoff: Handoff {
+                                scope: pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::MIN),
+                                id: 1,
+                            },
+                            grant: None,
+                            cutoff: None,
+                        },
+                        completion,
+                    )
+            );
             assert_eq!(
                 core.execution.registry.resolve_connection(old_id),
                 Some(old_handle)
@@ -2074,12 +2059,19 @@ mod wrong_owner_tests {
 
             let mut cx = Context::from_waker(std::task::Waker::noop());
             old_drained.send(()).unwrap();
-            core.poll_writer_completions(&mut cx);
-            assert!(core.execution.writes.frame_pending(old_id));
+            core.poll_retirements(&mut cx);
+            assert!(
+                core.execution
+                    .retiring
+                    .get_mut(&old_id)
+                    .unwrap()
+                    .writes()
+                    .frame_pending()
+            );
             assert!(matches!(cutoff.try_recv(), Err(TryRecvError::Empty)));
             assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
             live_drained.send(()).unwrap();
-            assert!(core.poll_writer_completions(&mut cx));
+            assert!(core.poll_retirements(&mut cx));
             assert!(cutoff.try_recv().is_ok());
             assert_eq!(installed.try_recv().unwrap(), (replacement_id, new_address));
             let new_handle = core.execution.registry.resolve_endpoint(endpoint).unwrap();

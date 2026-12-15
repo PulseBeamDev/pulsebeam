@@ -491,8 +491,8 @@ impl DirectRtpFixture {
     pub(crate) fn stage_udp(&mut self, handoff: Handoff) {
         assert!(self.authorizes(handoff));
         let execution = &mut self.execution;
-        execution.dispatch_staged_media(self.receiver);
         let receiver = execution.registry.resolve_mut(self.receiver).unwrap();
+        receiver.dispatch_staged_media();
         assert!(self.udp.fill(&mut receiver.take_udp_work()));
     }
 
@@ -573,16 +573,22 @@ impl DirectRtpFixture {
         let (mut write, offered) = pulsebeam_runtime::rt::FrameReceipt::channel();
         // Hold the writer at the socket boundary for this actual RTC ticket. The
         // ICE-TCP scripted writer test exercises the partial bytes at that boundary.
-        assert!(execution.writes.track_flow_frame(
-            connection,
-            flow_id,
-            TcpFrame {
-                handoff,
-                grant: Some(exact.clone()),
-                cutoff: None,
-            },
-            offered,
-        ));
+        assert!(
+            execution
+                .registry
+                .resolve_mut(self.receiver)
+                .unwrap()
+                .writes
+                .track_flow_frame(
+                    flow_id,
+                    TcpFrame {
+                        handoff,
+                        grant: Some(exact.clone()),
+                        cutoff: None,
+                    },
+                    offered,
+                )
+        );
 
         let revoked = self.grants.replace(self.publication, &Default::default());
         assert!(revoked.closed[0].same_grant(&exact));
@@ -647,14 +653,23 @@ impl DirectRtpFixture {
         updates.publish();
         let execution = &mut self.execution;
         assert_eq!(application.apply(execution, 1), 1);
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        execution.poll_writer_completions(&mut cx);
+        let owner = execution.registry.resolve_mut(self.receiver).unwrap();
+        assert!(!owner.poll_tcp_receipt(|_| unreachable!()));
         assert!(matches!(retired.try_recv(), Err(Empty)));
         assert!(matches!(repeated.try_recv(), Err(Empty)));
         assert!(unrelated.try_recv().is_ok());
         assert!(stop.is_cancelled());
+        let now = Instant::now();
+        while execution.registry.begin(now, 64) > 0 {
+            while execution.registry.schedule.pop().is_some() {}
+        }
         drained.send(()).unwrap();
-        assert!(execution.poll_writer_completions(&mut cx));
+        assert_eq!(execution.registry.begin(now, 64), 1);
+        assert_eq!(execution.registry.schedule.pop(), Some(self.receiver));
+        let owner = execution.registry.resolve_mut(self.receiver).unwrap();
+        assert!(owner.poll_tcp_receipt(|frame| {
+            ShardExecution::settle_frame(&mut execution.packet_drains, frame);
+        }));
         assert!(retired.try_recv().is_ok());
         assert!(repeated.try_recv().is_ok());
         assert!(!other_stop.is_cancelled());
@@ -662,12 +677,11 @@ impl DirectRtpFixture {
     }
 
     pub(crate) fn handoff(&mut self) -> Option<Handoff> {
-        let receiver = self.receiver;
-        self.receiver().staged_handoff(receiver)
+        self.receiver().staged_handoff()
     }
 
     fn authorizes(&mut self, handoff: Handoff) -> bool {
-        ShardExecution::authorize_media_handoff(&mut self.execution.registry, handoff)
+        self.receiver().authorizes(handoff)
     }
 }
 
@@ -968,7 +982,7 @@ impl FabricRtpFixture {
             .registry
             .resolve_mut(self.receiver)
             .unwrap()
-            .staged_handoff(self.receiver)
+            .staged_handoff()
             .is_some()
     }
 
@@ -978,8 +992,8 @@ impl FabricRtpFixture {
 
     pub(crate) fn queue_receiver_datagrams(&mut self) {
         let execution = &mut self.execution;
-        execution.dispatch_staged_media(self.receiver);
         let receiver = execution.registry.resolve_mut(self.receiver).unwrap();
+        receiver.dispatch_staged_media();
         assert!(self.udp.fill(&mut receiver.take_udp_work()));
     }
 

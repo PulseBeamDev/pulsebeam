@@ -224,6 +224,8 @@ impl BoundFabricIngress {
 pub struct Connection {
     // Hot: touched on every packet
     transport: RtcDriver,
+    pub(crate) writes:
+        pulsebeam_runtime::rt::EndpointWrites<super::batcher::TcpFrame, crate::ice_tcp::TcpFlowId>,
     pub(crate) wake: std::task::Waker,
     downstream: DownstreamAllocator,
     // Warm: touched per poll cycle
@@ -289,6 +291,7 @@ impl Connection {
         );
         let mut participant = Self {
             transport,
+            writes: Default::default(),
             wake,
             participant_id: cfg.participant_id,
             connection_id: cfg.connection_id,
@@ -504,32 +507,89 @@ impl Connection {
         }
     }
 
-    pub(crate) fn bind_tcp_flow(&mut self, flow: crate::ice_tcp::TcpFlow) -> bool {
-        self.transport.bind_tcp_flow(flow)
+    pub(crate) fn bind_tcp_flow(&mut self, mut flow: crate::ice_tcp::TcpFlow) -> bool {
+        let id = flow.route.id;
+        let cancel = flow.cancellation();
+        let Some(drain) = flow.take_drain() else {
+            return false;
+        };
+        if !self.transport.bind_tcp_flow(flow) {
+            return false;
+        }
+        self.writes
+            .track_flow_socket(id, drain, move || cancel.cancel());
+        true
     }
 
     pub(crate) fn retire_tcp_flow(&mut self, route: crate::ice_tcp::FlowRoute) {
         self.transport.retire_tcp_flow(route);
     }
 
-    pub(crate) fn staged_handoff(
-        &self,
-        participant: crate::keys::ParticipantHandle,
-    ) -> Option<super::batcher::Handoff> {
-        self.transport.staged_handoff(participant)
+    #[cfg(test)]
+    pub(crate) fn staged_handoff(&self) -> Option<super::batcher::Handoff> {
+        self.transport.staged_handoff()
     }
 
-    pub(crate) fn dispatch_handoff(
-        &mut self,
-        handoff: super::batcher::Handoff,
-        authorized: bool,
-    ) -> Option<crate::ice_tcp::SubmittedWrite> {
+    pub(crate) fn authorizes(&self, handoff: super::batcher::Handoff) -> bool {
+        handoff
+            .scope
+            .expires()
+            .is_none_or(|at| Instant::now().into_std() < at)
+            && self.direct_rtp_authorizes(handoff.scope)
+            && self.transport.handoff_pending(handoff.id)
+    }
+
+    pub(crate) fn dispatch_staged_media(&mut self) {
+        let Some(handoff) = self.transport.staged_handoff() else {
+            return;
+        };
         let permit = self
             .direct_rtp
             .as_ref()
-            .filter(|_| authorized)
+            .filter(|_| self.authorizes(handoff))
             .and_then(|inbox| inbox.permit(handoff.scope, self.authorization_expiry));
-        self.transport.dispatch_handoff(handoff, permit)
+        if let Some(submission) = self.transport.dispatch_handoff(handoff, permit)
+            && !self.writes.track_flow_frame(
+                submission.flow,
+                super::batcher::TcpFrame {
+                    handoff,
+                    grant: submission.grant,
+                    cutoff: None,
+                },
+                submission.completion,
+            )
+        {
+            self.transport.resolve_handoff(handoff.id, false);
+            self.wake.wake_by_ref();
+        }
+    }
+
+    pub(crate) fn poll_tcp_receipt(
+        &mut self,
+        settled: impl FnOnce(super::batcher::TcpFrame),
+    ) -> bool {
+        let Some(frame) = self.writes.ticket() else {
+            return false;
+        };
+        let live = self.authorizes(frame.handoff);
+        self.writes.poll(
+            &mut std::task::Context::from_waker(&self.wake),
+            |_| live,
+            |frame, accepted| {
+                self.transport.resolve_handoff(frame.handoff.id, accepted);
+                settled(frame);
+            },
+        )
+    }
+
+    pub(crate) fn tcp_deadline(&self, now: Instant) -> Option<Instant> {
+        self.writes
+            .ticket()?
+            .handoff
+            .scope
+            .expires()
+            .map(Instant::from_std)
+            .filter(|at| *at > now)
     }
 
     pub(crate) fn authorization_expiry(&self) -> Option<pulsebeam_core::auth::AuthorizationExpiry> {
@@ -544,12 +604,9 @@ impl Connection {
         std::mem::take(&mut self.transport.udp_packets)
     }
 
+    #[cfg(test)]
     pub(crate) fn handoff_pending(&self, id: u64) -> bool {
         self.transport.handoff_pending(id)
-    }
-
-    pub(crate) fn resolve_handoff(&mut self, id: u64, accepted: bool) -> bool {
-        self.transport.resolve_handoff(id, accepted)
     }
 
     fn on_track_published(&mut self, key: TrackHandle, track: Track) {

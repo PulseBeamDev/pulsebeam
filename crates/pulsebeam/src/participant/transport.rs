@@ -229,13 +229,9 @@ impl RtcDriver {
                 .offer(EndpointInput::Udp((batch, source_shard)))
         );
     }
-    pub(super) fn staged_handoff(
-        &self,
-        participant: crate::keys::ParticipantHandle,
-    ) -> Option<Handoff> {
+    pub(super) fn staged_handoff(&self) -> Option<Handoff> {
         let scoped = self.scoped_media.as_ref()?;
         Some(Handoff {
-            participant,
             scope: scoped.scope,
             id: scoped.id,
         })

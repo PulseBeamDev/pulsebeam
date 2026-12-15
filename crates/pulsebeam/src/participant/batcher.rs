@@ -11,9 +11,14 @@ pub(crate) struct UdpWork {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Handoff {
-    pub participant: crate::keys::ParticipantHandle,
     pub scope: pulsebeam_rtc::MediaScope,
     pub id: u64,
+}
+
+pub(crate) struct TcpFrame {
+    pub handoff: Handoff,
+    pub grant: Option<crate::route::fabric::subscriber::Subscriber>,
+    pub cutoff: Option<crate::shard_update::PacketCutoff>,
 }
 
 struct MediaWrite {
