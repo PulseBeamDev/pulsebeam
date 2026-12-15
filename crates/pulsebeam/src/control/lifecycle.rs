@@ -293,11 +293,9 @@ struct RuntimePlan {
 }
 
 #[derive(Clone)]
-pub(super) struct LocalRtpSource {
-    pub(super) encoding: RtpSourceEncoding,
-    pub(super) incarnation: std::num::NonZeroU64,
-    pub(super) emission: Emission,
-    pub(super) direct: Option<crate::fabric::Source>,
+struct LocalRtpSource {
+    encoding: RtpSourceEncoding,
+    capability: crate::fabric::Source,
 }
 
 #[derive(PartialEq, Eq)]
@@ -379,29 +377,6 @@ impl TrackLifecycle {
         Some(self.reconcile(identity, registry, now))
     }
 
-    #[cfg(test)]
-    pub(super) fn set_local_rtp_source(
-        &mut self,
-        meta: &crate::track::TrackMeta,
-        encoding: RtpSourceEncoding,
-        incarnation: std::num::NonZeroU64,
-        emission: Emission,
-        registry: &RoomRegistry,
-        now: Instant,
-    ) -> Option<TrackLifecycleOutcome> {
-        self.set_local_rtp_source_ready(
-            meta,
-            LocalRtpSource {
-                encoding,
-                incarnation,
-                emission,
-                direct: None,
-            },
-            registry,
-            now,
-        )
-    }
-
     pub(super) fn is_current_fabric_grant(
         &self,
         grant: &crate::route::fabric::subscriber::Subscriber,
@@ -420,12 +395,9 @@ impl TrackLifecycle {
         let grant = authority.grant();
         let (identity, _) = self.local_rtp_sources.iter().find(|(identity, sources)| {
             identity.publication_id == grant.publication()
-                && sources.iter().any(|source| {
-                    source
-                        .direct
-                        .as_ref()
-                        .is_some_and(|source| authority.covers(source, grant))
-                })
+                && sources
+                    .iter()
+                    .any(|source| authority.covers(&source.capability, grant))
         })?;
         self.topology.track(*identity)
     }
@@ -433,16 +405,13 @@ impl TrackLifecycle {
     pub(super) fn set_local_rtp_source_ready(
         &mut self,
         meta: &crate::track::TrackMeta,
-        source: LocalRtpSource,
+        encoding: RtpSourceEncoding,
+        capability: crate::fabric::Source,
         registry: &RoomRegistry,
         now: Instant,
     ) -> Option<TrackLifecycleOutcome> {
-        let LocalRtpSource {
-            encoding,
-            incarnation,
-            emission,
-            ..
-        } = source;
+        let incarnation = capability.incarnation();
+        let emission = capability.emission();
         use crate::entity::TrackKind;
         use pulsebeam_core::fabric::Profile;
         let identity = TrackAncestry {
@@ -456,7 +425,6 @@ impl TrackLifecycle {
             TrackKind::Video => emission.profile().is_video(),
             TrackKind::Data => {
                 matches!(track, Track::Data(data) if Emission::opaque(data.facts) == Some(emission))
-                    && source.direct.is_some()
                     && track
                         .fabric_data_source()
                         .is_none_or(|id| id == incarnation)
@@ -465,12 +433,9 @@ impl TrackLifecycle {
         if track.meta().connection_id != meta.connection_id
             || self.ingress.contains_key(&identity)
             || !compatible
-            || source.direct.as_ref().is_some_and(|direct| {
-                direct.is_imported()
-                    || direct.emission() != emission
-                    || direct.incarnation() != incarnation
-                    || direct.publication() != meta.id
-            })
+            || capability.is_imported()
+            || !capability.is_live()
+            || capability.publication() != meta.id
         {
             return None;
         }
@@ -484,12 +449,18 @@ impl TrackLifecycle {
         let sources = self.local_rtp_sources.entry(identity).or_default();
         if (track.kind() != TrackKind::Video && !sources.is_empty())
             || sources.iter().any(|source| {
-                source.encoding.primary == encoding.primary || source.incarnation == incarnation
+                source.encoding.primary == encoding.primary
+                    || source.capability.incarnation() == incarnation
             })
         {
             return None;
         }
-        sources.try_push(source).ok()?;
+        sources
+            .try_push(LocalRtpSource {
+                encoding,
+                capability,
+            })
+            .ok()?;
         Some(self.reconcile(identity, registry, now))
     }
 
@@ -890,13 +861,13 @@ impl TrackLifecycle {
             crate::shard_update::PublisherAnchor {
                 publication,
                 connection: track.meta().connection_id,
-                incarnation: source.incarnation,
-                emission: source.emission,
+                incarnation: source.incarnation(),
+                emission: source.emission(),
             },
         ))
     }
 
-    pub(super) fn local_network_source(&self, track: &Track) -> Option<&LocalRtpSource> {
+    pub(super) fn local_network_source(&self, track: &Track) -> Option<&crate::fabric::Source> {
         let [source] = self
             .local_rtp_sources
             .get(&TrackAncestry::from_track(track))?
@@ -904,7 +875,8 @@ impl TrackLifecycle {
         else {
             return None;
         };
-        source.emission.supports_wan_rtp().then_some(source)
+        let source = &source.capability;
+        (source.is_live() && source.emission().supports_wan_rtp()).then_some(source)
     }
 
     pub(crate) fn source_by_address<'a>(
@@ -1867,12 +1839,9 @@ impl TrackLifecycle {
                     continue;
                 };
                 for source in &sources {
-                    let Some(capability) = &source.direct else {
-                        continue;
-                    };
                     let selected_encoding = (target.receiver.is_some()
                         && desired.track.described()
-                        && source.emission.selects_dd_encoding())
+                        && source.capability.emission().selects_dd_encoding())
                     .then_some(source.encoding);
                     // WHEP requests a whole stream, not a decode target. Bind the
                     // base encoding regardless of the order sources become ready.
@@ -1892,7 +1861,7 @@ impl TrackLifecycle {
                             ShardUpdateOp::InstallDirectRtp {
                                 shard,
                                 grant: grant.clone(),
-                                source: capability.clone(),
+                                source: source.capability.clone(),
                                 selected_encoding,
                             },
                         );
@@ -3076,15 +3045,11 @@ mod tests {
             let staged = lifecycle
                 .set_local_rtp_source_ready(
                     &meta,
-                    LocalRtpSource {
-                        encoding: RtpSourceEncoding {
-                            primary: 2_u32.into(),
-                            ..encoding
-                        },
-                        incarnation: high.source().incarnation(),
-                        emission,
-                        direct: Some(high.source()),
+                    RtpSourceEncoding {
+                        primary: 2_u32.into(),
+                        ..encoding
                     },
+                    high.source(),
                     &registry,
                     now,
                 )
@@ -3100,17 +3065,7 @@ mod tests {
         });
         let publisher = actor.publisher(emission, None, None).unwrap();
         let changes = lifecycle
-            .set_local_rtp_source_ready(
-                &meta,
-                LocalRtpSource {
-                    encoding,
-                    incarnation: publisher.source().incarnation(),
-                    emission,
-                    direct: Some(publisher.source()),
-                },
-                &registry,
-                now,
-            )
+            .set_local_rtp_source_ready(&meta, encoding, publisher.source(), &registry, now)
             .unwrap();
         let mut installs = changes
             .operations
@@ -3207,34 +3162,26 @@ mod tests {
         );
         assert!(anchor(&lifecycle).is_none());
         let meta = lifecycle.topology.track(identity).unwrap().meta().clone();
-        let incarnation = std::num::NonZeroU64::new(27).unwrap();
+        let (_fabric, actor, _driver) = crate::fabric::Control::fixture(meta.id);
         let encoding = RtpSourceEncoding {
             primary: 1_u32.into(),
             rid: None,
             payload_type: 96_u8.into(),
         };
-        let emission = |profile| crate::route::fabric::local::Emission::new(profile, &[]).unwrap();
+        let publisher = |profile| {
+            actor
+                .publisher(Emission::new(profile, &[]).unwrap(), None, None)
+                .unwrap()
+        };
+        let wrong = publisher(Profile::H264);
         assert!(
             lifecycle
-                .set_local_rtp_source(
-                    &meta,
-                    encoding,
-                    incarnation,
-                    emission(Profile::H264),
-                    &registry,
-                    now
-                )
+                .set_local_rtp_source_ready(&meta, encoding, wrong.source(), &registry, now)
                 .is_none()
         );
+        let audio = publisher(Profile::Opus);
         lifecycle
-            .set_local_rtp_source(
-                &meta,
-                encoding,
-                incarnation,
-                emission(Profile::Opus),
-                &registry,
-                now,
-            )
+            .set_local_rtp_source_ready(&meta, encoding, audio.source(), &registry, now)
             .unwrap();
         assert_eq!(
             anchor(&lifecycle),
@@ -3243,23 +3190,18 @@ mod tests {
                 crate::shard_update::PublisherAnchor {
                     publication: identity.publication_id,
                     connection,
-                    incarnation,
-                    emission: emission(Profile::Opus),
+                    incarnation: audio.source().incarnation(),
+                    emission: audio.emission(),
                 }
             ))
         );
         assert!(
             lifecycle
-                .set_local_rtp_source(
-                    &meta,
-                    encoding,
-                    incarnation,
-                    emission(Profile::Opus),
-                    &registry,
-                    now
-                )
+                .set_local_rtp_source_ready(&meta, encoding, audio.source(), &registry, now)
                 .is_none()
         );
+        drop(audio);
+        assert!(anchor(&lifecycle).is_none());
         lifecycle
             .unpublish(endpoint(1, 1), identity.publication_id, &registry, now)
             .unwrap();

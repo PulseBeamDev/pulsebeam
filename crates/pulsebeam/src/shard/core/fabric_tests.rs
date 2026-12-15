@@ -389,12 +389,10 @@ impl DirectRtpFixture {
                 ShardEvent::LocalFabricRtpSourceReady {
                     meta,
                     encoding,
-                    emission,
-                    direct,
-                    ..
+                    source,
                 } => {
                     assert_eq!(meta.id, publication);
-                    break (direct.unwrap(), emission, encoding);
+                    break (source.clone(), source.emission(), encoding);
                 }
                 _ => continue,
             }
@@ -753,10 +751,9 @@ impl FabricRtpFixture {
                 publication_id: publication
             }
         ));
-        let (handle, _) = origin
+        let (_, source) = origin
             .install_local_rtp_ingress(track, publisher, ingress)
             .unwrap();
-        let source = origin.runtime.direct_source(handle).unwrap();
         let mut driver =
             pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
         let observer = self.cross_shard.as_ref().map(|_| {

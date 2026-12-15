@@ -202,9 +202,7 @@ pub(crate) enum ShardEvent {
     LocalFabricRtpSourceReady {
         meta: crate::track::TrackMeta,
         encoding: crate::route::fabric::RtpSourceEncoding,
-        incarnation: std::num::NonZeroU64,
-        emission: crate::route::fabric::local::Emission,
-        direct: Option<crate::fabric::Source>,
+        source: crate::fabric::Source,
     },
     DirectRtpMatchSettled(crate::fabric::InstallReport),
     TransportAuthenticated {

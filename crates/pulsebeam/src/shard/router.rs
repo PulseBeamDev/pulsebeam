@@ -424,17 +424,6 @@ impl ShardRuntime {
             .map(crate::fabric::Publisher::source)
     }
 
-    pub(super) fn fabric_incarnation(&self, source: FabricSourceHandle) -> Option<NonZeroU64> {
-        let bound = self.fabric_sources.get(&source)?;
-        Some(match &bound.ingress {
-            FabricIngress::Publisher { .. } => bound
-                .direct_publisher
-                .as_ref()
-                .map_or(source.0, |publisher| publisher.source().incarnation()),
-            FabricIngress::Network { incarnation, .. } => *incarnation,
-        })
-    }
-
     pub(super) fn install_live_network_child(
         &mut self,
         child: LiveNetworkChild,
@@ -692,10 +681,6 @@ impl ShardRuntime {
             timing,
             ladder: None,
         })
-    }
-
-    pub(super) fn fabric_emission(&self, source: FabricSourceHandle) -> Option<Emission> {
-        Some(self.fabric_sources.get(&source)?.emission)
     }
 
     pub(super) fn fabric_source_for_track(&self, track: TrackHandle) -> Option<FabricSourceHandle> {
@@ -1001,7 +986,7 @@ mod tests {
             let source = runtime
                 .install_fabric_source(track, publisher, emission, false, Some(encoding))
                 .unwrap();
-            assert_eq!(runtime.fabric_emission(source), Some(emission));
+            assert_eq!(runtime.fabric_sources[&source].emission, emission);
             assert_eq!(runtime.fabric_source_for_track(track), Some(source));
             assert!(
                 runtime
@@ -1029,6 +1014,9 @@ mod tests {
         let publisher = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
         let publication = publication_id(crate::entity::TrackKind::Video, "video");
         let track = runtime.install_track(publication, None, Some(publisher), None);
+        let mut control = crate::fabric::Control::new();
+        let _spawned = control.capture_publication_actor();
+        runtime.fabric = Some(control);
         let dd = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
         let bare = Emission::new(Profile::H264, &[]).unwrap();
         let encoding = |ssrc: u32, rid| RtpSourceEncoding {
@@ -1037,7 +1025,10 @@ mod tests {
             payload_type: 96_u8.into(),
         };
         let install = |runtime: &mut ShardRuntime, emission, encoding: RtpSourceEncoding| {
-            runtime.install_fabric_source(track, publisher, emission, true, Some(encoding))
+            let handle =
+                runtime.install_fabric_source(track, publisher, emission, true, Some(encoding))?;
+            runtime.attach_direct_publisher(handle, None, None)?;
+            Some(handle)
         };
         let first = install(&mut runtime, dd, encoding(1, "q")).unwrap();
         assert!(install(&mut runtime, dd, encoding(1, "h")).is_none());
@@ -1051,18 +1042,22 @@ mod tests {
             runtime.fabric_dd_source(second),
             Some((track, encoding(2, "h")))
         );
-        let old = runtime.fabric_incarnation(second).unwrap();
+        let old = runtime.direct_source(second).unwrap();
         assert!(runtime.retire_fabric_source(second));
         let replacement = install(&mut runtime, dd, encoding(2, "h")).unwrap();
-        assert!(runtime.fabric_incarnation(second).is_none());
-        assert!(runtime.fabric_incarnation(replacement).unwrap() > old);
+        assert!(!old.is_live());
+        assert!(runtime.direct_source(second).is_none());
+        assert_ne!(
+            runtime.direct_source(replacement).unwrap().incarnation(),
+            old.incarnation()
+        );
         assert_eq!(
             runtime.fabric_dd_source(replacement),
             Some((track, encoding(2, "h")))
         );
         runtime.retire_track(publication);
         for source in [first, third, replacement] {
-            assert!(runtime.fabric_incarnation(source).is_none());
+            assert!(runtime.direct_source(source).is_none());
         }
     }
 

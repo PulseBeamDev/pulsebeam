@@ -11,7 +11,7 @@ use crate::{
     control::controller::{
         ownership::receipt::{Issuer, epoch::Trust, issue_accepted},
         peer_ownership::target_demand::Demand,
-        replacement_tests::{authorization_lease, regional_origin_publisher},
+        replacement_tests::{OriginFixture, authorization_lease, regional_origin_publisher},
     },
     link::wan_host::{SendFixture, WanTx},
 };
@@ -25,6 +25,7 @@ struct Fixture {
     leases: Leases,
     sends: BranchSends,
     _host: SendFixture,
+    _owner: OriginFixture,
     tx: WanTx,
     now: Instant,
     wall: SystemTime,
@@ -35,7 +36,7 @@ impl Fixture {
     fn new() -> Self {
         let now = Instant::now();
         let wall = UNIX_EPOCH + Duration::from_secs(100);
-        let (mut actor, room, publisher) = regional_origin_publisher(now, wall, 110);
+        let (mut actor, room, publisher, _owner) = regional_origin_publisher(now, wall, 110);
         let [local, direct, relay] = std::array::from_fn(|_| Issuer {
             node: NodeId::new(),
             incarnation: NonZeroU64::MIN,
@@ -171,6 +172,7 @@ impl Fixture {
             leases,
             sends,
             _host,
+            _owner,
             tx,
             now,
             wall,

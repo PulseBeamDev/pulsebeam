@@ -2296,19 +2296,13 @@ impl ControllerActor {
             ShardEvent::LocalFabricRtpSourceReady {
                 meta,
                 encoding,
-                incarnation,
-                emission,
-                direct,
+                source,
             } => {
                 if self.owns_local_publication(shard, &meta)
                     && let Some(outcome) = self.lifecycle.set_local_rtp_source_ready(
                         &meta,
-                        super::lifecycle::LocalRtpSource {
-                            encoding,
-                            incarnation,
-                            emission,
-                            direct,
-                        },
+                        encoding,
+                        source,
                         &self.core.registry,
                         pulsebeam_runtime::time::Instant::now(),
                     )
@@ -4502,6 +4496,12 @@ mod replacement_tests {
         actor_with_shards(1)
     }
 
+    pub(super) struct OriginFixture {
+        _actor: crate::fabric::PublicationActor,
+        _publisher: crate::fabric::Publisher,
+        _driver: crate::fabric::Driver,
+    }
+
     pub(super) fn regional_origin_publisher(
         now: pulsebeam_runtime::time::Instant,
         wall: SystemTime,
@@ -4510,6 +4510,7 @@ mod replacement_tests {
         ControllerActor,
         ProjectRoomKey,
         crate::shard_update::PublisherAnchor,
+        OriginFixture,
     ) {
         use crate::{
             entity::TrackKind,
@@ -4556,18 +4557,25 @@ mod replacement_tests {
             shard,
             ShardEvent::TrackPublished(crate::control::native::fixture::audio_track(meta.clone())),
         ));
+        let (_control, publication_actor, _driver) = crate::fabric::Control::fixture(publication);
+        let origin = publication_actor
+            .publisher(
+                Emission::new(pulsebeam_core::fabric::Profile::Opus, &[]).unwrap(),
+                None,
+                None,
+            )
+            .unwrap();
         assert!(
             actor
                 .lifecycle
-                .set_local_rtp_source(
+                .set_local_rtp_source_ready(
                     &meta,
                     RtpSourceEncoding {
                         primary: 73_u32.into(),
                         rid: None,
                         payload_type: 111_u8.into(),
                     },
-                    std::num::NonZeroU64::MIN,
-                    Emission::new(pulsebeam_core::fabric::Profile::Opus, &[]).unwrap(),
+                    origin.source(),
                     &actor.core.registry,
                     now,
                 )
@@ -4577,7 +4585,12 @@ mod replacement_tests {
             .lifecycle
             .network_publisher_anchor(scope, publication, &actor.core.registry)
             .unwrap();
-        (actor, scope, publisher)
+        let owner = OriginFixture {
+            _actor: publication_actor,
+            _publisher: origin,
+            _driver,
+        };
+        (actor, scope, publisher, owner)
     }
 
     fn actor_with_shards(shard_count: usize) -> ControllerActor {

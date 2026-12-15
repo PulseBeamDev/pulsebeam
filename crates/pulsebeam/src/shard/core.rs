@@ -751,9 +751,11 @@ impl ShardExecution {
         let source = self
             .runtime
             .fabric_source_for_track(self.runtime.track_handle(publisher.publication)?)?;
+        let installed = self.runtime.direct_source(source)?;
         if self.runtime.local_fabric_publication(source, participant) != Some(publisher.publication)
-            || self.runtime.fabric_incarnation(source) != Some(publisher.incarnation)
-            || self.runtime.fabric_emission(source) != Some(publisher.emission)
+            || installed.incarnation() != publisher.incarnation
+            || installed.emission() != publisher.emission
+            || !installed.is_live()
         {
             return None;
         }
@@ -950,33 +952,23 @@ impl ShardExecution {
                 let Some(encoding) = ingress.source_encoding() else {
                     break;
                 };
-                let Some((source, emission)) =
-                    self.install_local_rtp_ingress(track, handle, ingress)
+                let Some((handle, source)) = self.install_local_rtp_ingress(track, handle, ingress)
                 else {
                     break;
                 };
-                let Some(incarnation) = self.runtime.fabric_incarnation(source) else {
-                    if let Some(owner) = self.registry.resolve_mut(handle) {
-                        owner.detach_fabric_media_source(source);
-                    }
-                    self.runtime.retire_fabric_source(source);
-                    break;
-                };
-                installed.push((source, encoding, emission, incarnation));
+                installed.push((handle, encoding, source));
             }
             if installed.len() == expected {
-                for (source, encoding, emission, incarnation) in installed {
+                for (_, encoding, source) in installed {
                     self.pipeline
                         .push_shard_event(ShardEvent::LocalFabricRtpSourceReady {
                             meta: meta.clone(),
                             encoding,
-                            incarnation,
-                            emission,
-                            direct: self.runtime.direct_source(source),
+                            source,
                         });
                 }
             } else {
-                for (source, _, _, _) in installed {
+                for (source, _, _) in installed {
                     if let Some(owner) = self.registry.resolve_mut(handle) {
                         owner.detach_fabric_media_source(source);
                     }
@@ -986,16 +978,13 @@ impl ShardExecution {
         }
         if let Some((track, (meta, ingress))) = ingress
             && let Some(encoding) = ingress.source_encoding()
-            && let Some((source, emission)) = self.install_local_rtp_ingress(track, handle, ingress)
-            && let Some(incarnation) = self.runtime.fabric_incarnation(source)
+            && let Some((_, source)) = self.install_local_rtp_ingress(track, handle, ingress)
         {
             self.pipeline
                 .push_shard_event(ShardEvent::LocalFabricRtpSourceReady {
                     meta,
                     encoding,
-                    incarnation,
-                    emission,
-                    direct: self.runtime.direct_source(source),
+                    source,
                 });
         }
         true
@@ -1152,7 +1141,7 @@ impl ShardExecution {
         track: crate::keys::TrackHandle,
         publisher: ParticipantHandle,
         ingress: crate::rtp::fabric_ingress::RtpIngress,
-    ) -> Option<(FabricSourceHandle, Emission)> {
+    ) -> Option<(FabricSourceHandle, crate::fabric::Source)> {
         let emission = ingress.emission();
         let primary = ingress.primary_ssrc();
         let refresh = ingress.refreshable();
@@ -1191,14 +1180,14 @@ impl ShardExecution {
                 }
             }
         }
-        if self.runtime.direct_source(source).is_none() {
+        let Some(installed) = self.runtime.direct_source(source) else {
             if let Some(owner) = self.registry.resolve_mut(publisher) {
                 owner.detach_fabric_media_source(source);
             }
             self.runtime.retire_fabric_source(source);
             return None;
-        }
-        Some((source, emission))
+        };
+        Some((source, installed))
     }
 
     #[cfg(test)]
@@ -1325,9 +1314,7 @@ impl ShardExecution {
                     .defer_shard_event(ShardEvent::LocalFabricRtpSourceReady {
                         meta,
                         encoding,
-                        incarnation: source.incarnation(),
-                        emission: source.emission(),
-                        direct: Some(source),
+                        source,
                     });
             }
             self.registry.wake_rtc(publisher);
