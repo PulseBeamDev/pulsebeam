@@ -1,9 +1,63 @@
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
 
-use super::worker::ShardEvent;
+use super::worker::{SHARD_EVENT_BUDGET, ShardError, ShardEvent, ShardEventMessage};
 use crate::entity::{ConnectionId, ParticipantId};
+use crate::id::ShardId;
 use crate::participant::event::ParticipantSink;
 use crate::track::{Track, TrackMeta};
+
+type PendingEvent =
+    Pin<Box<dyn Future<Output = Result<(), pulsebeam_queue::SendError<ShardEventMessage>>> + Send>>;
+
+pub(super) struct EventPort {
+    origin: ShardId,
+    tx: pulsebeam_queue::Sender<ShardEventMessage>,
+    blocked: Option<PendingEvent>,
+}
+
+impl EventPort {
+    pub(super) fn new(origin: ShardId, tx: pulsebeam_queue::Sender<ShardEventMessage>) -> Self {
+        Self {
+            origin,
+            tx,
+            blocked: None,
+        }
+    }
+
+    pub(super) fn poll_flush(
+        &mut self,
+        cx: &mut Context<'_>,
+        events: &mut VecDeque<ShardEvent>,
+    ) -> Poll<Result<(), ShardError>> {
+        use pulsebeam_queue::TrySendError;
+        for _ in 0..SHARD_EVENT_BUDGET {
+            if let Some(send) = &mut self.blocked {
+                ready!(send.as_mut().poll(cx)).map_err(|_| ShardError::ManagerDisconnected)?;
+                self.blocked = None;
+                continue;
+            }
+            let Some(event) = events.pop_front() else {
+                return Poll::Ready(Ok(()));
+            };
+            match self.tx.try_send((self.origin, event)) {
+                Ok(()) => {}
+                Err(TrySendError::Full(event)) => {
+                    let tx = self.tx.clone();
+                    self.blocked = Some(Box::pin(async move { tx.send(event).await }));
+                }
+                Err(TrySendError::Closed(_)) => {
+                    return Poll::Ready(Err(ShardError::ManagerDisconnected));
+                }
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
 
 pub(crate) struct PipelineSinkRef<'a> {
     id: ParticipantId,
@@ -137,6 +191,15 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
 mod tests {
     use super::*;
 
+    #[derive(Default)]
+    struct Wakes(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for Wakes {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     #[test]
     fn exit_follows_subscription_with_the_exact_connection_incarnation() {
         let mut events = VecDeque::new();
@@ -156,12 +219,26 @@ mod tests {
             true,
         );
         sink.exit();
+        let (tx, mut rx) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
+        let origin = ShardId::new(2);
+        let mut port = EventPort::new(origin, tx);
+        let woke = std::sync::Arc::new(Wakes::default());
+        let waker = std::task::Waker::from(woke.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(port.poll_flush(&mut cx, &mut events).is_pending());
+        assert_eq!(woke.0.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(
-            matches!(events.pop_front(), Some(ShardEvent::OwnedSubscriptionSet { connection_id: actual, request }) if actual == connection_id && request.track == publication)
+            matches!(rx.try_recv(), Ok((shard, ShardEvent::OwnedSubscriptionSet { connection_id: actual, request })) if shard == origin && actual == connection_id && request.track == publication)
         );
+        assert!(woke.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        assert!(matches!(
+            port.poll_flush(&mut cx, &mut events),
+            Poll::Ready(Ok(()))
+        ));
         assert!(
-            matches!(events.pop_front(), Some(ShardEvent::ParticipantClosed { participant, connection_id: actual }) if participant == id && actual == connection_id)
+            matches!(rx.try_recv(), Ok((shard, ShardEvent::ParticipantClosed { participant, connection_id: actual })) if shard == origin && participant == id && actual == connection_id)
         );
+        assert!(rx.try_recv().is_err());
         assert!(events.is_empty());
     }
 }

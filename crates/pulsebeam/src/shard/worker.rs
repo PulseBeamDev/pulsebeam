@@ -304,7 +304,7 @@ pub(crate) struct ShardWorker {
     tcp_inbox: Option<crate::ice_tcp::Inbox>,
     loop_start: Instant,
     command_rx: mailbox::Receiver<ShardCommand>,
-    event_tx: mailbox::Sender<ShardEventMessage>,
+    events: super::events::EventPort,
     frame_rx: pulsebeam_link::LinkRx<ShardFrame>,
     frame_batch: Vec<pulsebeam_link::Received<ShardFrame>>,
     router: LinkTransport,
@@ -361,6 +361,9 @@ impl Service for ShardWorker {
         io: &mut ManagedIo,
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if let Poll::Ready(Err(error)) = self.events.poll_flush(cx, self.core.events()) {
+            return Poll::Ready(Err(std::io::Error::other(error)));
+        }
         let ready = {
             let wait = self.wait_for_inputs(io);
             pulsebeam_runtime::pin!(wait);
@@ -379,8 +382,7 @@ impl Service for ShardWorker {
         let recorder = self.recorder.clone();
         let result = metrics::with_local_recorder(&*recorder, || {
             self.observe_health(previous_busy);
-            self.tick(at, io.socket(), cx)?;
-            self.flush_shard_events()
+            self.tick(at, io.socket(), cx)
         });
         if let Err(error) = result {
             return Poll::Ready(Err(std::io::Error::other(error)));
@@ -440,7 +442,7 @@ impl ShardWorker {
             tcp_inbox,
             loop_start: Instant::now(),
             command_rx,
-            event_tx,
+            events: super::events::EventPort::new(shard_id, event_tx),
             frame_rx,
             frame_batch: Vec::with_capacity(SHARD_FRAME_BUDGET),
             router,
@@ -513,9 +515,6 @@ impl ShardWorker {
     }
 
     async fn wait_for_inputs(&mut self, io: &mut ManagedIo) -> Result<(), ShardError> {
-        if !self.core.events().is_empty() {
-            return Ok(());
-        }
         let deadline = self.next_wait_deadline();
         // Block until at least one source is ready.
         pulsebeam_runtime::select! {
@@ -651,33 +650,6 @@ impl ShardWorker {
         if !self.udp_send_batch.is_empty() {
             self.udp_send_batch.flush_checked(socket);
         }
-    }
-
-    /// Hand this tick's topology events to the controller without dropping
-    /// lifecycle state when the controller mailbox is temporarily full.
-    fn flush_shard_events(&mut self) -> Result<(), ShardError> {
-        for _ in 0..SHARD_EVENT_BUDGET {
-            let Some(event) = self.core.events().pop_front() else {
-                break;
-            };
-            match self.event_tx.try_send((self.router.shard_id, event)) {
-                Ok(()) => {}
-                Err(mailbox::TrySendError::Closed(_)) => {
-                    tracing::warn!("shard event channel is closed, exiting");
-                    return Err(ShardError::ManagerDisconnected);
-                }
-                Err(mailbox::TrySendError::Full(ev)) => {
-                    self.core.events().push_front(ev.1);
-                    break;
-                }
-            }
-        }
-
-        if !self.core.events().is_empty() {
-            self.tick_budget_hit("shard_events");
-        }
-
-        Ok(())
     }
 
     fn tick_budget_hit(&self, phase: &'static str) {
