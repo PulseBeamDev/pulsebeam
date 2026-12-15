@@ -6,13 +6,6 @@ use crate::media::{KeyframeRequest, Mid, Rid};
 use crate::participant::downstream::SlotConfig;
 use crate::participant::event::ParticipantSink;
 use crate::route::fabric::RtpSourceEncoding;
-use crate::rtp;
-#[cfg(test)]
-use crate::rtp::RtpPacket;
-#[cfg(test)]
-use crate::rtp::cache::TrackStreamCache;
-use crate::rtp::frame_selector::DecodeTargetSelection;
-use crate::rtp::switcher::{LayerStates, Switcher};
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use pulsebeam_runtime::time::Instant;
 use slotmap::{SecondaryMap, SlotMap};
@@ -22,11 +15,18 @@ use std::time::Duration;
 
 use crate::entity::PublicationKey;
 use crate::keys::{DownstreamSlotKey, TrackHandle};
-#[cfg(test)]
-use crate::log::plog_trace;
 use crate::log::{LogCtx, plog_debug, plog_info, plog_warn};
 use crate::participant::intent::VideoIntent as Intent;
 use crate::track::{LayerQuality, StreamId, Track, TrackLayer};
+
+type LayerStates = HashMap<StreamId, crate::rtp::monitor::StreamStats>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DecodeTargetSelection {
+    #[default]
+    Full,
+    Target(usize),
+}
 
 /// Video slots preallocated per participant.
 ///
@@ -84,7 +84,6 @@ impl std::fmt::Display for VideoOutput {
 }
 
 pub struct VideoAllocator {
-    routes: SecondaryMap<TrackHandle, DownstreamSlotKey>,
     slots: SlotMap<DownstreamSlotKey, Slot>,
     owned_slots: HashMap<VideoOutput, DownstreamSlotKey>,
 
@@ -92,7 +91,7 @@ pub struct VideoAllocator {
     ctx: LogCtx,
     tracks: SecondaryMap<TrackHandle, Track>,
     track_handles: HashMap<PublicationKey, TrackHandle>,
-    last_reconciled: HashSet<(TrackHandle, DownstreamSlotKey)>,
+    subscribed: HashSet<TrackHandle>,
     desired_ctrl: BitrateController,
     current_allocation: Bitrate,
     fairness: AllocationFairness,
@@ -151,9 +150,8 @@ impl VideoAllocator {
             tracks: SecondaryMap::new(),
             track_handles: HashMap::new(),
             slots: slotmap::SlotMap::with_capacity_and_key(VIDEO_MAX_SLOTS),
-            routes: SecondaryMap::new(),
             owned_slots: HashMap::new(),
-            last_reconciled: HashSet::new(),
+            subscribed: HashSet::new(),
             desired_ctrl,
             current_allocation: Bitrate::ZERO,
             fairness: AllocationFairness::default(),
@@ -194,13 +192,15 @@ impl VideoAllocator {
         let removed = self.tracks.remove(key);
         debug_assert!(removed.is_some(), "track index must resolve to catalog");
         plog_info!(self.ctx, %publication_id, "video track removed");
-        // Stop any slot currently targeting the removed track so reconcile_routes
-        // fires StreamUnsubscribed and cleans up the routing table.
         for slot in self.slots.values_mut() {
             if slot.assignment == Some(*publication_id) {
                 slot.assignment = None;
                 slot.stop();
-            } else if slot.matches_track_id(publication_id) {
+            } else if slot
+                .desired
+                .as_ref()
+                .is_some_and(|layer| layer.meta.id == *publication_id)
+            {
                 slot.stop();
             }
         }
@@ -322,7 +322,7 @@ impl VideoAllocator {
                     slot.pause_at(&layer);
                     slot.resume_gate = resume_gate;
                 } else {
-                    slot.switch_to(&layer, false);
+                    slot.select(&layer);
                 }
             } else if let Some(layer) = track_state.lowest_quality() {
                 slot.pause_at(layer);
@@ -424,13 +424,10 @@ impl VideoAllocator {
                     track,
                     #[cfg(any(test, feature = "sim"))]
                     current_quality: current.quality,
-                    current_stream: s
-                        .fabric_active
-                        .map(|active| active.stream)
-                        .or_else(|| s.switcher.active_stream()),
+                    current_stream: s.fabric_active.map(|active| active.stream),
                     current_decode_target: s
                         .fabric_active
-                        .map_or_else(|| s.switcher.decode_target(), |active| active.target),
+                        .map_or(DecodeTargetSelection::Full, |active| active.target),
                     forwarding: !s.paused,
                 })
             })
@@ -549,19 +546,11 @@ impl VideoAllocator {
                 changed |= slot.fabric_target != index;
                 slot.fabric_target = index;
             }
-            match decision {
-                AllocationDecision::Forward(layer, _) => {
-                    changed |= slot.switch_to(layer, false);
-                    changed |= slot.set_decode_target(DecodeTargetSelection::Full);
-                }
-                AllocationDecision::ForwardTarget(layer, target, _) => {
-                    changed |= slot.switch_to(layer, false);
-                    changed |= slot.set_decode_target(*target);
-                }
-                AllocationDecision::Pause(layer, _) => {
-                    changed |= slot.pause_at(layer);
-                }
-            }
+            changed |= match decision {
+                AllocationDecision::Forward(layer, _)
+                | AllocationDecision::ForwardTarget(layer, _, _) => slot.select(layer),
+                AllocationDecision::Pause(layer, _) => slot.pause_at(layer),
+            };
         }
 
         if changed {
@@ -596,37 +585,6 @@ impl VideoAllocator {
                 slot.pli_retry(now, &mut refresh);
             }
         }
-    }
-
-    #[inline]
-    #[cfg(test)]
-    pub fn on_rtp(
-        &mut self,
-        track_handle: TrackHandle,
-        arrival_ts: Instant,
-        cache: Option<&TrackStreamCache>,
-        writer: &mut Vec<RtpPacket>,
-    ) -> bool {
-        // Keep the latest snapshot for this encoding; the allocator reads these
-        // instead of a field on TrackLayer.
-        //
-        // Overwritten, not inserted once. These were handles into a live
-        // monitor, so caching the first one was enough — the values behind it
-        // kept moving. They are values now, so a first-write-wins cache would
-        // freeze the allocator on whatever it happened to see first.
-        let Some(&slot_key) = self.routes.get(track_handle) else {
-            return false;
-        };
-        let Some(track) = self.tracks.get(track_handle) else {
-            debug_assert!(false, "route key must resolve to an installed track");
-            return false;
-        };
-        let publication_id = track.id();
-        let Some(slot) = self.slots.get_mut(slot_key) else {
-            plog_warn!(self.ctx, ?track_handle, "no slot found for track");
-            return false;
-        };
-        slot.on_rtp(publication_id, arrival_ts, cache, writer)
     }
 
     pub(crate) fn selected_source(
@@ -712,11 +670,9 @@ impl VideoAllocator {
             stream: layer.stream_id(),
             target: DecodeTargetSelection::Target(usize::from(target)),
         };
-        if slot.fabric_active != Some(active) {
-            slot.fabric_active = Some(active);
-            slot.fabric_gate = FabricGate::Selected;
-            slot.pli_reset();
-        }
+        slot.fabric_active = Some(active);
+        slot.fabric_gate = FabricGate::Selected;
+        slot.pli_reset();
     }
 
     pub(crate) fn retire_fabric_selection(&mut self, mid: Mid) {
@@ -732,159 +688,25 @@ impl VideoAllocator {
         }
     }
 
-    pub(crate) fn reconcile_routes(&mut self, events: &mut impl ParticipantSink) {
-        let mut current = HashSet::new();
-        for (slot_key, slot) in &self.slots {
-            if slot.media_index.is_none() {
-                continue;
-            }
-            // Subscribe to every stream the switcher needs packets for — active,
-            // staging (awaiting its keyframe), and draining (completing its tail)
-            // — plus the assigned target so a just-assigned or paused-but-staged
-            // slot stays subscribed. All resolve to a track id via StreamId.0.
-            for stream in [
-                slot.switcher.active_stream(),
-                slot.switcher.staging_stream(),
-                slot.switcher.draining_stream(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let Some(&track_handle) = self.track_handles.get(&stream.0) else {
-                    continue;
-                };
-                current.insert((track_handle, slot_key));
-            }
-            if let Some(desired) = slot.desired.as_ref()
-                && let Some(&track_handle) = self.track_handles.get(&desired.meta.id)
-            {
-                current.insert((track_handle, slot_key));
-            }
-        }
-
-        let previous_tracks: HashSet<_> = self
-            .last_reconciled
-            .iter()
-            .map(|(track_handle, _)| *track_handle)
+    pub(crate) fn reconcile_subscriptions(&mut self, events: &mut impl ParticipantSink) {
+        // Keep paused SDP assignments subscribed. Native installs its own exact matches.
+        let current: HashSet<_> = self
+            .slots
+            .values()
+            .filter(|slot| slot.media_index.is_some())
+            .filter_map(|slot| self.track_handles.get(&slot.target()?.meta.id).copied())
             .collect();
-        let current_tracks: HashSet<_> = current
-            .iter()
-            .map(|(track_handle, _)| *track_handle)
-            .collect();
-        let old_routes = std::mem::take(&mut self.routes);
-        for (publication_id, slot_key) in old_routes {
-            if current.contains(&(publication_id, slot_key)) {
-                self.routes.insert(publication_id, slot_key);
-            }
-        }
-
-        for (track_handle, slot_key) in &current {
-            if self.routes.get(*track_handle) != Some(slot_key) {
-                self.routes.insert(*track_handle, *slot_key);
-            }
-        }
-
-        for track_handle in previous_tracks.difference(&current_tracks) {
-            if let Some(track) = self.tracks.get(*track_handle) {
+        for key in self.subscribed.difference(&current) {
+            if let Some(track) = self.tracks.get(*key) {
                 events.deactivate_track(track.meta().clone());
             }
         }
-        for track_handle in current_tracks.difference(&previous_tracks) {
-            if let Some(track) = self.tracks.get(*track_handle) {
+        for key in current.difference(&self.subscribed) {
+            if let Some(track) = self.tracks.get(*key) {
                 events.activate_track(track.meta().clone());
             }
         }
-
-        self.last_reconciled = current;
-
-        debug_assert!(
-            self.routes_consistent(),
-            "route table inconsistent after reconcile_routes"
-        );
-    }
-
-    fn routes_consistent(&self) -> bool {
-        self.routes.iter().all(|(track_handle, slot_key)| {
-            self.slots.get(*slot_key).is_some_and(|slot| {
-                self.tracks
-                    .get(track_handle)
-                    .is_some_and(|track| slot.matches_track_id(&track.id()))
-            })
-        })
-    }
-
-    #[cfg(test)]
-    fn has_route(&self, publication_id: &PublicationKey) -> bool {
-        self.track_handles
-            .get(publication_id)
-            .is_some_and(|key| self.routes.contains_key(*key))
-    }
-
-    #[cfg(test)]
-    fn set_route(&mut self, publication_id: PublicationKey, slot_key: DownstreamSlotKey) {
-        let key = *self.track_handles.get(&publication_id).unwrap();
-        self.routes.insert(key, slot_key);
-    }
-
-    #[cfg(test)]
-    fn route_slot(&self, publication_id: &PublicationKey) -> Option<DownstreamSlotKey> {
-        self.track_handles
-            .get(publication_id)
-            .and_then(|key| self.routes.get(*key).copied())
-    }
-
-    #[cfg(test)]
-    fn on_rtp_slot(
-        &mut self,
-        _slot: DownstreamSlotKey,
-        publication_id: PublicationKey,
-        pkt: &RtpPacket,
-        cache: Option<&TrackStreamCache>,
-        writer: &mut Vec<RtpPacket>,
-    ) -> bool {
-        let Some(&key) = self.track_handles.get(&publication_id) else {
-            return false;
-        };
-        self.on_rtp(key, pkt.arrival_ts, cache, writer)
-    }
-
-    /// Returns `true` if every track ID appears in at most one slot's
-    /// assigned target.  A track must never be assigned to two slots
-    /// simultaneously, because that would cause duplicate stream forwarding
-    /// and corrupt the routing table.
-    #[cfg(test)]
-    fn no_duplicate_slot_assignments(&self) -> bool {
-        let mut seen = HashSet::new();
-        for (slot_key, slot) in &self.slots {
-            if slot.media_index.is_some()
-                && let Some(layer) = slot.desired.as_ref()
-                && !seen.insert(layer.meta.id)
-            {
-                let mut first_slot = None;
-                for (candidate_key, candidate_slot) in &self.slots {
-                    if candidate_key != slot_key
-                        && candidate_slot
-                            .desired
-                            .as_ref()
-                            .is_some_and(|target| target.meta.id == layer.meta.id)
-                    {
-                        first_slot = Some(candidate_key);
-                        break;
-                    }
-                }
-                if first_slot.is_some() {
-                    crate::log::plog_error!(
-                        self.ctx,
-                        publication_id = %layer.meta.id,
-                        first_slot = ?first_slot,
-                        second_slot = ?slot_key,
-                        "duplicate track assigned to multiple slots"
-                    );
-                    return false;
-                }
-            }
-        }
-        true
+        self.subscribed = current;
     }
 
     #[cfg(test)]
@@ -935,15 +757,6 @@ fn track_states(track: &Track, now: Instant) -> LayerStates {
         .collect()
 }
 
-#[derive(PartialEq)]
-#[cfg(test)]
-enum SlotState {
-    Idle,
-    Starting,
-    Stable,
-    Switching,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 struct ResumeGate {
     required: bool,
@@ -978,14 +791,11 @@ enum FabricGate {
 struct Slot {
     ctx: LogCtx,
 
-    /// The layer this slot is assigned to serve — the most recent BWE choice.
-    /// This is policy: it carries the quality/height the allocator reasons about.
-    /// Actual forwarding comes from the legacy switcher or an admitted Fabric branch.
+    /// Allocation intent. Only admission can change the active selection.
     desired: Option<TrackLayer>,
     /// Logical receiver assignment, independent of whether forwarding has a layer.
     assignment: Option<PublicationKey>,
 
-    switcher: Switcher,
     fabric_active: Option<FabricSelection>,
     fabric_target: u8,
     fabric_gate: FabricGate,
@@ -1002,7 +812,6 @@ struct Slot {
     paused: bool,
     resume_gate: ResumeGate,
 
-    recovery_requested_at: Option<Instant>,
     keyframe_retries: u32,
     keyframe_last_at: Option<Instant>,
     keyframe_interval: Duration,
@@ -1028,7 +837,6 @@ impl Slot {
             desired: None,
             assignment: None,
 
-            switcher: Switcher::new(rtp::VIDEO_FREQUENCY),
             fabric_active: None,
             fabric_target: 0,
             fabric_gate: FabricGate::Selected,
@@ -1042,7 +850,6 @@ impl Slot {
             paused: true,
             resume_gate: ResumeGate::default(),
 
-            recovery_requested_at: None,
             keyframe_retries: 0,
             keyframe_last_at: None,
             keyframe_interval: KEYFRAME_FIRST_RETRY,
@@ -1053,31 +860,17 @@ impl Slot {
         self.desired.as_ref()
     }
 
-    #[cfg(test)]
-    fn state(&self) -> SlotState {
-        match (
-            self.switcher.active_stream().is_some(),
-            self.switcher.staging_stream().is_some(),
-        ) {
-            (false, false) => SlotState::Idle,
-            (false, true) => SlotState::Starting,
-            (true, false) => SlotState::Stable,
-            (true, true) => SlotState::Switching,
-        }
-    }
-
     fn pli_reset(&mut self) {
-        self.recovery_requested_at = None;
         self.keyframe_retries = 0;
         self.keyframe_last_at = None;
         self.keyframe_interval = KEYFRAME_FIRST_RETRY;
     }
 
     fn request_keyframe(&mut self, now: Instant) {
-        if !self.switcher.awaiting_switch() && self.recovery_requested_at.is_none() {
-            self.pli_reset();
-            self.recovery_requested_at = Some(now);
-        }
+        // The receiver lost the admitted entry. A repeat defers the retry
+        // without restarting backoff; only fresh admission settles recovery.
+        self.fabric_active = None;
+        self.fabric_gate = FabricGate::Selected;
         self.keyframe_last_at = Some(now);
     }
 
@@ -1085,19 +878,13 @@ impl Slot {
         if self.paused {
             return;
         }
-        if !self.switcher.awaiting_switch() && self.recovery_requested_at.is_none() {
-            return;
-        }
         let Some(staging) = self.desired.as_ref() else {
             return;
         };
-        if self.recovery_requested_at.is_none()
-            && self.fabric_active.is_some_and(|active| {
-                active.stream == staging.stream_id()
-                    && active.target
-                        == DecodeTargetSelection::Target(usize::from(self.fabric_target))
-            })
-        {
+        if self.fabric_active.is_some_and(|active| {
+            active.stream == staging.stream_id()
+                && active.target == DecodeTargetSelection::Target(usize::from(self.fabric_target))
+        }) {
             return;
         }
         let last_at = self.keyframe_last_at;
@@ -1137,65 +924,22 @@ impl Slot {
         }
     }
 
-    fn switch_to(&mut self, new_layer: &TrackLayer, force: bool) -> bool {
+    fn select(&mut self, layer: &TrackLayer) -> bool {
         self.resume_gate = ResumeGate::default();
-        let mut changed = false;
-        let is_track_change = self
-            .desired
-            .as_ref()
-            .map(|l| l.meta.id)
-            .is_none_or(|id| id != new_layer.meta.id);
-
-        // A forced track change hard-resets the switcher so no stale stream state
-        // from the previous track leaks across.
-        if is_track_change {
-            changed |= self.fabric_active.take().is_some();
-            self.fabric_gate = FabricGate::Selected;
-        }
-        if force && is_track_change && self.switcher.active_stream().is_some() {
-            self.switcher.stop();
-            changed = true;
-        }
-
-        if self.desired.as_ref() != Some(new_layer) {
-            self.desired = Some(new_layer.clone());
-            changed = true;
-        }
-
-        // Drive the switcher toward the new target. It is the authority on the
-        // active/staging/draining streams; observe whether that changed.
-        let before = (
-            self.switcher.active_stream(),
-            self.switcher.staging_stream(),
-        );
-        self.switcher.switch_to(new_layer.stream_id());
-        let after = (
-            self.switcher.active_stream(),
-            self.switcher.staging_stream(),
-        );
-        if before != after {
-            self.pli_reset();
-            changed = true;
-            plog_debug!(self.ctx, media_index=?self.media_index, new_target=?new_layer.stream_id(), "slot switching target");
-        }
-
-        if self.paused {
-            self.paused = false;
-            changed = true;
-            plog_debug!(self.ctx, media_index=?self.media_index, new_target=?new_layer.stream_id(), "slot resumed from paused state");
-        }
-
-        changed
-    }
-
-    /// Set the decode target the switcher forwards the active encoding at — `Full`
-    /// for every frame, or a lowered target that sheds temporal/spatial layers.
-    /// Returns whether it changed.
-    fn set_decode_target(&mut self, target: DecodeTargetSelection) -> bool {
-        if self.switcher.decode_target() == target {
+        if self.desired.as_ref() == Some(layer) && !self.paused {
             return false;
         }
-        self.switcher.set_decode_target(target);
+        if self
+            .desired
+            .as_ref()
+            .is_none_or(|old| old.meta.id != layer.meta.id)
+        {
+            self.fabric_active = None;
+            self.fabric_gate = FabricGate::Selected;
+        }
+        self.desired = Some(layer.clone());
+        self.paused = false;
+        self.pli_reset();
         true
     }
 
@@ -1206,7 +950,6 @@ impl Slot {
         self.fabric_gate = FabricGate::Selected;
         self.paused = true;
         self.resume_gate = ResumeGate::default();
-        self.switcher.stop();
         self.pli_reset();
     }
 
@@ -1216,18 +959,6 @@ impl Slot {
         if self.desired.as_ref() != Some(layer) {
             self.desired = Some(layer.clone());
             changed = true;
-        }
-
-        // Stop forwarding but stay staged on the layer, so the route stays
-        // subscribed for a quick resume. `paused` gates `feed`, and `pli_retry`
-        // already skips paused slots, so no keyframes are requested meanwhile.
-        if self.switcher.active_stream().is_some()
-            || self.switcher.staging_stream() != Some(layer.stream_id())
-        {
-            self.switcher.stop();
-            self.switcher.switch_to(layer.stream_id());
-            changed = true;
-            plog_debug!(self.ctx, media_index=?self.media_index, target=?layer.stream_id(), "slot pause_at set staging target");
         }
 
         if !self.paused {
@@ -1241,110 +972,6 @@ impl Slot {
         }
 
         changed
-    }
-
-    #[cfg(test)]
-    fn on_rtp(
-        &mut self,
-        publication_id: PublicationKey,
-        arrival_ts: Instant,
-        cache: Option<&TrackStreamCache>,
-        writer: &mut Vec<RtpPacket>,
-    ) -> bool {
-        if self.paused {
-            plog_trace!(self.ctx, media_index=?self.media_index, track=?publication_id, "slot paused, dropping incoming packet");
-            return false;
-        }
-        let Some(cache) = cache else {
-            return false;
-        };
-        // The switcher owns the entire switching state machine; hand it the
-        // whole track cache and let it emit whatever the subscriber should see. A
-        // change in the active stream means a switch was promoted this tick.
-        if let Some(requested_at) = self.recovery_requested_at
-            && let Some(desired) = self
-                .desired
-                .as_ref()
-                .filter(|layer| layer.meta.id == publication_id)
-            && let Some(encoding) = cache.encoding(desired.encoding)
-            && let Some(replay) = encoding.replay()
-            && replay
-                .iter()
-                .any(|packet| packet.is_keyframe && packet.arrival_ts > requested_at)
-        {
-            self.pli_reset();
-        }
-        let start = writer.len();
-        let before = self.switcher.active_stream();
-        let ceiling = self.height_ceiling;
-        let mut blocked = false;
-        self.switcher
-            .feed(publication_id, cache, arrival_ts, &mut |out| {
-                if blocked
-                    || ceiling.is_some_and(|height| {
-                        out.reported_height == 0 || out.reported_height > height
-                    })
-                {
-                    blocked = true;
-                    return;
-                }
-                writer.push(out);
-            });
-        if blocked {
-            writer.truncate(start);
-            if let Some(layer) = self.desired.clone() {
-                return self.pause_at(&layer);
-            }
-            self.stop();
-            return true;
-        }
-        self.switcher.active_stream() != before
-    }
-
-    fn matches_track_id(&self, publication_id: &PublicationKey) -> bool {
-        self.switcher
-            .active_stream()
-            .is_some_and(|s| s.0 == *publication_id)
-            || self
-                .switcher
-                .staging_stream()
-                .is_some_and(|s| s.0 == *publication_id)
-            || self
-                .switcher
-                .draining_stream()
-                .is_some_and(|s| s.0 == *publication_id)
-            || self
-                .desired
-                .as_ref()
-                .is_some_and(|l| l.meta.id == *publication_id)
-    }
-}
-
-#[cfg(test)]
-impl Slot {
-    /// The stream the switcher is actively forwarding.
-    fn test_active(&self) -> Option<crate::track::StreamId> {
-        self.switcher.active_stream()
-    }
-
-    /// The stream the switcher is awaiting a keyframe on before switching.
-    fn test_staging(&self) -> Option<crate::track::StreamId> {
-        self.switcher.staging_stream()
-    }
-
-    /// Force the slot's assigned layer and the switcher's stream roles, for
-    /// tests that need to construct a state without feeding real packets.
-    fn set_roles_for_test(&mut self, active: Option<&TrackLayer>, staging: Option<&TrackLayer>) {
-        self.desired = staging.or(active).cloned();
-        self.switcher.test_set_roles(
-            active.map(crate::track::TrackLayer::stream_id),
-            staging.map(crate::track::TrackLayer::stream_id),
-        );
-    }
-
-    /// Simulate the burst landing: the staged stream becomes active.
-    fn test_promote(&mut self) {
-        self.switcher.test_promote();
     }
 }
 
@@ -2430,7 +2057,6 @@ mod assignment_tests {
     use super::*;
     use crate::entity::{ConnectionId, PublicationKey, TrackKind};
     use crate::participant::event::test_utils::MockParticipantSink;
-    use crate::rtp::RtpPacket;
     use crate::track::LayerQuality;
 
     use crate::bitrate::Bitrate;
@@ -3106,7 +2732,7 @@ mod assignment_tests {
             allocator
                 .slots
                 .values()
-                .all(|s| matches!(s.state(), SlotState::Idle))
+                .all(|s| s.target().is_none() && s.fabric_active.is_none())
         );
     }
 
@@ -3150,8 +2776,7 @@ mod assignment_tests {
             .expect("video track has a layer")
             .clone();
         let slot = allocator.slots.values_mut().next().unwrap();
-        slot.set_roles_for_test(None, Some(&low));
-        slot.paused = false;
+        slot.select(&low);
         let request = KeyframeRequest {
             mid: Mid::from("s0"),
             rid: slot.rid,
@@ -3160,7 +2785,9 @@ mod assignment_tests {
 
         let now = Instant::now();
         let mut queue = MockParticipantSink::new();
-        allocator.reconcile_routes(&mut queue);
+        allocator.reconcile_subscriptions(&mut queue);
+        allocator.reconcile_subscriptions(&mut queue);
+        assert_eq!(queue.activate_track_calls.len(), 1);
         allocator.refresh_video(now, None, |_, _| false);
         let mut requests = Vec::new();
         for request in [None, None, Some(request)] {
@@ -3171,146 +2798,60 @@ mod assignment_tests {
             });
         }
         assert_eq!(requests, [low.stream_id(); 2]);
-    }
-
-    #[test]
-    fn staging_preserves_old_route_until_switch_complete() {
-        let pid = crate::entity::fixture_participant_id();
-        let mut allocator = setup_allocator();
-
-        let mid = Mid::from("v0");
-        let track_layers = vec![
-            SimulcastLayer::new("q"),
-            SimulcastLayer::new("h"),
-            SimulcastLayer::new("f"),
-        ];
-        let (tx, track, states) = video_track_with_states(pid, mid, track_layers);
-        let publication_id = tx.meta.id;
-        allocator.seed_layer_states(&states);
-        allocator.add_track(Track::video(tx.meta, track.layers().to_vec()));
-        add_slots(&mut allocator, 1);
-
-        let track = allocator.track(&publication_id).unwrap();
-        let low = track
-            .lowest_quality()
-            .expect("video track has a layer")
-            .clone();
-        let high = track.by_quality(LayerQuality::High).unwrap().clone();
-
-        let slot = allocator.slots.values_mut().next().unwrap();
-        slot.set_roles_for_test(Some(&low), Some(&high));
-        slot.paused = false;
-
-        let mut queue = MockParticipantSink::new();
-        allocator.reconcile_routes(&mut queue);
-
-        assert!(allocator.has_route(&low.meta.id));
-        assert!(allocator.has_route(&high.meta.id));
-        assert_eq!(
-            queue.activate_track_calls.len(),
-            1,
-            "routes are tracked per track, so staging and active layers share one subscription"
-        );
-        assert_eq!(
-            queue.deactivate_track_calls.len(),
-            0,
-            "routes are tracked per track, so staging and active layers share one subscription"
-        );
-    }
-
-    #[test]
-    fn route_removed_only_when_slot_has_no_active_or_staging_target() {
-        let mut allocator = setup_allocator();
-        let tracks = add_tracks(&mut allocator, 1);
-        add_slots(&mut allocator, 1);
-
-        let track = allocator.track(&tracks.ids[0]).unwrap();
-        let old_stream_id = track
-            .lowest_quality()
-            .expect("video track has a layer")
-            .stream_id();
-        let slot_key = allocator.slots.keys().next().unwrap();
-        allocator.set_route(old_stream_id.0, slot_key);
-        let old_key = *allocator.track_handles.get(&old_stream_id.0).unwrap();
-        allocator.last_reconciled.insert((old_key, slot_key));
-
-        let slot = allocator.slots.values_mut().next().unwrap();
-        slot.set_roles_for_test(None, None);
-        slot.paused = false;
-
-        let mut queue = MockParticipantSink::new();
-        allocator.reconcile_routes(&mut queue);
-
-        assert!(allocator.routes.is_empty());
+        let output = VideoOutput::Rtp(Mid::from("s0"));
+        allocator.note_source_admission(output, low.meta.id, None, 0);
+        let stable = now + KEYFRAME_KEEPALIVE_INTERVAL;
+        allocator.refresh_video(stable, None, |_, _| panic!("entry already admitted"));
+        allocator.refresh_video(stable, Some(request), |_, stream| stream == low.stream_id());
+        let retry = stable + KEYFRAME_FIRST_RETRY;
+        allocator.refresh_video(retry, None, |_, stream| {
+            requests.push(stream);
+            true
+        });
+        assert_eq!(requests, [low.stream_id(); 3]);
+        allocator.note_source_admission(output, low.meta.id, None, 0);
+        allocator.refresh_video(retry + KEYFRAME_KEEPALIVE_INTERVAL, None, |_, _| {
+            panic!("recovery already settled")
+        });
+        allocator.configure(&HashMap::new());
+        allocator.reconcile_subscriptions(&mut queue);
         assert_eq!(queue.deactivate_track_calls.len(), 1);
     }
 
     #[test]
-    fn reconcile_routes_corrects_invalid_route_slot_mapping() {
+    fn force_switch_to_different_track_clears_active_immediately() {
         let mut allocator = setup_allocator();
-        let tracks = add_tracks(&mut allocator, 1);
-        add_slots(&mut allocator, 2);
-
-        let track = allocator.track(&tracks.ids[0]).unwrap();
-        let low = track
-            .lowest_quality()
-            .expect("video track has a layer")
-            .clone();
-        let slot_keys: Vec<_> = allocator.slots.keys().collect();
-        let correct_slot_key = slot_keys[0];
-        let stale_slot_key = slot_keys[1];
-
-        let slot = allocator.slots.get_mut(correct_slot_key).unwrap();
-        slot.set_roles_for_test(Some(&low), None);
-        slot.paused = false;
-
-        allocator.set_route(low.meta.id, stale_slot_key);
-
-        let mut queue = MockParticipantSink::new();
-        allocator.reconcile_routes(&mut queue);
-
-        assert_eq!(allocator.route_slot(&low.meta.id), Some(correct_slot_key));
-        assert_eq!(queue.activate_track_calls.len(), 1);
-    }
-
-    #[test]
-    fn does_not_promote_staging_before_staging_packets() {
-        let pid = crate::entity::fixture_participant_id();
-        let mut allocator = setup_allocator();
-
-        let mid = Mid::from("v0");
-        let (tx, track, states) = video_track_with_states(
-            pid,
-            mid,
-            vec![SimulcastLayer::new("h"), SimulcastLayer::new("f")],
-        );
-        allocator.seed_layer_states(&states);
-        allocator.add_track(Track::video(tx.meta.clone(), track.layers().to_vec()));
+        let tracks = add_tracks(&mut allocator, 2);
         add_slots(&mut allocator, 1);
-
-        let track = allocator.track(&tx.meta.id).unwrap();
-        let high = track.by_quality(LayerQuality::High).unwrap().clone();
-        let medium = track.by_quality(LayerQuality::Medium).unwrap().clone();
-
-        let slot_key = allocator.slots.keys().next().unwrap();
-        let slot = allocator.slots.get_mut(slot_key).unwrap();
-        slot.set_roles_for_test(Some(&high), Some(&medium));
-        slot.paused = false;
-
-        let pkt = RtpPacket {
-            seq_no: 1.into(),
-            ..Default::default()
-        };
-
-        let mut writer = Vec::new();
-        slot.on_rtp(high.meta.id, pkt.arrival_ts, None, &mut writer);
-
-        assert_eq!(
-            slot.test_active(),
-            Some(high.stream_id()),
-            "no keyframe on the staged layer yet, so the active layer stays"
+        let mid = Mid::from("s0");
+        let output = VideoOutput::Rtp(mid);
+        let old = tracks.ids[0];
+        let new = tracks.ids[1];
+        allocator.bind_sdp_slot(mid, old);
+        allocator.note_source_admission(output, old, None, 0);
+        assert!(
+            allocator
+                .slots
+                .values()
+                .next()
+                .unwrap()
+                .fabric_active
+                .is_some()
         );
-        assert_eq!(slot.test_staging(), Some(medium.stream_id()));
+
+        allocator.bind_sdp_slot(mid, new);
+        allocator.note_source_admission(output, old, None, 0);
+        assert!(
+            allocator
+                .slots
+                .values()
+                .next()
+                .unwrap()
+                .fabric_active
+                .is_none()
+        );
+        assert!(!allocator.allows_source_encoding(output, (old, None, 0), true, true));
+        assert!(allocator.allows_source_encoding(output, (new, None, 0), true, false));
     }
 
     #[test]
@@ -3359,610 +2900,12 @@ mod assignment_tests {
         assert!(desired.as_f64() > 0.0);
         assert!(allocator.current_allocation().as_f64() > 0.0);
         assert!(allocator.current_allocation() <= desired);
-    }
-
-    /// A slot must forward only the track it is serving.
-    ///
-    /// `on_rtp_slot` used to take the track identity from the slot's *target*
-    /// rather than from the packet, so a packet still arriving for an outgoing
-    /// track was announced under the incoming one. The switcher's per-track gate
-    /// then admitted it and walked the wrong cache on the active stream's
-    /// timeline, splicing two sources into one egress sequence: the subscriber
-    /// saw a frame cut short and the next source's frame continue its numbering,
-    /// with nothing to tell it the first was incomplete.
-    #[test]
-    fn a_slot_ignores_a_packet_belonging_to_another_track() {
-        let mut allocator = setup_allocator();
-        let tracks = add_tracks(&mut allocator, 2);
-        add_slots(&mut allocator, 1);
-        allocator.bind_sdp_slot(Mid::from("s0"), tracks.ids[0]);
-
-        let served = allocator
-            .slots
-            .iter()
-            .find_map(|(key, slot)| slot.target().map(|layer| (key, layer.meta.id)));
-        let Some((slot_key, served_track)) = served else {
-            panic!("the explicit binding must give the slot a track to serve");
-        };
-        let Some(&foreign) = tracks.ids.iter().find(|id| **id != served_track) else {
-            panic!("two tracks were added");
-        };
-
-        let mut cache = TrackStreamCache::new();
-        let mut writer = Vec::new();
-        let mut builder = crate::rtp::test_utils::H264StreamBuilder::new(
-            1,
-            1000,
-            90_000,
-            pulsebeam_runtime::time::Instant::now(),
-        );
-        for pkt in builder.keyframe(4) {
-            cache.push(pkt.clone());
-            allocator.on_rtp_slot(slot_key, foreign, &pkt, Some(&cache), &mut writer);
-        }
-
-        assert!(writer.is_empty());
-    }
-
-    #[test]
-    fn switch_to_same_active_layer_is_idempotent() {
-        let mut allocator = setup_allocator();
-        let tracks = add_tracks(&mut allocator, 1);
-        add_slots(&mut allocator, 1);
-
-        let publication_id = tracks.ids[0];
-        let layer = allocator
-            .track(&publication_id)
-            .unwrap()
-            .lowest_quality()
-            .expect("video track has a layer")
-            .clone();
-
-        let slot = allocator.slots.values_mut().next().unwrap();
-        slot.set_roles_for_test(Some(&layer), None);
-        slot.paused = false;
-
-        assert!(
-            !slot.switch_to(&layer, false),
-            "re-applying the same active layer should not mark a change"
-        );
-    }
-
-    #[test]
-    fn switch_to_accepts_ongoing_upgrade() {
-        let pid = crate::entity::fixture_participant_id();
-        let mut allocator = setup_allocator();
-
-        let mid = Mid::from("v0");
-        let (_, track, mut states) = video_track_with_states(
-            pid,
-            mid,
-            vec![
-                SimulcastLayer::new("q"),
-                SimulcastLayer::new("h"),
-                SimulcastLayer::new("f"),
-            ],
-        );
-        for layer in track.layers() {
-            state_of_mut(&mut states, layer).set_inactive(false);
-        }
-
-        allocator.add_slot(SlotConfig::default());
-        let slot = allocator.slots.values_mut().next().unwrap();
-        let staging = track.by_quality(LayerQuality::Medium).unwrap().clone();
-        let new_stage = track.by_quality(LayerQuality::High).unwrap().clone();
-
-        slot.set_roles_for_test(None, Some(&staging));
-        slot.paused = false;
-
-        assert!(slot.switch_to(&new_stage, false));
-        assert_eq!(slot.test_staging(), Some(new_stage.stream_id()));
-    }
-
-    #[test]
-    fn switch_to_cancels_transition_when_target_reverts_to_active() {
-        let pid = crate::entity::fixture_participant_id();
-        let mut allocator = setup_allocator();
-
-        let mid = Mid::from("v0");
-        let (_, track, mut states) = video_track_with_states(
-            pid,
-            mid,
-            vec![
-                SimulcastLayer::new("q"),
-                SimulcastLayer::new("h"),
-                SimulcastLayer::new("f"),
-            ],
-        );
-        for layer in track.layers() {
-            state_of_mut(&mut states, layer).set_inactive(false);
-        }
-
-        allocator.add_slot(SlotConfig::default());
-        let slot = allocator.slots.values_mut().next().unwrap();
-        let active = track.by_quality(LayerQuality::Low).unwrap().clone();
-        let staging = track.by_quality(LayerQuality::High).unwrap().clone();
-
-        slot.set_roles_for_test(Some(&active), Some(&staging));
-        slot.paused = false;
-
-        assert!(slot.switch_to(&active, false));
-        assert!(slot.test_staging().is_none());
-        assert_eq!(slot.test_active(), Some(active.stream_id()));
-    }
-
-    #[test]
-    fn switch_to_allows_downgrade_during_transition() {
-        let pid = crate::entity::fixture_participant_id();
-        let mut allocator = setup_allocator();
-
-        let mid = Mid::from("v0");
-        let (_, track, mut states) = video_track_with_states(
-            pid,
-            mid,
-            vec![
-                SimulcastLayer::new("q"),
-                SimulcastLayer::new("h"),
-                SimulcastLayer::new("f"),
-            ],
-        );
-        for layer in track.layers() {
-            state_of_mut(&mut states, layer).set_inactive(false);
-        }
-
-        allocator.add_slot(SlotConfig::default());
-        let slot = allocator.slots.values_mut().next().unwrap();
-        let staging = track.by_quality(LayerQuality::High).unwrap().clone();
-        let new_stage = track.by_quality(LayerQuality::Low).unwrap().clone();
-
-        slot.set_roles_for_test(None, Some(&staging));
-        slot.paused = false;
-
-        assert!(slot.switch_to(&new_stage, false));
-        assert_eq!(slot.test_staging(), Some(new_stage.stream_id()));
-    }
-
-    #[test]
-    fn force_switch_to_different_track_clears_active_immediately() {
-        let mut allocator = setup_allocator();
-        let tracks = add_tracks(&mut allocator, 2);
-        add_slots(&mut allocator, 1);
-
-        let t0 = allocator.track(&tracks.ids[0]).unwrap();
-        let t1 = allocator.track(&tracks.ids[1]).unwrap();
-        let active = t0
-            .lowest_quality()
-            .expect("video track has a layer")
-            .clone();
-        let new_target = t1
-            .lowest_quality()
-            .expect("video track has a layer")
-            .clone();
-
-        let slot = allocator.slots.values_mut().next().unwrap();
-        slot.set_roles_for_test(Some(&active), None);
-        slot.paused = false;
-
-        assert!(slot.switch_to(&new_target, true));
-        assert!(
-            slot.test_active().is_none(),
-            "force switch must clear active stream"
-        );
         assert_eq!(
-            slot.test_staging().map(|s| s.0),
-            Some(new_target.meta.id),
-            "new track must become staging target"
+            allocator.selected_source(mid.into(), track.id()).unwrap().0,
+            track.layers()[0].encoding
         );
-    }
-
-    #[test]
-    fn same_slot_switching_same_track_is_not_duplicate_assignment() {
-        let mut allocator = setup_allocator();
-        let pid = crate::entity::fixture_participant_id();
-        let (tx, track, states) = video_track_with_states(
-            pid,
-            Mid::from("t"),
-            vec![
-                SimulcastLayer::new("q"),
-                SimulcastLayer::new("h"),
-                SimulcastLayer::new("f"),
-            ],
-        );
-
-        allocator.seed_layer_states(&states);
-
-        allocator.add_track(Track::video(tx.meta, track.layers().to_vec()));
-        add_slots(&mut allocator, 1);
-
-        allocator.bind_sdp_slot(Mid::from("s0"), track.id());
-        let upgraded_layer = track
-            .by_quality(LayerQuality::Medium)
-            .expect("track should have an upgrade layer")
-            .clone();
-
-        {
-            let slot = allocator.slots.values_mut().next().unwrap();
-            slot.test_promote();
-            slot.paused = false;
-            // Force a quality transition for the same track, leaving active + staging in one slot.
-            slot.switch_to(&upgraded_layer, false);
-            assert!(slot.test_active().is_some());
-            assert!(slot.test_staging().is_some());
-            assert_eq!(
-                slot.test_active().unwrap().0,
-                slot.test_staging().unwrap().0
-            );
-        }
-
-        assert!(allocator.no_duplicate_slot_assignments());
-        assert_eq!(allocator.slots.len(), 1);
-    }
-}
-
-#[cfg(test)]
-mod slot_switch_tests {
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
-    use super::alloc_test_support::*;
-    use super::*;
-    use crate::entity::ConnectionId;
-    use crate::log::LogCtx;
-    use crate::rtp::conformance::assert_decodable;
-    use crate::rtp::test_utils::{H264StreamBuilder, ParameterSetStyle};
-
-    use crate::track::SourceEncoding;
-
-    use crate::media::SimulcastLayer;
-
-    fn test_ctx() -> LogCtx {
-        LogCtx {
-            connection_id: ConnectionId::new(),
-        }
-    }
-
-    struct Fixture {
-        slot: Slot,
-        high: TrackLayer,
-        low: TrackLayer,
-        caches: HashMap<PublicationKey, TrackStreamCache>,
-        emitted: Vec<RtpPacket>,
-    }
-
-    impl Fixture {
-        fn new() -> Self {
-            let pid = crate::entity::fixture_participant_id();
-            let (_, track, _states) = video_track_with_states(
-                pid,
-                Mid::from("v0"),
-                vec![
-                    SimulcastLayer::new("q"),
-                    SimulcastLayer::new("h"),
-                    SimulcastLayer::new("f"),
-                ],
-            );
-            let high = track.by_quality(LayerQuality::High).unwrap().clone();
-            let low = track.by_quality(LayerQuality::Low).unwrap().clone();
-
-            let mut slot = Slot::new(test_ctx(), SlotConfig::default());
-            slot.paused = false;
-
-            Self {
-                slot,
-                high,
-                low,
-                caches: HashMap::new(),
-                emitted: Vec::new(),
-            }
-        }
-
-        /// Mirrors `route_video` with the bound encoding and actual wire RID.
-        fn ingest(&mut self, layer: &TrackLayer, pkt: &RtpPacket) -> bool {
-            let publication_id = layer.meta.id;
-            let mut pkt = pkt.clone();
-            pkt.ext_vals.rid = layer.rid;
-            let cache = self.caches.entry(publication_id).or_default();
-            cache.push_encoding(layer.encoding, pkt.clone());
-            self.slot.on_rtp(
-                publication_id,
-                pkt.arrival_ts,
-                Some(cache),
-                &mut self.emitted,
-            )
-        }
-
-        fn ingest_all(&mut self, layer: &TrackLayer, pkts: &[RtpPacket]) -> bool {
-            let mut promoted = false;
-            for p in pkts {
-                promoted |= self.ingest(layer, p);
-            }
-            promoted
-        }
-    }
-
-    #[test]
-    fn slot_switch_emits_a_decodable_stream_to_the_subscriber() {
-        let t0 = Instant::now();
-        let mut fx = Fixture::new();
-        let (high, low) = (fx.high.clone(), fx.low.clone());
-        let mut hi = H264StreamBuilder::new(1, 300, 90_000, t0)
-            .with_parameter_sets(ParameterSetStyle::SeparatePacket);
-        let mut lo = H264StreamBuilder::new(2, 40_000, 600_000, t0)
-            .with_parameter_sets(ParameterSetStyle::SeparatePacket);
-
-        fx.slot.switch_to(&high, false);
-        let kf = hi.keyframe(3);
-        assert!(fx.ingest_all(&high, &kf));
-
-        for _ in 0..10 {
-            let f = hi.delta_frame(3);
-            fx.ingest_all(&high, &f);
-            let f = lo.delta_frame(2);
-            fx.ingest_all(&low, &f);
-        }
-
-        fx.slot.switch_to(&low, false);
-        let kf = lo.keyframe(2);
-        assert!(
-            fx.ingest_all(&low, &kf),
-            "a fresh keyframe must promote the staged layer"
-        );
-        for _ in 0..5 {
-            let f = lo.delta_frame(2);
-            fx.ingest_all(&low, &f);
-        }
-
-        assert_eq!(fx.slot.test_active(), Some(low.stream_id()));
-        assert_decodable(&fx.emitted, "Slot::on_rtp across a simulcast switch");
-    }
-
-    #[test]
-    fn withdrawing_a_publication_fences_the_old_encoder_and_rebases_on_the_new_keyframe() {
-        let t0 = Instant::now();
-        let mut fx = Fixture::new();
-        let mut primary = fx.high.clone();
-        primary.meta.track_id = Some(crate::entity::TrackId::new("camera").unwrap());
-        let mut standby = primary.clone();
-        standby.meta.connection_id = ConnectionId::new();
-        standby.meta.id = standby
-            .meta
-            .connection_id
-            .fixture_publication(crate::entity::TrackKind::Video, "camera");
-        assert_ne!(standby.meta.id, primary.meta.id);
-        let mut old = H264StreamBuilder::new(1, 300, 900_000, t0)
-            .with_parameter_sets(ParameterSetStyle::SeparatePacket);
-        let mut replacement =
-            H264StreamBuilder::new(2, 50_000, 12_000, t0 + Duration::from_millis(300))
-                .with_parameter_sets(ParameterSetStyle::SeparatePacket);
-
-        fx.slot.switch_to(&primary, false);
-        assert!(fx.ingest_all(&primary, &old.keyframe(3)));
-        fx.ingest_all(&primary, &old.delta_frame(3));
-        let predecessor = fx.emitted.last().unwrap().clone();
-        let cutoff = fx.emitted.len();
-
-        // Track removal stops the slot, then the scoped subscription gets its
-        // new publication. Both sources use the same encoding and track label.
-        fx.slot.stop();
-        fx.slot.switch_to(&standby, false);
-        assert!(!fx.ingest_all(&primary, &old.keyframe(3)));
-        assert!(!fx.ingest_all(&standby, &replacement.delta_frame(3)));
-        assert_eq!(fx.emitted.len(), cutoff);
-        assert!(fx.slot.test_active().is_none());
-
-        let fresh = replacement.keyframe(3);
-        assert!(fresh.last().unwrap().rtp_ts.numer() < predecessor.rtp_ts.numer());
-        assert!(fx.ingest_all(&standby, &fresh));
-        let first = &fx.emitted[cutoff];
-        assert_eq!(*first.seq_no, *predecessor.seq_no + 1);
-        assert!(first.rtp_ts.numer() > predecessor.rtp_ts.numer());
-        assert_eq!(fx.slot.test_active(), Some(standby.stream_id()));
-        let after_switch = fx.emitted.len();
-        assert!(!fx.ingest_all(&primary, &old.delta_frame(3)));
-        assert_eq!(fx.emitted.len(), after_switch);
-        fx.ingest_all(&standby, &replacement.delta_frame(3));
-        assert_decodable(&fx.emitted, "scoped publication replacement");
-    }
-
-    #[test]
-    fn a_stale_gop_defers_the_switch_and_keeps_the_current_layer_flowing() {
-        let t0 = Instant::now();
-        let mut fx = Fixture::new();
-        let (high, low) = (fx.high.clone(), fx.low.clone());
-        let mut hi = H264StreamBuilder::new(1, 300, 90_000, t0)
-            .with_parameter_sets(ParameterSetStyle::SeparatePacket);
-        // The low layer's keyframe is far in the past; its GOP is long.
-        let mut lo = H264StreamBuilder::new(2, 40_000, 600_000, t0)
-            .with_parameter_sets(ParameterSetStyle::SeparatePacket);
-
-        fx.slot.switch_to(&high, false);
-        fx.ingest_all(&high, &hi.keyframe(3));
-        let lo_kf = lo.keyframe(2);
-        fx.ingest_all(&low, &lo_kf);
-
-        // Push the low layer's segment past the replay window.
-        let frames = 10;
-        for _ in 0..frames {
-            let f = hi.delta_frame(3);
-            fx.ingest_all(&high, &f);
-            let f = lo.delta_frame(2);
-            fx.ingest_all(&low, &f);
-        }
-
-        let before = fx.emitted.len();
-        fx.slot.switch_to(&low, false);
-        for _ in 0..3 {
-            let f = lo.delta_frame(2);
-            fx.ingest_all(&low, &f);
-        }
-
-        assert_eq!(
-            fx.slot.test_active(),
-            Some(high.stream_id()),
-            "a stale GOP must not be burst at the subscriber"
-        );
-        assert_eq!(
-            fx.emitted.len(),
-            before,
-            "the staged layer must not leak packets before it is promoted"
-        );
-
-        // The high layer keeps flowing while we wait.
-        let f = hi.delta_frame(3);
-        fx.ingest_all(&high, &f);
-        assert!(fx.emitted.len() > before);
-
-        let mut requested = None;
-        fx.slot.pli_retry(Instant::now(), |_, stream| {
-            requested = Some(stream);
-            true
-        });
-        assert_eq!(requested, Some(low.stream_id()));
-
-        // And once the publisher answers, the switch completes.
-        let kf = lo.keyframe(2);
-        assert!(fx.ingest_all(&low, &kf));
-        assert_eq!(fx.slot.test_active(), Some(low.stream_id()));
-        assert_decodable(&fx.emitted, "deferred switch after PLI");
-    }
-
-    #[test]
-    fn stable_receiver_retries_until_a_fresh_usable_keyframe_arrives() {
-        for ssrc_bound in [false, true] {
-            let t0 = Instant::now();
-            let mut fx = Fixture::new();
-            if ssrc_bound {
-                fx.high.rid = None;
-                fx.high.encoding = SourceEncoding::Ssrc(1_u32.into());
-                fx.low.rid = None;
-                fx.low.encoding = SourceEncoding::Ssrc(2_u32.into());
-            }
-            let (high, low) = (fx.high.clone(), fx.low.clone());
-            let mut hi = H264StreamBuilder::new(1, 300, 90_000, t0)
-                .with_parameter_sets(ParameterSetStyle::SeparatePacket);
-            let mut lo = H264StreamBuilder::new(2, 40_000, 600_000, t0)
-                .with_parameter_sets(ParameterSetStyle::SeparatePacket);
-            fx.slot.switch_to(&high, false);
-            fx.ingest_all(&high, &hi.keyframe(3));
-            assert!(matches!(fx.slot.state(), SlotState::Stable));
-
-            let requested_at = t0 + Duration::from_millis(1);
-            fx.slot.request_keyframe(requested_at);
-            let mut sink = Vec::new();
-            let retry = |slot: &mut Slot, now, sink: &mut Vec<StreamId>| {
-                slot.pli_retry(now, |_, stream| {
-                    sink.push(stream);
-                    true
-                });
-            };
-            retry(&mut fx.slot, requested_at, &mut sink);
-            assert!(sink.is_empty(), "no immediate duplicate");
-            let first_retry = requested_at + KEYFRAME_FIRST_RETRY;
-            retry(&mut fx.slot, first_retry, &mut sink);
-            assert_eq!(sink, [high.stream_id()]);
-
-            // Drop the first response entirely. Another encoding's fresh keyframe
-            // and the selected encoding's old segment must not end recovery.
-            let _lost = hi.keyframe(3);
-            fx.ingest_all(&low, &lo.keyframe(3));
-            assert_eq!(fx.slot.recovery_requested_at, Some(requested_at));
-            fx.slot.request_keyframe(first_retry);
-            let second_retry = first_retry + KEYFRAME_FIRST_RETRY.saturating_mul(2);
-            let repeated_at = second_retry - Duration::from_millis(1);
-            fx.slot.request_keyframe(repeated_at);
-            retry(&mut fx.slot, second_retry, &mut sink);
-            assert_eq!(
-                sink,
-                [high.stream_id()],
-                "a repeated receiver PLI defers the server retry without restarting recovery"
-            );
-            assert_eq!(fx.slot.recovery_requested_at, Some(requested_at));
-            let second_retry = repeated_at + KEYFRAME_FIRST_RETRY.saturating_mul(2);
-            retry(&mut fx.slot, second_retry, &mut sink);
-            assert_eq!(sink, [high.stream_id(); 2]);
-
-            let incomplete = hi.keyframe(3);
-            fx.ingest_all(&high, &incomplete[..incomplete.len().saturating_sub(1)]);
-            assert_eq!(fx.slot.recovery_requested_at, Some(requested_at));
-            let third_retry = second_retry + KEYFRAME_FIRST_RETRY.saturating_mul(4);
-            retry(&mut fx.slot, third_retry, &mut sink);
-            assert_eq!(sink, [high.stream_id(); 3]);
-
-            let before = fx.emitted.len();
-            fx.ingest_all(&high, &hi.keyframe(3));
-            fx.ingest_all(&high, &hi.delta_frame(3));
-            assert_eq!(fx.slot.recovery_requested_at, None);
-            assert_eq!(fx.slot.test_active(), Some(high.stream_id()));
-            assert_decodable(
-                &fx.emitted[before..],
-                "stable receiver recovery after lost and unusable responses",
-            );
-            let mut done = Vec::new();
-            retry(
-                &mut fx.slot,
-                third_retry + KEYFRAME_KEEPALIVE_INTERVAL,
-                &mut done,
-            );
-            assert!(done.is_empty());
-
-            fx.slot.request_keyframe(third_retry);
-            fx.slot.switch_to(&low, false);
-            assert_eq!(
-                fx.slot.recovery_requested_at, None,
-                "retarget retires old recovery"
-            );
-            fx.slot.stop();
-            retry(
-                &mut fx.slot,
-                third_retry + KEYFRAME_KEEPALIVE_INTERVAL,
-                &mut done,
-            );
-            assert!(done.is_empty(), "stopping retires retries");
-        }
-    }
-
-    #[test]
-    fn many_slot_switches_stay_decodable_and_never_reuse_a_sequence_number() {
-        let t0 = Instant::now();
-        let mut fx = Fixture::new();
-        let (high, low) = (fx.high.clone(), fx.low.clone());
-        let mut hi = H264StreamBuilder::new(1, 65_000, 90_000, t0)
-            .with_parameter_sets(ParameterSetStyle::AggregatedWithIdr);
-        let mut lo = H264StreamBuilder::new(2, 65_500, 4_000_000, t0)
-            .with_parameter_sets(ParameterSetStyle::SeparatePacket);
-
-        fx.slot.switch_to(&high, false);
-        fx.ingest_all(&high, &hi.keyframe(3));
-
-        for round in 0..30 {
-            for _ in 0..4 {
-                let f = hi.delta_frame(3);
-                fx.ingest_all(&high, &f);
-                let f = lo.delta_frame(2);
-                fx.ingest_all(&low, &f);
-            }
-            let to_low = round % 2 == 0;
-            let target = if to_low { low.clone() } else { high.clone() };
-            fx.slot.switch_to(&target, false);
-            if to_low {
-                let kf = lo.keyframe(2);
-                fx.ingest_all(&low, &kf);
-                let f = hi.delta_frame(3);
-                fx.ingest_all(&high, &f);
-            } else {
-                let kf = hi.keyframe(3);
-                fx.ingest_all(&high, &kf);
-                let f = lo.delta_frame(2);
-                fx.ingest_all(&low, &f);
-            }
-        }
-
-        assert_decodable(&fx.emitted, "30 slot switches");
-
-        let mut seen = std::collections::HashMap::new();
-        for (i, p) in fx.emitted.iter().enumerate() {
-            if let Some(prev) = seen.insert(*p.seq_no, i) {
-                panic!("output seq {} emitted at both {prev} and {i}", *p.seq_no);
-            }
-        }
+        let foreign =
+            ConnectionId::new().fixture_publication(TrackKind::Video, &Mid::from("foreign"));
+        assert_eq!(allocator.selected_source(mid.into(), foreign), None);
     }
 }

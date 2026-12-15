@@ -5,19 +5,13 @@ mod extensions;
 pub use extensions::RtpExtensions;
 pub mod fabric_egress;
 pub mod fabric_ingress;
-pub mod frame_selector;
+#[cfg(test)]
+mod fanout_storage;
 pub mod h264;
 pub mod monitor;
 pub mod normalize;
 pub(crate) mod publisher_clock;
-pub mod switcher;
 pub mod time;
-pub mod timeline;
-
-#[cfg(test)]
-pub mod conformance;
-#[cfg(test)]
-mod fanout_storage;
 
 use crate::media::{SeqNo, Ssrc};
 use pulsebeam_runtime::time::Instant;

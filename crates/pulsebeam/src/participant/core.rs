@@ -651,7 +651,7 @@ impl Connection {
         self.native_rtp.poll_stats(&mut self.upstream, now);
         self.native_data.poll_stats(now);
         let assignments_changed = self.update_downstream_allocations(now);
-        self.downstream.video.reconcile_routes(events);
+        self.downstream.video.reconcile_subscriptions(events);
         self.refresh_video(now, None);
         self.transport
             .set_desired_bitrate(self.downstream.desired_bitrate());
@@ -740,7 +740,7 @@ impl Connection {
                 let assignments_changed = self.update_downstream_allocations(now);
                 self.transport
                     .set_desired_bitrate(self.downstream.desired_bitrate());
-                self.downstream.video.reconcile_routes(events);
+                self.downstream.video.reconcile_subscriptions(events);
                 self.refresh_video(now, None);
                 if assignments_changed {
                     self.stage_allocated_rtp_receivers(events);
