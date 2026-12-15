@@ -173,18 +173,20 @@ impl Path {
     }
 }
 
-/// Variant names are locked corpus values and determine each replay subnet.
+/// Serialized placement tags are also the subnet salts for locked and generated cases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 enum Placement {
-    SingleShard,
-    MultiShard,
+    #[serde(rename = "SingleShard")]
+    SingleWorker,
+    #[serde(rename = "MultiShard")]
+    MultiWorker,
 }
 
 impl Placement {
     fn workers(self) -> usize {
         match self {
-            Placement::SingleShard => 1,
-            Placement::MultiShard => 3,
+            Placement::SingleWorker => 1,
+            Placement::MultiWorker => 3,
         }
     }
 }
@@ -474,7 +476,7 @@ impl DemandProfile {
 }
 
 const PATHS: &[Path] = &[Path::Fiber, Path::Wifi, Path::Cellular];
-const PLACEMENTS: &[Placement] = &[Placement::SingleShard, Placement::MultiShard];
+const PLACEMENTS: &[Placement] = &[Placement::SingleWorker, Placement::MultiWorker];
 
 #[derive(Clone, Copy)]
 struct ScenarioFamily {
@@ -544,9 +546,9 @@ impl ScenarioFamily {
                 ..scenario.clone()
             });
         }
-        if scenario.placement == Placement::MultiShard {
+        if scenario.placement == Placement::MultiWorker {
             propose(Scenario {
-                placement: Placement::SingleShard,
+                placement: Placement::SingleWorker,
                 ..scenario.clone()
             });
         }
@@ -648,7 +650,11 @@ impl Scenario {
         self.demand.target_height.hash(&mut hasher);
         self.demand.contended.hash(&mut hasher);
         format!("{:?}", self.path).hash(&mut hasher);
-        format!("{:?}", self.placement).hash(&mut hasher);
+        serde_json::to_value(self.placement)
+            .expect("placement tag")
+            .as_str()
+            .expect("string placement tag")
+            .hash(&mut hasher);
         format!("{:?}", self.fault).hash(&mut hasher);
         (hasher.finish() % 200) as u8
     }
@@ -936,20 +942,20 @@ macro_rules! case_ne {
 }
 
 /// Compare the same scenario across worker counts. Delivery must agree even
-/// when scheduling changes bitrates. The locked corpus fixes the test and namespace keys.
+/// when scheduling changes bitrates. Keep the subnet namespace fixed.
 mod slow {
     use super::*;
 
     #[test]
-    fn sharding_does_not_change_who_is_served() {
+    fn placement_does_not_change_who_is_served() {
         check(
             SPACIOUS,
             "shard_equiv",
             None,
             scenarios(DemandProfile::Any, Budget::Ample, NO_FAULT),
             |scenario, namespace, reached| {
-                let single = scenario.run_two_viewers(namespace, Placement::SingleShard);
-                let multi = scenario.run_two_viewers(namespace, Placement::MultiShard);
+                let single = scenario.run_two_viewers(namespace, Placement::SingleWorker);
+                let multi = scenario.run_two_viewers(namespace, Placement::MultiWorker);
 
                 case_check!(
                     reached,
@@ -1022,7 +1028,7 @@ mod slow {
                 contended: true,
             },
             path: Path::Cellular,
-            placement: Placement::MultiShard,
+            placement: Placement::MultiWorker,
             fault: Fault::PeerStorm,
             capacity_bps: 2_650_000,
         };

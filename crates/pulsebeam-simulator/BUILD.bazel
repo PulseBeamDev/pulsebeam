@@ -20,9 +20,6 @@ REGIONAL_PROTECTED_CASE_PREFIX = "tests::native_runtime::provisioned::regional::
 REGIONAL_SIBLING_CASE = "tests::native_runtime::provisioned::regional::sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source"
 REGIONAL_WEIGHTED_CASE = "tests::native_runtime::provisioned::regional::regional_weighted_routes_aggregate_child_demand"
 
-# Native services use crate::tests visibility and must compile in the simulator test root.
-alias(name = "native_runtime_services", actual = ":sim_binary", testonly = True, tags = ["manual"])
-
 MEDIA_TEST_BINARIES = {"control": "test_binary"} | {variant: "test_binary_" + variant for variant in VARIANTS}
 
 [rust_test(

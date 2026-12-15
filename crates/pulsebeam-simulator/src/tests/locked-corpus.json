@@ -823,7 +823,7 @@
         "sha256": "f9122e243737df3e1a5e74618dd5876b1a8ab7bc6e8c2a538607f1c25178e4a8"
       }
     ],
-    "tests::properties::slow::sharding_does_not_change_who_is_served": [
+    "tests::properties::slow::placement_does_not_change_who_is_served": [
       {
         "cc": "d992ffe1849730d6d8e5ac77f6d96e75b2cfed67f9217222d432915d7d81d8af",
         "namespace": "shard_equiv",

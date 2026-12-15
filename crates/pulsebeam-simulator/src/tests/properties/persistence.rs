@@ -196,7 +196,7 @@ fn regression_probe() {
             contended: true,
         },
         path: Link::Wifi,
-        placement: Placement::MultiShard,
+        placement: Placement::MultiWorker,
         fault: Fault::PeerCrash,
         capacity_bps: 1_250_000,
     };
