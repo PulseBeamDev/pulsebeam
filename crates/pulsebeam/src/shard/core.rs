@@ -1517,14 +1517,14 @@ impl ShardExecution {
             let completed =
                 owner.complete_native_fabric_publisher(work, publication, source, &mut sink);
             if completed
-                && let Some((meta, incarnation, encoding, source)) =
+                && let Some((meta, encoding, source)) =
                     owner.native_data_direct_source(work.reference)
             {
                 self.pipeline
                     .defer_shard_event(ShardEvent::LocalFabricRtpSourceReady {
                         meta,
                         encoding,
-                        incarnation,
+                        incarnation: source.incarnation(),
                         emission: source.emission(),
                         direct: Some(source),
                     });

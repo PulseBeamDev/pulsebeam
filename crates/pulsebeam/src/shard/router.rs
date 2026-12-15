@@ -122,7 +122,6 @@ impl Drop for NetworkChild {
 enum FabricIngress {
     Publisher {
         participant: ParticipantHandle,
-        incarnation: NonZeroU64,
         refresh: Option<FabricRefresh>,
         destinations: Vec<ShardFabricDestination>,
     },
@@ -293,7 +292,6 @@ pub(crate) struct ShardRuntime {
     track_handles: HashMap<crate::entity::PublicationKey, TrackHandle>,
     fabric_sources: IndexMap<FabricSourceHandle, FabricSource>,
     rtp_subscriptions: HashMap<ParticipantHandle, BTreeMap<Mid, RtpSubscription>>,
-    last_fabric_incarnation: u64,
     shard_id: ShardId,
     pub(crate) routes: RouteRuntime,
 }
@@ -306,7 +304,6 @@ impl ShardRuntime {
             fabric_sources: IndexMap::new(),
             rtp_subscriptions: HashMap::new(),
             fabric: None,
-            last_fabric_incarnation: 0,
             shard_id,
             routes: RouteRuntime::new(shard_id),
         }
@@ -381,13 +378,6 @@ impl ShardRuntime {
         }
     }
 
-    /// A Fabric source is opted in explicitly, never by an ordinary track plan.
-    fn next_incarnation(&mut self) -> Option<NonZeroU64> {
-        let incarnation = NonZeroU64::new(self.last_fabric_incarnation.checked_add(1)?)?;
-        self.last_fabric_incarnation = incarnation.get();
-        Some(incarnation)
-    }
-
     pub(crate) fn install_fabric_source(
         &mut self,
         track: TrackHandle,
@@ -395,26 +385,6 @@ impl ShardRuntime {
         emission: Emission,
         refreshable: bool,
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
-    ) -> Option<FabricSourceHandle> {
-        let incarnation = self.next_incarnation()?;
-        self.install_source(
-            track,
-            publisher,
-            emission,
-            refreshable,
-            encoding,
-            incarnation,
-        )
-    }
-
-    fn install_source(
-        &mut self,
-        track: TrackHandle,
-        publisher: ParticipantHandle,
-        emission: Emission,
-        refreshable: bool,
-        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
-        incarnation: NonZeroU64,
     ) -> Option<FabricSourceHandle> {
         let bound = self.tracks.get_mut(track)?;
         if bound.origin.or(bound.publisher) != Some(publisher)
@@ -446,7 +416,6 @@ impl ShardRuntime {
                 encoding,
                 ingress: FabricIngress::Publisher {
                     participant: publisher,
-                    incarnation,
                     destinations: Vec::new(),
                     refresh: refresh_ssrc.map(FabricRefresh::new),
                 },
@@ -486,13 +455,12 @@ impl ShardRuntime {
         packet_budget: usize,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     ) -> Option<crate::fabric::Publisher> {
-        let incarnation = self.next_incarnation()?;
         self.tracks
             .get_mut(track)?
             .publication_actor(self.fabric.as_ref()?)?
             .create_publisher(
                 emission,
-                Some(incarnation),
+                None,
                 Some(pulsebeam_proto::data_endpoint::SCTP_PUBLISH_INITIAL_SEQUENCE),
                 packet_budget,
                 expiry,
@@ -512,9 +480,13 @@ impl ShardRuntime {
     }
 
     pub(super) fn fabric_incarnation(&self, source: FabricSourceHandle) -> Option<NonZeroU64> {
-        Some(match &self.fabric_sources.get(&source)?.ingress {
-            FabricIngress::Publisher { incarnation, .. }
-            | FabricIngress::Network { incarnation, .. } => *incarnation,
+        let bound = self.fabric_sources.get(&source)?;
+        Some(match &bound.ingress {
+            FabricIngress::Publisher { .. } => bound
+                .direct_publisher
+                .as_ref()
+                .map_or(source.0, |publisher| publisher.source().incarnation()),
+            FabricIngress::Network { incarnation, .. } => *incarnation,
             FabricIngress::Shard { binding, .. } => binding.incarnation,
         })
     }
@@ -1253,12 +1225,7 @@ impl ShardRuntime {
         let Some(bound) = self.fabric_sources.get_mut(&source) else {
             return false;
         };
-        let FabricIngress::Publisher {
-            participant,
-            incarnation,
-            ..
-        } = bound.ingress
-        else {
+        let FabricIngress::Publisher { participant, .. } = bound.ingress else {
             return false;
         };
         if participant != publisher
@@ -1273,7 +1240,7 @@ impl ShardRuntime {
         let clock = reference.and_then(|(now, reference)| {
             crate::rtp::publisher_clock::PublisherClock::admit(
                 Binding {
-                    domain: DomainId(incarnation.get()),
+                    domain: DomainId(source.0.get()),
                     generation: Generation(0),
                 },
                 primary_ssrc,

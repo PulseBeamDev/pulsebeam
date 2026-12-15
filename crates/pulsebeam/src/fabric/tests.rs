@@ -812,14 +812,7 @@ async fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
     let mut service = ManagedService::without_socket(driver);
     let limit = usize::from(pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES);
     let publisher = actor
-        .create_publisher(
-            Emission::OPAQUE,
-            Some(NonZeroU64::MIN),
-            Some(0),
-            limit,
-            None,
-            None,
-        )
+        .create_publisher(Emission::OPAQUE, None, Some(0), limit, None, None)
         .unwrap();
     let record = |sequence, bytes: usize| {
         Packet::local(

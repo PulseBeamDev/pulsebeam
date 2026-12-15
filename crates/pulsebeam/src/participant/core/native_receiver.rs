@@ -880,7 +880,10 @@ impl Connection {
             || !receiver.opened
             || receiver.retiring
             || source.profile() != pulsebeam_core::fabric::Profile::Opaque
-            || source.data_incarnation() != fabric.incarnation
+            || match fabric.incarnation {
+                Some(expected) => source.incarnation() != expected,
+                None => source.is_imported(),
+            }
         {
             return None;
         }

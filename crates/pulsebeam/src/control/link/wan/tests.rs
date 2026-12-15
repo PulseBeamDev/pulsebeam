@@ -643,8 +643,8 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert_ne!(replacement_window.ssrc(), live_window.ssrc());
     let imported = imported.unwrap();
     assert_eq!(
-        imported.data_incarnation(),
-        Some(replacement_source.publisher.incarnation)
+        imported.incarnation(),
+        replacement_source.publisher.incarnation
     );
     let target = Target {
         connection: receiver,

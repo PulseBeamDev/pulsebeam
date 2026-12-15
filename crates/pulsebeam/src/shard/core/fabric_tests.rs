@@ -2121,7 +2121,6 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     let source = execution
         .install_fabric_source(track, publisher, emission, NonZeroU32::new(123))
         .unwrap();
-    let incarnation = execution.runtime.fabric_incarnation(source).unwrap();
     let window = Window::new(Profile::H264, 0, 0, NonZeroU32::new(7).unwrap(), 0).unwrap();
     let expires_at = start + Duration::from_secs(4);
     let (mut fixture, peer, tx) = crate::link::wan_host::SendFixture::new(window, expires_at);
@@ -2129,12 +2128,6 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     let now = Instant::now();
     let position = window.start();
     let lifetime = tx.cutoff();
-    let identity = PublisherAnchor {
-        publication,
-        connection,
-        incarnation,
-        emission,
-    };
     let parent = crate::link::wan_host::ParentSend {
         cutoff: lifetime,
         window,
@@ -2164,7 +2157,12 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     let origin = runtime.direct_source(source).unwrap();
     execution.update_publisher_send(crate::shard_update::UpdatePublisherSend {
         shard,
-        publisher: identity,
+        publisher: PublisherAnchor {
+            publication,
+            connection,
+            incarnation: origin.incarnation(),
+            emission,
+        },
         tx: tx.clone(),
         result: reply,
     });

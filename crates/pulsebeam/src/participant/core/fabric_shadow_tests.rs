@@ -867,7 +867,7 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
         .native_data
         .publication_installation(reference)
         .unwrap();
-    let (_, _, _, source) = shard
+    let (_, _, source) = shard
         .publisher()
         .native_data_direct_source(reference)
         .unwrap();

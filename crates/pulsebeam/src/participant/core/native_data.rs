@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU64;
 
 use super::*;
 use crate::control::native::{
@@ -667,7 +666,7 @@ impl Connection {
             );
             upstream.monitor.measure_spatial_dd();
             if let Track::Data(track) = &mut descriptor {
-                track.fabric_source = publisher.source().data_incarnation();
+                track.fabric_source = Some(publisher.source().incarnation());
             }
             Box::new((upstream, descriptor))
         });
@@ -694,7 +693,6 @@ impl Connection {
         reference: u64,
     ) -> Option<(
         track::TrackMeta,
-        NonZeroU64,
         crate::route::fabric::RtpSourceEncoding,
         crate::fabric::Source,
     )> {
@@ -703,7 +701,6 @@ impl Connection {
         let source = publication.direct.as_ref()?.publisher.source();
         Some((
             publication.meta.clone(),
-            source.data_incarnation()?,
             crate::route::fabric::RtpSourceEncoding {
                 primary: scope.ssrc.get().into(),
                 rid: None,
@@ -727,7 +724,7 @@ impl Connection {
                 let source = publication.direct.as_ref()?;
                 let actor = source.publisher.source();
                 (publication.meta.id == anchor.publication
-                    && actor.data_incarnation() == Some(anchor.incarnation)
+                    && actor.incarnation() == anchor.incarnation
                     && actor.emission() == anchor.emission
                     && publication.admitted
                     && actor.authorized()
@@ -846,7 +843,7 @@ impl Connection {
             .publications
             .get(&work.reference)
             .and_then(|p| p.direct.as_ref())
-            .and_then(|direct| direct.publisher.source().data_incarnation())
+            .map(|direct| direct.publisher.source().incarnation())
         else {
             return false;
         };

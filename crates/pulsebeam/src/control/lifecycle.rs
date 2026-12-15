@@ -492,19 +492,21 @@ impl TrackLifecycle {
             TrackKind::Video => emission.profile().is_video(),
             TrackKind::Data => {
                 matches!(track, Track::Data(data) if Emission::opaque(data.facts) == Some(emission))
-                    && source.direct.as_ref().is_some_and(|direct| {
-                        direct.data_incarnation() == track.fabric_data_source()
-                            && direct.data_incarnation().is_none_or(|id| id == incarnation)
-                    })
+                    && source.direct.is_some()
+                    && track
+                        .fabric_data_source()
+                        .is_none_or(|id| id == incarnation)
             }
         };
         if track.meta().connection_id != meta.connection_id
             || self.ingress.contains_key(&identity)
             || !compatible
-            || source
-                .direct
-                .as_ref()
-                .is_some_and(|direct| direct.emission() != emission)
+            || source.direct.as_ref().is_some_and(|direct| {
+                direct.is_imported()
+                    || direct.emission() != emission
+                    || direct.incarnation() != incarnation
+                    || direct.publication() != meta.id
+            })
         {
             return None;
         }
@@ -3118,7 +3120,7 @@ mod tests {
                 &meta,
                 LocalRtpSource {
                     encoding,
-                    incarnation: std::num::NonZeroU64::MIN,
+                    incarnation: publisher.source().incarnation(),
                     emission,
                     direct: Some(publisher.source()),
                 },

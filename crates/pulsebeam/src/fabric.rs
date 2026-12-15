@@ -295,7 +295,7 @@ struct Origin {
     exports: AtomicUsize,
     publication: PublicationKey,
     emission: Emission,
-    data_incarnation: Option<NonZeroU64>,
+    upstream: Option<NonZeroU64>,
     initial_sequence: Option<u16>,
     packet_budget: usize,
     expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
@@ -362,8 +362,12 @@ impl Source {
         self.0.emission
     }
 
-    pub(crate) fn data_incarnation(&self) -> Option<NonZeroU64> {
-        self.0.data_incarnation
+    pub(crate) fn incarnation(&self) -> NonZeroU64 {
+        self.0.upstream.unwrap_or(self.0.key)
+    }
+
+    pub(crate) fn is_imported(&self) -> bool {
+        self.0.upstream.is_some()
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -448,7 +452,7 @@ impl Import {
         initial_sequence: Option<u16>,
     ) -> Option<Self> {
         let actor = control.publication_actor(publication)?;
-        let publisher = actor.imported_publisher(emission, Some(incarnation), initial_sequence)?;
+        let publisher = actor.imported_publisher(emission, incarnation, initial_sequence)?;
         Some(Self(actor.into(), publisher.into()))
     }
 
@@ -456,11 +460,9 @@ impl Import {
     // receipt history or refresh target.
     pub(crate) fn independent(&self, initial_sequence: Option<u16>) -> Option<Self> {
         let source = &self.1.source.0;
-        let publisher = self.0.imported_publisher(
-            source.emission,
-            source.data_incarnation,
-            initial_sequence,
-        )?;
+        let publisher =
+            self.0
+                .imported_publisher(source.emission, source.upstream?, initial_sequence)?;
         Some(Self(self.0.clone(), publisher.into()))
     }
 
@@ -493,12 +495,12 @@ impl PublicationActor {
     fn imported_publisher(
         &self,
         emission: Emission,
-        incarnation: Option<NonZeroU64>,
+        incarnation: NonZeroU64,
         initial_sequence: Option<u16>,
     ) -> Option<Publisher> {
         self.create_publisher(
             emission,
-            incarnation.filter(|_| emission.profile() == Profile::Opaque),
+            Some(incarnation),
             initial_sequence,
             emission
                 .portable_bytes
@@ -532,7 +534,7 @@ impl PublicationActor {
     pub(crate) fn create_publisher(
         &self,
         emission: Emission,
-        data_incarnation: Option<NonZeroU64>,
+        upstream: Option<NonZeroU64>,
         initial_sequence: Option<u16>,
         packet_budget: usize,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
@@ -551,7 +553,7 @@ impl PublicationActor {
                 exports: AtomicUsize::new(0),
                 publication: self.publication,
                 emission,
-                data_incarnation,
+                upstream,
                 initial_sequence,
                 packet_budget,
                 expiry,

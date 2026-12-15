@@ -362,7 +362,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     let publisher = actor
         .create_publisher(
             crate::route::fabric::local::Emission::OPAQUE,
-            Some(std::num::NonZeroU64::MIN),
+            None,
             None,
             incoming.packet_budget(),
             None,
