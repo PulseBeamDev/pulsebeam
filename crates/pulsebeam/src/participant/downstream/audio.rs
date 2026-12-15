@@ -268,11 +268,6 @@ impl AudioAllocator {
             || self.slots.iter().flatten().any(|slot| slot.mid == mid)
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_negotiated_slots(&self) -> bool {
-        self.slots.iter().any(Option::is_some)
-    }
-
     pub(crate) fn install_owned_slot(&mut self, mid: Mid, ssrc: Ssrc, pt: Pt) -> bool {
         if self.has_slot(mid) {
             return false;

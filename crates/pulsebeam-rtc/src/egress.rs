@@ -504,6 +504,19 @@ impl MediaEgress {
             .then_some([sender.ssrc, sender.rtx_ssrc])
     }
 
+    pub(crate) fn rtp_sender(&self, mid: &str) -> Option<(u32, u8)> {
+        let keys = self.by_mid.get(mid)?;
+        if keys.len() != 1 {
+            return None;
+        }
+        let sender = self.senders.get(keys.first()?)?;
+        Some((sender.ssrc, sender.facts.payload_type))
+    }
+
+    pub(crate) fn sender_mid(&self, primary: u32) -> Option<&str> {
+        Some(&self.senders.get(&self.primary_key(primary)?)?.facts.mid)
+    }
+
     fn primary_key(&self, ssrc: u32) -> Option<u64> {
         let key = *self.issued_ssrcs.get(&ssrc)?;
         (self.senders.get(&key)?.ssrc == ssrc).then_some(key)

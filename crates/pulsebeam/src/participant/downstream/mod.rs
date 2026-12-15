@@ -4,8 +4,6 @@ mod video;
 use std::time::Duration;
 
 use crate::bitrate::Bitrate;
-#[cfg(test)]
-use crate::entity::AudioOrigin;
 use crate::entity::ParticipantId;
 use crate::entity::PublicationKey;
 use crate::entity::TrackKind;
@@ -14,10 +12,6 @@ use crate::log::{LogCtx, plog_trace};
 use crate::media::{MediaKind, Mid, Pt, Rid, Ssrc};
 use crate::participant::downstream::video::START_BANDWIDTH;
 pub use crate::participant::intent::AudioIntent;
-#[cfg(test)]
-use crate::rtp::RtpPacket;
-#[cfg(test)]
-use crate::track::StreamWriter;
 use crate::track::{Track, TrackMeta};
 pub use audio::DownstreamAudio;
 use indexmap::IndexMap;
@@ -267,35 +261,6 @@ impl Downstream {
 
     pub(crate) fn desired_bitrate(&self) -> Bitrate {
         self.last_desired
-    }
-
-    #[cfg(test)]
-    pub fn on_forward_rtp(
-        &mut self,
-        track_handle: TrackHandle,
-        arrival_ts: Instant,
-        cache: Option<&crate::rtp::cache::TrackStreamCache>,
-        writer: &mut StreamWriter,
-    ) -> bool {
-        self.video.on_rtp(track_handle, arrival_ts, cache, writer)
-    }
-
-    /// Forward an audio packet through the per-subscriber slot gate.
-    #[inline]
-    #[cfg(test)]
-    pub fn on_forward_audio_rtp(
-        &mut self,
-        origin: AudioOrigin,
-        pkt: &RtpPacket,
-        writer: &mut StreamWriter,
-    ) {
-        self.audio.on_rtp(origin, pkt, writer);
-    }
-
-    /// Whether someone new took over an audio slot since this was last asked.
-    #[cfg(test)]
-    pub fn take_audio_speakers_changed(&mut self) -> bool {
-        self.audio.take_speakers_changed()
     }
 }
 

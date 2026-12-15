@@ -1,11 +1,9 @@
 use std::{collections::hash_map::Entry, net::SocketAddr, time::Duration};
 
 use ahash::{HashMap, HashMapExt};
-#[cfg(test)]
-use bytes::Bytes;
 use pulsebeam_rtc::{
     AuthenticatedPath, DataMessage, EcnCodepoint, Event, NetworkInput, NetworkProtocol, Output,
-    RtcConnection, RtpExtension, RtpWrite, SessionInfo, TransmitTarget,
+    RtcConnection, SessionInfo, TransmitTarget,
 };
 use pulsebeam_runtime::{
     net::{Ecn, RecvPacketBatch},
@@ -15,13 +13,11 @@ use pulsebeam_runtime::{
 use pulsebeam_steer::ownership::{Change, Update, owns};
 
 use crate::bitrate::Bitrate;
-use crate::entity::PublicationKey;
 use crate::ice_tcp::{FlowRoute, TcpFlow, TcpFlowId, TcpPacket};
 use crate::media::{
     ChannelId, KeyframeRequest, KeyframeRequestKind, MediaKind, Mid, Pt, Rid, Ssrc,
 };
 use crate::participant::batcher::{Handoff, NetworkEgress, OwnedPacketQueue};
-use crate::rtp::{RtpExtensions, RtpPacket};
 
 pub(crate) const MAX_PENDING_INGRESS: usize = 256;
 const MAX_PENDING_TCP: usize = 8;
@@ -77,49 +73,6 @@ fn sdp_fabric_profile(
     }
 }
 
-fn egress_extensions(
-    values: RtpExtensions,
-    writer: &mut pulsebeam_core::dd::DependencyDescriptorWriter,
-    mappings: &[pulsebeam_rtc::RtpExtensionInfo],
-) -> Result<Vec<RtpExtension>, pulsebeam_rtc::WriteError> {
-    let mut extensions = values
-        .opaque
-        .iter()
-        .filter(|extension| mappings.iter().any(|mapping| mapping.uri == extension.uri))
-        .filter(|extension| {
-            !matches!(
-                extension.uri.as_ref(),
-                "urn:ietf:params:rtp-hdrext:sdes:mid"
-                    | "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id"
-                    | "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id"
-                    | "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
-                    | "urn:ietf:params:rtp-hdrext:transport-wide-cc-02"
-                    | pulsebeam_core::vla::URI
-                    | pulsebeam_core::dd::URI
-                    | pulsebeam_core::dd::WEBRTC_URI
-                    | crate::rtp::PLAYOUT_DELAY_URI
-            )
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    if let Some(mapping) = mappings
-        .iter()
-        .find(|mapping| pulsebeam_core::dd::URIS.contains(&mapping.uri.as_ref()))
-    {
-        let mut descriptor = [0; pulsebeam_core::dd::MAX_DD_LEN];
-        let bytes = values
-            .write_dependency_descriptor(writer, &mut descriptor)
-            .and_then(|len| descriptor.get(..len));
-        if let Some(bytes) = bytes {
-            extensions.push(RtpExtension {
-                uri: mapping.uri.clone(),
-                value: rtc_bytes(bytes),
-            });
-        }
-    }
-    Ok(extensions)
-}
-
 pub(crate) enum TransportPollOutput {
     Pending,
     Timeout(Instant),
@@ -131,16 +84,6 @@ pub(crate) enum IngressResult {
     Empty,
     Received,
 }
-pub(crate) struct RtpWriteCommand {
-    pub(crate) pkt: RtpPacket,
-    pub(crate) publication_id: PublicationKey,
-    pub(crate) mid: Mid,
-    pub(crate) rid: Option<Rid>,
-    pub(crate) ssrc: Ssrc,
-    pub(crate) pt: Pt,
-    pub(crate) kind: MediaKind,
-}
-
 enum PendingIngress {
     Udp {
         batch: RecvPacketBatch,
@@ -170,45 +113,10 @@ struct Encoding {
     pending_fabric_report: Option<pulsebeam_rtc::SenderReport>,
     fabric_claimed: bool,
 }
-struct Sender {
-    ssrc: Ssrc,
-    pt: Pt,
-    sequence_origin: Option<u64>,
-    highest_accepted: Option<u64>,
-    source: Option<(PublicationKey, Ssrc)>,
-    descriptor_writer: pulsebeam_core::dd::DependencyDescriptorWriter,
-    extensions: Vec<pulsebeam_rtc::RtpExtensionInfo>,
-}
-
-impl Sender {
-    fn rtp_index(&self, sequence: u64) -> Option<u64> {
-        sequence.checked_sub(
-            self.sequence_origin
-                .unwrap_or_else(|| sequence & !u64::from(u16::MAX)),
-        )
-    }
-
-    fn write_original_index(&mut self, sequence: u64, write: impl FnOnce(u64) -> bool) -> bool {
-        let Some(index) = self.rtp_index(sequence) else {
-            return false;
-        };
-        if !write(index) {
-            return false;
-        }
-        // A receiver starts its SRTP rollover counter at zero. Anchor only on an
-        // accepted original, never on a rejected write, discard, or source switch.
-        self.sequence_origin
-            .get_or_insert_with(|| sequence & !u64::from(u16::MAX));
-        self.highest_accepted = Some(self.highest_accepted.unwrap_or(sequence).max(sequence));
-        true
-    }
-}
-
 pub(crate) struct RtcDriver {
     rtc: RtcConnection,
     sdp: Option<SessionInfo>,
     lite_control: Option<pulsebeam_rtc::UdpRtpControlStream>,
-    senders: HashMap<Mid, Sender>,
     encodings: HashMap<Ssrc, Encoding>,
     input_observation: Option<InputObservation>,
     udp_packets: OwnedPacketQueue,
@@ -221,8 +129,6 @@ pub(crate) struct RtcDriver {
     rtc_clock: Instant,
     rtc_needs_drain: bool,
     exited: bool,
-    #[cfg(debug_assertions)]
-    egress_guard: crate::rtp::egress_guard::EgressGuard,
     #[cfg(feature = "sim")]
     pub(crate) sim_span: tracing::Span,
 }
@@ -234,32 +140,10 @@ impl RtcDriver {
         now: Instant,
         #[cfg(feature = "sim")] sim_span: tracing::Span,
     ) -> Self {
-        let mut senders = HashMap::new();
-        if let Some(sdp) = &endpoint.sdp {
-            for stats in endpoint.connection.stats().senders {
-                if let Some(info) = sdp.senders.iter().find(|info| info.mid == stats.mid)
-                    && let Ok(mid) = Mid::new(&stats.mid)
-                {
-                    senders.insert(
-                        mid,
-                        Sender {
-                            ssrc: stats.ssrc.into(),
-                            pt: info.codec.payload_type.into(),
-                            sequence_origin: None,
-                            highest_accepted: None,
-                            source: None,
-                            descriptor_writer: Default::default(),
-                            extensions: info.extensions.to_vec(),
-                        },
-                    );
-                }
-            }
-        }
         Self {
             rtc: endpoint.connection,
             sdp: endpoint.sdp,
             lite_control: endpoint.lite_control,
-            senders,
             encodings: HashMap::new(),
             input_observation: None,
             udp_packets: OwnedPacketQueue::with_capacity(udp_gso_size),
@@ -272,8 +156,6 @@ impl RtcDriver {
             rtc_clock: now,
             rtc_needs_drain: true,
             exited: false,
-            #[cfg(debug_assertions)]
-            egress_guard: crate::rtp::egress_guard::EgressGuard::new(),
             #[cfg(feature = "sim")]
             sim_span,
         }
@@ -702,75 +584,20 @@ impl RtcDriver {
             .cancel_data_channel_installation(self.rtc_clock.into(), installation)
     }
 
-    fn prepare_rtp_senders<'a>(
-        bindings: impl ExactSizeIterator<Item = &'a pulsebeam_rtc::RtpBinding>,
-    ) -> Result<Vec<(Mid, Sender)>, pulsebeam_rtc::RtpConfigurationError> {
-        let mut outbound = Vec::with_capacity(bindings.len());
-        for binding in bindings {
-            let [encoding] = binding.encodings.as_slice() else {
-                return Err(pulsebeam_rtc::RtpConfigurationError::Unsupported);
-            };
-            if encoding.rid.is_some() {
-                return Err(pulsebeam_rtc::RtpConfigurationError::Unsupported);
-            }
-            let mid = Mid::new(&binding.mid)
-                .map_err(|_| pulsebeam_rtc::RtpConfigurationError::Unsupported)?;
-            outbound.push((
-                mid,
-                Sender {
-                    ssrc: encoding.primary.into(),
-                    pt: binding.codec.payload_type.into(),
-                    sequence_origin: None,
-                    highest_accepted: None,
-                    source: None,
-                    descriptor_writer: Default::default(),
-                    extensions: binding
-                        .extensions
-                        .iter()
-                        .map(|extension| pulsebeam_rtc::RtpExtensionInfo {
-                            id: extension.id,
-                            uri: extension.uri.as_str().into(),
-                        })
-                        .collect(),
-                },
-            ));
-        }
-        Ok(outbound)
-    }
-
-    fn apply_rtp_senders(
-        &mut self,
-        outbound: Vec<(Mid, Sender)>,
-        removed: &std::collections::BTreeSet<u32>,
-    ) {
-        self.senders
-            .retain(|_, sender| !removed.contains(&u32::from(sender.ssrc)));
-        for (mid, sender) in outbound {
-            if let Some(previous) = self.senders.get_mut(&mid)
-                && previous.ssrc == sender.ssrc
-                && previous.pt == sender.pt
-            {
-                previous.extensions = sender.extensions;
-            } else {
-                self.senders.insert(mid, sender);
-            }
-        }
-        self.rtc_needs_drain = true;
-    }
-
     pub(crate) fn update_compiled_rtp(
         &mut self,
         patch: pulsebeam_rtc::CompiledRtpConfigurationPatch,
     ) -> Result<(), pulsebeam_rtc::RtpConfigurationError> {
-        let outbound = Self::prepare_rtp_senders(
-            patch
-                .outbound
-                .iter()
-                .map(pulsebeam_rtc::CompiledRtpBinding::description),
-        )?;
-        let removed = patch.remove_encodings.clone();
+        for binding in &patch.outbound {
+            let binding = binding.description();
+            if !matches!(binding.encodings.as_slice(), [encoding] if encoding.rid.is_none())
+                || Mid::new(&binding.mid).is_err()
+            {
+                return Err(pulsebeam_rtc::RtpConfigurationError::Unsupported);
+            }
+        }
         self.rtc.update_compiled_rtp(patch)?;
-        self.apply_rtp_senders(outbound, &removed);
+        self.rtc_needs_drain = true;
         Ok(())
     }
 
@@ -827,10 +654,12 @@ impl RtcDriver {
         self.rtc_needs_drain |= accepted;
     }
     pub(crate) fn preferred_send_pt(&self, mid: Mid, _kind: MediaKind) -> Option<Pt> {
-        self.senders.get(&mid).map(|sender| sender.pt)
+        self.rtc.rtp_sender(mid.as_str()).map(|(_, pt)| pt.into())
     }
     pub(crate) fn stream_tx_ssrc(&self, mid: Mid) -> Option<Ssrc> {
-        self.senders.get(&mid).map(|sender| sender.ssrc)
+        self.rtc
+            .rtp_sender(mid.as_str())
+            .map(|(ssrc, _)| ssrc.into())
     }
     pub(crate) fn set_desired_bitrate(&mut self, bitrate: Bitrate) {
         self.rtc
@@ -1064,10 +893,7 @@ impl RtcDriver {
     }
 
     pub(crate) fn keyframe_request(&self, ssrc: u32) -> Option<KeyframeRequest> {
-        let (&mid, _) = self
-            .senders
-            .iter()
-            .find(|(_, sender)| *sender.ssrc == ssrc)?;
+        let mid = Mid::new(self.rtc.rtp_sender_mid(ssrc)?).ok()?;
         Some(KeyframeRequest {
             mid,
             rid: None,
@@ -1130,71 +956,6 @@ impl RtcDriver {
         accepted
     }
 
-    pub(crate) fn apply_rtp_command(&mut self, command: RtpWriteCommand) {
-        let Some(sender) = self.senders.get_mut(&command.mid) else {
-            return;
-        };
-        if command.rid.is_some() || sender.ssrc != command.ssrc || sender.pt != command.pt {
-            return;
-        }
-        let source = (command.publication_id, command.pkt.ssrc);
-        if sender.source != Some(source) {
-            if self.rtc.discard_pending_rtp(command.mid.as_str()).is_err() {
-                return;
-            }
-            sender.descriptor_writer.reset();
-            sender.source = Some(source);
-        }
-        let sequence = *command.pkt.seq_no;
-        let timestamp = command.pkt.rtp_ts.numer();
-        let marker = command.pkt.marker;
-        let Ok(extensions) = egress_extensions(
-            command.pkt.ext_vals,
-            &mut sender.descriptor_writer,
-            &sender.extensions,
-        ) else {
-            return;
-        };
-        if !sender.write_original_index(sequence, |index| {
-            let packet = RtpWrite {
-                sequence: index,
-                timestamp: u32::try_from(timestamp & u64::from(u32::MAX)).unwrap_or_default(),
-                marker,
-                payload: rtc_bytes(&command.pkt.payload),
-                extensions,
-            };
-            match self
-                .rtc
-                .write_rtp(self.rtc_clock.into(), command.mid.as_str(), packet)
-            {
-                Ok(()) => true,
-                Err(rejected) => {
-                    metrics::counter!("participant_rtp_write_rejected").increment(1);
-                    tracing::debug!(reason = ?rejected.reason, "RTC rejected primary RTP");
-                    false
-                }
-            }
-        }) {
-            return;
-        }
-        if command.kind == MediaKind::Video {
-            tracing::trace!(target: crate::log::TARGET_VIDEO, sequence, timestamp, marker, "Writing RTP packet");
-        }
-        self.rtc_needs_drain = true;
-        #[cfg(debug_assertions)]
-        if let Some(violation) = self.egress_guard.check(
-            command.mid,
-            command.rid,
-            sequence,
-            timestamp,
-            marker,
-            command.kind,
-        ) {
-            tracing::error!(%violation, "egress stream invariant violated");
-            #[cfg(feature = "sim")]
-            pulsebeam_runtime::fatal!("egress stream invariant violated: {violation}");
-        }
-    }
     pub(super) fn service_ingress_before_drain(&mut self) {
         if self.needs_drain() && self.has_pending_ingress() && self.rtc.can_advance_ingress() {
             self.receive_pending(self.rtc_clock);
@@ -1502,7 +1263,7 @@ mod tests {
     }
 
     #[test]
-    fn scoped_rtp_patch_commits_sender_projection_only_after_rtc_admission() {
+    fn sender_lookups_follow_only_committed_rtc_bindings() {
         use pulsebeam_rtc::{
             PacketFeedbackKind, RtcpParameters, RtpBinding, RtpCapabilities, RtpCodec,
             RtpCodecCapability, RtpCodecParameters, RtpConfigurationError, RtpConfigurationPatch,
@@ -1588,9 +1349,9 @@ mod tests {
                 BTreeSet::new(),
             ))
             .unwrap();
-        for (mid, index) in [(old_mid, 42), (keep_mid, 72)] {
-            transport.senders.get_mut(&mid).unwrap().highest_accepted = Some(index);
-        }
+        assert_eq!(transport.rtc.rtp_sender_mid(100), Some("old"));
+        assert_eq!(transport.rtc.rtp_sender_mid(101), None);
+        assert_eq!(transport.rtc.rtp_sender_mid(200), None);
         let before = transport.rtc.rtp_configuration();
         transport.rtc_needs_drain = false;
         assert_eq!(
@@ -1603,93 +1364,27 @@ mod tests {
         );
         assert_eq!(transport.rtc.rtp_configuration(), before);
         assert!(!transport.rtc_needs_drain);
-        assert_eq!(transport.senders.len(), 2);
-        assert_eq!(transport.senders[&old_mid].highest_accepted, Some(42));
-        assert_eq!(transport.senders[&keep_mid].highest_accepted, Some(72));
+        assert_eq!(transport.stream_tx_ssrc(old_mid), Some(100.into()));
+        assert_eq!(transport.stream_tx_ssrc(keep_mid), Some(300.into()));
+        assert_eq!(transport.rtc.rtp_sender_mid(400), None);
 
         let mut paused = old.clone();
         paused.encodings[0].active = false;
         transport
             .update_compiled_rtp(patch(vec![], vec![paused], BTreeSet::new()))
             .unwrap();
-        assert_eq!(transport.senders[&old_mid].highest_accepted, Some(42));
+        assert_eq!(transport.stream_tx_ssrc(old_mid), Some(100.into()));
         transport
             .update_compiled_rtp(patch(vec![], vec![new], BTreeSet::from([100])))
             .unwrap();
-        assert!(!transport.senders.contains_key(&old_mid));
-        assert_eq!(transport.senders[&Mid::from("new")].highest_accepted, None);
-        assert_eq!(transport.senders[&keep_mid].highest_accepted, Some(72));
+        assert_eq!(transport.stream_tx_ssrc(old_mid), None);
+        assert_eq!(transport.rtc.rtp_sender_mid(100), None);
+        assert_eq!(transport.rtc.rtp_sender("new"), Some((400, 96)));
+        assert_eq!(transport.stream_tx_ssrc(keep_mid), Some(300.into()));
         assert_eq!(
             transport.update_compiled_rtp(patch(vec![], vec![old], BTreeSet::new())),
             Err(RtpConfigurationError::Collision)
         );
-        assert!(!transport.senders.contains_key(&old_mid));
-    }
-
-    fn extensions(values: RtpExtensions) -> Vec<RtpExtension> {
-        let mappings = [pulsebeam_rtc::RtpExtensionInfo {
-            id: 1,
-            uri: "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay".into(),
-        }];
-        egress_extensions(values, &mut Default::default(), &mappings).unwrap()
-    }
-
-    #[test]
-    fn fresh_default_egress_does_not_inherit_ingress_delay() {
-        let ingress = RtpExtensions {
-            opaque: vec![RtpExtension {
-                uri: "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay".into(),
-                value: Bytes::from_static(&[0, 0, 20]),
-            }]
-            .into(),
-            ..Default::default()
-        };
-        assert!(extensions(ingress).is_empty());
-    }
-
-    #[test]
-    fn ingress_stream_identity_is_not_reused_on_egress() {
-        let ingress = RtpExtensions {
-            rid: Some(Rid::from("h")),
-            opaque: vec![RtpExtension {
-                uri: "urn:ietf:params:rtp-hdrext:sdes:mid".into(),
-                value: Bytes::from_static(b"source"),
-            }]
-            .into(),
-            ..Default::default()
-        };
-        assert!(extensions(ingress).is_empty());
-    }
-
-    #[test]
-    fn first_accepted_original_anchors_receiver_roc_without_resetting_late_holes() {
-        let mut sender = Sender {
-            ssrc: 1.into(),
-            pt: 111.into(),
-            sequence_origin: None,
-            highest_accepted: None,
-            source: None,
-            descriptor_writer: Default::default(),
-            extensions: [].into(),
-        };
-        assert!(!sender.write_original_index(65_535, |index| {
-            assert_eq!(index, 65_535);
-            false
-        }));
-        assert_eq!(
-            (sender.sequence_origin, sender.highest_accepted),
-            (None, None)
-        );
-        assert!(sender.write_original_index(65_536, |index| index == 0));
-        assert!(!sender.write_original_index(65_539, |index| {
-            assert_eq!(index, 3);
-            false
-        }));
-        assert_eq!(sender.highest_accepted, Some(65_536));
-        assert!(sender.write_original_index(65_539, |index| index == 3));
-        assert!(sender.write_original_index(65_537, |index| index == 1));
-        assert_eq!(sender.highest_accepted, Some(65_539));
-        assert!(sender.write_original_index(131_072, |index| index == 65_536));
-        assert!(!sender.write_original_index(65_535, |_| panic!("before sender origin")));
+        assert_eq!(transport.stream_tx_ssrc(old_mid), None);
     }
 }

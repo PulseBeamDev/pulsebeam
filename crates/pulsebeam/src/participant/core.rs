@@ -23,19 +23,15 @@ use crate::participant::effect::ParticipantEffect;
 use crate::participant::event::ParticipantSink;
 use crate::shard::router::FabricSourceHandle;
 
-#[cfg(test)]
-use crate::participant::TrackPacketRef;
 use crate::participant::{
     batcher::NetworkEgress,
     downstream::DownstreamAllocator,
-    transport::{IngressResult, RtcDriver, RtpWriteCommand, TransportPollOutput},
+    transport::{IngressResult, RtcDriver, TransportPollOutput},
     upstream::{UpstreamAllocator, UpstreamSlotKey},
 };
-#[cfg(test)]
-use crate::rtp::cache::TrackStreamCache;
 use crate::rtp::fabric_egress::{AdmissionError, CandidatePacket, SenderLeg, SourceMetadata};
 use crate::rtp::fabric_ingress::RtpIngress;
-use crate::track::{self, StreamWrite, StreamWriter, Track};
+use crate::track::{self, Track};
 
 const SLOW_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const POLL_WORK_BUDGET: usize = 256;
@@ -245,7 +241,6 @@ pub struct Connection {
     // Hot: touched on every packet
     transport: RtcDriver,
     downstream: DownstreamAllocator,
-    stream_writer: StreamWriter,
     // Warm: touched per poll cycle
     upstream: UpstreamAllocator,
     sdp_senders: HashMap<Mid, PendingSdpSender>,
@@ -305,7 +300,6 @@ impl Connection {
                 #[cfg(feature = "sim")]
                 sim_span,
             ),
-            stream_writer: StreamWriter::new(),
             participant_id: cfg.participant_id,
             connection_id: cfg.connection_id,
             upstream: UpstreamAllocator::new(ctx),
@@ -530,59 +524,6 @@ impl Connection {
         }
     }
 
-    #[cfg(test)]
-    fn on_track_packet(
-        &mut self,
-        key: TrackHandle,
-        packet: TrackPacketRef<'_>,
-        cache: Option<&TrackStreamCache>,
-    ) {
-        let Some(entry) = self.downstream.track_candidate(key) else {
-            debug_assert!(false, "a TrackPacket must target an installed track");
-            return;
-        };
-        if entry.participant_id == self.participant_id {
-            debug_assert!(false, "a forwarding plan must target a remote track");
-            return;
-        }
-        if entry.participant_id == self.participant_id {
-            debug_assert!(false, "a participant must never receive its own track");
-            return;
-        }
-        let kind = entry.publication_id.kind();
-        let participant_id = entry.participant_id;
-        let publication_id = entry.publication_id;
-        self.native_rtp_delivery(key, packet, cache);
-        match kind {
-            TrackKind::Video if self.downstream.video.has_negotiated_slots() => {
-                #[cfg(feature = "sim")]
-                crate::sim_metrics::record_forwarded_media_for(
-                    self.participant_id,
-                    packet.payload.len() as u64,
-                );
-                let promoted = self.downstream.on_forward_rtp(
-                    key,
-                    packet.arrival_ts,
-                    cache,
-                    &mut self.stream_writer,
-                );
-                let _ = promoted;
-            }
-            TrackKind::Audio if self.downstream.audio.has_negotiated_slots() => {
-                debug_assert!(cache.is_none(), "audio forwarding has no video cache");
-                let origin = crate::entity::AudioOrigin {
-                    participant: participant_id,
-                    track: publication_id,
-                };
-                self.downstream
-                    .on_forward_audio_rtp(origin, packet, &mut self.stream_writer);
-                self.downstream.take_audio_speakers_changed();
-            }
-            TrackKind::Data => debug_assert!(false, "data tracks carry bytes, not RTP"),
-            TrackKind::Audio | TrackKind::Video => {}
-        }
-    }
-
     fn on_ingress(&mut self, batch: net::RecvPacketBatch, source_shard: crate::id::ShardId) {
         self.transport.enqueue_ingress(batch, source_shard);
     }
@@ -745,54 +686,6 @@ impl Connection {
         }
     }
 
-    fn apply_one_stream_write(&mut self) -> bool {
-        if self
-            .authorization_expiry
-            .is_some_and(|expiry| expiry.is_expired_at(native_data::unix_now()))
-        {
-            // A controller renewal may be in flight; fence old work without declaring expiry terminal.
-            self.stream_writer.discard();
-            return false;
-        }
-        if let Some(write) = self.stream_writer.pop() {
-            let (pkt, publication_id, mid, rid, ssrc, pt, kind) = match write {
-                StreamWrite::Video {
-                    pkt,
-                    publication_id,
-                    mid,
-                    rid,
-                    ssrc,
-                    pt,
-                } => (pkt, publication_id, mid, rid, ssrc, pt, MediaKind::Video),
-                StreamWrite::Audio {
-                    pkt,
-                    publication_id,
-                    mid,
-                    ssrc,
-                    pt,
-                } => (pkt, publication_id, mid, None, ssrc, pt, MediaKind::Audio),
-            };
-            if self.native_receivers.owns_mid(mid)
-                && !self
-                    .native_receivers
-                    .can_write_rtp(mid, publication_id, ssrc, pt)
-            {
-                return true;
-            }
-            self.transport.apply_rtp_command(RtpWriteCommand {
-                pkt,
-                publication_id,
-                mid,
-                rid,
-                ssrc,
-                pt,
-                kind,
-            });
-            return true;
-        }
-        false
-    }
-
     pub(crate) fn poll(
         &mut self,
         now: Instant,
@@ -850,11 +743,6 @@ impl Connection {
             }
 
             if self.advance_native_source(events) {
-                continue;
-            }
-
-            if self.apply_one_stream_write() {
-                self.transport.mark_needs_drain();
                 continue;
             }
 
@@ -2220,7 +2108,6 @@ impl Connection {
         self.disconnect_reason = Some(reason);
         self.media_ingress.clear();
         self.fenced_fabric_sources.clear();
-        self.stream_writer.discard();
         self.transport.disconnect();
     }
 }

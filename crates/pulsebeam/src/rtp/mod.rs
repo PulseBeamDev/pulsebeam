@@ -3,8 +3,6 @@
 pub mod cache;
 mod extensions;
 pub use extensions::RtpExtensions;
-#[cfg(debug_assertions)]
-pub mod egress_guard;
 pub mod fabric_egress;
 pub mod fabric_ingress;
 pub mod frame_selector;
@@ -36,8 +34,6 @@ use crate::entity::{ParticipantId, PublicationKey};
 /// TODO: get these clocks from SDP instead.
 pub const VIDEO_FREQUENCY: Frequency = Frequency::NINETY_KHZ;
 pub const AUDIO_FREQUENCY: Frequency = Frequency::FORTY_EIGHT_KHZ;
-pub(crate) const PLAYOUT_DELAY_URI: &str =
-    "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
 
 #[derive(Clone, Debug)]
 pub struct AudioRtpPacket {

@@ -1,7 +1,6 @@
 mod video;
 
 use super::*;
-use crate::rtp::{AUDIO_FREQUENCY, MediaTime, RtpPacket};
 
 fn receiver_spec(
     track: PublicationKey,
@@ -83,12 +82,7 @@ pub(super) fn check_prebound(source: &Track) {
         )),
     );
     assert_eq!(participant.live(1, 1).publication_id, id.as_str());
-    assert!(participant.native_receivers.can_write_rtp(
-        Mid::from("prebound"),
-        id,
-        321.into(),
-        111u8.into()
-    ));
+    assert_eq!(participant.local_rtp_receiver(resource(1)), Some(handle));
 }
 
 pub(super) fn check(source: &Track) {
@@ -111,11 +105,7 @@ pub(super) fn check(source: &Track) {
             .preferred_send_pt(mid, MediaKind::Audio),
         Some(111u8.into())
     );
-    assert!(
-        !participant
-            .native_receivers
-            .can_write_rtp(mid, id, 321.into(), 111u8.into())
-    );
+    assert_eq!(participant.local_rtp_receiver(resource(1)), None);
     participant.native_source_binding(id, handle, true);
     for _ in 0..16 {
         if !participant.advance_native_source(&mut sink) {
@@ -147,33 +137,12 @@ pub(super) fn check(source: &Track) {
     let second = receiver_spec(id, source.meta().room.room.as_str(), "second", 322, true);
     desire(&mut participant, &mut sink, 3, 3, Some(second));
     assert_eq!(participant.live(3, 3).publication_id, id.as_str());
-    let mut packet = RtpPacket {
-        rtp_ts: MediaTime::new(960, AUDIO_FREQUENCY),
-        ..Default::default()
-    };
-    assert!(packet.ext_vals.audio_level.is_none());
-    participant.on_track_packet(handle, &packet, None);
-    let mut outputs = Vec::new();
-    while let Some(write) = participant.stream_writer.pop() {
-        let StreamWrite::Audio {
-            pkt,
-            publication_id,
-            mid,
-            ssrc,
-            pt,
-        } = write
-        else {
-            panic!("audio output")
-        };
-        assert_eq!(publication_id, id);
-        assert_eq!(pt, 111u8.into());
-        assert!(!pkt.marker);
-        outputs.push((mid, ssrc));
+    for reference in [1, 3] {
+        assert_eq!(
+            participant.local_rtp_receiver(resource(reference)),
+            Some(handle)
+        );
     }
-    assert_eq!(
-        outputs,
-        vec![(mid, 321.into()), (Mid::from("second"), 322.into())]
-    );
     desire(
         &mut participant,
         &mut sink,
@@ -205,9 +174,6 @@ pub(super) fn check(source: &Track) {
         Some(322.into())
     );
     video::check(&mut participant, &mut sink, &mut handles, source);
-    packet.seq_no = 2u64.into();
-    packet.rtp_ts = MediaTime::new(1920, AUDIO_FREQUENCY);
-    participant.on_track_packet(handle, &packet, None);
     desire(
         &mut participant,
         &mut sink,
@@ -222,22 +188,11 @@ pub(super) fn check(source: &Track) {
         )),
     );
     participant.live(1, 13);
-    assert!(
-        !participant
-            .native_receivers
-            .can_write_rtp(mid, id, 321.into(), 111u8.into())
-    );
-    assert!(
-        matches!(participant.stream_writer.pop(), Some(StreamWrite::Audio { mid, .. }) if mid == Mid::from("second"))
-    );
-    assert!(participant.stream_writer.pop().is_none());
+    assert_eq!(participant.local_rtp_receiver(resource(1)), None);
+    assert_eq!(participant.local_rtp_receiver(resource(3)), Some(handle));
     desire(&mut participant, &mut sink, 1, 14, Some(first));
     participant.live(1, 14);
-    assert!(
-        participant
-            .native_receivers
-            .can_write_rtp(mid, id, 321.into(), 111u8.into())
-    );
+    assert_eq!(participant.local_rtp_receiver(resource(1)), Some(handle));
     desire(&mut participant, &mut sink, 1, 15, None);
     assert!(!participant.downstream.audio.has_slot(mid));
     assert!(participant.downstream.audio.has_slot(Mid::from("second")));
@@ -261,17 +216,8 @@ pub(super) fn check(source: &Track) {
             break;
         }
     }
-    assert!(
-        !participant
-            .native_receivers
-            .can_write_rtp(mid, id, 321.into(), 111u8.into())
-    );
-    assert!(participant.native_receivers.can_write_rtp(
-        Mid::from("second"),
-        id,
-        322.into(),
-        111u8.into()
-    ));
+    assert_eq!(participant.local_rtp_receiver(resource(1)), None);
+    assert_eq!(participant.local_rtp_receiver(resource(3)), Some(handle));
     participant.native_source_removed(id, crate::participant::effect::TrackRemoval::SourceEnded);
     for _ in 0..16 {
         if !participant.advance_native_source(&mut sink) {

@@ -4,14 +4,15 @@
 )]
 
 use arc_swap::ArcSwap;
-use std::collections::VecDeque;
 use std::fmt::{Debug, Display};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::entity::PublicationKey;
 use crate::entity::{ParticipantId, TrackId, TrackKind};
-use crate::media::{Mid, Pt, Rid, SimulcastLayer, Ssrc};
+#[cfg(test)]
+use crate::media::Mid;
+use crate::media::{Rid, SimulcastLayer, Ssrc};
 use crate::rtp::normalize::{Normalization, StreamFacts, StreamNormalizer};
 use crate::rtp::{
     RtpPacket,
@@ -66,144 +67,112 @@ pub struct ProcessedRtp {
 pub const KEYFRAME_DEBOUNCE: Duration = Duration::from_millis(500);
 pub const MAX_SIMULCAST_LAYERS: usize = 3;
 
-/// Deferred outbound RTP write, applied by the participant core so it can
-/// service RTC output between writes.
-pub enum StreamWrite {
-    Video {
-        pkt: RtpPacket,
-        publication_id: PublicationKey,
-        mid: Mid,
-        rid: Option<Rid>,
-        ssrc: Ssrc,
-        pt: Pt,
-    },
-    Audio {
-        pkt: RtpPacket,
-        publication_id: PublicationKey,
-        mid: Mid,
-        ssrc: Ssrc,
-        pt: Pt,
-    },
-}
-
-const MAX_PENDING_STREAM_WRITES: usize = 256;
-
-/// Reusable packet queue shared by all downstream allocators for one
-/// participant. It never touches `Rtc`; callers only enqueue writes.
-pub struct StreamWriter {
-    pending: VecDeque<StreamWrite>,
-}
-
-impl Default for StreamWriter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl StreamWriter {
-    pub fn new() -> Self {
-        Self {
-            pending: VecDeque::with_capacity(64),
-        }
-    }
-
-    pub fn write_video_owned(
-        &mut self,
-        pkt: RtpPacket,
-        publication_id: PublicationKey,
-        mid: Mid,
-        rid: Option<Rid>,
-        ssrc: Ssrc,
-        pt: Pt,
-    ) {
-        self.push(StreamWrite::Video {
-            pkt,
-            publication_id,
-            mid,
-            rid,
-            ssrc,
-            pt,
-        });
-    }
-
-    pub fn write_audio_owned(
-        &mut self,
-        pkt: RtpPacket,
-        publication_id: PublicationKey,
-        mid: Mid,
-        ssrc: Ssrc,
-        pt: Pt,
-    ) {
-        self.push(StreamWrite::Audio {
-            pkt,
-            publication_id,
-            mid,
-            ssrc,
-            pt,
-        });
-    }
-
-    fn push(&mut self, write: StreamWrite) {
-        if self.pending.len() >= MAX_PENDING_STREAM_WRITES {
-            metrics::counter!("participant_stream_write_shed").increment(1);
-            return;
-        }
-        self.pending.push_back(write);
-    }
-
-    pub fn pop(&mut self) -> Option<StreamWrite> {
-        self.pending.pop_front()
-    }
-
-    pub fn discard(&mut self) {
-        self.pending.clear();
-    }
-
-    pub(crate) fn discard_mid(&mut self, mid: Mid) {
-        self.pending.retain(|write| match write {
-            StreamWrite::Audio { mid: pending, .. } | StreamWrite::Video { mid: pending, .. } => {
-                *pending != mid
-            }
-        });
-    }
-}
+#[cfg(test)]
+pub use test_writes::{StreamWrite, StreamWriter};
 
 #[cfg(test)]
-mod stream_writer_tests {
+mod test_writes {
     use super::*;
+    use crate::media::Pt;
+    use std::collections::VecDeque;
 
-    #[test]
-    fn pending_fanout_is_bounded_and_preserves_accepted_order() {
-        let connection = crate::entity::ConnectionId::new();
-        let audio = connection.fixture_publication(TrackKind::Audio, "a");
-        let video = connection.fixture_publication(TrackKind::Video, "v");
-        let mut writer = StreamWriter::new();
-        for index in 0..MAX_PENDING_STREAM_WRITES.saturating_mul(2) {
-            let packet = RtpPacket {
-                seq_no: u64::try_from(index).unwrap().into(),
-                ..Default::default()
-            };
-            if index.is_multiple_of(2) {
-                writer.write_video_owned(packet, video, Mid::from("v"), None, 1.into(), 96.into());
-            } else {
-                writer.write_audio_owned(packet, audio, Mid::from("a"), 2.into(), 111.into());
+    pub enum StreamWrite {
+        Video {
+            pkt: RtpPacket,
+            publication_id: PublicationKey,
+            mid: Mid,
+            rid: Option<Rid>,
+            ssrc: Ssrc,
+            pt: Pt,
+        },
+        Audio {
+            pkt: RtpPacket,
+            publication_id: PublicationKey,
+            mid: Mid,
+            ssrc: Ssrc,
+            pt: Pt,
+        },
+    }
+
+    const MAX_PENDING_STREAM_WRITES: usize = 256;
+
+    /// Reusable packet queue shared by all downstream allocators for one
+    /// participant. It never touches `Rtc`; callers only enqueue writes.
+    pub struct StreamWriter {
+        pending: VecDeque<StreamWrite>,
+    }
+
+    impl Default for StreamWriter {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl StreamWriter {
+        pub fn new() -> Self {
+            Self {
+                pending: VecDeque::with_capacity(64),
             }
         }
-        for index in 0..MAX_PENDING_STREAM_WRITES {
-            let (StreamWrite::Video { pkt, .. } | StreamWrite::Audio { pkt, .. }) =
-                writer.pop().unwrap();
-            assert_eq!(*pkt.seq_no, u64::try_from(index).unwrap());
+
+        pub fn write_video_owned(
+            &mut self,
+            pkt: RtpPacket,
+            publication_id: PublicationKey,
+            mid: Mid,
+            rid: Option<Rid>,
+            ssrc: Ssrc,
+            pt: Pt,
+        ) {
+            self.push(StreamWrite::Video {
+                pkt,
+                publication_id,
+                mid,
+                rid,
+                ssrc,
+                pt,
+            });
         }
-        assert!(writer.pop().is_none());
-        writer.write_audio_owned(
-            RtpPacket::default(),
-            audio,
-            Mid::from("a"),
-            2.into(),
-            111.into(),
-        );
-        writer.discard();
-        assert!(writer.pop().is_none());
+
+        pub fn write_audio_owned(
+            &mut self,
+            pkt: RtpPacket,
+            publication_id: PublicationKey,
+            mid: Mid,
+            ssrc: Ssrc,
+            pt: Pt,
+        ) {
+            self.push(StreamWrite::Audio {
+                pkt,
+                publication_id,
+                mid,
+                ssrc,
+                pt,
+            });
+        }
+
+        fn push(&mut self, write: StreamWrite) {
+            if self.pending.len() >= MAX_PENDING_STREAM_WRITES {
+                metrics::counter!("participant_stream_write_shed").increment(1);
+                return;
+            }
+            self.pending.push_back(write);
+        }
+
+        pub fn pop(&mut self) -> Option<StreamWrite> {
+            self.pending.pop_front()
+        }
+
+        pub fn discard(&mut self) {
+            self.pending.clear();
+        }
+
+        pub(crate) fn discard_mid(&mut self, mid: Mid) {
+            self.pending.retain(|write| match write {
+                StreamWrite::Audio { mid: pending, .. }
+                | StreamWrite::Video { mid: pending, .. } => *pending != mid,
+            });
+        }
     }
 }
 
@@ -777,6 +746,12 @@ struct WanLadderLease {
 }
 
 impl VideoTrack {
+    pub(crate) fn whole_height(&self, encoding: SourceEncoding) -> Option<u32> {
+        let snapshot = self.stats.0.load();
+        let (_, layer) = snapshot.layers.iter().find(|(id, _)| *id == encoding)?;
+        (layer.observed_height != 0).then_some(layer.observed_height)
+    }
+
     pub(crate) fn uses_spatial_dd(&self) -> bool {
         self.guarantees_video_dd
             && self.format.as_ref().is_some_and(|format| {

@@ -77,21 +77,4 @@ impl VideoAllocator {
             self.tracks.remove(key);
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn on_owned_rtp(
-        &mut self,
-        mid: Mid,
-        track: PublicationKey,
-        arrival: Instant,
-        cache: Option<&TrackStreamCache>,
-        writer: &mut StreamWriter,
-    ) -> bool {
-        self.owned_slots
-            .get(&mid.into())
-            .and_then(|key| self.slots.get_mut(*key))
-            .is_some_and(|slot| {
-                slot.assignment == Some(track) && slot.on_rtp(track, arrival, cache, writer)
-            })
-    }
 }

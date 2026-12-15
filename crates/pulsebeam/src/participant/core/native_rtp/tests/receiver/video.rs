@@ -1,6 +1,5 @@
 use super::*;
 use crate::media::{Rid, SimulcastLayer};
-use crate::rtp::cache::TrackStreamCache;
 use crate::rtp::test_utils::H264StreamBuilder;
 
 fn receiver_spec(track: PublicationKey, room: &str, mid: &str, ssrc: u32) -> wire::ResourceSpec {
@@ -34,72 +33,23 @@ fn receiver_spec(track: PublicationKey, room: &str, mid: &str, ssrc: u32) -> wir
     }
 }
 
-fn feed(
-    participant: &mut NativeParticipant,
-    handle: TrackHandle,
-    tx: &mut track::UpstreamTrack,
-    cache: &mut TrackStreamCache,
-    frames: &mut H264StreamBuilder,
-    height: Option<u32>,
-) {
-    use pulsebeam_core::vla::{
-        ResolutionAndFramerate, SimulcastStreamAllocation, SpatialLayerAllocation,
-        TemporalLayerAllocation, VideoLayersAllocation,
-    };
-    let rid = Rid::from("q");
+fn feed(tx: &mut track::UpstreamTrack, frames: &mut H264StreamBuilder, height: u16) {
+    // One stream, one temporal target at 50 kbps. VLA dimensions are zero based.
+    let [wh, wl] = height.saturating_mul(2).saturating_sub(1).to_be_bytes();
+    let [hh, hl] = height.saturating_sub(1).to_be_bytes();
     let mut last_arrival = Instant::now();
-    for (index, mut raw) in frames.keyframe(2).into_iter().enumerate() {
-        raw.ext_vals.rid = Some(rid);
-        if index == 0
-            && let Some(height) = height
-        {
-            raw.ext_vals
-                .set_video_layers_allocation(VideoLayersAllocation {
-                    current_simulcast_stream_index: 0,
-                    simulcast_streams: vec![SimulcastStreamAllocation {
-                        spatial_layers: vec![SpatialLayerAllocation {
-                            temporal_layers: vec![TemporalLayerAllocation {
-                                cumulative_kbps: 50,
-                            }],
-                            resolution_and_framerate: Some(ResolutionAndFramerate {
-                                width: height.saturating_mul(2),
-                                height,
-                                framerate: 30,
-                            }),
-                        }],
-                    }],
-                });
+    for (index, packet) in frames.keyframe(2).into_iter().enumerate() {
+        last_arrival = packet.arrival_ts;
+        let mut incoming = primary_packet(&packet);
+        if index == 0 {
+            incoming.extensions.push(pulsebeam_rtc::RtpExtension {
+                uri: pulsebeam_core::vla::URI.into(),
+                value: bytes::Bytes::from(vec![1, 0, 50, wh, wl, hh, hl, 30]),
+            });
         }
-        last_arrival = raw.arrival_ts;
-        let processed = tx.monitor.process(Some(&rid), raw);
-        for packet in processed.first.into_iter().chain(processed.remaining) {
-            assert!(cache.push(packet.clone()).is_none());
-            participant.on_track_packet(handle, &packet, Some(cache));
-        }
+        tx.monitor.measure_fabric(Some(Rid::from("q")), &incoming);
     }
     tx.poll_stats(last_arrival);
-}
-
-fn outputs(
-    participant: &mut NativeParticipant,
-    id: PublicationKey,
-) -> std::collections::BTreeSet<Mid> {
-    let mut mids = std::collections::BTreeSet::new();
-    while let Some(write) = participant.stream_writer.pop() {
-        let StreamWrite::Video {
-            publication_id,
-            mid,
-            pt,
-            ..
-        } = write
-        else {
-            panic!("video output")
-        };
-        assert_eq!(publication_id, id);
-        assert_eq!(pt, 96u8.into());
-        mids.insert(mid);
-    }
-    mids
 }
 
 pub(super) fn check(
@@ -187,44 +137,23 @@ pub(super) fn check(
     }
     let a = Mid::from("video-a");
     let b = Mid::from("video-b");
-    assert!(
-        participant
-            .native_receivers
-            .can_write_rtp(a, id, 801.into(), 96u8.into())
-    );
-    assert!(
-        !participant
-            .native_receivers
-            .can_write_rtp(a, audio.id(), 801.into(), 96u8.into())
-    );
-    assert!(
-        !participant
-            .native_receivers
-            .can_write_rtp(a, id, 803.into(), 96u8.into())
-    );
-    assert!(
-        !participant
-            .native_receivers
-            .can_write_rtp(a, id, 801.into(), 97u8.into())
-    );
-    assert!(!participant.native_receivers.can_write_rtp(
-        Mid::from("unknown"),
-        id,
-        801.into(),
-        96u8.into()
-    ));
+    for (reference, mid, ssrc) in [(5, a, 801), (7, b, 803)] {
+        assert_eq!(
+            participant.local_rtp_receiver(resource(reference)),
+            Some(handle)
+        );
+        assert_eq!(participant.transport.stream_tx_ssrc(mid), Some(ssrc.into()));
+        assert_eq!(
+            participant
+                .transport
+                .preferred_send_pt(mid, MediaKind::Video),
+            Some(96u8.into())
+        );
+    }
+    let allocated =
+        |p: &NativeParticipant, mid: Mid| p.direct_selected_target(mid.into(), id, None).is_some();
     let mut frames = H264StreamBuilder::new(991, 100, 0, Instant::now());
-    let mut cache = TrackStreamCache::new();
-    feed(participant, handle, &mut tx, &mut cache, &mut frames, None);
-    assert_eq!(outputs(participant, id), [a, b].into());
-    feed(
-        participant,
-        handle,
-        &mut tx,
-        &mut cache,
-        &mut frames,
-        Some(180),
-    );
+    feed(&mut tx, &mut frames, 180);
     let mut updated = receiver_spec(id, audio.meta().room.room.as_str(), "video-a", 801);
     let Some(wire::resource_settings::Receive::Video(options)) = updated
         .settings
@@ -236,7 +165,6 @@ pub(super) fn check(
     options.min_fps = Some(2);
     desire(participant, sink, 5, 8, Some(updated));
     participant.live(5, 8);
-    assert_eq!(outputs(participant, id), [b].into());
     let mut bounded = receiver_spec(id, audio.meta().room.room.as_str(), "video-a", 801);
     let Some(wire::resource_settings::Receive::Video(options)) = bounded
         .settings
@@ -249,32 +177,16 @@ pub(super) fn check(
     desire(participant, sink, 5, 9, Some(bounded.clone()));
     participant.live(5, 9);
     participant.update_downstream_allocations(Instant::now());
-    feed(participant, handle, &mut tx, &mut cache, &mut frames, None);
-    assert_eq!(outputs(participant, id), [a, b].into());
-    // No allocation pass between the new declaration and the output boundary.
-    feed(
-        participant,
-        handle,
-        &mut tx,
-        &mut cache,
-        &mut frames,
-        Some(720),
-    );
-    assert_eq!(outputs(participant, id), [b].into());
-    feed(
-        participant,
-        handle,
-        &mut tx,
-        &mut cache,
-        &mut frames,
-        Some(180),
-    );
-    assert_eq!(outputs(participant, id), [b].into());
+    assert!(allocated(participant, a) && allocated(participant, b));
+    assert!(participant.whole_video_allowed(resource(5)));
+    feed(&mut tx, &mut frames, 720);
+    assert!(!participant.whole_video_allowed(resource(5)));
+    assert!(participant.whole_video_allowed(resource(7)));
     participant.update_downstream_allocations(Instant::now());
-    feed(participant, handle, &mut tx, &mut cache, &mut frames, None);
-    // Existing clean-frame recovery may wait its bounded alignment grace.
-    feed(participant, handle, &mut tx, &mut cache, &mut frames, None);
-    assert_eq!(outputs(participant, id), [a, b].into());
+    feed(&mut tx, &mut frames, 180);
+    assert!(!allocated(participant, a) && allocated(participant, b));
+    participant.update_downstream_allocations(Instant::now());
+    assert!(allocated(participant, a) && allocated(participant, b));
     if let Some(wire::resource_settings::Receive::Video(options)) = bounded
         .settings
         .as_mut()
@@ -285,8 +197,7 @@ pub(super) fn check(
     desire(participant, sink, 5, 10, Some(bounded));
     participant.live(5, 10);
     participant.update_downstream_allocations(Instant::now());
-    feed(participant, handle, &mut tx, &mut cache, &mut frames, None);
-    assert_eq!(outputs(participant, id), [b].into());
+    assert!(!allocated(participant, a) && allocated(participant, b));
     desire(participant, sink, 5, 11, None);
     assert!(!participant.downstream.video.has_slot(a));
     assert!(participant.downstream.video.has_slot(b));
@@ -302,11 +213,7 @@ pub(super) fn check(
             break;
         }
     }
-    assert!(
-        !participant
-            .native_receivers
-            .can_write_rtp(b, id, 803.into(), 96u8.into())
-    );
+    assert_eq!(participant.local_rtp_receiver(resource(7)), None);
     desire(participant, sink, 7, 12, None);
     assert!(!participant.downstream.video.has_slot(b));
     assert!(

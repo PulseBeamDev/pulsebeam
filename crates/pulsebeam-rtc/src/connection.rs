@@ -418,6 +418,16 @@ impl RtcConnection {
         self.rtp_configuration.snapshot()
     }
 
+    /// Installed primary SSRC and payload type for a single-encoding MID, even when paused.
+    pub fn rtp_sender(&self, mid: &str) -> Option<(u32, u8)> {
+        self.egress.rtp_sender(mid)
+    }
+
+    /// Resolve an installed outbound primary, never a retired or repair SSRC.
+    pub fn rtp_sender_mid(&self, primary: u32) -> Option<&str> {
+        self.egress.sender_mid(primary)
+    }
+
     /// The committed receive metadata for a typed inbound primary SSRC.
     /// Metadata remains available while the encoding is paused, but not after
     /// retirement. A bootstrap-only or outbound identity has no typed binding.

@@ -160,33 +160,6 @@ impl NativeReceivers {
         self.deadlines.first().map(|(deadline, _)| *deadline)
     }
 
-    pub(super) fn owns_mid(&self, mid: Mid) -> bool {
-        self.mids.contains_key(&mid)
-    }
-
-    pub(super) fn can_write_rtp(
-        &self,
-        mid: Mid,
-        track: PublicationKey,
-        ssrc: Ssrc,
-        pt: Pt,
-    ) -> bool {
-        let Some(receiver) = self
-            .mids
-            .get(&mid)
-            .and_then(|reference| self.receivers.get(reference))
-        else {
-            return false;
-        };
-        let ReceiveTransport::Rtp(rtp) = &receiver.transport else {
-            return false;
-        };
-        receiver.source == track
-            && rtp.ssrc() == ssrc
-            && rtp.payload_type() == pt
-            && self.receiver_ready(receiver)
-    }
-
     pub(super) fn active_match(&self, reference: u64, authority: &crate::fabric::Match) -> bool {
         self.receivers.get(&reference).is_some_and(|receiver| {
             receiver.direct.contains_key(&authority.id()) && self.receiver_ready(receiver)
@@ -1052,6 +1025,31 @@ impl Connection {
         };
         !self.native_callback_fenced(reference)
             && self.native_receivers.active_match(reference, authority)
+            && (authority.source().emission().selects_dd_encoding()
+                || self.whole_video_allowed(reference))
+    }
+
+    pub(super) fn whole_video_allowed(&self, reference: u64) -> bool {
+        let Some(receiver) = self.native_receivers.receivers.get(&reference) else {
+            return false;
+        };
+        let Some(ceiling) = receiver.video.and_then(|policy| policy.height_ceiling) else {
+            return true;
+        };
+        // A new VLA can invalidate the selected encoding between allocation and submission.
+        let output = receiver.transport.output();
+        let Some((encoding, _)) = self
+            .downstream
+            .video
+            .selected_source(output, receiver.source)
+        else {
+            return false;
+        };
+        self.native_receivers
+            .video_source(output, receiver.source)
+            .and_then(Track::as_video)
+            .and_then(|video| video.whole_height(encoding))
+            .is_some_and(|height| height <= ceiling)
     }
 
     pub(crate) fn observe_temporal_structure(
@@ -1139,11 +1137,8 @@ impl Connection {
             .get_mut(&reference)
             .ok_or(ExecutionFailureKind::Retired)?;
         if let ReceiveTransport::Rtp(rtp) = &receiver.transport {
-            if !active {
-                self.stream_writer.discard_mid(rtp.mid());
-                if !self.transport.discard_rtp(rtp.mid()) {
-                    return Err(ExecutionFailureKind::Internal);
-                }
+            if !active && !self.transport.discard_rtp(rtp.mid()) {
+                return Err(ExecutionFailureKind::Internal);
             }
             rtp.set_active(&mut self.transport, active)
                 .map_err(ExecutionFailureKind::from)?;
@@ -1210,16 +1205,11 @@ impl Connection {
         let Some(now) = self.finish_native_preparation(work) else {
             return;
         };
-        if let Some(mid) = discard {
-            if !self.transport.discard_rtp(mid) {
-                self.record_native_preparation(
-                    work,
-                    Err(ExecutionFailureKind::Internal.into()),
-                    now,
-                );
-                return;
-            }
-            self.stream_writer.discard_mid(mid);
+        if let Some(mid) = discard
+            && !self.transport.discard_rtp(mid)
+        {
+            self.record_native_preparation(work, Err(ExecutionFailureKind::Internal.into()), now);
+            return;
         }
         if let Err(code) = self.set_receiver_gate(reference, ready, video_options) {
             self.record_native_preparation(work, Err(code.into()), now);
@@ -1274,7 +1264,6 @@ impl Connection {
             }
             ReceiveTransport::Rtp(rtp) => {
                 self.media_egress.remove(&rtp.mid());
-                self.stream_writer.discard_mid(rtp.mid());
                 if rtp.kind == MediaKind::Audio {
                     self.downstream.audio.remove_owned_slot(rtp.mid());
                 }
@@ -1418,54 +1407,5 @@ impl Connection {
         self.record_native_resource_observation(
             crate::participant::policy::ResourceObservation::Released { binding: reference },
         );
-    }
-
-    #[cfg(test)]
-    pub(in crate::participant::core) fn native_rtp_delivery(
-        &mut self,
-        handle: TrackHandle,
-        packet: &crate::rtp::RtpPacket,
-        cache: Option<&crate::rtp::cache::TrackStreamCache>,
-    ) {
-        if self.disconnect_reason.is_some()
-            || self
-                .authorization_expiry
-                .is_none_or(|expiry| expiry.is_expired_at(super::native_data::unix_now()))
-        {
-            return;
-        }
-        let receivers = &mut self.native_receivers;
-        for receiver in receivers.receivers.values_mut() {
-            let ready = receiver.enabled
-                && receiver.opened
-                && !receiver.retiring
-                && receivers
-                    .sources
-                    .get(receiver.source.as_bytes())
-                    .is_some_and(|source| {
-                        !source.retired
-                            && source.bound
-                            && source.handle == Some(handle)
-                            && receiver.handle == Some(handle)
-                    });
-            if ready && let ReceiveTransport::Rtp(rtp) = &mut receiver.transport {
-                if receiver.video.is_some() {
-                    self.downstream.video.on_owned_rtp(
-                        rtp.mid(),
-                        receiver.source,
-                        packet.arrival_ts,
-                        cache,
-                        &mut self.stream_writer,
-                    );
-                } else {
-                    self.downstream.audio.on_owned_rtp(
-                        rtp.mid(),
-                        receiver.source,
-                        packet,
-                        &mut self.stream_writer,
-                    );
-                }
-            }
-        }
     }
 }

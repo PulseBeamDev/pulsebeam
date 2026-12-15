@@ -7,6 +7,22 @@ use crate::participant::core::native_data::tests::{
 };
 use crate::participant::event::test_utils::MockParticipantSink;
 
+fn primary_packet(packet: &crate::rtp::RtpPacket) -> pulsebeam_rtc::RtpPacket {
+    pulsebeam_rtc::RtpPacket {
+        position: *packet.seq_no,
+        arrival: packet.arrival_ts.into(),
+        header: pulsebeam_rtc::RtpHeader {
+            sequence: u16::try_from(*packet.seq_no).unwrap(),
+            timestamp: u32::try_from(packet.rtp_ts.numer()).unwrap(),
+            ssrc: *packet.ssrc,
+            payload_type: 96,
+            marker: packet.marker,
+        },
+        payload: bytes::Bytes::copy_from_slice(&packet.payload),
+        extensions: Vec::new(),
+    }
+}
+
 fn opus() -> wire::CodecFormat {
     wire::CodecFormat::from(wire::codec_format::Codec::Opus(
         wire::OpusParameters::default(),
@@ -577,19 +593,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         let mut builder = crate::rtp::test_utils::H264StreamBuilder::new(ssrc, 1000, 90_000, now);
         for packet in builder.keyframe(2) {
             assert!(packet.ext_vals.rid.is_none());
-            let incoming = pulsebeam_rtc::RtpPacket {
-                position: *packet.seq_no,
-                arrival: packet.arrival_ts.into(),
-                header: pulsebeam_rtc::RtpHeader {
-                    sequence: u16::try_from(*packet.seq_no).unwrap(),
-                    timestamp: u32::try_from(packet.rtp_ts.numer()).unwrap(),
-                    ssrc,
-                    payload_type: 96,
-                    marker: packet.marker,
-                },
-                payload: bytes::Bytes::copy_from_slice(&packet.payload),
-                extensions: Vec::new(),
-            };
+            let incoming = primary_packet(&packet);
             participant.measure_incoming_rtp(incoming, Mid::from("camera"), None, now, &mut sink);
         }
         assert_eq!(
