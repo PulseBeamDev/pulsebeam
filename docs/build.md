@@ -186,9 +186,7 @@ Owner targets are authoritative for selection and dependencies. An owner's
 `:fast` may include package contracts and need not have the root cheap gate's
 cost. Ignored exploratory cases, advisory seed sweeps and privileged diagnostics
 remain outside ordinary acceptance. The native lifecycle case is required in
-the ordinary simulation gate, replay and sweep. Its
-[historical native-str0m DTLS exclusion](https://github.com/PulseBeamDev/pulsebeam/blob/main/crates/pulsebeam-simulator/docs/native-dtls-exception.md)
-was retired by the native-agent libwebrtc cutover, not by a server DTLS patch.
+the ordinary simulation gate, replay and sweep.
 Focused simulation evidence does not waive shared browser or production checks.
 
 Targeted selection uses the owning target and its harness:
@@ -299,7 +297,7 @@ the comparison incomplete.
 
 | Behavior | Authoritative proof | Fidelity limit |
 | --- | --- | --- |
-| System policy: loss, recovery, ordering, history and cross-shard behavior | Deterministic native/SFU simulation | Component models do not replace the integrated system oracles. |
+| System policy: loss, recovery, ordering, history and cross-worker behavior | Deterministic native/SFU simulation | Component models do not replace the integrated system oracles. |
 | Supported emitted JS/WASM ABI and lifecycle paths | Web owner's pinned-Node artifact tests | Instantiate real emitted WASM and call generated exports. Controlled sender completions exercise ownership and cancellation, not negotiated RTC, codecs or browser compatibility. Node is a QA host, not a supported browser substitute for applications. |
 | React lifecycle, capture and playback policy; Meet join, identity, topics, credentials and Leave | Owner component tests in pinned Node with real React and Happy DOM | Render production hooks and component trees with effects, subscriptions, events and unmounts. Only external runtime snapshots, capture, geometry and playback outcomes are modeled. No real layout, decoding, autoplay security or connected-media claim. Credential observation covers exercised flows, including transient effects, not every possible application path. |
 | Irreducible Web-platform glue and displayed Meet media | Required Web and Meet browser owners | Shipped SDK and Meet export with a local SFU. The SDK checks decoding, restart fencing and gesture-sensitive recovery; Meet checks advancing selected sources and old-track retirement. Neither proves public hosting. |

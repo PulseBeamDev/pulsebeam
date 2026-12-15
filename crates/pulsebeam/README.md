@@ -10,9 +10,8 @@ Read these contracts before changing the corresponding subsystem:
 - [Naming boundaries](docs/naming.md)
 - [Dataplane ownership and movement](docs/shard-owned-dataplane.md)
 - [Packet routing and subscriber grants](docs/routing.md)
-- [Cluster topology and ownership (proposed)](docs/cluster.md)
+- [Cluster topology and ownership](docs/cluster.md)
 - [Linux server requirements](docs/linux-only.md)
-- [Architecture diagram](docs/architecture.svg)
 
 ## Execution and placement
 
@@ -84,9 +83,9 @@ and simulation tests cover those runtime boundaries separately.
 ## Experimental cluster membership
 
 Clustering is opt-in. Gossip provides membership observations, not ownership
-or authorization. An optional, statically provisioned pair of nodes can exchange
-Native ownership facts and relay explicitly subscribed publications. The broader
-[cluster coordination design](docs/cluster.md) remains proposed.
+or authorization. Provisioned peers exchange ownership facts. Authorized
+regional adjacencies can relay publications across multiple hops without
+a direct path between endpoints. See [cluster topology and ownership](docs/cluster.md).
 
 **Use gossip only on a trusted, access-restricted network.** It is neither
 authenticated nor encrypted; `cluster.id` is not an authentication credential.

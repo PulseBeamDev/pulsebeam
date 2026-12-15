@@ -8,13 +8,13 @@ cover isolated replay, advisory seed search and scoreboard generation.
 ## Choose the observation boundary
 
 Keep pure allocation, admission and generator decisions in unit tests. Use an
-authored simulation for a specific lifecycle, transport, decode or cross-shard
+authored simulation for a specific lifecycle, transport, decode or cross-worker
 regression, and generated properties for claims that hold across their declared
 network and demand premises. Remove duplicate proof only when the regression,
 premises and observation boundary are the same.
 
 A differential should compare user-visible behavior at the intended granularity.
-For shard placement, compare decoded origins and whether each viewer was served,
+For worker placement, compare decoded origins and whether each viewer was served,
 not byte equality: different layouts can legitimately schedule different packets.
 Frame counts do not replace decoder correctness, and a nonblank temporal-layer
 experience does not establish watchable framerate or bounded freezes.
@@ -80,7 +80,7 @@ Compare application inputs with documented SDK snapshots and actual recipient
 output after bounded protocol progress. Active admission correlation uses the
 HTTP offer's ICE identity and active native statistics from the pinned backend;
 missing or ambiguous identity fails instead of selecting the latest HTTP reply.
-Private control/shard projections are not correctness observations. Their
+Private controller and service state are not correctness observations. Their
 structural invariants belong inline in their production owners.
 
 Automatic audio must cover every live source when it fits, or fill the remaining
@@ -227,7 +227,7 @@ programs with the same reached claim and failure phase; it does not count
 filtered no-ops as exercise. The bounded reducer retains the best candidate it
 actually evaluated, not a claim of global minimality.
 
-Transition checks permit outstanding intent and lagging shard projections.
+Transition checks permit outstanding intent and pending service installations.
 Retirement fences use each owner's generation rather than a global atomic
 snapshot. After the final repair/recovery command, exact convergence and fresh
 decoded intended-origin delivery must complete within the existing 30-second
@@ -312,8 +312,7 @@ browser evidence for SSRC/SDP compatibility and production transport evidence
 distinct from simulation. Audio origin/slot checks do not establish perceptual
 audio quality. Temporal nonblank checks do not establish smooth playback.
 
-The [historical native-str0m DTLS exception](native-dtls-exception.md) is retired
-after replacement libwebrtc lifecycle proof. The native case is required by
+The native libwebrtc lifecycle case is required by
 ordinary fast, replay and sweep selection. Ignored subprocess fixtures remain
 separate from product acceptance; focused native proof does not waive shared
 browser or production checks.

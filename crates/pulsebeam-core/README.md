@@ -11,7 +11,7 @@ preserved. Participant-JWT generation belongs to the Rust server SDK; core does
 not depend on an SDK. Development-token orchestration belongs to the CLI and
 test fixtures, not core.
 
-The crate must remain independent of the server's shard runtime. Types here may
+The crate must remain independent of the server's execution runtime. Types here may
 be used on either side of the wire, so parsing must validate hostile input and
 avoid assumptions tied to one executor or operating system.
 

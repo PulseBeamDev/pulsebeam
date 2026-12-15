@@ -134,11 +134,11 @@ Its test-only encoded ladder fixture does not extend the public SDK contract.
   controlled plain-TCP framing and same-participant recovery. This is not general
   production TCP/TLS or TURN qualification.
 - `tests::tcp_transport::`: established-stream simulator reliability, including
-  one pooled HTTP connection with exactly one POST admission and capacity-one
-  receive backpressure through FIN retransmission. SYN and final socket teardown
+  one pooled HTTP connection with exactly one POST admission and a full byte
+  window through FIN retransmission. SYN and final socket teardown
   retain the simulator's existing semantics; this is not general TCP qualification.
 - `tests::video::whole_source_fabric_h264_reaches_native_decoder` and its
-  same-shard counterpart check decoded 720p H.264 from a single encoding without
+  same-worker counterpart check decoded 720p H.264 from a single encoding without
   a dependency descriptor. Native State rejects simulcast publications that do
   not negotiate the dependency descriptor.
 

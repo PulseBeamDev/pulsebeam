@@ -196,9 +196,8 @@ See the [contributor testing contract](../../docs/build.md#testing-contract) for
 workspace gates and evidence reuse. `//crates/pulsebeam-simulator:fast` runs all
 ordinary simulator cases through separate media and membership owners. There is
 no fast/slow workload selector; historical `::slow::` case names are ordinary
-cases too. Native media/topics/reconnect/close runs in this gate and replay. The
-[historical native-str0m DTLS exception](docs/native-dtls-exception.md) is retired;
-focused controlled proof does not replace shared browser or production evidence.
+cases too. Native media, topics, reconnect and close run in this gate and
+replay. Controlled peers do not replace browser or production evidence.
 
 - `./bazel test //crates/pulsebeam-simulator:fast` runs the complete simulator gate.
   Use `:media_fast` for media and `:mixed_topics` for Lite and Native topic

@@ -61,13 +61,37 @@ representation alone does not establish a backend's support for a receive policy
 Web and Native use negotiated SCTP stream 1 for resource control. The channel
 is unordered with zero retransmissions. Each message carries one RTP packet.
 Only a correlated reply settles a request, not a local send completion.
-Topic payloads use separate negotiated streams with
-resource-owned bindings. Core can reuse a payload stream within the same
+Data bindings use separate negotiated streams. Each binary message carries
+one RTP packet or one RTCP compound. SCTP owns congestion on this leg.
+Reports and negotiated refresh do not enable NACK or RTX. Core can reuse a payload stream within the same
 connection only after resource cutoff and a backend close completion proving
 both reset directions on the original healthy association, settled sends, and
 fenced old-lifetime delivery. A failed or unproven reset never permits reuse.
 `DataChannelSpec.negotiated_id` is a physical stream ID, separate from the
 logical `ChannelId` used for host callbacks.
+
+## Packet and message delivery
+
+Choose packet handles when the application owns encoding, loss handling and
+framing. Choose topics to receive complete messages. Both use `TrackKind::Data`
+permissions and literal, case-sensitive labels. Neither consumes a camera or
+microphone slot. A catalog result describes admitted packet capabilities, not
+a codec agreement or a grant to subscribe.
+
+`PacketEvent::Ready` reports the negotiated clock, packet ceiling and required
+metadata. `Primary` carries the extended position, arrival time and payload.
+`Write` reports local host acceptance or refusal. Reports, refresh and BYE are
+separate events. The portable ceiling includes the RTP header,
+extensions and application bytes. See [Lite packet budgets](../pulsebeam-agent-lite/README.md#agree-on-an-application-format).
+
+Only `message` interprets the ten-byte topic prefix: a network-order 64-bit
+message sequence and 16-bit byte offset. Each message uses one 90 kHz
+sampling timestamp and a final marker. Empty messages have offset zero and
+the marker set. A message can contain up to 65,536 application bytes. Neither
+a missing pre-join prefix nor silence after the last complete message proves
+loss. A proven unrecoverable gap ends the affected Reliable reader, is
+reported to Unreliable readers and can be superseded for Latest readers.
+There is no whole-message retransmission or remote receipt.
 
 ## Prepared reception
 
@@ -150,8 +174,7 @@ another consumer's finite ceiling.
 
 An inherited topic reader waits for a discovery hint. An explicit reader
 chooses its own delivery policy. Readers of the same publication share packet
-assembly, but a gap ends only reliable readers. Unreliable readers see the
-gap and latest readers can supersede older messages. Hosts own browser
+assembly but retain independent delivery policies. Hosts own browser
 objects, pending reads, and physical teardown.
 
 `Agent::send_data` admits owned binary payloads and retains producer interest for
@@ -162,7 +185,7 @@ returned ticket through `Notification::DataSendFinished`. Success is not a remot
 receipt acknowledgment. Latest
 supersession, disconnect, terminal or channel failure, binding replacement,
 timeout, and host rejection settle affected tickets without retargeting bytes.
-The legacy native `SendTopic` command retains its queue-admission semantics.
+`AgentCommand::SendTopic` reports local queue admission only.
 
 Report host failures through `Agent::host_failed` rather than overriding a
 snapshot. Core owns failure notification, pending-send rejection, and explicit

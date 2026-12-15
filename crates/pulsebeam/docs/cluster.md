@@ -1,128 +1,70 @@
 # Cluster topology and ownership
 
-**Status:** broader cluster coordination and the room coordinator described
-here are proposed. The server implements local socket placement, gossip
-observations, and an optional [two-node Native ownership Link](../README.md#provision-a-two-node-native-ownership-link).
-The provisioned Link does not elect a coordinator or learn ownership from
-gossip. This design is not an availability guarantee.
-
-The goal is to let one logical room span nodes while keeping WebRTC
-connections and packet processing locally owned. Clients reconstruct desired
-state after failures; the cluster reconstructs only the derived room view and
-forwarding topology.
-
-## Terminology
-
-| Term | Scope and meaning |
-| --- | --- |
-| **Room** (`RoomId`) | Logical room spanning zero or more nodes. Identity, not an execution or leadership unit. |
-| **Node** (`NodeId`) | Process owning its connections. |
-| **Room snapshot** | The live connection and publication facts one node reports for a project and room. |
-| **RoomCoordinator** | Proposed rendezvous-selected node deriving a room-wide view from owner snapshots. It does not own remote connections. |
-| **Publication** | One incarnation of a publisher's named track. The server issues the `PublicationId`. Neither a track name nor a subscription selector is a routing coordinate. |
-
-## Authority: desired state versus live facts
-
-| Owner | Authoritative for | Must not own |
-| --- | --- | --- |
-| **Client** | Desired publishing, receiving, and media preferences; reapplies them on reconnection. | Server transport state, current route placements, or other participants' connections. |
-| **Connection-owning node** | Accepted connection incarnation, live publications, subscription intent, transport and service placement. | Connections on another node. |
-| **RoomCoordinator** | Its derived room-wide view and cross-node forwarding decisions based on owner reports. | Mutable connection state on participant-owning nodes. |
+Use [regional adjacencies](../README.md#regional-adjacencies) to connect nodes
+that may exchange publications. Gossip reports membership. It does not grant
+access to a room, elect a room owner or authorize a media path.
 
 ## Local socket placement
 
-The node chooses a socket owner independently for each transport. Its allocator
-counts both pending and committed transports. Admission uses these counts and
-recent runtime load. Closing a connection releases its contribution immediately.
-The retired slot remains in quarantine to protect against stale traffic.
+A node owns the connections it accepts. Admission counts pending installs and
+live transports. Each reservation has a fresh serial and a pinned socket owner.
+Before replacing an incumbent, the controller checks the exact connection,
+live reservation, authorization and installation result. Releasing capacity
+does not make the old [socket binding](routing.md#socket-binding-lifetime)
+valid again.
 
-A pending install carries its exact transport and connection. Before replacing
-an incumbent, the controller checks ownership, authority, the install receipt
-and the live transport reservation. The transport epoch fences stale work.
-Changing the service's worker changes none of those identities.
+An endpoint and its publications can run together or on different workers.
+Only one worker executes each service at a time. Moving one service does not
+move a socket, change a grant or issue a new wire identity. The room registry
+indexes members for discovery. It does not dispatch packets.
 
-The room registry indexes accepted members for discovery. It neither reserves
-worker capacity nor participates in packet dispatch.
+## Follow a subscription across nodes
 
-## Proposed cross-node topology
+1. The client requests a source. Control resolves the publication and checks
+   the subscription grant independently of the discovery result. A label or
+   a previous lookup does not identify a live installation.
+2. Controllers choose authorized adjacencies and reserve each direction.
+   Regional TLS carries topology, discovery and ownership exchanges. A
+   provisioned pair can use the small protected peer control lane. Neither
+   control path needs a live media window to make progress.
+3. A peer needs a verified pin and usable DTLS-SRTP exporter, agreed packet
+   capabilities, a qualified path and an authorized live window. A handshake
+   alone grants no media access. The full-size probe tests a 1,232-byte
+   protected UDP datagram. A failed probe limits that path, not a sibling.
+4. Each export is a subscriber. Each import is a publisher. A transit node
+   can connect them even when the endpoints have no direct adjacency.
+   [Hop boundaries](routing.md#peer-boundaries) retain the original parent,
+   expiry and lineage. The writer checks both inbound and outbound authority.
+5. The receiving endpoint projects the selected stream for its local carrier.
+   Feedback and repair refer to actual emitted positions on that hop. They do
+   not establish application delivery, membership or authority.
 
-1. Each node owns the connections it accepts and reports their live room state.
-2. Participating nodes send versioned, full room snapshots to the
-   rendezvous-selected RoomCoordinator. Incremental changes may optimize the
-   steady state but cannot be required for recovery.
-3. The RoomCoordinator reconciles publications, subscribers and their *owner
-   nodes* into the room-wide view. It computes the needed cross-node fanout,
-   not arbitrary multi-hop publication discovery.
-4. A node's controller translates its authorized forwarding assignments into
-   [publication and subscriber installations](routing.md). The dataplane
-   never calls the coordinator on a packet path.
-5. Media travels directly from the publishing node to each destination node
-   that needs it, then fans out to local subscribers. There is no
-   forward-a-remote-arrival-again relay chain.
+## Capacity, standby and handoff
 
-Publication identity and discovery remain room scoped. Selectors (including
-data-topic labels) are resolved by control. [Peer windows](routing.md#peer-boundaries)
-identify the authenticated hop. A node-local transport slot cannot identify
-an endpoint on another node.
+Capacity follows real resources: service slots, bounded queues, writer space
+and regional reservations. Admission can fail before a new endpoint or branch
+becomes live. It must release partial reservations without evicting unrelated
+work. A slow subscriber can lose its own copy without blocking another sink.
 
-## Coordinator selection and consistency limits
-
-Rendezvous hashing deterministically names a **preferred** coordinator for
-a project and room from a common membership view. Membership views can differ
-during failures or partitions: rendezvous hashing does **not** grant an
-exclusive lease or guarantee exactly one active coordinator.
-
-Each room snapshot must identify its node incarnation and monotonically
-increasing fragment revision. The receiver accepts only fresh reports from
-the same incarnation; a new incarnation replaces old fragment state through
-a complete snapshot, never by replaying arbitrary missed deltas. The
-coordinator is reconstructable from current owner snapshots.
-
-A RoomCoordinator must not install a stale forwarding plan over the current
-connection owner's plan. Commands need explicit author/origin, target, and
-incarnation checks; exact wire representation and conflict-resolution rules
-are design work, **not implemented guarantees**. In particular, `ConnectionId`
-ordering is a local replacement discriminator, not an across-node exclusive
-lease. During a membership split, competing coordinators and duplicate
-participant identities are possible unless an explicit admission/fencing
-protocol prevents them. Eventual convergence alone cannot promise globally
-unique participants *at every instant*.
+Keep protected standby capacity independent of the active path. Retain a
+usable base until the replacement entry is proved and admitted. During an
+authorized overlap, both legs remain subject to their own grants and deadlines.
+A rejected entry cannot displace the incumbent. The successor must establish
+ownership before its predecessor drains.
 
 ## Failure and reconstruction
 
-- **Client disconnect or connection replacement:** the connection owner
-  retires that incarnation's publications and routes. The client reconnects
-  and resubmits its complete desired state; stale prior-incarnation events
-  must not resurrect old publications.
-- **Owning node failure:** affected clients establish new WebRTC connections
-  and reapply their desired state. No server promises to move live ICE, DTLS,
-  SRTP, RTP or congestion-control state across nodes.
-- **Coordinator failure or membership change:** connection owners
-  provide complete snapshots to the newly selected coordinator; plans
-  converge from current live facts instead of replaying a durable event log.
-- **Delayed traffic / node restarts:** transport epochs guard local socket
-  reuse. A peer also needs a fresh boot identity, association and authorized
-  window before media can resume.
-- **Network split:** local owners may continue maintaining their own live
-  connections. The room-wide view may be incomplete; global uniqueness and
-  admission behavior under split membership need an explicit contract before
-  declaring cluster support production ready.
+On a peer boot change, invalidate that peer's read cut, ingress and branch
+authority together. Rebuild from current declarations and leases. Reusing a
+name, alias or SSRC does not make a late packet or response current. A new
+parent cannot adopt work held under the old parent's grant. Other memberships
+remain independent.
 
-Recovery is **reconnection and reconstruction**, not transparent media
-resumption. A catalog or mapping delivered to a client is an observed
-snapshot/assignment, not the client's source of desired state. See the
-[simulation signaling contract](../../pulsebeam-simulator/docs/sim.md#signaling-contract-under-test).
+Route an admission attempt and its HTTP `Location` to the same node. Recovery
+on another node requires fresh admission. Preserve the node's data directory
+across restarts as described in [cluster configuration](../README.md#experimental-cluster-membership).
 
-## Required clustering proof before production
-
-Adversarial simulation must cover membership disagreement, competing
-coordinators, stale room-fragment snapshots, revision reordering,
-node-incarnation reuse, duplicate participant admission, cross-node track
-publication/withdrawal, lost plan updates, failed node recovery and repeated
-client reconnection. Assert that each node converges on the authorized
-publications, delivers to live viewers and excludes retired owners.
-
-For existing implemented packet behavior, use [routing.md](routing.md).
-For canonical identity/address naming, use [naming.md](naming.md).
-For execution ownership and scheduler behavior, use
-[shard-owned-dataplane.md](shard-owned-dataplane.md).
+Use `//crates/pulsebeam-simulator:regional_path_histories` and
+`//crates/pulsebeam-simulator:regional_discovery_reconnect` to check simulated
+recovery. Installed-binary checks use `//release:regional_media_contract`.
+These tests do not establish a fleet availability or capacity guarantee.

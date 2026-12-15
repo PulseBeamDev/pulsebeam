@@ -185,6 +185,32 @@ the receiver uses the browser default.
 This is a best-effort hint, not a guarantee of playout latency. Unsupported
 browsers can ignore it without affecting playback. It is not a collection option.
 
+## Exchange application packets
+
+For a custom codec, agree on a case-sensitive Data label and format with your
+peer. Use `publishPackets` and `subscribePackets` instead of topic methods.
+For example, given a local `agent` and a remote participant `remote`:
+
+```ts
+import { PacketPublishOptions } from "@pulsebeam/web";
+
+const sender = agent
+  .data("Radar")
+  .publishPackets(PacketPublishOptions.create({ clockRate: 48000 }));
+const reader = remote.data("Radar").subscribePackets();
+```
+
+Read `next()` on each handle, one outstanding read per handle. Wait for
+`PacketEvent.Ready` before sending. Give `sender.submit` a payload, sampling
+timestamp, marker and any negotiated descriptor or capture time. A rejection
+returns `reason` and the owned `packet`; successful admission is not a remote
+receipt. `PacketEvent.Primary` contains the received packet. The application
+owns decoding. Await `reader.close()` and `sender.close()` when finished.
+
+The [typed consumer](tests/contracts/public-strict-consumer.ts) shows the
+public event types. See [packet and message delivery](../pulsebeam-agent-core/README.md#packet-and-message-delivery)
+for limits and the difference between packet feedback and topic delivery.
+
 ## Send and receive bytes
 
 Applications own codecs, schema validation, versioning, and malformed-payload

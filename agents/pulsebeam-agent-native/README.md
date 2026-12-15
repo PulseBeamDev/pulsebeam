@@ -272,7 +272,27 @@ injection does not turn its bookkeeping into an application observation.
 
 ## Binary data
 
-`Agent::data(label, delivery)` and `Agent::room(name)?.participant(id)?.data(label, delivery)` return inert logical handles. Participant IDs are application external IDs, not native receiver coordinates. Lookup validates the key without acquiring transport demand. Equivalent handles do not need to be the same object.
+In Rust, `agent.data(label, delivery)?` and `agent.room(name)?.participant(id)?.data(label)?`
+return inert local and remote handles. Participant IDs are application external
+IDs, not native receiver coordinates. Lookup validates the key without acquiring
+transport demand.
+
+### Application packets
+
+Use `publish_packets` on the local handle and `subscribe_packets(None)` on
+the remote handle for a whole stream. Agree on a literal label and format
+with the peer. The application supplies encoded payloads and sampling times.
+No codec registration, topic framing or extra audio or video track is needed.
+
+Wait for `PacketEvent::Ready` from `next()`. `PacketPublication::submit`
+returns `Ok(Some(rejected))` with the original packet on admission refusal.
+`Ok(None)` is local admission. Read `Write` events for host results and
+`Primary` events on the subscription for received payloads. Request refresh
+only for an enabled source. Close each handle when finished. See the
+[packet contract](../pulsebeam-agent-core/README.md#packet-and-message-delivery)
+for metadata, carrier limits and delivery boundaries.
+
+### Complete messages
 
 Call `publish()` on a local handle to synchronously reserve an owned
 `DataPublication`. In generated bindings, choose delivery in the publication's
@@ -285,7 +305,10 @@ Call `subscribe()` on a participant's data handle for that exact room, participa
 or `DataUpdate::Closed`; generated bindings return a `DataEvent` or end of stream.
 Terminal read failures reject the pending read. Message bytes are owned. No Agent-global event filtering or manual topic registration is required. Ordered reception starts at a live frontier, not historical replay; local send admission does not prove that a remote cursor is ready.
 
-Core owns buffering and delivery policy: latest coalesces by publisher track, lossy evicts at capacity, and ordered delivery represents loss inline as gaps or terminates with a typed receive-overflow error when it cannot preserve that representation. Channel failures also terminate the affected cursor. After a terminal read error, subsequent reads return `Closed`.
+Core owns buffering and delivery policy. Latest can supersede older values.
+Unreliable reports gaps and continues. A proven unrecoverable gap ends the
+affected Reliable subscription. Channel failure also ends the affected cursor.
+After a terminal read error, subsequent Rust reads return `Closed`.
 
 Closing a receiver releases only its demand and completes its pending read. Dropping its final handle also releases that demand. Disconnect preserves logical receivers for a later connection; terminal Agent close completes all pending reads. Retained logical data handles and cursors do not keep the Agent's native graph alive.
 
