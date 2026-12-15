@@ -653,8 +653,7 @@ impl DirectRtpFixture {
         updates.publish();
         let execution = &mut self.execution;
         assert_eq!(application.apply(execution, 1), 1);
-        let owner = execution.registry.resolve_mut(self.receiver).unwrap();
-        assert!(!owner.poll_tcp_receipt(|_| unreachable!()));
+        assert!(execution.poll_rtc(self.receiver, Instant::now()).is_empty());
         assert!(matches!(retired.try_recv(), Err(Empty)));
         assert!(matches!(repeated.try_recv(), Err(Empty)));
         assert!(unrelated.try_recv().is_ok());
@@ -666,10 +665,7 @@ impl DirectRtpFixture {
         drained.send(()).unwrap();
         assert_eq!(execution.registry.begin(now, 64), 1);
         assert_eq!(execution.registry.schedule.pop(), Some(self.receiver));
-        let owner = execution.registry.resolve_mut(self.receiver).unwrap();
-        assert!(owner.poll_tcp_receipt(|frame| {
-            ShardExecution::settle_frame(&mut execution.packet_drains, frame);
-        }));
+        let _work = execution.poll_rtc(self.receiver, now);
         assert!(retired.try_recv().is_ok());
         assert!(repeated.try_recv().is_ok());
         assert!(!other_stop.is_cancelled());

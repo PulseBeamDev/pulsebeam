@@ -295,8 +295,8 @@ impl ShardExecution {
         std::pin::pin!(self.registry.wait_ready()).poll(cx)
     }
 
-    fn settle_frame(drains: &mut HashMap<PacketCutoff, PacketDrain>, frame: TcpFrame) {
-        if let Some(key) = frame.cutoff
+    fn settle_frame(drains: &mut HashMap<PacketCutoff, PacketDrain>, cutoff: Option<PacketCutoff>) {
+        if let Some(key) = cutoff
             && let std::collections::hash_map::Entry::Occupied(mut entry) = drains.entry(key)
         {
             if entry.get().outstanding > 1 {
@@ -314,7 +314,7 @@ impl ShardExecution {
             .retiring
             .extract_if(|_, retirement| {
                 retirement.poll(cx, |frame, _| {
-                    Self::settle_frame(&mut self.packet_drains, frame);
+                    Self::settle_frame(&mut self.packet_drains, frame.cutoff);
                 })
             })
             .collect();
@@ -1447,49 +1447,21 @@ impl ShardExecution {
         let Some(participant) = self.registry.resolve_mut(key) else {
             return UdpWork::default();
         };
-        for report in participant.take_direct_install_reports() {
-            self.pipeline
-                .push_shard_event(ShardEvent::DirectRtpMatchSettled(report));
-        }
-        participant.poll_tcp_receipt(|frame| Self::settle_frame(&mut self.packet_drains, frame));
-        if participant.writes.frame_pending() {
-            if let Some(deadline) = participant.tcp_deadline(now) {
-                self.registry.schedule.arm(key, deadline);
-            }
-            return UdpWork::default();
-        }
-        if !participant.poll_udp_receipt() {
-            return UdpWork::default();
-        }
         let who = crate::shard::events::ParticipantBinding {
             participant_id: participant.participant_id,
             connection_id: participant.connection_id,
             handle: key,
         };
-        let refresh_deadline = participant.poll_direct_refreshes(now);
-        let mut sink = self.pipeline.participant_sink(who);
-        let direct_deadline = participant.drain_direct_rtp(now);
-        let deadline = participant
-            .poll(now, &mut sink)
-            .into_iter()
-            .chain(direct_deadline)
-            .chain(refresh_deadline)
-            .min();
-        participant.dispatch_staged_media();
-        if participant.poll_tcp_receipt(|frame| Self::settle_frame(&mut self.packet_drains, frame))
-        {
-            participant.wake.wake_by_ref();
+        let turn = participant.turn(now, &mut self.pipeline.participant_sink(who));
+        for report in turn.installs {
+            self.pipeline
+                .push_shard_event(ShardEvent::DirectRtpMatchSettled(report));
         }
-        let deadline = if participant.writes.frame_pending() {
-            participant.tcp_deadline(now)
-        } else {
-            deadline
-        };
-        let work = participant.take_udp_work();
-        if let Some(deadline) = deadline {
+        Self::settle_frame(&mut self.packet_drains, turn.settled);
+        if let Some(deadline) = turn.deadline {
             self.registry.schedule.arm(key, deadline);
         }
-        work
+        turn.udp
     }
 }
 

@@ -343,6 +343,14 @@ pub struct Connection {
     pub(crate) scope: entity::ConnectionScope,
 }
 
+#[must_use]
+pub(crate) struct EndpointTurn {
+    pub(crate) udp: UdpWork,
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) installs: std::vec::IntoIter<crate::fabric::InstallReport>,
+    pub(crate) settled: Option<crate::shard_update::PacketCutoff>,
+}
+
 pub(crate) enum DirectInput {
     Local(Option<crate::route::fabric::RtpSourceEncoding>),
     Link,
@@ -640,29 +648,24 @@ impl Connection {
             )
         {
             self.transport.resolve_handoff(handoff.id, false);
-            self.wake.wake_by_ref();
         }
     }
 
-    pub(crate) fn poll_tcp_receipt(
-        &mut self,
-        settled: impl FnOnce(super::batcher::TcpFrame),
-    ) -> bool {
-        let Some(frame) = self.writes.ticket() else {
-            return false;
-        };
-        let live = self.authorizes(frame.handoff);
+    fn poll_tcp_receipt(&mut self) -> Option<crate::shard_update::PacketCutoff> {
+        let live = self.authorizes(self.writes.ticket()?.handoff);
+        let mut cutoff = None;
         self.writes.poll(
             &mut std::task::Context::from_waker(&self.wake),
             |_| live,
             |frame, accepted| {
                 self.transport.resolve_handoff(frame.handoff.id, accepted);
-                settled(frame);
+                cutoff = frame.cutoff;
             },
-        )
+        );
+        cutoff
     }
 
-    pub(crate) fn tcp_deadline(&self, now: Instant) -> Option<Instant> {
+    fn tcp_deadline(&self, now: Instant) -> Option<Instant> {
         self.writes
             .ticket()?
             .handoff
@@ -762,11 +765,45 @@ impl Connection {
         }
     }
 
-    pub(crate) fn poll(
-        &mut self,
-        now: Instant,
-        events: &mut impl ParticipantSink,
-    ) -> Option<Instant> {
+    pub(crate) fn turn(&mut self, now: Instant, events: &mut impl ParticipantSink) -> EndpointTurn {
+        let mut turn = EndpointTurn {
+            udp: UdpWork::default(),
+            deadline: None,
+            installs: self.take_direct_install_reports(),
+            settled: self.poll_tcp_receipt(),
+        };
+        if self.writes.frame_pending() {
+            turn.deadline = self.tcp_deadline(now);
+            return turn;
+        }
+        if !self.poll_udp_receipt() {
+            return turn;
+        }
+
+        let refresh = self.poll_direct_refreshes(now);
+        let direct = self.drain_direct_rtp(now);
+        turn.deadline = self
+            .poll(now, events)
+            .into_iter()
+            .chain(direct)
+            .chain(refresh)
+            .min();
+        if self.transport.staged_handoff().is_some() {
+            self.dispatch_staged_media();
+            // Register the receipt wake before yielding the protected work. An
+            // immediate refusal or completion instead needs a continuation.
+            let immediate = self.poll_tcp_receipt();
+            debug_assert!(immediate.is_none());
+            turn.deadline = self.tcp_deadline(now);
+            if !self.writes.frame_pending() && self.poll_udp_receipt() {
+                self.wake.wake_by_ref();
+            }
+        }
+        turn.udp = self.take_udp_work();
+        turn
+    }
+
+    fn poll(&mut self, now: Instant, events: &mut impl ParticipantSink) -> Option<Instant> {
         // A disconnect can be observed while work for this participant is still
         // queued, so poll can be re-entered after it has already exited.
         if self.transport.is_exited() {
@@ -803,7 +840,9 @@ impl Connection {
                         self.transport.set_drain_result(Some(deadline));
                     }
                     RtcDrainResult::Pending => {
-                        self.wake.wake_by_ref();
+                        if self.transport.staged_handoff().is_none() {
+                            self.wake.wake_by_ref();
+                        }
                         return None;
                     }
                     RtcDrainResult::Closed => {
@@ -1279,7 +1318,7 @@ impl Connection {
 
     pub(crate) fn take_direct_install_reports(
         &mut self,
-    ) -> impl Iterator<Item = crate::fabric::InstallReport> + use<> {
+    ) -> std::vec::IntoIter<crate::fabric::InstallReport> {
         let reports: Vec<_> = self
             .direct_rtp
             .iter_mut()
@@ -2379,11 +2418,11 @@ mod rtc_clock_tests {
                 let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
                 assert_eq!(ready.try_next(), Some(connection_id));
                 assert_eq!(ready.try_next(), None);
-                assert_eq!(participant.poll(now, &mut sink), None);
+                assert_eq!(participant.turn(now, &mut sink).deadline, None);
                 assert!(sink.connected_calls.is_empty());
                 for _ in 0..4 {
                     assert_eq!(ready.try_next(), Some(connection_id));
-                    let deadline = participant.poll(now, &mut sink);
+                    let deadline = participant.turn(now, &mut sink).deadline;
                     assert_eq!(participant.transport.clock(), now);
                     if !sink.connected_calls.is_empty() {
                         assert!(deadline.is_none_or(|at| at > now));
