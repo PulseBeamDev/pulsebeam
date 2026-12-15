@@ -6,11 +6,11 @@ use std::{
 
 use pulsebeam_proto::{
     native_lite::{AppliedProfiles, ProfileTable, ResourceCarrier},
-    state::{self as wire, datagram, resource::Refusal},
+    state::{self as wire, datagram},
 };
 
 use super::handoff::{ControllerHandoff, Fact};
-use super::{ExecutionCommand, InputError, NativeSession, OutputError};
+use super::{ExecutionCommand, InputError, NativeSession, OutputError, Refusal};
 use crate::{
     control::{
         lifecycle::SelectorPage,
@@ -35,53 +35,22 @@ pub(in crate::control) struct StateProtocolHandler {
     terminal_datagram_queued: bool,
     capabilities: Option<wire::RtpCapabilities>,
     compiler: Option<pulsebeam_rtc::RtpBindingCompiler>,
-    datagram_resources: Option<DatagramResources>,
+    pub(super) profiles: AppliedProfiles,
     catalog_request: Option<wire::ControlCatalogRequest>,
     commands: VecDeque<ExecutionCommand>,
     cutoffs: std::collections::BTreeMap<u64, usize>,
 }
 
-struct DatagramResources {
+pub(in crate::control) struct DatagramResources {
     generation: NonZeroU64,
     profiles: AppliedProfiles,
-    carrier: ResourceCarrier,
 }
 
-impl StateProtocolHandler {
-    pub(in crate::control) fn new(
-        participant: ParticipantId,
-        room: Option<RoomId>,
-        capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
-        handoff: ControllerHandoff,
-    ) -> Self {
-        Self {
-            participant,
-            room,
-            model: NativeSession::default(),
-            handoff,
-            successor_refresh: None,
-            terminal_datagram_queued: false,
-            capabilities,
-            compiler: None,
-            datagram_resources: None,
-            catalog_request: None,
-            commands: VecDeque::new(),
-            cutoffs: Default::default(),
-        }
-    }
-
-    pub(in crate::control) fn attach_rtp_compiler(
-        &mut self,
-        compiler: pulsebeam_rtc::RtpBindingCompiler,
-    ) {
-        self.compiler = Some(compiler);
-    }
-
-    pub(in crate::control) fn use_lite(
-        &mut self,
+impl DatagramResources {
+    pub(in crate::control) fn lite(
         generation: NonZeroU64,
         profiles: &ProfileTable,
-    ) -> Result<(), OutputError> {
+    ) -> Result<Self, OutputError> {
         let budget = NonZeroUsize::new(pulsebeam_core::fabric::MAX_GCM_RTP_BYTES)
             .ok_or(OutputError::InvalidObservation)?;
         let profiles = AppliedProfiles::new(
@@ -93,30 +62,85 @@ impl StateProtocolHandler {
                 .collect(),
         )
         .map_err(|_| OutputError::InvalidObservation)?;
-        self.model.use_resource_wire(generation, RESOURCE_LIFETIMES);
-        self.datagram_resources = Some(DatagramResources {
+        Ok(Self {
             generation,
             profiles,
-            carrier: ResourceCarrier::Lite,
-        });
-        Ok(())
+        })
     }
 
-    pub(in crate::control) fn use_web(
-        &mut self,
+    pub(in crate::control) fn web(
         bootstrap: &pulsebeam_proto::native_lite::WebResourceBootstrap,
-    ) -> Result<(), OutputError> {
+    ) -> Result<Self, OutputError> {
         let profiles = bootstrap
             .applied_profiles()
             .map_err(|_| OutputError::InvalidObservation)?;
-        self.model
-            .use_web_resource_wire(bootstrap.generation, RESOURCE_LIFETIMES);
-        self.datagram_resources = Some(DatagramResources {
+        Ok(Self {
             generation: bootstrap.generation,
             profiles,
-            carrier: ResourceCarrier::Web,
-        });
-        Ok(())
+        })
+    }
+}
+
+fn transport(spec: &wire::ResourceSpec) -> Option<&wire::track_binding::Transport> {
+    use wire::{publication_spec::Kind, resource_spec::Declaration};
+    let binding = match spec.declaration.as_ref()? {
+        Declaration::Publication(publication) => match publication.kind.as_ref()? {
+            Kind::Audio(audio) => audio.binding.as_ref()?,
+            Kind::Video(video) => video.binding.as_ref()?,
+            Kind::Data(data) => data.binding.as_ref()?,
+        },
+        Declaration::Subscription(subscription) => subscription.binding.as_ref()?,
+        _ => return None,
+    };
+    binding.transport.as_ref()
+}
+
+fn lite_instance(parameters: &wire::RtpParameters) -> Option<wire::LiteRtpInstance> {
+    let [encoding] = parameters.encodings.as_slice() else {
+        return None;
+    };
+    Some(wire::LiteRtpInstance {
+        require_descriptor: encoding.require_descriptor,
+        mid: parameters.mid.clone(),
+        primary: encoding.ssrc?,
+        repair: encoding.rtx_ssrc,
+        cname: parameters.rtcp.as_ref()?.cname.clone(),
+    })
+}
+
+impl StateProtocolHandler {
+    pub(in crate::control) fn new(
+        participant: ParticipantId,
+        room: Option<RoomId>,
+        capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
+        handoff: ControllerHandoff,
+        resources: DatagramResources,
+    ) -> Self {
+        Self {
+            participant,
+            room,
+            model: NativeSession::new(
+                resources.generation,
+                RESOURCE_LIFETIMES,
+                resources.profiles.carrier(),
+            ),
+            handoff,
+            successor_refresh: None,
+            terminal_datagram_queued: false,
+            capabilities,
+            compiler: None,
+            profiles: resources.profiles,
+            catalog_request: None,
+            commands: VecDeque::new(),
+            cutoffs: Default::default(),
+        }
+    }
+
+    pub(in crate::control) fn attach_rtp_compiler(
+        &mut self,
+        compiler: pulsebeam_rtc::RtpBindingCompiler,
+    ) {
+        self.compiler = Some(compiler);
     }
 
     fn receive_datagram<'a>(
@@ -134,9 +158,7 @@ impl StateProtocolHandler {
             self.catalog_request = Some(request);
             return Ok(());
         }
-        let Some(lite) = &self.datagram_resources else {
-            return Ok(());
-        };
+        let carrier = self.profiles.carrier();
         let request = match request {
             Request::SourceLookup(request) => {
                 let Some(mut result) = self.model.lookup_source(request, unix_now, lookup_source)
@@ -152,7 +174,7 @@ impl StateProtocolHandler {
                 self.send_response(bytes);
                 return Ok(());
             }
-            Request::Selector(request) if lite.carrier == ResourceCarrier::Web => {
+            Request::Selector(request) if carrier == ResourceCarrier::Web => {
                 if let Some(result) = self.model.selector_page(request, unix_now, budget) {
                     self.send_response(datagram::encode_selector_page_result(&result, budget));
                 }
@@ -162,7 +184,7 @@ impl StateProtocolHandler {
                 let result = wire::ControlOwnershipResult {
                     request: request.request,
                     successor: self.model.current_successor_receipt(unix_now).cloned(),
-                    authorization: (lite.carrier == ResourceCarrier::Web)
+                    authorization: (carrier == ResourceCarrier::Web)
                         .then(|| self.model.session_state()?.authorization)
                         .flatten(),
                     closed: None,
@@ -173,21 +195,10 @@ impl StateProtocolHandler {
             Request::Resource(request) => request,
             _ => return Ok(()),
         };
-        if request.generation != lite.generation.get() {
-            return Ok(());
-        }
         let Some(intent) = request.intent.as_ref() else {
             return Ok(());
         };
         let (resource, revision) = (intent.resource, intent.revision);
-        let (installed_web, installed_sctp, installed_lite) = match lite.carrier {
-            ResourceCarrier::Web => (
-                self.model.control_rtp_parameters(resource).cloned(),
-                self.model.control_sctp_parameters(resource).copied(),
-                None,
-            ),
-            ResourceCarrier::Lite => (None, None, self.model.control_media_instance(resource)),
-        };
         let (command, result) =
             match self
                 .model
@@ -198,7 +209,7 @@ impl StateProtocolHandler {
                     };
                     let intent = request.intent.as_ref().ok_or(Invalid)?;
                     if let Some(Action::Selector(selector)) = &intent.action {
-                        if lite.carrier != ResourceCarrier::Web {
+                        if carrier != ResourceCarrier::Web {
                             return Err(Invalid);
                         }
                         return Ok(wire::ResourceSpec {
@@ -218,18 +229,23 @@ impl StateProtocolHandler {
                         Some(Action::Subscription(value)) => value.binding_id,
                         _ => None,
                     };
-                    let (profile, budget) = lite.profiles.resolve(request).map_err(|_| Invalid)?;
-                    match (lite.carrier, binding, named, &request.attachment) {
+                    let (profile, budget) = self.profiles.resolve(request).map_err(|_| Invalid)?;
+                    match (carrier, binding, named, &request.attachment) {
                         (ResourceCarrier::Lite, None, None, Some(Attachment::Lite(cold))) => {
                             crate::control::rtp::lite::resolve_media(profile, intent, cold)
                         }
-                        (ResourceCarrier::Lite, Some(current), Some(named), None)
-                            if current.get() == named =>
+                        (ResourceCarrier::Lite, Some(spec), Some(named), None)
+                            if resource == named =>
                         {
+                            let Some(wire::track_binding::Transport::Rtp(parameters)) =
+                                transport(spec)
+                            else {
+                                return Err(Invalid);
+                            };
                             crate::control::rtp::lite::resolve_media(
                                 profile,
                                 intent,
-                                installed_lite.as_ref().ok_or(Invalid)?,
+                                &lite_instance(parameters).ok_or(Invalid)?,
                             )
                         }
                         (ResourceCarrier::Web, None, None, Some(Attachment::Sctp(attached))) => {
@@ -249,24 +265,27 @@ impl StateProtocolHandler {
                                 None,
                             )
                         }
-                        (ResourceCarrier::Web, Some(current), Some(named), None)
-                            if current.get() == named =>
+                        (ResourceCarrier::Web, Some(spec), Some(named), None)
+                            if resource == named =>
                         {
-                            if let Some(installed) = &installed_sctp {
-                                crate::control::rtp::web::resolve_sctp(
-                                    profile,
-                                    budget,
-                                    intent,
-                                    None,
-                                    Some(installed),
-                                )
-                            } else {
-                                crate::control::rtp::web::resolve_media(
-                                    profile,
-                                    intent,
-                                    None,
-                                    Some(installed_web.as_ref().ok_or(Invalid)?),
-                                )
+                            match transport(spec).ok_or(Invalid)? {
+                                wire::track_binding::Transport::Sctp(installed) => {
+                                    crate::control::rtp::web::resolve_sctp(
+                                        profile,
+                                        budget,
+                                        intent,
+                                        None,
+                                        Some(installed),
+                                    )
+                                }
+                                wire::track_binding::Transport::Rtp(installed) => {
+                                    crate::control::rtp::web::resolve_media(
+                                        profile,
+                                        intent,
+                                        None,
+                                        Some(installed),
+                                    )
+                                }
                             }
                         }
                         _ => Err(Invalid),
@@ -284,7 +303,7 @@ impl StateProtocolHandler {
                         }
                     };
                     let refusal = wire::ResourceRefusal {
-                        generation: lite.generation.get(),
+                        generation: self.model.generation().get(),
                         resource,
                         revision,
                         reason: reason.into(),
@@ -323,11 +342,8 @@ impl StateProtocolHandler {
     }
 
     fn output_resource_result(&self, result: wire::ControlResult) {
-        let Some(lite) = &self.datagram_resources else {
-            return;
-        };
         let observation = wire::ResourceObservation {
-            generation: lite.generation.get(),
+            generation: self.model.generation().get(),
             result: Some(result),
         };
         self.send_response(datagram::encode_resource_observation(
@@ -336,13 +352,12 @@ impl StateProtocolHandler {
         ));
     }
 
-    fn output_resource(&mut self, reference: u64, unix_now: u64) -> Result<(), OutputError> {
-        if self.datagram_resources.is_some()
-            && let Some(result) = self.model.control_result(reference, unix_now)?
+    fn output_resource(&self, reference: u64, unix_now: u64, previous: Option<u64>) {
+        if self.model.published_version(reference) != previous
+            && let Some(result) = self.model.control_result(reference, unix_now)
         {
             self.output_resource_result(result);
         }
-        Ok(())
     }
 
     // A repeated withdrawal joins the first writer drain. Its topology can
@@ -432,10 +447,7 @@ impl StateProtocolHandler {
             return Err(OutputError::Capacity.into());
         }
         if !self.terminal_datagram_queued
-            && self
-                .datagram_resources
-                .as_ref()
-                .is_some_and(|wire| wire.carrier == ResourceCarrier::Web)
+            && self.profiles.carrier() == ResourceCarrier::Web
             && let Some(session) = self
                 .model
                 .session_state()
@@ -479,8 +491,9 @@ impl StateProtocolHandler {
             match fact {
                 Fact::Completion(completion) => {
                     let reference = completion.work.reference;
+                    let previous = self.model.published_version(reference);
                     self.model.observe_completion(completion)?;
-                    self.output_resource(reference, unix_now)?;
+                    self.output_resource(reference, unix_now, previous);
                 }
                 Fact::Deferral(deferral) => self.model.observe_deferral(deferral)?,
                 Fact::Resource(observation) => {
@@ -500,10 +513,11 @@ impl StateProtocolHandler {
                             command.storage_released(*binding, *sequence);
                         }
                     }
+                    let previous = self.model.published_version(reference);
                     if let Some(command) = self.model.observe_resource(observation)? {
                         self.retain(command)?;
                     }
-                    self.output_resource(reference, unix_now)?;
+                    self.output_resource(reference, unix_now, previous);
                 }
             }
         }
@@ -515,7 +529,6 @@ impl StateProtocolHandler {
         }
         if self.commands.len() < PREPARATION_BUDGET
             && let Some(bytes) = self.handoff.datagram()
-            && self.datagram_resources.is_some()
         {
             self.receive_datagram(&bytes, unix_now, lookup_source)?;
         }
@@ -538,6 +551,7 @@ impl StateProtocolHandler {
             let Some(work) = self.model.take_preparation()? else {
                 break;
             };
+            let previous = self.model.published_version(work.reference);
             if let Some(command) = self.model.prepare_execution_in_room(
                 &work,
                 unix_now,
@@ -551,7 +565,7 @@ impl StateProtocolHandler {
             )? {
                 self.retain(command)?;
             } else {
-                self.output_resource(work.reference, unix_now)?;
+                self.output_resource(work.reference, unix_now, previous);
             }
         }
         self.flush_commands(unix_now)?;

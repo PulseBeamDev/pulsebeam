@@ -97,7 +97,7 @@ fn reduced_permissions_fence_pending_and_installed_resources_before_absence() {
     );
     assert!(!model.complete(stale, Ok(stale_value), 100).unwrap());
     for scope in scopes {
-        assert!(model.control_result(scope.binding, 100).unwrap().is_none());
+        assert!(model.control_result(scope.binding, 100).is_none());
         model
             .observe_resource(ResourceObservation::StorageReleased {
                 binding: scope.binding,
@@ -118,7 +118,7 @@ fn reduced_permissions_fence_pending_and_installed_resources_before_absence() {
             .unwrap();
         assert!(!model.rows.contains_key(&Key::Owned(scope.binding)));
         assert!(
-            matches!(model.control_result(scope.binding,100).unwrap().unwrap().outcome,Some(Outcome::Gone(error)) if error.code()==wire::FailureCode::PermissionDenied)
+            matches!(model.control_result(scope.binding,100).unwrap().outcome,Some(Outcome::Gone(error)) if error.code()==wire::FailureCode::PermissionDenied)
         );
     }
     assert!(
@@ -250,7 +250,7 @@ fn subscriptions_require_resolved_filters_but_no_discovery_projection() {
                 .unwrap();
             assert!(!model.rows.contains_key(&Key::Owned(1)));
             assert!(
-                matches!(model.control_result(1,100).unwrap().unwrap().outcome,Some(Outcome::Gone(error)) if error.code()==wire::FailureCode::PermissionDenied)
+                matches!(model.control_result(1,100).unwrap().outcome,Some(Outcome::Gone(error)) if error.code()==wire::FailureCode::PermissionDenied)
             );
         }
     }
@@ -314,5 +314,5 @@ fn permission_sweeps_are_bounded_and_new_revisions_do_not_starve_the_tail() {
             .unwrap()
             .cutoff_pending
     );
-    assert!(model.control_result(tail, 100).unwrap().is_none());
+    assert!(model.control_result(tail, 100).is_none());
 }

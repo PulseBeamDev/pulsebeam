@@ -725,6 +725,10 @@ pub struct AppliedProfiles {
 }
 
 impl AppliedProfiles {
+    pub fn carrier(&self) -> ResourceCarrier {
+        self.carrier
+    }
+
     pub fn new(
         carrier: ResourceCarrier,
         templates: Vec<(RtpProfile, NonZeroUsize)>,

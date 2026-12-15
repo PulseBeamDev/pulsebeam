@@ -55,13 +55,14 @@ fn register_viewer(
     AuthorizationLease,
     handoff::EndpointHandoff,
 ) {
-    register_viewer_at(actor, project, connection_id(200))
+    register_viewer_at(actor, project, connection_id(200), lite::resources())
 }
 
 fn register_viewer_at(
     actor: &mut ControllerActor,
     project: crate::entity::ProjectId,
     connection: ConnectionId,
+    resources: DatagramResources,
 ) -> (
     ParticipantId,
     ConnectionId,
@@ -105,6 +106,7 @@ fn register_viewer_at(
         Some(viewer_room),
         Some(crate::control::rtp::capabilities()),
         controller,
+        resources,
     );
     native
         .model
@@ -189,8 +191,7 @@ async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
     let room = RoomId::new("catalog-source").unwrap();
     let room_key = ProjectRoomKey { project, room };
-    let (_, connection, _, mut endpoint) = register_viewer(&mut actor, project);
-    lite::use_lite(&mut actor, connection);
+    let (_, _, _, mut endpoint) = register_viewer(&mut actor, project);
     let mut request = lite::first_request();
     let mut frame = None;
     let mut track = None;
@@ -276,8 +277,7 @@ async fn catalog_query_capacity_refuses_only_excess_work() {
     use wire::{control_catalog_page::Progress, datagram};
     let (mut actor, _receivers) = actor_with_receivers(1);
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
-    let (_, connection, _, mut endpoint) = register_viewer(&mut actor, project);
-    lite::use_lite(&mut actor, connection);
+    let (_, _, _, mut endpoint) = register_viewer(&mut actor, project);
     let request = |id| wire::ControlCatalogRequest {
         query: id,
         request: id,
@@ -541,7 +541,6 @@ async fn regional_get_merges_filtered_native_pages_and_fences_a_replaced_lease()
         Instant::now(),
     );
     let cadence = Duration::from_millis(150);
-    lite::use_lite(&mut viewer, connection);
     let request = lite::first_request();
     lite::send(&endpoint, &request);
     viewer.service_native_connections();
@@ -668,7 +667,7 @@ async fn regional_merge_revalidates_a_later_head_across_window_expiry() {
         project,
         room: RoomId::new("catalog-source").unwrap(),
     };
-    let (_, connection, _, mut endpoint) = register_viewer(&mut viewer, project);
+    let (_, _, _, mut endpoint) = register_viewer(&mut viewer, project);
     for index in 0..101 {
         publish_catalog_audio_at(
             &mut earlier,
@@ -680,7 +679,6 @@ async fn regional_merge_revalidates_a_later_head_across_window_expiry() {
     publish_catalog_audio_at(&mut later, room, "z", connection_id(150));
     let (mut viewer_to_earlier, mut earlier_stream) = connect(&mut viewer, &mut earlier);
     let (mut viewer_to_later, mut later_stream) = connect(&mut viewer, &mut later);
-    lite::use_lite(&mut viewer, connection);
     let mut request = lite::first_request();
     lite::send(&endpoint, &request);
     let cadence = Duration::from_millis(150);
@@ -810,8 +808,7 @@ async fn unavailable_configured_catalog_owner_is_not_covered_by_a_gateway() {
     assert!(actor.provisioned_peers.is_empty());
 
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
-    let (_, connection, _, mut endpoint) = register_viewer(&mut actor, project);
-    lite::use_lite(&mut actor, connection);
+    let (_, _, _, mut endpoint) = register_viewer(&mut actor, project);
     let request = lite::first_request();
     lite::send(&endpoint, &request);
     actor.service_native_connections();
@@ -908,7 +905,6 @@ async fn sibling_catalog_requeries_through_parent_and_fails_over_gateways() {
         .unwrap(),
     };
     authorize(&mut viewer, participant, connection, &lease);
-    lite::use_lite(&mut viewer, connection);
     let request = |id| wire::ControlCatalogRequest {
         query: id,
         request: id,
@@ -1053,7 +1049,6 @@ async fn watch_reconciles_delayed_scoped_readiness_and_expired_coverage() {
         actor.catalog = catalog;
     };
 
-    lite::use_lite(&mut actor, connection);
     let request = lite::first_request();
     lite::send(&endpoint, &request);
     actor.service_native_connections();
@@ -1196,13 +1191,18 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
         connection_id: publisher_connection,
         track_id: Some(crate::entity::TrackId::new("events").unwrap()),
     });
-    let (participant, connection, mut lease, mut endpoint) = register_viewer(&mut actor, project);
+    let (participant, connection, mut lease, mut endpoint) = register_viewer_at(
+        &mut actor,
+        project,
+        connection_id(200),
+        receiver_resources(),
+    );
     actor.handle_endpoint_event((
         publisher_connection,
         EndpointEvent::TrackPublished(track.clone()),
     ));
     // Establish a named receiver before the first catalog cut exists.
-    request_receiver(&mut actor, connection, &endpoint, &track);
+    request_receiver(&mut actor, &endpoint, &receiver_request(&track));
     confirm_receiver(&mut actor, &mut endpoint, &track);
 
     use wire::{

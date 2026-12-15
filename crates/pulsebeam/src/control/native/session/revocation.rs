@@ -63,7 +63,7 @@ impl NativeSession {
         owned.retired = true;
         owned.cutoff_pending = true;
         owned.cutoff_reason = wire::AbsenceReason::PermissionRevoked;
-        Ok(())
+        self.sync_resource_cutoff(reference)
     }
 
     pub(in crate::control) fn revocation_pending(&self) -> bool {

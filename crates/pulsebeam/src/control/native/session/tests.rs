@@ -7,8 +7,11 @@ use datagram::{cutoff, datagrams, resolve};
 mod permissions;
 
 fn selector_session(project: ProjectId) -> NativeSession {
-    let mut session = NativeSession::default();
-    session.use_web_resource_wire(NonZeroU64::MIN, NonZeroUsize::new(16).unwrap());
+    let mut session = NativeSession::new(
+        NonZeroU64::MIN,
+        NonZeroUsize::new(16).unwrap(),
+        ResourceCarrier::Web,
+    );
     session.identify(project, ConnectionId::new());
     session
         .authorization(900, 1, ResourcePermissions::RoomBound)
@@ -488,11 +491,7 @@ fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membership_on_
     assert!(!session.revocation_pending());
     assert!(!session.rows.contains_key(&Key::Owned(resource)));
     assert_eq!(
-        session
-            .control_result(resource, 100)
-            .unwrap()
-            .unwrap()
-            .outcome,
+        session.control_result(resource, 100).unwrap().outcome,
         Some(wire::control_result::Outcome::Gone(failure(
             wire::FailureCode::PermissionDenied
         )))
@@ -502,8 +501,7 @@ fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membership_on_
 
 #[test]
 fn successor_receipt_updates_independently_of_grant_and_is_cleared_on_close() {
-    let mut session = NativeSession::default();
-    session.use_web_resource_wire(NonZeroU64::MIN, NonZeroUsize::MIN);
+    let mut session = NativeSession::new(NonZeroU64::MIN, NonZeroUsize::MIN, ResourceCarrier::Web);
     let receipt = |value, expires| wire::SuccessorReceipt {
         proof: vec![value],
         expires_at_unix_seconds: expires,
@@ -561,10 +559,6 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
         Outcome::SourceArrivesAfterIncompleteObservation,
         Outcome::SourceArrivesAfterRenewal,
     ] {
-        let mut model = NativeSession::default();
-        model
-            .authorization(99, 1, ResourcePermissions::RoomBound)
-            .unwrap();
         let connection = ConnectionId::new();
         let source = connection.fixture_publication_at(
             TrackKind::Data,
@@ -577,7 +571,14 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
         } else {
             1
         };
-        model.use_resource_wire(NonZeroU64::MIN, NonZeroUsize::new(count).unwrap());
+        let mut model = NativeSession::new(
+            NonZeroU64::MIN,
+            NonZeroUsize::new(count).unwrap(),
+            ResourceCarrier::Lite,
+        );
+        model
+            .authorization(99, 1, ResourcePermissions::RoomBound)
+            .unwrap();
         for reference in 1..=u64::try_from(count).unwrap() {
             assert!(resolve(&mut model, reference, 1, spec.clone(), 98).is_none());
         }
@@ -635,7 +636,7 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
                 for reference in 1..=u64::try_from(count).unwrap() {
                     assert!(!model.rows.contains_key(&Key::Owned(reference)));
                     assert!(
-                        matches!(model.control_result(reference,131).unwrap().unwrap().outcome,Some(wire::control_result::Outcome::Gone(error)) if error.code()==wire::FailureCode::InternalFailure)
+                        matches!(model.control_result(reference,131).unwrap().outcome,Some(wire::control_result::Outcome::Gone(error)) if error.code()==wire::FailureCode::InternalFailure)
                     );
                 }
             }
@@ -649,7 +650,7 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
                     .unwrap();
                 assert!(!model.rows.contains_key(&Key::Owned(1)));
                 assert!(matches!(
-                    model.control_result(1, 100).unwrap().unwrap().outcome,
+                    model.control_result(1, 100).unwrap().outcome,
                     Some(wire::control_result::Outcome::Retired(_))
                 ));
             }
@@ -1040,7 +1041,7 @@ fn rejected_update_preserves_acceptance_and_publication_reservation() {
         let value = owned(&session, 1);
         assert_eq!(value.value, accepted);
         assert_eq!(value.evaluated_revision, revision);
-        let result = session.control_result(1, 100).unwrap().unwrap();
+        let result = session.control_result(1, 100).unwrap();
         assert_eq!(result.revision, revision);
         assert!(
             matches!(result.outcome,Some(wire::control_result::Outcome::Failure(error)) if error.code()==code && error.diagnostic==diagnostic)
@@ -1325,11 +1326,7 @@ fn terminal_lifetimes_retain_only_the_reducer_tombstone() {
         cutoff(&mut session, reference, 2);
         session.cutoff_complete(reference).unwrap();
         assert!(matches!(
-            session
-                .control_result(reference, 100)
-                .unwrap()
-                .unwrap()
-                .outcome,
+            session.control_result(reference, 100).unwrap().outcome,
             Some(wire::control_result::Outcome::Retired(_))
         ));
         assert!(session.rows.contains_key(&Key::Owned(reference)));
@@ -1514,7 +1511,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
             ExecutionDisposition::Deferred
         ));
         assert!(
-            matches!(session.control_result(reference,100).unwrap().unwrap().outcome,Some(wire::control_result::Outcome::Live(value)) if value.publication_id==id.as_str() && value.activity.is_none())
+            matches!(session.control_result(reference,100).unwrap().outcome,Some(wire::control_result::Outcome::Live(value)) if value.publication_id==id.as_str() && value.activity.is_none())
         );
     }
 }
@@ -1549,7 +1546,7 @@ fn source_end_preserves_latest_evaluation_and_funds_retained_execution() {
             .cutoff_pending
     );
     session.cutoff_complete(1).unwrap();
-    let result = session.control_result(1, 100).unwrap().unwrap();
+    let result = session.control_result(1, 100).unwrap();
     assert_eq!(result.revision, 2);
     assert!(
         matches!(result.outcome,Some(wire::control_result::Outcome::Gone(error)) if error.code()==wire::FailureCode::ResourceGone)
@@ -1693,7 +1690,7 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
             .receiver_source
             .is_none()
     );
-    let result = session.control_result(1, 100).unwrap().unwrap();
+    let result = session.control_result(1, 100).unwrap();
     assert!(
         matches!(result.outcome,Some(wire::control_result::Outcome::Live(live)) if live.publication_id==track.publication_id)
     );
@@ -1882,8 +1879,7 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
     use pulsebeam_core::auth::grants::{Action, Grant, GrantSet, TrackKind as GrantKind};
     use wire::control_source_lookup_result::Outcome;
 
-    let mut model = NativeSession::default();
-    model.use_web_resource_wire(1.try_into().unwrap(), 1.try_into().unwrap());
+    let mut model = NativeSession::new(NonZeroU64::MIN, NonZeroUsize::MIN, ResourceCarrier::Web);
     let room = RoomId::new("room").unwrap();
     let publisher = ParticipantId::new("publisher").unwrap();
     let grant = Grant::new(

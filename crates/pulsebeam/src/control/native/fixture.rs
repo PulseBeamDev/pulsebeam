@@ -115,6 +115,10 @@ pub(crate) fn web_bootstrap(
     }
 }
 
+pub(in crate::control) fn web_resources() -> super::handler::DatagramResources {
+    super::handler::DatagramResources::web(&web_bootstrap(Vec::new())).unwrap()
+}
+
 impl NativeControl {
     pub(crate) fn new(
         participant: ParticipantId,
@@ -125,8 +129,13 @@ impl NativeControl {
     ) -> (Self, EndpointHandoff) {
         let (sender, ready) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
         let (controller, endpoint) = handoff::pair(connection, sender);
-        let mut handler =
-            StateProtocolHandler::new(participant, Some(room), capabilities, controller);
+        let mut handler = StateProtocolHandler::new(
+            participant,
+            Some(room),
+            capabilities,
+            controller,
+            web_resources(),
+        );
         handler
             .model
             .authorization(
@@ -139,7 +148,7 @@ impl NativeControl {
     }
 
     pub(crate) fn web_profiles(&mut self, profiles: Vec<pulsebeam_proto::native_lite::RtpProfile>) {
-        self.handler.use_web(&web_bootstrap(profiles)).unwrap();
+        self.handler.profiles = web_bootstrap(profiles).applied_profiles().unwrap();
     }
     pub(crate) fn replace_grant(&self, revision: u64, expiry: u64) {
         self.handler.handoff.replace_grant(

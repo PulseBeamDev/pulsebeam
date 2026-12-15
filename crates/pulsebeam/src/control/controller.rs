@@ -20,7 +20,7 @@ mod standby_egress;
 pub use standby_egress::sim::SimStandbyControl;
 
 use super::api::creation;
-use super::native::handler::StateProtocolHandler;
+use super::native::handler::{DatagramResources, StateProtocolHandler};
 use super::{MAX_NATIVE_SDP_BYTES, egress::CommandBacklog, placement};
 #[cfg(test)]
 use crate::track::{SelectionPolicy, TrackSelector};
@@ -2858,15 +2858,37 @@ impl ControllerActor {
                 return Err(error);
             }
         };
-        let (profile, control_capabilities) = match &answer {
+        let (profile, bootstrap) = match &answer {
             StagedAnswer::Whip(_) => (SignalingProtocol::Whip, None),
             StagedAnswer::Whep(_) => (SignalingProtocol::Whep, None),
-            StagedAnswer::Web { capabilities, .. } => {
-                (SignalingProtocol::State, Some(capabilities.clone()))
-            }
+            StagedAnswer::Web {
+                capabilities,
+                resources,
+                ..
+            } => (
+                SignalingProtocol::State,
+                Some(
+                    DatagramResources::web(resources)
+                        .map(|applied| (capabilities.clone(), applied)),
+                ),
+            ),
             StagedAnswer::Lite(bootstrap) => (
                 SignalingProtocol::State,
-                Some(super::rtp::lite::media_capabilities(&bootstrap.profiles)),
+                Some(
+                    bootstrap
+                        .control
+                        .resource_generation()
+                        .ok_or(super::native::OutputError::InvalidObservation)
+                        .and_then(|generation| {
+                            DatagramResources::lite(generation, &bootstrap.profiles)
+                        })
+                        .map(|applied| {
+                            (
+                                super::rtp::lite::media_capabilities(&bootstrap.profiles),
+                                applied,
+                            )
+                        }),
+                ),
             ),
         };
         if !resources.publications_allowed(profile, state.authorization.permissions()) {
@@ -2874,29 +2896,26 @@ impl ControllerActor {
             return Err(ControllerError::AuthorizationRejected);
         }
         let connection_id = state.connection_id;
-        let native = if let Some(capabilities) = control_capabilities {
+        let native = if let Some(bootstrap) = bootstrap {
+            let Ok((capabilities, applied)) = bootstrap else {
+                self.core.release_transport(address);
+                return Err(ControllerError::ServiceUnavailable);
+            };
             let (control, endpoint) =
                 super::native::handoff::pair(connection_id, self.native_ready_tx.clone());
             resources.native_handoff = Some(endpoint);
-            let mut native =
-                StateProtocolHandler::new(participant_id, scope.room, Some(capabilities), control);
+            let mut native = StateProtocolHandler::new(
+                participant_id,
+                scope.room,
+                Some(capabilities),
+                control,
+                applied,
+            );
             let Ok(compiler) = rtc.connection.rtp_binding_compiler() else {
                 self.core.release_transport(address);
                 return Err(ControllerError::ServiceUnavailable);
             };
             native.attach_rtp_compiler(compiler);
-            let invalid_resource_bootstrap = match &answer {
-                StagedAnswer::Lite(bootstrap) => bootstrap
-                    .control
-                    .resource_generation()
-                    .is_none_or(|epoch| native.use_lite(epoch, &bootstrap.profiles).is_err()),
-                StagedAnswer::Web { resources, .. } => native.use_web(resources).is_err(),
-                _ => false,
-            };
-            if invalid_resource_bootstrap {
-                self.core.release_transport(address);
-                return Err(ControllerError::ServiceUnavailable);
-            }
             let lease = &state.authorization;
             let initialized = lease.native_expiry().ok().and_then(|expiry| {
                 native
@@ -3630,18 +3649,9 @@ mod replacement_tests {
 
     const RECEIVER: u64 = pulsebeam_proto::state::datagram::WEB_RESOURCE_KEY_BIT + 1;
 
-    fn request_receiver(
-        actor: &mut ControllerActor,
-        connection: ConnectionId,
-        endpoint: &crate::control::native::handoff::EndpointHandoff,
-        track: &crate::track::Track,
-    ) {
-        use pulsebeam_proto::{
-            native_lite::{Direction, ExtensionForm, ResourceCarrier, RtpProfile},
-            state::{self as wire, datagram},
-        };
-        let room = track.meta().room.room.as_str();
-        let (parameters, settings) = crate::control::native::fixture::audio_receiver_parameters();
+    fn receiver_resources() -> DatagramResources {
+        use pulsebeam_proto::native_lite::{Direction, ExtensionForm, ResourceCarrier, RtpProfile};
+        let (parameters, _) = crate::control::native::fixture::audio_receiver_parameters();
         let profile = RtpProfile::from_applied_media(
             1,
             Direction::EdgeToClient,
@@ -3650,16 +3660,17 @@ mod replacement_tests {
             &parameters,
         )
         .unwrap();
-        actor
-            .native_connections
-            .get_mut(&connection)
-            .unwrap()
-            .handler
-            .use_web(&crate::control::native::fixture::web_bootstrap(vec![
-                profile,
-            ]))
-            .unwrap();
-        let request = wire::ResourceRequest {
+        DatagramResources::web(&crate::control::native::fixture::web_bootstrap(vec![
+            profile,
+        ]))
+        .unwrap()
+    }
+
+    fn receiver_request(track: &crate::track::Track) -> pulsebeam_proto::state::ResourceRequest {
+        use pulsebeam_proto::state as wire;
+        let room = track.meta().room.room.as_str();
+        let (parameters, settings) = crate::control::native::fixture::audio_receiver_parameters();
+        wire::ResourceRequest {
             generation: 1,
             intent: Some(wire::ControlIntent {
                 resource: RECEIVER,
@@ -3677,16 +3688,24 @@ mod replacement_tests {
             attachment: Some(wire::resource_request::Attachment::Web(
                 wire::WebRtpInstance::try_from(&parameters).unwrap(),
             )),
-        };
+        }
+    }
+
+    fn request_receiver(
+        actor: &mut ControllerActor,
+        endpoint: &crate::control::native::handoff::EndpointHandoff,
+        request: &pulsebeam_proto::state::ResourceRequest,
+    ) {
+        use pulsebeam_proto::state::datagram;
         assert!(endpoint.input_datagram(
-            &datagram::encode_resource_request(&request, datagram::MAX_CONTROL_BYTES).unwrap()
+            &datagram::encode_resource_request(request, datagram::MAX_CONTROL_BYTES).unwrap()
         ));
         actor.service_native_connections();
     }
 
     fn receiver_result(
         endpoint: &mut crate::control::native::handoff::EndpointHandoff,
-    ) -> pulsebeam_proto::state::control_result::Outcome {
+    ) -> pulsebeam_proto::state::ControlResult {
         use pulsebeam_proto::state::datagram;
         let bytes = endpoint.output_datagram().unwrap();
         let message =
@@ -3696,7 +3715,7 @@ mod replacement_tests {
             (message.generation, result.resource, result.revision),
             (1, RECEIVER, 1)
         );
-        result.outcome.unwrap()
+        result
     }
 
     fn confirm_receiver(
@@ -3749,12 +3768,16 @@ mod replacement_tests {
             }))
         );
         actor.service_native_connections();
-        let Outcome::Live(live) = receiver_result(endpoint) else {
+        let installed = receiver_result(endpoint);
+        let Some(Outcome::Live(live)) = &installed.outcome else {
             panic!("installed receiver")
         };
         assert_eq!(live.binding_id, RECEIVER);
         assert_eq!(live.track, crate::control::native::track_descriptor(track));
         assert!(endpoint.output_datagram().is_none());
+        request_receiver(actor, endpoint, &receiver_request(track));
+        assert_eq!(receiver_result(endpoint), installed);
+        assert!(endpoint.command().is_none());
     }
 
     fn finish_receiver_revocation(
@@ -3774,7 +3797,7 @@ mod replacement_tests {
         )));
         actor.service_native_connections();
         assert_eq!(
-            receiver_result(endpoint),
+            receiver_result(endpoint).outcome.unwrap(),
             Outcome::Gone(crate::control::native::failure(
                 FailureCode::PermissionDenied
             ))
@@ -3854,6 +3877,7 @@ mod replacement_tests {
                 Some(room),
                 Some(crate::control::rtp::capabilities()),
                 controller,
+                receiver_resources(),
             );
             native
                 .model
@@ -3870,9 +3894,24 @@ mod replacement_tests {
                     deadline: None,
                 },
             );
-            request_receiver(&mut actor, connection_id(3), &endpoint, &track);
+            let request = receiver_request(&track);
+            request_receiver(&mut actor, &endpoint, &request);
             if source_published {
                 confirm_receiver(&mut actor, &mut endpoint, &track);
+                use pulsebeam_proto::state::{datagram, resource_refusal::Reason};
+                let mut collision = request.clone();
+                collision.attachment = None;
+                request_receiver(&mut actor, &endpoint, &collision);
+                let refusal = datagram::decode_resource_refusal(
+                    &endpoint.output_datagram().unwrap(),
+                    datagram::MAX_CONTROL_BYTES,
+                )
+                .unwrap();
+                assert_eq!(
+                    (refusal.resource, refusal.revision, refusal.reason()),
+                    (RECEIVER, 1, Reason::Changed)
+                );
+                assert!(endpoint.command().is_none());
                 let native = &mut actor
                     .native_connections
                     .get_mut(&connection_id(3))
@@ -3887,7 +3926,7 @@ mod replacement_tests {
                     )
                     .unwrap();
                 assert!(native.handoff.schedule());
-                actor.service_native_connections();
+                request_receiver(&mut actor, &endpoint, &request);
                 finish_receiver_revocation(&mut actor, &mut endpoint, 2);
                 if same_room {
                     let discovery_scope = |discover| {
@@ -3959,7 +3998,13 @@ mod replacement_tests {
         let (handoff, mut endpoint) = handoff::pair(connection, ready_tx);
         let participant = crate::entity::fixture_participant_id();
         let room = RoomId::new("handler-room").unwrap();
-        let mut handler = StateProtocolHandler::new(participant, Some(room), None, handoff);
+        let mut handler = StateProtocolHandler::new(
+            participant,
+            Some(room),
+            None,
+            handoff,
+            crate::control::native::fixture::web_resources(),
+        );
         handler
             .model
             .authorization(
@@ -3969,9 +4014,6 @@ mod replacement_tests {
             )
             .unwrap();
 
-        handler
-            .use_web(&crate::control::native::fixture::web_bootstrap(Vec::new()))
-            .unwrap();
         let lookup = |request| wire::ControlSourceLookupRequest {
             request,
             grant_revision: 1,
@@ -4050,7 +4092,13 @@ mod replacement_tests {
             .unwrap();
         let (handoff, endpoint) =
             super::super::native::handoff::pair(connection, actor.native_ready_tx.clone());
-        let native = StateProtocolHandler::new(participant, Some(room), None, handoff);
+        let native = StateProtocolHandler::new(
+            participant,
+            Some(room),
+            None,
+            handoff,
+            crate::control::native::fixture::web_resources(),
+        );
         assert!(native.model.deadline().is_none());
         let previous = pulsebeam_runtime::time::Instant::now() + Duration::from_secs(60);
         actor.native_connections.insert(
@@ -4106,7 +4154,13 @@ mod replacement_tests {
                 .unwrap();
             let (handoff, mut endpoint) =
                 super::super::native::handoff::pair(old, actor.native_ready_tx.clone());
-            let mut native = StateProtocolHandler::new(participant, Some(room), None, handoff);
+            let mut native = StateProtocolHandler::new(
+                participant,
+                Some(room),
+                None,
+                handoff,
+                crate::control::native::fixture::web_resources(),
+            );
             native
                 .model
                 .authorization(
@@ -4114,9 +4168,6 @@ mod replacement_tests {
                     lease.revision(),
                     lease.permissions().clone(),
                 )
-                .unwrap();
-            native
-                .use_web(&crate::control::native::fixture::web_bootstrap(Vec::new()))
                 .unwrap();
             actor.native_connections.insert(
                 old,
@@ -4676,7 +4727,13 @@ mod replacement_tests {
             .unwrap();
         let (handoff, _old) =
             super::super::native::handoff::pair(connection_id(1), actor.native_ready_tx.clone());
-        let handler = StateProtocolHandler::new(participant_id, Some(room_id), None, handoff);
+        let handler = StateProtocolHandler::new(
+            participant_id,
+            Some(room_id),
+            None,
+            handoff,
+            crate::control::native::fixture::web_resources(),
+        );
         actor.native_connections.insert(
             connection_id(1),
             NativeService {
@@ -5850,7 +5907,13 @@ mod replacement_tests {
                 .unwrap();
             let (handoff, endpoint) =
                 super::super::native::handoff::pair(connection, actor.native_ready_tx.clone());
-            let handler = StateProtocolHandler::new(participant, Some(room_id), None, handoff);
+            let handler = StateProtocolHandler::new(
+                participant,
+                Some(room_id),
+                None,
+                handoff,
+                crate::control::native::fixture::web_resources(),
+            );
             actor.native_connections.insert(
                 connection,
                 NativeService {
@@ -6361,7 +6424,13 @@ mod replacement_tests {
         actor.native_connections.insert(
             connection,
             NativeService {
-                handler: StateProtocolHandler::new(participant_id, Some(room_id), None, handoff),
+                handler: StateProtocolHandler::new(
+                    participant_id,
+                    Some(room_id),
+                    None,
+                    handoff,
+                    crate::control::native::fixture::web_resources(),
+                ),
                 deadline: None,
             },
         );
@@ -7428,7 +7497,13 @@ mod replacement_tests {
         actor.native_connections.insert(
             connection,
             NativeService {
-                handler: StateProtocolHandler::new(participant, Some(room.room), None, handoff),
+                handler: StateProtocolHandler::new(
+                    participant,
+                    Some(room.room),
+                    None,
+                    handoff,
+                    crate::control::native::fixture::web_resources(),
+                ),
                 deadline: None,
             },
         );

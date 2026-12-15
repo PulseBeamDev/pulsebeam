@@ -1,4 +1,6 @@
+use pulsebeam_proto::native_lite::ResourceCarrier;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use pulsebeam_proto::prelude::Message;
@@ -18,7 +20,7 @@ enum Key {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum InputError {
     #[error("resource request refused: {0:?}")]
-    Resource(wire::resource::Refusal),
+    Resource(Refusal),
     #[error("native execution command failed: {0}")]
     Output(#[from] OutputError),
 }
@@ -133,7 +135,7 @@ struct Owned {
     receiver_source: Option<Box<ReceiverSource>>,
     receiver_binding: Option<crate::participant::policy::ReceiverBinding>,
     declaration: wire::ResourceSpec,
-    change: wire::resource::Operation,
+    change: replay::Operation,
     active: Option<(u64, u64, u64)>,
     queued: bool,
     retired: bool,
@@ -169,6 +171,8 @@ impl Row {
 mod datagram;
 mod incident;
 pub(in crate::control) mod page;
+mod replay;
+pub(crate) use replay::Refusal;
 mod revocation;
 mod selectors;
 mod source_wait;
@@ -180,16 +184,15 @@ const STATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PUBLICATIONS: usize = 64;
 const SELECT_WORK: usize = 32;
 
-#[derive(Default)]
 pub(crate) struct NativeSession {
     connection_identity: Option<(ProjectId, ConnectionId)>,
     selectors: selectors::Selectors,
     rows: BTreeMap<Key, Row>,
     order: BTreeMap<u64, Key>,
     publications: BTreeMap<(i32, String), u64>,
-    resource_wire: Option<wire::resource::Reducer>,
+    replay: replay::Reducer,
     successor: Option<wire::SuccessorReceipt>,
-    reserves_web_resource_keys: bool,
+    carrier: ResourceCarrier,
     preparations: VecDeque<u64>,
     source_waits: BTreeMap<u64, SourceWait>,
     source_deadlines: BTreeSet<(pulsebeam_runtime::time::Instant, u64)>,
@@ -209,6 +212,43 @@ pub(crate) struct NativeSession {
 }
 
 impl NativeSession {
+    pub(super) fn new(
+        generation: NonZeroU64,
+        capacity: NonZeroUsize,
+        carrier: ResourceCarrier,
+    ) -> Self {
+        Self {
+            connection_identity: None,
+            selectors: Default::default(),
+            rows: BTreeMap::new(),
+            order: BTreeMap::new(),
+            publications: BTreeMap::new(),
+            replay: replay::Reducer::new(generation, capacity),
+            successor: None,
+            carrier,
+            preparations: VecDeque::new(),
+            source_waits: BTreeMap::new(),
+            source_deadlines: BTreeSet::new(),
+            source_scan: false,
+            source_rescan: false,
+            source_cursor: None,
+            execution_sequence: 0,
+            version: 0,
+            ordinal: 0,
+            lookup_interests: BTreeMap::new(),
+            lookup_changes: VecDeque::new(),
+            grant_revision: 0,
+            permissions: ResourcePermissions::Denied,
+            permission_sweep: None,
+            closed: false,
+            retained_bytes: 0,
+        }
+    }
+
+    pub(super) fn generation(&self) -> NonZeroU64 {
+        self.replay.generation()
+    }
+
     fn charge(&mut self, previous: usize, next: usize) -> Result<(), OutputError> {
         let bytes = self
             .retained_bytes
@@ -251,6 +291,9 @@ impl NativeSession {
             }
             row.value = value;
             row.version = version;
+            if let Key::Owned(resource) = key {
+                self.publish_result(resource)?;
+            }
             return Ok(());
         }
         self.ordinal = self.ordinal.checked_add(1).ok_or(OutputError::Capacity)?;
@@ -357,12 +400,11 @@ impl NativeSession {
                 }
             }
             ResourceObservation::Ended { binding } => {
-                if self.control_revision(binding).is_some()
-                    && self
-                        .rows
-                        .get(&Key::Owned(binding))
-                        .and_then(|row| row.owned.as_ref())
-                        .is_some_and(|owned| owned.retired)
+                if self
+                    .rows
+                    .get(&Key::Owned(binding))
+                    .and_then(|row| row.owned.as_ref())
+                    .is_some_and(|owned| owned.retired)
                 {
                     return Ok(None);
                 }
@@ -491,7 +533,7 @@ impl NativeSession {
 
     fn apply_change(
         &mut self,
-        change: wire::resource::Operation,
+        change: replay::Operation,
         spec: Option<wire::ResourceSpec>,
     ) -> Result<bool, OutputError> {
         let reference = change.resource();
@@ -746,17 +788,15 @@ impl NativeSession {
     }
     fn reject_change(
         &mut self,
-        change: wire::resource::Operation,
+        change: replay::Operation,
         code: wire::FailureCode,
     ) -> Result<(), OutputError> {
-        let reducer = self
-            .resource_wire
-            .as_mut()
-            .ok_or(OutputError::InvalidObservation)?;
-        if !reducer.refuse(change, code) {
-            return Err(OutputError::InvalidObservation);
-        }
-        Ok(())
+        self.replay
+            .observe(
+                change,
+                wire::control_result::Outcome::Failure(failure(code)),
+            )
+            .map_err(datagram::resource_output_error)
     }
     fn queue_preparation(&mut self, reference: u64) {
         let revision = self.control_revision(reference);
@@ -1096,13 +1136,17 @@ impl NativeSession {
         {
             return Err(failure(wire::FailureCode::PermissionDenied));
         }
-        let (transport, policy) =
-            super::receiver(spec, source, &track, rtp, self.reserves_web_resource_keys).map_err(
-                |code| wire::Failure {
-                    diagnostic: "native receiver transport preparation failed".to_owned(),
-                    ..failure(code)
-                },
-            )?;
+        let (transport, policy) = super::receiver(
+            spec,
+            source,
+            &track,
+            rtp,
+            self.carrier == ResourceCarrier::Web,
+        )
+        .map_err(|code| wire::Failure {
+            diagnostic: "native receiver transport preparation failed".to_owned(),
+            ..failure(code)
+        })?;
         let plan = Receiver {
             source_room: source.meta().room,
             source: source.clone(),
@@ -1506,7 +1550,7 @@ impl NativeSession {
             owned.cutoff_pending = true;
             owned.cutoff_reason = wire::AbsenceReason::SourceEnded;
         }
-        Ok(())
+        self.sync_resource_cutoff(reference)
     }
 
     fn cutoff_complete(&mut self, reference: u64) -> Result<(), OutputError> {
@@ -1540,11 +1584,8 @@ impl NativeSession {
         let key = Key::Owned(reference);
         self.put(key.clone(), value)?;
         self.release_label(reference);
-        if self.control_revision(reference).is_some() {
-            self.sync_lookup_interest(reference)?;
-            self.collect(&key)?;
-        }
-        Ok(())
+        self.sync_lookup_interest(reference)?;
+        self.collect(&key)
     }
 
     fn release_label(&mut self, reference: u64) {
@@ -1579,7 +1620,7 @@ impl NativeSession {
                     && owned.execution_bytes == 0
             })
         });
-        if remove && let Key::Owned(reference) = key {
+        if let Key::Owned(reference) = key {
             self.sync_resource_cutoff(*reference)?;
         }
         if remove && let Some(row) = self.rows.remove(key) {

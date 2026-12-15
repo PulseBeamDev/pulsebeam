@@ -347,7 +347,7 @@ fn invalid_logical_name_does_not_admit_an_rtp_publication() {
     assert!(matches!(
         participant.submit_resolved(1, 1, Some(invalid)),
         Err(crate::control::native::InputError::Resource(
-            wire::resource::Refusal::Structure
+            crate::control::native::Refusal::Structure
         ))
     ));
     assert!(participant.result(1).is_none());

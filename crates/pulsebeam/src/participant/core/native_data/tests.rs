@@ -142,9 +142,7 @@ impl NativeParticipant {
         index: u64,
     ) -> Option<wire::ControlResult> {
         self.service_control();
-        self.signaling
-            .control_result(resource(index), unix_now())
-            .unwrap()
+        self.signaling.control_result(resource(index), unix_now())
     }
 
     #[track_caller]
@@ -271,14 +269,13 @@ pub(in crate::participant::core) fn participant_with_capabilities(
         rtc: rtc.into(),
         resources,
     };
-    let (mut signaling, endpoint) = crate::control::native::fixture::NativeControl::new(
+    let (signaling, endpoint) = crate::control::native::fixture::NativeControl::new(
         config.participant_id,
         config.connection_id,
         config.scope.room.unwrap(),
         Some(capabilities),
         expiry,
     );
-    signaling.web_profiles(Vec::new());
     config.resources.native_handoff = Some(endpoint);
     let mut participant = NativeParticipant {
         endpoint: Connection::new(config, std::task::Waker::noop().clone()).0,
@@ -749,7 +746,7 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
         assert!(matches!(
             participant.submit_resolved(1, revision, None),
             Err(crate::control::native::InputError::Resource(
-                wire::resource::Refusal::Settling
+                crate::control::native::Refusal::Settling
             ))
         ));
         assert!(participant.native_data.publications[&resource(1)].retiring);

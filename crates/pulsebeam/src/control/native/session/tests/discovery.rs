@@ -64,7 +64,7 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
             unix_now: 100,
         })
         .unwrap();
-    let live = model.control_result(1, 100).unwrap().unwrap();
+    let live = model.control_result(1, 100).unwrap();
     assert!(
         matches!(&live.outcome,Some(wire::control_result::Outcome::Live(value)) if value.publication_id==target.as_str())
     );
@@ -86,7 +86,7 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
         )
         .unwrap();
     assert!(!discover(&model));
-    assert_eq!(model.control_result(1, 100).unwrap().unwrap(), live);
+    assert_eq!(model.control_result(1, 100).unwrap(), live);
     assert!(permissions::settle_sweep(&mut model).is_empty());
     assert!(model.wants_media(1));
     let replacement = ConnectionId::new().fixture_publication(TrackKind::Audio, "allowed");
@@ -100,7 +100,7 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
             },
         })
         .unwrap();
-    assert_eq!(model.control_result(1, 100).unwrap().unwrap(), live);
+    assert_eq!(model.control_result(1, 100).unwrap(), live);
     model
         .authorization(
             10_000,
@@ -113,7 +113,7 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
         )
         .unwrap();
     assert!(discover(&model));
-    assert!(model.control_result(1, 100).unwrap().is_none());
+    assert!(model.control_result(1, 100).is_none());
     let commands = permissions::settle_sweep(&mut model);
     assert!(
         matches!(commands.as_slice(),[command] if matches!(command.action,ExecutionAction::Retire(_)))

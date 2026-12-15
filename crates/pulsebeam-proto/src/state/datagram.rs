@@ -156,11 +156,12 @@ fn valid_resource_observation(observation: &ResourceObservation) -> bool {
     observation.generation != 0 && observation.result.as_ref().is_some_and(valid_result)
 }
 
-pub(crate) fn valid_resource_request(request: &ResourceRequest) -> bool {
+pub fn valid_resource_request(request: &ResourceRequest) -> bool {
     use control_intent::Action;
     use resource_request::Attachment;
 
     request.generation != 0
+        && request.encoded_len() <= MAX_CONTROL_BYTES
         && request.intent.as_ref().is_some_and(|intent| {
             valid_intent(intent)
                 && match (&intent.action, &request.attachment) {

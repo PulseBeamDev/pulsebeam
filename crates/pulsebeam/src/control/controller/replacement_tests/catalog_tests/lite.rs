@@ -8,17 +8,12 @@ use wire::{
     datagram,
 };
 
-pub(super) fn use_lite(actor: &mut ControllerActor, connection: ConnectionId) {
-    actor
-        .native_connections
-        .get_mut(&connection)
-        .unwrap()
-        .handler
-        .use_lite(
-            NonZeroU64::MIN,
-            &pulsebeam_proto::native_lite::ProfileTable::new(Vec::new()).unwrap(),
-        )
-        .unwrap();
+pub(super) fn resources() -> DatagramResources {
+    DatagramResources::lite(
+        NonZeroU64::MIN,
+        &pulsebeam_proto::native_lite::ProfileTable::new(Vec::new()).unwrap(),
+    )
+    .unwrap()
 }
 
 pub(super) fn send(endpoint: &handoff::EndpointHandoff, request: &wire::ControlCatalogRequest) {
@@ -86,7 +81,6 @@ async fn lite_catalog_retries_and_paginates_one_coherent_cut() {
     let (mut actor, _receivers) = actor_with_receivers(1);
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
     let (participant, connection, lease, mut endpoint) = register_viewer(&mut actor, project);
-    use_lite(&mut actor, connection);
     let room = source_room(project);
     let first = publish_catalog_audio(&mut actor, room);
     let mut expected = BTreeSet::from([first.id().as_str()]);
@@ -213,8 +207,7 @@ async fn lite_catalog_retries_and_paginates_one_coherent_cut() {
     continuation.cursor = read_cursor(&mut actor, &mut endpoint, &first);
     actor.remove_incarnation(participant, connection);
     let (_, _, mut narrower, mut successor_endpoint) =
-        register_viewer_at(&mut actor, project, successor);
-    use_lite(&mut actor, successor);
+        register_viewer_at(&mut actor, project, successor, resources());
     failure(
         exchange(&mut actor, &mut successor_endpoint, &continuation).1,
         wire::FailureCode::ResourceGone,
@@ -238,7 +231,6 @@ async fn lite_catalog_never_completes_without_fresh_scoped_coverage() {
     let (mut remote_owner, _remote_receivers) = actor_with_receivers(1);
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
     let (_, connection, lease, mut endpoint) = register_viewer(&mut actor, project);
-    use_lite(&mut actor, connection);
     let scope = responders::ReadScope {
         room: source_room(project),
         viewer: connection,

@@ -1,32 +1,10 @@
-use std::num::{NonZeroU64, NonZeroUsize};
-
 use super::*;
-use wire::{
-    control_result::Outcome,
-    resource::{Evaluation, Reducer, Refusal},
-    resource_spec::Declaration,
-};
+use replay::Evaluation;
+use wire::control_result::Outcome;
 
 impl NativeSession {
-    pub(in crate::control) fn use_resource_wire(
-        &mut self,
-        generation: NonZeroU64,
-        capacity: NonZeroUsize,
-    ) {
-        self.resource_wire = Some(Reducer::new(generation, capacity));
-    }
-
-    pub(in crate::control) fn use_web_resource_wire(
-        &mut self,
-        generation: NonZeroU64,
-        capacity: NonZeroUsize,
-    ) {
-        self.use_resource_wire(generation, capacity);
-        self.reserves_web_resource_keys = true;
-    }
-
     pub(super) fn control_revision(&self, resource: u64) -> Option<u64> {
-        self.resource_wire.as_ref()?.revision(resource)
+        self.replay.revision(resource)
     }
 
     pub(crate) fn apply_control_intent(
@@ -35,7 +13,7 @@ impl NativeSession {
         unix_now: u64,
         resolve: impl FnOnce(
             &wire::ResourceRequest,
-            Option<NonZeroU64>,
+            Option<&wire::ResourceSpec>,
         ) -> Result<wire::ResourceSpec, wire::FailureCode>,
     ) -> Result<(Option<ExecutionCommand>, Option<wire::ControlResult>), InputError> {
         if !self.authorization_current(unix_now) {
@@ -46,26 +24,25 @@ impl NativeSession {
             .as_ref()
             .ok_or(InputError::Resource(Refusal::Structure))?;
         let resource = intent.resource;
-        if self.reserves_web_resource_keys && !wire::datagram::is_web_resource_key(resource) {
+        if self.carrier == ResourceCarrier::Web && !wire::datagram::is_web_resource_key(resource) {
             return Err(InputError::Resource(Refusal::Structure));
         }
         let key = Key::Owned(resource);
-        let owned = self.rows.get(&key).and_then(|row| row.owned.as_ref());
-        let has_binding = owned.is_some_and(|owned| !owned.retired);
-        self.sync_resource_cutoff(resource)?;
-        let reducer = self
-            .resource_wire
-            .as_mut()
-            .ok_or(OutputError::InvalidObservation)?;
-        let binding = NonZeroU64::new(resource).filter(|_| has_binding);
-        let evaluation = reducer
+        let binding = self
+            .rows
+            .get(&key)
+            .and_then(|row| row.owned.as_ref())
+            .filter(|owned| !owned.retired)
+            .map(|owned| &owned.declaration);
+        let evaluation = self
+            .replay
             .evaluate(request, |request| resolve(request, binding))
             .map_err(InputError::Resource)?;
         let change = match evaluation {
             Evaluation::Apply(operation, spec) => Some((operation, Some(spec))),
-            Evaluation::Cutoff(operation) if has_binding => Some((operation, None)),
+            Evaluation::Cutoff(operation) if binding.is_some() => Some((operation, None)),
             Evaluation::Cutoff(operation) => {
-                reducer.settled(operation);
+                self.replay.settled(operation);
                 None
             }
             Evaluation::Replay => None,
@@ -80,91 +57,30 @@ impl NativeSession {
             }
             self.collect(&key)?;
         }
-        Ok((command, self.control_result(resource, unix_now)?))
+        Ok((command, self.control_result(resource, unix_now)))
     }
 
-    pub(crate) fn control_media_instance(&self, resource: u64) -> Option<wire::LiteRtpInstance> {
-        let parameters = self.control_rtp_parameters(resource)?;
-        let [encoding] = parameters.encodings.as_slice() else {
-            return None;
-        };
-        Some(wire::LiteRtpInstance {
-            require_descriptor: encoding.require_descriptor,
-            mid: parameters.mid.clone(),
-            primary: encoding.ssrc?,
-            repair: encoding.rtx_ssrc,
-            cname: parameters.rtcp.as_ref()?.cname.clone(),
-        })
-    }
-
-    pub(crate) fn control_rtp_parameters(&self, resource: u64) -> Option<&wire::RtpParameters> {
-        let wire::track_binding::Transport::Rtp(parameters) = self.control_transport(resource)?
-        else {
-            return None;
-        };
-        Some(parameters)
-    }
-
-    pub(crate) fn control_sctp_parameters(
-        &self,
-        resource: u64,
-    ) -> Option<&wire::SctpRtpParameters> {
-        let wire::track_binding::Transport::Sctp(parameters) = self.control_transport(resource)?
-        else {
-            return None;
-        };
-        Some(parameters)
-    }
-
-    fn control_transport(&self, resource: u64) -> Option<&wire::track_binding::Transport> {
-        use wire::publication_spec::Kind;
-        let row = self.rows.get(&Key::Owned(resource))?.owned.as_ref()?;
-        let binding = match row.declaration.declaration.as_ref()? {
-            Declaration::Publication(publication) => match publication.kind.as_ref()? {
-                Kind::Audio(audio) => audio.binding.as_ref()?,
-                Kind::Video(video) => video.binding.as_ref()?,
-                Kind::Data(data) => data.binding.as_ref()?,
-            },
-            Declaration::Subscription(subscription) => subscription.binding.as_ref()?,
-            _ => return None,
-        };
-        binding.transport.as_ref()
-    }
-
-    // The row still owns worker execution and its cutoff. Publish only the
-    // outcome of the exact latest revision, after the worker settles if terminal.
-    pub(crate) fn control_result(
-        &mut self,
-        resource: u64,
-        unix_now: u64,
-    ) -> Result<Option<wire::ControlResult>, OutputError> {
-        self.sync_resource_cutoff(resource)?;
-        let authorized = self.authorization_current(unix_now) && self.owned_may_continue(resource);
-        let Some(reducer) = self.resource_wire.as_mut() else {
-            return Ok(None);
-        };
-        let mut ready = false;
+    pub(super) fn publish_result(&mut self, resource: u64) -> Result<(), OutputError> {
+        let web = self.carrier == ResourceCarrier::Web;
         if let Some(row) = self.rows.get(&Key::Owned(resource))
             && let Some(owned) = row.owned.as_ref().filter(|owned| !owned.retired)
             && owned.change.revision() == row.value.evaluated_revision
         {
             let outcome = match (&row.value.rejection, row.value.value.as_ref()) {
                 (Some(failure), _) => Some(Outcome::Failure(failure.clone())),
-                (_, Some(wire::confirmed_state::Value::SubscriptionSelector(_))) if authorized => {
+                (_, Some(wire::confirmed_state::Value::SubscriptionSelector(_))) => {
                     Some(Outcome::Selector(wire::control_result::SelectorAccepted {}))
                 }
                 (_, Some(wire::confirmed_state::Value::Owned(live))) => match live.execution() {
-                    wire::ExecutionStatus::Installed | wire::ExecutionStatus::Disabled
-                        if authorized =>
-                    {
+                    wire::ExecutionStatus::Installed | wire::ExecutionStatus::Disabled => {
                         live.track.as_ref().map(|track| {
                             Outcome::Live(wire::ControlLive {
                                 publication_id: track.publication_id.clone(),
                                 binding_id: resource,
-                                track: (self.reserves_web_resource_keys
+                                track: (web
                                     || matches!(track.kind, Some(wire::track::Kind::Data(_))))
                                 .then(|| track.clone()),
-                                activity: live.activity.filter(|_| self.reserves_web_resource_keys),
+                                activity: live.activity.filter(|_| web),
                             })
                         })
                     }
@@ -173,31 +89,50 @@ impl NativeSession {
                 _ => None,
             };
             if let Some(outcome) = outcome {
-                ready = matches!(outcome, Outcome::Live(_) | Outcome::Selector(_));
-                reducer
+                self.replay
                     .observe(owned.change, outcome)
                     .map_err(resource_output_error)?;
             }
         }
+        Ok(())
+    }
+
+    pub(in crate::control::native) fn published_version(&self, resource: u64) -> Option<u64> {
+        self.replay.result(resource).map(|result| result.version)
+    }
+
+    pub(crate) fn control_result(
+        &self,
+        resource: u64,
+        unix_now: u64,
+    ) -> Option<wire::ControlResult> {
         if self.closed {
-            return Ok(None);
+            return None;
         }
-        Ok(reducer
-            .observation(resource)
-            .and_then(|message| message.result)
+        self.replay
+            .result(resource)
             .filter(|result| {
-                ready
-                    || !matches!(
-                        result.outcome,
-                        Some(Outcome::Live(_) | Outcome::Selector(_))
-                    )
-            }))
+                !matches!(
+                    result.outcome,
+                    Some(Outcome::Live(_) | Outcome::Selector(_))
+                ) || (self.authorization_current(unix_now)
+                    && self.owned_may_continue(resource)
+                    && self.rows.get(&Key::Owned(resource)).is_some_and(|row| {
+                        match row.value.value.as_ref() {
+                            Some(wire::confirmed_state::Value::Owned(live)) => matches!(
+                                live.execution(),
+                                wire::ExecutionStatus::Installed | wire::ExecutionStatus::Disabled
+                            ),
+                            Some(wire::confirmed_state::Value::SubscriptionSelector(_)) => true,
+                            _ => false,
+                        }
+                    }))
+            })
+            .cloned()
     }
 
     pub(super) fn sync_resource_cutoff(&mut self, resource: u64) -> Result<(), OutputError> {
-        let Some(reducer) = self.resource_wire.as_mut() else {
-            return Ok(());
-        };
+        let reducer = &mut self.replay;
         let Some(row) = self.rows.get(&Key::Owned(resource)) else {
             return Ok(());
         };
@@ -228,7 +163,7 @@ impl NativeSession {
     }
 }
 
-fn resource_output_error(refusal: Refusal) -> OutputError {
+pub(super) fn resource_output_error(refusal: Refusal) -> OutputError {
     match refusal {
         Refusal::Capacity => OutputError::Capacity,
         _ => OutputError::InvalidObservation,

@@ -5,16 +5,16 @@ use crate::control::native::ExecutionCompletion;
 use crate::entity::{ConnectionId, ParticipantId, RoomId, TrackId, TrackKind};
 use crate::participant::policy::{PublicationExecution, ResourceObservation};
 use crate::track::{DataLane, TrackMeta};
-use wire::{
-    control_intent::Action, control_result::Outcome, resource::Refusal,
-    resource_request::Attachment,
-};
+use wire::{control_intent::Action, control_result::Outcome, resource_request::Attachment};
 
 const NOW: u64 = 100;
 
 pub(super) fn datagrams(capacity: usize) -> NativeSession {
-    let mut model = NativeSession::default();
-    model.use_resource_wire(NonZeroU64::MIN, NonZeroUsize::new(capacity).unwrap());
+    let mut model = NativeSession::new(
+        NonZeroU64::MIN,
+        NonZeroUsize::new(capacity).unwrap(),
+        ResourceCarrier::Lite,
+    );
     model
         .authorization(10_000, 1, ResourcePermissions::RoomBound)
         .unwrap();
@@ -76,11 +76,10 @@ pub(super) fn cutoff(model: &mut NativeSession, resource: u64, revision: u64) {
 
 #[test]
 fn web_datagrams_require_a_web_resource_key() {
-    let mut model = NativeSession::default();
+    let mut model = NativeSession::new(NonZeroU64::MIN, NonZeroUsize::MIN, ResourceCarrier::Web);
     model
         .authorization(10000, 1, ResourcePermissions::RoomBound)
         .unwrap();
-    model.use_web_resource_wire(NonZeroU64::MIN, NonZeroUsize::MIN);
     let reserved = wire::datagram::WEB_RESOURCE_KEY_BIT + 1;
     assert!(matches!(
         model.apply_control_intent(request(present(1, 1, "foreign", true)), NOW, |_, _| {
@@ -129,7 +128,12 @@ fn apply(model: &mut NativeSession, intent: wire::ControlIntent) -> Option<wire:
             let Some(Action::Publication(value)) = &intent.action else {
                 panic!("publication fixture");
             };
-            assert!(attached.is_none_or(|existing| existing.get() == intent.resource));
+            if let Some(spec) = attached {
+                assert!(matches!(
+                    spec.declaration.as_ref(),
+                    Some(wire::resource_spec::Declaration::Publication(_))
+                ));
+            }
             Ok(publication(
                 &value.name,
                 value.settings.as_ref().unwrap().enabled.unwrap(),
@@ -230,9 +234,9 @@ fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
     assert!(model.command_current(&command, NOW).unwrap());
     let independent = model.take_preparation().unwrap().unwrap();
     assert_eq!((independent.reference, independent.revision), (SECOND, 12));
-    assert!(model.control_result(1, NOW).unwrap().is_none());
+    assert!(model.control_result(1, NOW).is_none());
     let b_publication = complete_publication(&mut model, independent, "second", true);
-    let b_result = model.control_result(SECOND, NOW).unwrap().unwrap();
+    let b_result = model.control_result(SECOND, NOW).unwrap();
     assert_eq!(b_result.resource, SECOND);
     assert_eq!(
         b_result.outcome,
@@ -308,7 +312,7 @@ fn supersession_and_retirement_fence_delayed_execution_facts() {
     // The old command had already been admitted. Its success cannot confirm the
     // replacement, and still releases the preparation lane for that resource.
     complete_publication(&mut model, old, "camera", true);
-    assert!(model.control_result(7, NOW).unwrap().is_none());
+    assert!(model.control_result(7, NOW).is_none());
     let newer = model.take_preparation().unwrap().unwrap();
     assert_eq!((newer.reference, newer.revision), (7, 13));
     assert!(model.preparation_spec(&newer).is_some());
@@ -331,7 +335,7 @@ fn supersession_and_retirement_fence_delayed_execution_facts() {
     ));
     assert_eq!(model.execution_sequence, sequence);
     complete_publication(&mut model, newer, "camera", false);
-    assert!(model.control_result(7, NOW).unwrap().is_none());
+    assert!(model.control_result(7, NOW).is_none());
     assert!(model.take_preparation().unwrap().is_none());
     model
         .observe_resource(ResourceObservation::Released { binding: 7 })
@@ -388,7 +392,7 @@ fn typed_resolution_failure_fences_superseded_preparation_without_touching_the_b
     let bad = present(4, 2, "camera", false);
     let (cutoff, result) = model
         .apply_control_intent(request(bad.clone()), NOW, |_, binding| {
-            assert_eq!(binding.unwrap().get(), 4);
+            assert!(binding.is_some());
             Err(wire::FailureCode::Incompatible)
         })
         .unwrap();
@@ -404,7 +408,7 @@ fn typed_resolution_failure_fences_superseded_preparation_without_touching_the_b
     let corrected = model.take_preparation().unwrap().unwrap();
     assert_eq!(corrected.revision, 3);
     complete_publication(&mut model, corrected, "camera", true);
-    let ready = model.control_result(4, NOW).unwrap().unwrap();
+    let ready = model.control_result(4, NOW).unwrap();
     assert!(matches!(ready.outcome, Some(Outcome::Live(live)) if live.binding_id == 4));
 }
 
