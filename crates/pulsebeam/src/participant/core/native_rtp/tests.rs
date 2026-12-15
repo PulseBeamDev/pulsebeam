@@ -215,6 +215,7 @@ fn whole_opus_ingress_uses_the_committed_owner_and_fanout_before_first_packet() 
             .is_none()
     );
     participant.apply(
+        &mut sink,
         ParticipantEffect::TrackPublished {
             publication_id: published,
         },
@@ -263,6 +264,7 @@ fn dd_fabric_preparation_uses_the_exact_committed_encoding() {
             .is_none()
     );
     participant.apply(
+        &mut sink,
         ParticipantEffect::TrackPublished {
             publication_id: published,
         },
@@ -396,6 +398,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     let mut source_handles = slotmap::SlotMap::<TrackHandle, PublicationKey>::with_key();
     let source_fanout = source_handles.insert(id);
     participant.apply(
+        &mut sink,
         ParticipantEffect::TrackPublished { publication_id: id },
         Some(source_fanout),
     );
@@ -408,9 +411,9 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         publication_id: id,
         active: true,
     };
-    participant.apply(demand.clone(), Some(source_handles.insert(id)));
+    participant.apply(&mut sink, demand.clone(), Some(source_handles.insert(id)));
     assert!(!participant.native_rtp.admits_ingress(0, id, source_fanout));
-    participant.apply(demand.clone(), Some(source_fanout));
+    participant.apply(&mut sink, demand.clone(), Some(source_fanout));
     let live = participant.live(1, 1);
     assert_eq!(live.activity, Some(wire::MediaActivity::Active as i32));
     assert!(
@@ -462,6 +465,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         Some(wire::control_result::Outcome::Failure(_))
     ));
     participant.apply(
+        &mut sink,
         ParticipantEffect::LocalDemand {
             publication_id: id,
             active: false,
@@ -503,7 +507,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         .slot
         .unwrap();
     assert!(participant.upstream.track_mut(retired_slot).is_some());
-    participant.apply(demand, Some(source_fanout));
+    participant.apply(&mut sink, demand, Some(source_fanout));
     assert!(participant.native_rtp.publications[&resource(1)].retiring);
     let retired_binding = participant.native_rtp.publications[&resource(1)]
         .binding
@@ -565,6 +569,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     let mut handles = slotmap::SlotMap::<TrackHandle, PublicationKey>::with_key();
     let fanout = handles.insert(video_id);
     participant.apply(
+        &mut sink,
         ParticipantEffect::TrackPublished {
             publication_id: video_id,
         },
@@ -575,6 +580,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         Some(video_id)
     );
     participant.apply(
+        &mut sink,
         ParticipantEffect::LocalDemand {
             publication_id: video_id,
             active: true,
@@ -583,6 +589,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     );
     let other_kind = PublicationKey::Audio(video_id.publication_id());
     participant.apply(
+        &mut sink,
         ParticipantEffect::LocalDemand {
             publication_id: other_kind,
             active: false,

@@ -64,6 +64,7 @@ pub(super) fn check_prebound(source: &Track) {
     let handle = handles.insert(id);
     participant.add_track_candidate(handle, source.clone());
     participant.apply(
+        &mut sink,
         crate::participant::effect::ParticipantEffect::TrackSubscribed { publication_id: id },
         Some(handle),
     );

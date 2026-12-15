@@ -1214,6 +1214,7 @@ async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media()
     assert_eq!(sink.publish_track_calls, [publication_id]);
     let fanout = slotmap::SlotMap::<TrackHandle, ()>::with_key().insert(());
     connection.apply(
+        &mut sink,
         ParticipantEffect::TrackPublished { publication_id },
         Some(fanout),
     );
@@ -3369,7 +3370,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
         let publication = source.id();
         assert_eq!(source.as_video().unwrap().guarantees_video_dd, selected);
         let mut path = DirectRtpFixture::new(origin, receiver, publication);
-        let owner = path.origin.with_sink().0;
+        let (owner, mut events) = path.origin.with_sink();
         let fanout = owner.media_ingress[&tx_ssrc].fanout;
         let demand = ParticipantEffect::LocalDemand {
             publication_id: publication,
@@ -3404,11 +3405,11 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
             assert!(!demanded(owner));
             installed.renew(until + Duration::from_millis(1));
             owner.poll_publisher_requests(until);
-            owner.apply(demand, Some(fanout));
+            owner.apply(&mut events, demand, Some(fanout));
             owner.poll_direct_refreshes(until + Duration::from_millis(1));
             assert!(demanded(owner), "peer expiry must preserve local demand");
         } else {
-            owner.apply(demand, Some(fanout));
+            owner.apply(&mut events, demand, Some(fanout));
         }
         rx.connect(path.receiver());
         rx.send_media(

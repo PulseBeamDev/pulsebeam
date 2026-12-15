@@ -108,22 +108,6 @@ impl FabricInterests {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct TrackDescriptor {
-    pub origin: ConnectionId,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct TrackRuntime {
-    pub descriptor: Option<TrackDescriptor>,
-    pub publisher: Option<ConnectionId>,
-    pub publisher_effect: Option<crate::participant::ParticipantEffect>,
-}
-
-#[allow(
-    clippy::large_enum_variant,
-    reason = "shard updates are control-plane messages and runtime state stays inline"
-)]
-#[derive(Debug, Clone)]
 pub(crate) enum ShardUpdateOp {
     InstallRoute {
         address: NodeRouteAddress,
@@ -147,7 +131,7 @@ pub(crate) enum ShardUpdateOp {
     },
     InsertTrackRuntime {
         publication_id: PublicationKey,
-        runtime: TrackRuntime,
+        origin: Option<ConnectionId>,
     },
     RemoveTrackRuntime {
         publication_id: PublicationKey,

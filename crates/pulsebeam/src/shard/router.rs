@@ -41,8 +41,7 @@ impl Drop for NetworkChild {
 
 struct TrackRuntime {
     id: crate::entity::PublicationKey,
-    origin: Option<ParticipantHandle>,
-    publisher: Option<ParticipantHandle>,
+    origin: Option<crate::entity::ConnectionId>,
     plan: Option<InstalledTrackPlan>,
     subscriptions: Vec<LocalSubscription>,
 }
@@ -157,7 +156,6 @@ impl ShardRuntime {
             return None;
         }
         if track.origin.is_some()
-            || track.publisher.is_some()
             || !child.input.emission.fits(track.id.kind())
             || self.imports.values().any(|source| {
                 source.children.iter().any(|bound| {
@@ -292,31 +290,19 @@ impl ShardRuntime {
     pub(crate) fn install_track(
         &mut self,
         publication_id: crate::entity::PublicationKey,
-        _descriptor: Option<&crate::shard_update::TrackDescriptor>,
-        origin: Option<ParticipantHandle>,
-        publisher: Option<ParticipantHandle>,
+        origin: Option<crate::entity::ConnectionId>,
     ) -> TrackHandle {
         if let Some(handle) = self.track_handles.get(&publication_id).copied() {
-            let Some(runtime) = self.tracks.get_mut(handle) else {
-                debug_assert!(false, "a track identity must resolve to its shard handle");
-                return handle;
-            };
-            debug_assert_eq!(
-                runtime.origin, origin,
-                "a runtime handle cannot change its publisher binding"
+            debug_assert!(
+                self.tracks
+                    .get(handle)
+                    .is_some_and(|runtime| runtime.origin == origin)
             );
-            let replaced = runtime.origin.or(runtime.publisher) != origin.or(publisher);
-            runtime.origin = origin;
-            runtime.publisher = publisher;
-            if replaced {
-                self.imports.remove(&handle);
-            }
             return handle;
         }
         let handle = self.tracks.insert(TrackRuntime {
             id: publication_id,
             origin,
-            publisher,
             plan: None,
             subscriptions: Vec::new(),
         });
@@ -329,7 +315,6 @@ impl ShardRuntime {
 mod tests {
     use super::*;
     use crate::id::ShardId;
-    use slotmap::SlotMap;
     fn publication_id(
         kind: crate::entity::TrackKind,
         label: &str,
@@ -341,20 +326,16 @@ mod tests {
     fn reinserting_a_live_track_runtime_preserves_its_forwarding_state() {
         let _rng = pulsebeam_runtime::rand::seeded_rng(1);
         let mut runtime = ShardRuntime::new(ShardId::new(0));
-        let mut participant_keys = SlotMap::<ParticipantHandle, ()>::with_key();
-        let origin_key = participant_keys.insert(());
-        let descriptor = crate::shard_update::TrackDescriptor {
-            origin: crate::entity::ConnectionId::new(),
-        };
+        let origin = crate::entity::ConnectionId::new();
         let publication_id = publication_id(crate::entity::TrackKind::Video, "video");
-        let key = runtime.install_track(publication_id, Some(&descriptor), Some(origin_key), None);
-        let origin_before = runtime.tracks.get(key).unwrap().origin;
+        let key = runtime.install_track(publication_id, Some(origin));
+        runtime.apply_fabric_plan(key, Some(InstalledTrackPlan::default()));
+        assert_eq!(runtime.install_track(publication_id, Some(origin)), key);
+        assert_eq!(runtime.tracks.get(key).unwrap().origin, Some(origin));
         assert_eq!(
-            runtime.install_track(publication_id, Some(&descriptor), Some(origin_key), None),
-            key
+            runtime.fabric_plan(key),
+            Some(&InstalledTrackPlan::default())
         );
-
-        assert_eq!(runtime.tracks.get(key).unwrap().origin, origin_before);
         assert!(runtime.imports.is_empty());
     }
 }

@@ -24,9 +24,7 @@ use crate::{
         NodeRouteAddress,
         fabric::{RtpSourceEncoding, subscriber::Target},
     },
-    shard_update::{
-        FabricInterests, ShardUpdateOp, TrackDescriptor, TrackPlan, TrackPlanUpdate, TrackRuntime,
-    },
+    shard_update::{FabricInterests, ShardUpdateOp, TrackPlan, TrackPlanUpdate},
     track::{Track, TrackSelector},
 };
 
@@ -286,7 +284,7 @@ impl DesiredTrackState {
 
 struct RuntimePlan {
     shard: ShardId,
-    origin: ConnectionId,
+    origin: Option<ConnectionId>,
     publication_id: PublicationKey,
     remote: Vec<NodeRouteAddress>,
     wan_transit: bool,
@@ -1789,7 +1787,7 @@ impl TrackLifecycle {
             stager,
             RuntimePlan {
                 shard: origin.shard,
-                origin: origin.connection,
+                origin: Some(origin.connection),
                 publication_id: placement.placement.publication_id,
                 remote,
                 wan_transit: false,
@@ -1886,7 +1884,7 @@ impl TrackLifecycle {
                 stager,
                 RuntimePlan {
                     shard,
-                    origin: desired.track.meta().connection_id,
+                    origin: desired.origin.map(|origin| origin.connection),
                     publication_id: destination.placement.publication_id,
                     remote: Vec::new(),
                     wan_transit: desired.transit == Some(shard),
@@ -1901,12 +1899,7 @@ impl TrackLifecycle {
             runtime.shard,
             ShardUpdateOp::InsertTrackRuntime {
                 publication_id: runtime.publication_id,
-                runtime: TrackRuntime {
-                    descriptor: Some(TrackDescriptor {
-                        origin: runtime.origin,
-                    }),
-                    ..Default::default()
-                },
+                origin: runtime.origin,
             },
         );
 

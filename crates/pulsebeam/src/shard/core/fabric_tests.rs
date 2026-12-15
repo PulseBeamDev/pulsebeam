@@ -28,9 +28,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     );
     let (receiver, _, _) = participant(&mut execution, 1, "receiver");
     let publication = receiver.fixture_publication(TrackKind::Audio, "fabric-network");
-    execution
-        .runtime
-        .install_track(publication, None, None, None);
+    execution.runtime.install_track(publication, None);
     let destination = NodeRouteAddress::new(RouteId::new(shard, 2), 1);
     let mut link = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
     let association = link.reserve_network_id().unwrap();
@@ -372,13 +370,14 @@ impl DirectRtpFixture {
         origin
             .execution
             .runtime
-            .install_track(publication, None, Some(origin.handle), None);
+            .install_track(publication, Some(owner));
         assert!(origin.execution.apply_participant_effect(
             owner,
             crate::participant::ParticipantEffect::TrackPublished {
                 publication_id: publication
             }
         ));
+        origin.execution.flush_participant_events(64);
         let (source, emission, encoding) = loop {
             match origin
                 .execution
@@ -759,9 +758,7 @@ impl FabricRtpFixture {
         let connection = self.publisher().connection_id;
         let origin = self.publisher_execution();
         origin.registry.resolve_mut(publisher).unwrap().fabric = Some(control.clone());
-        origin
-            .runtime
-            .install_track(publication, None, Some(publisher), None);
+        origin.runtime.install_track(publication, Some(connection));
         assert!(origin.apply_participant_effect(
             connection,
             crate::participant::ParticipantEffect::TrackPublished {

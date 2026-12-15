@@ -440,7 +440,12 @@ impl Connection {
         }
     }
 
-    pub fn apply(&mut self, effect: ParticipantEffect, track_handle: Option<TrackHandle>) {
+    pub(crate) fn apply(
+        &mut self,
+        events: &mut impl ParticipantSink,
+        effect: ParticipantEffect,
+        track_handle: Option<TrackHandle>,
+    ) {
         match effect {
             ParticipantEffect::TrackCandidateAdded { track } => {
                 let Some(key) = track_handle else {
@@ -513,6 +518,11 @@ impl Connection {
                             && self.upstream.mid_for_track_id(publication_id).is_some()))
                 {
                     self.upstream.bind_track_handle(publication_id, key);
+                }
+                if let Some((meta, sources)) = self.install_rtp_publication(publication_id, key) {
+                    for (encoding, source) in sources {
+                        events.source_ready(meta.clone(), encoding, source);
+                    }
                 }
             }
             ParticipantEffect::TrackUnpublished { publication_id } => {
@@ -1481,7 +1491,7 @@ impl Connection {
         (*announced && track.id() == publication).then(|| (track.meta().clone(), ingress))
     }
 
-    pub(crate) fn install_rtp_publication(
+    fn install_rtp_publication(
         &mut self,
         publication: PublicationKey,
         track: TrackHandle,
@@ -2758,7 +2768,9 @@ mod upstream_route_table_tests {
         let mut handles = slotmap::SlotMap::<TrackHandle, ()>::with_key();
         let old = handles.insert(());
         let current = handles.insert(());
+        let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
         connection.apply(
+            &mut sink,
             ParticipantEffect::TrackPublished { publication_id },
             Some(old),
         );
@@ -2851,6 +2863,7 @@ mod upstream_route_table_tests {
         assert!(!sources[1].1.is_live());
         assert!(sources[0].1.is_live() && sources[2].1.is_live());
         connection.apply(
+            &mut sink,
             ParticipantEffect::TrackPublished { publication_id },
             Some(current),
         );
@@ -2865,6 +2878,7 @@ mod upstream_route_table_tests {
             .unwrap();
         assert_ne!(replacement[0].1.incarnation(), sources[0].1.incarnation());
         connection.apply(
+            &mut sink,
             ParticipantEffect::TrackUnpublished { publication_id },
             Some(old),
         );
