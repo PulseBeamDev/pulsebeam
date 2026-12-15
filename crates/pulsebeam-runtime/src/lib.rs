@@ -50,5 +50,3 @@ pub mod __harness {
         pub use tokio::runtime::Builder;
     }
 }
-
-pub const SHARD_TIMER_QUANTUM: std::time::Duration = std::time::Duration::from_millis(1);

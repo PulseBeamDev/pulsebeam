@@ -652,10 +652,10 @@ impl ShardWorker {
             .core
             .begin_endpoint_turns(now, SHARD_PARTICIPANT_BUDGET);
         for _ in 0..turns {
-            let Some((handle, due)) = self.core.next_endpoint() else {
+            let Some(handle) = self.core.next_endpoint() else {
                 break;
             };
-            self.core.poll_rtc(handle, due, now, socket);
+            self.core.poll_rtc(handle, now, socket);
         }
         self.core.flush_endpoint_writes(socket);
         if turns == SHARD_PARTICIPANT_BUDGET {

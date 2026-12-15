@@ -18,7 +18,6 @@ pub struct EndpointSchedule<K> {
 struct Entry {
     position: Option<u64>,
     deadline: Option<Instant>,
-    due: bool,
 }
 
 impl<K> Default for EndpointSchedule<K> {
@@ -50,7 +49,6 @@ impl<K: Copy + Ord + Hash> EndpointSchedule<K> {
         if entry.deadline == Some(at) {
             return;
         }
-        entry.due = false;
         if let Some(previous) = entry.deadline.replace(at) {
             self.deadlines.remove(&(previous, key));
         }
@@ -78,7 +76,6 @@ impl<K: Copy + Ord + Hash> EndpointSchedule<K> {
             self.deadlines.remove(&(at, key));
             if let Some(entry) = self.entries.get_mut(&key) {
                 entry.deadline = None;
-                entry.due = true;
             }
             self.wake(key);
         }
@@ -87,11 +84,10 @@ impl<K: Copy + Ord + Hash> EndpointSchedule<K> {
 
     /// Taking a turn consumes its hints. The endpoint reports its next deadline
     /// from current state, including any pending deadline that did not fire.
-    pub fn pop(&mut self) -> Option<(K, bool)> {
+    pub fn pop(&mut self) -> Option<K> {
         let (_, key) = self.ready.first().copied()?;
-        let due = self.entries.get(&key).is_some_and(|entry| entry.due);
         self.retire(key);
-        Some((key, due))
+        Some(key)
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -113,20 +109,25 @@ mod tests {
     fn input_and_deadline_coalesce_and_busy_endpoint_cannot_starve_timer() {
         let mut queue = EndpointSchedule::default();
         let now = Instant::now();
-        let future = now + Duration::from_millis(1);
+        let future = now + Duration::from_micros(30);
+        queue.arm(1, future);
+        assert_eq!(queue.begin(now, 1), 0);
+        assert_eq!(queue.next_deadline(), Some(future));
+        assert_eq!(queue.begin(future, 1), 1);
+        assert_eq!(queue.pop(), Some(1));
         queue.arm(1, future);
         queue.wake(0);
         queue.wake(0);
         assert_eq!(queue.begin(now, 1), 1);
-        assert_eq!(queue.pop(), Some((0, false)));
+        assert_eq!(queue.pop(), Some(0));
         assert_eq!(queue.pop(), None);
         queue.wake(0);
         assert_eq!(queue.begin(future, 1), 1);
-        assert_eq!(queue.pop(), Some((0, false)));
+        assert_eq!(queue.pop(), Some(0));
         queue.wake(0);
         queue.wake(1);
         assert_eq!(queue.begin(future, 1), 1);
-        assert_eq!(queue.pop(), Some((1, true)));
+        assert_eq!(queue.pop(), Some(1));
         queue.retire(0);
         assert_eq!(queue.pop(), None);
         assert_eq!(queue.next_deadline(), None);

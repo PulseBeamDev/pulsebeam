@@ -13,6 +13,7 @@ use str0m::{
 };
 
 use super::*;
+use crate::participant::transport::IngressResult;
 use crate::{
     participant::{
         batcher::{AppendStatus, OwnedPacketQueue},
@@ -237,7 +238,7 @@ impl Pair {
         sink: &mut impl ParticipantSink,
     ) {
         let now = self.clock.monotonic;
-        connection.advance_rtc_clock(now, now);
+        connection.transport.advance_clock(now);
         let (local, remote, clock) = (self.local, self.remote, self.clock);
         self.drive_peer(|bytes| {
             let len = bytes.len();
@@ -2305,7 +2306,7 @@ impl NativePublisherUdp {
         if let Some(elapsed) = now.checked_duration_since(Instant::now()) {
             pulsebeam_runtime::time::advance(elapsed).await;
         }
-        publisher.advance_rtc_clock(now, now);
+        publisher.transport.advance_clock(now);
         let local_addr = self.local.local_addr();
         let remote_addr = self.remote.local_addr();
         let mut sent = 0;
@@ -2596,7 +2597,7 @@ impl NativeParticipantUdp {
             self.shard.receiver().drain_direct_rtp(self.now);
         }
         let (receiver, mut sink) = self.shard.receiver_with_sink();
-        receiver.advance_rtc_clock(self.now, self.now);
+        receiver.transport.advance_clock(self.now);
         self.native.step(self.now.into(), |bytes| {
             if fixture_srtcp(bytes) {
                 self.feedback_peak = self.feedback_peak.max(bytes.len());

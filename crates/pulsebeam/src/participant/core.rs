@@ -28,7 +28,7 @@ use crate::shard::router::FabricSourceHandle;
 use crate::participant::{
     batcher::NetworkEgress,
     downstream::DownstreamAllocator,
-    transport::{IngressResult, RtcDriver, TransportPollOutput},
+    transport::{RtcDriver, TransportPollOutput},
     upstream::{UpstreamAllocator, UpstreamSlotKey},
 };
 use crate::rtp::fabric_egress::{AdmissionError, CandidatePacket, SenderLeg, SourceMetadata};
@@ -46,13 +46,6 @@ enum RtcDrainResult {
     Quiescent(Instant),
     Pending,
     Closed,
-}
-
-fn inline_rtc_timeout(deadline: Instant, wall_now: Instant) -> Option<Instant> {
-    let latest = wall_now
-        .checked_add(pulsebeam_runtime::SHARD_TIMER_QUANTUM)
-        .unwrap_or(wall_now);
-    (deadline <= latest).then_some(deadline.max(wall_now))
 }
 
 pub struct TrackMapping {
@@ -139,7 +132,6 @@ impl std::fmt::Debug for ConnectionConfig {
 }
 
 pub(crate) enum ParticipantInput {
-    Timeout(Instant),
     PublicationCutoff { reference: u64, success: bool },
     Authorization { revision: u64, expiry: Option<i64> },
 }
@@ -433,7 +425,6 @@ impl Connection {
 
     pub(crate) fn input(&mut self, input: ParticipantInput) {
         match input {
-            ParticipantInput::Timeout(now) => self.on_timeout(now),
             ParticipantInput::Authorization { revision, expiry } => {
                 if self.native_terminal {
                     return;
@@ -571,10 +562,6 @@ impl Connection {
         self.transport.drain_network(egress);
     }
 
-    fn on_timeout(&mut self, now: Instant) {
-        self.transport.enqueue_timeout(now);
-    }
-
     fn on_track_published(&mut self, key: TrackHandle, track: Track) {
         if track.meta().connection_id == self.connection_id {
             debug_assert!(false, "the controller must not install a loopback track");
@@ -665,17 +652,17 @@ impl Connection {
         #[cfg(feature = "sim")]
         let _sim_guard = sim_span.enter();
 
-        self.advance_rtc_clock(now, now);
+        self.transport.advance_clock(now);
         self.begin_native_control_turn(now, events);
         // A due egress deadline or a new media handoff can end each drain
         // before quiescence. Admit one datagram before giving egress its turn.
         self.transport.service_ingress_before_drain();
         let mut work_budget = POLL_WORK_BUDGET;
-        'drain: loop {
+        loop {
             if work_budget == 0 {
                 metrics::counter!("participant_poll_budget_hit").increment(1);
-                let next = now.checked_add(Duration::from_micros(1)).unwrap_or(now);
-                return Some(next);
+                self.wake.wake_by_ref();
+                return None;
             }
             work_budget = work_budget.saturating_sub(1);
             self.observe_native_terminal();
@@ -686,7 +673,8 @@ impl Connection {
                         self.transport.set_drain_result(Some(deadline));
                     }
                     RtcDrainResult::Pending => {
-                        return Some(now.checked_add(Duration::from_micros(1)).unwrap_or(now));
+                        self.wake.wake_by_ref();
+                        return None;
                     }
                     RtcDrainResult::Closed => {
                         self.transport.set_drain_result(None);
@@ -697,12 +685,6 @@ impl Connection {
                 }
             }
             debug_assert!(self.transport.deadline().is_some());
-
-            if let Some(deadline) = self.transport.take_timeout() {
-                self.advance_rtc_clock(deadline.max(now), now);
-                self.transport.timeout();
-                continue;
-            }
 
             if self.advance_native_source(events) {
                 continue;
@@ -715,13 +697,9 @@ impl Connection {
                 continue;
             }
 
-            self.advance_rtc_clock(now, now);
-            let receive_at = self.transport.clock();
-            while self.transport.has_pending_ingress() {
-                match self.transport.receive_pending(receive_at) {
-                    IngressResult::Empty => continue,
-                    IngressResult::Received => continue 'drain,
-                }
+            if self.transport.has_pending_ingress() {
+                self.transport.receive_pending(self.transport.clock());
+                continue;
             }
 
             if self.downstream.dirty_allocation {
@@ -741,8 +719,6 @@ impl Connection {
                 .last_slow_poll
                 .checked_add(SLOW_POLL_INTERVAL)
                 .unwrap_or(self.last_slow_poll);
-            // A drained Rtc always reports one; falling back to the slow poll
-            // costs a tick of latency rather than the process.
             let deadline = self
                 .transport
                 .deadline()
@@ -755,16 +731,14 @@ impl Connection {
                 .chain(self.native_receivers.deadline())
                 .fold(deadline, Instant::min);
 
-            if let Some(rtc_now) = inline_rtc_timeout(deadline, now) {
-                self.advance_rtc_clock(rtc_now, now);
-                self.transport.timeout();
-                continue;
+            if self
+                .native_handoff
+                .as_mut()
+                .is_some_and(EndpointHandoff::commands_pending)
+            {
+                self.wake.wake_by_ref();
             }
-
-            return Some(
-                self.native_preparation_deadline(now)
-                    .map_or(deadline, |next| next.min(deadline)),
-            );
+            return Some(deadline);
         }
     }
 
@@ -780,21 +754,6 @@ impl Connection {
         }
         self.evaluate_native_preparations(events);
         self.expire_native_data(now, events);
-    }
-
-    fn native_preparation_deadline(&mut self, now: Instant) -> Option<Instant> {
-        if self
-            .native_handoff
-            .as_mut()
-            .is_some_and(EndpointHandoff::commands_pending)
-        {
-            return Some(now.checked_add(Duration::from_micros(1)).unwrap_or(now));
-        }
-        None
-    }
-
-    fn advance_rtc_clock(&mut self, candidate: Instant, wall_now: Instant) {
-        self.transport.advance_clock(candidate, wall_now);
     }
 
     pub(crate) fn retire_fabric_rtp_scope(
@@ -1138,7 +1097,7 @@ impl Connection {
         mut parents: impl Iterator<Item = &'a crate::fabric::Packet>,
         now: Instant,
     ) -> Result<(), (usize, pulsebeam_rtc::WriteError)> {
-        self.advance_rtc_clock(now, now);
+        self.transport.advance_clock(now);
         if !self.fabric_io_authorized() || !self.direct_native_rtp_active(authority) {
             return Err((0, pulsebeam_rtc::WriteError::InvalidState));
         }
@@ -1162,7 +1121,7 @@ impl Connection {
         packet: pulsebeam_rtc::ChannelPacket<'_>,
         now: Instant,
     ) -> Result<(), pulsebeam_rtc::WriteError> {
-        self.advance_rtc_clock(now, now);
+        self.transport.advance_clock(now);
         if !self.fabric_io_authorized() {
             return Err(pulsebeam_rtc::WriteError::InvalidState);
         }
@@ -1282,7 +1241,7 @@ impl Connection {
         packets: impl ExactSizeIterator<Item = crate::rtp::fabric_egress::EntryPacket<'p>>,
         now: Instant,
     ) -> Result<(), AdmissionError> {
-        self.advance_rtc_clock(now, now);
+        self.transport.advance_clock(now);
         let output = self.media_egress.get_mut(&mid).ok_or(AdmissionError::Rtc(
             pulsebeam_rtc::WriteError::UnknownStream,
         ))?;
@@ -1308,7 +1267,7 @@ impl Connection {
         miss: pulsebeam_rtc::RepairMiss,
         payload: &[u8],
     ) {
-        self.advance_rtc_clock(now, now);
+        self.transport.advance_clock(now);
         self.transport.restore_repair(miss, payload);
     }
 
@@ -1319,7 +1278,7 @@ impl Connection {
         packet: CandidatePacket<'_, '_>,
         now: Instant,
     ) -> Result<(), AdmissionError> {
-        self.advance_rtc_clock(now, now);
+        self.transport.advance_clock(now);
         let output = self.media_egress.get_mut(&mid).ok_or(AdmissionError::Rtc(
             pulsebeam_rtc::WriteError::UnknownStream,
         ))?;
@@ -2197,6 +2156,8 @@ mod rtc_clock_tests {
                 };
                 assert_eq!(valid.get(4..8), Some([0x21, 0x12, 0xa4, 0x42].as_slice()));
                 let mut invalid = valid.clone();
+                let mut ready =
+                    pulsebeam_runtime::rt::EndpointWakes::new(std::num::NonZeroUsize::MIN);
                 invalid.get_mut(20..).unwrap().fill(0);
                 let (mut participant, ingress) = Connection::new(
                     ConnectionConfig {
@@ -2212,7 +2173,7 @@ mod rtc_clock_tests {
                         resources,
                     },
                     8,
-                    std::task::Waker::noop().clone(),
+                    ready.register(connection_id).unwrap(),
                 );
                 let input = |payload: &[u8], source_shard| {
                     pulsebeam_runtime::rt::EndpointInput::Udp((
@@ -2236,16 +2197,19 @@ mod rtc_clock_tests {
                 assert!(ingress.offer(input(&valid, ShardId::new(2))));
                 assert!(!ingress.offer(input(&valid, ShardId::new(3))));
                 let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
-                let mut next = participant.poll(now, &mut sink).unwrap();
+                assert_eq!(ready.try_next(), Some(connection_id));
+                assert_eq!(ready.try_next(), None);
+                assert_eq!(participant.poll(now, &mut sink), None);
                 assert!(sink.connected_calls.is_empty());
-                assert!(next <= now + pulsebeam_runtime::SHARD_TIMER_QUANTUM);
                 for _ in 0..4 {
-                    let deadline = participant.poll(next, &mut sink).unwrap();
+                    assert_eq!(ready.try_next(), Some(connection_id));
+                    let deadline = participant.poll(now, &mut sink);
+                    assert_eq!(participant.transport.clock(), now);
                     if !sink.connected_calls.is_empty() {
+                        assert!(deadline.is_none_or(|at| at > now));
                         break;
                     }
-                    assert!(deadline > next);
-                    next = deadline;
+                    assert!(deadline.is_none());
                 }
                 assert_eq!(sink.connected_calls, vec![(remote, local, ShardId::new(2))]);
                 assert_eq!(sink.exit_count, 0);
@@ -2450,24 +2414,6 @@ mod rtc_clock_tests {
         assert!(participant.native_execution_current(unrelated, 100));
         participant.disconnect(DisconnectReason::SignalingOutput);
         assert!(participant.native_callback_fenced(unrelated.binding));
-    }
-
-    #[test]
-    fn sub_quantum_deadlines_are_bounded_by_the_sampled_wall_time() {
-        let wall = Instant::now();
-        let due = wall + Duration::from_micros(30);
-        assert_eq!(inline_rtc_timeout(due, wall), Some(due));
-        let delayed_wake = due + Duration::from_millis(50);
-        assert_eq!(inline_rtc_timeout(due, delayed_wake), Some(delayed_wake));
-        let distant = wall + pulsebeam_runtime::SHARD_TIMER_QUANTUM * 2;
-        assert_eq!(inline_rtc_timeout(distant, wall), None);
-        for tick in 1..=1_000 {
-            let now = wall + pulsebeam_runtime::SHARD_TIMER_QUANTUM * tick;
-            let deadline = now + Duration::from_micros(30);
-            let rtc = inline_rtc_timeout(deadline, now).unwrap();
-            assert!(rtc >= now);
-            assert!(rtc <= now + pulsebeam_runtime::SHARD_TIMER_QUANTUM);
-        }
     }
 }
 

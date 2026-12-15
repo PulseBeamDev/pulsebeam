@@ -275,18 +275,17 @@ impl ShardCore {
         self.execution.registry.begin(now, budget)
     }
 
-    pub(super) fn next_endpoint(&mut self) -> Option<(ParticipantHandle, bool)> {
+    pub(super) fn next_endpoint(&mut self) -> Option<ParticipantHandle> {
         self.execution.registry.schedule.pop()
     }
 
     pub(super) fn poll_rtc(
         &mut self,
         key: ParticipantHandle,
-        due: bool,
         now: Instant,
         udp: &mut pulsebeam_udp::UdpSocket,
     ) {
-        self.execution.poll_rtc(key, due, now, udp);
+        self.execution.poll_rtc(key, now, udp);
     }
 
     pub(super) fn flush_endpoint_writes(&mut self, socket: &mut pulsebeam_udp::UdpSocket) {
@@ -1689,16 +1688,12 @@ impl ShardExecution {
     fn poll_rtc(
         &mut self,
         key: ParticipantHandle,
-        due: bool,
         now: Instant,
         udp: &mut pulsebeam_udp::UdpSocket,
     ) {
         let Some(participant) = self.registry.resolve_mut(key) else {
             return;
         };
-        if due {
-            participant.input(crate::participant::ParticipantInput::Timeout(now));
-        }
         for report in participant.take_direct_install_reports() {
             self.pipeline
                 .push_shard_event(ShardEvent::DirectRtpMatchSettled(report));
@@ -1922,12 +1917,12 @@ mod wrong_owner_tests {
             assert_eq!(sibling.execution.socket.stun_parses(), 1);
             let mut stale = frame.clone();
             stale.address.epoch += 1;
-            assert_eq!(core.next_endpoint(), Some((handle, false)));
+            assert_eq!(core.next_endpoint(), Some(handle));
             core.deliver_udp(stale);
             assert_eq!(core.begin_endpoint_turns(Instant::now(), 1), 0);
             core.deliver_udp(frame);
             assert_eq!(core.begin_endpoint_turns(Instant::now(), 1), 1);
-            assert_eq!(core.next_endpoint(), Some((handle, false)));
+            assert_eq!(core.next_endpoint(), Some(handle));
             assert_eq!(core.begin_endpoint_turns(Instant::now(), 1), 0);
             assert_eq!(core.execution.socket.stun_parses(), 0);
             assert_eq!(core.execution.socket.cached(flow), Some(address));
@@ -2232,14 +2227,22 @@ mod wrong_owner_tests {
             .activate()
             .unwrap();
             let wall_now = Instant::now();
-            assert!(wall_now > turn_started + pulsebeam_runtime::SHARD_TIMER_QUANTUM);
+            assert!(wall_now > turn_started + Duration::from_millis(1));
             let turns = core.begin_endpoint_turns(wall_now, 256);
             assert_eq!(turns, 1);
-            assert_eq!(core.next_endpoint(), Some((new_handle, false)));
+            assert_eq!(core.next_endpoint(), Some(new_handle));
             assert_eq!(core.next_endpoint(), None);
-            core.poll_rtc(new_handle, false, wall_now, &mut udp);
-            core.flush_endpoint_writes(&mut udp);
-            let deadline = core.next_timer_deadline().unwrap();
+            for _ in 0..4 {
+                core.poll_rtc(new_handle, wall_now, &mut udp);
+                core.flush_endpoint_writes(&mut udp);
+                if core.begin_endpoint_turns(wall_now, 1) == 0 {
+                    break;
+                }
+                assert_eq!(core.next_endpoint(), Some(new_handle));
+            }
+            let deadline = core
+                .next_timer_deadline()
+                .expect("replacement must park without advancing time");
             assert!(deadline >= wall_now);
             assert!(deadline <= wall_now + Duration::from_millis(101));
             late_wake.wake();

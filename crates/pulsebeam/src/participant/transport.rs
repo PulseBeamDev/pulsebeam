@@ -123,7 +123,6 @@ pub(crate) struct RtcDriver {
     pending_ingress: Inbox,
     #[cfg(test)]
     pub(crate) fixture_input: Ingress,
-    pending_timeout: Option<Instant>,
     rtc_deadline: Option<Instant>,
     rtc_clock: Instant,
     rtc_needs_drain: bool,
@@ -154,7 +153,6 @@ impl RtcDriver {
                 pending_ingress,
                 #[cfg(test)]
                 fixture_input: port.clone(),
-                pending_timeout: None,
                 rtc_deadline: None,
                 rtc_clock: now,
                 rtc_needs_drain: true,
@@ -229,9 +227,6 @@ impl RtcDriver {
             self.fixture_input
                 .offer(EndpointInput::Udp((batch, source_shard)))
         );
-    }
-    pub(crate) fn enqueue_timeout(&mut self, now: Instant) {
-        self.pending_timeout = Some(now);
     }
     pub(super) fn staged_handoff(
         &self,
@@ -881,20 +876,9 @@ impl RtcDriver {
     pub(crate) fn clock(&self) -> Instant {
         self.rtc_clock
     }
-    pub(crate) fn advance_clock(&mut self, candidate: Instant, wall_now: Instant) {
-        let previous = self.rtc_clock;
-        self.rtc_clock = self.rtc_clock.max(candidate).max(wall_now);
-        debug_assert!(
-            self.rtc_clock >= previous,
-            "transport RTC clock moved backwards"
-        );
-        debug_assert!(
-            self.rtc_clock
-                <= wall_now
-                    .checked_add(pulsebeam_runtime::SHARD_TIMER_QUANTUM)
-                    .unwrap_or(wall_now),
-            "transport RTC clock advanced beyond one wheel quantum"
-        );
+    pub(crate) fn advance_clock(&mut self, now: Instant) {
+        self.rtc_clock = self.rtc_clock.max(now);
+        self.rtc_needs_drain |= self.rtc_deadline.is_some_and(|at| at <= self.rtc_clock);
     }
     pub(crate) fn needs_drain(&self) -> bool {
         self.rtc_needs_drain
@@ -909,9 +893,6 @@ impl RtcDriver {
             self.exited = true;
         }
         deadline.is_some()
-    }
-    pub(crate) fn take_timeout(&mut self) -> Option<Instant> {
-        self.pending_timeout.take()
     }
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.rtc_deadline
@@ -1026,12 +1007,8 @@ impl RtcDriver {
         self.rtc_needs_drain = true;
         IngressResult::Received
     }
-    pub(crate) fn timeout(&mut self) {
-        self.rtc_needs_drain = true;
-    }
     pub(crate) fn disconnect(&mut self) {
         self.pending_ingress.close();
-        self.pending_timeout = None;
         self.input_observation = None;
         self.udp_packets.discard();
         self.tcp_flows.clear();
@@ -1088,7 +1065,7 @@ mod tests {
             assert!(port.offer(EndpointInput::Tcp(TcpPacket::fixture(original, &binding))));
             let receive_and_drain = |transport: &mut RtcDriver, expected: NetworkProtocol| {
                 let now = Instant::now();
-                transport.advance_clock(now, now);
+                transport.advance_clock(now);
                 assert!(matches!(
                     transport.receive_pending(now),
                     IngressResult::Received

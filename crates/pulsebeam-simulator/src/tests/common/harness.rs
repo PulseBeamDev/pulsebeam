@@ -6294,7 +6294,7 @@ impl LocalNodeSim {
     pub fn new() -> Self {
         Self {
             rooms: Vec::new(),
-            tick_duration: pulsebeam_runtime::SHARD_TIMER_QUANTUM,
+            tick_duration: pulsebeam_sim_net::Config::default().tick,
             rng_seed: super::sim_seed(),
             subnet: None,
             tcp_only: false,
