@@ -89,6 +89,8 @@ pub enum Event {
     ScopedKeyframeRequested {
         scope: crate::MediaScope,
     },
+    /// A scoped original is still eligible for RTX but its payload was evicted.
+    RepairMiss(crate::RepairMiss),
     BandwidthEstimate(MediaPayloadBitrate),
     DataChannel(DataChannelEvent),
     Warning(ConnectionWarning),

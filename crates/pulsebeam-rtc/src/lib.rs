@@ -16,7 +16,7 @@ mod scheduler;
 mod sctp;
 mod sent_history;
 mod session;
-pub use egress::PreparedRtp;
+pub use egress::{PreparedRtp, RepairMiss};
 pub use rtp_config::*;
 mod time;
 mod transport;

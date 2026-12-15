@@ -241,7 +241,25 @@ struct RepairRequest {
     id: u64,
 }
 
+/// The submitted output and its source coordinates, not a new send reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RepairMiss {
+    key: RetainedKey,
+    scope: crate::MediaScope,
+    expires: Instant,
+}
+
+impl RepairMiss {
+    pub fn scope(self) -> crate::MediaScope {
+        self.scope
+    }
+    pub fn expires(self) -> Instant {
+        self.expires
+    }
+}
+
 struct RetainedPacket {
+    missing: Option<std::num::NonZeroU16>,
     index: u64,
     scope: Option<crate::MediaScope>,
     layout: MediaLayout,
@@ -1353,37 +1371,33 @@ impl MediaEgress {
         self.keyframe_ready.insert(key);
     }
 
-    pub(crate) fn request_repair(&mut self, at: Instant, media_ssrc: u32, sequence: u16) {
-        let Some(sender) = self.primary_key(media_ssrc) else {
-            return;
-        };
-        let Some(state) = self
+    pub(crate) fn request_repair(
+        &mut self,
+        at: Instant,
+        media_ssrc: u32,
+        sequence: u16,
+    ) -> Option<RepairMiss> {
+        let sender = self.primary_key(media_ssrc)?;
+        let state = self
             .senders
             .get(&sender)
-            .filter(|state| state.live() && state.facts.nack)
-        else {
-            return;
-        };
-        let Some(packet) = self
-            .retained
-            .get(&sender)
-            .and_then(|packets| packets.get(&sequence))
-        else {
-            return;
-        };
+            .filter(|state| state.live() && state.facts.nack)?;
+        let packet = self.retained.get(&sender)?.get(&sequence)?;
         let key = RetainedKey {
             sender,
             index: packet.index,
         };
-        if packet.packet.is_empty()
-            || at >= packet.expires
-            || state.requested_repairs.contains_key(&key.index)
-        {
-            return;
+        if at >= packet.expires || state.requested_repairs.contains_key(&key.index) {
+            return None;
         }
-        let Some(id) = self.next_repair_request else {
-            return;
-        };
+        if packet.missing.is_some() {
+            return Some(RepairMiss {
+                key,
+                scope: packet.scope?,
+                expires: packet.expires,
+            });
+        }
+        let id = self.next_repair_request?;
         // A repeat NACK may precede our RTT estimate. Retain one request while
         // it cools down instead of relying on the receiver to ask again.
         let rtt = self
@@ -1394,7 +1408,7 @@ impl MediaEgress {
             .and_then(|last| last.checked_add(rtt))
             .map_or(at, |due| due.max(at));
         if !self.reserve_repair_request(sender) {
-            return;
+            return None;
         }
         let request = RepairRequest { eligible_at, id };
         self.next_repair_request = id.checked_add(1);
@@ -1402,6 +1416,64 @@ impl MediaEgress {
             state.requested_repairs.insert(key.index, request);
         }
         self.repair_requests.insert(request, key);
+        None
+    }
+
+    pub(crate) fn restore_repair(
+        &mut self,
+        at: Instant,
+        miss: RepairMiss,
+        payload: &[u8],
+    ) -> Option<()> {
+        let key = miss.key;
+        let ssrc = self
+            .senders
+            .get(&key.sender)
+            .filter(|state| state.live() && state.facts.nack)?
+            .ssrc;
+        let retained = self.retained_packet(key)?;
+        if retained.scope != Some(miss.scope)
+            || retained.expires != miss.expires
+            || at >= retained.expires
+            || usize::from(retained.missing?.get()) != payload.len()
+        {
+            return None;
+        }
+        let wire = retained.transport_bytes;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(retained.packet.len().checked_add(payload.len())?)
+            .ok()?;
+        bytes.extend_from_slice(&retained.packet);
+        bytes.extend_from_slice(payload);
+        let charge = bytes.capacity().checked_sub(retained.packet.capacity())?;
+        for _ in 0..REPAIR_MAINTENANCE_BUDGET {
+            if wire
+                <= self
+                    .max_retransmission_bytes
+                    .saturating_sub(self.retained_bytes)
+            {
+                break;
+            }
+            let (_, oldest) = *self.retained_expiry.first()?;
+            self.release_payload(oldest);
+        }
+        let total = self.runtime_bytes.checked_add(charge)?;
+        let funded = self.retained_bytes.checked_add(wire)?;
+        if total > self.max_runtime_bytes || funded > self.max_retransmission_bytes {
+            return None;
+        }
+        let sequence = wire_u16(key.index);
+        let packet = self.retained.get_mut(&key.sender)?.get_mut(&sequence)?;
+        packet.packet = bytes;
+        packet.missing = None;
+        self.runtime_bytes = total;
+        self.retained_runtime_bytes = self.retained_runtime_bytes.saturating_add(charge);
+        self.retained_bytes = funded;
+        self.mapping_expiry.remove(&(miss.expires, key));
+        self.retained_expiry.insert((miss.expires, key));
+        self.request_repair(at, ssrc, sequence);
+        self.requested_repair(key).map(|_| ())
     }
 
     pub(crate) fn observe_receipt(
@@ -2182,8 +2254,23 @@ impl MediaEgress {
             self.remove_retained(key);
             return;
         }
-        let released = std::mem::take(&mut packet.packet).capacity();
-        let wire = std::mem::take(&mut packet.transport_bytes);
+        // Preserve the exact projected marker, DD and capture extensions.
+        // A later response supplies payload only, never a fresh projection.
+        let Some((header, length)) = RtpPacket::parse(&packet.packet).ok().and_then(|rtp| {
+            let payload = rtp.payload_range();
+            if payload.end != packet.packet.len() {
+                return None;
+            }
+            let length = std::num::NonZeroU16::new(u16::try_from(payload.len()).ok()?)?;
+            Some((packet.packet.get(..payload.start)?.to_vec(), length))
+        }) else {
+            self.remove_retained(key);
+            return;
+        };
+        let released = packet.packet.capacity().saturating_sub(header.capacity());
+        packet.packet = header;
+        packet.missing = Some(length);
+        let wire = packet.transport_bytes;
         self.retained_expiry.remove(&(packet.expires, key));
         self.mapping_expiry.insert((packet.expires, key));
         self.release_retained_charge(key, released, wire);
@@ -2208,12 +2295,14 @@ impl MediaEgress {
             self.retained.remove(&key.sender);
             released = released.saturating_add(runtime::RETAINED_GROUP_BYTES);
         }
-        if packet.packet.is_empty() {
+        let wire = if packet.missing.is_some() {
             self.mapping_expiry.remove(&(packet.expires, key));
+            0
         } else {
             self.retained_expiry.remove(&(packet.expires, key));
-        }
-        self.release_retained_charge(key, released, packet.transport_bytes);
+            packet.transport_bytes
+        };
+        self.release_retained_charge(key, released, wire);
     }
 
     fn release_retained_charge(&mut self, key: RetainedKey, released: usize, wire: usize) {
@@ -2421,6 +2510,7 @@ impl MediaEgress {
         self.retained.entry(sender).or_default().insert(
             sequence,
             RetainedPacket {
+                missing: None,
                 index,
                 scope,
                 layout,
@@ -4099,20 +4189,43 @@ mod tests {
         egress.senders.get_mut(&1).unwrap().media_scope = Some(original_scope);
         egress.max_retransmission_bytes = 64;
         egress.max_runtime_bytes = crate::ConnectionLimits::DEFAULT_MAX_SEND_RUNTIME_BYTES;
-        egress.retain_original(1, 9, 0, packet(ssrc, 9, 64), start, 64);
+        let mut projected = packet(ssrc, 9, 64);
+        projected[0] |= 0x10;
+        projected[1] |= 0x80;
+        projected.splice(12..12, [0xbe, 0xde, 0, 1, 0xe2, 0xc0, 0, 7]);
+        egress.retain_original(1, 9, 0, projected.clone(), start, 64);
         egress.senders.get_mut(&1).unwrap().media_scope = None;
         egress.request_repair(start, ssrc, 9);
         assert_eq!(egress.repair_requests.len(), 1);
         egress.retain_original(2, 10, 0, packet(sibling, 10, 64), start, 64);
         let mapping = &egress.retained[&1][&9];
         assert_eq!(mapping.scope, Some(original_scope));
-        assert_eq!(mapping.packet.capacity(), 0);
+        assert_eq!(mapping.packet, projected[..20]);
+        assert_eq!(mapping.packet.capacity(), mapping.packet.len());
         assert_eq!(egress.retained_bytes, 64);
         assert_eq!(egress.runtime_bytes, runtime_owned_bytes(&egress));
         assert!(egress.repair_requests.is_empty());
         let deadline = original_scope.expires().unwrap();
         assert_eq!(egress.maintenance_deadline(start), Some(deadline));
+        let miss = egress.request_repair(start, ssrc, 9).unwrap();
+        assert_eq!(miss.scope(), original_scope);
+        assert_eq!(miss.expires(), deadline);
+        assert!(egress.restore_repair(start, miss, &[7, 8]).is_none());
+        assert!(egress.restore_repair(deadline, miss, &[7]).is_none());
+        assert_eq!(egress.retained_bytes, 64);
+        egress.max_retransmission_bytes = 128;
+        egress.restore_repair(start, miss, &[7]).unwrap();
+        assert!(egress.restore_repair(start, miss, &[7]).is_none());
+        assert_eq!(egress.retained_bytes, 128);
+        assert_eq!(egress.runtime_bytes, runtime_owned_bytes(&egress));
+        let restored = &egress.retained[&1][&9];
+        assert_eq!(restored.packet, projected);
+        let rtx = encode_repair(&egress.senders[&1], restored, 31, None).unwrap();
+        let rtx = RtpPacket::parse(&rtx).unwrap();
+        assert!(rtx.marker());
+        assert_eq!(rtx.payload(), &[0, 9, 7]);
         egress.expire_repair(deadline);
+        assert!(egress.repair_requests.is_empty());
         assert!(!egress.retained.contains_key(&1));
         assert_eq!(egress.retained[&2].len(), 1);
         assert_eq!(egress.runtime_bytes, exact);

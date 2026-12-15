@@ -533,6 +533,17 @@ impl RtcConnection {
         self.prepare_rtp_with_fid(at, mid, primary, packet, policy, None)
     }
 
+    /// Supply the unchanged source payload for this connection's repair miss.
+    /// Admission reuses the original output projection and the ordinary RTX writer.
+    pub fn restore_repair(&mut self, at: Instant, miss: crate::RepairMiss, payload: &[u8]) -> bool {
+        self.check_writable().is_ok()
+            && self.transport.can_send_user_data()
+            && self
+                .egress
+                .restore_repair(self.time.observe(at), miss, payload)
+                .is_some()
+    }
+
     /// Shared pacing and maintenance wakeup, not a promise of available capacity.
     pub fn rtp_send_deadline(&self, at: Instant) -> Option<Instant> {
         self.transport
@@ -1255,11 +1266,6 @@ impl RtcConnection {
         for request in self.ingress.poll_keyframes() {
             self.egress.request_keyframe(request);
         }
-        if let Some(repair) = self.ingress.poll_repair() {
-            self.egress
-                .request_repair(at, repair.media_ssrc, repair.sequence);
-        }
-
         let inputs = self.commit.history.controller_inputs();
         let received_at = inputs.timing.map_or(at, |timing| timing.received_at);
         let origin = self.egress.controller_origin();
@@ -1296,6 +1302,13 @@ impl RtcConnection {
             .history
             .set_application_limited(application_limited);
 
+        if let Some(repair) = self.ingress.poll_repair()
+            && let Some(miss) = self
+                .egress
+                .request_repair(at, repair.media_ssrc, repair.sequence)
+        {
+            return Output::Event(Event::RepairMiss(miss));
+        }
         if let Some(event) = self.egress.poll_event() {
             return Output::Event(event);
         }
