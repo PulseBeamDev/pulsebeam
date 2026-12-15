@@ -60,7 +60,6 @@ pub(crate) trait ParticipantSink {
     ) {
     }
     fn fence_fabric_source(&mut self, source: crate::shard::router::FabricSourceHandle);
-    fn stage_fabric_receiver(&mut self, work: crate::control::native::Preparation);
     fn stage_local_rtp_receiver(&mut self, reference: u64);
     fn stage_fabric_publisher(
         &mut self,
@@ -179,8 +178,6 @@ pub mod test_utils {
         fn fence_fabric_source(&mut self, _source: crate::shard::router::FabricSourceHandle) {
             panic!("Fabric publications need a shard-owned sink");
         }
-
-        fn stage_fabric_receiver(&mut self, _work: crate::control::native::Preparation) {}
 
         fn stage_local_rtp_receiver(&mut self, _reference: u64) {}
 

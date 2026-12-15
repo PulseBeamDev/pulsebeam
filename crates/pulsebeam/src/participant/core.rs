@@ -1571,32 +1571,6 @@ impl Connection {
         self.transport.queue_fabric_rtp(leg, scope, source, packet)
     }
 
-    pub(crate) fn write_peer_rtp_data(
-        &mut self,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-        packet: pulsebeam_core::fabric::BorrowedPacket<'_>,
-    ) -> bool {
-        if !self.fabric_io_authorized() || !self.native_receivers.fabric_can_write(installation) {
-            return false;
-        }
-        self.peer_rtp_writer(installation).is_some_and(|writer| {
-            let header = packet.header();
-            let [lo, hi, ..] = header.sequence.to_le_bytes();
-            self.transport
-                .write_rtp_data(
-                    writer,
-                    pulsebeam_rtc::ChannelPacket {
-                        sequence: u16::from_le_bytes([lo, hi]),
-                        timestamp: header.timestamp,
-                        marker: header.marker,
-                        payload: packet.payload(),
-                        ..Default::default()
-                    },
-                )
-                .is_ok()
-        })
-    }
-
     pub(crate) fn prepare_whip_rtp_ingress(
         &mut self,
         publication: PublicationKey,

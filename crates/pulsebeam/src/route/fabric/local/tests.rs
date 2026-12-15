@@ -945,9 +945,10 @@ fn vp9_member_can_stage_whole_or_one_distinct_decode_target_without_replacing_th
     let staged = fanout
         .install_filtered_branch(member, emission, low)
         .unwrap();
-    assert_eq!(fanout.branch_for_target(member, None), Some(whole));
-    assert_eq!(fanout.branch_for_target(member, Some(low)), Some(staged));
-    assert_eq!(fanout.branch_for_target(other, Some(low)), None);
+    assert!(fanout.authorizes(whole, member));
+    assert!(fanout.authorizes(staged, member));
+    assert!(!fanout.authorizes(staged, other));
+    assert_eq!(fanout.branch_target(staged), Some(low));
     assert!(fanout.install_branch(member, emission).is_none());
     assert!(
         fanout
@@ -965,14 +966,11 @@ fn vp9_member_can_stage_whole_or_one_distinct_decode_target_without_replacing_th
             .is_none()
     );
     let fallback = fanout.install_branch(member, emission).unwrap();
-    assert_eq!(
-        fanout.branch_for_target(member, Some(high)),
-        Some(committed)
-    );
-    assert_eq!(fanout.branch_for_target(member, None), Some(fallback));
+    assert_eq!(fanout.branch_target(committed), Some(high));
+    assert!(fanout.authorizes(fallback, member));
     fanout.retain_destinations(|destination| destination != member);
-    assert_eq!(fanout.branch_for_target(member, Some(high)), None);
-    assert_eq!(fanout.branch_for_target(member, None), None);
+    assert!(!fanout.authorizes(committed, member));
+    assert!(!fanout.authorizes(fallback, member));
 }
 
 #[test]

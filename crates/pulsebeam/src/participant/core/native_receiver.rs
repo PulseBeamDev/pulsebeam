@@ -23,16 +23,9 @@ pub(super) struct NativeReceivers {
     pub(super) deadlines: BTreeSet<(Instant, u64)>,
 }
 
-pub(crate) struct ReceiverStage {
-    pub(crate) source: crate::entity::PublicationKey,
-    pub(crate) incarnation: std::num::NonZeroU64,
-    pub(crate) installation: pulsebeam_rtc::DataChannelInstallation,
-}
-
 pub(super) struct Receiver {
     transport: ReceiveTransport,
     video: Option<crate::participant::policy::VideoPolicy>,
-    relay_rtp: Option<pulsebeam_rtc::RtpDataChannel>,
     source: PublicationKey,
     source_room: crate::entity::ProjectRoomKey,
     handle: Option<TrackHandle>,
@@ -51,7 +44,6 @@ impl Receiver {
     fn installed(&self) -> bool {
         self.opened
             && (self.transport.data().is_none()
-                || self.relay_rtp.is_some()
                 || self.direct.values().any(crate::fabric::Match::is_live))
     }
 
@@ -153,20 +145,6 @@ impl NativeReceivers {
         reference: u64,
     ) -> Option<pulsebeam_rtc::DataChannelInstallation> {
         self.receivers.get(&reference)?.installation
-    }
-
-    pub(super) fn fabric_can_write(
-        &self,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-    ) -> bool {
-        self.channels
-            .get(&installation.channel())
-            .and_then(|reference| self.receivers.get(reference))
-            .is_some_and(|receiver| {
-                receiver.installation == Some(installation)
-                    && receiver.relay_rtp.is_some()
-                    && self.receiver_ready(receiver)
-            })
     }
 
     pub(super) fn pending_fabric_room(
@@ -455,10 +433,12 @@ impl Connection {
             if receiver.opened
                 && bound
                 && handle.is_some()
-                && let Some((work, policy)) = &receiver.preparation
-                && policy.enabled
+                && receiver
+                    .preparation
+                    .as_ref()
+                    .is_some_and(|(_, policy)| policy.enabled)
             {
-                events.stage_fabric_receiver(*work);
+                events.stage_local_rtp_receiver(reference);
             }
             return true;
         }
@@ -673,7 +653,6 @@ impl Connection {
                 enabled: false,
                 transport,
                 video: policy.video,
-                relay_rtp: None,
                 opened,
                 installation,
                 retiring: false,
@@ -797,106 +776,25 @@ impl Connection {
         self.native_receivers.queue_source(*publication.as_bytes());
     }
 
-    pub(crate) fn prepared_native_fabric_receiver(
-        &self,
-        work: Preparation,
-    ) -> Option<ReceiverStage> {
-        self.native_preparation_time(work)?;
-        let receiver = self.native_receivers.receivers.get(&work.reference)?;
-        let (reserved, policy) = receiver.preparation.as_ref()?;
-        if *reserved != work
-            || !policy.enabled
-            || !receiver.opened
-            || receiver.retiring
-            || receiver.relay_rtp.is_some()
-        {
-            return None;
-        }
-        let fabric = receiver.transport.data()?;
-        let incarnation = fabric.incarnation?;
+    pub(crate) fn pending_data_source(&self, reference: u64) -> Option<TrackHandle> {
+        let receiver = self.native_receivers.receivers.get(&reference)?;
+        let (work, policy) = receiver.preparation.as_ref()?;
+        self.native_preparation_time(*work)?;
+        let data = receiver.transport.data()?;
         let source = self
             .native_receivers
             .sources
             .get(receiver.source.as_bytes())?;
-        if source.retired
+        if !policy.enabled
+            || !receiver.opened
+            || receiver.retiring
+            || source.retired
             || !source.bound
-            || source.handle.is_none()
-            || source.track.fabric_data_source() != Some(incarnation)
+            || source.track.fabric_data_source() != data.incarnation
         {
             return None;
         }
-        let installation = receiver.installation?;
-        self.transport
-            .bind_rtp_data(installation, fabric.parameters)?;
-        Some(ReceiverStage {
-            source: receiver.source,
-            incarnation,
-            installation,
-        })
-    }
-
-    pub(crate) fn complete_native_fabric_receiver(
-        &mut self,
-        work: Preparation,
-        bound: bool,
-        events: &mut impl ParticipantSink,
-    ) -> bool {
-        if self.prepared_native_fabric_receiver(work).is_none() {
-            return false;
-        }
-        let reference = work.reference;
-        let Some(receiver) = self.native_receivers.receivers.get_mut(&reference) else {
-            return false;
-        };
-        let room = receiver.source_room;
-        if bound {
-            receiver.relay_rtp = receiver
-                .installation
-                .zip(receiver.transport.data())
-                .and_then(|(installation, fabric)| {
-                    self.transport
-                        .bind_rtp_data(installation, fabric.parameters)
-                });
-        }
-        if receiver.relay_rtp.is_none() {
-            events.unsubscribe_owned(reference, room);
-            self.fail_native_receiver(reference, ExecutionFailureKind::Conflict);
-            return false;
-        }
-        let Some((work, policy)) = receiver.preparation.take() else {
-            return false;
-        };
-        if let Some(deadline) = receiver.deadline.take() {
-            self.native_receivers
-                .deadlines
-                .remove(&(deadline, reference));
-        }
-        self.record_native_receiver_binding(reference);
-        self.commit_native_receiver(work, policy, events);
-        if !self
-            .native_receivers
-            .receivers
-            .get(&reference)
-            .is_some_and(|receiver| receiver.enabled)
-        {
-            events.unsubscribe_owned(reference, room);
-            self.fail_native_receiver(reference, ExecutionFailureKind::Conflict);
-            return false;
-        }
-        true
-    }
-
-    pub(super) fn peer_rtp_writer(
-        &self,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-    ) -> Option<pulsebeam_rtc::RtpDataChannel> {
-        let reference = self
-            .native_receivers
-            .channels
-            .get(&installation.channel())?;
-        let receiver = self.native_receivers.receivers.get(reference)?;
-        (receiver.installation == Some(installation)).then_some(())?;
-        receiver.relay_rtp
+        source.handle
     }
 
     pub(super) fn direct_native_rtp_output(
@@ -981,7 +879,6 @@ impl Connection {
             || receiver.source != grant.publication()
             || !receiver.opened
             || receiver.retiring
-            || receiver.relay_rtp.is_some()
             || source.profile() != pulsebeam_core::fabric::Profile::Opaque
             || source.data_incarnation() != fabric.incarnation
         {

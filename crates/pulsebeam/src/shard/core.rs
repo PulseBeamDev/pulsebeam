@@ -1465,72 +1465,6 @@ impl ShardExecution {
         true
     }
 
-    fn complete_fabric_receiver_stage(
-        &mut self,
-        receiver: ParticipantHandle,
-        work: crate::control::native::Preparation,
-    ) {
-        let prepared = self
-            .registry
-            .resolve_mut(receiver)
-            .and_then(|owner| owner.prepared_native_fabric_receiver(work));
-        let Some(prepared) = prepared else {
-            return;
-        };
-        let Some(track) = self.runtime.track_handle(prepared.source) else {
-            return;
-        };
-        // A local match is settled by its actor, even when it also has a peer export.
-        if self.runtime.source_origin(track).is_some() {
-            return;
-        }
-        if self.runtime.imported_source(track).is_some() {
-            self.bind_fabric_rtp_receiver(track, prepared.source, receiver);
-            return;
-        }
-        let Some(source) = self.runtime.fabric_source_for_track(track) else {
-            // Imported candidates can bind their SCTP channels before the peer receive route.
-            return;
-        };
-        let branch = (|| {
-            if self.runtime.fabric_incarnation(source) != Some(prepared.incarnation) {
-                return None;
-            }
-            let branch = if self.runtime.is_shard_fabric_source(source) {
-                self.install_fabric_branch(track, source, receiver, Emission::DATA)?
-            } else {
-                self.runtime.remote_fabric_branch(source, receiver)?
-            };
-            if self
-                .runtime
-                .bind_receiver(receiver, prepared.installation, branch)
-            {
-                Some(branch)
-            } else {
-                self.runtime.retire_fabric_branch(branch, receiver);
-                None
-            }
-        })();
-        let completed = if let Some(owner) = self.registry.resolve_mut(receiver) {
-            let mut sink =
-                self.pipeline
-                    .participant_sink(crate::shard::events::ParticipantBinding {
-                        participant_id: owner.participant_id,
-                        connection_id: owner.connection_id,
-                        handle: receiver,
-                    });
-            let completed =
-                owner.complete_native_fabric_receiver(work, branch.is_some(), &mut sink);
-            self.registry.wake_rtc(receiver);
-            completed
-        } else {
-            false
-        };
-        if !completed && let Some(branch) = branch {
-            self.runtime.retire_fabric_branch(branch, receiver);
-        }
-    }
-
     fn complete_fabric_publisher_stage(
         &mut self,
         publisher: ParticipantHandle,
@@ -1675,9 +1609,6 @@ impl ShardExecution {
         if !data {
             self.drain_fabric_rtp(source, now);
         }
-        if data && report.enqueued != 0 {
-            self.drain_fabric_data(source, now);
-        }
         self.refresh_after_fabric_offer(source, now, &report);
         Ok(report)
     }
@@ -1771,16 +1702,20 @@ impl ShardExecution {
         let Some(receiver) = self.registry.resolve_mut(destination) else {
             return;
         };
-        let Some((track, mid, primary, profile)) = receiver.local_rtp_receiver(reference) else {
+        let rtp = receiver.local_rtp_receiver(reference);
+        let Some(track) = rtp
+            .map(|(track, ..)| track)
+            .or_else(|| receiver.pending_data_source(reference))
+        else {
             return;
         };
         if self.runtime.imported_source(track).is_some()
             && let Some(publication) = self.runtime.publication_id(track)
         {
             self.bind_fabric_rtp_receiver(track, publication, destination);
-            return;
+        } else if let Some((_, mid, primary, profile)) = rtp {
+            self.bind_ready_fabric_rtp(destination, track, mid, primary, profile, true);
         }
-        self.bind_ready_fabric_rtp(destination, track, mid, primary, profile, true);
     }
 
     fn bind_ready_fabric_rtp(
@@ -2098,61 +2033,6 @@ impl ShardExecution {
         Ok(admitted)
     }
 
-    fn drain_fabric_data(&mut self, source: FabricSourceHandle, now: Instant) {
-        let branches: [_; crate::route::fabric::local::MAX_BRANCHES] = {
-            let mut iter = self.runtime.fabric_destinations(source);
-            std::array::from_fn(|_| iter.next())
-        };
-        for (branch, destination) in branches.into_iter().flatten() {
-            self.drain_fabric_data_branch(branch, destination, now);
-        }
-    }
-
-    fn drain_fabric_data_branch(
-        &mut self,
-        branch: FabricLocalBranch,
-        destination: ParticipantHandle,
-        now: Instant,
-    ) {
-        use crate::shard::router::FabricOwner;
-        let Some(owner) = self.runtime.fabric_handoff_owner(branch, destination) else {
-            return;
-        };
-        if let FabricOwner::Local(publisher) = owner
-            && !self.fabric_publisher_authorized(publisher, branch.source())
-        {
-            return;
-        }
-        if !self.fabric_io_authorized(destination) {
-            return;
-        }
-        let Some(installation) = self
-            .runtime
-            .subscriber_bindings
-            .installation(branch, destination)
-        else {
-            return;
-        };
-        let Some(receiver) = self.registry.resolve_mut(destination) else {
-            return;
-        };
-        let Ok(Some(written)) =
-            self.runtime
-                .admit_fabric(branch, destination, now, |_, packet, _| {
-                    Ok::<_, std::convert::Infallible>(
-                        receiver.write_peer_rtp_data(installation, packet),
-                    )
-                })
-        else {
-            return;
-        };
-        if written {
-            self.registry.wake_rtc(destination);
-        } else {
-            record_routing_drop("packet", "fabric_data", "local");
-        }
-    }
-
     fn admit_fabric<T, E>(
         &mut self,
         handle: FabricLocalBranch,
@@ -2454,12 +2334,6 @@ impl ShardExecution {
                     } => {
                         self.stage_local_rtp_receiver(receiver, reference);
                     }
-                    crate::shard::events::ShardInternalEvent::StageFabricReceiver {
-                        receiver,
-                        work,
-                    } => {
-                        self.complete_fabric_receiver_stage(receiver, work);
-                    }
                     crate::shard::events::ShardInternalEvent::StageFabricPublisher {
                         publisher,
                         work,
@@ -2645,19 +2519,15 @@ impl ShardExecution {
             }
             ShardFrame::Fabric(offer) => {
                 let binding = offer.binding;
-                let data = offer.packet.header().profile == pulsebeam_core::fabric::Profile::Data;
-                if let Ok(report) = self.runtime.offer_shard_fabric(now, offer)
+                if offer.packet.header().profile != pulsebeam_core::fabric::Profile::Data
+                    && let Ok(report) = self.runtime.offer_shard_fabric(now, offer)
                     && let Some(source) = self.runtime.shard_fabric_source(binding)
                 {
-                    if !data {
-                        self.drain_fabric_rtp(source, now);
-                        if let Some((branch, destination)) =
-                            self.awaiting_fabric_refresh(source, &report)
-                        {
-                            self.send_shard_fabric_refresh(destination, branch, now, router);
-                        }
-                    } else if report.enqueued != 0 {
-                        self.drain_fabric_data(source, now);
+                    self.drain_fabric_rtp(source, now);
+                    if let Some((branch, destination)) =
+                        self.awaiting_fabric_refresh(source, &report)
+                    {
+                        self.send_shard_fabric_refresh(destination, branch, now, router);
                     }
                 }
             }

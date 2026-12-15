@@ -520,22 +520,6 @@ impl SourceFanout {
             .map(|(&handle, branch)| (handle, branch.destination))
     }
 
-    pub(crate) fn branch_for_target(
-        &self,
-        destination: ParticipantHandle,
-        target: Option<DecodeTarget>,
-    ) -> Option<FabricBranchHandle> {
-        self.branches.iter().find_map(|(&handle, branch)| {
-            (branch.destination == destination
-                && branch
-                    .filter
-                    .as_deref()
-                    .map(FilteredBranch::selected_target)
-                    == target)
-                .then_some(handle)
-        })
-    }
-
     pub fn retain_destinations(&mut self, mut authorized: impl FnMut(ParticipantHandle) -> bool) {
         self.branches
             .retain(|_, branch| authorized(branch.destination));

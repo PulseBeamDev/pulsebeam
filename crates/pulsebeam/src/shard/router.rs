@@ -290,46 +290,7 @@ impl RtpSubscription {
     }
 }
 
-type ReceiverInstallation = pulsebeam_rtc::DataChannelInstallation;
-
-#[derive(Default)]
-pub(super) struct SubscriberBindings {
-    installations: HashMap<(ParticipantHandle, ReceiverInstallation), FabricLocalBranch>,
-    branches: HashMap<FabricLocalBranch, (ParticipantHandle, ReceiverInstallation)>,
-}
-
-impl SubscriberBindings {
-    pub(super) fn installation(
-        &self,
-        branch: FabricLocalBranch,
-        destination: ParticipantHandle,
-    ) -> Option<ReceiverInstallation> {
-        let &(bound, installation) = self.branches.get(&branch)?;
-        (bound == destination).then_some(installation)
-    }
-
-    fn remove(&mut self, branch: FabricLocalBranch) {
-        if let Some(key) = self.branches.remove(&branch) {
-            self.installations.remove(&key);
-        }
-    }
-
-    fn unbind_source(
-        &mut self,
-        source: FabricSourceHandle,
-        fanout: &SourceFanout,
-        mut retire: impl FnMut(ParticipantHandle) -> bool,
-    ) {
-        for (branch, destination) in fanout.destinations() {
-            if retire(destination) {
-                self.remove(FabricLocalBranch { source, branch });
-            }
-        }
-    }
-}
-
 pub(crate) struct ShardRuntime {
-    pub(super) subscriber_bindings: SubscriberBindings,
     pub(super) fabric: Option<crate::fabric::Control>,
     tracks: SlotMap<TrackHandle, TrackRuntime>,
     track_handles: HashMap<crate::entity::PublicationKey, TrackHandle>,
@@ -347,7 +308,6 @@ impl ShardRuntime {
             track_handles: HashMap::new(),
             fabric_sources: IndexMap::new(),
             rtp_subscriptions: HashMap::new(),
-            subscriber_bindings: SubscriberBindings::default(),
             fabric: None,
             last_fabric_incarnation: 0,
             shard_id,
@@ -843,27 +803,10 @@ impl ShardRuntime {
             .is_some_and(|bound| matches!(bound.ingress, FabricIngress::Shard { .. }))
     }
 
-    pub(super) fn remote_fabric_branch(
-        &self,
-        source: FabricSourceHandle,
-        member: ParticipantHandle,
-    ) -> Option<FabricLocalBranch> {
-        let bound = self.fabric_sources.get(&source)?;
-        if matches!(bound.ingress.owner(), FabricOwner::Local(_)) {
-            return None;
-        }
-        let branch = bound.fanout.branch_for_target(member, None)?;
-        let handle = FabricLocalBranch { source, branch };
-        self.fabric_handoff_owner(handle, member)?;
-        Some(handle)
-    }
-
     pub(super) fn retire_fabric_route(&mut self, address: NodeRouteAddress) {
         self.fabric_sources.retain(|&source, bound| {
             match &mut bound.ingress {
                 FabricIngress::Shard { binding, .. } if binding.destination == address => {
-                    self.subscriber_bindings
-                        .unbind_source(source, &bound.fanout, |_| true);
                     if let Some(track) = self.tracks.get_mut(bound.track) {
                         track.media.remove_fabric(source);
                     }
@@ -907,8 +850,6 @@ impl ShardRuntime {
         if let Some(track) = self.tracks.get_mut(retired.track) {
             track.media.remove_fabric(source);
         }
-        self.subscriber_bindings
-            .unbind_source(source, &retired.fanout, |_| true);
         true
     }
 
@@ -921,10 +862,6 @@ impl ShardRuntime {
         }
         self.fabric_sources.retain(|&key, source| {
             let owned = source.ingress.owner() == FabricOwner::Local(participant);
-            self.subscriber_bindings
-                .unbind_source(key, &source.fanout, |destination| {
-                    owned || destination == participant
-                });
             if owned {
                 if let Some(track) = self.tracks.get_mut(source.track) {
                     track.media.remove_fabric(key);
@@ -992,8 +929,6 @@ impl ShardRuntime {
         // Fence revoked branches even when the same connection subscribes again in this turn.
         for &key in bound.media.sources().iter().filter(|_| !revoke.is_empty()) {
             if let Some(source) = self.fabric_sources.get_mut(&key) {
-                self.subscriber_bindings
-                    .unbind_source(key, &source.fanout, revoked);
                 source
                     .ingress
                     .fence_unused_import(bound.subscriptions.is_empty());
@@ -1259,24 +1194,6 @@ impl ShardRuntime {
             })
     }
 
-    pub(super) fn bind_receiver(
-        &mut self,
-        destination: ParticipantHandle,
-        installation: ReceiverInstallation,
-        branch: FabricLocalBranch,
-    ) -> bool {
-        let key = (destination, installation);
-        if self.fabric_handoff_owner(branch, destination).is_none()
-            || self.subscriber_bindings.branches.contains_key(&branch)
-            || self.subscriber_bindings.installations.contains_key(&key)
-        {
-            return false;
-        }
-        self.subscriber_bindings.installations.insert(key, branch);
-        self.subscriber_bindings.branches.insert(branch, key);
-        true
-    }
-
     pub(super) fn retire_fabric_branch(
         &mut self,
         branch: FabricLocalBranch,
@@ -1286,13 +1203,6 @@ impl ShardRuntime {
             source
                 .fanout
                 .retire_destination_branch(branch.branch, destination);
-        }
-        if self
-            .subscriber_bindings
-            .installation(branch, destination)
-            .is_some()
-        {
-            self.subscriber_bindings.remove(branch);
         }
     }
 
