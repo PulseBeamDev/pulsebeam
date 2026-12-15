@@ -1416,21 +1416,11 @@ impl ShardExecution {
         Some(branch)
     }
 
-    pub(super) fn attach_fabric_ingress(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        ingress: crate::rtp::fabric_ingress::RtpIngress,
-    ) -> bool {
-        self.attach_fabric_ingress_at(source, publisher, ingress, Instant::now())
-    }
-
-    fn attach_fabric_ingress_at(
+    fn attach_fabric_ingress(
         &mut self,
         source: FabricSourceHandle,
         publisher: ParticipantHandle,
         mut ingress: crate::rtp::fabric_ingress::RtpIngress,
-        now: Instant,
     ) -> bool {
         let Some(publication) = self.runtime.local_fabric_publication(source, publisher) else {
             return false;
@@ -1438,6 +1428,7 @@ impl ShardExecution {
         let Some(identity) = ingress.take_identity() else {
             return false;
         };
+        let now = Instant::now();
         let reference = self
             .global_clock
             .as_mut()
@@ -1649,44 +1640,6 @@ impl ShardExecution {
         {
             router.send_frame(binding.origin, ShardFrame::FabricRefresh(binding));
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn attach_fabric_rtp_egress(
-        &mut self,
-        branch: FabricLocalBranch,
-        destination: ParticipantHandle,
-        leg: crate::rtp::fabric_egress::SenderLeg,
-        source: crate::rtp::fabric_egress::SourceMetadata,
-    ) -> bool {
-        let Some(crate::shard::router::FabricOwner::Local(publisher)) =
-            self.runtime.fabric_handoff_owner(branch, destination)
-        else {
-            return false;
-        };
-        self.fabric_publisher_authorized(publisher, branch.source())
-            && self.attach_rtp_mapping(branch, destination, leg, source)
-    }
-
-    #[cfg(test)]
-    fn attach_rtp_mapping(
-        &mut self,
-        branch: FabricLocalBranch,
-        destination: ParticipantHandle,
-        leg: crate::rtp::fabric_egress::SenderLeg,
-        source: crate::rtp::fabric_egress::SourceMetadata,
-    ) -> bool {
-        let mid = leg.output().mid;
-        if !self
-            .registry
-            .resolve_mut(destination)
-            .is_some_and(|receiver| receiver.attach_fabric_rtp_output(leg, source))
-        {
-            return false;
-        }
-        self.runtime
-            .stage_rtp_subscription(destination, mid, branch);
-        true
     }
 
     fn local_rtp_profile_enabled(profile: pulsebeam_core::fabric::Profile) -> bool {

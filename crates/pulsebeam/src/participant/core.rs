@@ -1148,15 +1148,16 @@ impl Connection {
             };
             leg = leg.with_answer_fid(pair);
         } else if !requires_dd && profile == pulsebeam_core::fabric::Profile::Av1 {
-            let pair = if self.native_receivers.owns_mid(mid) {
-                self.ready_fabric_receiver_fid(mid, primary)
-            } else {
-                self.transport.fabric_rtp_answer_fid(mid, primary)
-            };
-            let Some(pair) = pair else {
-                return false;
-            };
-            leg = leg.with_answer_fid(pair);
+            if self.native_receivers.owns_mid(mid) {
+                let Some(pair) = self.ready_fabric_receiver_fid(mid, primary) else {
+                    return false;
+                };
+                leg = leg.with_answer_fid(pair);
+            } else if let Some(pair) = self.transport.fabric_rtp_answer_fid(mid, primary) {
+                // WHEP can negotiate primary-only AV1. Only a declared FID
+                // permits the answer-specific layout without a startup MID.
+                leg = leg.with_answer_fid(pair);
+            }
         }
         if !requires_dd && (direct || profile == pulsebeam_core::fabric::Profile::Av1) {
             leg = leg.with_dependency_descriptors(self.initial_output_frame());

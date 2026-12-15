@@ -468,6 +468,29 @@ impl ShardRuntime {
             )
     }
 
+    #[cfg(test)]
+    pub(super) fn splice_publishers(
+        &mut self,
+        publication: crate::entity::PublicationKey,
+    ) -> (crate::fabric::Publisher, crate::fabric::Publisher) {
+        let track = self.track_handle(publication).unwrap();
+        let source = self.fabric_source_for_track(track).unwrap();
+        let previous = self
+            .fabric_sources
+            .get_mut(&source)
+            .unwrap()
+            .direct_publisher
+            .take()
+            .unwrap();
+        let replacement = self.tracks[track]
+            .publication_actor
+            .as_ref()
+            .unwrap()
+            .publisher(previous.emission(), None, None)
+            .unwrap();
+        (previous, replacement)
+    }
+
     pub(super) fn direct_source(
         &self,
         source: FabricSourceHandle,

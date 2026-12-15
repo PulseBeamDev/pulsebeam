@@ -274,19 +274,6 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     assert_eq!(delayed.try_recv(), Ok(None));
 }
 
-pub(crate) struct FixtureRemoteRtp {
-    _links: pulsebeam_link::LinkControl<ShardFrame>,
-    rx: pulsebeam_link::LinkRx<ShardFrame>,
-}
-
-impl FixtureRemoteRtp {
-    pub(crate) fn take_frame(&mut self) -> Option<pulsebeam_link::Received<ShardFrame>> {
-        let mut frames = Vec::new();
-        self.rx.try_recv_batch(&mut frames, 1);
-        frames.pop()
-    }
-}
-
 pub(crate) struct DirectRtpOrigin {
     execution: ShardExecution,
     handle: ParticipantHandle,
@@ -708,7 +695,6 @@ struct FixtureRtpBinding {
 
 pub(crate) struct FabricRtpFixture {
     execution: ShardExecution,
-    #[cfg(feature = "transport-conformance")]
     cross_shard: Option<ShardExecution>,
     publisher: ParticipantHandle,
     receiver: ParticipantHandle,
@@ -784,7 +770,6 @@ impl FabricRtpFixture {
         .unwrap();
         Self {
             execution,
-            #[cfg(feature = "transport-conformance")]
             cross_shard: None,
             publisher,
             receiver,
@@ -798,23 +783,20 @@ impl FabricRtpFixture {
         }
     }
 
-    pub(crate) fn attach_publisher_ingress_with_clock(
+    pub(crate) fn anchor_clock(
         &mut self,
-        ingress: crate::rtp::fabric_ingress::RtpIngress,
         at: Instant,
         global: pulsebeam_clock::time::GlobalInstant,
-    ) -> bool {
-        let (source, publisher) = (self.binding().source, self.publisher);
-        let execution = self.publisher_execution();
-        execution.global_clock = Some(crate::clock::reference::ShardClock::fixture(at, global));
-        execution.attach_fabric_ingress_at(source, publisher, ingress, at)
+    ) {
+        for execution in self.cross_shard.iter_mut().chain([&mut self.execution]) {
+            execution.global_clock = Some(crate::clock::reference::ShardClock::fixture(at, global));
+        }
     }
 
     fn binding(&self) -> FixtureRtpBinding {
         self.binding.expect("fixture publication is routed")
     }
 
-    #[cfg(feature = "transport-conformance")]
     pub(crate) fn stock_udp(
         publisher: ConnectionConfig,
         receiver: ConnectionConfig,
@@ -859,7 +841,6 @@ impl FabricRtpFixture {
         }
     }
 
-    #[cfg(feature = "transport-conformance")]
     pub(crate) fn install_stock(
         &mut self,
         publication: PublicationKey,
@@ -900,6 +881,17 @@ impl FabricRtpFixture {
             subscriber
         });
         self.execution.runtime.fabric = Some(control);
+        self.install_receiver(publication, source);
+        crate::fabric::turn(&mut driver);
+        (driver, observer)
+    }
+
+    pub(crate) fn install_receiver(
+        &mut self,
+        publication: PublicationKey,
+        source: crate::fabric::Source,
+    ) {
+        use crate::route::fabric::subscriber::Subscriber as Grant;
         let receiver = self.receiver().connection_id;
         self.execution
             .apply_lifecycle_op(&ShardUpdateOp::InstallDirectRtp {
@@ -908,12 +900,9 @@ impl FabricRtpFixture {
                 grant: Grant::new(receiver, publication),
                 source,
             });
-        crate::fabric::turn(&mut driver);
         assert!(self.receiver().has_direct_whep_rtp(publication));
-        (driver, observer)
     }
 
-    #[cfg(feature = "transport-conformance")]
     pub(crate) fn poll_stock_feedback(&mut self, now: Instant) {
         let handle = self.publisher;
         let origin = self.publisher_execution();
@@ -922,7 +911,6 @@ impl FabricRtpFixture {
     }
 
     fn publisher_execution(&mut self) -> &mut ShardExecution {
-        #[cfg(feature = "transport-conformance")]
         if let Some(cross) = &mut self.cross_shard {
             return cross;
         }
@@ -968,113 +956,13 @@ impl FabricRtpFixture {
         self.execution.registry.resolve_mut(self.receiver).unwrap()
     }
 
-    pub(crate) fn use_negotiated_publication(
+    pub(crate) fn splice_publishers(
         &mut self,
-        publication: crate::entity::PublicationKey,
-        refresh_ssrc: Option<std::num::NonZeroU32>,
-    ) {
-        let old = self
-            .execution
-            .runtime
-            .publication_id(self.binding().track)
-            .unwrap();
-        self.execution.apply_plan(&TrackPlanUpdate {
-            publication_id: old,
-            plan: None,
-        });
-        self.execution
-            .apply_lifecycle_op(&ShardUpdateOp::RemoveTrackRuntime {
-                publication_id: old,
-            });
-        let track =
-            self.execution
-                .runtime
-                .install_track(publication, None, Some(self.publisher), None);
-        let publisher = self.publisher().connection_id;
-        let receiver = self.receiver().connection_id;
-        assert!(self.execution.apply_participant_effect(
-            publisher,
-            crate::participant::ParticipantEffect::TrackPublished {
-                publication_id: publication
-            }
-        ));
-        self.execution
-            .apply_fabric_interests(&FabricInterests::fixture(
-                publication,
-                Vec::new(),
-                vec![receiver],
-            ));
-        self.execution.apply_plan(&TrackPlanUpdate {
-            publication_id: publication,
-            plan: Some(TrackPlan::default()),
-        });
-        let source = self
-            .execution
-            .install_fabric_source(track, self.publisher, self.emission, refresh_ssrc)
-            .unwrap();
-        let branch = self
-            .execution
-            .install_fabric_branch(track, source, self.receiver, self.emission)
-            .unwrap();
-        self.binding = Some(FixtureRtpBinding {
-            track,
-            source,
-            branch,
-        });
-    }
-
-    pub(crate) fn attach_publisher_ingress(
-        &mut self,
-        ingress: crate::rtp::fabric_ingress::RtpIngress,
-    ) -> bool {
-        let (source, publisher) = (self.binding().source, self.publisher);
+        publication: PublicationKey,
+    ) -> (crate::fabric::Publisher, crate::fabric::Publisher) {
         self.publisher_execution()
-            .attach_fabric_ingress(source, publisher, ingress)
-    }
-
-    pub(crate) fn bind_publisher_mailbox(&mut self, now: Instant) -> FixtureRemoteRtp {
-        use crate::route::{NodeRouteAddress, RouteId, fabric::ShardBinding};
-        use crate::shard_update::CompiledRoute;
-        let track = self.binding().track;
-        let publication = self.execution.runtime.publication_id(track).unwrap();
-        let shard = ShardId::new(1);
-        let address = NodeRouteAddress::new(RouteId::new(shard, 2), 1);
-        let mut links =
-            pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
-        let (port, rx) = links.create_port().unwrap();
-        let (_, tx) = links
-            .bind_send(pulsebeam_link::Destination {
-                port,
-                tag: crate::link::delivery_tag(address),
-            })
-            .unwrap();
-        let mut plan = TrackPlan::new(vec![address]);
-        plan.compiled_remote.push(CompiledRoute {
-            address,
-            tx,
-            clock_origin: now,
-        });
-        self.execution.apply_plan(&TrackPlanUpdate {
-            publication_id: publication,
-            plan: Some(plan),
-        });
-        let binding = ShardBinding {
-            destination: address,
-            publication,
-            origin: self.execution.shard_id,
-            incarnation: self
-                .execution
-                .runtime
-                .fabric_incarnation(self.binding().source)
-                .unwrap(),
-        };
-        self.execution
-            .apply_lifecycle_op(&ShardUpdateOp::BindShardFabricDestination { binding });
-        FixtureRemoteRtp { _links: links, rx }
-    }
-
-    pub(crate) fn flush_publisher_media(&mut self, now: Instant) -> usize {
-        self.publisher_execution().flush_stream_buffers(now, 64)
+            .runtime
+            .splice_publishers(publication)
     }
 
     pub(crate) fn publisher_with_sink(
@@ -1177,16 +1065,6 @@ impl FabricRtpFixture {
             .unwrap()
     }
 
-    pub(crate) fn bind_output(
-        &mut self,
-        leg: crate::rtp::fabric_egress::SenderLeg,
-        metadata: crate::rtp::fabric_egress::SourceMetadata,
-    ) -> bool {
-        let branch = self.binding().branch;
-        self.execution
-            .attach_fabric_rtp_egress(branch, self.receiver, leg, metadata)
-    }
-
     pub(crate) fn write(
         &mut self,
         now: Instant,
@@ -1258,32 +1136,6 @@ impl FabricRtpFixture {
     pub(crate) fn reset_output(&mut self) {
         self.execution
             .reset_fabric_output(self.receiver, self.binding().branch);
-    }
-
-    pub(crate) fn renew_rtc_interest(&mut self, mid: crate::media::Mid) {
-        let FixtureRtpBinding { track, branch, .. } = self.binding();
-        let publication = self.execution.runtime.publication_id(track).unwrap();
-        let connection = self.receiver().connection_id;
-        self.execution.apply_fabric_interests_at(
-            &FabricInterests::fixture(publication, vec![connection], vec![connection]),
-            2,
-        );
-        assert!(
-            self.execution
-                .runtime
-                .fabric_handoff_owner(branch, self.receiver)
-                .is_none()
-        );
-        assert!(
-            self.execution
-                .runtime
-                .rtp_subscription_for(self.receiver, branch)
-                .is_none()
-        );
-        assert!(!self.receiver_handoff_staged());
-        let slot = self.execution.runtime.rtp_subscription(self.receiver, mid);
-        assert_ne!(slot.active, Some(branch));
-        assert_ne!(slot.selected, Some(branch));
     }
 
     pub(crate) fn replace_source(&mut self) -> pulsebeam_rtc::MediaScope {

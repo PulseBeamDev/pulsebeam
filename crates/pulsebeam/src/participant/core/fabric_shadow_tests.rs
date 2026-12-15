@@ -1277,26 +1277,32 @@ fn authenticated_opus_observes_the_source_clock_and_fences_retired_media() {
     assert_eq!(sink.fabric_media, [(source, 3)]);
 }
 
-#[test]
-fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_publisher() {
-    use crate::rtp::fabric_egress::{
-        CaptureClock, EndpointHints, OutputLeg, SenderLeg, SourceMetadata, Vad, timeline,
-    };
-    use crate::shard::{core::FabricRtpFixture, worker::ShardFrame};
+async fn drive_publication_at(
+    driver: &mut pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>,
+    at: Instant,
+) {
+    if let Some(delay) = at.checked_duration_since(Instant::now()) {
+        pulsebeam_runtime::time::sleep(delay).await;
+    }
+    crate::fabric::turn(driver);
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_publisher() {
+    use crate::shard::core::FabricRtpFixture;
     use pulsebeam_core::fabric::{Profile, wan::Window};
     use str0m::media::{Direction, KeyframeRequestKind, MediaKind};
 
     let (mut tx, tx_config, tx_leg, tx_mid, tx_pt) =
         media_pair(MediaKind::Video, Direction::SendOnly, true);
-    let (mut rx, rx_config, mid, rx_mid, _) =
-        media_pair(MediaKind::Video, Direction::RecvOnly, true);
+    let (mut rx, rx_config, _, rx_mid, _) = media_pair(MediaKind::Video, Direction::RecvOnly, true);
     let (ssrc, repair) = {
         let mut direct = tx.peer.direct_api();
         let stream = direct.stream_tx_by_mid(tx_mid, None).unwrap();
         (stream.ssrc(), stream.rtx().expect("negotiated RTX"))
     };
     let mut shard =
-        FabricRtpFixture::new(tx_config, rx_config, Profile::H264, NonZeroU32::new(*ssrc));
+        FabricRtpFixture::stock_udp(tx_config, rx_config, Profile::H264, Instant::now(), true);
     tx.connect(shard.publisher());
     rx.connect(shard.receiver());
     let now = tx.clock.monotonic.max(rx.clock.monotonic);
@@ -1358,37 +1364,24 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
         }
     }
     let (_, publication) = shard.publisher().upstream.slot_for_mid(tx_leg).unwrap();
-    shard.use_negotiated_publication(publication, NonZeroU32::new(*ssrc));
-    assert!(shard.attach_publisher_ingress(ingress.unwrap()));
-    let form = match rx.output_form.unwrap() {
-        pulsebeam_rtc::RtpExtensionForm::OneByte => ExtensionForm::OneByte,
-        pulsebeam_rtc::RtpExtensionForm::TwoByte => ExtensionForm::TwoByte,
-        pulsebeam_rtc::RtpExtensionForm::Mixed => ExtensionForm::Mixed,
-    };
-    let hints = EndpointHints::new(Profile::H264, form, &[]).unwrap();
-    let leg = SenderLeg::new(
-        OutputLeg {
-            mid,
-            primary: None,
-            max_wire_bytes: 1200,
-        },
-        hints,
-        timeline::Timeline::new(500, 1500, 90_000, 64).unwrap(),
-    );
-    assert!(shard.bind_output(
-        leg,
-        SourceMetadata {
-            vad: Vad::On,
-            capture: CaptureClock::Unmapped,
-            same_topology: true,
-        }
-    ));
-    let mut mailbox = shard.bind_publisher_mailbox(tx.clock.monotonic);
+    shard
+        .receiver()
+        .negotiated
+        .bind_fixture_receiver(publication);
+    let (mut driver, observer) = shard.install_stock(publication, ingress.unwrap());
+    let mut observer = observer.unwrap();
     send(&mut tx, 100, &bytes);
     for _ in 0..200 {
         let (owner, mut sink) = shard.publisher_with_sink();
         tx.step_with_sink(owner, None, &mut sink);
-        if shard.flush_publisher_media(tx.clock.monotonic) > 0 {
+        drive_publication_at(&mut driver, tx.clock.monotonic).await;
+        shard.receiver().drain_direct_rtp(tx.clock.monotonic);
+        if shard
+            .receiver()
+            .media_egress
+            .values()
+            .any(|out| out.leg.projected_epoch().is_some())
+        {
             break;
         }
     }
@@ -1416,7 +1409,8 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
     for _ in 0..200 {
         let (owner, mut sink) = shard.publisher_with_sink();
         tx.step_with_sink(owner, None, &mut sink);
-        shard.flush_publisher_media(tx.clock.monotonic);
+        drive_publication_at(&mut driver, tx.clock.monotonic).await;
+        shard.receiver().drain_direct_rtp(tx.clock.monotonic);
         rx.step_receiver(&mut shard);
         if rx
             .received
@@ -1436,32 +1430,30 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
         .expect("only the authenticated RTX copy can deliver the lost payload");
     assert!(repaired.header.marker);
 
-    let frames: Vec<_> = std::iter::from_fn(|| mailbox.take_frame()).collect();
+    let frames: Vec<_> = std::iter::from_fn(|| observer.try_receive()).collect();
     assert_eq!(frames.len(), 3);
     let window =
         Window::from_tuple([3, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 6, 7, 8], 0).unwrap();
     let mut large_positions = Vec::new();
     for frame in frames {
-        let ShardFrame::Fabric(offer) = frame.packet else {
-            panic!("expected the typed shard mailbox, not a legacy image");
-        };
-        let expected = match offer.sequence {
+        let offer = frame.packet;
+        let expected = match offer.position {
             100 => &bytes,
             101 => &lost,
             102 => continue,
             other => panic!("unexpected source position {other}"),
         };
-        large_positions.push(offer.sequence);
-        assert_eq!(offer.packet.payload(), expected);
+        large_positions.push(offer.position);
+        assert_eq!(offer.image.payload(), expected);
         let mut image = [0; 1162];
         assert_eq!(
-            window.write(offer.sequence, &offer.packet, &mut image),
+            window.write(offer.position, &offer.image, &mut image),
             Ok(1162)
         );
         assert_eq!(image[0..2], [0x80, 0xe1]);
         let (position, decoded) = window.decode(&image).unwrap();
-        assert_eq!(position, offer.sequence);
-        assert!(decoded.same_content(&offer.packet.as_view()));
+        assert_eq!(position, offer.position);
+        assert!(decoded.same_content(&offer.image.as_view()));
     }
     assert_eq!(large_positions, [100, 101]);
 
@@ -1473,7 +1465,7 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
     tx.refresh.clear();
     for _ in 0..250 {
         rx.step_receiver(&mut shard);
-        shard.flush_receiver_feedback();
+        shard.poll_stock_feedback(rx.clock.monotonic);
         tx.step(shard.publisher(), None);
         if !tx.refresh.is_empty() {
             break;
@@ -3318,8 +3310,8 @@ fn prove_filtered_dd_switch(
     }
 }
 
-#[test]
-fn installed_fabric_branch_projects_authenticated_rtp_without_waiting_for_holes() {
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn installed_fabric_match_projects_authenticated_rtp_across_wrap_and_replacement() {
     use pulsebeam_core::fabric::Profile;
     for profile in [
         Profile::Opus,
@@ -3328,7 +3320,7 @@ fn installed_fabric_branch_projects_authenticated_rtp_without_waiting_for_holes(
         Profile::Vp9,
         Profile::Av1,
     ] {
-        prove_authenticated_rtp_timeline(profile);
+        prove_authenticated_rtp_timeline(profile).await;
     }
 }
 
@@ -4189,7 +4181,7 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
     let (_actor, publisher) = path.install_import();
     let mut link = LinkControl::<()>::new(|| LinkTime::from_nanos(0)).unwrap();
     let (port, _inbox) = link.create_port().unwrap();
-    let window = Window::new(Profile::Vp8, 0, 0, std::num::NonZeroU32::MIN, 0).unwrap();
+    let window = Window::new(Profile::Vp8, 0, 0, NonZeroU32::MIN, 0).unwrap();
     let mut lost = None;
     for sequence in 1u32..=7 {
         let (_, tx) = link
@@ -4518,10 +4510,7 @@ async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
     }
 }
 
-fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
-    use crate::rtp::fabric_egress::{
-        CaptureClock, EndpointHints, OutputLeg, SenderLeg, SourceMetadata, Vad, timeline,
-    };
+async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
     use crate::shard::core::FabricRtpFixture;
     use pulsebeam_core::fabric::{FabricPacket, Header, Profile};
 
@@ -4546,33 +4535,23 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         )
         .0
     };
-    let (mut pair, receiver_config, mid, _, payload_type, _) = pair_for(Direction::RecvOnly);
+    let (mut pair, mut receiver_config, mid, _, payload_type, _) = pair_for(Direction::RecvOnly);
     let (mut publisher, publisher_config, publisher_leg, publisher_mid, publisher_pt, _) =
         pair_for(Direction::SendOnly);
-    let mut shard = FabricRtpFixture::new(publisher_config, receiver_config, profile, None);
+    let mut id = *receiver_config.connection_id.as_bytes();
+    id[10..12].copy_from_slice(&500u16.to_be_bytes());
+    id[12..].copy_from_slice(&1500u32.to_be_bytes());
+    receiver_config.connection_id = entity::ConnectionId::from_bytes(id);
+    let mut shard = FabricRtpFixture::stock_udp(
+        publisher_config,
+        receiver_config,
+        profile,
+        Instant::now(),
+        true,
+    );
     publisher.connect(shard.publisher());
     pair.connect(shard.receiver());
-    let form = match pair.output_form.unwrap() {
-        pulsebeam_rtc::RtpExtensionForm::OneByte => ExtensionForm::OneByte,
-        pulsebeam_rtc::RtpExtensionForm::TwoByte => ExtensionForm::TwoByte,
-        pulsebeam_rtc::RtpExtensionForm::Mixed => ExtensionForm::Mixed,
-    };
-    let endpoint = EndpointHints::new(profile, form, &[]).unwrap();
     let clock_rate = profile.clock_rate();
-    let leg = SenderLeg::new(
-        OutputLeg {
-            mid,
-            primary: None,
-            max_wire_bytes: 1200,
-        },
-        endpoint,
-        timeline::Timeline::new(500, 1500, clock_rate, 64).unwrap(),
-    );
-    let source = SourceMetadata {
-        vad: Vad::On,
-        capture: CaptureClock::Unmapped,
-        same_topology: true,
-    };
     let payload = |sequence: u32| [0xf8, 0xff, sequence.to_le_bytes()[0]];
     let packet = |sequence, timestamp, marker| {
         FabricPacket::new(
@@ -4636,7 +4615,10 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         .upstream
         .slot_for_mid(publisher_leg)
         .unwrap();
-    shard.use_negotiated_publication(publication, None);
+    shard
+        .receiver()
+        .negotiated
+        .bind_fixture_receiver(publication);
     let clock_origin = publisher.clock.monotonic.max(pair.clock.monotonic);
     publisher.clock.monotonic = clock_origin;
     // Start this real admission/egress trace 400 media ticks before a canonical
@@ -4649,40 +4631,40 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
     let wrap_tick = (wraps << 32) - 400;
     let canonical_ns =
         i64::try_from((wrap_tick * 1_000_000_000).div_ceil(u128::from(clock_rate))).unwrap();
-    assert!(shard.attach_publisher_ingress_with_clock(
-        ingress.unwrap(),
+    pulsebeam_runtime::time::sleep(clock_origin.saturating_duration_since(Instant::now())).await;
+    shard.anchor_clock(
         clock_origin,
         pulsebeam_clock::time::GlobalInstant::from_nanos(canonical_ns),
-    ));
-    assert!(shard.bind_output(leg, source));
-    let mut remote = shard.bind_publisher_mailbox(publisher.clock.monotonic);
+    );
+    let (mut driver, remote) = shard.install_stock(publication, ingress.unwrap());
+    let mut remote = remote.unwrap();
     let mut first_timestamp = None;
     // Use exact nanosecond intervals at both source clock rates.
     let step = if profile == Profile::Opus { 300 } else { 315 };
+    for (sequence, timestamp, marker) in [
+        (100_u32, 1000_u32, false),
+        (102, 1000 + 2 * step, true),
+        (101, 1000 + step, false),
+    ] {
+        send(&mut publisher, sequence, timestamp, marker);
+        for _ in 0..8 {
+            let (owner, mut sink) = shard.publisher_with_sink();
+            publisher.step_with_sink(owner, None, &mut sink);
+            drive_publication_at(&mut driver, publisher.clock.monotonic).await;
+        }
+    }
+    shard.receiver().drain_direct_rtp(publisher.clock.monotonic);
     for (index, (sequence, timestamp, marker, output_sequence, output_timestamp)) in [
         (100_u32, 1000_u32, false, 500_u16, 1500_u32),
-        (102, 1000 + 2 * step, true, 502, 1500 + 2 * step),
         (101, 1000 + step, false, 501, 1500 + step),
+        (102, 1000 + 2 * step, true, 502, 1500 + 2 * step),
     ]
     .into_iter()
     .enumerate()
     {
-        publisher.clock.monotonic = publisher.clock.monotonic.max(pair.clock.monotonic);
-        send(&mut publisher, sequence, timestamp, marker);
-        let frame = (0..200)
-            .find_map(|_| {
-                let (owner, mut sink) = shard.publisher_with_sink();
-                publisher.step_with_sink(owner, None, &mut sink);
-                shard.flush_publisher_media(publisher.clock.monotonic);
-                remote.take_frame()
-            })
-            .expect("one Fabric publication");
-        assert!(remote.take_frame().is_none(), "no duplicate worker copy");
-        let crate::shard::worker::ShardFrame::Fabric(offer) = &frame.packet else {
-            panic!("expected authenticated Fabric publication");
-        };
-        assert_eq!(offer.sequence, u64::from(sequence));
-        assert_eq!(offer.packet.header().marker, marker);
+        let offer = remote.try_receive().expect("one Fabric publication").packet;
+        assert_eq!(offer.position, u64::from(sequence));
+        assert_eq!(offer.image.header().marker, marker);
         let origin = *first_timestamp.get_or_insert_with(|| {
             let elapsed = offer.arrival.duration_since(clock_origin).as_nanos();
             let ticks = (u128::try_from(canonical_ns).unwrap() + elapsed) * u128::from(clock_rate)
@@ -4691,17 +4673,17 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         });
         assert!(origin > u32::MAX - 600, "trace must start before wrap");
         let expected_canonical = origin.wrapping_add(timestamp - 1000);
-        assert_eq!(offer.packet.header().timestamp, expected_canonical);
-        if index == 1 {
+        assert_eq!(offer.image.header().timestamp, expected_canonical);
+        if index == 2 {
             assert!(
                 expected_canonical < origin,
                 "trace must cross canonical wrap"
             );
         }
         let expected_payload = payload(sequence);
-        assert_eq!(offer.packet.payload(), expected_payload);
+        assert_eq!(offer.image.payload(), expected_payload);
         let now = publisher.clock.monotonic;
-        pair.clock.monotonic = now;
+        pair.clock.monotonic = now.max(pair.clock.monotonic);
         for _ in 0..200 {
             pair.step_receiver(&mut shard);
             if pair.received.len() > index {
@@ -4724,25 +4706,34 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
     }
     let now = pair.clock.monotonic;
     let origin = first_timestamp.unwrap();
-    assert_eq!(
-        shard
-            .offer_report(now, now, 103, packet(103, origin.wrapping_add(900), false))
-            .enqueued,
-        2
-    );
+    assert!(remote.try_receive().is_none(), "no duplicate worker copy");
+    let (previous, replacement) = shard.splice_publishers(publication);
+    let publish = |source: &crate::fabric::Publisher, sequence: u32, timestamp, marker, now| {
+        source.publish(
+            crate::fabric::Packet::local(packet(sequence, timestamp, marker), sequence.into(), now)
+                .into(),
+        );
+    };
+    publish(&previous, 103, origin.wrapping_add(900), false, now);
+    drive_publication_at(&mut driver, now).await;
+    shard.receiver().drain_direct_rtp(now);
     pair.stage_receiver_handoff(&mut shard);
-    let next = packet(104, origin.wrapping_add(199_000), false);
-    assert_eq!(shard.offer_report(now, now, 104, next).enqueued, 2);
+    publish(
+        &previous,
+        104,
+        origin.wrapping_add(199_000),
+        false,
+        pair.clock.monotonic,
+    );
+    drive_publication_at(&mut driver, pair.clock.monotonic).await;
+    shard.receiver().drain_direct_rtp(pair.clock.monotonic);
     assert!(shard.receiver_datagrams_queued());
     for sequence in [103, 104] {
-        let crate::shard::worker::ShardFrame::Fabric(offer) = remote.take_frame().unwrap().packet
-        else {
-            panic!("expected published packet")
-        };
-        assert_eq!(offer.sequence, u64::from(sequence));
-        assert_eq!(offer.packet.payload(), payload(sequence));
+        let offer = remote.try_receive().unwrap().packet;
+        assert_eq!(offer.position, u64::from(sequence));
+        assert_eq!(offer.image.payload(), payload(sequence));
     }
-    assert!(remote.take_frame().is_none());
+    assert!(remote.try_receive().is_none());
     let mut writer_blocked = false;
     shard.submit_receiver(|offered| {
         assert_eq!(offered.len(), 1);
@@ -4753,7 +4744,6 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         writer_blocked,
         "the RTC datagram must reach the held writer"
     );
-    let mut leg = shard.receiver().media_egress.remove(&mid).unwrap().leg;
     drop(remote);
     assert_eq!(
         shard.receiver().transport.fabric_primary_progress(mid),
@@ -4764,17 +4754,18 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
     // protection and batching, but before the socket sees the datagram.
     pair.stage_receiver_handoff(&mut shard);
     shard.queue_receiver_datagrams();
-    shard.renew_rtc_interest(mid);
-    let replacement = shard.replace_source();
+    drop(previous);
+    shard.install_receiver(publication, replacement.source());
+    crate::fabric::turn(&mut driver);
     shard.submit_receiver(|_| panic!("revoked datagram reached the socket"));
     assert_eq!(
         shard.receiver().transport.fabric_primary_progress(mid),
         Some(502)
     );
     let cut_at = pair.clock.monotonic;
-    assert!(leg.changes_epoch(replacement));
-    shard.offer(cut_at, cut_at, 4, packet(4, origin.wrapping_add(800), true));
-    shard.write(cut_at, &mut leg, source);
+    publish(&replacement, 4, origin.wrapping_add(800), true, cut_at);
+    drive_publication_at(&mut driver, cut_at).await;
+    shard.receiver().drain_direct_rtp(cut_at);
     for _ in 0..1100 {
         pair.step_receiver(&mut shard);
     }
@@ -4789,8 +4780,9 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
     assert_eq!(old_report.sender_packet_count, 3);
 
     let now = pair.clock.monotonic;
-    shard.offer(now, now, 5, packet(5, origin.wrapping_add(1280), false));
-    shard.write(now, &mut leg, source);
+    publish(&replacement, 5, origin.wrapping_add(1280), false, now);
+    drive_publication_at(&mut driver, now).await;
+    shard.receiver().drain_direct_rtp(now);
     for _ in 0..200 {
         pair.step_receiver(&mut shard);
         if pair.received.len() == 5 {
