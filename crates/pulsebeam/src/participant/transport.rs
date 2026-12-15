@@ -13,7 +13,7 @@ use pulsebeam_runtime::{
 use pulsebeam_steer::ownership::{Change, Update, owns};
 
 use crate::bitrate::Bitrate;
-use crate::ice_tcp::{FlowRoute, TcpFlow, TcpFlowId, TcpPacket};
+use crate::ice_tcp::{Adoption, FlowRoute, TcpFlow, TcpFlowId, TcpInput};
 use crate::media::{ChannelId, KeyframeRequest, KeyframeRequestKind, Mid, Rid, Ssrc};
 use crate::participant::batcher::{Handoff, UdpWork};
 
@@ -83,8 +83,9 @@ pub(crate) enum IngressResult {
     Received,
 }
 type Datagram = (RecvPacketBatch, crate::id::ShardId);
-pub(crate) type Ingress = EndpointPort<Datagram, TcpPacket>;
-pub(crate) type Inbox = EndpointInbox<Datagram, TcpPacket>;
+pub(crate) type Ingress = EndpointPort<Datagram, TcpInput>;
+pub(crate) type Inbox = EndpointInbox<Datagram, TcpInput>;
+pub(crate) type Writes = pulsebeam_runtime::rt::EndpointWrites<super::batcher::TcpFrame, TcpFlowId>;
 
 pub(crate) fn ingress(wake: std::task::Waker) -> (Ingress, Inbox) {
     Inbox::pair::<MAX_PENDING_INGRESS, MAX_PENDING_TCP>(wake)
@@ -122,8 +123,8 @@ pub(crate) struct RtcDriver {
     scoped_media: Option<ScopedMedia>,
     tcp_flows: HashMap<(SocketAddr, SocketAddr), TcpFlow>,
     pending_ingress: Inbox,
-    #[cfg(test)]
-    pub(crate) fixture_input: Ingress,
+    input: Ingress,
+    pub(super) writes: Writes,
     rtc_deadline: Option<Instant>,
     rtc_clock: Instant,
     rtc_needs_drain: bool,
@@ -152,8 +153,8 @@ impl RtcDriver {
                 scoped_media: None,
                 tcp_flows: HashMap::new(),
                 pending_ingress,
-                #[cfg(test)]
-                fixture_input: port.clone(),
+                input: port.clone(),
+                writes: Writes::default(),
                 rtc_deadline: None,
                 rtc_clock: now,
                 rtc_needs_drain: true,
@@ -169,7 +170,12 @@ impl RtcDriver {
         self.tcp_flows.retain(|_, flow| flow.is_open());
     }
 
-    pub(crate) fn bind_tcp_flow(&mut self, flow: TcpFlow) -> bool {
+    pub(super) fn bind_tcp_flow(&mut self, mut flow: TcpFlow) -> bool {
+        let id = flow.route.id;
+        let cancel = flow.cancellation();
+        let Some(drain) = flow.take_drain() else {
+            return false;
+        };
         if !flow.is_open() {
             return false;
         }
@@ -195,10 +201,12 @@ impl RtcDriver {
                 entry.insert(flow);
             }
         }
+        self.writes
+            .track_flow_socket(id, drain, move || cancel.cancel());
         true
     }
 
-    pub(crate) fn retire_tcp_flow(&mut self, route: FlowRoute) {
+    fn retire_tcp_flow(&mut self, route: FlowRoute) {
         if let Entry::Occupied(entry) = self.tcp_flows.entry((route.local, route.remote))
             && Change::Withdraw(route).decide(Some(&entry.get().route)) == Update::Clear
         {
@@ -229,10 +237,7 @@ impl RtcDriver {
 
     #[cfg(test)]
     pub(crate) fn enqueue_ingress(&self, batch: RecvPacketBatch, source_shard: crate::id::ShardId) {
-        assert!(
-            self.fixture_input
-                .offer(EndpointInput::Udp((batch, source_shard)))
-        );
+        assert!(self.input.offer(EndpointInput::Udp((batch, source_shard))));
     }
     pub(super) fn staged_handoff(&self) -> Option<Handoff> {
         let scoped = self.scoped_media.as_ref()?;
@@ -963,8 +968,30 @@ impl RtcDriver {
                     )
                 }
                 Some(EndpointInput::Tcp(_)) => {
-                    let Some(EndpointInput::Tcp(packet)) = self.pending_ingress.pop() else {
+                    let Some(EndpointInput::Tcp(input)) = self.pending_ingress.pop() else {
                         return IngressResult::Empty;
+                    };
+                    let packet = match input {
+                        TcpInput::Frame(packet) => packet,
+                        TcpInput::Adopt(adoption) => {
+                            let Adoption {
+                                flow,
+                                first_stun,
+                                reply,
+                            } = *adoption;
+                            let route = flow.route;
+                            if first_stun.route != route
+                                || reply.is_closed()
+                                || !self.bind_tcp_flow(flow)
+                            {
+                                return IngressResult::Empty;
+                            }
+                            if reply.send(self.input.clone()).is_err() {
+                                self.retire_tcp_flow(route);
+                                return IngressResult::Empty;
+                            }
+                            first_stun
+                        }
                     };
                     let route = packet.route;
                     if !owns(
@@ -1035,6 +1062,7 @@ impl RtcDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ice_tcp::TcpPacket;
     use crate::media::MediaKind;
 
     #[test]
@@ -1056,15 +1084,26 @@ mod tests {
                 #[cfg(feature = "sim")]
                 tracing::Span::none(),
             );
-            let (flow, mut original_output) = crate::ice_tcp::fixture(address, local, remote, 4);
+            let (flow, mut original_output, _drain) =
+                crate::ice_tcp::fixture_with_drain(address, local, remote);
             let original = flow.route;
-            assert!(transport.bind_tcp_flow(flow));
+            let (reply, mut adopted) = pulsebeam_runtime::sync::oneshot::channel();
             // A pinned reader can post after the endpoint sampled this turn.
             let turn = transport.clock();
             let mut first = TcpPacket::fixture(original, &binding);
             let arrival = turn.checked_add(Duration::from_millis(1)).unwrap();
             first.received_at.monotonic = arrival;
-            assert!(port.offer(EndpointInput::Tcp(first)));
+            assert!(
+                port.offer(EndpointInput::Tcp(TcpInput::Adopt(Box::new(Adoption {
+                    flow,
+                    first_stun: first,
+                    reply
+                }))))
+            );
+            assert!(matches!(
+                adopted.try_recv(),
+                Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
+            ));
             transport.enqueue_ingress(
                 RecvPacketBatch {
                     src: remote,
@@ -1084,7 +1123,6 @@ mod tests {
                 },
                 address.shard(),
             );
-            assert!(port.offer(EndpointInput::Tcp(TcpPacket::fixture(original, &binding))));
             let receive_and_drain = |transport: &mut RtcDriver, expected: NetworkProtocol| {
                 assert!(matches!(
                     transport.receive_pending(),
@@ -1114,19 +1152,29 @@ mod tests {
             };
             receive_and_drain(&mut transport, NetworkProtocol::IceTcp);
             assert!(original_output.try_recv().is_ok());
+            let port = adopted.try_recv().unwrap();
+            assert!(
+                port.offer(EndpointInput::Tcp(TcpInput::Frame(TcpPacket::fixture(
+                    original, &binding
+                ))))
+            );
             assert_eq!(transport.clock(), arrival);
             receive_and_drain(&mut transport, NetworkProtocol::Udp);
             assert_eq!(transport.clock(), arrival);
             transport.retire_tcp_flow(original);
-            let (replacement, mut replacement_output) =
-                crate::ice_tcp::fixture(address, local, remote, 4);
+            let (replacement, mut replacement_output, _replacement_drain) =
+                crate::ice_tcp::fixture_with_drain(address, local, remote);
             let replacement_route = replacement.route;
             assert!(transport.bind_tcp_flow(replacement));
             assert!(matches!(transport.receive_pending(), IngressResult::Empty));
             assert!(replacement_output.try_recv().is_err());
             // Late close and frame events cannot retire or feed a successor.
             transport.retire_tcp_flow(original);
-            assert!(port.offer(EndpointInput::Tcp(TcpPacket::fixture(original, &binding))));
+            assert!(
+                port.offer(EndpointInput::Tcp(TcpInput::Frame(TcpPacket::fixture(
+                    original, &binding
+                ))))
+            );
             assert!(matches!(transport.receive_pending(), IngressResult::Empty));
             assert_eq!(
                 transport.tcp_flows.get(&(local, remote)).unwrap().route,

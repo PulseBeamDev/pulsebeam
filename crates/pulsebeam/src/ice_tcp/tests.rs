@@ -88,7 +88,7 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
             crate::participant::transport::ingress(wakes.register(route.id).unwrap());
         assert!(reply.send(port).is_ok());
         assert_eq!(wakes.next().await, Some(route.id));
-        let Some(EndpointInput::Tcp(packet)) = frames.pop() else {
+        let Some(EndpointInput::Tcp(TcpInput::Frame(packet))) = frames.pop() else {
             panic!("missing following frame");
         };
         assert_eq!(packet.route, route);
@@ -426,7 +426,7 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
     pulsebeam_runtime::testing::run_local(host(), async {
         let local = SocketAddr::new(host(), 6000);
         let remote = SocketAddr::new(host(), 5000);
-        let (flow, _outgoing) = fixture(address(1), local, remote, 1);
+        let (flow, _outgoing, _drain) = fixture_with_drain(address(1), local, remote);
         let route = flow.route;
         let (sender, _inbox) = inbox(1, 128).unwrap();
         let packet = sender
@@ -440,8 +440,14 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
             #[cfg(feature = "sim")]
             tracing::Span::none(),
         );
-        assert!(transport.bind_tcp_flow(flow));
-        assert!(ingress.offer(pulsebeam_runtime::rt::EndpointInput::Tcp(packet)));
+        let (reply, adopted) = oneshot::channel();
+        assert!(
+            ingress.offer(EndpointInput::Tcp(TcpInput::Adopt(Box::new(Adoption {
+                flow,
+                first_stun: packet,
+                reply
+            }))))
+        );
         // Admission does not free the frame quota before RTC consumes it.
         assert!(
             sender
@@ -452,7 +458,12 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
         let queued = sender
             .packet(route, b"deferred", ReceiveTime::now())
             .unwrap();
-        assert!(ingress.offer(pulsebeam_runtime::rt::EndpointInput::Tcp(queued)));
+        assert!(
+            adopted
+                .await
+                .unwrap()
+                .offer(EndpointInput::Tcp(TcpInput::Frame(queued)))
+        );
         transport.disconnect();
         assert!(
             sender
@@ -499,7 +510,7 @@ fn full_endpoint_releases_socket_without_waiting_for_the_frame_consumer() {
                 service.finish().await.unwrap();
             } else {
                 for expected in [b"one".as_slice(), b"two"] {
-                    let Some(EndpointInput::Tcp(packet)) = frames.pop() else {
+                    let Some(EndpointInput::Tcp(TcpInput::Frame(packet))) = frames.pop() else {
                         panic!("missing accepted frame");
                     };
                     assert_eq!(packet.route, route);

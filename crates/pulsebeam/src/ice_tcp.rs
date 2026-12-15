@@ -285,6 +285,11 @@ impl TcpPacket {
     }
 }
 
+pub(crate) enum TcpInput {
+    Adopt(Box<Adoption>),
+    Frame(TcpPacket),
+}
+
 pub(crate) struct Adoption {
     pub flow: TcpFlow,
     pub first_stun: TcpPacket,
@@ -612,7 +617,7 @@ async fn flow(
             nulls = 0;
             if !sender
                 .packet(route, &packet, ReceiveTime::now())
-                .is_ok_and(|packet| port.offer(EndpointInput::Tcp(packet)))
+                .is_ok_and(|packet| port.offer(EndpointInput::Tcp(TcpInput::Frame(packet))))
             {
                 metrics::counter!("ice_tcp_ingress_close", "reason" => "full_or_closed")
                     .increment(1);

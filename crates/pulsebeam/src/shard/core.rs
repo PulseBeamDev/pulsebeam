@@ -151,10 +151,11 @@ impl ShardCore {
     pub(crate) fn adopt_tcp(&mut self, adoption: crate::ice_tcp::Adoption) {
         let route = adoption.flow.route;
         if route.address.shard() == self.execution.shard_id
-            && let Some((key, port)) = self.execution.socket.delivery(route.address)
-            && let Some(owner) = self.execution.registry.resolve_mut(key)
+            && let Some((_, port)) = self.execution.socket.delivery(route.address)
         {
-            owner.adopt_tcp(adoption, port);
+            port.offer(pulsebeam_runtime::rt::EndpointInput::Tcp(
+                crate::ice_tcp::TcpInput::Adopt(Box::new(adoption)),
+            ));
         }
     }
 
@@ -242,7 +243,7 @@ impl ShardExecution {
         connection: ConnectionId,
     ) -> Option<&'a mut EndpointWrites<TcpFrame, crate::ice_tcp::TcpFlowId>> {
         if let Some(handle) = registry.resolve_connection(connection) {
-            return Some(&mut registry.resolve_mut(handle)?.writes);
+            return Some(registry.resolve_mut(handle)?.writes());
         }
         Some(retiring.get_mut(&connection)?.writes())
     }
@@ -636,7 +637,7 @@ impl ShardExecution {
                 if let Some(mut removed) = self.registry.remove(*connection, *address) {
                     self.socket.retire_transport(*address);
                     let endpoint = removed.scope.endpoint(removed.participant_id);
-                    let writes = std::mem::take(&mut removed.writes);
+                    let writes = std::mem::take(removed.writes());
                     self.retiring.insert(*connection, writes.retire(endpoint));
                     drop(removed);
                 }
@@ -1717,7 +1718,7 @@ mod wrong_owner_tests {
                     .registry
                     .resolve_mut(old_handle)
                     .unwrap()
-                    .writes
+                    .writes()
                     .track_flow_frame(
                         live_id,
                         TcpFrame {

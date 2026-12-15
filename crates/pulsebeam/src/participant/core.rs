@@ -297,8 +297,6 @@ impl BoundFabricIngress {
 pub struct Connection {
     // Hot: touched on every packet
     transport: RtcDriver,
-    pub(crate) writes:
-        pulsebeam_runtime::rt::EndpointWrites<super::batcher::TcpFrame, crate::ice_tcp::TcpFlowId>,
     pub(crate) wake: std::task::Waker,
     pub(crate) media_clock: Option<crate::clock::reference::MediaClock>,
     downstream: DownstreamAllocator,
@@ -375,7 +373,6 @@ impl Connection {
         );
         let mut participant = Self {
             transport,
-            writes: Default::default(),
             wake,
             media_clock: None,
             participant_id: cfg.participant_id,
@@ -559,39 +556,13 @@ impl Connection {
         }
     }
 
-    pub(crate) fn bind_tcp_flow(&mut self, mut flow: crate::ice_tcp::TcpFlow) -> bool {
-        let id = flow.route.id;
-        let cancel = flow.cancellation();
-        let Some(drain) = flow.take_drain() else {
-            return false;
-        };
-        if !self.transport.bind_tcp_flow(flow) {
-            return false;
-        }
-        self.writes
-            .track_flow_socket(id, drain, move || cancel.cancel());
-        true
+    pub(crate) fn writes(&mut self) -> &mut super::transport::Writes {
+        &mut self.transport.writes
     }
 
-    pub(crate) fn adopt_tcp(
-        &mut self,
-        adoption: crate::ice_tcp::Adoption,
-        port: &super::transport::Ingress,
-    ) {
-        let crate::ice_tcp::Adoption {
-            flow,
-            first_stun,
-            reply,
-        } = adoption;
-        let route = flow.route;
-        if first_stun.route != route || reply.is_closed() || !self.bind_tcp_flow(flow) {
-            return;
-        }
-        if !port.offer(pulsebeam_runtime::rt::EndpointInput::Tcp(first_stun))
-            || reply.send(port.clone()).is_err()
-        {
-            self.transport.retire_tcp_flow(route);
-        }
+    #[cfg(test)]
+    pub(crate) fn bind_tcp_flow(&mut self, flow: crate::ice_tcp::TcpFlow) -> bool {
+        self.transport.bind_tcp_flow(flow)
     }
 
     #[cfg(test)]
@@ -618,7 +589,7 @@ impl Connection {
             .filter(|_| self.authorizes(handoff))
             .and_then(|inbox| inbox.permit(handoff.scope, self.authorization_expiry));
         if let Some(submission) = self.transport.dispatch_handoff(handoff, permit)
-            && !self.writes.track_flow_frame(
+            && !self.transport.writes.track_flow_frame(
                 submission.flow,
                 super::batcher::TcpFrame {
                     handoff,
@@ -633,21 +604,21 @@ impl Connection {
     }
 
     fn poll_tcp_receipt(&mut self) -> Option<crate::shard_update::PacketCutoff> {
-        let live = self.authorizes(self.writes.ticket()?.handoff);
-        let mut cutoff = None;
-        self.writes.poll(
+        let live = self.authorizes(self.transport.writes.ticket()?.handoff);
+        let mut settled = None;
+        self.transport.writes.poll(
             &mut std::task::Context::from_waker(&self.wake),
             |_| live,
-            |frame, accepted| {
-                self.transport.resolve_handoff(frame.handoff.id, accepted);
-                cutoff = frame.cutoff;
-            },
+            |frame, accepted| settled = Some((frame, accepted)),
         );
-        cutoff
+        let (frame, accepted) = settled?;
+        self.transport.resolve_handoff(frame.handoff.id, accepted);
+        frame.cutoff
     }
 
     fn tcp_deadline(&self, now: Instant) -> Option<Instant> {
-        self.writes
+        self.transport
+            .writes
             .ticket()?
             .handoff
             .scope
@@ -755,7 +726,7 @@ impl Connection {
             installs: self.take_direct_install_reports(),
             settled: self.poll_tcp_receipt(),
         };
-        if self.writes.frame_pending() {
+        if self.transport.writes.frame_pending() {
             turn.deadline = self.tcp_deadline(now);
             return turn;
         }
@@ -778,7 +749,7 @@ impl Connection {
             let immediate = self.poll_tcp_receipt();
             debug_assert!(immediate.is_none());
             turn.deadline = self.tcp_deadline(now);
-            if !self.writes.frame_pending() && self.poll_udp_receipt() {
+            if !self.transport.writes.frame_pending() && self.poll_udp_receipt() {
                 self.wake.wake_by_ref();
             }
         }

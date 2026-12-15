@@ -578,7 +578,7 @@ impl DirectRtpFixture {
                 .registry
                 .resolve_mut(self.receiver)
                 .unwrap()
-                .writes
+                .writes()
                 .track_flow_frame(
                     flow_id,
                     TcpFrame {
