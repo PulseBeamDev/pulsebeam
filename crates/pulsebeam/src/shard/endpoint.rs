@@ -8,7 +8,7 @@ use std::{
 
 use pulsebeam_queue::{Receiver, Sender};
 use pulsebeam_runtime::{
-    rt::{EndpointWakes, ManagedIo, Service, ServiceLauncher},
+    rt::{EndpointWake, ManagedIo, Service, ServiceLauncher},
     sync::oneshot,
     time::Instant,
 };
@@ -51,7 +51,7 @@ impl Port {
 
 struct Driver {
     active: Option<(Box<Connection>, oneshot::Sender<Writes>)>,
-    wakes: EndpointWakes<()>,
+    wakes: EndpointWake,
     changes: Receiver<EndpointChange>,
     stop: oneshot::Receiver<()>,
     reports: EventPort,
@@ -64,7 +64,7 @@ impl Host {
         &self,
         origin: ShardId,
         connection: Box<Connection>,
-        wakes: EndpointWakes<()>,
+        wakes: EndpointWake,
     ) -> Option<Port> {
         let (changes, inbox) =
             pulsebeam_queue::bounded(const { NonZeroUsize::new(CHANGES).unwrap() });
@@ -87,6 +87,19 @@ impl Host {
             returned,
         })
     }
+}
+
+pub(super) fn turn(
+    owner: &mut Connection,
+    now: Instant,
+    events: &mut VecDeque<ShardEvent>,
+    udp: &Sender<UdpWork>,
+) -> Option<Instant> {
+    let mut sink = PipelineSinkRef::new(events, owner);
+    let turn = owner.turn(now, &mut sink);
+    events.extend(turn.installs.map(ShardEvent::DirectRtpMatchSettled));
+    turn.udp.offer(udp);
+    turn.deadline
 }
 
 impl Service for Driver {
@@ -124,16 +137,12 @@ impl Service for Driver {
             };
             change.apply(owner, &mut self.events);
         }
-        self.wakes.try_next();
-        let mut sink = PipelineSinkRef::new(&mut self.events, owner);
-        let turn = owner.turn(Instant::now(), &mut sink);
-        self.events
-            .extend(turn.installs.map(ShardEvent::DirectRtpMatchSettled));
-        turn.udp.offer(&self.udp);
+        self.wakes.take();
+        let deadline = turn(owner, Instant::now(), &mut self.events, &self.udp);
         if !self.events.is_empty()
             || std::pin::pin!(self.changes.readable()).poll(cx).is_ready()
-            || std::pin::pin!(self.wakes.next()).poll(cx).is_ready()
-            || io.poll_deadline(cx, turn.deadline).is_ready()
+            || self.wakes.poll(cx).is_ready()
+            || io.poll_deadline(cx, deadline).is_ready()
         {
             io.yield_after_tick(cx);
         }

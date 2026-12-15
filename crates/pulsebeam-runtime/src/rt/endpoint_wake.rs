@@ -1,100 +1,88 @@
-use std::num::NonZeroUsize;
-use std::sync::atomic::Ordering;
-use std::task::{Wake, Waker};
+use std::{
+    sync::atomic::Ordering,
+    task::{Context, Poll, Wake, Waker},
+};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use crate::sync::{Arc, AtomicWaker, atomic::AtomicBool};
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "an independent coalescing bit and one registration permit per endpoint waker"
-)]
-mod registration {
-    pub(super) use std::sync::{Arc, atomic::AtomicBool};
-}
-use registration::{Arc, AtomicBool};
+/// One stable producer waker per endpoint lifetime. The current executor
+/// registers anew after every move; producers never learn a worker address.
+pub struct EndpointWake(Arc<Signal>);
 
-/// Ready hints for a single data worker. The supplied keys must identify exact
-/// endpoint registrations. Delivery authority remains with the endpoint.
-pub struct EndpointWakes<K> {
-    slots: Arc<Semaphore>,
-    send: mpsc::Sender<Arc<Registration<K>>>,
-    receive: mpsc::Receiver<Arc<Registration<K>>>,
+#[derive(Default)]
+struct Signal {
+    pending: AtomicBool,
+    task: AtomicWaker,
 }
 
-struct Registration<K> {
-    key: K,
-    queued: AtomicBool,
-    send: mpsc::Sender<Arc<Self>>,
-    _slot: OwnedSemaphorePermit,
-}
-
-impl<K: Send + Sync> Wake for Registration<K> {
+impl Wake for Signal {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        if !self.queued.swap(true, Ordering::AcqRel)
-            && let Err(mpsc::error::TrySendError::Full(_)) = self.send.try_send(self.clone())
-        {
-            crate::fatal!("endpoint wake exceeded its reservation");
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            self.task.wake();
         }
     }
 }
 
-impl<K: Copy + Send + Sync + 'static> EndpointWakes<K> {
-    pub fn new(capacity: NonZeroUsize) -> Self {
-        let (send, receive) = mpsc::channel(capacity.get());
-        Self {
-            slots: Arc::new(Semaphore::new(capacity.get())),
-            send,
-            receive,
+impl EndpointWake {
+    pub fn pair() -> (Self, Waker) {
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(signal.clone());
+        (Self(signal), waker)
+    }
+
+    pub fn take(&mut self) -> bool {
+        self.0.pending.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.0.task.register(cx.waker());
+        if self.take() {
+            self.0.task.take();
+            Poll::Ready(())
+        } else {
+            Poll::Pending
         }
-    }
-
-    /// A registration reserves room for one coalesced wake. Pending hints
-    /// keep that reservation even if the endpoint owner drops its waker.
-    pub fn register(&self, key: K) -> Option<Waker> {
-        let slot = self.slots.clone().try_acquire_owned().ok()?;
-        Some(Waker::from(Arc::new(Registration {
-            key,
-            queued: AtomicBool::new(false),
-            send: self.send.clone(),
-            _slot: slot,
-        })))
-    }
-
-    pub async fn next(&mut self) -> Option<K> {
-        self.receive.recv().await.as_deref().map(take_key)
-    }
-
-    pub fn try_next(&mut self) -> Option<K> {
-        self.receive.try_recv().ok().as_deref().map(take_key)
     }
 }
 
-fn take_key<K: Copy>(registration: &Registration<K>) -> K {
-    registration.queued.store(false, Ordering::Release);
-    registration.key
+impl Drop for EndpointWake {
+    fn drop(&mut self) {
+        self.0.task.take();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test(start_paused = true)]
-    async fn coalesces_and_preserves_a_retired_registrations_budget_until_drain() {
-        let mut wakes = EndpointWakes::new(NonZeroUsize::MIN);
-        let predecessor = wakes.register((4, 1)).unwrap();
-        predecessor.wake_by_ref();
-        predecessor.wake();
-        assert!(wakes.register((4, 2)).is_none());
-        assert_eq!(wakes.next().await, Some((4, 1)));
-        assert_eq!(wakes.try_next(), None);
-        let successor = wakes.register((4, 2)).unwrap();
-        successor.wake_by_ref();
-        assert_eq!(wakes.next().await, Some((4, 2)));
-        successor.wake();
-        assert_eq!(wakes.next().await, Some((4, 2)));
+    #[test]
+    fn coalesces_wakes_and_rebinds_only_the_live_task() {
+        let (mut endpoint, input) = EndpointWake::pair();
+        let (mut old, old_task) = EndpointWake::pair();
+        let (mut new, new_task) = EndpointWake::pair();
+        assert!(
+            endpoint
+                .poll(&mut Context::from_waker(&old_task))
+                .is_pending()
+        );
+        assert!(
+            endpoint
+                .poll(&mut Context::from_waker(&new_task))
+                .is_pending()
+        );
+        input.wake_by_ref();
+        input.wake_by_ref();
+        assert!(!old.take());
+        assert!(new.take());
+        let mut cx = Context::from_waker(&new_task);
+        assert!(endpoint.poll(&mut cx).is_ready());
+        assert!(endpoint.poll(&mut cx).is_pending());
+        drop(endpoint);
+        input.wake();
+        assert!(!new.take());
     }
 }

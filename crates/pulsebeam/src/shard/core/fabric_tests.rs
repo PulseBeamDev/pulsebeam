@@ -311,11 +311,7 @@ impl DirectRtpOrigin {
     }
 
     pub(crate) fn poll_refresh(&mut self, now: Instant) -> bool {
-        if self
-            .execution
-            .poll_other_inputs(&mut Context::from_waker(std::task::Waker::noop()))
-            .is_pending()
-        {
+        if !self.execution.registry.wake_for(self.handle).take() {
             return false;
         }
         let owner = self.execution.registry.resolve_mut(self.handle).unwrap();
@@ -476,7 +472,7 @@ impl DirectRtpFixture {
     }
 
     pub(crate) fn poll_wake(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        self.execution.poll_other_inputs(cx)
+        self.execution.registry.wake_for(self.receiver).poll(cx)
     }
 
     pub(crate) fn stage_udp(&mut self, handoff: Handoff) {
@@ -650,12 +646,9 @@ impl DirectRtpFixture {
         assert!(unrelated.try_recv().is_ok());
         assert!(stop.is_cancelled());
         let now = Instant::now();
-        while execution.registry.begin(now, 64) > 0 {
-            while execution.registry.schedule.pop().is_some() {}
-        }
+        execution.registry.wake_for(self.receiver).take();
         drained.send(()).unwrap();
-        assert_eq!(execution.registry.begin(now, 64), 1);
-        assert_eq!(execution.registry.schedule.pop(), Some(self.receiver));
+        assert!(execution.registry.wake_for(self.receiver).take());
         execution.poll_rtc(self.receiver, now);
         execution.poll_retirements(&mut Context::from_waker(std::task::Waker::noop()));
         assert!(retired.try_recv().is_ok());

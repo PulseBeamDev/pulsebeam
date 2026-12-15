@@ -189,35 +189,6 @@ impl ShardCore {
         self.execution.runtime.routes.len()
     }
 
-    #[cfg(test)]
-    pub(super) fn endpoints_ready(&self) -> bool {
-        self.execution.registry.schedule.has_ready()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn next_timer_deadline(&mut self) -> Option<Instant> {
-        if self.endpoints_ready() {
-            Some(Instant::now())
-        } else {
-            self.execution.next_timer_deadline()
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn begin_endpoint_turns(&mut self, now: Instant, budget: usize) -> usize {
-        self.execution.registry.begin(now, budget)
-    }
-
-    #[cfg(test)]
-    pub(super) fn next_endpoint(&mut self) -> Option<ParticipantHandle> {
-        self.execution.registry.schedule.pop()
-    }
-
-    #[cfg(test)]
-    pub(super) fn poll_rtc(&mut self, key: ParticipantHandle, now: Instant) {
-        self.execution.poll_rtc(key, now);
-    }
-
     pub(super) fn next_udp(&mut self) -> Option<UdpWork> {
         self.execution.udp_rx.try_recv().ok()
     }
@@ -264,10 +235,6 @@ impl ShardExecution {
         use std::future::Future;
         if self.poll_retirements(cx) || std::pin::pin!(self.udp_rx.readable()).poll(cx).is_ready() {
             return std::task::Poll::Ready(());
-        }
-        #[cfg(test)]
-        if self.registry.host.is_none() {
-            return std::pin::pin!(self.registry.wait_ready()).poll(cx);
         }
         std::task::Poll::Pending
     }
@@ -692,22 +659,10 @@ impl ShardExecution {
 
     fn add_participant(&mut self, transport: NodeTransportAddress, cfg: ConnectionConfig) -> bool {
         debug_assert_eq!(transport.shard(), self.shard_id);
-        if cfg
-            .scope
-            .endpoint(cfg.participant_id)
-            .and_then(|endpoint| self.registry.resolve_endpoint(endpoint))
-            .is_some()
-        {
-            return false;
-        }
         let Some((key, input)) = self.registry.insert(cfg, transport) else {
             return false;
         };
         self.socket.install_transport(transport, key, input);
-        #[cfg(test)]
-        if self.registry.host.is_none() {
-            self.registry.wake_rtc(key);
-        }
         true
     }
 
@@ -716,23 +671,13 @@ impl ShardExecution {
     }
 
     #[cfg(test)]
-    pub(crate) fn next_timer_deadline(&mut self) -> Option<Instant> {
-        self.registry.schedule.next_deadline()
-    }
-
-    #[cfg(test)]
-    fn poll_rtc(&mut self, key: ParticipantHandle, now: Instant) {
-        let Some(participant) = self.registry.resolve_mut(key) else {
-            return;
-        };
-        let mut events = PipelineSinkRef::new(&mut self.events, participant);
-        let turn = participant.turn(now, &mut events);
-        self.events
-            .extend(turn.installs.map(ShardEvent::DirectRtpMatchSettled));
-        if let Some(deadline) = turn.deadline {
-            self.registry.schedule.arm(key, deadline);
-        }
-        turn.udp.offer(&self.udp_tx);
+    fn poll_rtc(&mut self, key: ParticipantHandle, now: Instant) -> Option<Instant> {
+        super::endpoint::turn(
+            self.registry.resolve_mut(key)?,
+            now,
+            &mut self.events,
+            &self.udp_tx,
+        )
     }
 }
 
@@ -924,13 +869,11 @@ mod wrong_owner_tests {
             assert_eq!(sibling.execution.socket.stun_parses(), 1);
             let mut stale = frame.clone();
             stale.address.epoch += 1;
-            assert_eq!(core.next_endpoint(), Some(handle));
             core.deliver_udp(stale);
-            assert_eq!(core.begin_endpoint_turns(Instant::now(), 1), 0);
+            assert!(!core.execution.registry.wake_for(handle).take());
             core.deliver_udp(frame);
-            assert_eq!(core.begin_endpoint_turns(Instant::now(), 1), 1);
-            assert_eq!(core.next_endpoint(), Some(handle));
-            assert_eq!(core.begin_endpoint_turns(Instant::now(), 1), 0);
+            assert!(core.execution.registry.wake_for(handle).take());
+            assert!(!core.execution.registry.wake_for(handle).take());
             assert_eq!(core.execution.socket.stun_parses(), 0);
             assert_eq!(core.execution.socket.cached(flow), Some(address));
             let participant = core.execution.registry.resolve_mut(handle).unwrap();
@@ -1235,26 +1178,19 @@ mod wrong_owner_tests {
 
             let wall_now = Instant::now();
             assert!(wall_now > turn_started + Duration::from_millis(1));
-            let turns = core.begin_endpoint_turns(wall_now, 256);
-            assert_eq!(turns, 1);
-            assert_eq!(core.next_endpoint(), Some(new_handle));
-            assert_eq!(core.next_endpoint(), None);
+            let mut deadline = None;
             for _ in 0..4 {
-                core.poll_rtc(new_handle, wall_now);
+                deadline = core.execution.poll_rtc(new_handle, wall_now);
                 assert!(core.next_udp().is_none());
-                if core.begin_endpoint_turns(wall_now, 1) == 0 {
+                if !core.execution.registry.wake_for(new_handle).take() {
                     break;
                 }
-                assert_eq!(core.next_endpoint(), Some(new_handle));
             }
-            let deadline = core
-                .next_timer_deadline()
-                .expect("replacement must park without advancing time");
+            let deadline = deadline.expect("replacement must park without advancing time");
             assert!(deadline >= wall_now);
             assert!(deadline <= wall_now + Duration::from_millis(101));
             late_wake.wake();
-            assert_eq!(core.begin_endpoint_turns(wall_now, 1), 0);
-            assert_eq!(core.next_timer_deadline(), Some(deadline));
+            assert!(!core.execution.registry.wake_for(new_handle).take());
 
             writer.stage(
                 3,
@@ -1269,7 +1205,7 @@ mod wrong_owner_tests {
                 core.execution.registry.resolve_endpoint(endpoint),
                 Some(new_handle)
             );
-            assert!(core.next_timer_deadline().is_some());
+            assert!(!core.execution.registry.wake_for(new_handle).take());
 
             let mut other = config();
             other.scope.project = crate::entity::ProjectId::new();

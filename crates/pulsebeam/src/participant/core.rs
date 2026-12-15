@@ -2471,8 +2471,7 @@ mod rtc_clock_tests {
                 };
                 assert_eq!(valid.get(4..8), Some([0x21, 0x12, 0xa4, 0x42].as_slice()));
                 let mut invalid = valid.clone();
-                let mut ready =
-                    pulsebeam_runtime::rt::EndpointWakes::new(std::num::NonZeroUsize::MIN);
+                let (mut ready, wake) = pulsebeam_runtime::rt::EndpointWake::pair();
                 invalid.get_mut(20..).unwrap().fill(0);
                 let (mut participant, ingress) = Connection::new(
                     ConnectionConfig {
@@ -2487,7 +2486,7 @@ mod rtc_clock_tests {
                         rtc: rtc.into(),
                         resources,
                     },
-                    ready.register(connection_id).unwrap(),
+                    wake,
                 );
                 let input = |payload: &[u8], source_shard| {
                     pulsebeam_runtime::rt::EndpointInput::Udp((
@@ -2511,12 +2510,12 @@ mod rtc_clock_tests {
                 assert!(ingress.offer(input(&valid, ShardId::new(2))));
                 assert!(!ingress.offer(input(&valid, ShardId::new(3))));
                 let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
-                assert_eq!(ready.try_next(), Some(connection_id));
-                assert_eq!(ready.try_next(), None);
+                assert!(ready.take());
+                assert!(!ready.take());
                 assert_eq!(participant.turn(now, &mut sink).deadline, None);
                 assert!(sink.connected_calls.is_empty());
                 for _ in 0..4 {
-                    assert_eq!(ready.try_next(), Some(connection_id));
+                    assert!(ready.take());
                     let deadline = participant.turn(now, &mut sink).deadline;
                     assert_eq!(participant.transport.clock(), now);
                     if !sink.connected_calls.is_empty() {

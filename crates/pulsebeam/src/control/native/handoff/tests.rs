@@ -57,8 +57,8 @@ fn datagram_pressure_preserves_independent_execution_and_connection_local_failur
     let (ready, mut notices) = mailbox::bounded(const { NonZeroUsize::new(2).unwrap() });
     let connection = ConnectionId::new();
     let (mut controller, mut endpoint) = pair(connection, ready.clone());
-    let mut wakes = pulsebeam_runtime::rt::EndpointWakes::new(NonZeroUsize::MIN);
-    endpoint.bind_wake(&wakes.register(connection).unwrap());
+    let (mut wakes, wake) = pulsebeam_runtime::rt::EndpointWake::pair();
+    endpoint.bind_wake(&wake);
     let packet =
         |index| [u8::try_from(index).unwrap(); pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES];
     for index in 0..INPUT_FRAMES {
@@ -66,9 +66,9 @@ fn datagram_pressure_preserves_independent_execution_and_connection_local_failur
     }
     assert!(endpoint.input_datagram(&[255]));
     assert!(controller.output_datagram(vec![1]));
-    assert_eq!(wakes.try_next(), Some(connection));
+    assert!(wakes.take());
     assert!(!controller.output_datagram(vec![2]));
-    assert_eq!(wakes.try_next(), None);
+    assert!(!wakes.take());
     assert!(!controller.failed());
     assert!(endpoint.fact(activity(1)));
     assert_eq!(notices.try_recv().unwrap(), connection);
@@ -94,7 +94,7 @@ fn datagram_pressure_preserves_independent_execution_and_connection_local_failur
             .command(model.retirement_command(1).unwrap())
             .is_ok()
     );
-    assert_eq!(wakes.try_next(), Some(connection));
+    assert!(wakes.take());
     assert!(endpoint.command().is_some());
     assert_eq!(notices.try_recv().unwrap(), connection);
     assert!(controller.rearm_for(false));

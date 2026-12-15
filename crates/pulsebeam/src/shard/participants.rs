@@ -1,9 +1,7 @@
 use super::endpoint::{Host, Port};
-#[cfg(test)]
-use pulsebeam_runtime::rt::EndpointSchedule;
 use std::collections::HashMap;
 
-use pulsebeam_runtime::{rt::EndpointWakes, sync::oneshot};
+use pulsebeam_runtime::{rt::EndpointWake, sync::oneshot};
 
 use super::{events::PipelineSinkRef, worker::ShardEvent};
 use crate::route::fabric::subscriber::Subscriber;
@@ -182,7 +180,7 @@ struct ParticipantMeta {
 enum Owner {
     Launched(Port),
     #[cfg(test)]
-    Captured(Box<Connection>),
+    Captured(Box<Connection>, EndpointWake),
 }
 
 /// Carrier-independent identities for live shard owners.
@@ -236,10 +234,6 @@ pub(crate) struct ParticipantRegistry {
     participants: SlotMap<ParticipantHandle, ParticipantMeta>,
     index: ParticipantIndex,
     pub(super) host: Option<Host>,
-    #[cfg(test)]
-    pub(super) schedule: EndpointSchedule<ParticipantHandle>,
-    #[cfg(test)]
-    wakes: EndpointWakes<ParticipantHandle>,
     pub(super) clock: Option<crate::clock::reference::ClockFeed>,
     pub(super) fabric: Option<crate::fabric::Control>,
 }
@@ -255,14 +249,8 @@ impl ParticipantRegistry {
             participants: SlotMap::with_key(),
             index: ParticipantIndex::default(),
             host: None,
-            #[cfg(test)]
-            schedule: EndpointSchedule::default(),
             clock: None,
             fabric: None,
-            #[cfg(test)]
-            wakes: EndpointWakes::new(
-                const { std::num::NonZeroUsize::new(super::worker::SHARD_EVENT_CAPACITY).unwrap() },
-            ),
         }
     }
 
@@ -274,52 +262,36 @@ impl ParticipantRegistry {
         debug_assert_eq!(ingress.shard(), self.shard_id);
         let endpoint = cfg.scope.endpoint(cfg.participant_id);
         let connection_id = cfg.connection_id;
-        debug_assert!(
-            endpoint
-                .and_then(|endpoint| self.resolve_endpoint(endpoint))
-                .is_none()
-        );
-        let mut input = None;
-        let handle = self
-            .participants
-            .try_insert_with_key(|_key| {
-                let wakes = EndpointWakes::new(std::num::NonZeroUsize::MIN);
-                let wake = match &self.host {
-                    Some(_) => wakes.register(()),
-                    #[cfg(test)]
-                    None => self.wakes.register(_key),
-                    #[cfg(not(test))]
-                    None => None,
-                }
-                .ok_or(())?;
-                let (mut connection, port) = Connection::new(cfg, wake);
-                connection.fabric.clone_from(&self.fabric);
-                connection.media_clock = self
-                    .clock
-                    .clone()
-                    .map(crate::clock::reference::MediaClock::new);
-                input = Some(port);
-                let owner = match &self.host {
-                    Some(host) => Owner::Launched(
-                        host.launch(self.shard_id, Box::new(connection), wakes)
-                            .ok_or(())?,
-                    ),
-                    #[cfg(test)]
-                    None => Owner::Captured(Box::new(connection)),
-                    #[cfg(not(test))]
-                    None => return Err(()),
-                };
-                Ok::<_, ()>(ParticipantMeta {
-                    connection_id,
-                    endpoint: endpoint.map(Box::new),
-                    ingress,
-                    owner,
-                })
-            })
-            .ok()?;
+        if endpoint.is_some_and(|key| self.resolve_endpoint(key).is_some())
+            || self.resolve_connection(connection_id).is_some()
+        {
+            return None;
+        }
+        let (wakes, wake) = EndpointWake::pair();
+        let (mut connection, input) = Connection::new(cfg, wake);
+        connection.fabric.clone_from(&self.fabric);
+        connection.media_clock = self
+            .clock
+            .clone()
+            .map(crate::clock::reference::MediaClock::new);
+        let owner = match &self.host {
+            Some(host) => {
+                Owner::Launched(host.launch(self.shard_id, Box::new(connection), wakes)?)
+            }
+            #[cfg(test)]
+            None => Owner::Captured(Box::new(connection), wakes),
+            #[cfg(not(test))]
+            None => return None,
+        };
+        let handle = self.participants.insert(ParticipantMeta {
+            connection_id,
+            endpoint: endpoint.map(Box::new),
+            ingress,
+            owner,
+        });
         self.index.install(connection_id, endpoint, handle);
         tracing::info!(%connection_id, "participant added to shard");
-        Some((handle, input?))
+        Some((handle, input))
     }
 
     pub(super) fn change(
@@ -334,36 +306,16 @@ impl ParticipantRegistry {
         match &mut meta.owner {
             Owner::Launched(port) => port.offer(change),
             #[cfg(test)]
-            Owner::Captured(owner) => {
-                change.apply(owner, events);
-                self.wake_rtc(handle);
-            }
+            Owner::Captured(owner, _) => change.apply(owner, events),
         }
     }
 
     #[cfg(test)]
-    pub(super) fn wake_rtc(&mut self, handle: ParticipantHandle) {
-        if self.participants.contains_key(handle) {
-            self.schedule.wake(handle);
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) async fn wait_ready(&mut self) {
-        if let Some(key) = self.wakes.next().await {
-            self.wake_rtc(key);
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn begin(&mut self, now: pulsebeam_runtime::time::Instant, budget: usize) -> usize {
-        for _ in 0..budget {
-            let Some(key) = self.wakes.try_next() else {
-                break;
-            };
-            self.wake_rtc(key);
-        }
-        self.schedule.begin(now, budget)
+    pub(super) fn wake_for(&mut self, handle: ParticipantHandle) -> &mut EndpointWake {
+        let Owner::Captured(_, wake) = &mut self.participants[handle].owner else {
+            panic!("expected an endpoint controlled by the fixture")
+        };
+        wake
     }
 
     pub(super) fn remove(
@@ -381,15 +333,13 @@ impl ParticipantRegistry {
 
     fn remove_handle(&mut self, handle: ParticipantHandle) -> Option<Closing> {
         let meta = self.participants.remove(handle)?;
-        #[cfg(test)]
-        self.schedule.retire(handle);
         let endpoint = meta.endpoint;
         self.index
             .remove(meta.connection_id, endpoint.as_deref().copied(), handle);
         let returned = match meta.owner {
             Owner::Launched(port) => port.returned,
             #[cfg(test)]
-            Owner::Captured(mut connection) => {
+            Owner::Captured(mut connection, _) => {
                 let (tx, rx) = oneshot::channel();
                 let _ = tx.send(std::mem::take(connection.writes()));
                 rx
@@ -414,7 +364,7 @@ impl ParticipantRegistry {
     #[cfg(test)]
     pub fn resolve_mut(&mut self, key: ParticipantHandle) -> Option<&mut Connection> {
         match &mut self.participants.get_mut(key)?.owner {
-            Owner::Captured(connection) => Some(connection),
+            Owner::Captured(connection, _) => Some(connection),
             Owner::Launched(_) => None,
         }
     }

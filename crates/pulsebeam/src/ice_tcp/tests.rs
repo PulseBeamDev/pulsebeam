@@ -83,11 +83,10 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
                 .await
                 .is_err()
         );
-        let mut wakes = pulsebeam_runtime::rt::EndpointWakes::new(std::num::NonZeroUsize::MIN);
-        let (port, mut frames) =
-            crate::participant::transport::ingress(wakes.register(route.id).unwrap());
+        let (mut wakes, wake) = pulsebeam_runtime::rt::EndpointWake::pair();
+        let (port, mut frames) = crate::participant::transport::ingress(wake);
         assert!(reply.send(port).is_ok());
-        assert_eq!(wakes.next().await, Some(route.id));
+        std::future::poll_fn(|cx| wakes.poll(cx)).await;
         let Some(EndpointInput::Tcp(TcpInput::Frame(packet))) = frames.pop() else {
             panic!("missing following frame");
         };
