@@ -1,6 +1,6 @@
 use pulsebeam_queue as mailbox;
 
-use crate::shard_update::{ShardUpdate, ShardUpdateOp};
+use crate::shard_update::ShardUpdate;
 
 use super::core::ShardExecution;
 use super::worker::INTEREST_BUDGET;
@@ -74,10 +74,7 @@ impl ShardUpdateApplication {
                 self.pending_update = Some(delta);
                 break;
             }
-            for op in delta.lifecycle.iter().filter(|op| is_fabric_binding(op)) {
-                execution.apply_lifecycle_op(op);
-            }
-            for op in delta.lifecycle.iter().filter(|op| is_retire(op)) {
+            for op in delta.lifecycle.drain(..) {
                 execution.apply_lifecycle_op(op);
             }
             self.generation = delta.generation;
@@ -100,15 +97,4 @@ impl ShardUpdateApplication {
     pub(crate) async fn readable(&mut self) -> bool {
         self.pending_update.is_some() || self.update_rx.readable().await
     }
-}
-
-fn is_fabric_binding(op: &ShardUpdateOp) -> bool {
-    matches!(op, ShardUpdateOp::InstallDirectRtp { .. })
-}
-
-fn is_retire(op: &ShardUpdateOp) -> bool {
-    matches!(
-        op,
-        ShardUpdateOp::RetireTransport { .. } | ShardUpdateOp::RemoveParticipant { .. }
-    )
 }

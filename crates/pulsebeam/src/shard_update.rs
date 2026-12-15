@@ -16,16 +16,13 @@ pub(crate) struct PacketCutoff {
     pub reference: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) enum ShardUpdateOp {
     InstallDirectRtp {
         shard: ShardId,
         grant: crate::route::fabric::subscriber::Subscriber,
         source: crate::fabric::Source,
         selected_encoding: Option<crate::route::fabric::RtpSourceEncoding>,
-    },
-    RetireTransport {
-        address: NodeTransportAddress,
     },
     RemoveParticipant {
         connection: ConnectionId,
@@ -287,9 +284,7 @@ impl ShardUpdateOp {
     pub(crate) fn is_owned_by(&self, shard: ShardId) -> bool {
         match self {
             Self::InstallDirectRtp { shard: owner, .. } => *owner == shard,
-            Self::RetireTransport { address } | Self::RemoveParticipant { address, .. } => {
-                address.shard() == shard
-            }
+            Self::RemoveParticipant { address, .. } => address.shard() == shard,
         }
     }
 }

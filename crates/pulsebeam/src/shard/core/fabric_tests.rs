@@ -330,7 +330,7 @@ impl DirectRtpFixture {
         }
         for grant in change.opened {
             self.execution
-                .apply_lifecycle_op(&ShardUpdateOp::InstallDirectRtp {
+                .apply_lifecycle_op(ShardUpdateOp::InstallDirectRtp {
                     shard: self.execution.shard_id,
                     selected_encoding: grant.target().receiver.and(self.selected_encoding),
                     grant,
@@ -638,7 +638,7 @@ impl FabricRtpFixture {
         use crate::route::fabric::subscriber::Subscriber as Grant;
         let receiver = self.receiver().connection_id;
         self.execution
-            .apply_lifecycle_op(&ShardUpdateOp::InstallDirectRtp {
+            .apply_lifecycle_op(ShardUpdateOp::InstallDirectRtp {
                 shard: self.execution.shard_id,
                 selected_encoding: None,
                 grant: Grant::new(receiver, publication),

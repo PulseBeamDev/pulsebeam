@@ -288,7 +288,7 @@ impl ShardExecution {
         }
     }
 
-    pub(super) fn apply_lifecycle_op(&mut self, op: &crate::shard_update::ShardUpdateOp) {
+    pub(super) fn apply_lifecycle_op(&mut self, op: crate::shard_update::ShardUpdateOp) {
         debug_assert!(op.is_owned_by(self.shard_id));
         match op {
             crate::shard_update::ShardUpdateOp::InstallDirectRtp {
@@ -300,28 +300,25 @@ impl ShardExecution {
                 self.registry.change(
                     grant.connection(),
                     EndpointChange::Install {
-                        source: source.clone(),
                         input: if source.is_imported() {
                             crate::participant::DirectInput::Link
                         } else {
-                            crate::participant::DirectInput::Local(*selected_encoding)
+                            crate::participant::DirectInput::Local(selected_encoding)
                         },
-                        grant: grant.clone(),
+                        source,
+                        grant,
                     },
                     #[cfg(test)]
                     &mut self.events,
                 );
             }
-            crate::shard_update::ShardUpdateOp::RetireTransport { address } => {
-                self.socket.retire_transport(*address);
-            }
             crate::shard_update::ShardUpdateOp::RemoveParticipant {
                 connection,
                 address,
             } => {
-                if let Some(removed) = self.registry.remove(*connection, *address) {
-                    self.socket.retire_transport(*address);
-                    self.retiring.insert(*connection, removed);
+                if let Some(removed) = self.registry.remove(connection, address) {
+                    self.socket.retire_transport(address);
+                    self.retiring.insert(connection, removed);
                 }
             }
         }
@@ -782,12 +779,6 @@ mod wrong_owner_tests {
             );
             writer.stage(
                 2,
-                ShardUpdateOp::RetireTransport {
-                    address: old_address,
-                },
-            );
-            writer.stage(
-                2,
                 ShardUpdateOp::RemoveParticipant {
                     connection: old_id,
                     address: old_address,
@@ -849,12 +840,13 @@ mod wrong_owner_tests {
                 3,
                 ShardUpdateOp::RemoveParticipant {
                     connection: old_id,
-                    address: old_address,
+                    address: new_address,
                 },
             );
             writer.publish();
             assert_eq!(core.apply_updates(1), 1);
             assert!(core.execution.registry.contains(replacement_id));
+            assert!(core.execution.socket.delivery(new_address).is_some());
             assert!(!core.execution.registry.wake_for(new_handle).take());
 
             let mut other = config();

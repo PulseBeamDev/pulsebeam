@@ -3968,10 +3968,6 @@ impl ControllerActor {
         if let Some(update) = self.updates.get_mut(meta.transport.shard().index()) {
             update.stage(
                 generation,
-                crate::shard_update::ShardUpdateOp::RetireTransport { address },
-            );
-            update.stage(
-                generation,
                 crate::shard_update::ShardUpdateOp::RemoveParticipant {
                     connection: meta.connection_id,
                     address,
@@ -5356,7 +5352,8 @@ mod replacement_tests {
         );
         actor.updates[1].stage(
             old_generation,
-            crate::shard_update::ShardUpdateOp::RetireTransport {
+            crate::shard_update::ShardUpdateOp::RemoveParticipant {
+                connection: connection_id(1),
                 address: old_address,
             },
         );
@@ -5367,7 +5364,7 @@ mod replacement_tests {
         let mut current = current_rx.try_recv().unwrap();
         let old = former_rx.try_recv().unwrap();
         assert!(
-            matches!(old.lifecycle.as_slice(), [crate::shard_update::ShardUpdateOp::RetireTransport { address }] if *address == old_address)
+            matches!(old.lifecycle.as_slice(), [crate::shard_update::ShardUpdateOp::RemoveParticipant {connection,address }] if *address == old_address && *connection==connection_id(1))
         );
         let mut former = former_rx.try_recv().unwrap();
         assert!(former.generation > old.generation);
@@ -7646,7 +7643,7 @@ mod replacement_tests {
             retired_transport |= update
                 .lifecycle
                 .iter()
-                .any(|op| matches!(op, ShardUpdateOp::RetireTransport { .. }));
+.any(|op| matches!(op, ShardUpdateOp::RemoveParticipant {connection,..} if *connection==connection_id(1)));
         }
         assert!(
             removed_track && retired_transport,
@@ -7666,7 +7663,7 @@ mod replacement_tests {
                 !update
                     .lifecycle
                     .iter()
-                    .any(|op| matches!(op, ShardUpdateOp::RetireTransport { .. }))
+                    .any(|op| matches!(op, ShardUpdateOp::RemoveParticipant { .. }))
             );
         }
 
