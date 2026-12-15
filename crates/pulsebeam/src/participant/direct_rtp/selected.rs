@@ -28,6 +28,26 @@ struct Selection {
     final_spatial: Option<u8>,
     positions: Compaction,
 }
+impl Selection {
+    fn offer(
+        &mut self,
+        delivery: &Delivery,
+        dd: &Dd,
+        enqueue: impl FnOnce(Enqueue, u64) -> bool,
+    ) -> Option<(Decision, u64)> {
+        let position = self.positions.project(delivery.projected)?;
+        let decision = self.branch.offer(
+            delivery.packet.position,
+            FrameStatus::Resolved(dd.frame),
+            Some(&dd.qualified),
+            |kind| enqueue(kind, position),
+        );
+        if decision == Decision::Omitted {
+            self.positions = self.positions.skip(1)?;
+        }
+        Some((decision, position))
+    }
+}
 
 impl Selector {
     pub(in crate::participant) fn new(encoding: Option<RtpSourceEncoding>) -> Self {
@@ -168,22 +188,10 @@ impl Picture {
         let mut projected = Vec::with_capacity(self.packets.len());
         for (index, packet) in self.packets.iter().enumerate() {
             let dd = proved_dd(packet)?;
-            let position = packet.packet.position;
-            match selection.branch.offer(
-                position,
-                FrameStatus::Resolved(dd.frame),
-                Some(&dd.qualified),
-                |_| true,
-            ) {
-                Decision::Entered if index == 0 => {
-                    projected.push((index, selection.positions.project(packet.projected)?));
-                }
-                Decision::Admitted if index > 0 => {
-                    projected.push((index, selection.positions.project(packet.projected)?));
-                }
-                Decision::Omitted if index > 0 => {
-                    selection.positions = selection.positions.skip(1)?;
-                }
+            match selection.offer(packet, dd, |_, _| true)? {
+                (Decision::Entered, position) if index == 0 => projected.push((index, position)),
+                (Decision::Admitted, position) if index > 0 => projected.push((index, position)),
+                (Decision::Omitted, _) if index > 0 => {}
                 _ => return None,
             }
         }
@@ -307,11 +315,7 @@ pub(super) fn deliver(
             authority.request_refresh();
             return;
         };
-        let packet = &delivery.packet;
-        let image = packet.image.as_view();
-        let Some(position) = active.positions.project(delivery.projected) else {
-            return;
-        };
+        let image = delivery.packet.image.as_view();
         let marker = active.final_spatial.map_or_else(
             || image.header().marker,
             |spatial| {
@@ -319,28 +323,18 @@ pub(super) fn deliver(
                     && dd.qualified.descriptor.frame_dependencies.spatial_id == spatial
             },
         );
-        let verdict = active.branch.offer(
-            packet.position,
-            FrameStatus::Resolved(dd.frame),
-            Some(&dd.qualified),
-            |kind| {
-                kind == Enqueue::Continue
-                    && output
-                        .admit(
-                            owner,
-                            &delivery,
-                            evidence(&delivery, dd, target, position, marker, false),
-                            now,
-                            unix_now,
-                        )
-                        .is_ok()
-            },
-        );
-        if verdict == Decision::Omitted
-            && let Some(next) = active.positions.skip(1)
-        {
-            active.positions = next;
-        }
+        active.offer(&delivery, dd, |kind, position| {
+            kind == Enqueue::Continue
+                && output
+                    .admit(
+                        owner,
+                        &delivery,
+                        evidence(&delivery, dd, target, position, marker, false),
+                        now,
+                        unix_now,
+                    )
+                    .is_ok()
+        });
         return;
     }
 
@@ -485,6 +479,146 @@ fn evidence(
         marker,
         ingress: None,
         capture: None,
+    }
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn one_publication_projects_independent_targets_across_wrap() {
+    use crate::{
+        entity::ConnectionId,
+        fabric::{self, Packet},
+        route::fabric::{local::Emission, subscriber::Subscriber},
+    };
+    use pulsebeam_core::{
+        dd::{
+            DecodeTargetIndication::{NotPresent, Switch},
+            DependencyDescriptor, DependencyDescriptorWriter, FrameDependencyTemplate, MAX_DD_LEN,
+            TemplateDependencyStructure,
+        },
+        fabric::{Extension, ExtensionKind, Header, OwnedPacket, Profile},
+        identity::TrackKind,
+    };
+    for profile in [Profile::H264, Profile::Vp8, Profile::Vp9, Profile::Av1] {
+        let spatial = matches!(profile, Profile::Vp9 | Profile::Av1);
+        let timestamp = |seq: u32| {
+            let picture = if spatial && seq == 102 {
+                1
+            } else {
+                seq.saturating_sub(100)
+            };
+            9000_u32.saturating_add(picture.saturating_mul(3000))
+        };
+        let emission = Emission::new(profile, &[ExtensionKind::DependencyDescriptor]).unwrap();
+        let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "targets");
+        let (control, actor, driver) = fabric::Control::fixture(publication);
+        let mut service = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
+        let publisher = actor.publisher(emission, None, None).unwrap();
+        let [mut whole, mut low, mut high] = [(); 3].map(|()| {
+            let receiver = ConnectionId::new();
+            let (sink, sub) = control.subscriber(receiver, None).unwrap();
+            control
+                .try_install(
+                    &publisher.source(),
+                    &sink,
+                    Subscriber::new(receiver, publication),
+                )
+                .unwrap();
+            sub
+        });
+        let templates = [[Switch, Switch], [Switch, NotPresent], [NotPresent, Switch]]
+            .into_iter()
+            .enumerate()
+            .map(|(index, dtis)| FrameDependencyTemplate {
+                spatial_id: u8::from(spatial && index == 2),
+                temporal_id: if spatial {
+                    u8::from(index == 1)
+                } else {
+                    u8::try_from(index).unwrap()
+                },
+                dtis: dtis.into_iter().collect(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let now = Instant::now();
+        let mut writer = DependencyDescriptorWriter::new();
+        let mut images = Vec::new();
+        for (seq, index) in (100_u32..).zip([0, 1, 2, 0]) {
+            let dd = DependencyDescriptor {
+                start_of_frame: true,
+                end_of_frame: true,
+                template_id: u8::try_from(index).unwrap(),
+                frame_number: (u16::MAX - 1)
+                    .wrapping_add(u16::try_from(seq.saturating_sub(100)).unwrap()),
+                frame_dependencies: templates[index].clone(),
+                attached_structure: (seq == 100).then(|| {
+                    Box::new(TemplateDependencyStructure {
+                        decode_target_count: 2,
+                        templates: templates.iter().cloned().collect(),
+                        ..Default::default()
+                    })
+                }),
+                ..Default::default()
+            };
+            let mut raw = [0; MAX_DD_LEN];
+            let len = writer.write(&dd, &mut raw).unwrap();
+            let image = OwnedPacket::new(
+                Header {
+                    profile,
+                    marker: !spatial || seq != 101,
+                    sequence: seq,
+                    timestamp: timestamp(seq),
+                },
+                &[Extension {
+                    kind: ExtensionKind::DependencyDescriptor,
+                    value: &raw[..len],
+                }],
+                std::sync::Arc::from(&b"opaque"[..]),
+            )
+            .unwrap();
+            images.push(std::sync::Arc::new(Packet::local(image, seq.into(), now)));
+        }
+        for index in [0, 2, 2, 1, 3] {
+            publisher.publish(images[index].clone());
+            fabric::turn(&mut service);
+        }
+        for image in &images {
+            let delivery = whole.try_receive().unwrap();
+            assert!(std::sync::Arc::ptr_eq(&delivery.packet, image));
+            assert_eq!(delivery.projected, image.position);
+        }
+        assert!(whole.try_receive().is_none());
+
+        for (sub, target, expected) in [
+            (&mut low, 0, [100, 101, 103]),
+            (&mut high, 1, [100, 102, 103]),
+        ] {
+            let start = Picture::start(sub.try_receive().unwrap(), 1200).unwrap();
+            let (mut selected, entry) = start
+                .project(DecodeTarget::new(target).unwrap(), Compaction::default())
+                .unwrap();
+            assert_eq!(entry, [(0, 100)]);
+            let mut emitted = vec![(100, 100)];
+            while let Some(delivery) = sub.try_receive() {
+                let dd = proved_dd(&delivery).unwrap();
+                let sequence = delivery.packet.position;
+                assert_eq!(
+                    dd.frame,
+                    u64::from(u16::MAX - 1).saturating_add(sequence.saturating_sub(100))
+                );
+                assert_eq!(
+                    dd.qualified.descriptor.frame_dependencies.spatial_id,
+                    u8::from(spatial && sequence == 102)
+                );
+                selected
+                    .offer(&delivery, dd, |kind, position| {
+                        assert_eq!(kind, Enqueue::Continue);
+                        emitted.push((sequence, position));
+                        true
+                    })
+                    .unwrap();
+            }
+            assert_eq!(emitted, expected.into_iter().zip(100..).collect::<Vec<_>>());
+        }
     }
 }
 

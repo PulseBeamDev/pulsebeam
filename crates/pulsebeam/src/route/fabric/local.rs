@@ -393,25 +393,6 @@ impl SourceFanout {
         }
     }
 
-    #[cfg(test)]
-    pub fn install_branch(
-        &mut self,
-        destination: ParticipantHandle,
-        receiver: Emission,
-    ) -> Option<FabricBranchHandle> {
-        self.install(destination, receiver, None, None)
-    }
-
-    #[cfg(test)]
-    pub fn install_filtered_branch(
-        &mut self,
-        destination: ParticipantHandle,
-        receiver: Emission,
-        target: DecodeTarget,
-    ) -> Option<FabricBranchHandle> {
-        self.install(destination, receiver, Some(target), None)
-    }
-
     pub(crate) fn install_subscriber(
         &mut self,
         destination: ParticipantHandle,
@@ -821,19 +802,6 @@ impl SourceFanout {
 
     /// Last cancellable local handoff: recheck exact branch incarnation, age,
     /// and the currently authorized destination before exposing packet bytes.
-    #[cfg(test)]
-    pub fn admit<'a, T, E>(
-        &'a mut self,
-        now: Instant,
-        branch: FabricBranchHandle,
-        destination: ParticipantHandle,
-        write: impl FnOnce(u64, PacketView<'a>) -> Result<T, E>,
-    ) -> Result<Option<T>, E> {
-        self.admit_with_evidence(now, branch, destination, |sequence, packet, _| {
-            write(sequence, packet)
-        })
-    }
-
     pub fn admit_with_evidence<'a, T, E>(
         &'a mut self,
         now: Instant,
@@ -921,19 +889,6 @@ impl SourceFanout {
         }
         branch.inbox.pop();
         Ok(Some(result))
-    }
-
-    #[cfg(test)]
-    pub fn take(
-        &mut self,
-        now: Instant,
-        branch: FabricBranchHandle,
-        destination: ParticipantHandle,
-    ) -> Option<PacketView<'_>> {
-        self.admit(now, branch, destination, |_, packet| {
-            Ok::<_, std::convert::Infallible>(packet)
-        })
-        .unwrap()
     }
 }
 
