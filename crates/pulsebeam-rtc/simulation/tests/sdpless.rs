@@ -349,7 +349,11 @@ impl Pump<'_> {
                         assert_eq!(installation, self.control);
                         self.control_packets += 1;
                         self.connection
-                            .send_installed_data(self.now(), installation, super::echo(&message))
+                            .send_installed_data(
+                                self.now(),
+                                installation,
+                                super::echo(&message).into(),
+                            )
                             .unwrap();
                     }
                     Output::Event(_) => {}

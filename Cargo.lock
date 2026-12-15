@@ -3927,7 +3927,6 @@ dependencies = [
 name = "pulsebeam-rtc-simulation"
 version = "0.0.0"
 dependencies = [
- "bytes",
  "pulsebeam-agent-core",
  "pulsebeam-cc",
  "pulsebeam-rtc",

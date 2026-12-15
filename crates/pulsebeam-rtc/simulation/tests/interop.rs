@@ -56,16 +56,12 @@ fn control(ssrc: u8, sequence: u8, body: &[u8]) -> DataChannelMessage {
     DataChannelMessage::binary(bytes)
 }
 
-fn echo(packet: &[u8]) -> bytes::Bytes {
+fn echo(packet: &[u8]) -> Vec<u8> {
     let input =
         pulsebeam_rtc::SctpResourceRtp::new(pulsebeam_rtc::ResourceSender::Client, 1024).unwrap();
     let payload = input.payload(packet).unwrap();
     let sequence = u16::from_be_bytes([packet[2], packet[3]]);
-    input
-        .opposite()
-        .packet(sequence, 0, payload)
-        .unwrap()
-        .into()
+    input.opposite().packet(sequence, 0, payload).unwrap()
 }
 
 type Native = Session<ManagedRuntime>;
@@ -115,13 +111,7 @@ fn feedback_classifier_excludes_dtls13_records() {
     assert!(!is_twcc(&[0x8f]));
 }
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "single-threaded test retains immutable public API payloads and dependencies without cross-shard sharing"
-)]
 fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
-    use bytes::Bytes;
-
     let world = ControlledWorld::acquire(seed, Duration::from_secs(10)).unwrap();
     let network = world.create_network().unwrap();
     let client_endpoint = network
@@ -215,7 +205,7 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
                         local,
                         remote: SocketAddr::new(packet.source.ip(), packet.source.port()),
                         ecn: None,
-                        payload: Bytes::from(packet.payload),
+                        payload: packet.payload.into(),
                     },
                 )
                 .unwrap();
@@ -252,10 +242,14 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
                     ..
                 })) => {
                     assert_eq!(installation, control_token);
-                    server_data.push(message.clone());
                     connection
-                        .send_installed_data(point(world.now()), installation, echo(&message))
+                        .send_installed_data(
+                            point(world.now()),
+                            installation,
+                            echo(&message).into(),
+                        )
                         .unwrap();
+                    server_data.push(message);
                 }
                 Output::Event(_) => {}
                 Output::Idle { .. } => break,
@@ -349,7 +343,11 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
     ];
     assert_eq!(server_data.len(), requests.len());
     for request in requests {
-        assert!(server_data.contains(&bytes::Bytes::from(request.bytes)));
+        assert!(
+            server_data
+                .iter()
+                .any(|packet| packet.as_ref() == request.bytes.as_slice())
+        );
     }
     assert_eq!(client_data.len(), 2);
     assert!(client_data.contains(&control(2, 1, b"controlled text")));
@@ -362,13 +360,7 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
 }
 
 #[test]
-#[allow(
-    clippy::disallowed_types,
-    reason = "single-threaded native boundary test constructs immutable public API payloads without cross-shard sharing"
-)]
 fn controlled_libwebrtc_acknowledges_rtx_padding_before_primary_media() {
-    use bytes::Bytes;
-
     let start = Instant::now();
     let world = ControlledWorld::acquire(8324, Duration::from_secs(10)).unwrap();
     let network = world.create_network().unwrap();
@@ -473,7 +465,7 @@ fn controlled_libwebrtc_acknowledges_rtx_padding_before_primary_media() {
                         local,
                         remote: SocketAddr::new(packet.source.ip(), packet.source.port()),
                         ecn: None,
-                        payload: Bytes::from(packet.payload),
+                        payload: packet.payload.into(),
                     },
                 )
                 .unwrap();

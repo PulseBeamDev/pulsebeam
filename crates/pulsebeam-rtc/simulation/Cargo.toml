@@ -10,4 +10,3 @@ pulsebeam-webrtc-sys.workspace = true
 pulsebeam-cc = { path = "../../pulsebeam-cc" }
 pulsebeam-agent-core = { path = "../../../agents/pulsebeam-agent-core" }
 pulsebeam-rtc = { path = ".." }
-bytes = "1.11.1"

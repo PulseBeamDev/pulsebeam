@@ -49,7 +49,7 @@ rust_test(
     crate_root = "tests/interop.rs",
     srcs = ["tests/interop.rs", "tests/sdpless.rs"],
     edition = "2024",
-    deps = [":pulsebeam-rtc-simulation", "//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys", "@crates//:bytes", "//crates/pulsebeam-rtc:pulsebeam-rtc", "//agents/pulsebeam-agent-core:pulsebeam-agent-core"],
+    deps = [":pulsebeam-rtc-simulation", "//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys", "//crates/pulsebeam-rtc:pulsebeam-rtc", "//agents/pulsebeam-agent-core:pulsebeam-agent-core"],
 )
 
 rust_clippy_test(name = "clippy", targets = [":pulsebeam-rtc-simulation", ":h264_fixture", ":packet_bridge", ":scream_differential", ":interop"])
