@@ -453,16 +453,12 @@ impl Connection {
                 self.native_source_removed(publication_id, reason);
             }
             ParticipantEffect::TrackSubscribed { publication_id } => {
-                if self.native_receivers.contains_source(publication_id) {
-                    self.native_source_binding(publication_id, key, true);
-                } else {
+                if !self.native_receivers.contains_source(publication_id) {
                     self.downstream.set_bound(key, publication_id, true);
                 }
             }
             ParticipantEffect::TrackUnsubscribed { publication_id } => {
-                if self.native_receivers.contains_source(publication_id) {
-                    self.native_source_binding(publication_id, key, false);
-                } else {
+                if !self.native_receivers.contains_source(publication_id) {
                     self.downstream.set_bound(key, publication_id, false);
                 }
             }
@@ -1243,7 +1239,11 @@ impl Connection {
             .map(super::direct_rtp::Inbox::settled)
             .unwrap_or_default();
         for authority in &settled {
-            self.update_direct_native_receiver(authority, authority.is_live());
+            if authority.is_live() {
+                self.update_direct_native_receiver(authority, true);
+            } else {
+                self.revoke_direct_rtp(authority);
+            }
         }
         settled.into_iter()
     }

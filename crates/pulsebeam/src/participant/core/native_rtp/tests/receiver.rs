@@ -1,6 +1,58 @@
 mod video;
 
 use super::*;
+use crate::fabric::{
+    self,
+    subscriber::{Interests, Target},
+};
+use pulsebeam_core::fabric::Profile;
+
+struct Routes {
+    publisher: fabric::Publisher,
+    driver: fabric::Driver,
+    interests: Interests,
+    id: PublicationKey,
+}
+
+impl Routes {
+    fn new(participant: &mut NativeParticipant, id: PublicationKey, profile: Profile) -> Self {
+        let fabric = participant.fabric.get_or_insert_with(fabric::Control::new);
+        let mut launched = fabric.capture_publication_actor();
+        let actor = fabric.publication_actor(id, None).unwrap();
+        Self {
+            publisher: actor
+                .publisher(fabric::Emission::new(profile, &[]).unwrap(), None, None)
+                .unwrap(),
+            driver: launched.try_recv().unwrap(),
+            interests: Interests::default(),
+            id,
+        }
+    }
+
+    fn set(&mut self, participant: &mut NativeParticipant, references: &[u64]) {
+        let targets = references
+            .iter()
+            .map(|&index| Target {
+                connection: participant.connection_id,
+                receiver: Some(resource(index)),
+            })
+            .collect();
+        let change = self.interests.replace(self.id, &targets);
+        for closed in change.closed {
+            participant.retire_closed_direct_rtp(&closed);
+        }
+        let count = change.opened.len();
+        for grant in change.opened {
+            assert!(participant.install_direct_rtp(
+                self.publisher.origin(),
+                crate::participant::core::DirectInput::Local(None),
+                grant,
+            ));
+        }
+        self.driver.apply_changes();
+        assert_eq!(participant.settle_direct_installs().count(), count);
+    }
+}
 
 fn receiver_spec(
     track: PublicationKey,
@@ -84,6 +136,12 @@ pub(super) fn check_prebound(source: &Track) {
             true,
         )),
     );
+    assert!(matches!(
+        participant.outcome(1, 1),
+        wire::control_result::Outcome::Waiting(_)
+    ));
+    let mut routes = Routes::new(&mut participant, id, Profile::Opus);
+    routes.set(&mut participant, &[1]);
     assert_eq!(participant.live(1, 1).publication_id, id.as_str());
     participant.apply(
         &mut sink,
@@ -114,12 +172,8 @@ pub(super) fn check(source: &Track) {
     assert_eq!(participant.transport.stream_tx_ssrc(mid), Some(321.into()));
     assert_eq!(participant.transport.sender_binding(mid), Some((321, 111)));
     assert_eq!(participant.local_rtp_receiver(resource(1)), None);
-    participant.native_source_binding(id, handle, true);
-    for _ in 0..16 {
-        if !participant.advance_native_source(&mut sink) {
-            break;
-        }
-    }
+    let mut routes = Routes::new(&mut participant, id, Profile::Opus);
+    routes.set(&mut participant, &[1]);
     assert_eq!(participant.live(1, 1).track, track_descriptor(source));
     desire(
         &mut participant,
@@ -144,6 +198,11 @@ pub(super) fn check(source: &Track) {
     assert_eq!(participant.transport.stream_tx_ssrc(mid), Some(321.into()));
     let second = receiver_spec(id, source.meta().room.room.as_str(), "second", 322, true);
     desire(&mut participant, &mut sink, 3, 3, Some(second));
+    assert!(matches!(
+        participant.outcome(3, 3),
+        wire::control_result::Outcome::Waiting(_)
+    ));
+    routes.set(&mut participant, &[1, 3]);
     assert_eq!(participant.live(3, 3).publication_id, id.as_str());
     for reference in [1, 3] {
         assert_eq!(
@@ -190,9 +249,15 @@ pub(super) fn check(source: &Track) {
         )),
     );
     participant.live(1, 13);
+    routes.set(&mut participant, &[3]);
     assert_eq!(participant.local_rtp_receiver(resource(1)), None);
     assert_eq!(participant.local_rtp_receiver(resource(3)), Some(handle));
     desire(&mut participant, &mut sink, 1, 14, Some(first));
+    assert!(matches!(
+        participant.outcome(1, 14),
+        wire::control_result::Outcome::Waiting(_)
+    ));
+    routes.set(&mut participant, &[1, 3]);
     participant.live(1, 14);
     assert_eq!(participant.local_rtp_receiver(resource(1)), Some(handle));
     desire(&mut participant, &mut sink, 1, 15, None);
@@ -209,13 +274,7 @@ pub(super) fn check(source: &Track) {
         participant.outcome(1, 15),
         wire::control_result::Outcome::Retired(_)
     ));
-    participant.native_source_binding(id, handle, false);
-    participant.native_source_binding(id, handle, true);
-    for _ in 0..16 {
-        if !participant.advance_native_source(&mut sink) {
-            break;
-        }
-    }
+    routes.set(&mut participant, &[3]);
     assert_eq!(participant.local_rtp_receiver(resource(1)), None);
     assert_eq!(participant.local_rtp_receiver(resource(3)), Some(handle));
     participant.native_source_removed(id, crate::participant::effect::TrackRemoval::SourceEnded);

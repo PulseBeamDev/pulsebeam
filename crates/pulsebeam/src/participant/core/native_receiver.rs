@@ -87,7 +87,6 @@ impl ReceiveTransport {
 struct Source {
     handle: Option<PublicationLifetime>,
     track: Track,
-    bound: bool,
     resident: bool,
     retired: bool,
     queued: bool,
@@ -170,16 +169,7 @@ impl NativeReceivers {
         receiver.enabled
             && receiver.installed()
             && !receiver.retiring
-            && (receiver.direct.values().any(crate::fabric::Match::is_live)
-                || self
-                    .sources
-                    .get(receiver.source.as_bytes())
-                    .is_some_and(|source| {
-                        !source.retired
-                            && source.bound
-                            && source.handle.is_some()
-                            && source.handle == receiver.handle
-                    }))
+            && receiver.direct.values().any(crate::fabric::Match::is_live)
     }
 
     fn queue_source(&mut self, id: [u8; 16]) {
@@ -289,7 +279,6 @@ impl Connection {
             .or_insert_with(|| Source {
                 handle: None,
                 track: track.clone(),
-                bound: false,
                 resident: true,
                 retired: false,
                 queued: false,
@@ -307,9 +296,6 @@ impl Connection {
             self.disconnect(DisconnectReason::SignalingInput);
             return;
         }
-        if source.handle != Some(handle) {
-            source.bound = false;
-        }
         source.handle = Some(handle);
         source.track = track.clone();
         source.resident = true;
@@ -325,25 +311,7 @@ impl Connection {
         if let Some(source) = self.native_receivers.sources.get_mut(&id) {
             source.handle = None;
             source.resident = false;
-            source.bound = false;
             source.retired |= reason == crate::participant::effect::TrackRemoval::SourceEnded;
-            self.native_receivers.queue_source(id);
-        }
-    }
-
-    pub(in crate::participant::core) fn native_source_binding(
-        &mut self,
-        track: PublicationKey,
-        handle: PublicationLifetime,
-        bound: bool,
-    ) {
-        let id = *track.as_bytes();
-        if let Some(source) = self.native_receivers.sources.get_mut(&id) {
-            if source.handle != Some(handle) {
-                return;
-            }
-            source.bound = bound;
-            self.downstream.set_bound(handle, track, bound);
             self.native_receivers.queue_source(id);
         }
     }
@@ -550,7 +518,6 @@ impl Connection {
             .or_insert_with(|| Source {
                 handle: existing.map(|(handle, _)| handle),
                 track: source_track,
-                bound: existing.is_some_and(|(_, bound)| bound),
                 resident: existing.is_some(),
                 retired: false,
                 queued: false,
@@ -1106,9 +1073,7 @@ impl Connection {
         }
         let enabled = policy.enabled;
         let handle = source.handle;
-        let ready = enabled
-            && (source.bound && handle.is_some()
-                || receiver.direct.values().any(crate::fabric::Match::is_live));
+        let ready = enabled && receiver.direct.values().any(crate::fabric::Match::is_live);
         let execution = receiver.execution(enabled, ready);
         let Some(now) = self.finish_native_preparation(work) else {
             return;

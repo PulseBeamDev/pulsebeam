@@ -298,8 +298,11 @@ impl Control {
         let sink = Sink {
             key: self.fabric.allocate()?,
             connection,
-            endpoint,
-            gate: Arc::new(Gate::new(self.fabric.clone())),
+            state: Arc::new(SinkState {
+                endpoint,
+                gate: Gate::new(self.fabric.clone()),
+                dirty: AtomicBool::new(false),
+            }),
             out,
         };
         Some((sink.clone(), Subscriber { sink, inbox }))
@@ -315,7 +318,7 @@ impl Control {
     pub(crate) fn try_install(&self, source: &Source, sink: &Sink, grant: Grant) -> Option<Match> {
         let fabric = &self.fabric;
         if !Arc::ptr_eq(fabric, &source.0.gate.fabric)
-            || !Arc::ptr_eq(fabric, &sink.gate.fabric)
+            || !Arc::ptr_eq(fabric, &sink.state.gate.fabric)
             || source.0.publication != grant.publication()
             || sink.connection != grant.connection()
             || !source.is_live()
@@ -328,12 +331,11 @@ impl Control {
         let authority = Match(Arc::new(Authority {
             id: fabric.allocate()?,
             source: source.clone(),
-            sink: sink.gate.clone(),
+            sink: sink.state.clone(),
             receiver: (sink.key, grant.target().receiver),
             grant,
             state: AtomicU8::new(InstallState::Pending as u8),
             viewer: ArcSwapOption::empty(),
-            endpoint: sink.endpoint.clone(),
             lifecycle: Arc::downgrade(&lifecycle),
         }));
         lifecycle
@@ -976,14 +978,37 @@ impl Packet {
 pub(crate) struct Sink {
     key: NonZeroU64,
     connection: ConnectionId,
-    endpoint: Option<EndpointOwner>,
-    gate: Arc<Gate>,
+    state: Arc<SinkState>,
     out: Sender<Delivery>,
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "one coalesced lifecycle wake per sink"
+)]
+struct SinkState {
+    endpoint: Option<EndpointOwner>,
+    gate: Gate,
+    dirty: AtomicBool,
+}
+
+impl SinkState {
+    fn changed(&self) {
+        if let Some(endpoint) = &self.endpoint
+            && !self.dirty.swap(true, Ordering::Release)
+        {
+            endpoint.wake.wake_by_ref();
+        }
+    }
 }
 
 impl Sink {
     pub(crate) fn is_live(&self) -> bool {
-        self.gate.is_live()
+        self.state.gate.is_live()
+    }
+
+    pub(crate) fn take_changes(&self) -> bool {
+        self.state.dirty.load(Ordering::Acquire) && self.state.dirty.swap(false, Ordering::Acquire)
     }
 }
 
@@ -1009,7 +1034,7 @@ impl Subscriber {
 
 impl Drop for Subscriber {
     fn drop(&mut self) {
-        self.sink.gate.close();
+        self.sink.state.gate.close();
         self.sink.out.close();
     }
 }
@@ -1028,12 +1053,11 @@ pub(crate) struct Match(Arc<Authority>);
 struct Authority {
     id: NonZeroU64,
     source: Source,
-    sink: Arc<Gate>,
+    sink: Arc<SinkState>,
     receiver: ReceiverKey,
     grant: Grant,
     state: AtomicU8,
     viewer: ArcSwapOption<Viewer>,
-    endpoint: Option<EndpointOwner>,
     lifecycle: Weak<LifecycleSender>,
 }
 
@@ -1057,6 +1081,7 @@ impl WritePermit {
             && !self
                 .authority
                 .0
+                .sink
                 .endpoint
                 .as_ref()
                 .and_then(|endpoint| endpoint.execution.as_ref())
@@ -1174,10 +1199,8 @@ impl Match {
             .0
             .state
             .swap(InstallState::Revoked as u8, Ordering::AcqRel);
-        if previous == InstallState::Pending as u8
-            && let Some(endpoint) = &self.0.endpoint
-        {
-            endpoint.wake.wake_by_ref();
+        if previous == InstallState::Pending as u8 || previous == InstallState::Installed as u8 {
+            self.0.sink.changed();
         }
         if previous == InstallState::Installed as u8
             && let Some(lifecycle) = self.0.lifecycle.upgrade()
@@ -1187,26 +1210,19 @@ impl Match {
     }
 
     pub(crate) fn owners_live(&self) -> bool {
-        self.0.source.is_live() && self.0.sink.is_live() && self.0.grant.is_live()
+        self.0.source.is_live() && self.0.sink.gate.is_live() && self.0.grant.is_live()
     }
 
-    fn finish_install(&self, state: InstallState) -> bool {
+    fn transition(&self, from: InstallState, to: InstallState) -> bool {
         if self
             .0
             .state
-            .compare_exchange(
-                InstallState::Pending as u8,
-                state as u8,
-                Ordering::Release,
-                Ordering::Relaxed,
-            )
+            .compare_exchange(from as u8, to as u8, Ordering::Release, Ordering::Relaxed)
             .is_err()
         {
             return false;
         }
-        if let Some(endpoint) = &self.0.endpoint {
-            endpoint.wake.wake_by_ref();
-        }
+        self.0.sink.changed();
         true
     }
 }
@@ -1512,6 +1528,18 @@ enum Installed {
     Link(Box<LinkBranch>),
 }
 
+impl Drop for Installed {
+    fn drop(&mut self) {
+        // The driver's last route is authoritative, even on sweep or shutdown.
+        // Do not enqueue a retirement back to the dropping driver.
+        if let Self::Endpoint { authority, .. } = self
+            && !authority.transition(InstallState::Pending, InstallState::Refused)
+        {
+            authority.transition(InstallState::Installed, InstallState::Revoked);
+        }
+    }
+}
+
 impl Installed {
     fn source(&self) -> &Source {
         match self {
@@ -1543,16 +1571,10 @@ impl Installed {
         }
     }
 
-    fn refuse(&self) {
-        if let Self::Endpoint { authority, .. } = self {
-            authority.finish_install(InstallState::Refused);
-        }
-    }
-
     fn activate(&mut self, ordinal: u64) -> bool {
         match self {
             Self::Endpoint { authority, .. } => {
-                if !authority.finish_install(InstallState::Installed) {
+                if !authority.transition(InstallState::Pending, InstallState::Installed) {
                     return false;
                 }
                 authority.request_refresh();
@@ -1777,7 +1799,6 @@ impl Driver {
 
     fn install(&mut self, route: Installed) {
         if !route.pending() {
-            route.refuse();
             return;
         }
         let source = route.source();
@@ -1795,18 +1816,15 @@ impl Driver {
                 .get(&ordinal)
                 .is_some_and(Installed::is_live)
             {
-                route.refuse();
                 return;
             }
             publication.remove(ordinal, &mut self.branches);
         }
         if self.branches >= MAX_BRANCHES {
             self.dirty.store(true, Ordering::Release);
-            route.refuse();
             return;
         }
         let Some(ordinal) = self.frontier.checked_add(1) else {
-            route.refuse();
             return;
         };
         if let Some(key) = receiver {
@@ -2114,11 +2132,8 @@ impl Service for Driver {
 impl Drop for Driver {
     fn drop(&mut self) {
         self.scope.gate.close();
-        while let Ok(change) = self.changes.try_recv() {
-            if let Change::Install(route) = change {
-                route.refuse();
-            }
-        }
+        self.changes.close();
+        while self.changes.try_recv().is_ok() {}
     }
 }
 

@@ -3186,6 +3186,41 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
             path.set_receivers(&[Some(SECOND_RESOURCE)]);
         }
     }
+
+    use pulsebeam_proto::state::control_result::Outcome;
+    let waiting = |control: &mut _, path: &mut DirectRtpFixture, reference| {
+        assert!(
+            matches!(fabric_observation(control, path.receiver(), Some(&source)),
+            Some(Outcome::Waiting(binding)) if binding.binding_id == reference)
+        );
+    };
+    waiting(&mut control, &mut path, FIRST_RESOURCE);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let _ = path.poll_wake(&mut cx);
+    assert!(path.poll_wake(&mut cx).is_pending());
+    // Losing the driver must withdraw the installed route without a packet or grant change.
+    let import = path.replace_import();
+    assert!(path.poll_wake(&mut cx).is_ready());
+    assert_eq!(path.receiver().settle_direct_installs().count(), 1);
+    waiting(&mut control, &mut path, SECOND_RESOURCE);
+    path.reinstall_import(SECOND_RESOURCE);
+    path.drive_fabric();
+    assert_eq!(path.receiver().settle_direct_installs().count(), 1);
+    assert_eq!(
+        fabric_confirmation(&mut control, path.receiver(), Some(&source))
+            .unwrap()
+            .binding_id,
+        SECOND_RESOURCE
+    );
+    let _sibling = import.independent(None).unwrap();
+    let _ = path.poll_wake(&mut cx);
+    assert!(path.poll_wake(&mut cx).is_pending());
+    drop(import);
+    path.drive_fabric();
+    assert!(path.poll_wake(&mut cx).is_ready());
+    assert_eq!(path.receiver().settle_direct_installs().count(), 1);
+    waiting(&mut control, &mut path, SECOND_RESOURCE);
+    assert_eq!(path.receiver().settle_direct_installs().count(), 0);
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -3819,7 +3854,10 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
     let DirectVideo {
         mut rx, mut path, ..
     } = direct_whip_video(Profile::Vp8);
-    let (_actor, publisher) = path.install_import();
+    let import = path.replace_import();
+    path.install();
+    path.drive_fabric();
+    let publisher = import.publisher();
     let mut link = LinkControl::new().unwrap();
     let window = Window::new(Profile::Vp8, 0, 0, NonZeroU32::MIN, 0).unwrap();
     let mut lost = None;

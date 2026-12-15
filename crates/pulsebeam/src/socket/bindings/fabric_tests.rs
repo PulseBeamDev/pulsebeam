@@ -302,19 +302,40 @@ impl DirectRtpFixture {
         self.set_receivers(&[None]);
     }
 
-    pub(crate) fn install_import(
-        &mut self,
-    ) -> (crate::fabric::PublicationActor, crate::fabric::Publisher) {
+    pub(crate) fn replace_import(&mut self) -> crate::fabric::Import {
         let mut fabric = self.receiver().fabric.clone().unwrap();
         let mut launched = fabric.capture_publication_actor();
-        let actor = fabric.publication_actor(self.publication, None).unwrap();
-        let publisher = actor.publisher(self.source.emission(), None, None).unwrap();
+        let import = crate::fabric::Import::new(
+            &fabric,
+            self.publication,
+            self.source.emission(),
+            self.source.incarnation(),
+            None,
+        )
+        .unwrap();
         self.driver =
             pulsebeam_runtime::rt::ManagedService::without_socket(launched.try_recv().unwrap());
-        self.source = publisher.source();
-        self.install();
-        self.drive_fabric();
-        (actor, publisher)
+        self.source = import.publisher().source();
+        import
+    }
+
+    pub(crate) fn reinstall_import(&mut self, reference: u64) {
+        let grant = self
+            .grants
+            .get(
+                self.publication,
+                crate::fabric::subscriber::Target {
+                    connection: self.receiver,
+                    receiver: Some(reference),
+                },
+            )
+            .unwrap();
+        let source = self.source.clone();
+        assert!(self.receiver().install_direct_rtp(
+            &source,
+            crate::participant::DirectInput::Link,
+            grant
+        ));
     }
 
     pub(crate) fn set_receivers(&mut self, references: &[Option<u64>]) {

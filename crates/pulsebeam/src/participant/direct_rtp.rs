@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     num::NonZeroU64,
+    ops::Bound::{self, Excluded, Included, Unbounded},
     task::{Context, Waker},
 };
 
@@ -24,7 +25,7 @@ pub(super) struct Inbox {
     pub(super) sink: Sink,
     subscriber: Subscriber,
     bindings: BTreeMap<NonZeroU64, Binding>,
-    settling: bool,
+    sweep: Option<(Bound<NonZeroU64>, NonZeroU64)>,
     held: Option<Delivery>,
     pictures: BTreeMap<VideoOutput, selected::Picture>,
     wake: Waker,
@@ -265,7 +266,7 @@ impl Inbox {
             sink,
             subscriber,
             bindings: BTreeMap::new(),
-            settling: false,
+            sweep: None,
             held: None,
             pictures: BTreeMap::new(),
             wake,
@@ -336,25 +337,45 @@ impl Inbox {
     }
 
     pub(super) fn install(&mut self, binding: Binding) {
-        self.settling = true;
         self.bindings.insert(binding.authority.id(), binding);
     }
 
-    pub(super) fn settled(&mut self) -> Vec<Match> {
-        let mut settled = Vec::new();
-        if std::mem::take(&mut self.settling) {
-            for binding in self
+    fn start_sweep(&mut self) {
+        if self.sink.take_changes() {
+            self.sweep = self
                 .bindings
-                .values_mut()
-                .filter(|binding| !binding.reported)
-            {
-                if binding.authority.install_state() == InstallState::Pending {
-                    self.settling = true;
-                } else {
-                    binding.reported = true;
-                    settled.push(binding.authority.clone());
-                }
+                .last_key_value()
+                .map(|(&end, _)| (Unbounded, end));
+        }
+    }
+
+    pub(super) fn settled(&mut self) -> Vec<Match> {
+        const BATCH: usize = 32;
+        let mut settled = Vec::new();
+        if self.sweep.is_none() {
+            self.start_sweep();
+        }
+        let Some((next, end)) = self.sweep.take() else {
+            return settled;
+        };
+        // Freeze the frontier so continuous installs cannot starve earlier losses.
+        let mut range = self.bindings.range_mut((next, Included(end)));
+        for (&id, binding) in range.by_ref().take(BATCH) {
+            self.sweep = Some((Excluded(id), end));
+            if binding.authority.install_state() == InstallState::Pending {
+                continue;
             }
+            if !binding.reported || !binding.authority.is_live() {
+                binding.reported = true;
+                settled.push(binding.authority.clone());
+            }
+        }
+        if range.next().is_none() {
+            self.sweep = None;
+            self.start_sweep();
+        }
+        if self.sweep.is_some() {
+            self.wake.wake_by_ref();
         }
         settled
     }

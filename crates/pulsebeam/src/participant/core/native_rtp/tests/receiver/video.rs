@@ -126,12 +126,8 @@ pub(super) fn check(
             participant.downstream.video.remove_owned_slot(blocked);
         }
     }
-    participant.native_source_binding(id, handle, true);
-    for _ in 0..16 {
-        if !participant.advance_native_source(sink) {
-            break;
-        }
-    }
+    let mut routes = Routes::new(participant, id, Profile::H264);
+    routes.set(participant, &[5, 7]);
     for index in [5, 7] {
         assert_eq!(participant.live(index, index).publication_id, id.as_str());
     }
@@ -198,6 +194,13 @@ pub(super) fn check(
     assert!(matches!(
         participant.outcome(5, 11),
         wire::control_result::Outcome::Retired(_)
+    ));
+    drop(routes.publisher);
+    routes.driver.apply_changes();
+    assert_eq!(participant.settle_direct_installs().count(), 2);
+    assert!(matches!(
+        participant.outcome(7, 7),
+        wire::control_result::Outcome::Waiting(_)
     ));
     participant.native_source_removed(id, crate::participant::effect::TrackRemoval::Withdrawn);
     participant.remove_track_candidate(handle, id);
