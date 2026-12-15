@@ -125,7 +125,7 @@ struct LiveReceive {
     domain: InputDomain,
     deadline: wan::LiveDeadline,
     activity: Option<ReceiveActivity>,
-    timing: Option<crate::route::fabric::WindowTiming>,
+    timing: Option<pulsebeam_clock::deadline::PacketTiming>,
     destinations: Vec<Destination>,
     repair: Option<ReceiveRepair>,
 }
@@ -308,7 +308,7 @@ impl WanHost {
         &mut self,
         now: Instant,
         deadline: wan::LiveDeadline,
-        timing: Option<crate::route::fabric::WindowTiming>,
+        timing: Option<pulsebeam_clock::deadline::PacketTiming>,
         destinations: &mut Vec<Destination>,
         publication: installation::BoundImport,
         activity: Option<ReceiveActivity>,
@@ -363,7 +363,7 @@ impl WanHost {
             },
             deadline,
             activity,
-            timing: timing.filter(|point| point.position == first.sequence_anchor),
+            timing: timing.filter(|point| point.position() == first.sequence_anchor),
             destinations: std::mem::take(destinations),
             repair: None,
         })
@@ -862,7 +862,7 @@ impl WanHost {
         }
         let capture = route
             .timing
-            .and_then(|timing| timing.capture_for(image.position, &packet));
+            .and_then(|timing| timing.capture_for(image.position, packet.header().timestamp));
         let Some(destination) = route
             .destinations
             .iter()

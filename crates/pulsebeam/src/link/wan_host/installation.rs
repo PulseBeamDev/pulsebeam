@@ -389,7 +389,7 @@ impl LiveTarget {
 pub(crate) struct ReceiveCommand {
     pub publication: BoundImport,
     pub deadline: wan::LiveDeadline,
-    pub timing: Option<crate::route::fabric::WindowTiming>,
+    pub timing: Option<pulsebeam_clock::deadline::PacketTiming>,
     pub activity: Option<ReceiveActivity>,
     pub rtx: Option<NonZeroU32>,
     pub target: LiveTarget,

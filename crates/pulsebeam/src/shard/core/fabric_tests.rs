@@ -186,14 +186,18 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         absolute_uncertainty_ns: None,
         quality: pulsebeam_clock::domain::Quality::Degraded,
     };
-    let timing =
-        crate::route::fabric::WindowTiming::new(position, child.input.emission, capture).unwrap();
-    assert_eq!(timing.capture_for(position, &packet()), Some(capture));
-    assert_eq!(timing.capture_for(1, &packet()), None);
+    let timing = pulsebeam_clock::deadline::PacketTiming::new(
+        position,
+        child.input.emission.capture_rate().unwrap(),
+        capture,
+    )
+    .unwrap();
     assert_eq!(
-        timing.capture_for(position, &packet().with_position(0x7fff, 1)),
-        None
+        timing.capture_for(position, packet().header().timestamp),
+        Some(capture)
     );
+    assert_eq!(timing.capture_for(1, packet().header().timestamp), None);
+    assert_eq!(timing.capture_for(position, 1), None);
     let first = image();
     assert!(!received(packet(), window, 1, binding.clone()).live(now));
     publisher.publish(first.clone());

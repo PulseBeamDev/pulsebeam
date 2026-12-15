@@ -221,9 +221,14 @@ fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
                 ..facts
             })
             .unwrap();
-            let timing = crate::route::fabric::WindowTiming::new(3, emission, capture).unwrap();
+            let timing = pulsebeam_clock::deadline::PacketTiming::new(
+                3,
+                emission.capture_rate().unwrap(),
+                capture,
+            )
+            .unwrap();
             assert_eq!(
-                timing.capture_for(3, &image),
+                timing.capture_for(3, image.header().timestamp),
                 (rate == 48_000).then_some(capture)
             );
         }
