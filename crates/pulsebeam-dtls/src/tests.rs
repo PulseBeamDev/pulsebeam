@@ -401,10 +401,20 @@ fn endpoint_retransmits_and_delivers_application_data_across_key_updates() -> Re
     assert_eq!((client_trace.connected, server_trace.connected), (1, 1));
     assert!(client_trace.application.is_empty() && server_trace.application.is_empty());
     let mut epochs = 0_u8;
-    let payloads: Vec<_> = (0..24).map(|i| vec![i; 1024]).collect();
+    // Raw SCTP datagrams can fill the transport even though a single application
+    // packet cannot. Exercise both aligned record sizes independently of framing.
+    let payloads: Vec<_> = (0..24)
+        .map(|i| vec![i; if i % 2 == 0 { 1_184 } else { 1_188 }])
+        .collect();
     for payload in &payloads {
         client.send_application_data(payload)?;
         drain(&mut client, &mut client_trace)?;
+        server.send_application_data(payload)?;
+        drain(&mut server, &mut server_trace)?;
+        for trace in [&client_trace, &server_trace] {
+            let peak = trace.packets.iter().map(Vec::len).max().unwrap();
+            assert_eq!(peak, if payload.len() == 1_184 { 1_206 } else { 1_210 });
+        }
         for packet in &client_trace.packets {
             // RFC 9147 unified headers expose the low two epoch bits.
             if let Some(&header @ 0x20..=0x3f) = packet.first() {
@@ -429,6 +439,7 @@ fn endpoint_retransmits_and_delivers_application_data_across_key_updates() -> Re
     }
     assert!(epochs.count_ones() > 1, "no key rotation on the wire");
     assert_eq!(server_trace.application, payloads);
+    assert_eq!(client_trace.application, payloads);
     assert_eq!(client_trace.connected, 1);
     assert_eq!(server_trace.connected, 1);
     assert!(matches!(
