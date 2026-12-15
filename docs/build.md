@@ -192,12 +192,12 @@ Focused simulation evidence does not waive shared browser or production checks.
 Targeted selection uses the owning target and its harness:
 
 ```sh
-./bazel test //crates/pulsebeam-routing:unit_tests --test_arg=--exact --test_arg=tests::example
+./bazel test //crates/pulsebeam-rtc:unit_tests --test_arg=--exact --test_arg=rtcp::tests::rejects_short_typed_feedback
 ./bazel test //crates/pulsebeam-simulator:media_fast --test_arg=--filter --test_arg=tests::bwe
 ```
 
-Replace the example Rust name with a real test name. Simulation libraries retain
-optimization level 2, debug assertions and overflow checks. Named `dev`,
+Simulation libraries retain optimization level 2, debug assertions and overflow
+checks. Named `dev`,
 `release`, and `profile` configurations preserve the relevant panic/assertion
 settings; use those build configurations for runtime binaries, not abort-panic
 settings for libtest.
