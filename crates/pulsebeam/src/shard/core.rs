@@ -5,8 +5,8 @@ use pulsebeam_runtime::{net, rt::EndpointWrites, sync::oneshot};
 use std::task::Context;
 
 use crate::clock::WallAnchor;
+use crate::fabric::Emission;
 use crate::route::NodeTransportAddress;
-use crate::route::fabric::local::Emission;
 use crate::shard::events::{ParticipantBindingEvent, ParticipantEvent, ParticipantLifecycleEvent};
 use crate::{
     keys::ParticipantHandle,

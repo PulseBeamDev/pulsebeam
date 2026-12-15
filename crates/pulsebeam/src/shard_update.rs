@@ -169,7 +169,7 @@ pub(crate) struct PublisherAnchor {
     pub publication: PublicationKey,
     pub connection: ConnectionId,
     pub incarnation: std::num::NonZeroU64,
-    pub emission: crate::route::fabric::local::Emission,
+    pub emission: crate::fabric::Emission,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

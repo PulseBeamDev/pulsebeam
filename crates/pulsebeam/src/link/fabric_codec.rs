@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 use pulsebeam_core::fabric::{WireError, wan::Window};
 use pulsebeam_link::CodecError;
 
-use crate::route::fabric::local::OwnedPacket;
+use pulsebeam_core::fabric::OwnedPacket;
 
 const WAN_RTP_TAG_BYTES: usize = 16;
 const _: () = assert!(

@@ -98,7 +98,7 @@ impl Parents {
             (receive.window == parent.window).then_some(receive.tag)?
         } else {
             self.live.retain(|receive| receive.path.cutoff.is_live());
-            if self.live.len() >= crate::route::fabric::local::MAX_BRANCHES {
+            if self.live.len() >= crate::fabric::MAX_BRANCHES {
                 return None;
             }
             let tag = NonZeroU64::new(self.last.checked_add(1)?)?;

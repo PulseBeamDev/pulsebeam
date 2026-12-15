@@ -21,9 +21,10 @@ use crate::{
         },
     },
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
+    fabric::Emission,
     id::ShardId,
     link::wan_host,
-    route::{NodeRouteAddress, RouteId, fabric::local::Emission},
+    route::{NodeRouteAddress, RouteId},
     shard::{ShardContext, metrics::ShardMetrics, worker::ShardFrame},
 };
 

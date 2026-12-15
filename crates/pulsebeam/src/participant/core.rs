@@ -1,6 +1,6 @@
 use crate::control::native::handoff::{EndpointHandoff, Fact};
 #[cfg(test)]
-mod fabric_shadow_tests;
+mod fabric_tests;
 mod native_data;
 mod native_receiver;
 mod native_rtp;
@@ -224,7 +224,7 @@ impl BoundFabricIngress {
         now: Instant,
         rtp: pulsebeam_rtc::AuthenticatedRtp<'_>,
         events: &mut impl ParticipantSink,
-    ) -> Result<(), crate::route::fabric::local::Rejection> {
+    ) -> Result<(), crate::fabric::Rejection> {
         if !rtp.is_repair && !rtp.wire_payload().is_empty() {
             self.loss_measurement
                 .observe_primary(rtp.wire_header().sequence);
@@ -831,7 +831,7 @@ impl Connection {
     ) -> bool {
         let output = leg.output();
         if !self.fabric_io_authorized()
-            || self.media_egress.len() >= crate::route::fabric::local::MAX_BRANCHES
+            || self.media_egress.len() >= crate::fabric::MAX_BRANCHES
             || self.media_egress.contains_key(&output.mid)
             || self.transport.bind_fabric_sender(&mut leg).is_none()
         {
@@ -888,7 +888,7 @@ impl Connection {
         &mut self,
         mid: Mid,
         primary: u32,
-        emission: crate::route::fabric::local::Emission,
+        emission: crate::fabric::Emission,
         requires_dd: bool,
     ) -> bool {
         use crate::rtp::fabric_egress::{CaptureClock, EndpointHints, Mapping, OutputLeg, Vad};
@@ -1593,8 +1593,7 @@ impl Connection {
                         .is_some_and(|(_, publication)| publication == binding.publication)
             };
             if authorized
-                && let Err(crate::route::fabric::local::Rejection::Conflict) =
-                    binding.input(now, rtp, events)
+                && let Err(crate::fabric::Rejection::Conflict) = binding.input(now, rtp, events)
             {
                 fenced.insert(binding.publisher_source);
                 events.fence_fabric_source(binding.publisher_source);

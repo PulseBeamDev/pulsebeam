@@ -4512,10 +4512,7 @@ mod replacement_tests {
         crate::shard_update::PublisherAnchor,
         OriginFixture,
     ) {
-        use crate::{
-            entity::TrackKind,
-            route::fabric::{RtpSourceEncoding, local::Emission},
-        };
+        use crate::{entity::TrackKind, fabric::Emission, route::fabric::RtpSourceEncoding};
 
         let (mut actor, _receivers) = actor_with_receivers(1);
         let room = RoomId::new("stage").unwrap();

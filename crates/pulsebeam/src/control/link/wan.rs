@@ -551,7 +551,7 @@ impl Links {
         let publisher = source.publisher;
         if expires <= now
             || addresses.is_empty() != path.transit().is_some()
-            || addresses.len() > crate::route::fabric::local::MAX_BRANCHES
+            || addresses.len() > crate::fabric::MAX_BRANCHES
             || !self.is_wan_peer(canonical_ingress)
             || addresses.iter().enumerate().any(|(i, &address)| {
                 !self.allows_live_scope(

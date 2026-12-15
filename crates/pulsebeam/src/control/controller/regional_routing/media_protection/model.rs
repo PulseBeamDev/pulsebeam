@@ -13,7 +13,7 @@ use pulsebeam_link::{LinkControl, LinkTime};
 use super::*;
 use crate::{
     entity::{ConnectionId, ProjectId, ProjectRoomKey, RoomId, TrackKind},
-    route::fabric::local::Emission,
+    fabric::Emission,
     shard::worker::ShardFrame,
     shard_update::PublisherAnchor,
 };

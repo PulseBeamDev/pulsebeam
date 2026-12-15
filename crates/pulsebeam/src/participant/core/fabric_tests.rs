@@ -530,8 +530,7 @@ fn endpoint_pair_at(
         .unwrap();
     let connection_id = entity::ConnectionId::new();
     let config = ConnectionConfig {
-        scope: entity::ProjectRoomKey::fixture(entity::RoomId::new("fabric-shadow").unwrap())
-            .into(),
+        scope: entity::ProjectRoomKey::fixture(entity::RoomId::new("fabric-match").unwrap()).into(),
         participant_id,
         connection_id,
         profile: if native {
@@ -813,7 +812,7 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
     );
     let anchor = crate::shard_update::PublisherAnchor {
         publication: id,
-        emission: crate::route::fabric::local::Emission::opaque(data.facts).unwrap(),
+        emission: crate::fabric::Emission::opaque(data.facts).unwrap(),
         connection: track.meta().connection_id,
         incarnation: track.fabric_data_source().unwrap(),
     };
@@ -2271,7 +2270,7 @@ impl NativePublisherUdp {
         let (connection, native) = stock.into_native_media_endpoint();
         let remote = bind_fixture_udp(native.remote, cap).await;
         let config = ConnectionConfig {
-            scope: entity::ProjectRoomKey::fixture(entity::RoomId::new("fabric-shadow").unwrap())
+            scope: entity::ProjectRoomKey::fixture(entity::RoomId::new("fabric-match").unwrap())
                 .into(),
             participant_id: entity::ParticipantId::new("native-publisher").unwrap(),
             connection_id: entity::ConnectionId::new(),
@@ -2543,7 +2542,7 @@ impl NativeParticipantUdp {
             (config, Some(peer))
         };
         let receiver_config = ConnectionConfig {
-            scope: entity::ProjectRoomKey::fixture(entity::RoomId::new("fabric-shadow").unwrap())
+            scope: entity::ProjectRoomKey::fixture(entity::RoomId::new("fabric-match").unwrap())
                 .into(),
             participant_id: entity::ParticipantId::new("native-receiver").unwrap(),
             connection_id: entity::ConnectionId::new(),
@@ -2690,8 +2689,7 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
     let first_output_sequence = u16::from_be_bytes([a, b]);
     assert_eq!(endpoint.native.dd_id.is_some(), filtered);
     let dd = filtered.then_some(ExtensionKind::DependencyDescriptor);
-    let emission =
-        crate::route::fabric::local::Emission::new(Profile::H264, dd.as_slice()).unwrap();
+    let emission = crate::fabric::Emission::new(Profile::H264, dd.as_slice()).unwrap();
     let (control, actor, driver) = crate::fabric::Control::fixture(publication);
     let publisher = actor.publisher(emission, None, None).unwrap();
     endpoint.shard.set_fabric(control);

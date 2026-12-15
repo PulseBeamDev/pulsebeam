@@ -151,9 +151,9 @@ impl Endpoint {
 
 #[test]
 fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fragment() {
+    use crate::fabric::Emission;
     use crate::route::fabric::{
         RtpSourceEncoding,
-        local::Emission,
         subscriber::{Interests, Target},
     };
     use pulsebeam_core::fabric::{Extension, ExtensionKind};
@@ -361,7 +361,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     let connection = entity::ConnectionId::new();
     let publisher = actor
         .create_publisher(
-            crate::route::fabric::local::Emission::OPAQUE,
+            crate::fabric::Emission::OPAQUE,
             None,
             None,
             incoming.packet_budget(),

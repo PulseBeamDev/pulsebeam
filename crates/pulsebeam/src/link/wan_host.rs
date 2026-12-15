@@ -8,6 +8,7 @@ use std::{
     num::{NonZeroU16, NonZeroU32, NonZeroUsize},
 };
 
+use pulsebeam_core::fabric::OwnedPacket;
 use pulsebeam_core::{
     fabric::wan::Window,
     rtp_nack::{NackSchedule, Timing},
@@ -25,11 +26,8 @@ use super::fabric_codec::FabricWanCodec;
 #[cfg(test)]
 use crate::shard::worker::ShardFrame;
 use crate::{
-    fabric::InputDomain,
-    route::fabric::{
-        LiveInput, LiveNetworkChild,
-        local::{MAX_BRANCHES, OwnedPacket},
-    },
+    fabric::{InputDomain, MAX_BRANCHES},
+    route::fabric::{LiveInput, LiveNetworkChild},
 };
 
 mod egress;
@@ -199,7 +197,7 @@ impl ReceiveRepair {
 
     fn observe(&mut self, now: std::time::Instant, position: u64, expires: std::time::Instant) {
         let expires = now
-            .checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
+            .checked_add(crate::fabric::MAX_REPAIR_LIFETIME)
             .map_or(expires, |limit| expires.min(limit));
         self.schedule.observe(
             self.bounds.map(|(_, high)| high),

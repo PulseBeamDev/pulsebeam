@@ -291,11 +291,11 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
         source: crate::shard::router::FabricSourceHandle,
         now: pulsebeam_runtime::time::Instant,
         input: crate::rtp::fabric_ingress::MediaIngress<'_>,
-    ) -> Result<(), crate::route::fabric::local::Rejection> {
+    ) -> Result<(), crate::fabric::Rejection> {
         let runtime = self
             .runtime
             .as_mut()
-            .ok_or(crate::route::fabric::local::Rejection::Binding)?;
+            .ok_or(crate::fabric::Rejection::Binding)?;
         let reference = self.media_clock.as_mut().and_then(|clock| clock.now(now));
         runtime.publish_media(source, self.key, now, &input, reference.as_ref())
     }

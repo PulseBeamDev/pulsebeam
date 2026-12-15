@@ -1110,9 +1110,7 @@ impl Egress {
 
 impl WanHost {
     pub(super) fn dispatch_feedback(&mut self, now: Instant, requests: Vec<wan::Feedback<Window>>) {
-        let Some(repair_limit) =
-            now.checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
-        else {
+        let Some(repair_limit) = now.checked_add(crate::fabric::MAX_REPAIR_LIFETIME) else {
             return;
         };
         for request in requests {

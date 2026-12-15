@@ -745,8 +745,7 @@ mod fabric_video_monitor_tests {
     #[test]
     fn wan_ladder_refresh_is_shared_and_lease_bounded() {
         use crate::{
-            route::fabric::local::Emission, rtp::monitor::MeasuredTargetLadder,
-            shard_update::PublisherAnchor,
+            fabric::Emission, rtp::monitor::MeasuredTargetLadder, shard_update::PublisherAnchor,
         };
         use pulsebeam_core::fabric::{ExtensionKind, Profile};
         let (_, mut track) = test_utils::make_video_track(

@@ -216,12 +216,11 @@ fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
             quality: pulsebeam_clock::domain::Quality::Degraded,
         };
         for rate in [48_000, 90_000] {
-            let emission =
-                crate::route::fabric::local::Emission::opaque(pulsebeam_proto::state::DataTrack {
-                    clock_rate: rate,
-                    ..facts
-                })
-                .unwrap();
+            let emission = crate::fabric::Emission::opaque(pulsebeam_proto::state::DataTrack {
+                clock_rate: rate,
+                ..facts
+            })
+            .unwrap();
             let timing = crate::route::fabric::WindowTiming::new(3, emission, capture).unwrap();
             assert_eq!(
                 timing.capture_for(3, &image),

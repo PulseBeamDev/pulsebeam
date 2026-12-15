@@ -22,7 +22,7 @@ use std::sync::{
 use arc_swap::ArcSwapOption;
 use pulsebeam_core::{
     dd::evidence::{FrameProof, Qualified},
-    fabric::Profile,
+    fabric::{OwnedPacket, Profile},
 };
 use pulsebeam_queue::{Receiver, Sender, TrySendError};
 use pulsebeam_runtime::{
@@ -35,13 +35,14 @@ use crate::{
     entity::{ConnectionId, PublicationKey},
     link::wan_host::WanTx,
     route::fabric::{
-        local::{Emission, MAX_AGE, MAX_BRANCHES, OwnedPacket},
         relay::SendProjection,
         subscriber::Subscriber as Grant,
         target_demand::{Demand, Projection, VersionedUpdate, Viewer},
     },
 };
 
+mod emission;
+pub(crate) use emission::Emission;
 mod history;
 mod repair;
 #[cfg(test)]
@@ -54,9 +55,19 @@ pub(crate) use repair::{
     Request as RepairRequest, Target as RepairTarget, Waiters as RepairWaiters,
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Rejection {
+    Binding,
+    Stale,
+    Conflict,
+}
+
 // Queue, prefetch and reordering share slots. Reserve one for fanout and
 // keep the final ingress slot available to the packet that fills a hole.
 const PUBLICATION_RING: NonZeroUsize = ring_for(32, 1);
+pub(crate) const MAX_BRANCHES: usize = 64;
+pub(crate) const MAX_AGE: std::time::Duration = std::time::Duration::from_millis(120);
+pub(crate) const MAX_REPAIR_LIFETIME: std::time::Duration = std::time::Duration::from_secs(2);
 pub(crate) const REORDER_WAIT: std::time::Duration = std::time::Duration::from_millis(40);
 const REORDER_PACKETS: usize = PUBLICATION_RING.get() - 1;
 const LIFECYCLE_RING: NonZeroUsize = ring_for(128, 1);
@@ -351,7 +362,7 @@ impl Source {
             return false;
         };
         self.authorized()
-            && crate::route::fabric::network_repair::supports_media_refresh(self.profile())
+            && self.emission().peer_refresh
             && signal.request(RefreshDemand::Peer(request))
     }
 
@@ -507,7 +518,8 @@ impl PublicationActor {
                 .portable_bytes
                 .map_or(pulsebeam_core::fabric::MAX_GCM_RTP_BYTES, usize::from),
             None,
-            crate::route::fabric::network_repair::supports_media_refresh(emission.profile())
+            emission
+                .peer_refresh
                 .then(|| RefreshSignal::Link(Default::default())),
         )
     }
@@ -878,7 +890,7 @@ impl Packet {
 
     // A missing primary can outlive the queue residence of the packet exposing it.
     pub(crate) fn repair_deadline(&self) -> Option<Instant> {
-        self.deadline(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
+        self.deadline(MAX_REPAIR_LIFETIME)
     }
 
     pub(crate) fn live_deadline(&self) -> Option<Instant> {

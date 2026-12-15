@@ -1,7 +1,7 @@
 use crate::fabric::FabricRefresh;
+use crate::fabric::{Emission, MAX_BRANCHES, Rejection};
 use crate::id::ShardId;
 use crate::keys::ParticipantHandle;
-use crate::route::fabric::local::{Emission, MAX_BRANCHES, Rejection};
 use crate::route::fabric::{LiveNetworkChild, subscriber::Subscriber};
 use crate::route::{NodeRouteAddress, RouteRuntime};
 use indexmap::IndexMap;
@@ -57,7 +57,7 @@ struct FabricSource {
 }
 
 struct EndpointMedia {
-    waiters: crate::fabric::RepairWaiters<{ crate::route::fabric::local::MAX_BRANCHES }>,
+    waiters: crate::fabric::RepairWaiters<{ crate::fabric::MAX_BRANCHES }>,
     identity: pulsebeam_core::fabric::media_source::MediaIdentity<crate::fabric::SharedPacket>,
     clock: Option<crate::rtp::publisher_clock::PublisherClock>,
     latest: Option<(u64, Instant)>,
@@ -668,13 +668,11 @@ impl ShardRuntime {
         let source = self.fabric_sources.get(&source)?;
         let media = source.media.as_ref()?;
         let (position, arrival) = media.latest?;
-        if now.checked_duration_since(arrival)? >= crate::route::fabric::local::MAX_AGE {
+        if now.checked_duration_since(arrival)? >= crate::fabric::MAX_AGE {
             return None;
         }
         let timing = media.timing.and_then(|(at, timing)| {
-            (now.checked_duration_since(at)?
-                < crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
-                .then_some(timing)
+            (now.checked_duration_since(at)? < crate::fabric::MAX_REPAIR_LIFETIME).then_some(timing)
         });
         Some(crate::shard_update::PublisherPosition {
             sequence: position,

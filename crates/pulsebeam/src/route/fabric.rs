@@ -2,8 +2,6 @@ use std::num::NonZeroU64;
 
 use crate::{entity::PublicationKey, route::NodeRouteAddress};
 
-pub mod local;
-pub(crate) mod network_repair;
 pub(crate) mod relay;
 pub(crate) mod subscriber;
 pub(crate) mod target_demand;
@@ -28,7 +26,7 @@ pub(crate) struct LiveInput {
     pub publication: PublicationKey,
     pub incarnation: NonZeroU64,
     pub sequence_anchor: u64,
-    pub emission: local::Emission,
+    pub emission: crate::fabric::Emission,
     pub window: pulsebeam_core::fabric::wan::Window,
 }
 
@@ -47,16 +45,10 @@ pub(crate) struct WindowTiming {
     capture: pulsebeam_clock::deadline::Timing,
 }
 
-impl local::Emission {
-    pub(crate) fn capture_rate(self) -> Option<pulsebeam_clock::time::ClockRate> {
-        pulsebeam_clock::time::ClockRate::new(self.clock_rate)
-    }
-}
-
 impl WindowTiming {
     pub(crate) fn new(
         position: u64,
-        emission: local::Emission,
+        emission: crate::fabric::Emission,
         capture: pulsebeam_clock::deadline::Timing,
     ) -> Option<Self> {
         let timestamp = emission.capture_rate()?.timestamp(capture.instant).ok()?.0;
@@ -70,7 +62,7 @@ impl WindowTiming {
     pub(crate) fn capture_for(
         self,
         position: u64,
-        packet: &local::OwnedPacket,
+        packet: &pulsebeam_core::fabric::OwnedPacket,
     ) -> Option<pulsebeam_clock::deadline::Timing> {
         (self.position == position && self.timestamp == packet.header().timestamp)
             .then_some(self.capture)

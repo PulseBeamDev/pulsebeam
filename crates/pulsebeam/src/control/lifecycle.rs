@@ -17,11 +17,12 @@ use crate::{
         },
     },
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey},
+    fabric::Emission,
     id::ShardId,
     participant::ParticipantEffect,
     route::{
         NodeRouteAddress,
-        fabric::{RtpSourceEncoding, local::Emission, subscriber::Target},
+        fabric::{RtpSourceEncoding, subscriber::Target},
     },
     shard_update::{
         FabricInterests, ShardUpdateOp, TrackDescriptor, TrackPlan, TrackPlanUpdate, TrackRuntime,

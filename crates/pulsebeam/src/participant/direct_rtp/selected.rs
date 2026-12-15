@@ -494,8 +494,9 @@ fn evidence(
 async fn one_publication_projects_independent_targets_across_wrap() {
     use crate::{
         entity::ConnectionId,
+        fabric::Emission,
         fabric::{self, Packet},
-        route::fabric::{local::Emission, subscriber::Subscriber},
+        route::fabric::subscriber::Subscriber,
     };
     use pulsebeam_core::{
         dd::{
@@ -634,8 +635,9 @@ async fn one_publication_projects_independent_targets_across_wrap() {
 fn wan_vp9_entry_waits_for_the_selected_picture_end() {
     use crate::{
         entity::ConnectionId,
+        fabric::Emission,
         fabric::{self, Packet, Parent},
-        route::fabric::{local::Emission, subscriber::Subscriber},
+        route::fabric::subscriber::Subscriber,
     };
     use pulsebeam_core::{
         dd::{
@@ -737,7 +739,7 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
                     },
                     window,
                     path: crate::link::wan_host::ReceiveGate::fixture(tx.cutoff().unwrap()),
-                    expires: now + crate::route::fabric::local::MAX_AGE,
+                    expires: now + crate::fabric::MAX_AGE,
                     capture: None,
                 },
             )

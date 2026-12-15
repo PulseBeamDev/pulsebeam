@@ -71,7 +71,7 @@ impl PublicationFact {
             return None;
         };
         Some(crate::shard_update::PublisherAnchor {
-            emission: crate::route::fabric::local::Emission::opaque(data)?,
+            emission: crate::fabric::Emission::opaque(data)?,
             publication: PublicationKey::Data(self.descriptor.publication_id.parse().ok()?),
             connection,
             incarnation: self.fabric_data_source?,

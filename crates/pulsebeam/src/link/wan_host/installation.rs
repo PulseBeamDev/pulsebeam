@@ -93,9 +93,7 @@ pub(crate) struct Upstream {
 impl Upstream {
     pub(super) fn refresh(&self, expires: Instant, downstream: RefreshDemand) -> bool {
         self.cutoff.is_live()
-            && crate::route::fabric::network_repair::supports_media_refresh(
-                self.input.window.profile(),
-            )
+            && self.input.emission.peer_refresh
             && self
                 .sender
                 .try_send(Command::Pli(Box::new(Pli {
@@ -240,9 +238,7 @@ impl RefreshPort {
         let Some(target) = target.as_ref() else {
             return false;
         };
-        let Some(expires) =
-            Instant::now().checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
-        else {
+        let Some(expires) = Instant::now().checked_add(crate::fabric::MAX_REPAIR_LIFETIME) else {
             return false;
         };
         viewer.is_live() && target.refresh(expires, RefreshDemand::Viewer(viewer.clone()))

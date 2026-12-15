@@ -17,7 +17,7 @@ use crate::{
     entity::{
         ConnectionId, EndpointKey, ProjectId, ProjectRoomKey, PublicationId, PublicationKey, RoomId,
     },
-    route::fabric::local::Emission,
+    fabric::Emission,
     rtp::monitor::MeasuredTargetLadder,
     shard_update::PublisherAnchor,
 };

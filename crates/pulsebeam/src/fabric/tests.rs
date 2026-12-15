@@ -68,6 +68,28 @@ fn packet(position: u32, raw: Option<&[u8]>) -> SharedPacket {
 }
 
 #[test]
+fn imported_refresh_follows_the_granted_source_not_its_packet_profile() {
+    let publication = ConnectionId::new().fixture_publication(TrackKind::Data, "source");
+    for refreshable in [false, true] {
+        let emission = Emission::opaque(pulsebeam_proto::state::DataTrack {
+            clock_rate: 90_000,
+            refreshable,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(emission.wire_profile(), Emission::OPAQUE.wire_profile());
+        let mut control = Control::new();
+        let _driver = control.capture_publication_actor();
+        let import = Import::new(&control, publication, emission, NonZeroU64::MIN, None).unwrap();
+        assert_eq!(import.refresh().is_some(), refreshable);
+        assert_eq!(
+            import.independent(None).unwrap().refresh().is_some(),
+            refreshable
+        );
+    }
+}
+
+#[test]
 fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
     let (control, actor, driver) = Control::fixture(publication());
     let mut service = ManagedService::without_socket(driver);

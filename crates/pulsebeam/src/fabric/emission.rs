@@ -1,12 +1,7 @@
 //! Immutable packet capabilities shared by local and imported publications.
 
+use pulsebeam_core::fabric::OwnedPacket;
 use pulsebeam_core::fabric::{ExtensionKind, MAJOR, Profile, REGISTRY_REVISION};
-use pulsebeam_runtime::time::Duration;
-
-pub use pulsebeam_core::fabric::OwnedPacket;
-
-pub(crate) const MAX_BRANCHES: usize = 64;
-pub(crate) const MAX_AGE: Duration = Duration::from_millis(120);
 
 /// Fixed at source installation. `extensions` describes the full possible
 /// emission set even when a particular packet carries none of those hints.
@@ -16,6 +11,7 @@ pub struct Emission {
     mask: u16,
     minimum_revision: u8,
     selectable: bool,
+    pub(crate) peer_refresh: bool,
     pub(crate) clock_rate: u32,
     pub(crate) service: pulsebeam_core::fabric::PacketService,
     pub(crate) require_capture_time: bool,
@@ -33,6 +29,7 @@ impl Emission {
         mask: 0,
         minimum_revision: 0,
         selectable: false,
+        peer_refresh: false,
     };
 
     pub fn new(profile: Profile, extensions: &[ExtensionKind]) -> Option<Self> {
@@ -50,6 +47,7 @@ impl Emission {
             mask,
             minimum_revision,
             clock_rate: profile.clock_rate(),
+            peer_refresh: matches!(profile, Profile::H264 | Profile::Vp9),
             service: profile.default_service(),
             require_capture_time: false,
             portable_bytes: None,
@@ -74,6 +72,7 @@ impl Emission {
         }
         let mut emission = Self::new(Profile::Opaque, &extensions)?;
         emission.selectable = facts.require_descriptor;
+        emission.peer_refresh = facts.refreshable;
         emission.clock_rate = facts.clock_rate;
         emission.require_capture_time = facts.require_capture_time;
         if let Some(bytes) = facts.portable_bytes {
@@ -83,6 +82,10 @@ impl Emission {
             emission.service = pulsebeam_core::fabric::PacketService::LowDelay;
         }
         Some(emission)
+    }
+
+    pub(crate) fn capture_rate(self) -> Option<pulsebeam_clock::time::ClockRate> {
+        pulsebeam_clock::time::ClockRate::new(self.clock_rate)
     }
 
     pub(crate) const fn profile(self) -> Profile {
@@ -168,13 +171,6 @@ impl Emission {
 
 fn bit(kind: ExtensionKind) -> u16 {
     1 << kind as u8
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Rejection {
-    Binding,
-    Stale,
-    Conflict,
 }
 
 #[cfg(test)]

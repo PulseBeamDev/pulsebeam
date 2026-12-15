@@ -1,10 +1,10 @@
-use crate::fabric::{Packet, SharedPacket, spatial_filtered_marker};
+use crate::fabric::{MAX_AGE, Packet, SharedPacket, spatial_filtered_marker};
 use pulsebeam_core::dd::evidence::{FrameStatus, Frames, Qualified};
 use pulsebeam_core::{
     dd::DependencyDescriptorWriter,
     fabric::{FabricPacket, Header},
 };
-use pulsebeam_runtime::time::Instant;
+use pulsebeam_runtime::time::{Duration, Instant};
 
 use super::*;
 

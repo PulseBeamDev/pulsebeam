@@ -83,7 +83,7 @@ pub struct RtpIngress {
     identity: Option<MediaIdentity<crate::fabric::SharedPacket>>,
     requires_descriptor: bool,
     refreshable: bool,
-    emission: crate::route::fabric::local::Emission,
+    emission: crate::fabric::Emission,
 }
 
 impl RtpIngress {
@@ -127,7 +127,7 @@ impl RtpIngress {
         {
             return None;
         }
-        let emission = crate::route::fabric::local::Emission::opaque(facts)?;
+        let emission = crate::fabric::Emission::opaque(facts)?;
         let permitted: ArrayVec<_, 2> = [
             ExtensionKind::DependencyDescriptor,
             ExtensionKind::AbsoluteCaptureTime,
@@ -305,8 +305,8 @@ impl RtpIngress {
                 .map_err(|_| BindError::Extensions)?;
         }
         let extensions: ArrayVec<_, 8> = selected.iter().map(|(_, kind)| *kind).collect();
-        let emission = crate::route::fabric::local::Emission::new(profile, &extensions)
-            .ok_or(BindError::Extensions)?;
+        let emission =
+            crate::fabric::Emission::new(profile, &extensions).ok_or(BindError::Extensions)?;
         let identity = MediaIdentity::new(profile, anchors, limits).ok_or(BindError::Limits)?;
         Ok(Self {
             refreshable: binding.codec.feedback.pli,
@@ -319,7 +319,7 @@ impl RtpIngress {
         })
     }
 
-    pub(crate) fn emission(&self) -> crate::route::fabric::local::Emission {
+    pub(crate) fn emission(&self) -> crate::fabric::Emission {
         self.emission
     }
 
@@ -459,7 +459,7 @@ impl RtpIngress {
     }
 }
 
-impl crate::route::fabric::local::Emission {
+impl crate::fabric::Emission {
     pub(crate) fn check_packet(
         self,
         required_dd: bool,

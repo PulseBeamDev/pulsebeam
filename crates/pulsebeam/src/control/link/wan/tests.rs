@@ -9,7 +9,7 @@ use pulsebeam_link::{
     wan::{self, LocalIdentity},
 };
 
-use crate::route::fabric::local::Emission;
+use crate::fabric::Emission;
 use crate::{
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
     route::RouteId,

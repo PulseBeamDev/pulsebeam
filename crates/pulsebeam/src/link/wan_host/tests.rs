@@ -7,8 +7,9 @@ use pulsebeam_runtime::{sync::oneshot, time::Duration};
 use super::*;
 use crate::{
     entity::{ConnectionId, TrackKind},
+    fabric::Emission,
     id::ShardId,
-    route::{NodeRouteAddress, RouteId, fabric::local::Emission},
+    route::{NodeRouteAddress, RouteId},
 };
 
 impl Commands {
