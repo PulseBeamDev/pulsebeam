@@ -54,7 +54,6 @@ pub(crate) struct SourceAddress {
 
 #[derive(Clone)]
 pub(crate) enum Selection {
-    Native,
     Whip(MediaTracks<TrackId>),
     Whep(MediaTracks<SourceAddress>),
 }
@@ -62,7 +61,6 @@ pub(crate) enum Selection {
 impl std::fmt::Debug for Selection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Native => "Native",
             Self::Whip(_) => "Whip([redacted])",
             Self::Whep(_) => "Whep([redacted])",
         })

@@ -2295,18 +2295,13 @@ mod rtc_clock_tests {
                     rtc.into(),
                     resources,
                     &crate::control::controller::ParticipantState {
-                        room_id: Some(room_id),
-                        participant_id,
                         connection_id,
                         authorization: crate::control::controller::AuthorizationLease::fixture(
                             entity::ProjectRoomKey::fixture(room_id).into(),
                             participant_id,
                         ),
-                        selection: crate::control::sdp::Selection::Native,
-                        profile,
-                        rtp_capabilities: None,
                     },
-                    entity::ProjectRoomKey::fixture(room_id).into(),
+                    profile,
                 );
                 assert_eq!(config.rtc.sdp.as_ref().unwrap().offered_media, offered);
                 assert_eq!(

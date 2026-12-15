@@ -52,7 +52,7 @@ pub(super) async fn create(
     let body = to_bytes(request.into_body(), MAX_NATIVE_BODY_BYTES)
         .await
         .map_err(|_| ApiError::PayloadTooLarge)?;
-    let (message, connection, successor_receipt) = match kind {
+    let (message, successor_receipt) = match kind {
         RtcBootstrapKind::WebRtc => {
             let request = parse_native_request(&body)?;
             let room = request
@@ -64,9 +64,8 @@ pub(super) async fn create(
             let authorization = principal
                 .authorize_presence(room)
                 .map_err(|_| controller::ControllerError::AuthorizationRejected)?;
-            let (message, _) = native_message(&authorization, request.offer, SystemTime::now())?;
-            let connection = message.state.connection_id;
-            (message.into(), connection, request.successor_receipt)
+            let message = native_message(&authorization, request.offer, SystemTime::now())?;
+            (message, request.successor_receipt)
         }
         RtcBootstrapKind::Lite => {
             let mut request: pulsebeam_proto::native_lite::Create = serde_json::from_slice(&body)
@@ -81,17 +80,18 @@ pub(super) async fn create(
             let authorization = principal
                 .authorize_presence(Some(room))
                 .map_err(|_| controller::ControllerError::AuthorizationRejected)?;
-            let state = native_participant_state(&authorization, SystemTime::now(), None)?;
-            let connection = state.connection_id;
+            let state = native_participant_state(&authorization, SystemTime::now())?;
             let successor_receipt = request.successor_receipt.take();
             (
-                controller::OwnedRtcCreate::Lite(state, Box::new(request)),
-                connection,
+                controller::OwnedRtcCreate {
+                    state,
+                    bootstrap: controller::OwnedBootstrap::Lite(Box::new(request)),
+                },
                 successor_receipt,
             )
         }
     };
-    let path = format!("/native/{connection}");
+    let path = format!("/native/{}", message.state.connection_id);
     let location = format!("{}{path}", state.api_config.base_path);
     let location = HeaderValue::from_str(&location).map_err(|_| ApiError::BadUrl)?;
     let (reply, received) = pulsebeam_runtime::sync::oneshot::channel();

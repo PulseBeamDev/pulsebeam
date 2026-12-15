@@ -537,30 +537,21 @@ fn native_message(
     authorization: &VerifiedAuthorization,
     offer: String,
     wall_now: SystemTime,
-) -> Result<
-    (
-        controller::CreateParticipant,
-        pulsebeam_proto::state::RtpCapabilities,
-    ),
-    ApiError,
-> {
+) -> Result<controller::OwnedRtcCreate, ApiError> {
     if offer.len() > MAX_NATIVE_SDP_BYTES {
         return Err(ApiError::PayloadTooLarge);
     }
     let offer = super::negotiator::Negotiator::parse_native_web_offer(offer)
         .map_err(controller::ControllerError::from)?;
-    let rtp_capabilities = crate::control::rtp::bootstrap_capabilities(&offer);
-    let state = native_participant_state(authorization, wall_now, Some(rtp_capabilities.clone()))?;
-    Ok((
-        controller::CreateParticipant { state, offer },
-        rtp_capabilities,
-    ))
+    Ok(controller::OwnedRtcCreate {
+        state: native_participant_state(authorization, wall_now)?,
+        bootstrap: controller::OwnedBootstrap::Web(offer),
+    })
 }
 
 fn native_participant_state(
     authorization: &VerifiedAuthorization,
     wall_now: SystemTime,
-    rtp_capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
 ) -> Result<ParticipantState, ApiError> {
     let lease = controller::AuthorizationLease::from_verified(
         authorization.clone(),
@@ -569,13 +560,8 @@ fn native_participant_state(
     )?;
     lease.native_expiry()?;
     Ok(ParticipantState {
-        selection: super::sdp::Selection::Native,
-        room_id: authorization.room_id,
-        participant_id: authorization.participant_id,
         connection_id: ConnectionId::new(),
         authorization: lease,
-        profile: SignalingProtocol::State,
-        rtp_capabilities,
     })
 }
 
@@ -792,14 +778,10 @@ async fn create_sdp_profile(
             (
                 Box::new(controller::CreateParticipant {
                     state: ParticipantState {
-                        room_id: room,
-                        selection,
-                        participant_id: authorization.participant_id,
                         connection_id,
                         authorization: lease,
-                        profile,
-                        rtp_capabilities: None,
                     },
+                    selection,
                     offer,
                 }),
                 reply_tx,
@@ -1305,117 +1287,6 @@ mod tests {
         .token
     }
 
-    fn cache_creation(
-        response: creation::CreationResponse<'_>,
-        authorization: &VerifiedAuthorization,
-        profile: SignalingProtocol,
-        offer: &str,
-        credential: &str,
-    ) -> [controller::ownership::ResultBytes; 2] {
-        use controller::ownership::{Admission, Authority, PrincipalKey, RequestBinding};
-        use rand::SeedableRng;
-
-        let prepared = response.validate().unwrap();
-        let mut authority = Authority::default();
-        let authenticated =
-            pulsebeam_core::auth::authenticate_participant_token(&auth_registry(), credential, 0)
-                .unwrap();
-        let principal = PrincipalKey::from_principal(&authenticated, authorization.room_id);
-        assert_eq!(principal, PrincipalKey::from_verified(authorization));
-        let now = Instant::now();
-        let mut entropy = rand::rngs::StdRng::seed_from_u64(23);
-        let proof = authority
-            .issue(principal.clone(), now, &mut entropy)
-            .unwrap();
-        let binding = RequestBinding::for_request(
-            profile,
-            authorization.room_id.as_ref().unwrap(),
-            offer,
-            credential,
-        )
-        .unwrap();
-        let Admission::Start(ticket) = authority
-            .begin(
-                &principal,
-                proof,
-                std::num::NonZeroU64::new(1).unwrap(),
-                binding,
-                now,
-            )
-            .unwrap()
-        else {
-            panic!("expected creation response reservation");
-        };
-        authority.commit(&ticket, prepared.encode(), now).unwrap();
-        [
-            authority.result(&ticket, now).unwrap(),
-            authority.result(&ticket, now).unwrap(),
-        ]
-    }
-
-    async fn assert_creation_replay(
-        image: controller::ownership::ResultBytes,
-        location: &str,
-        content_type: &str,
-        expected: &[u8],
-    ) {
-        let budget = creation::DeliveryBudget::new();
-        let mut held: Vec<_> = (0..creation::MAX_DELIVERIES)
-            .map(|_| creation::Delivery::new(image.clone(), budget.reserve().unwrap()))
-            .collect();
-        assert!(budget.reserve().is_none());
-        let mut cached = Some(creation::into_response(held.pop().unwrap()).unwrap());
-        let service = tower::service_fn(move |_: Request| {
-            let response = cached.take().unwrap();
-            async move { Ok::<_, std::convert::Infallible>(response) }
-        });
-        let response =
-            tower::Layer::layer(&tower_http::compression::CompressionLayer::new(), service)
-                .oneshot(
-                    Request::builder()
-                        .header(hyper::header::ACCEPT_ENCODING, "zstd")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
-        assert_eq!(response.headers()[LOCATION], location);
-        assert_eq!(response.headers()[CONTENT_TYPE], content_type);
-        assert_eq!(
-            response.headers()[hyper::header::CONTENT_ENCODING],
-            "identity"
-        );
-        let (parts, body) = response.into_parts();
-        let payload = to_bytes(Body::new(body), MAX_SIGNALING_BODY_BYTES)
-            .await
-            .unwrap();
-        assert_eq!(payload.as_ref(), expected);
-        assert!(budget.reserve().is_none());
-        drop(parts);
-        let alias = payload.clone();
-        drop(payload);
-        assert!(
-            budget.reserve().is_none(),
-            "the final body alias retains its slot"
-        );
-        drop(alias);
-        assert!(budget.reserve().is_some());
-
-        let response =
-            creation::into_response(creation::Delivery::new(image, budget.reserve().unwrap()))
-                .unwrap();
-        let location = response.headers()[LOCATION].clone();
-        drop(response);
-        assert!(
-            budget.reserve().is_none(),
-            "a retained header also owns the slot"
-        );
-        drop(location);
-        assert!(budget.reserve().is_some());
-        drop(held);
-    }
-
     fn native_post(token: &str, body: Vec<u8>) -> Request {
         Request::builder()
             .method("POST")
@@ -1477,11 +1348,13 @@ mod tests {
         )
         .unwrap();
         let offer = valid_offer();
-        let (message, capabilities) =
-            native_message(&authorization, offer.clone(), SystemTime::now()).unwrap();
+        let message = native_message(&authorization, offer.clone(), SystemTime::now()).unwrap();
         assert_eq!(message.state.authorization.expiry(), authorization.expiry);
-        assert_eq!(message.state.rtp_capabilities, Some(capabilities.clone()));
-        assert_eq!(message.offer.as_str(), offer);
+        let controller::OwnedBootstrap::Web(validated) = message.bootstrap else {
+            panic!("expected WebRTC");
+        };
+        assert_eq!(validated.as_str(), offer);
+        let capabilities = crate::control::rtp::bootstrap_capabilities(&validated);
         let response_body = serde_json::to_value(NativeResponse::new(
             &authorization,
             message.state.connection_id,
@@ -1509,12 +1382,6 @@ mod tests {
             .validate(),
             Err(creation::Error::TooLarge)
         ));
-        assert!(
-            creation::CreationResponse::sdp(&long_location, &escaped)
-                .validate()
-                .is_ok()
-        );
-
         let mut invalid = token;
         invalid.push('x');
         let response = app.oneshot(native_post(&invalid, body)).await.unwrap();
@@ -1927,54 +1794,28 @@ mod tests {
             .token;
             let offer = directional_offer(direction);
             let answer = offer.clone();
-            let captured_token = token.clone();
             let responder = pulsebeam_runtime::task::spawn(async move {
                 let controller::ControllerCommand::CreateParticipant(message, reply) =
                     commands.recv().await.unwrap()
                 else {
                     panic!("expected create command")
                 };
-                assert_eq!(message.state.profile, profile);
-                if profile == SignalingProtocol::Whep {
-                    assert!(message.state.room_id.is_none());
-                } else {
-                    assert_eq!(message.state.room_id.unwrap().as_str(), ROOM);
+                match message.selection {
+                    super::super::sdp::Selection::Whip(_) => {
+                        assert_eq!(profile, SignalingProtocol::Whip);
+                        assert_eq!(message.state.scope().room.unwrap().as_str(), ROOM);
+                    }
+                    super::super::sdp::Selection::Whep(_) => {
+                        assert_eq!(profile, SignalingProtocol::Whep);
+                        assert!(message.state.scope().room.is_none());
+                    }
                 }
-                assert_eq!(message.state.participant_id.as_str(), PARTICIPANT);
-                let authorization = authenticate_bearer(
-                    &authorization_headers(&captured_token),
-                    &auth_registry(),
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs(),
-                )
-                .unwrap()
-                .authorize_presence(message.state.room_id)
-                .unwrap();
-                let location = HeaderValue::from_str(&format!(
-                    "https://media.example/api/v1/{resource}/{}",
-                    message.state.connection_id
-                ))
-                .unwrap();
-                let oversized = "a".repeat(controller::ownership::MAX_RESULT_BYTES);
-                assert!(matches!(
-                    creation::CreationResponse::sdp(&location, &oversized).validate(),
-                    Err(creation::Error::TooLarge)
-                ));
-                let images = (profile == SignalingProtocol::Whip).then(|| {
-                    cache_creation(
-                        creation::CreationResponse::sdp(&location, &answer),
-                        &authorization,
-                        profile,
-                        message.offer.as_str(),
-                        &captured_token,
-                    )
-                });
+                assert_eq!(message.state.participant_id().as_str(), PARTICIPANT);
+                assert_eq!(message.offer.as_str(), answer);
                 reply.send(Ok(CreateParticipantReply { answer })).unwrap();
-                images
+                message.state.connection_id
             });
-            let mut request = sdp_post(&token, resource, offer.into_bytes());
+            let mut request = sdp_post(&token, resource, offer.as_bytes().to_vec());
             *request.uri_mut() = match profile {
                 SignalingProtocol::Whip => format!("/api/v1/whip?room={ROOM}&track=audio.mic"),
                 SignalingProtocol::Whep => {
@@ -2010,10 +1851,8 @@ mod tests {
             let body = to_bytes(response.into_body(), MAX_SIGNALING_BODY_BYTES)
                 .await
                 .unwrap();
-            assert!(body.starts_with(b"v=0"));
-            for image in responder.await.unwrap().into_iter().flatten() {
-                assert_creation_replay(image, &location, "application/sdp", &body).await;
-            }
+            assert_eq!(body.as_ref(), offer.as_bytes());
+            assert_eq!(responder.await.unwrap(), connection_id);
         }
     }
 

@@ -100,7 +100,6 @@ pub(crate) fn require_identity(headers: &HeaderMap) -> Result<(), PreflightError
 }
 
 const NATIVE_PREFIX: &[u8] = b"HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-encoding: identity\r\nlocation: ";
-const SDP_PREFIX: &[u8] = b"HTTP/1.1 201 Created\r\ncontent-type: application/sdp\r\ncontent-encoding: identity\r\nlocation: ";
 const SEPARATOR: &[u8] = b"\r\n\r\n";
 const DISCLOSURE_LINE: &[u8] = b"\r\npulsebeam-catalog-disclosure: ";
 
@@ -117,7 +116,6 @@ pub(crate) enum Error {
 enum CreationBody<'a> {
     Native(NativeResponse<'a>),
     Lite(&'a pulsebeam_proto::native_lite::Bootstrap),
-    Sdp(&'a str),
 }
 
 pub(crate) struct CreationResponse<'a> {
@@ -175,18 +173,8 @@ impl<'a> CreationResponse<'a> {
         }
     }
 
-    pub(crate) fn sdp(location: &'a HeaderValue, answer: &'a str) -> Self {
-        Self {
-            location,
-            disclosure: None,
-            body: CreationBody::Sdp(answer),
-        }
-    }
-
     pub(crate) fn validate(self) -> Result<PreparedCreation<'a>, Error> {
-        if self.location.is_empty()
-            || matches!(&self.body, CreationBody::Sdp(answer) if answer.is_empty())
-        {
+        if self.location.is_empty() {
             return Err(Error::Serialization);
         }
         let mut writer = LimitedWriter::new(io::sink(), MAX_RESULT_BYTES);
@@ -204,10 +192,7 @@ impl<'a> CreationResponse<'a> {
     }
 
     fn write_to(&self, writer: &mut impl Write) -> io::Result<()> {
-        writer.write_all(match &self.body {
-            CreationBody::Native(_) | CreationBody::Lite(_) => NATIVE_PREFIX,
-            CreationBody::Sdp(_) => SDP_PREFIX,
-        })?;
+        writer.write_all(NATIVE_PREFIX)?;
         writer.write_all(self.location.as_bytes())?;
         if let Some(disclosure) = self.disclosure.as_ref().and_then(disclosure_header) {
             writer.write_all(DISCLOSURE_LINE)?;
@@ -221,7 +206,6 @@ impl<'a> CreationResponse<'a> {
             CreationBody::Lite(response) => {
                 serde_json::to_writer(writer, response).map_err(io::Error::other)
             }
-            CreationBody::Sdp(answer) => writer.write_all(answer.as_bytes()),
         }
     }
 }
@@ -311,14 +295,10 @@ pub(crate) fn into_response(result: Delivery) -> Result<Response, Error> {
         return Err(Error::InvalidImage);
     }
     let encoded = result.into_bytes();
-    let (prefix, content_type) = if encoded.starts_with(NATIVE_PREFIX) {
-        (NATIVE_PREFIX, "application/json")
-    } else if encoded.starts_with(SDP_PREFIX) {
-        (SDP_PREFIX, "application/sdp")
-    } else {
+    if !encoded.starts_with(NATIVE_PREFIX) {
         return Err(Error::InvalidImage);
-    };
-    let location_start = prefix.len();
+    }
+    let location_start = NATIVE_PREFIX.len();
     let headers_end = encoded
         .get(location_start..)
         .ok_or(Error::InvalidImage)?
@@ -356,11 +336,9 @@ pub(crate) fn into_response(result: Delivery) -> Result<Response, Error> {
         header.set_sensitive(true);
         headers.insert(CATALOG_DISCLOSURE_HEADER, header);
     }
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    if prefix == NATIVE_PREFIX {
-        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        headers.insert(ETAG, super::grant_etag(1).map_err(|_| Error::InvalidImage)?);
-    }
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(ETAG, super::grant_etag(1).map_err(|_| Error::InvalidImage)?);
     // The cached byte owner must survive delivery, rather than a compressor copying it into uncharged storage.
     headers.insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
     Ok((
@@ -369,6 +347,68 @@ pub(crate) fn into_response(result: Delivery) -> Result<Response, Error> {
         Body::from(encoded.slice(body_start..)),
     )
         .into_response())
+}
+
+#[cfg(test)]
+pub(in crate::control) async fn check_delivery_lifetime(
+    image: crate::control::controller::ownership::ResultBytes,
+    location: &str,
+    expected: &[u8],
+) {
+    use axum::{body::to_bytes, http::Request};
+    use tower::ServiceExt;
+    let budget = DeliveryBudget::new();
+    let mut held: Vec<_> = (0..MAX_DELIVERIES)
+        .map(|_| Delivery::new(image.clone(), budget.reserve().unwrap()))
+        .collect();
+    assert!(budget.reserve().is_none());
+    let mut cached = Some(into_response(held.pop().unwrap()).unwrap());
+    let service = tower::service_fn(move |_: Request<Body>| {
+        let response = cached.take().unwrap();
+        async move { Ok::<_, std::convert::Infallible>(response) }
+    });
+    let response = tower::Layer::layer(&tower_http::compression::CompressionLayer::new(), service)
+        .oneshot(
+            Request::builder()
+                .header(hyper::header::ACCEPT_ENCODING, "zstd")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(response.headers()[LOCATION], location);
+    assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+    assert_eq!(response.headers()[hyper::header::CACHE_CONTROL], "no-store");
+    assert_eq!(response.headers()[hyper::header::ETAG], "\"auth-1\"");
+    assert_eq!(
+        response.headers()[hyper::header::CONTENT_ENCODING],
+        "identity"
+    );
+    let (parts, body) = response.into_parts();
+    let payload = to_bytes(Body::new(body), MAX_RESULT_BYTES).await.unwrap();
+    assert_eq!(payload.as_ref(), expected);
+    assert!(budget.reserve().is_none());
+    drop(parts);
+    let alias = payload.clone();
+    drop(payload);
+    assert!(
+        budget.reserve().is_none(),
+        "the final body alias retains its slot"
+    );
+    drop(alias);
+    assert!(budget.reserve().is_some());
+
+    let response = into_response(Delivery::new(image, budget.reserve().unwrap())).unwrap();
+    let location = response.headers()[LOCATION].clone();
+    drop(response);
+    assert!(
+        budget.reserve().is_none(),
+        "a retained header also owns the slot"
+    );
+    drop(location);
+    assert!(budget.reserve().is_some());
+    drop(held);
 }
 
 #[cfg(test)]

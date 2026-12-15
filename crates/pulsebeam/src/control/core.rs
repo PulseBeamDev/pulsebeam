@@ -54,16 +54,16 @@ impl ControllerCore {
         rtc: EndpointRtc,
         resources: NegotiatedResources,
         state: &ParticipantState,
-        scope: crate::entity::ConnectionScope,
+        profile: super::controller::SignalingProtocol,
     ) -> ConnectionConfig {
         ConnectionConfig {
-            scope,
-            participant_id: state.participant_id,
+            scope: state.scope(),
+            participant_id: state.participant_id(),
             connection_id: state.connection_id,
-            profile: state.profile,
+            profile,
             authorization_expiry: Some(state.authorization.expiry()),
             rtc,
-            resources: if state.profile == super::controller::SignalingProtocol::State {
+            resources: if profile == super::controller::SignalingProtocol::State {
                 // State SDP declares transport capacity; resource declarations admit media.
                 resources.without_bootstrap_media()
             } else {

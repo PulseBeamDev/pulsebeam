@@ -88,18 +88,14 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
         lease.permissions = permissions;
         assert!(!lease.allows_current_room());
         assert!(matches!(
-            actor.begin_create_participant(
-                ParticipantState {
-                    room_id: Some(room),
-                    participant_id: participant,
+            actor.begin_create_participant(CreateParticipant {
+                state: ParticipantState {
                     connection_id: connection_id(2),
                     authorization: lease.clone(),
-                    selection: crate::control::sdp::Selection::Native,
-                    profile: SignalingProtocol::State,
-                    rtp_capabilities: None,
                 },
-                Negotiator::parse_offer(publishing_offer()).unwrap()
-            ),
+                selection: crate::control::sdp::Selection::Whip(Default::default()),
+                offer: Negotiator::parse_offer(publishing_offer()).unwrap()
+            }),
             Err(ControllerError::AuthorizationRejected)
         ));
         let candidate_transport = actor.core.reserve_transport(SocketId::new(0));
@@ -125,7 +121,7 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
     }
 }
 
-pub(super) fn publishing_offer() -> String {
+fn publishing_offer() -> String {
     sdp_offer(str0m::media::Direction::SendOnly)
 }
 
@@ -167,20 +163,16 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
     let (_, names) =
         crate::control::sdp::whip_query(Some("room=sdp-scope&track=video.camera&track=audio.mic"))
             .unwrap();
-    let state = |lease| ParticipantState {
+    let message = |lease| CreateParticipant {
         selection: crate::control::sdp::Selection::Whip(names.clone()),
-        room_id: Some(room),
-        participant_id: participant,
-        connection_id: connection_id(1),
-        authorization: lease,
-        profile: SignalingProtocol::Whip,
-        rtp_capabilities: None,
+        state: ParticipantState {
+            connection_id: connection_id(1),
+            authorization: lease,
+        },
+        offer: Negotiator::parse_offer(publishing_offer()).unwrap(),
     };
     let rejected = actor
-        .begin_create_participant(
-            state(refreshed),
-            Negotiator::parse_offer(publishing_offer()).unwrap(),
-        )
+        .begin_create_participant(message(refreshed))
         .err()
         .expect("disallowed offer must not materialize");
     assert!(
@@ -226,12 +218,7 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
         )
         .unwrap(),
     };
-    let pending = actor
-        .begin_create_participant(
-            state(lease),
-            Negotiator::parse_offer(publishing_offer()).unwrap(),
-        )
-        .unwrap();
+    let pending = actor.begin_create_participant(message(lease)).unwrap();
     assert!(actor.core.reserved(pending.transport));
     let Some(SocketCommand::MaterializeParticipant { config, .. }) = pending.command.as_ref()
     else {
@@ -347,7 +334,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
         )
         .unwrap()
     };
-    let state = |selector: &str| {
+    let message = |selector: &str| {
         let authorization = VerifiedAuthorization {
             token_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
             grants: GrantSet::new(vec![
@@ -362,22 +349,20 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
                 wall.duration_since(UNIX_EPOCH).unwrap().as_secs() + 60,
             ),
         };
-        ParticipantState {
-            room_id: None,
-            participant_id: listener,
-            connection_id: listener_connection,
-            authorization: AuthorizationLease::from_verified(authorization, wall, now).unwrap(),
+        CreateParticipant {
+            state: ParticipantState {
+                connection_id: listener_connection,
+                authorization: AuthorizationLease::from_verified(authorization, wall, now).unwrap(),
+            },
             selection: Selection::Whep(sdp::whep_query(Some(selector)).unwrap()),
-            profile: SignalingProtocol::Whep,
-            rtp_capabilities: None,
+            offer: Negotiator::parse_offer(offer.clone()).unwrap(),
         }
     };
     let selection = "track=studio.audio-owner.audio.mic&track=stage.video-owner.video.camera";
     assert!(matches!(
-        actor.begin_create_participant(
-            state("track=studio.audio-owner.audio.mic&track=stage.video-owner.video.secret"),
-            Negotiator::parse_offer(offer.clone()).unwrap(),
-        ),
+        actor.begin_create_participant(message(
+            "track=studio.audio-owner.audio.mic&track=stage.video-owner.video.secret"
+        )),
         Err(ControllerError::AuthorizationRejected)
     ));
     assert!(
@@ -387,9 +372,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
             .get_connection(listener_connection)
             .is_none()
     );
-    let pending = actor
-        .begin_create_participant(state(selection), Negotiator::parse_offer(offer).unwrap())
-        .unwrap();
+    let pending = actor.begin_create_participant(message(selection)).unwrap();
     assert!(pending.scope.room.is_none());
     let Some(SocketCommand::MaterializeParticipant { config, .. }) = pending.command.as_ref()
     else {
