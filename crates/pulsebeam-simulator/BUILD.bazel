@@ -54,7 +54,7 @@ MEDIA_TEST_BINARIES = {"control": "test_binary"} | {variant: "test_binary_" + va
         "//crates/pulsebeam-testdata",
         "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation",
         "//server/rust:pulsebeam-server",
-        "//agents/pulsebeam-agent-core:pulsebeam-agent-core-sim",
+        "//agents/pulsebeam-agent-core",
         "//agents/pulsebeam-agent-lite:pulsebeam-agent-lite-sim",
         "//agents/pulsebeam-agent-lite:packet_client-sim",
         "//crates/pulsebeam:lite_fixture-sim",

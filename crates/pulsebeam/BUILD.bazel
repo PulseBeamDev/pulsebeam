@@ -867,7 +867,7 @@ rust_test(
     edition = crate_edition(),
     lint_config = ":lints",
     deps = [
-        "//agents/pulsebeam-agent-core:pulsebeam-agent-core" + suffix,
+        "//agents/pulsebeam-agent-core",
         "//agents/pulsebeam-agent-lite:pulsebeam-agent-lite" + suffix,
         "//agents/pulsebeam-agent-lite:packet_client" + suffix,
         "//crates/pulsebeam-proto:pulsebeam-proto-json",

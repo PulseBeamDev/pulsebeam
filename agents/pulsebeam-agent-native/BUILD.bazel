@@ -50,8 +50,8 @@ rust_library(
     rustc_flags = ["-Copt-level=2", "-Cdebug-assertions=yes", "-Coverflow-checks=yes"],
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
-    aliases = aliases() | {"//agents/pulsebeam-agent-core:pulsebeam-agent-core-sim": "agent_core"},
-    deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys", "//agents/pulsebeam-agent-core:pulsebeam-agent-core-sim"],
+    aliases = aliases() | {"//agents/pulsebeam-agent-core:pulsebeam-agent-core": "agent_core"},
+    deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys", "//agents/pulsebeam-agent-core:pulsebeam-agent-core"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 

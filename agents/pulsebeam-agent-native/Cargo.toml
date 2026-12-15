@@ -16,7 +16,7 @@ crate-type = ["cdylib", "rlib", "staticlib"]
 
 [features]
 bindgen = ["uniffi/cargo-metadata", "uniffi/cli"]
-sim = ["agent_core/sim"]
+sim = []
 [dependencies]
 agent_core = { package = "pulsebeam-agent-core", version = "0.1.0", path = "../pulsebeam-agent-core" }
 http = "1.4.1"

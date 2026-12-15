@@ -11,9 +11,6 @@ license = "Apache-2.0"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[features]
-sim = []
-
 [dependencies]
 getrandom = { version = "0.4.2", features = ["wasm_js"] }
 log = { version = "0.4", default-features = false }
