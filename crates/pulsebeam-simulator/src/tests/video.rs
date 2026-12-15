@@ -153,7 +153,6 @@ fn prove_whole_source_fabric_h264(shards: usize, churn: bool) {
     };
     assert!(counter(expected) >= 2, "{expected}: {}", counter(expected));
     assert_eq!(counter(other), 0);
-    assert_eq!(counter("fabric_rtp_enqueued"), 0);
     assert_eq!(counter("fabric_rtp_ingress_oversize"), 0);
     let submitted = pulsebeam::sim_metrics::fabric_udp_submission_peak();
     assert!(

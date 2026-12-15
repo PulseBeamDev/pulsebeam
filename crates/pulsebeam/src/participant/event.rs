@@ -1,14 +1,6 @@
 use crate::entity::PublicationKey;
 use crate::track::{Track, TrackMeta};
 
-#[cfg(test)]
-pub(crate) struct FabricPublication {
-    pub source: crate::shard::router::FabricSourceHandle,
-    pub arrival: pulsebeam_runtime::time::Instant,
-    pub sequence: u64,
-    pub packet: crate::route::fabric::local::OwnedPacket,
-}
-
 pub(crate) trait ParticipantSink {
     fn connected(
         &mut self,
@@ -30,7 +22,6 @@ pub(crate) trait ParticipantSink {
         enabled: bool,
     );
     fn unsubscribe_owned(&mut self, reference: u64, source_room: crate::entity::ProjectRoomKey);
-    fn request_fabric_refresh(&mut self, scope: pulsebeam_rtc::MediaScope);
     fn refresh_geometry(
         &mut self,
         source: crate::shard::router::FabricSourceHandle,
@@ -38,9 +29,6 @@ pub(crate) trait ParticipantSink {
         send: impl FnOnce(u32) -> bool,
     );
     fn exit(&mut self);
-
-    #[cfg(test)]
-    fn publish_fabric_packet(&mut self, publication: FabricPublication);
 
     fn publish_fabric_media(
         &mut self,
@@ -146,7 +134,6 @@ pub mod test_utils {
             self.owned_unsubscribes.push(reference);
         }
 
-        fn request_fabric_refresh(&mut self, _scope: pulsebeam_rtc::MediaScope) {}
         fn refresh_geometry(
             &mut self,
             _source: crate::shard::router::FabricSourceHandle,
@@ -157,10 +144,6 @@ pub mod test_utils {
 
         fn exit(&mut self) {
             self.exit_count = self.exit_count.saturating_add(1);
-        }
-
-        fn publish_fabric_packet(&mut self, _publication: FabricPublication) {
-            panic!("Fabric publications need a shard-owned sink");
         }
 
         fn publish_fabric_media(

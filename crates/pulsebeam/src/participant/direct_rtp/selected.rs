@@ -305,9 +305,11 @@ pub(super) fn deliver(
             return;
         };
         let target = active.branch.selected_target().index();
-        if !owner.direct_selected_allows(sender, publication, encoding, target, true) {
-            // A policy pause intentionally omits only observed positions.
-            // Never resume a dependent chain across that cut.
+        if active.branch.awaiting_entry()
+            || !owner.direct_selected_allows(sender, publication, encoding, target, true)
+        {
+            // During a policy pause or refresh, omit only observed,
+            // qualified positions. Only a complete entry can resume.
             active.branch.lose_context();
             if dd.is_some()
                 && let Some(next) = active.positions.skip(1)

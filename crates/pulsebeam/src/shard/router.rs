@@ -1,20 +1,13 @@
 use crate::fabric::FabricRefresh;
 use crate::id::ShardId;
 use crate::keys::ParticipantHandle;
-use crate::media::Mid;
-use crate::route::fabric::local::{
-    Emission, FabricBranchHandle, MAX_BRANCHES, Offers, Rejection, SourceFanout,
-};
+use crate::route::fabric::local::{Emission, MAX_BRANCHES, Rejection};
 use crate::route::fabric::{LiveNetworkChild, subscriber::Subscriber};
 use crate::route::{NodeRouteAddress, RouteRuntime};
 use indexmap::IndexMap;
-use pulsebeam_core::fabric::BorrowedPacket as PacketView;
 use pulsebeam_runtime::time::Instant;
 use slotmap::SlotMap;
-use std::{
-    collections::{BTreeMap, HashMap},
-    num::NonZeroU64,
-};
+use std::{collections::HashMap, num::NonZeroU64};
 
 use super::worker::ShardFrame;
 
@@ -54,45 +47,11 @@ fn fabric_reservations_full(sources: &IndexMap<FabricSourceHandle, FabricSource>
         == MAX_RESERVED_FABRIC_SOURCES
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct FabricLocalBranch {
-    source: FabricSourceHandle,
-    branch: FabricBranchHandle,
-}
-
-impl FabricLocalBranch {
-    pub(super) fn source(self) -> FabricSourceHandle {
-        self.source
-    }
-
-    pub(super) fn scope(self) -> Option<pulsebeam_rtc::MediaScope> {
-        let source = u128::from(self.source.0.get());
-        let branch = u128::from(self.branch.incarnation().get());
-        std::num::NonZeroU128::new((source << 64) | branch).map(pulsebeam_rtc::MediaScope::new)
-    }
-
-    pub(super) fn from_scope(scope: pulsebeam_rtc::MediaScope) -> Option<Self> {
-        let bits = scope.owner().get();
-        let source = NonZeroU64::new(u64::try_from(bits >> 64).ok()?)?;
-        let branch = NonZeroU64::new(u64::try_from(bits & u128::from(u64::MAX)).ok()?)?;
-        Some(Self {
-            source: FabricSourceHandle(source),
-            branch: FabricBranchHandle::from_incarnation(branch),
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FabricOwner {
-    Local(ParticipantHandle),
-    Network,
-}
-
 struct FabricSource {
     track: TrackHandle,
     encoding: Option<crate::route::fabric::RtpSourceEncoding>,
     ingress: FabricIngress,
-    fanout: SourceFanout,
+    emission: Emission,
     direct_publisher: Option<crate::fabric::Publisher>,
     media: Option<Box<EndpointMedia>>,
 }
@@ -123,7 +82,6 @@ enum FabricIngress {
     },
     Network {
         incarnation: NonZeroU64,
-        emission: Emission,
         children: Vec<NetworkChild>,
         wan_transit: bool,
     },
@@ -144,10 +102,10 @@ impl FabricIngress {
         }
     }
 
-    fn owner(&self) -> FabricOwner {
+    fn publisher(&self) -> Option<ParticipantHandle> {
         match self {
-            Self::Publisher { participant, .. } => FabricOwner::Local(*participant),
-            Self::Network { .. } => FabricOwner::Network,
+            Self::Publisher { participant, .. } => Some(*participant),
+            Self::Network { .. } => None,
         }
     }
 }
@@ -235,8 +193,8 @@ fn admits_fabric_encoding<'a>(
         && sources.len() < MAX_TRACK_FABRIC_SOURCES
         && sources.into_iter().all(|source| {
             source.is_some_and(|source| {
-                source.fanout.emission().profile() == Profile::H264
-                    && source.fanout.emission().includes(dd)
+                source.emission.profile() == Profile::H264
+                    && source.emission.includes(dd)
                     && same_owner(&source.ingress)
                     && source.encoding.is_some_and(|existing| {
                         existing.primary != encoding.primary
@@ -255,24 +213,11 @@ fn fabric_profile_fits(kind: crate::entity::TrackKind, emission: Emission) -> bo
     ) || (kind == TrackKind::Video && emission.profile().is_video())
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct RtpSubscription {
-    pub selected: Option<FabricLocalBranch>,
-    pub active: Option<FabricLocalBranch>,
-}
-
-impl RtpSubscription {
-    fn contains(self, branch: FabricLocalBranch) -> bool {
-        self.selected == Some(branch) || self.active == Some(branch)
-    }
-}
-
 pub(crate) struct ShardRuntime {
     pub(super) fabric: Option<crate::fabric::Control>,
     tracks: SlotMap<TrackHandle, TrackRuntime>,
     track_handles: HashMap<crate::entity::PublicationKey, TrackHandle>,
     fabric_sources: IndexMap<FabricSourceHandle, FabricSource>,
-    rtp_subscriptions: HashMap<ParticipantHandle, BTreeMap<Mid, RtpSubscription>>,
     pub(crate) routes: RouteRuntime,
 }
 
@@ -282,7 +227,6 @@ impl ShardRuntime {
             tracks: SlotMap::with_key(),
             track_handles: HashMap::new(),
             fabric_sources: IndexMap::new(),
-            rtp_subscriptions: HashMap::new(),
             fabric: None,
             routes: RouteRuntime::new(shard_id),
         }
@@ -397,7 +341,7 @@ impl ShardRuntime {
                     participant: publisher,
                     refresh: refresh_ssrc.map(FabricRefresh::new),
                 },
-                fanout: SourceFanout::new(emission),
+                emission,
                 direct_publisher: None,
                 media: None,
             },
@@ -418,7 +362,7 @@ impl ShardRuntime {
         }
         let track = self.tracks.get_mut(bound.track)?;
         let control = self.fabric.as_ref()?;
-        let emission = bound.fanout.emission();
+        let emission = bound.emission;
         bound.direct_publisher = track
             .publication_actor(control)?
             .publisher(emission, expiry, refresh);
@@ -529,7 +473,6 @@ impl ShardRuntime {
             let source = self.fabric_sources.get_mut(&source)?;
             let FabricIngress::Network {
                 incarnation,
-                emission,
                 children,
                 ..
             } = &mut source.ingress
@@ -537,7 +480,7 @@ impl ShardRuntime {
                 return None;
             };
             if *incarnation != child.input.incarnation
-                || *emission != child.input.emission
+                || source.emission != child.input.emission
                 || children
                     .iter()
                     .filter(|entry| entry.binding.cutoff.is_live())
@@ -560,7 +503,6 @@ impl ShardRuntime {
             if !track.media.sources().is_empty() || fabric_reservations_full(&self.fabric_sources) {
                 return None;
             }
-            let fanout = SourceFanout::new(child.input.emission);
             let source = FabricSourceHandle::allocate()?;
             self.fabric_sources.insert(
                 source,
@@ -569,14 +511,13 @@ impl ShardRuntime {
                     encoding: None,
                     ingress: FabricIngress::Network {
                         incarnation: child.input.incarnation,
-                        emission: child.input.emission,
                         children: vec![NetworkChild {
                             spec: child,
                             binding,
                         }],
                         wan_transit: plan.wan_transit,
                     },
-                    fanout,
+                    emission: child.input.emission,
                     direct_publisher: None,
                     media: None,
                 },
@@ -600,7 +541,7 @@ impl ShardRuntime {
         publisher: ParticipantHandle,
     ) -> Option<crate::entity::PublicationKey> {
         let bound = self.fabric_sources.get(&source)?;
-        if bound.ingress.owner() != FabricOwner::Local(publisher) {
+        if bound.ingress.publisher() != Some(publisher) {
             return None;
         }
         self.publication_id(bound.track)
@@ -627,14 +568,13 @@ impl ShardRuntime {
     }
 
     pub(crate) fn retire_fabric_participant(&mut self, participant: ParticipantHandle) {
-        self.rtp_subscriptions.remove(&participant);
         for (_, track) in &mut self.tracks {
             track
                 .subscriptions
                 .retain(|entry| entry.destination != participant);
         }
         self.fabric_sources.retain(|&key, source| {
-            let owned = source.ingress.owner() == FabricOwner::Local(participant);
+            let owned = source.ingress.publisher() == Some(participant);
             if owned {
                 if let Some(track) = self.tracks.get_mut(source.track) {
                     track.media.remove_fabric(key);
@@ -646,9 +586,6 @@ impl ShardRuntime {
                     .get(source.track)
                     .is_none_or(|track| track.subscriptions.is_empty()),
             );
-            source
-                .fanout
-                .retain_destinations(|destination| destination != participant);
             true
         });
     }
@@ -672,11 +609,6 @@ impl ShardRuntime {
         destination: ParticipantHandle,
         grant: &Subscriber,
     ) -> bool {
-        // Legacy fixtures stage interests without a controller grant table.
-        #[cfg(any(test, feature = "transport-conformance"))]
-        if grant.is_live() {
-            return true;
-        }
         self.tracks.get(track).is_some_and(|track| {
             track
                 .subscriptions
@@ -697,16 +629,11 @@ impl ShardRuntime {
         bound
             .subscriptions
             .retain(|entry| !revoke.contains(&(entry.destination, entry.subscriber.target())));
-        let revoked = |destination| revoke.iter().any(|(removed, _)| *removed == destination);
-        // Fence revoked branches even when the same connection subscribes again in this turn.
         for &key in bound.media.sources().iter().filter(|_| !revoke.is_empty()) {
             if let Some(source) = self.fabric_sources.get_mut(&key) {
                 source
                     .ingress
                     .fence_unused_import(bound.subscriptions.is_empty());
-                source
-                    .fanout
-                    .retain_destinations(|destination| !revoked(destination));
             }
         }
         for (destination, subscriber) in subscribe {
@@ -750,29 +677,25 @@ impl ShardRuntime {
         now: pulsebeam_runtime::time::Instant,
     ) -> Option<crate::shard_update::PublisherPosition> {
         let source = self.fabric_sources.get(&source)?;
-        let (sequence, timing) = if let Some(media) = &source.media {
-            let (position, arrival) = media.latest?;
-            if now.checked_duration_since(arrival)? >= crate::route::fabric::local::MAX_AGE {
-                return None;
-            }
-            let timing = media.timing.and_then(|(at, timing)| {
-                (now.checked_duration_since(at)?
-                    < crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
-                    .then_some(timing)
-            });
-            (position, timing)
-        } else {
-            (source.fanout.live_sequence_anchor(now)?, None)
-        };
+        let media = source.media.as_ref()?;
+        let (position, arrival) = media.latest?;
+        if now.checked_duration_since(arrival)? >= crate::route::fabric::local::MAX_AGE {
+            return None;
+        }
+        let timing = media.timing.and_then(|(at, timing)| {
+            (now.checked_duration_since(at)?
+                < crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
+                .then_some(timing)
+        });
         Some(crate::shard_update::PublisherPosition {
-            sequence,
+            sequence: position,
             timing,
             ladder: None,
         })
     }
 
     pub(super) fn fabric_emission(&self, source: FabricSourceHandle) -> Option<Emission> {
-        Some(self.fabric_sources.get(&source)?.fanout.emission())
+        Some(self.fabric_sources.get(&source)?.emission)
     }
 
     pub(super) fn fabric_source_for_track(&self, track: TrackHandle) -> Option<FabricSourceHandle> {
@@ -785,207 +708,9 @@ impl ShardRuntime {
     ) -> Option<(TrackHandle, crate::route::fabric::RtpSourceEncoding)> {
         let source = self.fabric_sources.get(&source)?;
         source
-            .fanout
-            .emission()
+            .emission
             .selects_dd_encoding()
             .then_some((source.track, source.encoding?))
-    }
-
-    pub(super) fn fabric_source_for_encoding(
-        &self,
-        track: TrackHandle,
-        selector: crate::track::SourceEncoding,
-    ) -> Option<FabricSourceHandle> {
-        let mut sources = self
-            .tracks
-            .get(track)?
-            .media
-            .sources()
-            .iter()
-            .copied()
-            .filter(|handle| {
-                self.fabric_sources
-                    .get(handle)
-                    .and_then(|source| source.encoding)
-                    .is_some_and(|encoding| selector.matches(encoding.primary, encoding.rid))
-            });
-        let source = sources.next()?;
-        sources.next().is_none().then_some(source)
-    }
-
-    pub(super) fn fabric_branch_target(&self, branch: FabricLocalBranch) -> Option<u8> {
-        Some(
-            self.fabric_sources
-                .get(&branch.source)?
-                .fanout
-                .branch_target(branch.branch)?
-                .index(),
-        )
-    }
-
-    pub(super) fn fabric_destinations(
-        &self,
-        source: FabricSourceHandle,
-    ) -> impl Iterator<Item = (FabricLocalBranch, ParticipantHandle)> + '_ {
-        self.fabric_sources
-            .get(&source)
-            .into_iter()
-            .flat_map(move |bound| {
-                bound
-                    .fanout
-                    .destinations()
-                    .map(move |(branch, destination)| {
-                        (FabricLocalBranch { source, branch }, destination)
-                    })
-            })
-    }
-
-    pub(super) fn rtp_subscription(
-        &self,
-        destination: ParticipantHandle,
-        mid: Mid,
-    ) -> RtpSubscription {
-        self.rtp_subscriptions
-            .get(&destination)
-            .and_then(|slots| slots.get(&mid).copied())
-            .unwrap_or_default()
-    }
-
-    pub(super) fn rtp_subscription_for(
-        &self,
-        destination: ParticipantHandle,
-        branch: FabricLocalBranch,
-    ) -> Option<(Mid, RtpSubscription)> {
-        self.rtp_subscriptions
-            .get(&destination)?
-            .iter()
-            .find_map(|(&mid, &slot)| slot.contains(branch).then_some((mid, slot)))
-    }
-
-    pub(super) fn stage_rtp_subscription(
-        &mut self,
-        destination: ParticipantHandle,
-        mid: Mid,
-        branch: FabricLocalBranch,
-    ) {
-        debug_assert!(self.fabric_handoff_owner(branch, destination).is_some());
-        debug_assert!(
-            self.rtp_subscription_for(destination, branch)
-                .is_none_or(|(bound, _)| bound == mid)
-        );
-        self.rtp_subscriptions
-            .entry(destination)
-            .or_default()
-            .entry(mid)
-            .or_default()
-            .selected = Some(branch);
-    }
-
-    pub(super) fn commit_rtp_subscription(
-        &mut self,
-        destination: ParticipantHandle,
-        mid: Mid,
-        branch: FabricLocalBranch,
-    ) -> Option<FabricLocalBranch> {
-        let slot = self
-            .rtp_subscriptions
-            .get_mut(&destination)?
-            .get_mut(&mid)?;
-        debug_assert!(slot.contains(branch));
-        slot.active.replace(branch).filter(|&old| old != branch)
-    }
-
-    pub(super) fn remove_rtp_subscription_branch(
-        &mut self,
-        destination: ParticipantHandle,
-        branch: FabricLocalBranch,
-    ) -> Option<Mid> {
-        let (mid, mut slot) = self.rtp_subscription_for(destination, branch)?;
-        let active = slot.active == Some(branch);
-        if active {
-            slot.active = None;
-        }
-        if slot.selected == Some(branch) {
-            slot.selected = None;
-        }
-        let slots = self.rtp_subscriptions.get_mut(&destination)?;
-        if slot.selected.is_none() && slot.active.is_none() {
-            slots.remove(&mid);
-            if slots.is_empty() {
-                self.rtp_subscriptions.remove(&destination);
-            }
-        } else {
-            slots.insert(mid, slot);
-        }
-        active.then_some(mid)
-    }
-
-    pub(super) fn rtp_subscription_branches(
-        &self,
-        track: TrackHandle,
-        destination: ParticipantHandle,
-    ) -> impl Iterator<Item = FabricLocalBranch> + '_ {
-        self.rtp_subscriptions
-            .get(&destination)
-            .into_iter()
-            .flat_map(|slots| {
-                slots
-                    .values()
-                    .flat_map(|slot| {
-                        [
-                            slot.selected,
-                            slot.active.filter(|&active| slot.selected != Some(active)),
-                        ]
-                    })
-                    .flatten()
-            })
-            .filter(move |branch| {
-                self.fabric_sources
-                    .get(&branch.source)
-                    .is_some_and(|source| source.track == track)
-            })
-    }
-
-    pub(super) fn retire_fabric_branch(
-        &mut self,
-        branch: FabricLocalBranch,
-        destination: ParticipantHandle,
-    ) {
-        if let Some(source) = self.fabric_sources.get_mut(&branch.source) {
-            source
-                .fanout
-                .retire_destination_branch(branch.branch, destination);
-        }
-    }
-
-    pub(super) fn install_fabric_branch(
-        &mut self,
-        track: TrackHandle,
-        source: FabricSourceHandle,
-        destination: ParticipantHandle,
-        receiver: Emission,
-        target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
-    ) -> Option<FabricLocalBranch> {
-        let interest = self
-            .tracks
-            .get(track)?
-            .subscriptions
-            .iter()
-            .find(|entry| entry.destination == destination && entry.subscriber.is_live())?;
-        let bound = self.fabric_sources.get_mut(&source)?;
-        if bound.track != track
-            || bound.direct_publisher.is_some()
-            || !matches!(bound.ingress, FabricIngress::Publisher { .. })
-        {
-            return None;
-        }
-        let branch = bound.fanout.install_subscriber(
-            destination,
-            receiver,
-            target,
-            interest.subscriber.clone(),
-        )?;
-        Some(FabricLocalBranch { source, branch })
     }
 
     pub(super) fn bind_fabric_media_identity(
@@ -1009,11 +734,11 @@ impl ShardRuntime {
         };
         if participant != publisher
             || bound.media.is_some()
-            || identity.profile() != bound.fanout.emission().profile()
+            || identity.profile() != bound.emission.profile()
         {
             return false;
         }
-        let Some(rate) = bound.fanout.emission().capture_rate() else {
+        let Some(rate) = bound.emission.capture_rate() else {
             return false;
         };
         let clock = reference.and_then(|(now, reference)| {
@@ -1048,7 +773,7 @@ impl ShardRuntime {
         report: pulsebeam_rtc::SenderReport,
     ) {
         if let Some(bound) = self.fabric_sources.get_mut(&source)
-            && bound.ingress.owner() == FabricOwner::Local(publisher)
+            && bound.ingress.publisher() == Some(publisher)
             && let Some(clock) = bound.media.as_mut().and_then(|media| media.clock.as_mut())
         {
             let _ = clock.report(report, now);
@@ -1062,7 +787,7 @@ impl ShardRuntime {
         now: Instant,
         input: &crate::rtp::fabric_ingress::MediaIngress<'_>,
         reference: Option<&crate::clock::reference::Estimate>,
-    ) -> Result<Option<crate::fabric::SharedPacket>, Rejection> {
+    ) -> Result<(), Rejection> {
         use pulsebeam_core::fabric::{
             WireError,
             media_source::{Admission, Rejected},
@@ -1077,6 +802,7 @@ impl ShardRuntime {
         if *participant != publisher {
             return Err(Rejection::Binding);
         }
+        let actor = bound.direct_publisher.as_ref().ok_or(Rejection::Binding)?;
         let media = bound.media.as_mut().ok_or(Rejection::Binding)?;
         let mut timing = None;
         let admission = input.admit(&mut media.identity, now, |arrival, timestamp| {
@@ -1100,9 +826,9 @@ impl ShardRuntime {
                 ..
             }) if input.is_repair() => {
                 media.waiters.complete(now, &packet);
-                return Ok(None);
+                return Ok(());
             }
-            Ok(_) => return Ok(None),
+            Ok(_) => return Ok(()),
             Err(Rejected::Conflict) => return Err(Rejection::Conflict),
             Err(Rejected::Wire(WireError::Oversize)) => {
                 #[cfg(feature = "sim")]
@@ -1117,122 +843,8 @@ impl ShardRuntime {
             media.latest = Some((packet.position, packet.arrival));
             media.timing = timing;
         }
-        if let Some(actor) = &bound.direct_publisher {
-            actor.publish(packet);
-            return Ok(None);
-        }
-        Ok(Some(packet))
-    }
-
-    pub(super) fn export_media(
-        &mut self,
-        source: FabricSourceHandle,
-        now: Instant,
-        packet: crate::fabric::SharedPacket,
-        ready_at: std::time::Instant,
-    ) -> Result<Offers, Rejection> {
-        let bound = self
-            .fabric_sources
-            .get_mut(&source)
-            .ok_or(Rejection::Binding)?;
-        let media = bound.media.as_ref().ok_or(Rejection::Binding)?;
-        bound
-            .fanout
-            .offer_export(now, packet, ready_at, &media.identity)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn offer_fabric(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        now: pulsebeam_runtime::time::Instant,
-        arrival: pulsebeam_runtime::time::Instant,
-        sequence: u64,
-        packet: crate::route::fabric::local::OwnedPacket,
-    ) -> Result<Offers, Rejection> {
-        let bound = self
-            .fabric_sources
-            .get_mut(&source)
-            .ok_or(Rejection::Binding)?;
-        let FabricIngress::Publisher { participant, .. } = &bound.ingress else {
-            return Err(Rejection::Binding);
-        };
-        if *participant != publisher {
-            return Err(Rejection::Binding);
-        }
-        bound.fanout.offer(now, arrival, sequence, packet)
-    }
-
-    pub(super) fn fabric_handoff_owner(
-        &self,
-        handle: FabricLocalBranch,
-        destination: ParticipantHandle,
-    ) -> Option<FabricOwner> {
-        let source = self.fabric_sources.get(&handle.source)?;
-        let owner = source.ingress.owner();
-        let bound = match owner {
-            FabricOwner::Local(_) => true,
-            FabricOwner::Network => false,
-        };
-        (bound && source.fanout.authorizes(handle.branch, destination)).then_some(owner)
-    }
-
-    pub(super) fn awaiting_fabric_refresh(
-        &self,
-        source: FabricSourceHandle,
-        authorized: impl FnMut(ParticipantHandle) -> bool,
-    ) -> Option<(FabricLocalBranch, ParticipantHandle)> {
-        let bound = self.fabric_sources.get(&source)?;
-        if !matches!(
-            &bound.ingress,
-            FabricIngress::Publisher {
-                refresh: Some(_),
-                ..
-            }
-        ) {
-            return None;
-        }
-        let (branch, destination) = bound.fanout.awaiting_entry(authorized)?;
-        Some((FabricLocalBranch { source, branch }, destination))
-    }
-
-    pub(super) fn lose_fabric_output_context(
-        &mut self,
-        handle: FabricLocalBranch,
-        destination: ParticipantHandle,
-    ) -> bool {
-        self.fabric_sources
-            .get_mut(&handle.source)
-            .is_some_and(|source| {
-                source
-                    .fanout
-                    .lose_output_context(handle.branch, destination)
-            })
-    }
-
-    pub(super) fn request_fabric_refresh(
-        &mut self,
-        handle: FabricLocalBranch,
-        destination: ParticipantHandle,
-        now: pulsebeam_runtime::time::Instant,
-        request: impl FnOnce(ParticipantHandle, u32) -> bool,
-    ) -> bool {
-        let Some(source) = self.fabric_sources.get_mut(&handle.source) else {
-            return false;
-        };
-        let FabricIngress::Publisher {
-            participant: publisher,
-            refresh: Some(refresh),
-            ..
-        } = &mut source.ingress
-        else {
-            return false;
-        };
-        if !source.fanout.authorizes(handle.branch, destination) {
-            return false;
-        }
-        refresh.request(now, |ssrc| request(*publisher, ssrc))
+        actor.publish(packet);
+        Ok(())
     }
 
     pub(super) fn publisher_refresh_deadline(
@@ -1289,25 +901,6 @@ impl ShardRuntime {
             return false;
         };
         refresh.request(now, |ssrc| request(*participant, ssrc))
-    }
-
-    pub(super) fn admit_fabric<T, E>(
-        &mut self,
-        handle: FabricLocalBranch,
-        destination: ParticipantHandle,
-        now: pulsebeam_runtime::time::Instant,
-        write: impl FnOnce(
-            u64,
-            PacketView<'_>,
-            crate::rtp::fabric_egress::OutputEvidence,
-        ) -> Result<T, E>,
-    ) -> Result<Option<T>, E> {
-        let Some(source) = self.fabric_sources.get_mut(&handle.source) else {
-            return Ok(None);
-        };
-        source
-            .fanout
-            .admit_with_evidence(now, handle.branch, destination, write)
     }
 
     pub(crate) fn install_track(
@@ -1454,15 +1047,9 @@ mod tests {
         let third = install(&mut runtime, dd, encoding(3, "f")).unwrap();
         assert!(install(&mut runtime, dd, encoding(4, "x")).is_none());
         assert!(runtime.fabric_source_for_track(track).is_none());
-        let select = |ssrc: u32| crate::track::SourceEncoding::Ssrc(ssrc.into());
         assert_eq!(
-            runtime.fabric_source_for_encoding(track, select(2)),
-            Some(second)
-        );
-        assert!(
-            runtime
-                .fabric_source_for_encoding(track, select(4))
-                .is_none()
+            runtime.fabric_dd_source(second),
+            Some((track, encoding(2, "h")))
         );
         let old = runtime.fabric_incarnation(second).unwrap();
         assert!(runtime.retire_fabric_source(second));
@@ -1470,8 +1057,8 @@ mod tests {
         assert!(runtime.fabric_incarnation(second).is_none());
         assert!(runtime.fabric_incarnation(replacement).unwrap() > old);
         assert_eq!(
-            runtime.fabric_source_for_encoding(track, select(2)),
-            Some(replacement)
+            runtime.fabric_dd_source(replacement),
+            Some((track, encoding(2, "h")))
         );
         runtime.retire_track(publication);
         for source in [first, third, replacement] {
@@ -1485,32 +1072,21 @@ mod tests {
         let mut runtime = ShardRuntime::new(ShardId::new(0));
         let mut participants = SlotMap::<ParticipantHandle, ()>::with_key();
         let publisher = participants.insert(());
-        let subscriber = participants.insert(());
         let descriptor = crate::shard_update::TrackDescriptor {
             origin: crate::entity::ConnectionId::new(),
         };
         let publication_id = publication_id(crate::entity::TrackKind::Video, "video");
         let key = runtime.install_track(publication_id, Some(&descriptor), Some(publisher), None);
-        let interest = Subscriber::new(crate::entity::ConnectionId::new(), publication_id);
-        runtime.change_fabric_interests(key, &[], &[(subscriber, interest)]);
         let emission = Emission::new(pulsebeam_core::fabric::Profile::H264, &[]).unwrap();
         let bind = |runtime: &mut ShardRuntime| {
-            let source = runtime
+            runtime
                 .install_fabric_source(key, publisher, emission, false, None)
-                .unwrap();
-            let branch = runtime
-                .install_fabric_branch(key, source, subscriber, emission, None)
-                .unwrap();
-            (source, branch.scope().unwrap())
+                .unwrap()
         };
-        let (source, scope) = bind(&mut runtime);
-        let authorize = |runtime: &ShardRuntime, scope| {
-            runtime.fabric_handoff_owner(FabricLocalBranch::from_scope(scope).unwrap(), subscriber)
-        };
-        assert_eq!(
-            authorize(&runtime, scope),
-            Some(FabricOwner::Local(publisher))
-        );
+        let source = bind(&mut runtime);
+        let authorize =
+            |runtime: &ShardRuntime, source| runtime.local_fabric_publication(source, publisher);
+        assert_eq!(authorize(&runtime, source), Some(publication_id));
         assert!(runtime.retire_fabric_source(source));
         assert_eq!(
             runtime.install_track(publication_id, Some(&descriptor), Some(publisher), None),
@@ -1518,13 +1094,10 @@ mod tests {
         );
         assert!(runtime.tracks[key].media.sources().is_empty());
 
-        let (successor, successor_scope) = bind(&mut runtime);
+        let successor = bind(&mut runtime);
         assert_ne!(successor, source);
-        assert_eq!(authorize(&runtime, scope), None);
-        assert_eq!(
-            authorize(&runtime, successor_scope),
-            Some(FabricOwner::Local(publisher))
-        );
+        assert_eq!(authorize(&runtime, source), None);
+        assert_eq!(authorize(&runtime, successor), Some(publication_id));
 
         // Another owner can allocate the same internal track and participant slots.
         let mut other = ShardRuntime::new(ShardId::new(1));
@@ -1532,14 +1105,9 @@ mod tests {
             other.install_track(publication_id, Some(&descriptor), Some(publisher), None),
             key
         );
-        let interest = Subscriber::new(crate::entity::ConnectionId::new(), publication_id);
-        other.change_fabric_interests(key, &[], &[(subscriber, interest)]);
-        let (_, other_scope) = bind(&mut other);
-        assert_eq!(authorize(&other, scope), None);
-        assert_eq!(authorize(&other, successor_scope), None);
-        assert_eq!(
-            authorize(&other, other_scope),
-            Some(FabricOwner::Local(publisher))
-        );
+        let other_source = bind(&mut other);
+        assert_eq!(authorize(&other, source), None);
+        assert_eq!(authorize(&other, successor), None);
+        assert_eq!(authorize(&other, other_source), Some(publication_id));
     }
 }

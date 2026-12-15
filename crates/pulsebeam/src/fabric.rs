@@ -44,9 +44,10 @@ use crate::{
 
 mod history;
 mod repair;
+#[cfg(test)]
+pub(crate) use history::spatial_filtered_marker;
 pub(crate) use history::{
     DecodeTargetRateContext, DecodeTargetSample, PeerProof, dd_structure, final_spatial,
-    observe_descriptor, spatial_filtered_marker,
 };
 use history::{History, Measurement};
 pub(crate) use repair::{

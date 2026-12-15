@@ -312,8 +312,7 @@ impl DirectRtpOrigin {
         None
     }
 
-    pub(crate) fn assert_no_export(&mut self, now: Instant) {
-        assert_eq!(self.execution.flush_stream_buffers(now, 64), 0);
+    pub(crate) fn fire_timers(&mut self, now: Instant) {
         self.execution.fire_timers(now);
     }
 
@@ -504,13 +503,7 @@ impl DirectRtpFixture {
         self.stage_udp(handoff);
         let execution = &mut self.execution;
         let submission = execution.udp_send_batch.submit(
-            |pending| {
-                ShardExecution::authorize_media_handoff(
-                    &execution.runtime,
-                    &mut execution.registry,
-                    pending,
-                )
-            },
+            |pending| ShardExecution::authorize_media_handoff(&mut execution.registry, pending),
             |offered| {
                 for packet in offered {
                     accept(packet.payload);
@@ -530,13 +523,7 @@ impl DirectRtpFixture {
             "the carrier has not observed the revoke yet"
         );
         let submission = execution.udp_send_batch.submit(
-            |pending| {
-                ShardExecution::authorize_media_handoff(
-                    &execution.runtime,
-                    &mut execution.registry,
-                    pending,
-                )
-            },
+            |pending| ShardExecution::authorize_media_handoff(&mut execution.registry, pending),
             |_| panic!("revoked media must not reach socket submission"),
         );
         assert_eq!(submission.handoffs.as_slice(), &[(handoff, false)]);
@@ -676,11 +663,7 @@ impl DirectRtpFixture {
     }
 
     fn authorizes(&mut self, handoff: Handoff) -> bool {
-        ShardExecution::authorize_media_handoff(
-            &self.execution.runtime,
-            &mut self.execution.registry,
-            handoff,
-        )
+        ShardExecution::authorize_media_handoff(&mut self.execution.registry, handoff)
     }
 }
 
@@ -822,6 +805,54 @@ impl FabricRtpFixture {
         &mut self.execution
     }
 
+    pub(crate) fn verify_opus_anchor(
+        &mut self,
+        publication: PublicationKey,
+        now: Instant,
+        expected: u64,
+    ) {
+        use crate::shard_update::PublisherAnchor;
+        let connection = self.publisher().connection_id;
+        let other = self.receiver().connection_id;
+        let owner = self.publisher_execution();
+        let track = owner.runtime.track_handle(publication).unwrap();
+        let handle = owner.runtime.fabric_source_for_track(track).unwrap();
+        let source = owner.runtime.direct_source(handle).unwrap();
+        let anchor = PublisherAnchor {
+            publication,
+            connection,
+            incarnation: source.incarnation(),
+            emission: source.emission(),
+        };
+        assert_eq!(
+            owner
+                .sample_publisher_anchor(anchor, now)
+                .map(|sample| sample.sequence),
+            Some(expected)
+        );
+        for wrong in [
+            PublisherAnchor {
+                connection: other,
+                ..anchor
+            },
+            PublisherAnchor {
+                incarnation: std::num::NonZeroU64::new(anchor.incarnation.get() + 1).unwrap(),
+                ..anchor
+            },
+            PublisherAnchor {
+                emission: Emission::new(Profile::Opus, &[ExtensionKind::AudioLevel]).unwrap(),
+                ..anchor
+            },
+        ] {
+            assert_eq!(owner.sample_publisher_anchor(wrong, now), None);
+        }
+        assert!(
+            owner
+                .sample_publisher_anchor(anchor, now + std::time::Duration::from_secs(1))
+                .is_none()
+        );
+    }
+
     pub(crate) fn sample_data_publisher_anchor(
         &mut self,
         publisher: crate::shard_update::PublisherAnchor,
@@ -924,11 +955,7 @@ impl FabricRtpFixture {
     }
 
     pub(crate) fn flush_receiver_feedback(&mut self) {
-        self.flush_receiver_feedback_with_clock(Instant::now);
-    }
-
-    pub(crate) fn flush_receiver_feedback_with_clock(&mut self, now: impl Fn() -> Instant) {
-        self.execution.flush_participant_events_with_clock(64, now);
+        self.execution.flush_participant_events(64);
     }
 
     pub(crate) fn receiver_handoff_staged(&mut self) -> bool {
@@ -968,13 +995,7 @@ impl FabricRtpFixture {
         self.queue_receiver_datagrams();
         let execution = &mut self.execution;
         let submission = execution.udp_send_batch.submit(
-            |handoff| {
-                ShardExecution::authorize_media_handoff(
-                    &execution.runtime,
-                    &mut execution.registry,
-                    handoff,
-                )
-            },
+            |handoff| ShardExecution::authorize_media_handoff(&mut execution.registry, handoff),
             send,
         );
         execution.resolve_media_submissions(submission.handoffs);
@@ -1008,217 +1029,6 @@ fn participant(
             .resolve_connection(connection_id)
             .unwrap(),
     )
-}
-
-fn packet(sequence: u32) -> OwnedPacket {
-    FabricPacket::new(
-        Header {
-            profile: Profile::Opus,
-            marker: false,
-            sequence,
-            timestamp: 24,
-        },
-        &[],
-        std::sync::Arc::from(&b"opaque"[..]),
-    )
-    .unwrap()
-}
-
-#[test]
-fn opus_anchor_samples_only_the_exact_live_publisher_emission() {
-    use crate::shard_update::PublisherAnchor;
-    let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-    let now = Instant::now();
-    let mut execution = ShardExecution::new(
-        ShardId::new(0),
-        8,
-        1,
-        WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
-    );
-    let (connection, _, publisher) = participant(&mut execution, 1, "publisher");
-    let (other, _, _) = participant(&mut execution, 2, "not-publisher");
-    let publication = connection.fixture_publication(TrackKind::Audio, "opus-anchor");
-    let track = execution
-        .runtime
-        .install_track(publication, None, Some(publisher), None);
-    let emission = Emission::new(Profile::Opus, &[]).unwrap();
-    let source = execution
-        .install_fabric_source(track, publisher, emission, None)
-        .unwrap();
-    let incarnation = execution.runtime.fabric_incarnation(source).unwrap();
-    let query = || PublisherAnchor {
-        publication,
-        connection,
-        incarnation,
-        emission,
-    };
-    assert_eq!(execution.sample_publisher_anchor(query(), now), None);
-
-    let sequence = u64::from(u32::MAX) + 2;
-    execution
-        .offer_fabric(source, publisher, now, now, sequence, packet(1))
-        .unwrap();
-    assert_eq!(
-        execution
-            .sample_publisher_anchor(query(), now)
-            .map(|sample| sample.sequence),
-        Some(sequence)
-    );
-    assert_eq!(
-        execution.sample_publisher_anchor(
-            PublisherAnchor {
-                connection: other,
-                ..query()
-            },
-            now
-        ),
-        None
-    );
-    assert_eq!(
-        execution.sample_publisher_anchor(
-            PublisherAnchor {
-                incarnation: std::num::NonZeroU64::new(incarnation.get() + 1).unwrap(),
-                ..query()
-            },
-            now
-        ),
-        None
-    );
-    assert_eq!(
-        execution.sample_publisher_anchor(
-            PublisherAnchor {
-                emission: Emission::new(Profile::Opus, &[ExtensionKind::AudioLevel]).unwrap(),
-                ..query()
-            },
-            now
-        ),
-        None
-    );
-    assert_eq!(
-        execution.sample_publisher_anchor(query(), now + std::time::Duration::from_secs(1)),
-        None
-    );
-    execution
-        .runtime
-        .fence_local_fabric_source(source, publisher);
-    assert_eq!(execution.sample_publisher_anchor(query(), now), None);
-}
-
-#[test]
-fn fabric_refresh_budget_is_shared_by_live_branches_of_one_source() {
-    use pulsebeam_runtime::time::Duration;
-    let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-    let start = Instant::now();
-    let mut execution = ShardExecution::new(
-        ShardId::new(0),
-        4,
-        1,
-        WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, start),
-    );
-    let (publisher_id, _, publisher) = participant(&mut execution, 1, "publisher");
-    let (left_id, _, left) = participant(&mut execution, 2, "left");
-    let (right_id, _, right) = participant(&mut execution, 3, "right");
-    let publication_id = publisher_id.fixture_publication(TrackKind::Video, "video");
-    let track = execution
-        .runtime
-        .install_track(publication_id, None, Some(publisher), None);
-    execution.apply_fabric_interests(&FabricInterests::fixture(
-        publication_id,
-        Vec::new(),
-        vec![left_id, right_id],
-    ));
-    execution.apply_plan(&TrackPlanUpdate {
-        publication_id,
-        plan: Some(TrackPlan::default()),
-    });
-    let emission = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
-    let source = execution
-        .install_fabric_source(track, publisher, emission, std::num::NonZeroU32::new(123))
-        .unwrap();
-    let target = pulsebeam_core::dd::evidence::DecodeTarget::new(0).unwrap();
-    let left_branch = execution
-        .install_fabric_filtered_branch(track, source, left, emission, target, start)
-        .unwrap();
-    assert_eq!(
-        execution
-            .runtime
-            .awaiting_fabric_refresh(source, |key| key == left),
-        Some((left_branch, left))
-    );
-    assert_eq!(
-        execution
-            .runtime
-            .awaiting_fabric_refresh(source, |key| key == right),
-        None
-    );
-    let right_branch = execution
-        .install_fabric_branch(track, source, right, emission)
-        .unwrap();
-    let never = |_, _| panic!("unauthorized or throttled refresh reached publisher");
-    assert!(
-        !execution
-            .runtime
-            .request_fabric_refresh(left_branch, right, start, never)
-    );
-    assert!(
-        !execution
-            .runtime
-            .request_fabric_refresh(left_branch, left, start, |owner, ssrc| {
-                assert_eq!((owner, ssrc), (publisher, 123));
-                false
-            })
-    );
-    assert!(
-        execution
-            .runtime
-            .request_fabric_refresh(right_branch, right, start, |owner, ssrc| {
-                assert_eq!((owner, ssrc), (publisher, 123));
-                true
-            })
-    );
-    assert!(!execution.runtime.request_fabric_refresh(
-        left_branch,
-        left,
-        start + Duration::from_millis(499),
-        never
-    ));
-    assert!(execution.runtime.request_fabric_refresh(
-        left_branch,
-        left,
-        start + Duration::from_millis(500),
-        |_, _| true
-    ));
-    execution.apply_plan(&TrackPlanUpdate {
-        publication_id,
-        plan: None,
-    });
-    let later = start + Duration::from_secs(1);
-    assert!(
-        execution
-            .runtime
-            .request_fabric_refresh(left_branch, left, later, |_, _| true)
-    );
-    execution.apply_fabric_interests(&FabricInterests::fixture(
-        publication_id,
-        vec![left_id],
-        Vec::new(),
-    ));
-    let later = later + Duration::from_millis(500);
-    assert!(
-        !execution
-            .runtime
-            .request_fabric_refresh(left_branch, left, later, never)
-    );
-    assert!(
-        execution
-            .runtime
-            .request_fabric_refresh(right_branch, right, later, |_, _| true)
-    );
-    execution.apply_lifecycle_op(&ShardUpdateOp::RemoveTrackRuntime { publication_id });
-    assert_eq!(
-        execution.runtime.fabric_handoff_owner(right_branch, right),
-        None
-    );
 }
 
 #[test]
@@ -1325,240 +1135,4 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     assert!(!origin.has_exports());
     assert!(!inbox.take(0, || false));
     assert!(!tx.request_refresh(request, retry));
-}
-
-#[test]
-fn exact_interests_and_endpoint_incarnations_fence_local_candidate_handoff() {
-    let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-    let now = Instant::now();
-    let mut execution = ShardExecution::new(
-        ShardId::new(0),
-        4,
-        1,
-        WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
-    );
-    let (publisher_id, publisher_address, publisher) = participant(&mut execution, 1, "publisher");
-    let (receiver_id, _, receiver) = participant(&mut execution, 2, "receiver");
-    let now = Instant::now();
-    let publication_id = publisher_id.fixture_publication(TrackKind::Audio, "audio");
-    let track = execution
-        .runtime
-        .install_track(publication_id, None, Some(publisher), None);
-    let emission = Emission::new(Profile::Opus, &[ExtensionKind::AudioLevel]).unwrap();
-    let core_only = Emission::new(Profile::Opus, &[]).unwrap();
-    assert!(
-        execution
-            .install_fabric_source(track, receiver, emission, None)
-            .is_none()
-    );
-    let source = execution
-        .install_fabric_source(track, publisher, emission, None)
-        .unwrap();
-    assert!(
-        execution
-            .install_fabric_branch(track, source, receiver, emission)
-            .is_none()
-    );
-    let mut interests = crate::route::fabric::subscriber::Interests::default();
-    let subscribe = FabricInterests {
-        publication: publication_id,
-        revoke: Vec::new(),
-        cutoff: None,
-        subscribe: interests
-            .replace(publication_id, &[receiver_id.into()].into())
-            .opened,
-    };
-    execution.apply_fabric_interests(&subscribe);
-    assert!(
-        execution
-            .install_fabric_branch(track, source, receiver, core_only)
-            .is_none()
-    );
-    let original = execution
-        .install_fabric_branch(track, source, receiver, emission)
-        .unwrap();
-    assert_eq!(
-        execution.offer_fabric(source, receiver, now, now, 1, packet(1)),
-        Err(Rejection::Binding)
-    );
-    assert_eq!(
-        execution
-            .offer_fabric(source, publisher, now, now, 1, packet(1))
-            .unwrap()
-            .enqueued,
-        1
-    );
-    assert_eq!(
-        execution.runtime.fabric_handoff_owner(original, receiver),
-        Some(crate::shard::router::FabricOwner::Local(publisher))
-    );
-    assert_eq!(
-        execution.runtime.fabric_handoff_owner(original, publisher),
-        None
-    );
-    let revoked = interests.replace(publication_id, &Default::default());
-    assert_eq!(revoked.closed.len(), 1);
-    assert_eq!(revoked.closed[0].connection(), receiver_id);
-    assert!(!revoked.closed[0].is_live());
-    assert_eq!(
-        execution.runtime.fabric_handoff_owner(original, receiver),
-        None,
-        "cutoff does not wait for the shard update"
-    );
-    let must_not_write = |_: &mut crate::participant::Connection,
-                          _: u64,
-                          _: PacketView<'_>,
-                          _: crate::rtp::fabric_egress::OutputEvidence|
-     -> Result<(), ()> {
-        panic!("an unbound or empty branch must not expose a packet")
-    };
-    assert_eq!(
-        execution.admit_fabric(original, receiver, now, must_not_write),
-        Ok(None)
-    );
-    execution.apply_fabric_interests(&FabricInterests::fixture(
-        publication_id,
-        vec![receiver_id],
-        Vec::new(),
-    ));
-    execution.apply_fabric_interests(&subscribe);
-    assert!(
-        execution
-            .install_fabric_branch(track, source, receiver, emission)
-            .is_none(),
-        "replaying a closed capability cannot reinstall the interest"
-    );
-    execution.apply_fabric_interests(&FabricInterests::fixture(
-        publication_id,
-        Vec::new(),
-        vec![receiver_id],
-    ));
-    let successor = execution
-        .install_fabric_branch(track, source, receiver, emission)
-        .unwrap();
-    assert_eq!(
-        execution.runtime.fabric_handoff_owner(successor, receiver),
-        Some(crate::shard::router::FabricOwner::Local(publisher))
-    );
-    assert_eq!(
-        execution.runtime.fabric_handoff_owner(original, receiver),
-        None
-    );
-    assert_eq!(
-        execution.admit_fabric(successor, receiver, now, must_not_write),
-        Ok(None)
-    );
-    assert_eq!(
-        execution
-            .offer_fabric(source, publisher, now, now, 2, packet(2))
-            .unwrap()
-            .enqueued,
-        1
-    );
-    assert_eq!(
-        execution.admit_fabric(original, receiver, now, must_not_write),
-        Ok(None)
-    );
-    assert_eq!(
-        execution.admit_fabric(successor, publisher, now, must_not_write),
-        Ok(None)
-    );
-    use crate::rtp::fabric_egress::{
-        AdmissionError, CaptureClock, EndpointHints, OutputLeg, SenderLeg, SourceMetadata, Vad,
-        timeline,
-    };
-    let hints = EndpointHints::new(
-        Profile::Opus,
-        crate::rtp::fabric_ingress::ExtensionForm::OneByte,
-        &[],
-    )
-    .unwrap();
-    let mut leg = SenderLeg::new(
-        OutputLeg {
-            mid: crate::media::Mid::new("absent").unwrap(),
-            primary: Some(1),
-            max_wire_bytes: 1200,
-        },
-        hints,
-        timeline::Timeline::new(500, 1500, 48_000, 64).unwrap(),
-    );
-    assert_eq!(
-        execution.write_fabric_rtp(
-            successor,
-            receiver,
-            now,
-            &mut leg,
-            SourceMetadata {
-                vad: Vad::On,
-                capture: CaptureClock::Unmapped,
-                same_topology: true,
-            }
-        ),
-        Err(AdmissionError::Rtc(
-            pulsebeam_rtc::WriteError::UnknownStream
-        )),
-    );
-    assert_eq!(
-        execution.admit_fabric(successor, receiver, now, |_, sequence, packet, _| {
-            assert_eq!(sequence, 2);
-            assert_eq!(packet.header().sequence, 2);
-            Err::<(), _>(pulsebeam_rtc::WriteError::WouldBlock)
-        }),
-        Err(pulsebeam_rtc::WriteError::WouldBlock)
-    );
-    assert_eq!(
-        execution.admit_fabric(successor, receiver, now, |_, sequence, packet, _| {
-            assert_eq!(sequence, 2);
-            assert_eq!(packet.payload(), b"opaque");
-            Ok::<_, ()>(())
-        }),
-        Ok(Some(()))
-    );
-    assert_eq!(
-        execution.admit_fabric(successor, receiver, now, must_not_write),
-        Ok(None)
-    );
-    let (other_id, _, other) = participant(&mut execution, 3, "other");
-    execution.apply_fabric_interests(&FabricInterests::fixture(
-        publication_id,
-        Vec::new(),
-        vec![other_id],
-    ));
-    let other_branch = execution
-        .install_fabric_branch(track, source, other, emission)
-        .unwrap();
-    assert_eq!(
-        execution
-            .offer_fabric(source, publisher, now, now, 3, packet(3))
-            .unwrap()
-            .enqueued,
-        2
-    );
-    assert_eq!(
-        execution.admit_fabric(successor, receiver, now, |_, _, _, _| Err::<(), _>(())),
-        Err(())
-    );
-    assert_eq!(
-        execution.admit_fabric(other_branch, other, now, |_, sequence, packet, _| {
-            assert_eq!((sequence, packet.payload()), (3, &b"opaque"[..]));
-            Ok::<_, ()>(())
-        }),
-        Ok(Some(()))
-    );
-    assert_eq!(
-        execution.admit_fabric(other_branch, other, now, must_not_write),
-        Ok(None)
-    );
-    execution.apply_lifecycle_op(&ShardUpdateOp::RemoveParticipant {
-        connection: publisher_id,
-        address: publisher_address,
-    });
-    assert_eq!(
-        execution.admit_fabric(successor, receiver, now, must_not_write),
-        Ok(None)
-    );
-    assert_eq!(
-        execution.offer_fabric(source, publisher, now, now, 4, packet(4)),
-        Err(Rejection::Binding)
-    );
 }

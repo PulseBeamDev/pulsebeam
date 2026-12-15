@@ -34,11 +34,6 @@ pub(in crate::tests) fn assert_direct_delivery(split: bool, before: u64) {
         "no new {} match: {installed} vs {before}",
         local_path(split)
     );
-    assert_eq!(
-        pulsebeam::sim_metrics::routing_counter("fabric_rtp_enqueued"),
-        0,
-        "media went through the compiled route"
-    );
     assert!((1..=1_232).contains(&pulsebeam::sim_metrics::fabric_udp_submission_peak()));
 }
 

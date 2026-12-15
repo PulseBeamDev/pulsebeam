@@ -138,7 +138,6 @@ impl Output {
                     *mid,
                     scope(delivery.authority.id()),
                     (position, &delivery.packet.image.as_view(), output),
-                    None,
                     now,
                 )?;
                 #[cfg(feature = "sim")]
@@ -526,7 +525,7 @@ fn scope(id: NonZeroU64) -> MediaScope {
     MediaScope::new(std::num::NonZeroU128::from(id))
 }
 
-pub(super) fn direct_id(scope: MediaScope) -> Option<NonZeroU64> {
+fn direct_id(scope: MediaScope) -> Option<NonZeroU64> {
     u64::try_from(scope.owner().get())
         .ok()
         .and_then(NonZeroU64::new)

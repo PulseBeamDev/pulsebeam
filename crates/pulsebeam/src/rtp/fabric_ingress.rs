@@ -366,7 +366,6 @@ impl RtpIngress {
         if self.profile == Profile::Av1 && !packet.has_direct_full_tag_protection() {
             return Err(DropReason::Binding);
         }
-        let ready_at = Instant::now();
         let arrival = packet.arrival;
         let primary_index = packet.authenticated_primary_index();
         let protected_bytes = (!packet.is_repair)
@@ -378,7 +377,6 @@ impl RtpIngress {
             .normalize_packet(packet)?
             .map(|(sequence, media)| MediaIngress {
                 arrival,
-                ready_at,
                 position: primary_index.map_or(
                     Position::LowSequence(sequence),
                     Position::AuthenticatedPrimary,
@@ -489,7 +487,6 @@ impl crate::route::fabric::local::Emission {
 
 pub(crate) struct MediaIngress<'a> {
     arrival: Instant,
-    pub ready_at: Instant,
     position: Position,
     protected_bytes: Option<NonZeroU16>,
     media: Normalized<'a>,

@@ -4,8 +4,6 @@ use super::worker::ShardEvent;
 use crate::entity::{ConnectionId, ParticipantId};
 use crate::keys::ParticipantHandle;
 
-#[cfg(test)]
-use crate::participant::event::FabricPublication;
 use crate::participant::event::ParticipantSink;
 use crate::track::{Track, TrackMeta};
 
@@ -68,41 +66,18 @@ pub(super) enum ShardInternalEvent {
         publisher: ParticipantHandle,
         source: crate::shard::router::FabricSourceHandle,
     },
-    FabricRefresh {
-        destination: ParticipantHandle,
-        branch: crate::shard::router::FabricLocalBranch,
-    },
-}
-
-pub(super) enum QueuedPublication {
-    #[cfg(test)]
-    Fabric {
-        publisher: ParticipantHandle,
-        publication: FabricPublication,
-    },
-
-    MediaExport {
-        publisher: ParticipantHandle,
-        source: crate::shard::router::FabricSourceHandle,
-        packet: crate::fabric::SharedPacket,
-        ready_at: std::time::Instant,
-    },
 }
 
 pub(crate) struct EventPipeline {
     participant_events: VecDeque<ParticipantEvent>,
-    track_queue: VecDeque<QueuedPublication>,
     shard_events: VecDeque<ShardEvent>,
-    packet_capacity: usize,
 }
 
 impl EventPipeline {
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             participant_events: VecDeque::with_capacity(cap),
-            track_queue: VecDeque::with_capacity(cap),
             shard_events: VecDeque::with_capacity(cap),
-            packet_capacity: cap,
         }
     }
 
@@ -131,33 +106,6 @@ impl EventPipeline {
         self.participant_events.pop_front()
     }
 
-    fn push_packet(&mut self, packet: QueuedPublication) -> bool {
-        if self.track_queue.len() >= self.packet_capacity {
-            metrics::counter!("routing_drop", "lane" => "packet", "stage" => "pipeline", "origin" => "local").increment(1);
-            #[cfg(feature = "sim")]
-            crate::sim_metrics::record_routing_drop("packet", "pipeline", "local");
-            return false;
-        }
-        self.track_queue.push_back(packet);
-        true
-    }
-
-    pub(super) fn request_fabric_refresh(
-        &mut self,
-        destination: ParticipantHandle,
-        branch: crate::shard::router::FabricLocalBranch,
-    ) {
-        if self.participant_events.len() < self.packet_capacity {
-            self.participant_events
-                .push_back(ParticipantEvent::Internal(
-                    ShardInternalEvent::FabricRefresh {
-                        destination,
-                        branch,
-                    },
-                ));
-        }
-    }
-
     pub fn push_shard_event(&mut self, ev: ShardEvent) {
         self.shard_events.push_back(ev);
     }
@@ -167,18 +115,12 @@ impl EventPipeline {
             .push_back(ParticipantEvent::Control(event));
     }
 
-    pub(super) fn pop_publication(&mut self) -> Option<QueuedPublication> {
-        self.track_queue.pop_front()
-    }
-
     pub fn pop_shard_event(&mut self) -> Option<ShardEvent> {
         self.shard_events.pop_front()
     }
 
     pub fn has_pending(&self) -> bool {
-        !self.participant_events.is_empty()
-            || !self.track_queue.is_empty()
-            || !self.shard_events.is_empty()
+        !self.participant_events.is_empty() || !self.shard_events.is_empty()
     }
 }
 
@@ -308,13 +250,6 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
             ));
     }
 
-    #[inline]
-    fn request_fabric_refresh(&mut self, scope: pulsebeam_rtc::MediaScope) {
-        if let Some(branch) = crate::shard::router::FabricLocalBranch::from_scope(scope) {
-            self.pipeline.request_fabric_refresh(self.key, branch);
-        }
-    }
-
     fn refresh_geometry(
         &mut self,
         source: super::router::FabricSourceHandle,
@@ -340,14 +275,6 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
             ));
     }
 
-    #[cfg(test)]
-    fn publish_fabric_packet(&mut self, publication: FabricPublication) {
-        self.pipeline.push_packet(QueuedPublication::Fabric {
-            publisher: self.key,
-            publication,
-        });
-    }
-
     fn observe_fabric_sender_report(
         &mut self,
         source: crate::shard::router::FabricSourceHandle,
@@ -370,17 +297,7 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
             .as_mut()
             .ok_or(crate::route::fabric::local::Rejection::Binding)?;
         let reference = self.media_clock.as_mut().and_then(|clock| clock.now(now));
-        if let Some(packet) =
-            runtime.publish_media(source, self.key, now, &input, reference.as_ref())?
-        {
-            self.pipeline.push_packet(QueuedPublication::MediaExport {
-                publisher: self.key,
-                source,
-                packet,
-                ready_at: input.ready_at,
-            });
-        }
-        Ok(())
+        runtime.publish_media(source, self.key, now, &input, reference.as_ref())
     }
 
     fn stage_local_rtp_receiver(&mut self, reference: u64) {
@@ -424,58 +341,13 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
 
 #[cfg(test)]
 mod tests {
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::*;
-    use pulsebeam_core::fabric::{FabricPacket, Header, Profile};
-
-    fn packet(sequence: u32) -> FabricPublication {
-        FabricPublication {
-            source: crate::shard::router::FabricSourceHandle::allocate().unwrap(),
-            arrival: pulsebeam_runtime::time::Instant::now(),
-            sequence: u64::from(sequence),
-            packet: FabricPacket::new(
-                Header {
-                    profile: Profile::Opus,
-                    marker: false,
-                    sequence,
-                    timestamp: 480,
-                },
-                &[],
-                std::sync::Arc::<[u8]>::from([0xf8, 0xff, 0xfe]),
-            )
-            .unwrap(),
-        }
-    }
-
     fn identity() -> ParticipantBinding {
         ParticipantBinding {
             participant_id: crate::entity::fixture_participant_id(),
             connection_id: ConnectionId::new(),
             handle: ParticipantHandle::default(),
         }
-    }
-
-    #[test]
-    fn every_event_lands_in_its_own_queue() {
-        let mut pipeline = EventPipeline::with_capacity(4);
-        let who = identity();
-
-        let mut sink = pipeline.participant_sink(who);
-        sink.publish_fabric_packet(packet(1));
-        sink.exit();
-
-        assert!(
-            pipeline.pop_publication().is_some(),
-            "RTP went to the track queue"
-        );
-        assert!(
-            pipeline.pop_participant_event().is_some(),
-            "lifecycle went to participant events"
-        );
-
-        assert!(pipeline.pop_publication().is_none());
-        assert!(pipeline.pop_participant_event().is_none());
     }
 
     #[test]
@@ -496,22 +368,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn the_rtp_packet_queue_is_bounded_and_preserves_order() {
-        let mut pipeline = EventPipeline::with_capacity(2);
-        let mut sink = pipeline.participant_sink(identity());
-        for sequence in 1..=3 {
-            sink.publish_fabric_packet(packet(sequence));
-        }
-        let drained: Vec<_> = std::iter::from_fn(|| pipeline.pop_publication())
-            .map(|queued| match queued {
-                QueuedPublication::Fabric { publication, .. } => publication.sequence,
-                _ => panic!("expected a typed Fabric packet"),
-            })
-            .collect();
-        assert_eq!(drained, vec![1, 2]);
-    }
-
     /// `has_pending` decides whether the shard loops again, so it has to agree with every queue.
     /// One it does not check is work the shard parks on until something else happens to wake it.
     #[test]
@@ -529,11 +385,9 @@ mod tests {
         assert!(pipeline.pop_shard_event().is_some());
         assert!(!pipeline.has_pending());
 
-        pipeline
-            .participant_sink(who)
-            .publish_fabric_packet(packet(1));
-        assert!(pipeline.has_pending(), "so is a Fabric packet");
-        assert!(pipeline.pop_publication().is_some());
+        pipeline.participant_sink(who).exit();
+        assert!(pipeline.has_pending(), "a participant event is work");
+        assert!(pipeline.pop_participant_event().is_some());
         assert!(!pipeline.has_pending(), "and draining it clears the flag");
     }
 }

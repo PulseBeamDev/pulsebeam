@@ -610,16 +610,13 @@ impl Connection {
         &mut self,
         handoff: super::batcher::Handoff,
         authorized: bool,
-        source_expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     ) -> Option<crate::ice_tcp::SubmittedWrite> {
         let direct = self
             .direct_rtp
             .as_ref()
             .and_then(|inbox| inbox.permit(handoff.scope));
-        let authorized = authorized
-            && (super::direct_rtp::direct_id(handoff.scope).is_none() || direct.is_some());
-        let source_expiry =
-            source_expiry.or_else(|| direct.as_ref().and_then(|permit| permit.authority.expiry()));
+        let authorized = authorized && direct.is_some();
+        let source_expiry = direct.as_ref().and_then(|permit| permit.authority.expiry());
         let expiry = match (self.authorization_expiry, source_expiry) {
             (Some(receiver), Some(source)) if source.unix_seconds() < receiver.unix_seconds() => {
                 Some(source)
@@ -983,26 +980,6 @@ impl Connection {
         true
     }
 
-    pub(crate) fn selected_fabric_video_encoding(
-        &self,
-        mid: Mid,
-        track: TrackHandle,
-    ) -> Option<(crate::track::SourceEncoding, u8)> {
-        self.downstream.video.selected_encoding(mid, track)
-    }
-
-    pub(crate) fn fabric_video_output_selects(
-        &self,
-        mid: Mid,
-        source: (TrackHandle, crate::route::fabric::RtpSourceEncoding, u8),
-        selected: bool,
-        active: bool,
-    ) -> bool {
-        self.downstream
-            .video
-            .allows_fabric_encoding(mid, source, selected, active)
-    }
-
     pub(crate) fn whep_rtp_output(
         &self,
         publication: PublicationKey,
@@ -1025,24 +1002,6 @@ impl Connection {
             return None;
         }
         Some((media.mid, self.transport.stream_tx_ssrc(media.mid)?.into()))
-    }
-
-    #[cfg(feature = "sim")]
-    pub(crate) fn has_whep_output(&self) -> bool {
-        self.negotiated
-            .media_sections()
-            .iter()
-            .any(|media| media.receive_publication.is_some())
-    }
-
-    pub(crate) fn bind_local_rtp_output(
-        &mut self,
-        mid: Mid,
-        primary: u32,
-        emission: crate::route::fabric::local::Emission,
-        requires_dd: bool,
-    ) -> bool {
-        self.bind_rtp_output(mid, primary, emission, requires_dd, false)
     }
 
     fn initial_output_frame(&self) -> u16 {
@@ -1069,7 +1028,6 @@ impl Connection {
         primary: u32,
         emission: crate::route::fabric::local::Emission,
         requires_dd: bool,
-        direct: bool,
     ) -> bool {
         use crate::rtp::fabric_egress::{CaptureClock, EndpointHints, Mapping, OutputLeg, Vad};
         use crate::rtp::fabric_ingress::AUDIO_LEVEL_URI;
@@ -1147,7 +1105,7 @@ impl Connection {
             if let Some(pair) = self.transport.fabric_rtp_answer_fid(mid, primary) {
                 leg = leg.with_answer_fid(pair);
             }
-        } else if (requires_dd && (!direct || profile == pulsebeam_core::fabric::Profile::H264))
+        } else if (requires_dd && profile == pulsebeam_core::fabric::Profile::H264)
             || (!requires_dd && profile == pulsebeam_core::fabric::Profile::Av1)
         {
             let Some(pair) = self.ready_fabric_receiver_fid(mid, primary) else {
@@ -1155,18 +1113,14 @@ impl Connection {
             };
             leg = leg.with_answer_fid(pair);
         }
-        if !requires_dd && (direct || profile == pulsebeam_core::fabric::Profile::Av1) {
+        if !requires_dd {
             leg = leg.with_dependency_descriptors(self.initial_output_frame());
         }
         self.attach_fabric_rtp_output(
             leg,
             SourceMetadata {
                 vad: Vad::On,
-                capture: if direct {
-                    CaptureClock::SameSender
-                } else {
-                    CaptureClock::Unmapped
-                },
+                capture: CaptureClock::SameSender,
                 same_topology: false,
             },
         )
@@ -1218,7 +1172,7 @@ impl Connection {
                     || projected_link
                         && (emission.profile() != pulsebeam_core::fabric::Profile::H264
                             || self.requests_decode_target(mid));
-                if !self.bind_rtp_output(mid, primary, emission, selected, true) {
+                if !self.bind_rtp_output(mid, primary, emission, selected) {
                     return false;
                 }
                 let Some(installed) = self.media_egress.get(&mid) else {
@@ -1289,6 +1243,7 @@ impl Connection {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn has_direct_whep_rtp(&self, publication: PublicationKey) -> bool {
         self.direct_rtp
             .as_ref()
@@ -1514,19 +1469,12 @@ impl Connection {
         mid: Mid,
         scope: pulsebeam_rtc::MediaScope,
         packet: CandidatePacket<'_, '_>,
-        video_source: Option<(TrackHandle, crate::route::fabric::RtpSourceEncoding)>,
         now: Instant,
     ) -> Result<(), AdmissionError> {
-        use pulsebeam_core::dd::output::Mode;
-
         self.advance_rtc_clock(now, now);
         let output = self.media_egress.get_mut(&mid).ok_or(AdmissionError::Rtc(
             pulsebeam_rtc::WriteError::UnknownStream,
         ))?;
-        let target = match packet.2.mode {
-            Mode::Filtered(index) => Some(index),
-            Mode::Whole => None,
-        };
         let previous = output.leg.projected_epoch();
         let profile = packet.1.header().profile;
         self.transport
@@ -1543,25 +1491,7 @@ impl Connection {
             };
             metrics::counter!("fabric_rtp_branch_admissions", "profile" => profile).increment(1);
         }
-        if let Some((source, target)) = video_source.zip(target) {
-            self.downstream
-                .video
-                .note_fabric_admission(mid, source, target);
-        }
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn queue_fabric_rtp(
-        &mut self,
-        leg: &mut SenderLeg,
-        scope: pulsebeam_rtc::MediaScope,
-        source: crate::rtp::fabric_egress::SourceMetadata,
-        packet: crate::rtp::fabric_egress::CandidatePacket<'_, '_>,
-        now: Instant,
-    ) -> Result<(), crate::rtp::fabric_egress::AdmissionError> {
-        self.advance_rtc_clock(now, now);
-        self.transport.queue_fabric_rtp(leg, scope, source, packet)
     }
 
     pub(crate) fn prepare_whip_rtp_ingress(
@@ -1911,27 +1841,22 @@ impl Connection {
                 }
             }
             Event::ScopedKeyframeRequested { scope } => {
-                if self.fabric_io_authorized() {
-                    if let Some(authority) = self
+                if self.fabric_io_authorized()
+                    && let Some(authority) = self
                         .direct_rtp
                         .as_ref()
                         .and_then(|inbox| inbox.authority(scope))
+                    && authority.is_live_at(native_data::unix_now())
+                    && self.direct_native_rtp_active(authority)
+                {
+                    authority.request_refresh();
+                    let id = authority.id();
+                    if let Some(scope) = self
+                        .direct_rtp
+                        .as_mut()
+                        .and_then(|inbox| inbox.reset_selection(id))
                     {
-                        if authority.is_live_at(native_data::unix_now())
-                            && self.direct_native_rtp_active(authority)
-                        {
-                            authority.request_refresh();
-                            let id = authority.id();
-                            if let Some(scope) = self
-                                .direct_rtp
-                                .as_mut()
-                                .and_then(|inbox| inbox.reset_selection(id))
-                            {
-                                self.discard_pending_fabric_rtp(scope);
-                            }
-                        }
-                    } else {
-                        events.request_fabric_refresh(scope);
+                        self.discard_pending_fabric_rtp(scope);
                     }
                 }
             }

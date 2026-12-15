@@ -1102,42 +1102,18 @@ impl Connection {
         }
     }
 
-    pub(crate) fn local_rtp_receiver(
-        &self,
-        reference: u64,
-    ) -> Option<(TrackHandle, Mid, u32, pulsebeam_core::fabric::Profile)> {
+    pub(crate) fn local_rtp_receiver(&self, reference: u64) -> Option<TrackHandle> {
         self.ready_rtp_binding(self.native_receivers.receivers.get(&reference)?)
     }
 
-    pub(crate) fn ready_rtp_bindings_for(
-        &self,
-        track: TrackHandle,
-    ) -> impl Iterator<Item = (Mid, u32, pulsebeam_core::fabric::Profile)> + '_ {
-        self.native_receivers
-            .receivers
-            .values()
-            .filter_map(move |receiver| {
-                let (current, mid, primary, profile) = self.ready_rtp_binding(receiver)?;
-                (current == track).then_some((mid, primary, profile))
-            })
-    }
-
-    fn ready_rtp_binding(
-        &self,
-        receiver: &Receiver,
-    ) -> Option<(TrackHandle, Mid, u32, pulsebeam_core::fabric::Profile)> {
-        if !self.native_receivers.receiver_ready(receiver) {
-            return None;
+    fn ready_rtp_binding(&self, receiver: &Receiver) -> Option<TrackHandle> {
+        if self.native_receivers.receiver_ready(receiver)
+            && matches!(receiver.transport, ReceiveTransport::Rtp(_))
+        {
+            receiver.handle
+        } else {
+            None
         }
-        let ReceiveTransport::Rtp(rtp) = &receiver.transport else {
-            return None;
-        };
-        Some((
-            receiver.handle?,
-            rtp.mid(),
-            rtp.ssrc().into(),
-            rtp.fabric_profile,
-        ))
     }
 
     fn apply_native_receiver_gate(

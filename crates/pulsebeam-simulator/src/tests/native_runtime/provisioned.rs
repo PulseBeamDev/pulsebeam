@@ -2547,13 +2547,11 @@ async fn prove_wan_opus_repair(
     })
     .await
     .with_context(|| format!(
-        "fresh Native PCM from the provisioned Opus primary: endpoint RTP={:?}, WAN peak={}, WAN enqueued={}, WAN encode rejected={}, endpoint enqueued={}, egress too large={}, PCM={decoded_pcm}",
+        "fresh Native PCM from the provisioned Opus primary: endpoint RTP={:?}, WAN peak={}, WAN enqueued={}, WAN encode rejected={}, PCM={decoded_pcm}",
         observation.peaks(),
         wan_opus_wire_peak(),
         routing_counter("fabric_network_opus_receive").saturating_sub(before),
         routing_counter("fabric_wan_opus_encode_rejected"),
-        routing_counter("fabric_rtp_enqueued"),
-        routing_counter("fabric_rtp_egress_too_large"),
     ))??;
     let wire = observation.peaks();
     drop(observation);

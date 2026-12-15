@@ -626,9 +626,6 @@ impl ShardWorker {
         // Input can install a transport newer than the turn's input timestamp.
         let now = Instant::now();
         self.drive_endpoints(now, udp_socket);
-        if self.core.flush_stream_buffers(now, SHARD_PIPELINE_BUDGET) == SHARD_PIPELINE_BUDGET {
-            self.tick_budget_hit("pipeline");
-        }
         self.core.poll_writer_completions(cx);
         self.drive_endpoints(now, udp_socket);
         if self.core.flush_participant_events(SHARD_PIPELINE_BUDGET) == SHARD_PIPELINE_BUDGET {

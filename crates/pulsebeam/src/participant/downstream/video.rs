@@ -639,15 +639,6 @@ impl VideoAllocator {
         slot.on_rtp(publication_id, arrival_ts, cache, writer)
     }
 
-    pub(crate) fn selected_encoding(
-        &self,
-        mid: Mid,
-        track: TrackHandle,
-    ) -> Option<(crate::track::SourceEncoding, u8)> {
-        let source = self.tracks.get(track)?.id();
-        self.selected_source(mid.into(), source)
-    }
-
     pub(crate) fn selected_source(
         &self,
         output: VideoOutput,
@@ -668,23 +659,6 @@ impl VideoAllocator {
     ) -> Option<u32> {
         let track = *self.track_handles.get(&publication)?;
         self.tracks.get(track)?.stats()?.wan_allowed_targets(now)
-    }
-
-    pub(crate) fn allows_fabric_encoding(
-        &self,
-        mid: Mid,
-        (track, encoding, target): (TrackHandle, RtpSourceEncoding, u8),
-        selected: bool,
-        active: bool,
-    ) -> bool {
-        self.tracks.get(track).is_some_and(|source| {
-            self.allows_source_encoding(
-                mid.into(),
-                (source.id(), Some(encoding), target),
-                selected,
-                active,
-            )
-        })
     }
 
     pub(crate) fn allows_source_encoding(
@@ -718,17 +692,6 @@ impl VideoAllocator {
                 && slot
                     .fabric_active
                     .is_some_and(|active| matches(active.stream)))
-    }
-
-    pub(crate) fn note_fabric_admission(
-        &mut self,
-        mid: Mid,
-        (track, encoding): (TrackHandle, RtpSourceEncoding),
-        target: u8,
-    ) {
-        if let Some(source) = self.tracks.get(track) {
-            self.note_source_admission(mid.into(), source.id(), Some(encoding), target);
-        }
     }
 
     pub(crate) fn note_source_admission(

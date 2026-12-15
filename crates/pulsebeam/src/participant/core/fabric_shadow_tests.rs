@@ -789,7 +789,7 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
     }
     assert!(publisher.peer.channel(peer_channel).is_some());
     assert!(fabric_confirmation(&mut control, shard.publisher(), None).is_none());
-    shard.flush_receiver_feedback_with_clock(|| publisher.clock.monotonic);
+    shard.flush_receiver_feedback();
     let live = fabric_confirmation(&mut control, shard.publisher(), None)
         .expect("the publication actor accepted the source");
     let id = PublicationKey::Data(live.publication_id.parse().unwrap());
@@ -2976,7 +2976,7 @@ async fn flush_direct_video(
     for _ in 0..20 {
         let (sender, mut sink) = path.origin.with_sink();
         tx.step_with_sink(sender, None, &mut sink);
-        path.origin.assert_no_export(tx.clock.monotonic);
+        path.origin.fire_timers(tx.clock.monotonic);
         if path.available_ingress() < before {
             pulsebeam_runtime::time::sleep_until(tx.clock.monotonic).await;
             return;
@@ -3580,8 +3580,9 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                 );
                 assert_eq!(packet.header.marker, fragment == 1);
                 if let Some(previous) = last_sequence.replace(packet.header.sequence_number) {
-                    let missing =
-                        u16::from(picture == 21 && fragment == 0) * if temporal { 3 } else { 1 };
+                    // Both the temporal refresh pause and the unselected
+                    // spatial layer omit observed packets. Only one never arrived.
+                    let missing = u16::from(picture == 21 && fragment == 0);
                     assert_eq!(
                         packet.header.sequence_number.wrapping_sub(previous),
                         1 + missing,
@@ -4209,6 +4210,9 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
             publisher.step_with_sink(owner, None, &mut sink);
             drive_publication_at(&mut driver, publisher.clock.monotonic).await;
         }
+    }
+    if profile == Profile::Opus {
+        shard.verify_opus_anchor(publication, publisher.clock.monotonic, 102);
     }
     shard.receiver().drain_direct_rtp(publisher.clock.monotonic);
     for (index, (sequence, timestamp, marker, output_sequence, output_timestamp)) in [

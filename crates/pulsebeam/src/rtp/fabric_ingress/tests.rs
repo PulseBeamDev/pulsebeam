@@ -599,7 +599,6 @@ fn endpoint_identity_uses_one_original_across_retry_wrap_and_cutoff() {
     let input =
         |arrival: ShardInstant, sequence, payload: &'static [u8], protected_bytes| MediaIngress {
             arrival: arrival.into(),
-            ready_at: arrival.into(),
             position: Position::LowSequence(sequence),
             protected_bytes: NonZeroU16::new(protected_bytes),
             media: Normalized {

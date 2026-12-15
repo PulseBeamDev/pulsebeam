@@ -1,5 +1,4 @@
 use crate::entity::{ConnectionId, EndpointKey};
-use pulsebeam_core::fabric::BorrowedPacket as PacketView;
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::time::Instant;
 use pulsebeam_runtime::{net, rt::EndpointWrites, sync::oneshot};
@@ -7,10 +6,7 @@ use std::task::Context;
 
 use crate::clock::WallAnchor;
 use crate::route::NodeTransportAddress;
-use crate::route::fabric::local::{Emission, Offers};
-#[cfg(test)]
-use crate::route::fabric::local::{OwnedPacket, Rejection};
-use crate::rtp::fabric_egress::OutputEvidence;
+use crate::route::fabric::local::Emission;
 use crate::shard::events::{ParticipantBindingEvent, ParticipantEvent, ParticipantLifecycleEvent};
 use crate::{
     keys::ParticipantHandle,
@@ -21,7 +17,7 @@ use crate::{
     shard::{
         events::EventPipeline,
         participants::ParticipantRegistry,
-        router::{FabricLocalBranch, FabricSourceHandle, ShardRuntime},
+        router::{FabricSourceHandle, ShardRuntime},
         updates::ShardUpdateApplication,
     },
 };
@@ -246,10 +242,6 @@ impl ShardCore {
         self.execution.registry.wake_rtc(key);
     }
 
-    pub(crate) fn flush_stream_buffers(&mut self, now: Instant, budget: usize) -> usize {
-        self.execution.flush_stream_buffers(now, budget)
-    }
-
     pub(crate) fn flush_participant_events(&mut self, budget: usize) -> usize {
         self.execution.flush_participant_events(budget)
     }
@@ -386,19 +378,9 @@ impl ShardExecution {
             .resolve_mut(key)
             .and_then(|participant| participant.staged_handoff(key))
         {
-            let authorized =
-                Self::authorize_media_handoff(&self.runtime, &mut self.registry, handoff);
-            let source_expiry = FabricLocalBranch::from_scope(handoff.scope)
-                .and_then(|branch| self.runtime.fabric_handoff_owner(branch, key))
-                .and_then(|owner| match owner {
-                    super::router::FabricOwner::Local(source) => {
-                        self.registry.egress_expiry(source)
-                    }
-                    _ => None,
-                });
+            let authorized = Self::authorize_media_handoff(&mut self.registry, handoff);
             if let Some(participant) = self.registry.resolve_mut(key)
-                && let Some(submission) =
-                    participant.dispatch_handoff(handoff, authorized, source_expiry)
+                && let Some(submission) = participant.dispatch_handoff(handoff, authorized)
             {
                 self.writes.track_flow_frame(
                     participant.connection_id,
@@ -435,7 +417,7 @@ impl ShardExecution {
         let mut drained = Vec::new();
         let progressed = self.writes.poll(
             cx,
-            |frame| Self::authorize_media_handoff(&self.runtime, &mut self.registry, frame.handoff),
+            |frame| Self::authorize_media_handoff(&mut self.registry, frame.handoff),
             |frame, accepted| settled.push((frame.handoff, accepted)),
             |_, retirement| drained.push(retirement),
         );
@@ -524,10 +506,9 @@ impl ShardExecution {
     }
 
     fn flush_udp(&mut self, socket: &mut pulsebeam_udp::UdpSocket) -> bool {
-        let runtime = &self.runtime;
         let registry = &mut self.registry;
         let submission = self.udp_send_batch.flush_checked(socket, |handoff| {
-            Self::authorize_media_handoff(runtime, registry, handoff)
+            Self::authorize_media_handoff(registry, handoff)
         });
         self.resolve_media_submissions(submission.handoffs);
         submission.accepted != 0
@@ -543,12 +524,7 @@ impl ShardExecution {
         }
     }
 
-    fn authorize_media_handoff(
-        runtime: &ShardRuntime,
-        registry: &mut ParticipantRegistry,
-        handoff: Handoff,
-    ) -> bool {
-        use crate::shard::router::FabricOwner;
+    fn authorize_media_handoff(registry: &mut ParticipantRegistry, handoff: Handoff) -> bool {
         if handoff
             .scope
             .expires()
@@ -556,43 +532,11 @@ impl ShardExecution {
         {
             return false;
         }
-        let Some(branch) = FabricLocalBranch::from_scope(handoff.scope) else {
-            return registry
-                .resolve_mut(handoff.participant)
-                .is_some_and(|owner| {
-                    owner.direct_rtp_authorizes(handoff.scope) && owner.handoff_pending(handoff.id)
-                });
-        };
-        let allowed = match runtime.fabric_handoff_owner(branch, handoff.participant) {
-            Some(FabricOwner::Local(publisher)) => registry
-                .resolve_mut(publisher)
-                .is_some_and(|owner| owner.fabric_source_authorized(branch.source())),
-            Some(FabricOwner::Network) | None => false,
-        };
-        allowed
-            && handoff.scope.provenance().is_none()
-            && registry
-                .resolve_mut(handoff.participant)
-                .is_some_and(|receiver| {
-                    receiver.fabric_io_authorized()
-                        && receiver.handoff_pending(handoff.id)
-                        && runtime.fabric_dd_source(branch.source()).is_none_or(
-                            |(track, encoding)| {
-                                runtime.fabric_branch_target(branch).is_some_and(|target| {
-                                    runtime
-                                        .rtp_subscription_for(handoff.participant, branch)
-                                        .is_some_and(|(mid, slot)| {
-                                            receiver.fabric_video_output_selects(
-                                                mid,
-                                                (track, encoding, target),
-                                                slot.selected == Some(branch),
-                                                slot.active == Some(branch),
-                                            )
-                                        })
-                                })
-                            },
-                        )
-                })
+        registry
+            .resolve_mut(handoff.participant)
+            .is_some_and(|owner| {
+                owner.direct_rtp_authorizes(handoff.scope) && owner.handoff_pending(handoff.id)
+            })
     }
 
     pub(super) fn install_live_network_child(
@@ -621,7 +565,7 @@ impl ShardExecution {
         if publication.kind() != crate::entity::TrackKind::Data
             || self.runtime.imported_source(track).is_some()
         {
-            self.bind_installed_fabric_rtp_receivers(track, publication);
+            self.bind_import_receivers(track);
         } else {
             for member in self.runtime.fabric_subscribers(track) {
                 if let Some(receiver) = self.registry.resolve_mut(member) {
@@ -749,8 +693,13 @@ impl ShardExecution {
                     self.runtime
                         .request_publisher_refresh(source, now, |owner, ssrc| {
                             owner == publisher
-                                && Self::deliver_fabric_refresh(registry, source, publisher, ssrc)
+                                && registry.resolve_mut(owner).is_some_and(|participant| {
+                                    participant.request_fabric_refresh(source, ssrc)
+                                })
                         });
+                if refreshed {
+                    registry.wake_rtc(publisher);
+                }
                 // Initial feedback establishes a real window, which may arrive
                 // before any child can see the keyframe. Request one more once
                 // a downstream WAN route can actually carry it.
@@ -951,12 +900,6 @@ impl ShardExecution {
                         .is_none_or(|handle| self.runtime.fabric_plan(handle).is_none()),
                     "track plan removal must precede runtime retirement"
                 );
-                if let Some(track) = self.runtime.track_handle(*publication_id) {
-                    let destinations: Vec<_> = self.runtime.fabric_subscribers(track).collect();
-                    for destination in destinations {
-                        self.retire_rtp_subscription(track, destination);
-                    }
-                }
                 self.runtime.retire_track(*publication_id);
             }
         }
@@ -1032,7 +975,6 @@ impl ShardExecution {
                             direct: self.runtime.direct_source(source),
                         });
                 }
-                self.bind_installed_fabric_rtp_receivers(track, meta.id);
             } else {
                 for (source, _, _, _) in installed {
                     if let Some(owner) = self.registry.resolve_mut(handle) {
@@ -1047,7 +989,6 @@ impl ShardExecution {
             && let Some((source, emission)) = self.install_local_rtp_ingress(track, handle, ingress)
             && let Some(incarnation) = self.runtime.fabric_incarnation(source)
         {
-            let publication = meta.id;
             self.pipeline
                 .push_shard_event(ShardEvent::LocalFabricRtpSourceReady {
                     meta,
@@ -1056,7 +997,6 @@ impl ShardExecution {
                     emission,
                     direct: self.runtime.direct_source(source),
                 });
-            self.bind_installed_fabric_rtp_receivers(track, publication);
         }
         true
     }
@@ -1138,16 +1078,11 @@ impl ShardExecution {
             })
             .collect();
         let previous = self.has_planned_subscribers(track);
-        for &(destination, target) in &revoke {
-            if target.receiver.is_none() {
-                self.retire_rtp_subscription(track, destination);
-            }
-        }
         self.runtime
             .change_fabric_interests(track, &revoke, &subscribe);
         self.update_fabric_demand(track, change.publication, previous);
         for (destination, _) in subscribe {
-            self.bind_fabric_rtp_receiver(track, change.publication, destination);
+            self.bind_import_receiver(track, destination);
             if change.publication.kind() == crate::entity::TrackKind::Data
                 && let Some(receiver) = self.registry.resolve_mut(destination)
             {
@@ -1179,71 +1114,36 @@ impl ShardExecution {
         }
     }
 
-    fn bind_installed_fabric_rtp_receivers(
-        &mut self,
-        track: crate::keys::TrackHandle,
-        publication: crate::entity::PublicationKey,
-    ) {
+    fn bind_import_receivers(&mut self, track: crate::keys::TrackHandle) {
         let mut destinations = Vec::new();
         destinations.extend(self.runtime.fabric_subscribers(track));
         for destination in destinations {
-            self.bind_fabric_rtp_receiver(track, publication, destination);
+            self.bind_import_receiver(track, destination);
         }
     }
 
-    fn bind_fabric_rtp_receiver(
+    fn bind_import_receiver(
         &mut self,
         track: crate::keys::TrackHandle,
-        publication: crate::entity::PublicationKey,
         destination: ParticipantHandle,
     ) {
-        if let Some(source) = self.runtime.imported_source(track) {
-            if let Some(control) = &self.runtime.fabric
-                && let Some(receiver) = self.registry.resolve_mut(destination)
-            {
-                let mut installed = false;
-                for grant in self.runtime.fabric_grants(track, destination) {
-                    installed |= receiver.install_direct_rtp(
-                        control,
-                        source,
-                        crate::participant::DirectInput::Link,
-                        grant.clone(),
-                        &self.fabric_wakes,
-                    );
-                }
-                if installed {
-                    self.registry.wake_rtc(destination);
-                }
-            }
-            return;
-        }
-        let whole_profile = self
-            .runtime
-            .fabric_source_for_track(track)
-            .filter(|&source| self.runtime.fabric_dd_source(source).is_none())
-            .and_then(|source| self.runtime.fabric_emission(source))
-            .map(Emission::profile);
-        let Some(receiver) = self.registry.resolve_mut(destination) else {
-            return;
-        };
-        if let Some(profile) = whole_profile
-            && let Some((mid, primary)) = receiver.whep_rtp_output(publication, profile)
+        if let Some(source) = self.runtime.imported_source(track)
+            && let Some(control) = &self.runtime.fabric
+            && let Some(receiver) = self.registry.resolve_mut(destination)
         {
-            if receiver.has_direct_whep_rtp(publication)
-                || self
-                    .runtime
-                    .fabric_source_for_track(track)
-                    .and_then(|source| self.runtime.direct_source(source))
-                    .is_some()
-            {
-                return;
+            let mut installed = false;
+            for grant in self.runtime.fabric_grants(track, destination) {
+                installed |= receiver.install_direct_rtp(
+                    control,
+                    source,
+                    crate::participant::DirectInput::Link,
+                    grant.clone(),
+                    &self.fabric_wakes,
+                );
             }
-            self.bind_ready_fabric_rtp(destination, track, mid, primary, profile, false);
-            return;
-        }
-        let bindings = receiver.ready_rtp_bindings_for(track).collect::<Vec<_>>();
-        for (mid, primary, negotiated) in bindings {
-            self.bind_ready_fabric_rtp(destination, track, mid, primary, negotiated, true);
+            if installed {
+                self.registry.wake_rtc(destination);
+            }
         }
     }
 
@@ -1257,7 +1157,7 @@ impl ShardExecution {
         let primary = ingress.primary_ssrc();
         let refresh = ingress.refreshable();
         let repair = ingress.repairable();
-        if !self.fabric_io_authorized(publisher) {
+        if self.runtime.fabric.is_none() || !self.fabric_io_authorized(publisher) {
             return None;
         }
         let encoding = ingress.source_encoding()?;
@@ -1272,9 +1172,7 @@ impl ShardExecution {
             self.runtime.retire_fabric_source(source);
             return None;
         }
-        if self.runtime.fabric.is_some()
-            && let Some(owner) = self.registry.resolve_mut(publisher)
-        {
+        if let Some(owner) = self.registry.resolve_mut(publisher) {
             let measure = emission.selects_dd_encoding();
             let feedback = refresh || measure || repair;
             let channel = feedback
@@ -1293,7 +1191,7 @@ impl ShardExecution {
                 }
             }
         }
-        if self.runtime.fabric.is_some() && self.runtime.direct_source(source).is_none() {
+        if self.runtime.direct_source(source).is_none() {
             if let Some(owner) = self.registry.resolve_mut(publisher) {
                 owner.detach_fabric_media_source(source);
             }
@@ -1326,46 +1224,6 @@ impl ShardExecution {
             refresh_ssrc.is_some(),
             encoding,
         )
-    }
-
-    pub(super) fn install_fabric_branch(
-        &mut self,
-        track: crate::keys::TrackHandle,
-        source: FabricSourceHandle,
-        destination: ParticipantHandle,
-        receiver: Emission,
-    ) -> Option<FabricLocalBranch> {
-        if !self.fabric_io_authorized(destination) {
-            return None;
-        }
-        self.runtime
-            .install_fabric_branch(track, source, destination, receiver, None)
-    }
-
-    /// Install an explicitly qualified filtered candidate. The ordinary RTP
-    /// writer cannot drain it before DD output bootstrap is implemented.
-    #[cfg(test)]
-    pub(super) fn install_fabric_filtered_branch(
-        &mut self,
-        track: crate::keys::TrackHandle,
-        source: FabricSourceHandle,
-        destination: ParticipantHandle,
-        receiver: Emission,
-        target: pulsebeam_core::dd::evidence::DecodeTarget,
-        now: Instant,
-    ) -> Option<FabricLocalBranch> {
-        if !self.fabric_io_authorized(destination) {
-            return None;
-        }
-        let branch = self.runtime.install_fabric_branch(
-            track,
-            source,
-            destination,
-            receiver,
-            Some(target),
-        )?;
-        self.request_fabric_refresh(destination, branch, now);
-        Some(branch)
     }
 
     fn attach_fabric_ingress(
@@ -1506,473 +1364,17 @@ impl ShardExecution {
         true
     }
 
-    #[cfg(test)]
-    pub(super) fn offer_fabric(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        now: Instant,
-        arrival: Instant,
-        sequence: u64,
-        packet: OwnedPacket,
-    ) -> Result<Offers, Rejection> {
-        self.offer_fabric_publication(
-            publisher,
-            now,
-            crate::participant::event::FabricPublication {
-                source,
-                arrival,
-                sequence,
-                packet,
-            },
-        )
-    }
-
-    #[cfg(test)]
-    fn offer_fabric_publication(
-        &mut self,
-        publisher: ParticipantHandle,
-        now: Instant,
-        publication: crate::participant::event::FabricPublication,
-    ) -> Result<Offers, Rejection> {
-        let crate::participant::event::FabricPublication {
-            source,
-            arrival,
-            sequence,
-            packet,
-        } = publication;
-        if !self.fabric_publisher_authorized(publisher, source) {
-            return Err(Rejection::Binding);
-        }
-        let report = self
-            .runtime
-            .offer_fabric(source, publisher, now, arrival, sequence, packet)?;
-        self.drain_fabric_rtp(source, now);
-        self.refresh_after_fabric_offer(source, now, &report);
-        Ok(report)
-    }
-
-    fn refresh_after_fabric_offer(
-        &mut self,
-        source: FabricSourceHandle,
-        now: Instant,
-        report: &Offers,
-    ) {
-        if let Some((branch, destination)) = self.awaiting_fabric_refresh(source, report) {
-            self.request_fabric_refresh(destination, branch, now);
-        }
-    }
-
-    fn awaiting_fabric_refresh(
-        &mut self,
-        source: FabricSourceHandle,
-        report: &Offers,
-    ) -> Option<(FabricLocalBranch, ParticipantHandle)> {
-        if report.awaiting_entry == 0 && report.suspended == 0 {
-            return None;
-        }
-        let registry = &mut self.registry;
-        self.runtime.awaiting_fabric_refresh(source, |destination| {
-            registry
-                .resolve_mut(destination)
-                .is_some_and(|owner| owner.fabric_io_authorized())
-        })
-    }
-
-    fn local_rtp_profile_enabled(profile: pulsebeam_core::fabric::Profile) -> bool {
-        use pulsebeam_core::fabric::Profile;
-        profile == Profile::Opus || profile.is_video()
-    }
-
     fn stage_local_rtp_receiver(&mut self, destination: ParticipantHandle, reference: u64) {
         let Some(receiver) = self.registry.resolve_mut(destination) else {
             return;
         };
-        let rtp = receiver.local_rtp_receiver(reference);
-        let Some(track) = rtp
-            .map(|(track, ..)| track)
+        let Some(track) = receiver
+            .local_rtp_receiver(reference)
             .or_else(|| receiver.pending_data_source(reference))
         else {
             return;
         };
-        if self.runtime.imported_source(track).is_some()
-            && let Some(publication) = self.runtime.publication_id(track)
-        {
-            self.bind_fabric_rtp_receiver(track, publication, destination);
-        } else if let Some((_, mid, primary, profile)) = rtp {
-            self.bind_ready_fabric_rtp(destination, track, mid, primary, profile, true);
-        }
-    }
-
-    fn bind_ready_fabric_rtp(
-        &mut self,
-        destination: ParticipantHandle,
-        track: crate::keys::TrackHandle,
-        mid: crate::media::Mid,
-        primary: u32,
-        profile: pulsebeam_core::fabric::Profile,
-        managed: bool,
-    ) {
-        if !Self::local_rtp_profile_enabled(profile) {
-            return;
-        }
-        let Some(receiver) = self.registry.resolve_mut(destination) else {
-            return;
-        };
-        let track_source = self.runtime.fabric_source_for_track(track);
-        let whole = track_source.filter(|&source| self.runtime.fabric_dd_source(source).is_none());
-        let selected = whole
-            .is_none()
-            .then(|| receiver.selected_fabric_video_encoding(mid, track))
-            .flatten();
-        let slot = self.runtime.rtp_subscription(destination, mid);
-        let mut committed = None;
-        if let Some(bound) = slot.selected.or(slot.active) {
-            let active = slot.active;
-            let live = |branch| {
-                self.runtime
-                    .fabric_handoff_owner(branch, destination)
-                    .is_some()
-            };
-            committed = active.filter(|&branch| live(branch));
-            let bound_live = live(bound);
-            if let Some(branch) = active.filter(|branch| Some(*branch) != committed) {
-                self.retire_bound_fabric_rtp(destination, branch);
-            }
-            if !bound_live && Some(bound) != active {
-                self.retire_bound_fabric_rtp(destination, bound);
-            }
-            if bound_live {
-                if Some(bound.source()) == whole {
-                    return;
-                }
-                if self.runtime.fabric_dd_source(bound.source()).is_some_and(
-                    |(bound_track, encoding)| {
-                        track == bound_track
-                            && selected.is_some_and(|(selected, target)| {
-                                selected.matches(encoding.primary, encoding.rid)
-                                    && self.runtime.fabric_branch_target(bound) == Some(target)
-                            })
-                    },
-                ) {
-                    return;
-                }
-                // A new request can replace a staged branch, but it cannot replace
-                // the sender's committed epoch until a qualified packet is accepted.
-                if Some(bound) != committed {
-                    self.retire_bound_fabric_rtp(destination, bound);
-                }
-            }
-            if selected.is_none()
-                && let Some(branch) = committed.take()
-            {
-                self.retire_bound_fabric_rtp(destination, branch);
-            }
-        }
-        let source = match selected {
-            Some((encoding, _)) => self.runtime.fabric_source_for_encoding(track, encoding),
-            _ => track_source,
-        };
-        let Some(source) = source else { return };
-        let Some(emission) = self
-            .runtime
-            .fabric_emission(source)
-            .filter(|emission| emission.profile() == profile)
-        else {
-            return;
-        };
-        let requires_dd = self.runtime.fabric_dd_source(source).is_some();
-        let vp9_dd = profile == pulsebeam_core::fabric::Profile::Vp9 && emission.carries_video_dd();
-        if (requires_dd && selected.is_none()) || (managed && vp9_dd && !requires_dd) {
-            return;
-        }
-        if self.runtime.source_origin(track).is_none() {
-            return;
-        }
-        let reuse = committed.filter(|&branch| {
-            branch.source() == source
-                && self.runtime.fabric_branch_target(branch) == selected.map(|(_, target)| target)
-        });
-        let branch = if reuse.is_some() {
-            reuse
-        } else if requires_dd {
-            let Some(target) = selected
-                .and_then(|(_, index)| pulsebeam_core::dd::evidence::DecodeTarget::new(index))
-            else {
-                return;
-            };
-            if !self.fabric_io_authorized(destination) {
-                return;
-            }
-
-            self.runtime
-                .install_fabric_branch(track, source, destination, emission, Some(target))
-        } else {
-            self.install_fabric_branch(track, source, destination, emission)
-        };
-        let Some(branch) = branch else { return };
-        if !self
-            .registry
-            .resolve_mut(destination)
-            .is_some_and(|owner| owner.bind_local_rtp_output(mid, primary, emission, requires_dd))
-        {
-            if reuse.is_none() {
-                self.runtime.retire_fabric_branch(branch, destination);
-            }
-            return;
-        }
-        self.runtime
-            .stage_rtp_subscription(destination, mid, branch);
-        if requires_dd
-            || matches!(
-                profile,
-                pulsebeam_core::fabric::Profile::H264 | pulsebeam_core::fabric::Profile::Av1
-            )
-        {
-            self.pipeline.request_fabric_refresh(destination, branch);
-        }
-    }
-
-    fn retire_rtp_subscription(
-        &mut self,
-        track: crate::keys::TrackHandle,
-        destination: ParticipantHandle,
-    ) {
-        let branches: arrayvec::ArrayVec<_, { crate::route::fabric::local::MAX_BRANCHES * 2 }> =
-            self.runtime
-                .rtp_subscription_branches(track, destination)
-                .collect();
-        for branch in branches {
-            self.retire_bound_fabric_rtp(destination, branch);
-        }
-    }
-
-    fn retire_bound_fabric_rtp(
-        &mut self,
-        destination: ParticipantHandle,
-        branch: FabricLocalBranch,
-    ) {
-        let active_mid = self
-            .runtime
-            .remove_rtp_subscription_branch(destination, branch);
-        self.runtime.retire_fabric_branch(branch, destination);
-        if let Some(scope) = branch.scope()
-            && let Some(receiver) = self.registry.resolve_mut(destination)
-        {
-            receiver.retire_fabric_rtp_scope(scope, active_mid);
-            self.registry.wake_rtc(destination);
-        }
-    }
-
-    fn drain_fabric_rtp(&mut self, source: FabricSourceHandle, now: Instant) {
-        let branches: [_; crate::route::fabric::local::MAX_BRANCHES] = {
-            let mut iter = self.runtime.fabric_destinations(source);
-            std::array::from_fn(|_| iter.next())
-        };
-        for (branch, destination) in branches.into_iter().flatten() {
-            let video_source = self.runtime.fabric_dd_source(source);
-            let Some((mid, slot)) = self.runtime.rtp_subscription_for(destination, branch) else {
-                continue;
-            };
-            let Some(scope) = branch.scope() else {
-                continue;
-            };
-            if let Some((track, encoding)) = video_source
-                && !self
-                    .runtime
-                    .fabric_branch_target(branch)
-                    .is_some_and(|target| {
-                        self.registry
-                            .resolve_mut(destination)
-                            .is_some_and(|receiver| {
-                                receiver.fabric_video_output_selects(
-                                    mid,
-                                    (track, encoding, target),
-                                    slot.selected == Some(branch),
-                                    slot.active == Some(branch),
-                                )
-                            })
-                    })
-            {
-                continue;
-            }
-            // One ordered DD offer can release a burst. Each successful
-            // admission consumes one item from this bounded queue.
-            loop {
-                match self.admit_fabric(
-                    branch,
-                    destination,
-                    now,
-                    |receiver, sequence, packet, evidence| {
-                        receiver.queue_bound_fabric_rtp(
-                            mid,
-                            scope,
-                            (sequence, &packet, evidence),
-                            video_source,
-                            now,
-                        )?;
-                        Ok::<_, crate::rtp::fabric_egress::AdmissionError>(packet.header().profile)
-                    },
-                ) {
-                    Ok(Some(_profile)) => {
-                        if let Some(branch) =
-                            self.runtime
-                                .commit_rtp_subscription(destination, mid, branch)
-                        {
-                            self.retire_bound_fabric_rtp(destination, branch);
-                        }
-                        if let Some(_receiver) = self.registry.resolve_mut(destination) {
-                            #[cfg(feature = "sim")]
-                            let whep = _receiver.has_whep_output();
-                            self.registry.wake_rtc(destination);
-                            #[cfg(feature = "sim")]
-                            {
-                                crate::sim_metrics::record_routing_counter("fabric_rtp_enqueued");
-                                if whep {
-                                    crate::sim_metrics::record_routing_counter(
-                                        "fabric_whep_rtp_enqueued",
-                                    );
-                                }
-                                if matches!(
-                                    self.runtime.fabric_handoff_owner(branch, destination),
-                                    Some(crate::shard::router::FabricOwner::Local(_))
-                                ) {
-                                    use pulsebeam_core::fabric::Profile;
-                                    match _profile {
-                                        Profile::Opus => {
-                                            crate::sim_metrics::record_routing_counter(
-                                                "fabric_rtp_opus_local_enqueued",
-                                            );
-                                        }
-                                        Profile::H264 => {
-                                            crate::sim_metrics::record_routing_counter(
-                                                "fabric_rtp_h264_local_enqueued",
-                                            );
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(reason) => {
-                        #[cfg(feature = "sim")]
-                        if reason
-                            == crate::rtp::fabric_egress::AdmissionError::Rtc(
-                                pulsebeam_rtc::WriteError::RtpTooLarge,
-                            )
-                        {
-                            crate::sim_metrics::record_routing_counter(
-                                "fabric_rtp_egress_too_large",
-                            );
-                        }
-                        tracing::debug!(?reason, "Could not enqueue local Fabric RTP");
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn write_fabric_rtp(
-        &mut self,
-        branch: FabricLocalBranch,
-        destination: ParticipantHandle,
-        now: Instant,
-        leg: &mut crate::rtp::fabric_egress::SenderLeg,
-        source: crate::rtp::fabric_egress::SourceMetadata,
-    ) -> Result<Option<()>, crate::rtp::fabric_egress::AdmissionError> {
-        let scope = branch.scope().unwrap();
-        let admitted = self.admit_fabric(
-            branch,
-            destination,
-            now,
-            |receiver, sequence, packet, evidence| {
-                receiver.queue_fabric_rtp(leg, scope, source, (sequence, &packet, evidence), now)
-            },
-        )?;
-        if admitted.is_some() {
-            self.registry.wake_rtc(destination);
-        }
-        Ok(admitted)
-    }
-
-    fn admit_fabric<T, E>(
-        &mut self,
-        handle: FabricLocalBranch,
-        destination: ParticipantHandle,
-        now: Instant,
-        write: impl FnOnce(
-            &mut crate::participant::Connection,
-            u64,
-            PacketView<'_>,
-            OutputEvidence,
-        ) -> Result<T, E>,
-    ) -> Result<Option<T>, E> {
-        use crate::shard::router::FabricOwner;
-        let Some(owner) = self.runtime.fabric_handoff_owner(handle, destination) else {
-            return Ok(None);
-        };
-        if let FabricOwner::Local(publisher) = owner
-            && !self.fabric_publisher_authorized(publisher, handle.source())
-        {
-            return Ok(None);
-        }
-        if !self.fabric_io_authorized(destination) {
-            return Ok(None);
-        }
-        let Some(receiver) = self.registry.resolve_mut(destination) else {
-            return Ok(None);
-        };
-        self.runtime
-            .admit_fabric(handle, destination, now, |sequence, packet, evidence| {
-                write(receiver, sequence, packet, evidence)
-            })
-    }
-
-    fn reset_fabric_output(&mut self, destination: ParticipantHandle, branch: FabricLocalBranch) {
-        if self.runtime.lose_fabric_output_context(branch, destination)
-            && let Some(scope) = branch.scope()
-            && let Some(receiver) = self.registry.resolve_mut(destination)
-            && receiver.discard_pending_fabric_rtp(scope)
-        {
-            self.registry.wake_rtc(destination);
-        }
-    }
-
-    fn request_fabric_refresh(
-        &mut self,
-        destination: ParticipantHandle,
-        branch: FabricLocalBranch,
-        now: Instant,
-    ) {
-        if !self.fabric_refresh_receiver_authorized(destination) {
-            return;
-        }
-
-        let registry = &mut self.registry;
-        self.runtime
-            .request_fabric_refresh(branch, destination, now, |publisher, ssrc| {
-                Self::deliver_fabric_refresh(registry, branch.source(), publisher, ssrc)
-            });
-    }
-
-    fn deliver_fabric_refresh(
-        registry: &mut ParticipantRegistry,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        ssrc: u32,
-    ) -> bool {
-        let Some(owner) = registry.resolve_mut(publisher) else {
-            return false;
-        };
-        if !owner.request_fabric_refresh(source, ssrc) {
-            return false;
-        }
-        registry.wake_rtc(publisher);
-        true
+        self.bind_import_receiver(track, destination);
     }
 
     fn poll_direct_refreshes(
@@ -2002,10 +1404,6 @@ impl ShardExecution {
             });
         }
         deadline
-    }
-
-    fn fabric_refresh_receiver_authorized(&mut self, participant: ParticipantHandle) -> bool {
-        self.fabric_io_authorized(participant)
     }
 
     fn fabric_io_authorized(&mut self, participant: ParticipantHandle) -> bool {
@@ -2078,53 +1476,7 @@ impl ShardExecution {
         self.registry.wake_rtc(key);
     }
 
-    pub(crate) fn flush_stream_buffers(&mut self, now: Instant, budget: usize) -> usize {
-        debug_assert!(budget > 0);
-        use crate::shard::events::QueuedPublication;
-        let mut processed = 0;
-        while processed < budget {
-            let Some(queued) = self.pipeline.pop_publication() else {
-                break;
-            };
-            processed = processed.saturating_add(1);
-            match queued {
-                QueuedPublication::MediaExport {
-                    publisher,
-                    source,
-                    packet,
-                    ready_at,
-                } => {
-                    if self.fabric_publisher_authorized(publisher, source)
-                        && let Ok(report) = self.runtime.export_media(source, now, packet, ready_at)
-                    {
-                        self.drain_fabric_rtp(source, now);
-                        self.refresh_after_fabric_offer(source, now, &report);
-                    }
-                    continue;
-                }
-
-                #[cfg(test)]
-                QueuedPublication::Fabric {
-                    publisher,
-                    publication,
-                } => {
-                    let _ = self.offer_fabric_publication(publisher, now, publication);
-                    continue;
-                }
-            }
-        }
-        processed
-    }
-
     pub(crate) fn flush_participant_events(&mut self, budget: usize) -> usize {
-        self.flush_participant_events_with_clock(budget, Instant::now)
-    }
-
-    fn flush_participant_events_with_clock(
-        &mut self,
-        budget: usize,
-        now: impl Fn() -> Instant,
-    ) -> usize {
         debug_assert!(budget > 0);
         let mut processed = 0;
         while processed < budget {
@@ -2207,20 +1559,6 @@ impl ShardExecution {
                         source,
                     } => {
                         self.runtime.fence_local_fabric_source(source, publisher);
-                    }
-                    crate::shard::events::ShardInternalEvent::FabricRefresh {
-                        destination,
-                        branch,
-                    } => {
-                        if self.fabric_refresh_receiver_authorized(destination) {
-                            self.reset_fabric_output(destination, branch);
-                            match self.runtime.fabric_handoff_owner(branch, destination) {
-                                Some(crate::shard::router::FabricOwner::Local(_)) => {
-                                    self.request_fabric_refresh(destination, branch, now());
-                                }
-                                Some(crate::shard::router::FabricOwner::Network) | None => {}
-                            }
-                        }
                     }
                 },
             }

@@ -171,13 +171,6 @@ impl ParticipantRegistry {
         self.schedule.wake(handle);
     }
 
-    pub(super) fn egress_expiry(
-        &self,
-        handle: ParticipantHandle,
-    ) -> Option<pulsebeam_core::auth::AuthorizationExpiry> {
-        self.participants.get(handle)?.authorization_expiry()
-    }
-
     pub fn remove(
         &mut self,
         connection: ConnectionId,

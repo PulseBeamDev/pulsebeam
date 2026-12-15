@@ -1,4 +1,3 @@
-use pulsebeam_core::rtp_window::{Receipts, Repeated};
 use std::num::NonZeroU64;
 
 use crate::{entity::PublicationKey, route::NodeRouteAddress};
@@ -77,47 +76,3 @@ impl WindowTiming {
             .then_some(self.capture)
     }
 }
-
-const POSITIONS: u64 = Receipts::<64>::SPAN as u64;
-
-#[derive(Default)]
-pub struct LiveAdmissions(Receipts<64>);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LiveOffer {
-    Enqueued,
-    Refused,
-    Duplicate,
-    Stale,
-    AheadOfSource,
-}
-
-impl LiveAdmissions {
-    /// `source_high` is the canonical identity owner's validated high-water
-    /// mark, not a wire sequence or a number supplied by the output. Advance
-    /// retirement even when the queue is full, but consume this position only
-    /// if `enqueue` returns true. The closure must not publish on refusal.
-    pub fn offer(
-        &mut self,
-        source_high: u64,
-        sequence: u64,
-        enqueue: impl FnOnce() -> bool,
-    ) -> LiveOffer {
-        if sequence > source_high {
-            return LiveOffer::AheadOfSource;
-        }
-        self.0.advance(source_high);
-        match self.0.check(sequence) {
-            Err(Repeated::Stale) => LiveOffer::Stale,
-            Err(Repeated::Duplicate) => LiveOffer::Duplicate,
-            Ok(()) if !enqueue() => LiveOffer::Refused,
-            Ok(()) => {
-                self.0.record(sequence);
-                LiveOffer::Enqueued
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests;
