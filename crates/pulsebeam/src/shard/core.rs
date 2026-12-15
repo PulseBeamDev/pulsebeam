@@ -41,16 +41,6 @@ pub(crate) struct ShardCore {
     updates: ShardUpdateApplication,
 }
 
-#[derive(Clone, Copy)]
-struct ActivePublisherInterest {
-    track: crate::keys::TrackHandle,
-    lease: crate::shard_update::PublisherInterest,
-    refresh_at: Instant,
-    refreshed_live_path: bool,
-}
-
-const MAX_PUBLISHER_INTERESTS: usize = 128;
-
 struct PendingRtcInstall {
     transport: NodeTransportAddress,
     config: ConnectionConfig,
@@ -74,7 +64,6 @@ pub(crate) struct ShardExecution {
     retiring: HashMap<ConnectionId, TcpRetirement>,
     packet_drains: HashMap<PacketCutoff, PacketDrain>,
     pub(super) runtime: ShardRuntime,
-    publisher_interests: Vec<ActivePublisherInterest>,
     pipeline: EventPipeline,
     wall: WallAnchor,
 }
@@ -194,7 +183,6 @@ impl ShardCore {
     }
 
     pub(super) fn begin_endpoint_turns(&mut self, now: Instant, budget: usize) -> usize {
-        self.execution.fire_timers(now);
         self.execution.registry.begin(now, budget)
     }
 
@@ -225,7 +213,6 @@ impl ShardExecution {
             retiring: HashMap::new(),
             packet_drains: Default::default(),
             runtime,
-            publisher_interests: Vec::new(),
             pipeline: EventPipeline::with_capacity(PARTICIPANT_CAPACITY_HINT),
             wall,
         }
@@ -380,102 +367,14 @@ impl ShardExecution {
         lease: crate::shard_update::PublisherInterest,
         now: Instant,
     ) {
-        if now >= lease.expires {
-            return;
-        }
-        let Some((participant, _)) = self.authorized_rtp_publisher_source(lease.publisher) else {
-            return;
-        };
-        let Some(track) = self.runtime.track_handle(lease.publisher.publication) else {
-            return;
-        };
-        if let Some(current) = self
-            .publisher_interests
-            .iter_mut()
-            .find(|entry| entry.track == track)
+        if now < lease.expires
+            && let Some((participant, source)) =
+                self.authorized_rtp_publisher_source(lease.publisher)
+            && let Some(primary) = self.runtime.publisher_primary(source)
+            && let Some(owner) = self.registry.resolve_mut(participant)
         {
-            if current.lease.publisher == lease.publisher {
-                current.lease.expires = current.lease.expires.max(lease.expires);
-                return;
-            }
-            *current = ActivePublisherInterest {
-                track,
-                lease,
-                refresh_at: now,
-                refreshed_live_path: false,
-            };
-        } else if self.publisher_interests.len() < MAX_PUBLISHER_INTERESTS {
-            self.publisher_interests.push(ActivePublisherInterest {
-                track,
-                lease,
-                refresh_at: now,
-                refreshed_live_path: false,
-            });
-        } else {
-            return;
-        }
-        if let Some(owner) = self.registry.resolve_mut(participant) {
-            owner.native_rtp_demand(lease.publisher.publication, true);
+            owner.renew_peer_interest(primary, source, lease.expires, now);
             self.registry.wake_rtc(participant);
-        }
-    }
-
-    fn advance_publisher_interests(&mut self, now: Instant) {
-        let mut index = 0;
-        while let Some(entry) = self.publisher_interests.get(index) {
-            let ActivePublisherInterest {
-                track,
-                lease,
-                refresh_at,
-                refreshed_live_path,
-            } = *entry;
-            if now >= lease.expires {
-                self.publisher_interests.swap_remove(index);
-                if !self.has_planned_subscribers(track)
-                    && let Some((participant, _)) = self.rtp_publisher_source(lease.publisher)
-                    && let Some(owner) = self.registry.resolve_mut(participant)
-                {
-                    owner.native_rtp_demand(lease.publisher.publication, false);
-                    self.registry.wake_rtc(participant);
-                }
-                continue;
-            }
-            if now >= refresh_at {
-                let Some((publisher, source)) =
-                    self.authorized_rtp_publisher_source(lease.publisher)
-                else {
-                    self.publisher_interests.swap_remove(index);
-                    continue;
-                };
-                if let Some(interest) = self.publisher_interests.get_mut(index) {
-                    interest.refresh_at = now
-                        .checked_add(crate::track::KEYFRAME_DEBOUNCE)
-                        .unwrap_or(lease.expires);
-                }
-                let live_path = self
-                    .runtime
-                    .direct_source(source)
-                    .is_some_and(|origin| origin.has_exports());
-                if live_path && refreshed_live_path {
-                    index = index.saturating_add(1);
-                    continue;
-                }
-                let refreshed = self.runtime.publisher_primary(source).is_some_and(|ssrc| {
-                    self.registry
-                        .resolve_mut(publisher)
-                        .is_some_and(|owner| owner.request_fabric_refresh(source, ssrc, now))
-                });
-                if refreshed {
-                    self.registry.wake_rtc(publisher);
-                }
-                // Initial feedback establishes a real window, which may arrive
-                // before any child can see the keyframe. Request one more once
-                // a downstream WAN route can actually carry it.
-                if let Some(interest) = self.publisher_interests.get_mut(index) {
-                    interest.refreshed_live_path = live_path && refreshed;
-                }
-            }
-            index = index.saturating_add(1);
         }
     }
 
@@ -853,12 +752,7 @@ impl ShardExecution {
             && let Some(publisher) = self.runtime.source_origin(track)
             && let Some(meta) = self.registry.resolve_mut(publisher)
         {
-            let now = Instant::now();
-            let remotely_demanded = self
-                .publisher_interests
-                .iter()
-                .any(|entry| entry.track == track && now < entry.lease.expires);
-            meta.native_rtp_demand(publication, active || remotely_demanded);
+            meta.native_rtp_demand(publication, active);
             self.registry.wake_rtc(publisher);
         }
     }
@@ -1243,22 +1137,7 @@ impl ShardExecution {
     }
 
     pub(crate) fn next_timer_deadline(&mut self) -> Option<Instant> {
-        self.registry
-            .schedule
-            .next_deadline()
-            .into_iter()
-            .chain(
-                self.publisher_interests
-                    .iter()
-                    .map(|entry| entry.refresh_at.min(entry.lease.expires)),
-            )
-            .min()
-    }
-
-    pub(crate) fn fire_timers(&mut self, now: Instant) {
-        if !self.publisher_interests.is_empty() {
-            self.advance_publisher_interests(now);
-        }
+        self.registry.schedule.next_deadline()
     }
 
     fn poll_rtc(&mut self, key: ParticipantHandle, now: Instant) -> UdpWork {

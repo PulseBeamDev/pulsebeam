@@ -2955,7 +2955,6 @@ async fn flush_direct_video(
     for _ in 0..20 {
         let (sender, mut sink) = path.origin.with_sink();
         tx.step_with_sink(sender, None, &mut sink);
-        path.origin.fire_timers(tx.clock.monotonic);
         if path.available_ingress() < before {
             pulsebeam_runtime::time::sleep_until(tx.clock.monotonic).await;
             return;
@@ -3319,10 +3318,31 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
         let publication = source.id();
         assert_eq!(source.as_video().unwrap().guarantees_video_dd, selected);
         let mut path = DirectRtpFixture::new(origin, receiver, publication);
-        path.origin
-            .with_sink()
-            .0
-            .native_rtp_demand(publication, true);
+        let owner = path.origin.with_sink().0;
+        if !selected && profile == Profile::H264 {
+            let now = tx.clock.monotonic;
+            let until = now + Duration::from_millis(1);
+            let binding = &owner.media_ingress[&tx_ssrc];
+            let installed = binding.publisher_source;
+            let fanout = binding.fanout;
+            let demanded = |owner: &Connection| {
+                owner
+                    .native_rtp
+                    .admits_ingress(tx_ssrc, publication, fanout)
+            };
+            assert!(!demanded(owner));
+            owner.renew_peer_interest(tx_ssrc, installed, until, now);
+            assert!(demanded(owner));
+            assert_eq!(owner.poll_direct_refreshes(now), Some(until));
+            owner.poll_direct_refreshes(until);
+            assert!(!demanded(owner));
+            owner.renew_peer_interest(tx_ssrc, installed, until + Duration::from_millis(1), until);
+            owner.native_rtp_demand(publication, true);
+            owner.poll_direct_refreshes(until + Duration::from_millis(1));
+            assert!(demanded(owner), "peer expiry must preserve local demand");
+        } else {
+            owner.native_rtp_demand(publication, true);
+        }
         rx.connect(path.receiver());
         rx.send_media(
             path.receiver(),

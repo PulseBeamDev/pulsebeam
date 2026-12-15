@@ -315,10 +315,6 @@ impl DirectRtpOrigin {
         None
     }
 
-    pub(crate) fn fire_timers(&mut self, now: Instant) {
-        self.execution.fire_timers(now);
-    }
-
     pub(crate) fn poll_refresh(&mut self, now: Instant) -> bool {
         if self
             .execution

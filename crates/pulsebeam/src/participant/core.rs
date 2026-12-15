@@ -148,7 +148,13 @@ struct FabricRtpOutput {
     source: SourceMetadata,
 }
 
+struct PeerInterest {
+    expires: Instant,
+    refresh_at: Option<Instant>,
+}
+
 struct BoundFabricIngress {
+    interest: Option<PeerInterest>,
     publisher: crate::fabric::PublishPort,
     fanout: TrackHandle,
     ingress: RtpIngress,
@@ -1517,6 +1523,7 @@ impl Connection {
             .ok()
         });
         entry.insert(Box::new(BoundFabricIngress {
+            interest: None,
             clock,
             latest: None,
             timing: None,
@@ -1557,18 +1564,73 @@ impl Connection {
         })
     }
 
+    pub(crate) fn renew_peer_interest(
+        &mut self,
+        primary: u32,
+        source: FabricSourceHandle,
+        expires: Instant,
+        now: Instant,
+    ) {
+        let Some(binding) = self.media_ingress.get_mut(&primary) else {
+            return;
+        };
+        if binding.publisher_source != source || expires <= now {
+            return;
+        }
+        if let Some(interest) = &mut binding.interest
+            && now < interest.expires
+        {
+            interest.expires = interest.expires.max(expires);
+            return;
+        }
+        binding.interest = Some(PeerInterest {
+            expires,
+            refresh_at: binding.refresh.as_ref().map(|_| now),
+        });
+        let publication = binding.publication();
+        self.reconcile_rtp_demand(publication, None);
+    }
+
     pub(crate) fn poll_direct_refreshes(&mut self, now: Instant) -> Option<Instant> {
         let mut deadline = self.poll_channel_feedback(now);
         if !self.fabric_io_authorized() {
             return deadline;
         }
         let unix_now = native_data::unix_now();
+        let mut expired = Vec::new();
         for binding in self.media_ingress.values_mut() {
-            if self
+            let fenced = self
                 .fenced_fabric_sources
                 .contains(&binding.publisher_source)
-                || !binding.active(&self.native_rtp, &self.upstream)
+                || !binding.publisher.source().is_live();
+            if binding
+                .interest
+                .as_ref()
+                .is_some_and(|interest| fenced || now >= interest.expires)
             {
+                binding.interest = None;
+                expired.push(binding.publication());
+            }
+            let active = !fenced && binding.active(&self.native_rtp, &self.upstream);
+            if let Some(mut interest) = binding.interest.take() {
+                if interest.refresh_at.is_some_and(|at| now >= at) {
+                    // A keyframe requested to establish a window may precede the
+                    // first usable export. Refresh once more on a live path.
+                    let sent = active && binding.request_refresh(now, &mut self.transport);
+                    interest.refresh_at = if sent && binding.publisher.source().has_exports() {
+                        None
+                    } else {
+                        now.checked_add(crate::track::KEYFRAME_DEBOUNCE)
+                    };
+                }
+                let next = interest
+                    .refresh_at
+                    .unwrap_or(interest.expires)
+                    .min(interest.expires);
+                deadline = Some(deadline.map_or(next, |at| at.min(next)));
+                binding.interest = Some(interest);
+            }
+            if !active {
                 continue;
             }
             let Some(inbox) = binding.direct_refresh.as_mut() else {
@@ -1611,6 +1673,9 @@ impl Connection {
             {
                 binding.request_refresh(now, &mut self.transport);
             }
+        }
+        for publication in expired {
+            self.reconcile_rtp_demand(publication, None);
         }
         deadline
     }
@@ -1668,13 +1733,20 @@ impl Connection {
     }
 
     fn retain_media_ingress(&mut self, retain: impl Fn(&BoundFabricIngress) -> bool) {
+        let mut withdrawn = Vec::new();
         self.media_ingress.retain(|_, binding| {
             if retain(binding) {
                 return true;
             }
             self.fenced_fabric_sources.remove(&binding.publisher_source);
+            if binding.interest.is_some() {
+                withdrawn.push(binding.publication());
+            }
             false
         });
+        for publication in withdrawn {
+            self.reconcile_rtp_demand(publication, None);
+        }
     }
 
     fn media_ingress_authorized(&self) -> bool {

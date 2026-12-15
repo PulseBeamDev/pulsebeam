@@ -18,6 +18,7 @@ struct RtpPublication {
     binding: CompiledRtpBinding,
     described: bool,
     enabled: bool,
+    local_demand: bool,
     demanded: bool,
     retiring: bool,
     fanout: Option<TrackHandle>,
@@ -474,6 +475,7 @@ impl Connection {
                 binding,
                 described,
                 enabled,
+                local_demand: false,
                 demanded: false,
                 retiring: false,
                 fanout: None,
@@ -498,17 +500,41 @@ impl Connection {
     }
 
     pub(crate) fn native_rtp_demand(&mut self, track: PublicationKey, demanded: bool) {
+        self.reconcile_rtp_demand(track, Some(demanded));
+    }
+
+    pub(super) fn reconcile_rtp_demand(&mut self, track: PublicationKey, local: Option<bool>) {
         let Some(reference) = self.native_rtp.tracks.get(track.as_bytes()).copied() else {
             return;
         };
-        let Some(source) = self.native_rtp.publications.get(&reference) else {
+        let Some(source) = self.native_rtp.publications.get_mut(&reference) else {
             return;
         };
         if source.track.id() != track {
             return;
         }
+        if let Some(local) = local {
+            source.local_demand = local;
+        }
+        let demanded = source.local_demand
+            || source
+                .binding
+                .description()
+                .encodings
+                .iter()
+                .any(|encoding| {
+                    self.media_ingress
+                        .get(&encoding.primary)
+                        .is_some_and(|binding| {
+                            binding.publication() == track && binding.interest.is_some()
+                        })
+                });
+        if demanded == source.demanded {
+            return;
+        }
+        source.demanded = demanded;
         let active = source.enabled && demanded;
-        if active && !source.demanded && source.slot.is_some() {
+        if active && source.slot.is_some() {
             for encoding in &source.binding.description().encodings {
                 if let Some(binding) = self.media_ingress.get_mut(&encoding.primary) {
                     binding.loss_measurement = FabricLossMeasurement::AwaitingPrimary;
@@ -520,9 +546,6 @@ impl Connection {
                     );
                 }
             }
-        }
-        if let Some(source) = self.native_rtp.publications.get_mut(&reference) {
-            source.demanded = demanded;
         }
         if active {
             self.native_rtp.active.insert(reference);
