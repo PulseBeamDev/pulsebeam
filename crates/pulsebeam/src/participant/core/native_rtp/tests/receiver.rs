@@ -60,17 +60,15 @@ pub(super) fn check_prebound(source: &Track) {
     let mut participant = participant_with_capabilities(capabilities());
     let mut sink = MockParticipantSink::new();
     let id = source.id();
-    let mut handles = slotmap::SlotMap::<TrackHandle, _>::with_key();
-    let old = handles.insert(id);
+    let old = PublicationLifetime(1);
     participant.add_track_candidate(old, source.clone());
     participant.remove_track_candidate(old, id);
-    handles.remove(old);
-    let handle = handles.insert(id);
+    let handle = PublicationLifetime(2);
     participant.add_track_candidate(handle, source.clone());
     participant.apply(
         &mut sink,
         crate::participant::effect::ParticipantEffect::TrackSubscribed { publication_id: id },
-        Some(handle),
+        handle,
     );
     assert!(!participant.native_receivers.contains_source(id));
     desire(
@@ -93,7 +91,7 @@ pub(super) fn check_prebound(source: &Track) {
             publication_id: id,
             reason: crate::participant::effect::TrackRemoval::SourceEnded,
         },
-        Some(old),
+        old,
     );
     assert!(!participant.advance_native_source(&mut sink));
     assert_eq!(participant.local_rtp_receiver(resource(1)), Some(handle));
@@ -103,8 +101,7 @@ pub(super) fn check(source: &Track) {
     let mut participant = participant_with_capabilities(capabilities());
     let mut sink = MockParticipantSink::new();
     let id = source.id();
-    let mut handles = slotmap::SlotMap::<TrackHandle, _>::with_key();
-    let handle = handles.insert(id);
+    let handle = PublicationLifetime(2);
     participant.add_track_candidate(handle, source.clone());
     let first = receiver_spec(id, source.meta().room.room.as_str(), "listen", 321, true);
     pulsebeam_proto::state::validation::validate_spec(&first).expect("valid receiving fixture");
@@ -175,7 +172,7 @@ pub(super) fn check(source: &Track) {
         participant.transport.stream_tx_ssrc(Mid::from("second")),
         Some(322.into())
     );
-    video::check(&mut participant, &mut sink, &mut handles, source);
+    video::check(&mut participant, &mut sink, source);
     desire(
         &mut participant,
         &mut sink,

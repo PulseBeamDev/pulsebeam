@@ -107,16 +107,21 @@ struct RoomTrackTopology {
 #[derive(Debug, Default)]
 pub(crate) struct TrackTopology {
     catalog_version: u64,
-    publication_ids: HashSet<PublicationKey>,
+    lifetimes: HashMap<PublicationKey, crate::keys::PublicationLifetime>,
     named: named::NamedSources,
     rooms: HashMap<ProjectRoomKey, RoomTrackTopology>,
 }
 
 impl TrackTopology {
+    pub(super) fn lifetime(&self, publication: PublicationKey) -> crate::keys::PublicationLifetime {
+        *self.lifetimes.get(&publication).unwrap_or_else(|| {
+            pulsebeam_runtime::fatal!("participant change without a live publication")
+        })
+    }
+
     pub(crate) fn publish(&mut self, track: Track) -> Option<TrackAncestry> {
         let identity = TrackAncestry::from_track(&track);
-        // Link plans and shard runtimes use the publication key without room scope.
-        if !self.publication_ids.insert(identity.publication_id) {
+        if self.lifetimes.contains_key(&identity.publication_id) {
             return None;
         }
         let label = track.publication_label();
@@ -129,6 +134,10 @@ impl TrackTopology {
             .catalog_version
             .checked_add(1)
             .unwrap_or_else(|| pulsebeam_runtime::fatal!("publication catalog version exhausted"));
+        self.lifetimes.insert(
+            identity.publication_id,
+            crate::keys::PublicationLifetime(self.catalog_version),
+        );
         room.catalog_version = self.catalog_version;
         room.index_track(identity, track.meta().connection_id, label.as_deref());
         room.tracks
@@ -167,7 +176,7 @@ impl TrackTopology {
             room.unsubscribe(id);
         }
         let publication = room.tracks.remove(&identity.publication_id)?;
-        self.publication_ids.remove(&identity.publication_id);
+        self.lifetimes.remove(&identity.publication_id);
         if let Some(name) = named_track(&publication.track) {
             self.named
                 .remove(identity.room_id.project, name, identity.publication_id);
@@ -1021,9 +1030,11 @@ mod tests {
         assert!(topology.set_owned(first.room_id, subscriber, 1, first.publication_id, true));
         assert_eq!(topology.active_subscribers(first).count(), 1);
 
+        let lifetime = topology.lifetime(first.publication_id);
         topology.unpublish(first).unwrap();
         let second = topology.publish(Track::video(encoder, Vec::new())).unwrap();
         assert_eq!(first.publication_id, second.publication_id);
+        assert_ne!(lifetime, topology.lifetime(second.publication_id));
         assert_eq!(topology.candidate_subscribers(second).count(), 0);
         assert!(
             topology

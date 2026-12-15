@@ -21,7 +21,7 @@ struct RtpPublication {
     local_demand: bool,
     demanded: bool,
     retiring: bool,
-    fanout: Option<TrackHandle>,
+    lifetime: Option<PublicationLifetime>,
 }
 
 #[derive(Default)]
@@ -64,23 +64,23 @@ impl NativeRtp {
         &self,
         ssrc: u32,
         publication: PublicationKey,
-        fanout: TrackHandle,
+        lifetime: PublicationLifetime,
     ) -> Option<UpstreamSlotKey> {
-        self.ingress_source(ssrc, publication, fanout)?.slot
+        self.ingress_source(ssrc, publication, lifetime)?.slot
     }
 
     fn ingress_source(
         &self,
         ssrc: u32,
         publication: PublicationKey,
-        fanout: TrackHandle,
+        lifetime: PublicationLifetime,
     ) -> Option<&RtpPublication> {
         let source = self.publication_for_ssrc(ssrc)?;
         (source.enabled
             && source.demanded
             && !source.retiring
             && source.track.id() == publication
-            && source.fanout == Some(fanout))
+            && source.lifetime == Some(lifetime))
         .then_some(source)
     }
 
@@ -88,21 +88,28 @@ impl NativeRtp {
         &self,
         ssrc: u32,
         publication: PublicationKey,
-        fanout: TrackHandle,
+        lifetime: PublicationLifetime,
     ) -> bool {
-        self.ingress_source(ssrc, publication, fanout).is_some()
+        self.ingress_source(ssrc, publication, lifetime).is_some()
     }
 
-    pub(super) fn source_fanout(&self, publication: PublicationKey) -> Option<TrackHandle> {
+    pub(super) fn source_lifetime(
+        &self,
+        publication: PublicationKey,
+    ) -> Option<PublicationLifetime> {
         let source = self
             .publications
             .get(self.tracks.get(publication.as_bytes())?)?;
         (source.track.id() == publication && !source.retiring)
-            .then_some(source.fanout)
+            .then_some(source.lifetime)
             .flatten()
     }
 
-    pub(super) fn bind_source(&mut self, track: PublicationKey, handle: TrackHandle) -> bool {
+    pub(super) fn bind_source(
+        &mut self,
+        track: PublicationKey,
+        handle: PublicationLifetime,
+    ) -> bool {
         let Some(reference) = self.tracks.get(track.as_bytes()).copied() else {
             return false;
         };
@@ -112,7 +119,7 @@ impl NativeRtp {
         if source.track.id() != track {
             return false;
         }
-        source.fanout = Some(handle);
+        source.lifetime = Some(handle);
         true
     }
 
@@ -145,7 +152,7 @@ impl NativeRtp {
                 self.ssrcs.remove(&encoding.primary);
             }
         }
-        source.fanout = None;
+        source.lifetime = None;
     }
 }
 
@@ -173,9 +180,9 @@ impl Connection {
     pub(crate) fn prepare_local_rtp_ingress(
         &self,
         publication: PublicationKey,
-        fanout: TrackHandle,
+        lifetime: PublicationLifetime,
     ) -> Option<(crate::track::TrackMeta, RtpIngress)> {
-        let source = self.fabric_publication(publication, fanout)?;
+        let source = self.fabric_publication(publication, lifetime)?;
         if source.described {
             return None;
         }
@@ -193,12 +200,12 @@ impl Connection {
     pub(crate) fn prepare_dd_fabric_ingress(
         &self,
         publication: PublicationKey,
-        fanout: TrackHandle,
+        lifetime: PublicationLifetime,
     ) -> Option<(
         crate::track::TrackMeta,
         arrayvec::ArrayVec<RtpIngress, { crate::track::MAX_SIMULCAST_LAYERS }>,
     )> {
-        let source = self.fabric_publication(publication, fanout)?;
+        let source = self.fabric_publication(publication, lifetime)?;
         let description = source.binding.description();
         if !source.described {
             return None;
@@ -219,7 +226,7 @@ impl Connection {
     fn fabric_publication(
         &self,
         publication: PublicationKey,
-        fanout: TrackHandle,
+        lifetime: PublicationLifetime,
     ) -> Option<&RtpPublication> {
         if self.authorization_expiry.is_none() || !self.fabric_io_authorized() {
             return None;
@@ -228,7 +235,7 @@ impl Connection {
             .native_rtp
             .publications
             .get(self.native_rtp.tracks.get(publication.as_bytes())?)?;
-        (!source.retiring && source.track.id() == publication && source.fanout == Some(fanout))
+        (!source.retiring && source.track.id() == publication && source.lifetime == Some(lifetime))
             .then_some(source)
     }
 
@@ -478,7 +485,7 @@ impl Connection {
                 local_demand: false,
                 demanded: false,
                 retiring: false,
-                fanout: None,
+                lifetime: None,
             },
         );
         tracing::debug!(

@@ -73,7 +73,11 @@ pub(crate) enum ShardUpdateOp {
 pub(crate) struct ShardUpdate {
     pub shard: ShardId,
     pub generation: u64,
-    pub participant_effects: Vec<(ConnectionId, crate::participant::ParticipantEffect)>,
+    pub participant_effects: Vec<(
+        ConnectionId,
+        crate::participant::ParticipantEffect,
+        crate::keys::PublicationLifetime,
+    )>,
     pub lifecycle: Vec<ShardUpdateOp>,
     pub plans: Vec<TrackPlanUpdate>,
     pub interests: Vec<FabricInterests>,
@@ -190,6 +194,7 @@ impl ShardUpdateWriter {
         generation: u64,
         connection: ConnectionId,
         effect: crate::participant::ParticipantEffect,
+        lifetime: crate::keys::PublicationLifetime,
     ) {
         let commit = self
             .staged
@@ -197,7 +202,9 @@ impl ShardUpdateWriter {
         if commit.generation != generation {
             pulsebeam_runtime::fatal!("a shard generation cannot mix participant effects");
         }
-        commit.participant_effects.push((connection, effect));
+        commit
+            .participant_effects
+            .push((connection, effect, lifetime));
     }
 
     pub fn stage_plans(&mut self, generation: u64, plans: Vec<TrackPlanUpdate>) {

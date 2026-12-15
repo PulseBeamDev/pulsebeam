@@ -257,15 +257,13 @@ impl DirectRtpFixture {
             .resolve_mut(origin.handle)
             .unwrap()
             .connection_id;
-        origin
-            .execution
-            .runtime
-            .install_track(publication, Some(owner));
+
         assert!(origin.execution.apply_participant_effect(
             owner,
             crate::participant::ParticipantEffect::TrackPublished {
                 publication_id: publication
-            }
+            },
+            crate::keys::PublicationLifetime(1)
         ));
         let (source, emission, encoding) = loop {
             match origin
@@ -644,12 +642,13 @@ impl FabricRtpFixture {
         let connection = self.publisher().connection_id;
         let origin = self.publisher_execution();
         origin.registry.resolve_mut(publisher).unwrap().fabric = Some(control.clone());
-        let binding = origin.runtime.install_track(publication, Some(connection));
+        let binding = crate::keys::PublicationLifetime(1);
         assert!(origin.apply_participant_effect(
             connection,
             crate::participant::ParticipantEffect::TrackPublished {
                 publication_id: publication
-            }
+            },
+            binding
         ));
         let (_, source) = origin
             .registry

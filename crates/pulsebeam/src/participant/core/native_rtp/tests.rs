@@ -179,7 +179,7 @@ fn video_spec(
 }
 
 #[test]
-fn whole_opus_ingress_uses_the_committed_owner_and_fanout_before_first_packet() {
+fn whole_opus_ingress_uses_the_committed_owner_and_lifetime_before_first_packet() {
     let mut participant = participant_with_capabilities(capabilities());
     let mut sink = MockParticipantSink::new();
     let mut declaration = spec(true);
@@ -206,12 +206,11 @@ fn whole_opus_ingress_uses_the_committed_owner_and_fanout_before_first_packet() 
         });
     participant.change(1, 1, Some(declaration), &mut sink);
     let published = sink.publish_track_calls[0];
-    let mut handles = slotmap::SlotMap::<TrackHandle, ()>::with_key();
-    let fanout = handles.insert(());
-    let stale = handles.insert(());
+    let lifetime = PublicationLifetime(1);
+    let stale = PublicationLifetime(2);
     assert!(
         participant
-            .prepare_local_rtp_ingress(published, fanout)
+            .prepare_local_rtp_ingress(published, lifetime)
             .is_none()
     );
     participant.apply(
@@ -219,10 +218,10 @@ fn whole_opus_ingress_uses_the_committed_owner_and_fanout_before_first_packet() 
         ParticipantEffect::TrackPublished {
             publication_id: published,
         },
-        Some(fanout),
+        lifetime,
     );
     let (_, ingress) = participant
-        .prepare_local_rtp_ingress(published, fanout)
+        .prepare_local_rtp_ingress(published, lifetime)
         .unwrap();
     assert_eq!(ingress.primary_ssrc(), 1234);
     assert_eq!(
@@ -255,12 +254,11 @@ fn dd_fabric_preparation_uses_the_exact_committed_encoding() {
         &mut sink,
     );
     let published = sink.publish_track_calls[0];
-    let mut handles = slotmap::SlotMap::<TrackHandle, ()>::with_key();
-    let fanout = handles.insert(());
-    let stale = handles.insert(());
+    let lifetime = PublicationLifetime(1);
+    let stale = PublicationLifetime(2);
     assert!(
         participant
-            .prepare_dd_fabric_ingress(published, fanout)
+            .prepare_dd_fabric_ingress(published, lifetime)
             .is_none()
     );
     participant.apply(
@@ -268,7 +266,7 @@ fn dd_fabric_preparation_uses_the_exact_committed_encoding() {
         ParticipantEffect::TrackPublished {
             publication_id: published,
         },
-        Some(fanout),
+        lifetime,
     );
     assert!(
         participant
@@ -277,11 +275,11 @@ fn dd_fabric_preparation_uses_the_exact_committed_encoding() {
     );
     assert!(
         participant
-            .prepare_local_rtp_ingress(published, fanout)
+            .prepare_local_rtp_ingress(published, lifetime)
             .is_none()
     );
     let (_, encodings) = participant
-        .prepare_dd_fabric_ingress(published, fanout)
+        .prepare_dd_fabric_ingress(published, lifetime)
         .unwrap();
     let dd = pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor;
     let [ingress] = encodings.as_ref() else {
@@ -395,25 +393,28 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     assert_eq!(sink.publish_track_calls, vec![id]);
     assert_eq!(participant.upstream.mid_for_track_id(id), None);
     assert!(participant.native_rtp.owns_encoding(0));
-    let mut source_handles = slotmap::SlotMap::<TrackHandle, PublicationKey>::with_key();
-    let source_fanout = source_handles.insert(id);
+    let source_lifetime = PublicationLifetime(1);
     participant.apply(
         &mut sink,
         ParticipantEffect::TrackPublished { publication_id: id },
-        Some(source_fanout),
+        source_lifetime,
     );
     assert_eq!(
-        participant.native_rtp.source_fanout(id),
-        Some(source_fanout)
+        participant.native_rtp.source_lifetime(id),
+        Some(source_lifetime)
     );
 
     let demand = ParticipantEffect::LocalDemand {
         publication_id: id,
         active: true,
     };
-    participant.apply(&mut sink, demand.clone(), Some(source_handles.insert(id)));
-    assert!(!participant.native_rtp.admits_ingress(0, id, source_fanout));
-    participant.apply(&mut sink, demand.clone(), Some(source_fanout));
+    participant.apply(&mut sink, demand.clone(), PublicationLifetime(2));
+    assert!(
+        !participant
+            .native_rtp
+            .admits_ingress(0, id, source_lifetime)
+    );
+    participant.apply(&mut sink, demand.clone(), source_lifetime);
     let live = participant.live(1, 1);
     assert_eq!(live.activity, Some(wire::MediaActivity::Active as i32));
     assert!(
@@ -470,7 +471,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
             publication_id: id,
             active: false,
         },
-        Some(source_fanout),
+        source_lifetime,
     );
     assert_eq!(participant.result(1), Some(rejected));
     assert!(
@@ -480,7 +481,11 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
             .encodings[0]
             .active
     );
-    assert!(!participant.native_rtp.admits_ingress(0, id, source_fanout));
+    assert!(
+        !participant
+            .native_rtp
+            .admits_ingress(0, id, source_lifetime)
+    );
 
     let expiry = participant.authorization_expiry;
     participant.authorization_expiry =
@@ -493,7 +498,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
             && participant.native_rtp.ssrcs.is_empty()
             && participant.native_rtp.active.is_empty()
     );
-    assert_eq!(participant.native_rtp.source_fanout(id), None);
+    assert_eq!(participant.native_rtp.source_lifetime(id), None);
     assert_eq!(sink.unpublish_track_calls, vec![id]);
     participant.retire_native_resource(resource(1), &mut sink);
     assert_eq!(sink.unpublish_track_calls, vec![id]);
@@ -507,7 +512,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         .slot
         .unwrap();
     assert!(participant.upstream.track_mut(retired_slot).is_some());
-    participant.apply(&mut sink, demand, Some(source_fanout));
+    participant.apply(&mut sink, demand, source_lifetime);
     assert!(participant.native_rtp.publications[&resource(1)].retiring);
     let retired_binding = participant.native_rtp.publications[&resource(1)]
         .binding
@@ -566,23 +571,25 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         })
         .collect::<Vec<_>>();
     assert_eq!(encodings, [track::SourceEncoding::Ssrc(77.into())]);
-    let mut handles = slotmap::SlotMap::<TrackHandle, PublicationKey>::with_key();
-    let fanout = handles.insert(video_id);
+    let lifetime = PublicationLifetime(3);
     participant.apply(
         &mut sink,
         ParticipantEffect::TrackPublished {
             publication_id: video_id,
         },
-        Some(fanout),
+        lifetime,
     );
-    assert_eq!(participant.native_rtp.source_fanout(video_id), Some(fanout));
+    assert_eq!(
+        participant.native_rtp.source_lifetime(video_id),
+        Some(lifetime)
+    );
     participant.apply(
         &mut sink,
         ParticipantEffect::LocalDemand {
             publication_id: video_id,
             active: true,
         },
-        Some(fanout),
+        lifetime,
     );
     let other_kind = PublicationKey::Audio(video_id.publication_id());
     participant.apply(
@@ -591,22 +598,26 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
             publication_id: other_kind,
             active: false,
         },
-        Some(fanout),
+        lifetime,
     );
     assert!(participant.native_rtp.publications[&resource(7)].demanded);
-    assert!(!participant.native_rtp.bind_source(other_kind, fanout));
+    assert!(!participant.native_rtp.bind_source(other_kind, lifetime));
     let video_slot = participant.native_rtp.publications[&resource(7)].slot;
     assert!(video_slot.is_some());
     assert_eq!(
-        participant.native_rtp.ingress_slot(77, video_id, fanout),
+        participant.native_rtp.ingress_slot(77, video_id, lifetime),
         video_slot
     );
     assert!(
         !participant
             .native_rtp
-            .admits_ingress(77, other_kind, fanout)
+            .admits_ingress(77, other_kind, lifetime)
     );
-    assert!(!participant.native_rtp.admits_ingress(999, video_id, fanout));
+    assert!(
+        !participant
+            .native_rtp
+            .admits_ingress(999, video_id, lifetime)
+    );
     let now = Instant::now();
     {
         let ssrc = 77;
@@ -678,7 +689,11 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
                 .is_none()
         );
     }
-    assert!(!participant.native_rtp.admits_ingress(77, video_id, fanout));
+    assert!(
+        !participant
+            .native_rtp
+            .admits_ingress(77, video_id, lifetime)
+    );
     participant.complete_native_resource_cutoff(resource(7), true);
     assert!(participant.native_rtp.publications.is_empty());
     assert!(participant.disconnect_reason.is_none());

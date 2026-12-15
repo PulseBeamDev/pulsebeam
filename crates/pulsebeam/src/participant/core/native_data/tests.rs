@@ -9,7 +9,7 @@ pub(in crate::participant::core) const fn resource(index: u64) -> u64 {
 pub(in crate::participant::core) struct NativeParticipant {
     endpoint: Connection,
     pub(in crate::participant::core) signaling: crate::control::native::fixture::NativeControl,
-    sources: BTreeMap<[u8; 16], (TrackHandle, Track)>,
+    sources: BTreeMap<[u8; 16], (PublicationLifetime, Track)>,
 }
 
 impl std::ops::Deref for NativeParticipant {
@@ -194,7 +194,7 @@ impl NativeParticipant {
 
     pub(in crate::participant::core) fn add_track_candidate(
         &mut self,
-        handle: TrackHandle,
+        handle: PublicationLifetime,
         track: Track,
     ) {
         self.sources
@@ -204,7 +204,7 @@ impl NativeParticipant {
 
     pub(in crate::participant::core) fn remove_track_candidate(
         &mut self,
-        handle: TrackHandle,
+        handle: PublicationLifetime,
         track: PublicationKey,
     ) {
         self.sources.remove(track.as_bytes());

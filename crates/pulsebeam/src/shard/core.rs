@@ -391,19 +391,14 @@ impl ShardExecution {
         &mut self,
         connection: crate::entity::ConnectionId,
         effect: crate::participant::ParticipantEffect,
+        lifetime: crate::keys::PublicationLifetime,
     ) -> bool {
-        let publication_id = effect.publication_id();
-        let track_handle =
-            publication_id.and_then(|publication_id| self.runtime.track_handle(publication_id));
-        if publication_id.is_some() && track_handle.is_none() {
-            return false;
-        }
         let Some(handle) = self.registry.resolve_connection(connection) else {
             return false;
         };
         self.registry.change(
             handle,
-            EndpointChange::Effect(effect, track_handle),
+            EndpointChange::Effect(effect, lifetime),
             #[cfg(test)]
             &mut self.events,
         );

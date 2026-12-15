@@ -19,7 +19,7 @@ pub(crate) use crate::keys::ParticipantHandle;
 pub(super) enum EndpointChange {
     Effect(
         crate::participant::ParticipantEffect,
-        Option<crate::keys::TrackHandle>,
+        crate::keys::PublicationLifetime,
     ),
     Install {
         source: crate::fabric::Source,

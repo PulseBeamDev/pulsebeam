@@ -131,6 +131,7 @@ pub(super) enum TrackLifecycleOperation {
         #[cfg(test)]
         participant: ParticipantId,
         effect: ParticipantEffect,
+        lifetime: crate::keys::PublicationLifetime,
     },
 }
 
@@ -175,13 +176,19 @@ impl TrackLifecycleStager {
         );
     }
 
-    fn participant(&mut self, location: BoundParticipantLocation, effect: ParticipantEffect) {
+    fn participant(
+        &mut self,
+        topology: &TrackTopology,
+        location: BoundParticipantLocation,
+        effect: ParticipantEffect,
+    ) {
         self.operations
             .push(TrackLifecycleOperation::ParticipantEffect {
                 shard: location.shard,
                 connection: location.connection,
                 #[cfg(test)]
                 participant: location.participant,
+                lifetime: topology.lifetime(effect.publication_id()),
                 effect,
             });
     }
@@ -1347,6 +1354,7 @@ impl TrackLifecycle {
             let active = self.fabric_subscribers.has_viewers(publication_id);
             if active != had_viewers {
                 stager.participant(
+                    &self.topology,
                     origin,
                     ParticipantEffect::LocalDemand {
                         publication_id,
@@ -1801,6 +1809,7 @@ impl TrackLifecycle {
 
         if !origin_was_resident {
             stager.participant(
+                &self.topology,
                 origin,
                 ParticipantEffect::TrackPublished {
                     publication_id: identity.publication_id,
@@ -1973,6 +1982,7 @@ impl TrackLifecycle {
                 } = effect
             {
                 stager.participant(
+                    &self.topology,
                     location,
                     ParticipantEffect::NativeSourceRemoved {
                         publication_id,
@@ -1993,7 +2003,7 @@ impl TrackLifecycle {
             return;
         }
 
-        stager.participant(location, effect);
+        stager.participant(&self.topology, location, effect);
     }
 
     fn stage_track_removal(
@@ -2059,6 +2069,7 @@ impl TrackLifecycle {
             && destination.resident
         {
             stager.participant(
+                &self.topology,
                 origin,
                 ParticipantEffect::TrackUnpublished {
                     publication_id: identity.publication_id,

@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::bitrate::Bitrate;
 use crate::entity::PublicationKey;
 use crate::entity::TrackKind;
-use crate::keys::TrackHandle;
+use crate::keys::PublicationLifetime;
 use crate::log::{LogCtx, plog_trace};
 use crate::media::{Mid, Rid};
 use crate::participant::downstream::video::START_BANDWIDTH;
@@ -92,7 +92,7 @@ pub struct Downstream {
     ctx: LogCtx,
     pub dirty_allocation: bool,
     pub video: DownstreamVideo,
-    candidates: HashMap<PublicationKey, (TrackHandle, bool)>,
+    candidates: HashMap<PublicationKey, (PublicationLifetime, bool)>,
     available_bandwidth: BweFilter,
     last_desired: Bitrate,
 }
@@ -112,7 +112,7 @@ impl Downstream {
         }
     }
 
-    pub(crate) fn register_candidate(&mut self, key: TrackHandle, track: &Track) -> bool {
+    pub(crate) fn register_candidate(&mut self, key: PublicationLifetime, track: &Track) -> bool {
         let std::collections::hash_map::Entry::Vacant(slot) = self.candidates.entry(track.id())
         else {
             return false;
@@ -121,7 +121,10 @@ impl Downstream {
         true
     }
 
-    pub(crate) fn candidate_binding(&self, track: PublicationKey) -> Option<(TrackHandle, bool)> {
+    pub(crate) fn candidate_binding(
+        &self,
+        track: PublicationKey,
+    ) -> Option<(PublicationLifetime, bool)> {
         self.candidates.get(&track).copied()
     }
 
@@ -132,7 +135,12 @@ impl Downstream {
         }
     }
 
-    pub(crate) fn set_bound(&mut self, key: TrackHandle, publication: PublicationKey, bound: bool) {
+    pub(crate) fn set_bound(
+        &mut self,
+        key: PublicationLifetime,
+        publication: PublicationKey,
+        bound: bool,
+    ) {
         if let Some((current, active)) = self.candidates.get_mut(&publication)
             && *current == key
         {
@@ -142,7 +150,7 @@ impl Downstream {
 
     pub(super) fn remove_track(
         &mut self,
-        key: TrackHandle,
+        key: PublicationLifetime,
         publication: PublicationKey,
         owned: bool,
     ) -> bool {

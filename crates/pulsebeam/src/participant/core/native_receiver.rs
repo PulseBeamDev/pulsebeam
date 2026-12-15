@@ -28,7 +28,7 @@ pub(super) struct Receiver {
     video: Option<crate::participant::policy::VideoPolicy>,
     source: PublicationKey,
     source_room: crate::entity::ProjectRoomKey,
-    handle: Option<TrackHandle>,
+    handle: Option<PublicationLifetime>,
     direct: BTreeMap<std::num::NonZeroU64, crate::fabric::Match>,
     enabled: bool,
     pub(super) opened: bool,
@@ -85,7 +85,7 @@ impl ReceiveTransport {
 }
 
 struct Source {
-    handle: Option<TrackHandle>,
+    handle: Option<PublicationLifetime>,
     track: Track,
     bound: bool,
     resident: bool,
@@ -269,7 +269,7 @@ impl Connection {
 
     pub(in crate::participant::core) fn native_source_added(
         &mut self,
-        handle: TrackHandle,
+        handle: PublicationLifetime,
         track: &Track,
     ) {
         if track.meta().origin == self.participant_id {
@@ -334,7 +334,7 @@ impl Connection {
     pub(in crate::participant::core) fn native_source_binding(
         &mut self,
         track: PublicationKey,
-        handle: TrackHandle,
+        handle: PublicationLifetime,
         bound: bool,
     ) {
         let id = *track.as_bytes();
@@ -1011,7 +1011,7 @@ impl Connection {
     }
 
     #[cfg(test)]
-    pub(super) fn local_rtp_receiver(&self, reference: u64) -> Option<TrackHandle> {
+    pub(super) fn local_rtp_receiver(&self, reference: u64) -> Option<PublicationLifetime> {
         let receiver = self.native_receivers.receivers.get(&reference)?;
         if self.native_receivers.receiver_ready(receiver)
             && matches!(receiver.transport, ReceiveTransport::Rtp(_))

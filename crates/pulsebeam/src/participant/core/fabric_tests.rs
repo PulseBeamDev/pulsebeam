@@ -1212,11 +1212,11 @@ async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media()
     }
     let (_, publication_id) = connection.upstream.slot_for_mid(mid).unwrap();
     assert_eq!(sink.publish_track_calls, [publication_id]);
-    let fanout = slotmap::SlotMap::<TrackHandle, ()>::with_key().insert(());
+    let lifetime = PublicationLifetime(1);
     connection.apply(
         &mut sink,
         ParticipantEffect::TrackPublished { publication_id },
-        Some(fanout),
+        lifetime,
     );
     assert!(
         connection
@@ -1235,7 +1235,7 @@ async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media()
     connection.fabric = Some(control.clone());
     let primary = ingress.primary_ssrc();
     let (_, source) = connection
-        .install_encodings(publication_id, fanout, [ingress])
+        .install_encodings(publication_id, lifetime, [ingress])
         .unwrap()
         .pop()
         .unwrap();
@@ -3380,7 +3380,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
         assert_eq!(source.as_video().unwrap().guarantees_video_dd, selected);
         let mut path = DirectRtpFixture::new(origin, receiver, publication);
         let (owner, mut events) = path.origin.with_sink();
-        let fanout = owner.media_ingress[&tx_ssrc].fanout;
+        let lifetime = owner.media_ingress[&tx_ssrc].lifetime;
         let demand = ParticipantEffect::LocalDemand {
             publication_id: publication,
             active: true,
@@ -3403,7 +3403,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
             let demanded = |owner: &Connection| {
                 owner
                     .native_rtp
-                    .admits_ingress(tx_ssrc, publication, fanout)
+                    .admits_ingress(tx_ssrc, publication, lifetime)
             };
             assert!(!demanded(owner));
             installed.renew(until);
@@ -3414,11 +3414,11 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
             assert!(!demanded(owner));
             installed.renew(until + Duration::from_millis(1));
             owner.poll_publisher_requests(until);
-            owner.apply(&mut events, demand, Some(fanout));
+            owner.apply(&mut events, demand, lifetime);
             owner.poll_direct_refreshes(until + Duration::from_millis(1));
             assert!(demanded(owner), "peer expiry must preserve local demand");
         } else {
-            owner.apply(&mut events, demand, Some(fanout));
+            owner.apply(&mut events, demand, lifetime);
         }
         rx.connect(path.receiver());
         rx.send_media(

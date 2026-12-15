@@ -16,7 +16,11 @@ pub(crate) struct ShardUpdateApplication {
     pending_update: Option<Box<ShardUpdate>>,
     pending_update_lifecycle: bool,
     pending_plan_index: usize,
-    pending_participant_effects: VecDeque<(ConnectionId, ParticipantEffect)>,
+    pending_participant_effects: VecDeque<(
+        ConnectionId,
+        ParticipantEffect,
+        crate::keys::PublicationLifetime,
+    )>,
 }
 
 impl ShardUpdateApplication {
@@ -59,10 +63,13 @@ impl ShardUpdateApplication {
             };
             if !self.pending_update_lifecycle {
                 self.apply_pending_participant_effects(execution);
-                for (connection, effect) in &delta.participant_effects {
-                    if !execution.apply_participant_effect(*connection, effect.clone()) {
-                        self.pending_participant_effects
-                            .push_back((*connection, effect.clone()));
+                for (connection, effect, lifetime) in &delta.participant_effects {
+                    if !execution.apply_participant_effect(*connection, effect.clone(), *lifetime) {
+                        self.pending_participant_effects.push_back((
+                            *connection,
+                            effect.clone(),
+                            *lifetime,
+                        ));
                     }
                 }
                 for op in delta
@@ -144,10 +151,10 @@ impl ShardUpdateApplication {
 
     pub(crate) fn apply_pending_participant_effects(&mut self, execution: &mut ShardExecution) {
         let pending = std::mem::take(&mut self.pending_participant_effects);
-        for (connection, effect) in pending {
-            if !execution.apply_participant_effect(connection, effect.clone()) {
+        for (connection, effect, lifetime) in pending {
+            if !execution.apply_participant_effect(connection, effect.clone(), lifetime) {
                 self.pending_participant_effects
-                    .push_back((connection, effect));
+                    .push_back((connection, effect, lifetime));
             }
         }
     }
@@ -156,7 +163,7 @@ impl ShardUpdateApplication {
         execution.apply_lifecycle_op(op);
         if let ShardUpdateOp::RemoveParticipant { connection, .. } = op {
             self.pending_participant_effects
-                .retain(|(pending, _)| *pending != *connection);
+                .retain(|(pending, ..)| *pending != *connection);
         }
     }
 

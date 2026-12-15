@@ -18,7 +18,7 @@ use crate::control::{NegotiatedResources, controller::SignalingProtocol};
 use crate::entity::{self, PublicationKey, TrackKind};
 #[cfg(test)]
 use crate::id::ShardId;
-use crate::keys::TrackHandle;
+use crate::keys::PublicationLifetime;
 use crate::log::{LogCtx, plog_info};
 use crate::participant::downstream::{SlotConfig, VideoOutput};
 use crate::participant::effect::ParticipantEffect;
@@ -163,7 +163,7 @@ type InstalledSources = arrayvec::ArrayVec<
 struct BoundFabricIngress {
     interest: Option<PeerInterest>,
     publisher: crate::fabric::Publisher,
-    fanout: TrackHandle,
+    lifetime: PublicationLifetime,
     ingress: RtpIngress,
     waiters: crate::fabric::RepairWaiters<{ crate::fabric::MAX_BRANCHES }>,
     clock: Option<crate::rtp::publisher_clock::PublisherClock>,
@@ -213,7 +213,7 @@ impl BoundFabricIngress {
                 || native.admits_ingress(
                     self.ingress.primary_ssrc(),
                     self.publication(),
-                    self.fanout,
+                    self.lifetime,
                 ))
     }
 
@@ -441,24 +441,16 @@ impl Connection {
         &mut self,
         events: &mut impl ParticipantSink,
         effect: ParticipantEffect,
-        track_handle: Option<TrackHandle>,
+        key: PublicationLifetime,
     ) {
         match effect {
             ParticipantEffect::TrackCandidateAdded { track } => {
-                let Some(key) = track_handle else {
-                    debug_assert!(false, "a track effect must resolve to a local handle");
-                    return;
-                };
                 self.add_track_candidate(key, *track);
             }
             ParticipantEffect::TrackCandidateRemoved {
                 publication_id,
                 reason,
             } => {
-                let Some(key) = track_handle else {
-                    debug_assert!(false, "a track effect must resolve to a local handle");
-                    return;
-                };
                 if self.remove_track_candidate(key, publication_id) {
                     self.native_source_removed(publication_id, reason);
                 }
@@ -470,10 +462,6 @@ impl Connection {
                 self.native_source_removed(publication_id, reason);
             }
             ParticipantEffect::TrackSubscribed { publication_id } => {
-                let Some(key) = track_handle else {
-                    debug_assert!(false, "a track effect must resolve to a local handle");
-                    return;
-                };
                 if self.native_receivers.contains_source(publication_id) {
                     self.native_source_binding(publication_id, key, true);
                 } else {
@@ -481,10 +469,6 @@ impl Connection {
                 }
             }
             ParticipantEffect::TrackUnsubscribed { publication_id } => {
-                let Some(key) = track_handle else {
-                    debug_assert!(false, "a track effect must resolve to a local handle");
-                    return;
-                };
                 if self.native_receivers.contains_source(publication_id) {
                     self.native_source_binding(publication_id, key, false);
                 } else {
@@ -495,19 +479,13 @@ impl Connection {
                 publication_id,
                 active,
             } => {
-                if track_handle.is_some()
-                    && self.native_rtp.source_fanout(publication_id) == track_handle
-                {
+                if self.native_rtp.source_lifetime(publication_id) == Some(key) {
                     self.reconcile_rtp_demand(publication_id, Some(active));
                 }
             }
             ParticipantEffect::TrackPublished { publication_id } => {
-                let Some(key) = track_handle else {
-                    debug_assert!(false, "a track effect must resolve to a local handle");
-                    return;
-                };
                 self.retain_media_ingress(|binding| {
-                    binding.publication() != publication_id || binding.fanout == key
+                    binding.publication() != publication_id || binding.lifetime == key
                 });
                 self.native_rtp.bind_source(publication_id, key);
                 if let Some((meta, sources)) = self.install_rtp_publication(publication_id, key) {
@@ -517,18 +495,14 @@ impl Connection {
                 }
             }
             ParticipantEffect::TrackUnpublished { publication_id } => {
-                let Some(key) = track_handle else {
-                    debug_assert!(false, "a track effect must resolve to a local handle");
-                    return;
-                };
                 self.retain_media_ingress(|binding| {
-                    binding.publication() != publication_id || binding.fanout != key
+                    binding.publication() != publication_id || binding.lifetime != key
                 });
             }
         }
     }
 
-    fn add_track_candidate(&mut self, key: TrackHandle, track: Track) {
+    fn add_track_candidate(&mut self, key: PublicationLifetime, track: Track) {
         let publication_id = track.id();
         debug_assert_ne!(track.meta().connection_id, self.connection_id);
         debug_assert_eq!(publication_id.kind(), track.kind());
@@ -543,7 +517,11 @@ impl Connection {
         }
     }
 
-    fn remove_track_candidate(&mut self, key: TrackHandle, publication_id: PublicationKey) -> bool {
+    fn remove_track_candidate(
+        &mut self,
+        key: PublicationLifetime,
+        publication_id: PublicationKey,
+    ) -> bool {
         let owned = publication_id.kind() == TrackKind::Data
             || publication_id.kind() == TrackKind::Video
                 && self.native_receivers.contains_source(publication_id);
@@ -1453,7 +1431,7 @@ impl Connection {
     fn install_rtp_publication(
         &mut self,
         publication: PublicationKey,
-        track: TrackHandle,
+        track: PublicationLifetime,
     ) -> Option<(crate::track::TrackMeta, InstalledSources)> {
         if let Some((meta, group)) = self.prepare_dd_fabric_ingress(publication, track) {
             return Some((meta, self.install_encodings(publication, track, group)?));
@@ -1467,11 +1445,11 @@ impl Connection {
     pub(crate) fn install_encodings(
         &mut self,
         publication: PublicationKey,
-        fanout: TrackHandle,
+        lifetime: PublicationLifetime,
         inputs: impl IntoIterator<Item = RtpIngress> + AsRef<[RtpIngress]>,
     ) -> Option<InstalledSources> {
         if self.signaling_profile != SignalingProtocol::Whip
-            && self.native_rtp.source_fanout(publication) != Some(fanout)
+            && self.native_rtp.source_lifetime(publication) != Some(lifetime)
         {
             return None;
         }
@@ -1553,7 +1531,7 @@ impl Connection {
                         waiters: Default::default(),
                         refresh,
                         publisher,
-                        fanout,
+                        lifetime,
                         ingress,
                         geometry_refresh_at: None,
                         direct_refresh: inbox,
@@ -2194,7 +2172,7 @@ impl Connection {
         if binding.publisher.origin().is_live()
             && let Some(slot) =
                 self.native_rtp
-                    .ingress_slot(ssrc, binding.publication(), binding.fanout)
+                    .ingress_slot(ssrc, binding.publication(), binding.lifetime)
             && self.transport.accepts_primary(&rtp.header, mid, rid)
             && binding.loss_measurement.admits(rtp.header.sequence)
             && let Some(track) = self.upstream.track_mut(slot)
@@ -2717,14 +2695,13 @@ mod upstream_route_table_tests {
                 .upstream
                 .add_published_track(mid, TrackKind::Video, || (track, descriptor))
         );
-        let mut handles = slotmap::SlotMap::<TrackHandle, ()>::with_key();
-        let old = handles.insert(());
-        let current = handles.insert(());
+        let old = PublicationLifetime(1);
+        let current = PublicationLifetime(2);
         let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
         connection.apply(
             &mut sink,
             ParticipantEffect::TrackPublished { publication_id },
-            Some(old),
+            old,
         );
 
         let ingress = |primary_ssrc, rid: &str, dd: bool| {
@@ -2824,7 +2801,7 @@ mod upstream_route_table_tests {
         connection.apply(
             &mut sink,
             ParticipantEffect::TrackPublished { publication_id },
-            Some(current),
+            current,
         );
         let _ = connection.poll_transport();
         assert!(
@@ -2839,13 +2816,13 @@ mod upstream_route_table_tests {
         connection.apply(
             &mut sink,
             ParticipantEffect::TrackUnpublished { publication_id },
-            Some(old),
+            old,
         );
         assert!(
             !connection.media_ingress.is_empty(),
             "late removal cannot clear the successor"
         );
         assert!(replacement[0].1.is_live());
-        assert_eq!(connection.media_ingress[&77].fanout, current);
+        assert_eq!(connection.media_ingress[&77].lifetime, current);
     }
 }

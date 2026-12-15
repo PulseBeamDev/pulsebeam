@@ -38,16 +38,16 @@ pub enum ParticipantEffect {
 }
 
 impl ParticipantEffect {
-    pub(crate) fn publication_id(&self) -> Option<crate::entity::PublicationKey> {
+    pub(crate) fn publication_id(&self) -> crate::entity::PublicationKey {
         match self {
-            Self::TrackCandidateAdded { track } => Some(track.id()),
-            Self::NativeSourceRemoved { .. } => None,
-            Self::TrackCandidateRemoved { publication_id, .. }
+            Self::TrackCandidateAdded { track } => track.id(),
+            Self::NativeSourceRemoved { publication_id, .. }
+            | Self::TrackCandidateRemoved { publication_id, .. }
             | Self::TrackSubscribed { publication_id }
             | Self::TrackUnsubscribed { publication_id }
             | Self::LocalDemand { publication_id, .. }
             | Self::TrackPublished { publication_id }
-            | Self::TrackUnpublished { publication_id } => Some(*publication_id),
+            | Self::TrackUnpublished { publication_id } => *publication_id,
         }
     }
 }

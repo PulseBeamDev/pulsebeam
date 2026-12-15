@@ -52,7 +52,6 @@ fn feed(tx: &mut track::UpstreamTrack, first: u16, height: u16) {
 pub(super) fn check(
     participant: &mut NativeParticipant,
     sink: &mut MockParticipantSink,
-    handles: &mut slotmap::SlotMap<TrackHandle, PublicationKey>,
     audio: &Track,
 ) {
     let mut meta = audio.meta().clone();
@@ -85,7 +84,7 @@ pub(super) fn check(
         .codec
         .as_ref()
         .and_then(|codec| codec.media_format().cloned());
-    let handle = handles.insert(id);
+    let handle = PublicationLifetime(3);
     participant.add_track_candidate(handle, video);
     for (reference, spec) in [
         (5, first.clone()),

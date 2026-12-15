@@ -2976,8 +2976,15 @@ impl ControllerActor {
                     shard,
                     connection,
                     effect,
+                    lifetime,
                     ..
-                } => self.stage_participant_at(shard, outcome.generation, connection, effect),
+                } => self.stage_participant_at(
+                    shard,
+                    outcome.generation,
+                    connection,
+                    effect,
+                    lifetime,
+                ),
             }
         }
     }
@@ -3162,12 +3169,13 @@ impl ControllerActor {
         generation: u64,
         connection: ConnectionId,
         effect: crate::participant::ParticipantEffect,
+        lifetime: crate::keys::PublicationLifetime,
     ) {
         let Some(update) = self.updates.get_mut(shard.index()) else {
             debug_assert!(false, "participant effects must target a live shard");
             return;
         };
-        update.stage_participant_effect(generation, connection, effect);
+        update.stage_participant_effect(generation, connection, effect, lifetime);
         self.mark_update_touched(shard);
     }
 
