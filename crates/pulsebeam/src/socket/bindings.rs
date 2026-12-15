@@ -365,7 +365,7 @@ mod wrong_owner_tests {
                         participant_id,
                         connection_id,
                         profile: crate::control::controller::SignalingProtocol::State,
-                        authorization_expiry: None,
+                        authorization_expiry: crate::entity::fixture_authorization_expiry(),
                         rtc: crate::control::application_only_test_connection().into(),
                         resources,
                     }),
@@ -476,7 +476,7 @@ mod wrong_owner_tests {
                     participant_id: participant,
                     connection_id,
                     profile: crate::control::controller::SignalingProtocol::State,
-                    authorization_expiry: None,
+                    authorization_expiry: crate::entity::fixture_authorization_expiry(),
                     rtc: crate::control::application_only_test_connection().into(),
                     resources,
                 }

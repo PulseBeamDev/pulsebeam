@@ -5016,7 +5016,7 @@ mod replacement_tests {
 
                     connection_id,
                     profile: SignalingProtocol::State,
-                    authorization_expiry: None,
+                    authorization_expiry: crate::entity::fixture_authorization_expiry(),
                     rtc: rtc.into(),
                     resources,
                 }),

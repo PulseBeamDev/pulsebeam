@@ -11,7 +11,7 @@ fn unowned_topic_channels_cannot_create_routes() {
             participant_id: crate::entity::fixture_participant_id(),
             connection_id: entity::ConnectionId::new(),
             profile: SignalingProtocol::Whip,
-            authorization_expiry: None,
+            authorization_expiry: crate::entity::fixture_authorization_expiry(),
             rtc: crate::control::application_only_test_connection().into(),
             resources: NegotiatedResources::empty_for_test(),
         },

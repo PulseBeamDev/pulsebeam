@@ -489,7 +489,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
 
     let expiry = participant.authorization_expiry;
     participant.authorization_expiry =
-        Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(1));
+        pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(1);
     participant.change(1, 5, None, &mut sink);
     assert!(participant.native_rtp.publications[&resource(1)].retiring);
     assert!(

@@ -116,7 +116,7 @@ pub struct ConnectionConfig {
     pub participant_id: entity::ParticipantId,
     pub connection_id: entity::ConnectionId,
     pub profile: SignalingProtocol,
-    pub authorization_expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+    pub authorization_expiry: pulsebeam_core::auth::AuthorizationExpiry,
     pub rtc: EndpointRtc,
     pub resources: NegotiatedResources,
 }
@@ -335,7 +335,7 @@ pub struct Connection {
     native_terminal: bool,
     web_resource_channel: Option<crate::media::ChannelId>,
     web_resource_sequence: u16,
-    authorization_expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+    authorization_expiry: pulsebeam_core::auth::AuthorizationExpiry,
     authorization_revision: u64,
     last_slow_poll: Instant,
     pub(crate) scope: entity::ConnectionScope,
@@ -397,7 +397,7 @@ impl Connection {
             web_resource_channel: None,
             web_resource_sequence: 0,
             authorization_expiry: cfg.authorization_expiry,
-            authorization_revision: u64::from(cfg.authorization_expiry.is_some()),
+            authorization_revision: 1,
             last_slow_poll: now,
             native_data: native_data::NativeData::default(),
             native_execution: native_data::NativeExecution::default(),
@@ -1206,9 +1206,7 @@ impl Connection {
                     .native_handoff
                     .as_ref()
                     .is_some_and(EndpointHandoff::execution_stopped)
-                && !self
-                    .authorization_expiry
-                    .is_some_and(|expiry| expiry.is_expired_at(unix_now))
+                && !self.authorization_expiry.is_expired_at(unix_now)
                 && parents.next().is_some_and(|packet| packet.live(now))
         })
     }
@@ -1386,10 +1384,7 @@ impl Connection {
         &mut self,
         publication: PublicationKey,
     ) -> Option<(crate::track::TrackMeta, RtpIngress)> {
-        if self.signaling_profile != SignalingProtocol::Whip
-            || self.authorization_expiry.is_none()
-            || !self.fabric_io_authorized()
-        {
+        if self.signaling_profile != SignalingProtocol::Whip || !self.fabric_io_authorized() {
             return None;
         }
         let mid = self.upstream.mid_for_track_id(publication)?;
@@ -1491,7 +1486,7 @@ impl Connection {
                         )
                     })
                     .unzip();
-            let publisher = actor.publisher(emission, self.authorization_expiry, signal)?;
+            let publisher = actor.publisher(emission, Some(self.authorization_expiry), signal)?;
             staged
                 .try_push((
                     encoding,
@@ -1753,7 +1748,7 @@ impl Connection {
         self.disconnect_reason.is_none()
             && !self
                 .authorization_expiry
-                .is_some_and(|expiry| expiry.is_expired_at(native_data::unix_now()))
+                .is_expired_at(native_data::unix_now())
     }
 
     fn poll_transport(&mut self) -> TransportPollOutput {
@@ -1768,14 +1763,12 @@ impl Connection {
         }
         let whip = self.signaling_profile == SignalingProtocol::Whip;
         let native_rtp = &self.native_rtp;
-        let native_authorized = self.authorization_expiry.is_some();
         let ingress = &mut self.media_ingress;
         let mut observer = |rtp: pulsebeam_rtc::AuthenticatedRtp<'_>| {
             let Some(binding) = ingress.get_mut(&rtp.primary_ssrc) else {
                 return;
             };
-            if (whip || native_authorized)
-                && binding.active(native_rtp, whip)
+            if binding.active(native_rtp, whip)
                 && let Err(crate::fabric::Rejection::Conflict) =
                     binding.input(now, rtp, self.media_clock.as_mut())
             {
@@ -2137,7 +2130,7 @@ impl Connection {
         now: Instant,
     ) {
         let ssrc = rtp.header.ssrc;
-        if !self.fabric_io_authorized() || self.authorization_expiry.is_none() {
+        if !self.fabric_io_authorized() {
             return;
         }
         let Some(binding) = self.media_ingress.get_mut(&ssrc) else {
@@ -2383,7 +2376,7 @@ mod rtc_clock_tests {
                         participant_id: crate::entity::fixture_participant_id(),
                         connection_id,
                         profile: SignalingProtocol::State,
-                        authorization_expiry: None,
+                        authorization_expiry: crate::entity::fixture_authorization_expiry(),
                         rtc: rtc.into(),
                         resources,
                     },
@@ -2453,7 +2446,7 @@ mod rtc_clock_tests {
                 participant_id: crate::entity::fixture_participant_id(),
                 connection_id,
                 profile: SignalingProtocol::State,
-                authorization_expiry: None,
+                authorization_expiry: crate::entity::fixture_authorization_expiry(),
                 rtc: rtc.into(),
                 resources,
             },
@@ -2489,8 +2482,8 @@ mod rtc_clock_tests {
                 participant_id: crate::entity::fixture_participant_id(),
                 connection_id,
                 profile: SignalingProtocol::State,
-                authorization_expiry: Some(
-                    pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(200),
+                authorization_expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(
+                    200,
                 ),
                 rtc: rtc.into(),
                 resources,
@@ -2513,27 +2506,18 @@ mod rtc_clock_tests {
         replace(2, 150);
         participant.observe_native_authority();
         assert_eq!(participant.authorization_revision, 2);
-        assert_eq!(
-            participant.authorization_expiry.unwrap().unix_seconds(),
-            150
-        );
+        assert_eq!(participant.authorization_expiry.unix_seconds(), 150);
         replace(1, 300);
         replace(2, 400);
         participant.observe_native_authority();
         assert_eq!(participant.authorization_revision, 2);
-        assert_eq!(
-            participant.authorization_expiry.unwrap().unix_seconds(),
-            150
-        );
+        assert_eq!(participant.authorization_expiry.unix_seconds(), 150);
         replace(3, 155);
         replace(4, 160);
         replace(3, 170);
         participant.observe_native_authority();
         assert_eq!(participant.authorization_revision, 4);
-        assert_eq!(
-            participant.authorization_expiry.unwrap().unix_seconds(),
-            160
-        );
+        assert_eq!(participant.authorization_expiry.unix_seconds(), 160);
         assert!(!participant.native_execution_current(old_scope, 100));
         let current = crate::participant::policy::ExecutionScope {
             sequence: 2,
@@ -2649,7 +2633,7 @@ mod upstream_route_table_tests {
                 participant_id,
                 connection_id,
                 profile: SignalingProtocol::Whip,
-                authorization_expiry: None,
+                authorization_expiry: crate::entity::fixture_authorization_expiry(),
                 rtc: crate::control::application_only_test_connection().into(),
                 resources: NegotiatedResources::empty_for_test(),
             },
@@ -2729,13 +2713,13 @@ mod upstream_route_table_tests {
         connection.fabric = Some(control);
         let low = || ingress(77, "q", true);
         connection.authorization_expiry =
-            Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0));
+            pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0);
         assert!(
             connection
                 .install_encodings(publication_id, old, [low()])
                 .is_none()
         );
-        connection.authorization_expiry = None;
+        connection.authorization_expiry = crate::entity::fixture_authorization_expiry();
         let wrong_kind = PublicationKey::Audio(publication_id.publication_id());
         assert!(
             connection

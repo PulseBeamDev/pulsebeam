@@ -72,7 +72,7 @@ impl WritePermit {
         assert!(authority.is_live());
         let permit = Self {
             authority,
-            receiver_expiry: None,
+            receiver_expiry: crate::entity::fixture_authorization_expiry(),
             parent: None,
             expires: None,
         };

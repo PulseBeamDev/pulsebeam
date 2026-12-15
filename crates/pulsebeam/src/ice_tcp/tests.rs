@@ -235,9 +235,8 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                     .try_send_tracked(
                         b"expired".to_vec(),
                         crate::fabric::WritePermit {
-                            receiver_expiry: Some(
+                            receiver_expiry:
                                 pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0),
-                            ),
                             ..permit.clone()
                         },
                     )

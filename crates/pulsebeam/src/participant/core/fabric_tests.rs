@@ -521,7 +521,7 @@ fn endpoint_pair_at(
         } else {
             SignalingProtocol::Whep
         },
-        authorization_expiry: None,
+        authorization_expiry: crate::entity::fixture_authorization_expiry(),
         rtc: accepted.into(),
         resources,
     };
@@ -1129,7 +1129,7 @@ fn fabric_native_control_with_capabilities(
         expiry,
     );
     config.authorization_expiry =
-        Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(expiry));
+        pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(expiry);
     config.resources.native_handoff = Some(handoff);
     control
 }
@@ -1216,14 +1216,15 @@ async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media()
         ParticipantEffect::TrackPublished { publication_id },
         lifetime,
     );
+    connection.authorization_expiry =
+        pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(native_data::unix_now());
     assert!(
         connection
             .prepare_whip_rtp_ingress(publication_id)
             .is_none()
     );
-    connection.authorization_expiry = Some(
-        pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(native_data::unix_now() + 60),
-    );
+    connection.authorization_expiry =
+        pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(native_data::unix_now() + 60);
     let (authorized, qualified) = connection.prepare_whip_rtp_ingress(publication_id).unwrap();
     assert_eq!(authorized.id, publication_id);
     let ingress = ingress.unwrap();
@@ -2307,7 +2308,7 @@ impl NativePublisherUdp {
             participant_id: entity::ParticipantId::new("native-publisher").unwrap(),
             connection_id: entity::ConnectionId::new(),
             profile: SignalingProtocol::Whip,
-            authorization_expiry: None,
+            authorization_expiry: crate::entity::fixture_authorization_expiry(),
             rtc: EndpointRtc {
                 connection,
                 sdp: Some(session),
@@ -2569,7 +2570,7 @@ impl NativeParticipantUdp {
             participant_id: entity::ParticipantId::new("native-receiver").unwrap(),
             connection_id: entity::ConnectionId::new(),
             profile: SignalingProtocol::Whep,
-            authorization_expiry: None,
+            authorization_expiry: crate::entity::fixture_authorization_expiry(),
             rtc: EndpointRtc {
                 connection,
                 sdp: Some(session),
@@ -2904,8 +2905,6 @@ fn direct_whip_video(profile: pulsebeam_core::fabric::Profile) -> DirectVideo {
         .resources
         .name_whip_tracks(sender.rtc.sdp.as_ref().unwrap(), &Default::default())
         .unwrap();
-    sender.authorization_expiry =
-        Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(4_102_444_800));
     let (mut rx, receiver, _, rx_mid, _, _) = pair_for(Direction::RecvOnly);
     let mut origin = DirectRtpOrigin::new(sender);
     tx.connect(origin.with_sink().0);
@@ -3042,8 +3041,6 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
         .resources
         .name_whip_tracks(sender.rtc.sdp.as_ref().unwrap(), &Default::default())
         .unwrap();
-    sender.authorization_expiry =
-        Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(4_102_444_800));
     let mut origin = DirectRtpOrigin::new(sender);
     tx.connect(origin.with_sink().0);
     write_direct_video(&mut tx, tx_mid, tx_pt, 96, None);

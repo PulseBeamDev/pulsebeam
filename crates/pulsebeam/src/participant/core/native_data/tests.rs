@@ -267,9 +267,7 @@ pub(in crate::participant::core) fn participant_with_capabilities(
         participant_id: crate::entity::fixture_participant_id(),
         connection_id: entity::ConnectionId::new(),
         profile: SignalingProtocol::State,
-        authorization_expiry: Some(
-            pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(expiry),
-        ),
+        authorization_expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(expiry),
         rtc: rtc.into(),
         resources,
     };
@@ -572,7 +570,7 @@ fn terminal_handoff_fences_prefetched_and_in_flight_work_without_blocking_output
         participant.signaling.replace_grant(100, u64::MAX);
         participant.observe_native_authority();
         assert!(participant.native_terminal);
-        assert_eq!(participant.authorization_expiry.unwrap().unix_seconds(), 0);
+        assert_eq!(participant.authorization_expiry.unix_seconds(), 0);
         assert!(!participant.native_scope_authorized(work.scope(), unix_now()));
         assert!(participant.native_data.publications.is_empty());
         assert!(participant.native_data.channels.is_empty());
@@ -777,7 +775,7 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
     assert!(matches!(participant.outcome(1, 3), Outcome::Retired(_)));
     assert!(participant.disconnect_reason.is_none());
     participant.authorization_expiry =
-        Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(unix_now()));
+        pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(unix_now());
     assert!(!participant.fabric_io_authorized());
     assert!(participant.disconnect_reason.is_none());
 }

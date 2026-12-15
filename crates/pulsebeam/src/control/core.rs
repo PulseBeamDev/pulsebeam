@@ -61,7 +61,7 @@ impl ControllerCore {
             participant_id: state.participant_id(),
             connection_id: state.connection_id,
             profile,
-            authorization_expiry: Some(state.authorization.expiry()),
+            authorization_expiry: state.authorization.expiry(),
             rtc,
             resources: if profile == super::controller::SignalingProtocol::State {
                 // State SDP declares transport capacity; resource declarations admit media.

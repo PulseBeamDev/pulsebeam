@@ -1046,7 +1046,7 @@ pub(crate) struct EndpointOwner {
 #[derive(Clone, Debug)]
 pub(crate) struct WritePermit {
     pub authority: Match,
-    pub receiver_expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+    pub receiver_expiry: pulsebeam_core::auth::AuthorizationExpiry,
     pub parent: Option<pulsebeam_link::BindingCutoff>,
     pub expires: Option<std::time::Instant>,
 }
@@ -1072,17 +1072,14 @@ impl WritePermit {
     }
 
     fn grants_current(&self) -> bool {
-        let source = self.authority.expiry();
-        if source.is_none() && self.receiver_expiry.is_none() {
-            return true;
-        }
         let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
             return false;
         };
-        [source, self.receiver_expiry]
-            .into_iter()
-            .flatten()
-            .all(|expiry| !expiry.is_expired_at(now.as_secs()))
+        !self.receiver_expiry.is_expired_at(now.as_secs())
+            && self
+                .authority
+                .expiry()
+                .is_none_or(|expiry| !expiry.is_expired_at(now.as_secs()))
     }
 }
 

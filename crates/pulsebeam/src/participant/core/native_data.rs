@@ -252,7 +252,7 @@ impl Connection {
             self.native_terminal = true;
             // Fence media and topic I/O without blocking the terminal resource datagram.
             self.authorization_expiry =
-                Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0));
+                pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0);
             self.quiesce_native_data();
             self.quiesce_native_receivers();
             self.quiesce_native_rtp();
@@ -260,7 +260,7 @@ impl Connection {
             && revision > self.authorization_revision
         {
             self.authorization_revision = revision;
-            self.authorization_expiry = Some(expiry);
+            self.authorization_expiry = expiry;
         }
     }
 
@@ -308,9 +308,7 @@ impl Connection {
                 .as_ref()
                 .is_some_and(EndpointHandoff::execution_stopped)
             && scope.authorization == self.authorization_revision
-            && self
-                .authorization_expiry
-                .is_none_or(|expiry| !expiry.is_expired_at(now))
+            && !self.authorization_expiry.is_expired_at(now)
             && self.disconnect_reason.is_none()
     }
 
@@ -637,7 +635,7 @@ impl Connection {
                 None,
                 Some(pulsebeam_proto::data_endpoint::SCTP_PUBLISH_INITIAL_SEQUENCE),
                 binding.packet_budget(),
-                self.authorization_expiry,
+                Some(self.authorization_expiry),
                 signal,
             )
         }) else {

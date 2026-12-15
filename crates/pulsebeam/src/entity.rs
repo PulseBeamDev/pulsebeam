@@ -4,6 +4,11 @@ pub use pulsebeam_core::identity::{
 };
 
 #[cfg(test)]
+pub(crate) fn fixture_authorization_expiry() -> pulsebeam_core::auth::AuthorizationExpiry {
+    pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(i64::MAX as u64)
+}
+
+#[cfg(test)]
 pub(crate) fn fixture_participant_id() -> ParticipantId {
     ParticipantId::new(&ConnectionId::new().as_str()).unwrap()
 }

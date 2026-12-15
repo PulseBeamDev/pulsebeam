@@ -312,7 +312,7 @@ mod tests {
                         participant_id: participant,
                         connection_id,
                         profile: SignalingProtocol::State,
-                        authorization_expiry: None,
+                        authorization_expiry: crate::entity::fixture_authorization_expiry(),
                         rtc: crate::control::application_only_test_connection().into(),
                         resources: NegotiatedResources::empty_for_test(),
                     },

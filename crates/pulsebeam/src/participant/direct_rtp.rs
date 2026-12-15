@@ -426,7 +426,7 @@ impl Inbox {
     pub(super) fn permit(
         &self,
         scope: MediaScope,
-        receiver_expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
+        receiver_expiry: pulsebeam_core::auth::AuthorizationExpiry,
     ) -> Option<crate::fabric::WritePermit> {
         let (authority, parent) = self.resolve(scope)?;
         Some(crate::fabric::WritePermit {

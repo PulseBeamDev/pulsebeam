@@ -228,7 +228,7 @@ impl Connection {
         publication: PublicationKey,
         lifetime: PublicationLifetime,
     ) -> Option<&RtpPublication> {
-        if self.authorization_expiry.is_none() || !self.fabric_io_authorized() {
+        if !self.fabric_io_authorized() {
             return None;
         }
         let source = self

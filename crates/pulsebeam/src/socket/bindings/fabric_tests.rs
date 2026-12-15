@@ -587,17 +587,9 @@ impl FabricRtpFixture {
         let mut control = crate::fabric::Control::new();
         let mut spawned = control.capture_publication_actor();
         let publisher = self.publisher;
-        let connection = self.publisher().connection_id;
         let origin = self.publisher_execution();
         origin.registry.resolve_mut(publisher).unwrap().fabric = Some(control.clone());
         let binding = crate::keys::PublicationLifetime(1);
-        assert!(origin.apply_participant_effect(
-            connection,
-            crate::participant::ParticipantEffect::TrackPublished {
-                publication_id: publication
-            },
-            binding
-        ));
         let (_, source) = origin
             .registry
             .resolve_mut(publisher)
