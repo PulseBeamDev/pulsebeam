@@ -9,12 +9,11 @@ use pulsebeam_rtc::{
 };
 use pulsebeam_rtc_simulation::{apply_answer, gathered_offer, publish_opus};
 use pulsebeam_webrtc_sys::{
-    ControlledSimulatedNetwork, ControlledWorld, DataChannelConfiguration, DataChannelEvent,
-    DataChannelMessage, DataChannelSendResult, DataChannelState, MediaType, NetworkAddress,
-    NetworkError, OpusInputFrame, PeerStatsRecord, RtpTransceiverDirection,
-    RtpTransceiverDirectionValue, SessionDescription, SessionEvent, SessionPeerId,
-    SessionReceiverId, SessionSenderId, SessionSourceId, SessionTransceiverId, SimulatedUdpSocket,
-    VideoFrame,
+    ControlledSimulatedNetwork, ControlledWorld, DataChannelEvent, DataChannelSendResult,
+    DataChannelState, MediaType, NetworkAddress, NetworkError, OpusInputFrame, PeerStatsRecord,
+    RtpTransceiverDirection, RtpTransceiverDirectionValue, SessionDescription, SessionEvent,
+    SessionPeerId, SessionReceiverId, SessionSenderId, SessionSourceId, SessionTransceiverId,
+    SimulatedUdpSocket, VideoFrame,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::{
@@ -348,7 +347,7 @@ impl Pump<'_> {
                     )) => {
                         self.data.push(message.clone());
                         self.connection
-                            .send_installed_data(self.now(), installation, message)
+                            .send_installed_data(self.now(), installation, super::echo(&message))
                             .unwrap();
                     }
                     Output::Event(_) => {}
@@ -400,7 +399,7 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
     let socket = server_endpoint.bind_udp(41000).unwrap();
     let (mut session, peer) = native_peer(&world, &client_endpoint, None);
     let channel = session
-        .create_channel(peer, "continuity", DataChannelConfiguration::default())
+        .create_channel(peer, "continuity", super::native_control())
         .unwrap();
     let bootstrap = local_offer(&world, &mut session, peer);
     assert!(
@@ -456,6 +455,8 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
         dropped_primary: None,
         repair_packets: vec![],
     };
+    let now = pump.now();
+    super::install_control(&mut pump.connection, now);
     pump.connection
         .set_rtp_capabilities(server_profile)
         .unwrap();
@@ -465,7 +466,7 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
     );
     assert_eq!(
         pump.session
-            .send(channel, DataChannelMessage::text("before media"))
+            .send(channel, super::control(1, 1, b"before media"))
             .unwrap(),
         DataChannelSendResult::Sent
     );
@@ -594,7 +595,7 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
     assert!(pump.received.len() > before && pump.session.try_audio_frame(sink).unwrap().is_none());
     assert_eq!(
         pump.session
-            .send(channel, DataChannelMessage::text("during pause"))
+            .send(channel, super::control(1, 2, b"during pause"))
             .unwrap(),
         DataChannelSendResult::Sent
     );
@@ -641,8 +642,8 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
     assert_eq!(
         echoed,
         vec![
-            DataChannelMessage::text("before media"),
-            DataChannelMessage::text("during pause")
+            super::control(2, 1, b"before media"),
+            super::control(2, 2, b"during pause")
         ]
     );
     let feedback_before_video = pump.feedback;
@@ -654,7 +655,7 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
         (&configuration, sink, audio_candidate),
     );
     assert!(pump.feedback > feedback_before_video);
-    let final_message = DataChannelMessage::text("after encodings and repair");
+    let final_message = super::control(1, 3, b"after encodings and repair");
     assert_eq!(
         pump.session.send(channel, final_message.clone()).unwrap(),
         DataChannelSendResult::Sent
@@ -666,7 +667,10 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
             echoed.push(message);
         }
     }
-    assert_eq!(echoed, vec![final_message]);
+    assert_eq!(
+        echoed,
+        vec![super::control(2, 3, b"after encodings and repair")]
+    );
     assert_eq!(pump.data.len(), 3);
     let mut reference_frames = 0;
     while let Some(frame) = pump.session.try_audio_frame(sink).unwrap() {

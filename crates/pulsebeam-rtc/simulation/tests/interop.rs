@@ -18,6 +18,64 @@ use pulsebeam_webrtc_sys::{
 
 mod sdpless;
 
+fn native_control() -> DataChannelConfiguration {
+    DataChannelConfiguration {
+        negotiated: true,
+        id: Some(1),
+        ordered: false,
+        max_retransmits: Some(0),
+        ..Default::default()
+    }
+}
+
+fn install_control(connection: &mut RtcConnection, now: Instant) {
+    connection
+        .install_data_channel(
+            now,
+            pulsebeam_rtc::DataChannelConfig {
+                id: Some(pulsebeam_rtc::DataChannelId::from_value(1)),
+                framing: pulsebeam_rtc::DataChannelFraming::Resource(
+                    pulsebeam_rtc::SctpResourceRtp::new(
+                        pulsebeam_rtc::ResourceSender::Client,
+                        1024,
+                    )
+                    .unwrap(),
+                ),
+                negotiated: true,
+                ordered: false,
+                reliability: pulsebeam_rtc::DataReliability::MaxRetransmits(0),
+                priority: pulsebeam_rtc::DataChannelPriority::LOW,
+                label: "resource".into(),
+                protocol: "".into(),
+            },
+        )
+        .unwrap();
+}
+
+// The independent peer supplies and checks the fixed RTP header itself.
+fn control(ssrc: u8, sequence: u8, body: &[u8]) -> DataChannelMessage {
+    let mut bytes = vec![0x80, 0xef, 0, sequence, 0, 0, 0, 0, 0, 0, 0, ssrc];
+    bytes.extend_from_slice(body);
+    DataChannelMessage::binary(bytes)
+}
+
+fn echo(message: &pulsebeam_rtc::DataMessage) -> pulsebeam_rtc::DataMessage {
+    let pulsebeam_rtc::DataMessage::Binary(packet) = message else {
+        panic!("expected control RTP")
+    };
+    let input =
+        pulsebeam_rtc::SctpResourceRtp::new(pulsebeam_rtc::ResourceSender::Client, 1024).unwrap();
+    let payload = input.payload(packet).unwrap();
+    let sequence = u16::from_be_bytes([packet[2], packet[3]]);
+    pulsebeam_rtc::DataMessage::Binary(
+        input
+            .opposite()
+            .packet(sequence, 0, payload)
+            .unwrap()
+            .into(),
+    )
+}
+
 type Native = Session<ManagedRuntime>;
 
 fn native_peer(
@@ -90,7 +148,7 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
         RtpTransceiverDirection::SendReceive,
     );
     let channel = session
-        .create_channel(peer, "coexistence", DataChannelConfiguration::default())
+        .create_channel(peer, "coexistence", native_control())
         .unwrap();
     let offer = explicit_offer(&world, &mut session, peer);
     let origin = world.now();
@@ -122,6 +180,7 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
         Some(RtpTransceiverDirectionValue::SendReceive)
     );
     let mut connection = accepted.connection;
+    install_control(&mut connection, point(world.now()));
 
     let mut connected = false;
     let mut peer_connected = false;
@@ -203,7 +262,7 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
                 })) => {
                     server_data.push(message.clone());
                     connection
-                        .send_installed_data(point(world.now()), installation, message)
+                        .send_installed_data(point(world.now()), installation, echo(&message))
                         .unwrap();
                 }
                 Output::Event(_) => {}
@@ -242,14 +301,12 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
         if session.channel_state(channel).unwrap() == DataChannelState::Open && !sent_data {
             assert_eq!(
                 session
-                    .send(channel, DataChannelMessage::text("controlled text"))
+                    .send(channel, control(1, 1, b"controlled text"))
                     .unwrap(),
                 DataChannelSendResult::Sent
             );
             assert_eq!(
-                session
-                    .send(channel, DataChannelMessage::binary(vec![0, 255, 17]))
-                    .unwrap(),
+                session.send(channel, control(1, 2, &[0, 255, 17])).unwrap(),
                 DataChannelSendResult::Sent
             );
             sent_data = true;
@@ -294,20 +351,17 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
         accounted_feedback,
         "authenticated native TWCC reduced committed RTP bytes in flight before history expiry"
     );
-    assert_eq!(
-        server_data,
-        vec![
-            pulsebeam_rtc::DataMessage::Text(Bytes::from_static(b"controlled text")),
-            pulsebeam_rtc::DataMessage::Binary(Bytes::from_static(&[0, 255, 17]))
-        ]
-    );
-    assert_eq!(
-        client_data,
-        vec![
-            DataChannelMessage::text("controlled text"),
-            DataChannelMessage::binary(vec![0, 255, 17])
-        ]
-    );
+    let requests = [
+        control(1, 1, b"controlled text"),
+        control(1, 2, &[0, 255, 17]),
+    ];
+    assert_eq!(server_data.len(), requests.len());
+    for request in requests {
+        assert!(server_data.contains(&pulsebeam_rtc::DataMessage::Binary(request.bytes.into())));
+    }
+    assert_eq!(client_data.len(), 2);
+    assert!(client_data.contains(&control(2, 1, b"controlled text")));
+    assert!(client_data.contains(&control(2, 2, &[0, 255, 17])));
     assert!(
         connection.stats().connection.rtp_bytes_in_flight
             < connection.stats().connection.transmitted_rtp_bytes
