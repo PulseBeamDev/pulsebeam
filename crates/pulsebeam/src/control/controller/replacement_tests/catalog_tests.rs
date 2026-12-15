@@ -175,7 +175,7 @@ fn publish_catalog_audio_at(
         connection_id: connection,
         track_id: Some(crate::entity::TrackId::new("events").unwrap()),
     });
-    actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(track.clone())));
+    actor.handle_shard_event((connection, ShardEvent::TrackPublished(track.clone())));
     track
 }
 
@@ -436,7 +436,10 @@ async fn neighbor_get_requires_a_live_interest_and_reads_a_filtered_owner_cut() 
         track_id: Some(crate::entity::TrackId::new("hidden").unwrap()),
         ..visible.meta().clone()
     });
-    actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(hidden)));
+    actor.handle_shard_event((
+        hidden.meta().connection_id,
+        ShardEvent::TrackPublished(hidden),
+    ));
     let owner::NeighborWindow::Row {
         revision,
         candidate,
@@ -522,7 +525,10 @@ async fn regional_get_merges_filtered_native_pages_and_fences_a_replaced_lease()
         track_id: Some(crate::entity::TrackId::new("private").unwrap()),
         ..a.meta().clone()
     });
-    owner.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(hidden)));
+    owner.handle_shard_event((
+        hidden.meta().connection_id,
+        ShardEvent::TrackPublished(hidden),
+    ));
     let limit = NonZeroUsize::new(REGIONAL_FRAME_BYTES).unwrap();
     let (viewer_lane, mut viewer_stream) = StreamControl::new_authenticated(limit);
     let (owner_lane, mut owner_stream) = StreamControl::new_authenticated(limit);
@@ -1197,7 +1203,10 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
         track_id: Some(crate::entity::TrackId::new("events").unwrap()),
     });
     let (participant, connection, mut lease, mut endpoint) = register_viewer(&mut actor, project);
-    actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(track.clone())));
+    actor.handle_shard_event((
+        publisher_connection,
+        ShardEvent::TrackPublished(track.clone()),
+    ));
     // Establish a named receiver before the first catalog cut exists.
     request_receiver(&mut actor, connection, &endpoint, &track);
     confirm_receiver(&mut actor, &mut endpoint, &track);

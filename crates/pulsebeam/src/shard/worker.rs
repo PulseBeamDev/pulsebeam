@@ -165,9 +165,9 @@ pub(crate) struct ShardFrame {
     pub source_shard: ShardId,
 }
 
-pub(crate) type ShardEventMessage = (ShardId, ShardEvent);
+pub(crate) type ShardEventMessage = (crate::entity::ConnectionId, ShardEvent);
 
-/// Runtime facts observed by a shard and consumed by the controller.
+/// Observations from a single endpoint lifetime.
 #[derive(Debug)]
 pub(crate) enum ShardEvent {
     LocalFabricRtpSourceReady {
@@ -179,37 +179,30 @@ pub(crate) enum ShardEvent {
     TransportAuthenticated {
         flow: super::demux::UdpFlow,
         source_shard: ShardId,
-        connection_id: crate::entity::ConnectionId,
     },
     ParticipantClosed {
         participant: ParticipantId,
-        connection_id: crate::entity::ConnectionId,
     },
     TrackSubscribed {
         subscriber: ParticipantId,
-        connection_id: crate::entity::ConnectionId,
         track: crate::track::TrackMeta,
     },
     TrackUnsubscribed {
         subscriber: ParticipantId,
-        connection_id: crate::entity::ConnectionId,
         track: crate::track::TrackMeta,
     },
     OwnedSubscriptionSet {
-        connection_id: crate::entity::ConnectionId,
         request: crate::control::topology::OwnedSubscription,
     },
     OwnedSubscriptionRemoved {
         source_room: crate::entity::ProjectRoomKey,
         subscriber: ParticipantId,
-        connection_id: crate::entity::ConnectionId,
         reference: u64,
     },
     #[cfg(test)]
     TrackSubscriptionAdded {
         room_id: crate::entity::ProjectRoomKey,
         subscriber: ParticipantId,
-        connection_id: crate::entity::ConnectionId,
         selector: crate::track::TrackSelector,
         selection: crate::track::SelectionPolicy,
     },

@@ -209,9 +209,7 @@ impl ParticipantRegistry {
             .clone()
             .map(crate::clock::reference::MediaClock::new);
         let owner = match &self.host {
-            Some(host) => {
-                Owner::Launched(host.launch(self.shard_id, Box::new(connection), wakes)?)
-            }
+            Some(host) => Owner::Launched(host.launch(Box::new(connection), wakes)?),
             #[cfg(test)]
             None => Owner::Captured(Box::new(connection), wakes),
             #[cfg(not(test))]

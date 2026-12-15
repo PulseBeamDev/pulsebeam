@@ -2211,7 +2211,11 @@ impl ControllerActor {
             .is_some()
     }
 
-    fn owns_local_publication(&self, shard: ShardId, track: &crate::track::TrackMeta) -> bool {
+    fn owns_local_publication(
+        &self,
+        connection: ConnectionId,
+        track: &crate::track::TrackMeta,
+    ) -> bool {
         let endpoint = EndpointKey {
             room: track.room,
             participant: track.origin,
@@ -2221,31 +2225,31 @@ impl ControllerActor {
             .get_endpoint(endpoint)
             .is_some_and(|owner| {
                 owner.connection_id == track.connection_id
-                    && owner.transport.shard() == shard
+                    && track.connection_id == connection
                     && owner
                         .claim
                         .is_none_or(|rank| !self.peer_lineage_retired(endpoint, rank))
             })
     }
 
-    fn handle_shard_event(&mut self, (shard, event): ShardEventMessage) {
+    fn handle_shard_event(&mut self, (connection_id, event): ShardEventMessage) {
         match event {
             ShardEvent::DirectRtpMatchSettled(report) => {
                 let grant = report.authority.grant();
-                if self.lifecycle.is_current_fabric_grant(grant)
-                    && let Some((_, owner)) = self.core.registry.get_connection(grant.connection())
-                    && owner.transport.shard() == shard
+                if grant.connection() == connection_id
+                    && self.lifecycle.is_current_fabric_grant(grant)
                 {
                     #[cfg(feature = "sim")]
                     if report.state == crate::fabric::InstallState::Installed
                         && let Some(source) = self.lifecycle.matched_source(&report.authority)
+                        && let Some((_, owner)) = self.core.registry.get_connection(connection_id)
                         && let Some((_, publisher)) = self
                             .core
                             .registry
                             .get_connection(source.meta().connection_id)
                     {
                         crate::sim_metrics::record_routing_counter(
-                            if publisher.transport.shard() == shard {
+                            if publisher.transport.shard() == owner.transport.shard() {
                                 "direct_match_same_owner"
                             } else {
                                 "direct_match_split_owners"
@@ -2260,7 +2264,7 @@ impl ControllerActor {
                 encoding,
                 source,
             } => {
-                if self.owns_local_publication(shard, &meta)
+                if self.owns_local_publication(connection_id, &meta)
                     && let Some(outcome) = self.lifecycle.set_local_rtp_source_ready(
                         &meta,
                         encoding,
@@ -2272,7 +2276,7 @@ impl ControllerActor {
                 }
             }
             ShardEvent::TrackPublished(track) => {
-                if !self.owns_local_publication(shard, track.meta()) {
+                if !self.owns_local_publication(connection_id, track.meta()) {
                     return;
                 }
                 if let Some(outcome) = self.lifecycle.publish(track.clone(), &self.core.registry) {
@@ -2281,12 +2285,12 @@ impl ControllerActor {
                 }
             }
             ShardEvent::OwnedTrackUnpublished { meta, reference } => {
-                if self.owns_local_publication(shard, &meta) {
+                if self.owns_local_publication(connection_id, &meta) {
                     self.begin_owned_unpublish(meta, reference);
                 }
             }
             ShardEvent::TrackUnpublished(meta) => {
-                if !self.owns_local_publication(shard, &meta) {
+                if !self.owns_local_publication(connection_id, &meta) {
                     return;
                 }
                 if let Some(outcome) = self.lifecycle.unpublish(
@@ -2301,10 +2305,7 @@ impl ControllerActor {
                     self.publish_track_lifecycle(outcome);
                 }
             }
-            ShardEvent::OwnedSubscriptionSet {
-                connection_id,
-                request,
-            } => {
+            ShardEvent::OwnedSubscriptionSet { request } => {
                 if request.reference == 0
                     || !self
                         .core
@@ -2326,15 +2327,9 @@ impl ControllerActor {
             ShardEvent::OwnedSubscriptionRemoved {
                 source_room,
                 subscriber,
-                connection_id,
                 reference,
             } => self.begin_owned_cutoff(subscriber, connection_id, reference, source_room, None),
-            ShardEvent::TrackSubscribed {
-                subscriber,
-                connection_id,
-                track,
-                ..
-            } => {
+            ShardEvent::TrackSubscribed { subscriber, track } => {
                 let Some(endpoint) = self
                     .core
                     .registry
@@ -2352,12 +2347,7 @@ impl ControllerActor {
                 );
                 self.publish_track_lifecycle(outcome);
             }
-            ShardEvent::TrackUnsubscribed {
-                subscriber,
-                connection_id,
-                track,
-                ..
-            } => {
+            ShardEvent::TrackUnsubscribed { subscriber, track } => {
                 let Some(endpoint) = self
                     .core
                     .registry
@@ -2379,7 +2369,6 @@ impl ControllerActor {
             ShardEvent::TrackSubscriptionAdded {
                 room_id,
                 subscriber,
-                connection_id,
                 selector,
                 selection,
             } => {
@@ -2397,11 +2386,7 @@ impl ControllerActor {
                     self.publish_track_lifecycle(outcome);
                 }
             }
-            ShardEvent::TransportAuthenticated {
-                flow,
-                source_shard,
-                connection_id,
-            } => {
+            ShardEvent::TransportAuthenticated { flow, source_shard } => {
                 let Some((_, endpoint)) = self.core.registry.get_connection(connection_id) else {
                     return;
                 };
@@ -2423,10 +2408,7 @@ impl ControllerActor {
                     ShardCommand::AuthenticateTransport { flow, address },
                 ));
             }
-            ShardEvent::ParticipantClosed {
-                participant,
-                connection_id,
-            } => {
+            ShardEvent::ParticipantClosed { participant } => {
                 self.remove_incarnation(participant, connection_id);
             }
         }
@@ -4246,7 +4228,7 @@ mod replacement_tests {
         };
         let publication = meta.id;
         actor.handle_shard_event((
-            shard,
+            connection,
             ShardEvent::TrackPublished(crate::control::native::fixture::audio_track(meta.clone())),
         ));
         let (_control, publication_actor, _driver) = crate::fabric::Control::fixture(publication);
@@ -4577,7 +4559,7 @@ mod replacement_tests {
                 .update_authorization(&publisher, connection_id(1), publisher_lease);
             if source_published {
                 actor.handle_shard_event((
-                    ShardId::new(0),
+                    connection_id(1),
                     ShardEvent::TrackPublished(track.clone()),
                 ));
             }
@@ -5273,14 +5255,13 @@ mod replacement_tests {
             actor.set_steering(Some(Box::new(RecordingSteering(pins))));
             let authenticated = || {
                 (
-                    owner_shard,
+                    connection_id,
                     ShardEvent::TransportAuthenticated {
                         flow: crate::shard::demux::UdpFlow {
                             source,
                             destination,
                         },
                         source_shard,
-                        connection_id,
                     },
                 )
             };
@@ -6636,22 +6617,21 @@ mod replacement_tests {
         };
         let first = make_track(1);
         actor.handle_shard_event((
-            ShardId::new(0),
+            connection_id(3),
             ShardEvent::TrackSubscriptionAdded {
                 room_id: ProjectRoomKey::fixture(room_id),
                 subscriber,
-                connection_id: connection_id(3),
                 selector: TrackSelector::track(first.id()),
                 selection: SelectionPolicy::All,
             },
         ));
-        actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(first.clone())));
+        actor.handle_shard_event((connection_id(1), ShardEvent::TrackPublished(first.clone())));
         for receiver in &mut receivers {
             while receiver.try_recv().is_ok() {}
         }
         let control = actor.native_connections.remove(&connection_id(1)).unwrap();
         actor.handle_shard_event((
-            ShardId::new(0),
+            connection_id(1),
             ShardEvent::OwnedTrackUnpublished {
                 meta: first.meta().clone(),
                 reference: 1,
@@ -6660,7 +6640,7 @@ mod replacement_tests {
         assert_eq!(actor.deletion_bytes, 0);
         actor.native_connections.insert(connection_id(1), control);
         actor.handle_shard_event((
-            ShardId::new(0),
+            connection_id(1),
             ShardEvent::OwnedTrackUnpublished {
                 meta: first.meta().clone(),
                 reference: 1,
@@ -6685,7 +6665,7 @@ mod replacement_tests {
                     && !grant.is_live())
         );
         actor.handle_shard_event((
-            ShardId::new(0),
+            connection_id(1),
             ShardEvent::OwnedTrackUnpublished {
                 meta: first.meta().clone(),
                 reference: 1,
@@ -6726,13 +6706,12 @@ mod replacement_tests {
 
         let received = make_track(2);
         actor.handle_shard_event((
-            ShardId::new(0),
+            connection_id(1),
             ShardEvent::TrackPublished(received.clone()),
         ));
         actor.handle_shard_event((
-            ShardId::new(1),
+            connection_id(3),
             ShardEvent::OwnedSubscriptionSet {
-                connection_id: connection_id(3),
                 request: super::super::topology::OwnedSubscription {
                     source_room: ProjectRoomKey::fixture(room_id),
                     subscriber,
@@ -6746,11 +6725,10 @@ mod replacement_tests {
             while receiver.try_recv().is_ok() {}
         }
         actor.handle_shard_event((
-            ShardId::new(1),
+            connection_id(3),
             ShardEvent::OwnedSubscriptionRemoved {
                 source_room: ProjectRoomKey::fixture(room_id),
                 subscriber,
-                connection_id: connection_id(3),
                 reference: 2,
             },
         ));
@@ -6777,7 +6755,7 @@ mod replacement_tests {
         ));
         assert_eq!(actor.deletion_bytes, 0);
         actor.handle_shard_event((
-            ShardId::new(0),
+            connection_id(1),
             ShardEvent::TrackUnpublished(received.meta().clone()),
         ));
         for receiver in &mut receivers {
@@ -6786,12 +6764,12 @@ mod replacement_tests {
 
         let rejected = make_track(3);
         actor.handle_shard_event((
-            ShardId::new(0),
+            connection_id(1),
             ShardEvent::TrackPublished(rejected.clone()),
         ));
         actor.deletion_bytes = PENDING_NATIVE_DELETE_BYTES;
         actor.handle_shard_event((
-            ShardId::new(0),
+            connection_id(1),
             ShardEvent::OwnedTrackUnpublished {
                 meta: rejected.meta().clone(),
                 reference: 3,
@@ -6825,12 +6803,12 @@ mod replacement_tests {
         }
 
         let second = make_track(5);
-        actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(second.clone())));
+        actor.handle_shard_event((connection_id(1), ShardEvent::TrackPublished(second.clone())));
         for receiver in &mut receivers {
             while receiver.try_recv().is_ok() {}
         }
         actor.handle_shard_event((
-            ShardId::new(0),
+            connection_id(1),
             ShardEvent::OwnedTrackUnpublished {
                 meta: second.meta().clone(),
                 reference: 5,
@@ -6865,7 +6843,7 @@ mod replacement_tests {
         assert!(endpoints[0].command().is_none());
         assert_eq!(actor.deletion_bytes, 0);
         actor.handle_shard_event((
-            ShardId::new(0),
+            connection_id(1),
             ShardEvent::OwnedTrackUnpublished {
                 meta: second.meta().clone(),
                 reference: 5,
@@ -7593,7 +7571,7 @@ mod replacement_tests {
             );
             assert!(
                 events
-                    .try_send((shard, ShardEvent::TrackPublished(track)))
+                    .try_send((connection, ShardEvent::TrackPublished(track)))
                     .is_ok()
             );
             publication
@@ -7603,11 +7581,10 @@ mod replacement_tests {
         assert!(
             left_events
                 .try_send((
-                    subscriber_shard,
+                    subscriber_connection,
                     ShardEvent::TrackSubscriptionAdded {
                         room_id: endpoint.room,
                         subscriber,
-                        connection_id: subscriber_connection,
                         selector: TrackSelector::track(low_publication),
                         selection: SelectionPolicy::All,
                     }
@@ -8042,10 +8019,9 @@ mod replacement_tests {
         );
         for _ in 0..3 {
             actor.handle_shard_event((
-                ShardId::new(0),
+                old,
                 ShardEvent::ParticipantClosed {
                     participant: participant_id,
-                    connection_id: old,
                 },
             ));
         }
@@ -9460,7 +9436,7 @@ mod replacement_tests {
     }
 
     #[test]
-    fn media_events_require_the_current_endpoint_and_shard() {
+    fn media_events_require_the_current_endpoint_and_originating_connection() {
         let mut actor = actor();
         let room_id = RoomId::new("media-fence").unwrap();
         let participant = crate::entity::fixture_participant_id();
@@ -9504,7 +9480,7 @@ mod replacement_tests {
         };
         let publication_id = current.fixture_publication(crate::entity::TrackKind::Data, "rt/chat");
 
-        actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(stale_track)));
+        actor.handle_shard_event((stale, ShardEvent::TrackPublished(stale_track)));
         assert!(
             actor
                 .lifecycle
@@ -9513,16 +9489,16 @@ mod replacement_tests {
             "a retired connection cannot add a publication"
         );
 
-        for (shard, room) in [
-            (ShardId::new(1), room_id),
-            (ShardId::new(0), RoomId::new("other-room").unwrap()),
+        for (origin, room) in [
+            (stale, room_id),
+            (current, RoomId::new("other-room").unwrap()),
         ] {
             let track = make_track(room, current);
             let wrong_endpoint = EndpointKey {
                 room: track.meta().room,
                 participant,
             };
-            actor.handle_shard_event((shard, ShardEvent::TrackPublished(track)));
+            actor.handle_shard_event((origin, ShardEvent::TrackPublished(track)));
             assert!(
                 actor
                     .lifecycle
@@ -9534,9 +9510,9 @@ mod replacement_tests {
 
         let track = make_track(room_id, current);
         let live_meta = track.meta().clone();
-        actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackPublished(track)));
-        actor.handle_shard_event((ShardId::new(0), ShardEvent::TrackUnpublished(stale_meta)));
-        actor.handle_shard_event((ShardId::new(1), ShardEvent::TrackUnpublished(live_meta)));
+        actor.handle_shard_event((current, ShardEvent::TrackPublished(track)));
+        actor.handle_shard_event((stale, ShardEvent::TrackUnpublished(stale_meta)));
+        actor.handle_shard_event((stale, ShardEvent::TrackUnpublished(live_meta)));
         assert!(
             actor
                 .lifecycle

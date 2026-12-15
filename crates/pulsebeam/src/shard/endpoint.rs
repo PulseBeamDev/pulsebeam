@@ -18,10 +18,7 @@ use super::{
     participants::EndpointChange,
     worker::{ShardEvent, ShardEventMessage},
 };
-use crate::{
-    id::ShardId,
-    participant::{Connection, batcher::UdpWork, transport::Writes},
-};
+use crate::participant::{Connection, batcher::UdpWork, transport::Writes};
 
 const CHANGES: usize = 64;
 
@@ -60,16 +57,12 @@ struct Driver {
 }
 
 impl Host {
-    pub(super) fn launch(
-        &self,
-        origin: ShardId,
-        connection: Box<Connection>,
-        wakes: EndpointWake,
-    ) -> Option<Port> {
+    pub(super) fn launch(&self, connection: Box<Connection>, wakes: EndpointWake) -> Option<Port> {
         let (changes, inbox) =
             pulsebeam_queue::bounded(const { NonZeroUsize::new(CHANGES).unwrap() });
         let (stop, stopped) = oneshot::channel();
         let (result, returned) = oneshot::channel();
+        let origin = connection.connection_id;
         self.launcher
             .try_launch(Driver {
                 active: Some((connection, result)),
@@ -127,7 +120,6 @@ impl Service for Driver {
             let writes = std::mem::take(owner.writes());
             let closed = ShardEvent::ParticipantClosed {
                 participant: owner.participant_id,
-                connection_id: owner.connection_id,
             };
             drop(owner);
             let _ = result.send(writes);

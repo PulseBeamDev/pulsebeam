@@ -336,7 +336,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
                 Track::Data(_) => unreachable!(),
             }
             publications.push(track.id());
-            actor.handle_shard_event((shard, ShardEvent::TrackPublished(track)));
+            actor.handle_shard_event((connection, ShardEvent::TrackPublished(track)));
         }
     }
     while updates.try_recv().is_ok() {}

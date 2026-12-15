@@ -622,8 +622,7 @@ mod wrong_owner_tests {
                 Some(ShardEvent::TransportAuthenticated {
                     flow: actual_flow,
                     source_shard,
-                    connection_id: actual,
-                }) if actual_flow == flow && source_shard == ingress && actual == connection_id
+                }) if actual_flow == flow && source_shard == ingress
             ));
             assert!(core.events().is_empty());
         });
