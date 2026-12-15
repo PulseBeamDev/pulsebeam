@@ -14,13 +14,16 @@ def main():
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--distribution", choices=("distribution", "cli"), default="distribution")
     args = parser.parse_args()
-    config = tomllib.loads(Path(args.config).read_text())[args.distribution]
+    metadata = tomllib.loads(Path(args.config).read_text())
+    config = metadata[args.distribution]
     manifest = Path(args.manifest).read_text()
     package = (
         {"name": config["name"], "version": json.loads(manifest)["version"]}
         if args.distribution == "cli" else tomllib.loads(manifest)["package"]
     )
-    if args.triple not in config["targets"]:
+    if package["name"] != config["name"]:
+        parser.error("unexpected release package")
+    if args.triple not in {row["target"] for row in metadata["targets"]}:
         parser.error("unsupported release target")
     stem = f"{package['name']}-{args.triple}"
     out = Path(args.out)

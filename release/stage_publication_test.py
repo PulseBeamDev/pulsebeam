@@ -17,7 +17,7 @@ class PublicationTest(unittest.TestCase):
         self.inputs, self.proofs, self.output = (root / name for name in ("inputs", "proofs", "output"))
         self.plan = {
             "tag": "pulsebeam-v1.2.3", "version": "1.2.3", "prerelease": False,
-            "targets": ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"],
+            "targets": [{"target": "x86_64-unknown-linux-gnu"}, {"target": "aarch64-unknown-linux-gnu"}],
         }
         global_dir = self.inputs / "global"
         global_dir.mkdir(parents=True)
@@ -25,11 +25,12 @@ class PublicationTest(unittest.TestCase):
         self.write_asset(self.installer, "installer")
         self.write_json(global_dir / "release-plan.json", self.plan)
         self.assets = {INSTALLER, INSTALLER + ".sha256", "release-plan.json"}
-        for target in self.plan["targets"]:
-            bundle = self.inputs / target
+        for entry in self.plan["targets"]:
+            target = entry["target"]
+            bundle = self.inputs / f"release-{target}"
             bundle.mkdir()
             archive = self.write_bundle(target, f"archive {target}")
-            proof = self.proofs / target
+            proof = self.proofs / f"qa-release-proof-{target}" / "receipts/install_contract"
             proof.mkdir(parents=True)
             self.write_json(proof / "install-receipt.json", {
                 "target": target, "version": self.plan["version"], "tag": self.plan["tag"],
@@ -49,7 +50,7 @@ class PublicationTest(unittest.TestCase):
         path.with_name(path.name + ".sha256").write_text(f"{sha256(path)}  {path.name}\n")
 
     def write_bundle(self, target, content):
-        bundle = self.inputs / target
+        bundle = self.inputs / f"release-{target}"
         stem = f"pulsebeam-{target}"
         archive = bundle / (stem + ".tar.xz")
         self.write_asset(archive, content)
@@ -68,7 +69,7 @@ class PublicationTest(unittest.TestCase):
         self.assertTrue(all(path.is_file() for path in self.output.iterdir()))
 
     def test_rejects_extra_asset_and_missing_checksum(self):
-        bundle = self.inputs / self.plan["targets"][0]
+        bundle = self.inputs / "release-x86_64-unknown-linux-gnu"
         unexpected = bundle / "proof"
         unexpected.mkdir()
         with self.assertRaisesRegex(ValueError, "unexpected asset inventory"):
@@ -80,7 +81,7 @@ class PublicationTest(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     def test_rejects_substituted_archive_with_valid_sidecar_and_metadata(self):
-        self.write_bundle(self.plan["targets"][1], "substitute")
+        self.write_bundle("aarch64-unknown-linux-gnu", "substitute")
         with self.assertRaisesRegex(ValueError, "not qualified for aarch64"):
             self.assemble()
         self.assertFalse(self.output.exists())

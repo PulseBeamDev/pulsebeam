@@ -28,6 +28,14 @@ DOCS = ("LICENSE", "README.md", "THIRD_PARTY_WEBRTC.md")
 WRAPPER = "cli.tgz"
 
 
+def cli_config(path):
+    config = tomllib.loads(path.read_text())
+    platforms = sorted((row["target"], row["npm"]) for row in config["targets"])
+    if platforms != sorted(PLATFORMS.items()) or config["cli"]["name"] != BIN:
+        raise ValueError("unexpected CLI platform matrix or binary name")
+    return config
+
+
 def native_target():
     os_name, machine = platform.system(), platform.machine()
     cpu = "aarch64" if machine == "arm64" else machine
@@ -141,8 +149,7 @@ def isolated_npm_env(home, url):
 
 def qualify(args, temp):
     target = native_target()
-    config = tomllib.loads(args.distribution.read_text())["cli"]
-    assert sorted(config["targets"]) == sorted(PLATFORMS), config
+    config = cli_config(args.distribution)["cli"]
     native, github = archives(target)
     standalone = temp / BIN
     github_archive = args.github / github

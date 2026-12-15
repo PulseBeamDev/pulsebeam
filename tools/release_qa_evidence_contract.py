@@ -96,7 +96,8 @@ class ReleaseEvidenceContract(unittest.TestCase):
         (self.workspace / "crates/pulsebeam/Cargo.toml").write_text(f'[package]\nversion = "{VERSION}"\n')
         targets = [f"{arch}-unknown-linux-gnu" for arch in ARCHES]
         (self.workspace / "release/distribution.toml").write_text(
-            f'[distribution]\ntag-prefix = "pulsebeam-v"\ntargets = {json.dumps(targets)}\n')
+            '[distribution]\ntag-prefix = "pulsebeam-v"\n'
+            + "".join(f'[[targets]]\ntarget = "{target}"\n' for target in targets))
         self.git = self.enterContext(patch("release_qa_evidence.git", side_effect=self.clean_git))
         for arch in ARCHES:
             self.make_job(arch)

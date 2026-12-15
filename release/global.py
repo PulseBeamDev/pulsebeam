@@ -16,19 +16,23 @@ def main():
     parser.add_argument("--tag")
     args = parser.parse_args()
     package = tomllib.loads(Path(args.manifest).read_text())["package"]
-    config = tomllib.loads(Path(args.config).read_text())["distribution"]
+    metadata = tomllib.loads(Path(args.config).read_text())
+    config = metadata["distribution"]
+    if package["name"] != config["name"]:
+        parser.error("manifest does not name the server package")
     version = package["version"]
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version):
         parser.error("manifest has an invalid release version")
     tag = config["tag-prefix"] + version
     if args.tag and args.tag != tag:
         parser.error(f"tag {args.tag!r} does not match authoritative package version ({tag})")
-    plan = {"version": version, "tag": tag, "prerelease": "-" in version.split("+", 1)[0], "targets": config["targets"]}
+    plan = {"version": version, "tag": tag, "prerelease": "-" in version.split("+", 1)[0], "targets": metadata["targets"]}
     if args.out:
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
         installer = Path(args.template).read_text()
-        for key, value in {"VERSION": version, "TAG": tag, "REPOSITORY": config["repository"]}.items():
+        targets = "|".join(row["target"] for row in metadata["targets"])
+        for key, value in {"VERSION": version, "TAG": tag, "REPOSITORY": config["repository"], "TARGETS": targets}.items():
             installer = installer.replace(f"@{key}@", value)
         path = out / f"{package['name']}-installer.sh"
         path.write_text(installer)

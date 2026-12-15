@@ -28,7 +28,11 @@ class ReleasePlanTest(unittest.TestCase):
         plan = json.loads(result.stdout)
         self.assertEqual(plan["tag"], tag)
         self.assertEqual(plan["version"], package["version"])
-        self.assertEqual(plan["targets"], distribution["targets"])
+        self.assertEqual(plan["targets"], [
+            {"target": "x86_64-unknown-linux-gnu", "npm": "linux-x64", "runner": "ubuntu-24.04"},
+            {"target": "aarch64-unknown-linux-gnu", "npm": "linux-arm64", "runner": "ubuntu-24.04-arm",
+             "platform": "//tools:linux_arm64"},
+        ])
 
     def test_tag_rejection_and_installer_identity(self):
         distribution = tomllib.loads(Path(INPUTS.config).read_text())["distribution"]
@@ -59,6 +63,7 @@ class ReleasePlanTest(unittest.TestCase):
                 self.assertIn(f"TAG='{tag}'", installer)
                 self.assertIn(f"VERSION='{version}'", installer)
                 self.assertIn('releases/download/$TAG', installer)
+                self.assertIn("x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu)", installer)
 
 
 if __name__ == "__main__":

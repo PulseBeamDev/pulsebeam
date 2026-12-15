@@ -20,10 +20,12 @@ for tool in curl tar sha256sum mktemp; do
   command -v "$tool" >/dev/null 2>&1 || fail "required OS tool '$tool' is missing"
 done
 [ "$(uname -s)" = Linux ] || fail 'only Linux GNU release targets are supported'
-case "$(uname -m)" in
-  x86_64) target=x86_64-unknown-linux-gnu ;;
-  aarch64|arm64) target=aarch64-unknown-linux-gnu ;;
-  *) fail "unsupported Linux architecture: $(uname -m)" ;;
+cpu=$(uname -m)
+if [ "$cpu" = arm64 ]; then cpu=aarch64; fi
+target="$cpu-unknown-linux-gnu"
+case "$target" in
+  @TARGETS@) ;;
+  *) fail "unsupported Linux architecture: $cpu" ;;
 esac
 cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
 mkdir -p "$cargo_home/bin"

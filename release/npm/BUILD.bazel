@@ -1,4 +1,5 @@
 load("@aspect_rules_js//js:defs.bzl", "js_test")
+load("//release:cli.bzl", "LINUX", "TRIPLE")
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 
@@ -24,7 +25,7 @@ RELEASE_MODULE = "release.npm.release"
 py_library(
     name = "cli_package_lib",
     srcs = ["cli_package.py"],
-    data = ["cli.cjs"],
+    data = ["cli.cjs", "//release:distribution.toml"],
     visibility = ["//release:__pkg__"],
 )
 
@@ -77,16 +78,6 @@ py_binary(
     deps = [":release_lib"],
 )
 
-CLI_PLATFORMS = {
-    "linux-x64": ["@platforms//os:linux", "@platforms//cpu:x86_64"],
-    "linux-arm64": ["@platforms//os:linux", "@platforms//cpu:aarch64"],
-}
-
-[
-    config_setting(name = platform, constraint_values = constraints)
-    for platform, constraints in CLI_PLATFORMS.items()
-]
-
 CLI_BINARY = "//crates/pulsebeam-cli:pulsebeam-cli"
 
 py_binary(
@@ -106,13 +97,10 @@ run_binary(
         "--license", "$(location //crates/pulsebeam-cli:LICENSE)",
         "--webrtc-notices", "$(location //crates/pulsebeam-libwebrtc-sys:webrtc_notices)",
         "--out", "$(RULEDIR)/cli-artifacts",
-        "--platform",
-    ] + select({":" + platform: [platform] for platform in CLI_PLATFORMS}),
+        "--triple", TRIPLE,
+    ],
     out_dirs = ["cli-artifacts"],
-    target_compatible_with = select(
-        {":" + platform: [] for platform in CLI_PLATFORMS} |
-        {"//conditions:default": ["@platforms//:incompatible"]},
-    ),
+    target_compatible_with = LINUX,
     tool = ":cli_packager",
 )
 

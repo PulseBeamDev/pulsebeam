@@ -28,11 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+        include: ${{ fromJSON(needs.plan.outputs.plan).targets }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
@@ -43,12 +39,6 @@ jobs:
         run: |
           python3 -B tools/release_qa_evidence.py --candidate="$GITHUB_SHA" \
             --architecture="${TARGET%%-*}" --artifacts="$RUNNER_TEMP/release-proof"
-      - name: Retain install qualification receipt for assembly
-        uses: actions/upload-artifact@v4
-        with:
-          name: qa-install-${{ matrix.target }}
-          path: ${{ runner.temp }}/release-proof/receipts/install_contract/install-receipt.json
-          if-no-files-found: error
       - name: Retain release proof
         if: always()
         uses: actions/upload-artifact@v4
@@ -96,28 +86,22 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
-          name: release-x86_64-unknown-linux-gnu
-          path: inputs/x86_64-unknown-linux-gnu
+          pattern: qa-release-proof-*
+          path: ${{ runner.temp }}/native-proof
+      - name: Check both native qualification jobs against this checkout
+        run: python3 -B tools/qa_evidence.py --stage=native-release --artifacts="$RUNNER_TEMP/native-proof"
       - uses: actions/download-artifact@v4
         with:
-          name: release-aarch64-unknown-linux-gnu
-          path: inputs/aarch64-unknown-linux-gnu
+          pattern: release-*-unknown-linux-gnu
+          path: inputs
       - uses: actions/download-artifact@v4
         with:
           name: release-global
           path: inputs/global
-      - uses: actions/download-artifact@v4
-        with:
-          name: qa-install-x86_64-unknown-linux-gnu
-          path: proofs/x86_64-unknown-linux-gnu
-      - uses: actions/download-artifact@v4
-        with:
-          name: qa-install-aarch64-unknown-linux-gnu
-          path: proofs/aarch64-unknown-linux-gnu
       - name: Stage the exact qualified assets before publication
         env:
           RELEASE_PLAN: ${{ needs.plan.outputs.plan }}
-        run: python3 release/stage_publication.py --inputs inputs --proofs proofs --plan "$RELEASE_PLAN" --output artifacts
+        run: python3 release/stage_publication.py --inputs inputs --proofs "$RUNNER_TEMP/native-proof" --plan "$RELEASE_PLAN" --output artifacts
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

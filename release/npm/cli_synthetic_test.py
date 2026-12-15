@@ -35,7 +35,7 @@ class CliContract(unittest.TestCase):
         doc = self.root / "doc"
         doc.write_text("fixture\n")
         binary = self.root / "pulsebeam-cli"
-        for platform in cli_package.PLATFORMS:
+        for platform in cli_package.PLATFORMS.values():
             binary.write_bytes(platform.encode())
             out = self.root / platform / "cli-artifacts"
             cli_package.pack(base, platform, binary, doc, doc, out, doc)
@@ -63,7 +63,7 @@ class CliContract(unittest.TestCase):
         self.assertEqual(expected[cli_package.CLI]["optionalDependencies"], dict.fromkeys(
             {"@pulsebeam/cli-linux-x64", "@pulsebeam/cli-linux-arm64"}, BASE["version"],
         ))
-        for path, platform in zip(paths[:-1], cli_package.PLATFORMS):
+        for path, platform in zip(paths[:-1], cli_package.PLATFORMS.values()):
             with self.subTest(platform=platform), tarfile.open(path, "r:gz") as archive:
                 name = cli_package.validate_archive(path, expected)
                 self.assertEqual(name, "@pulsebeam/cli-" + platform)
@@ -82,6 +82,7 @@ class CliContract(unittest.TestCase):
                 self.command.reset_mock()
                 self.assertEqual(self.invoke(paths[::-1], version=version), {
                     "name": "@pulsebeam/cli", "version": version, "dist_tag": dist_tag,
+                    "tag": f"npm-cli-v{version}", "targets": cli_package.DISTRIBUTION["targets"],
                 })
                 self.assertEqual(self.command.call_count, 3)
                 for call, path in zip(self.command.call_args_list, paths):

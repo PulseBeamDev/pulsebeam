@@ -6,10 +6,12 @@ import io
 import json
 from pathlib import Path
 import tarfile
+import tomllib
 
 CLI = "@pulsebeam/cli"
-PLATFORMS = ("linux-x64", "linux-arm64")
-NATIVE = tuple(f"{CLI}-{platform}" for platform in PLATFORMS)
+DISTRIBUTION = tomllib.loads((Path(__file__).parents[1] / "distribution.toml").read_text())
+PLATFORMS = {row["target"]: row["npm"] for row in DISTRIBUTION["targets"]}
+NATIVE = tuple(f"{CLI}-{platform}" for platform in PLATFORMS.values())
 LAUNCHER = Path(__file__).with_name("cli.cjs")
 BIN = {"pulsebeam-cli": LAUNCHER.name}
 PAYLOAD = "bin/pulsebeam-cli"
@@ -26,7 +28,7 @@ def manifests(base):
     ):
         raise ValueError("invalid canonical CLI manifest")
     native = {}
-    for name, platform in zip(NATIVE, PLATFORMS):
+    for name, platform in zip(NATIVE, PLATFORMS.values()):
         native[name] = {
             "name": name,
             **{field: base[field] for field in METADATA},
@@ -58,7 +60,7 @@ def write_archive(path, manifest, docs, payload, executable):
 
 
 def pack(base, platform, binary, readme, license_path, out, webrtc_notices):
-    if platform not in PLATFORMS:
+    if platform not in PLATFORMS.values():
         raise ValueError(f"unsupported CLI platform: {platform}")
     entries = manifests(base)
     native_name = f"{CLI}-{platform}"
@@ -99,11 +101,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("manifest", "binary", "readme", "license", "out", "webrtc-notices"):
         parser.add_argument("--" + flag, type=Path, required=True)
-    parser.add_argument("--platform", choices=PLATFORMS, required=True)
+    parser.add_argument("--triple", choices=PLATFORMS, required=True)
     args = parser.parse_args()
     pack(
         json.loads(args.manifest.read_text()),
-        args.platform, args.binary, args.readme, args.license, args.out, args.webrtc_notices,
+        PLATFORMS[args.triple], args.binary, args.readme, args.license, args.out, args.webrtc_notices,
     )
 
 

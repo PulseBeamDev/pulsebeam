@@ -8,30 +8,21 @@ load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 CLI = "//crates/pulsebeam-cli:pulsebeam-cli"
 CLI_MANIFEST = "//release/npm:package.json"
 READELF = "@llvm_toolchain_llvm//:bin/llvm-readelf"
-TARGETS = {
-    "x86_64-unknown-linux-gnu": "x86_64",
-    "aarch64-unknown-linux-gnu": "aarch64",
-}
+TRIPLE = "$(TARGET_CPU)-unknown-linux-gnu"
+LINUX = ["@platforms//os:linux"] + select({
+    "@platforms//cpu:x86_64": [],
+    "@platforms//cpu:aarch64": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
 
 
 def cli_artifacts():
-    for triple, cpu in TARGETS.items():
-        native.config_setting(
-            name = triple,
-            constraint_values = ["@platforms//os:linux", "@platforms//cpu:" + cpu],
-        )
-    compatible = select(
-        {":" + t: [] for t in TARGETS} |
-        {"//conditions:default": ["@platforms//:incompatible"]},
-    )
-    prefix = select({":" + t: "pulsebeam-cli-" + t for t in TARGETS})
     pkg_files(
         name = "cli_archive_bin",
         srcs = [CLI],
-        prefix = prefix,
         renames = {CLI: "pulsebeam-cli"},
         attributes = pkg_attributes(mode = "0755"),
-        target_compatible_with = compatible,
+        target_compatible_with = LINUX,
     )
     pkg_files(
         name = "cli_archive_docs",
@@ -40,14 +31,14 @@ def cli_artifacts():
             "//crates/pulsebeam-cli:README.md",
             "//crates/pulsebeam-libwebrtc-sys:webrtc_notices",
         ],
-        prefix = prefix,
         attributes = pkg_attributes(mode = "0644"),
-        target_compatible_with = compatible,
+        target_compatible_with = LINUX,
     )
     pkg_tar(
         name = "cli_archive",
         srcs = [":cli_archive_bin", ":cli_archive_docs"],
         extension = "tar.xz",
+        package_dir = "pulsebeam-cli-" + TRIPLE,
         mtime = 0,
         portable_mtime = False,
     )
@@ -60,10 +51,11 @@ def cli_artifacts():
             "--archive", "$(location :cli_archive)",
             "--manifest", "$(location %s)" % CLI_MANIFEST,
             "--config", "$(location distribution.toml)",
-            "--triple",
-        ] + select({":" + t: [t] for t in TARGETS}) + ["--out", "$(RULEDIR)/cli-artifacts"],
+            "--triple", TRIPLE,
+            "--out", "$(RULEDIR)/cli-artifacts",
+        ],
         out_dirs = ["cli-artifacts"],
-        target_compatible_with = compatible,
+        target_compatible_with = LINUX,
     )
     sources = ["archive_contract.py", "cli_contract.py", "elf_contract.py"]
     tools = {
@@ -79,7 +71,7 @@ def cli_artifacts():
         imports = ["."],
         args = tool_args,
         data = tools.values(),
-        target_compatible_with = compatible,
+        target_compatible_with = LINUX,
     )
     archives = {
         "--github": ":cli_local",
@@ -94,5 +86,5 @@ def cli_artifacts():
         args = tool_args + [arg for option, label in archives.items() for arg in [option, "$(rootpath %s)" % label]],
         data = tools.values() + archives.values(),
         size = "medium",
-        target_compatible_with = compatible,
+        target_compatible_with = LINUX,
     )

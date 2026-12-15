@@ -167,11 +167,12 @@ def digests(receipt, fields, prefix=""):
 
 def check_receipts(directory, arch, workspace):
     version = tomllib.loads((workspace / "crates/pulsebeam/Cargo.toml").read_text())["package"]["version"]
-    distribution = tomllib.loads((workspace / "release/distribution.toml").read_text())["distribution"]
+    metadata = tomllib.loads((workspace / "release/distribution.toml").read_text())
     target = f"{arch}-unknown-linux-gnu"
     install = load_json(directory / receipt_path("install_contract"))
-    require(target in distribution["targets"] and install["target"] == target and install["version"] == version
-            and install["tag"] == distribution["tag-prefix"] + version
+    require(target in {row["target"] for row in metadata["targets"]}
+            and install["target"] == target and install["version"] == version
+            and install["tag"] == metadata["distribution"]["tag-prefix"] + version
             and install["archive"] == f"pulsebeam-{target}.tar.xz", "install receipt is not for this release target/version")
     digests(install, ("archive_sha256", "installer_sha256", "binary_sha256", "installed_sha256", "upgrade_sha256"))
     require(install["binary_sha256"] == install["installed_sha256"] != install["upgrade_sha256"],

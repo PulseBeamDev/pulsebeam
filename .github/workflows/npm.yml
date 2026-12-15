@@ -39,28 +39,25 @@ jobs:
         env:
           VALIDATE_ONLY: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
-          tag="$GITHUB_REF_NAME"
+          args=(--tag "$GITHUB_REF_NAME")
           if [[ "$VALIDATE_ONLY" == true ]]; then
-            tag="npm-cli-v$(jq -r .version release/npm/package.json)"
+            args=(--package cli)
           fi
-          plan=$(./bazel run --config=local //release/npm:plan -- --tag "$tag")
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          plan=$(./bazel run --config=local //release/npm:plan -- "${args[@]}")
+          echo "tag=$(jq -er .tag <<< "$plan")" >> "$GITHUB_OUTPUT"
           echo "plan=$plan" >> "$GITHUB_OUTPUT"
   cli_build:
     needs: cli_plan
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-          - target: aarch64-unknown-linux-gnu
-            platform: //tools:linux_arm64
+        include: ${{ fromJSON(needs.cli_plan.outputs.plan).targets }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-ci
       - name: Complete repository acceptance on the development host
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        if: matrix.platform == ''
         run: ./bazel test --config=local //:test --test_output=errors
       - name: Build the CLI and both distribution formats
         env:
@@ -89,15 +86,11 @@ jobs:
           path: ${{ runner.temp }}/cli-bundle/*
           if-no-files-found: error
   cli_qualify:
-    needs: cli_build
+    needs: [cli_plan, cli_build]
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+        include: ${{ fromJSON(needs.cli_plan.outputs.plan).targets }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5

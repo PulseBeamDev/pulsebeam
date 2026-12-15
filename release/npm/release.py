@@ -37,12 +37,16 @@ def package_plan(key, manifests):
         for part in match[4].split(".")
     )):
         raise ValueError("package must contain a canonical release version")
-    return {"name": name, "version": version, "dist_tag": "next" if match[4] else "latest"}
+    release = {"name": name, "version": version, "dist_tag": "next" if match[4] else "latest"}
+    if key == "cli":
+        release.update(tag=cli_package.DISTRIBUTION["cli"]["tag-prefix"] + version,
+                       targets=cli_package.DISTRIBUTION["targets"])
+    return release
 
 
 def plan(tag, manifests):
     for key in PACKAGES:
-        prefix = f"npm-{key}-v"
+        prefix = cli_package.DISTRIBUTION["cli"]["tag-prefix"] if key == "cli" else f"npm-{key}-v"
         if tag.startswith(prefix):
             release = package_plan(key, manifests)
             if tag[len(prefix):] != release["version"]:

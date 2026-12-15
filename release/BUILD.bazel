@@ -1,5 +1,5 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
-load(":cli.bzl", "cli_artifacts")
+load(":cli.bzl", "TRIPLE", "cli_artifacts")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy_test")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files")
@@ -9,8 +9,6 @@ load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["distribution.toml"])
-
-config_setting(name = "aarch64", constraint_values = ["@platforms//cpu:aarch64"])
 
 py_binary(name = "packager", srcs = ["package.py"], main = "package.py")
 py_binary(name = "global_packager", srcs = ["global.py"], main = "global.py")
@@ -23,27 +21,25 @@ SERVER_MANIFEST = "//crates/pulsebeam:Cargo.toml"
 OCI_BASE = "@distroless_linux_amd64//:distroless_linux_amd64"
 NATIVE_MEDIA_HOST = ["@platforms//os:linux", "@platforms//cpu:x86_64"]
 
-TRIPLE = select({":aarch64": ["aarch64-unknown-linux-gnu"], "//conditions:default": ["x86_64-unknown-linux-gnu"]})
-ARCHIVE_PREFIX = select({":aarch64": "pulsebeam-aarch64-unknown-linux-gnu", "//conditions:default": "pulsebeam-x86_64-unknown-linux-gnu"})
+ARCHIVE_PREFIX = "pulsebeam-" + TRIPLE
 
 pkg_files(
     name = "archive_binary",
     srcs = [RELEASE_SERVER],
-    prefix = ARCHIVE_PREFIX,
     renames = {RELEASE_SERVER: "pulsebeam"},
     attributes = pkg_attributes(mode = "0755"),
 )
 pkg_files(
     name = "archive_docs",
     srcs = ["//:LICENSE", "//:README.md"],
-    prefix = ARCHIVE_PREFIX,
     attributes = pkg_attributes(mode = "0644"),
 )
 pkg_tar(
     name = "archive",
     srcs = [":archive_binary", ":archive_docs"],
     extension = "tar.xz",
-    package_file_name = select({":aarch64": "pulsebeam-aarch64-unknown-linux-gnu.tar.xz", "//conditions:default": "pulsebeam-x86_64-unknown-linux-gnu.tar.xz"}),
+    package_dir = ARCHIVE_PREFIX,
+    package_file_name = ARCHIVE_PREFIX + ".tar.xz",
     mtime = 0,
     portable_mtime = False,
 )
@@ -56,8 +52,9 @@ run_binary(
         "--archive", "$(location :archive)",
         "--manifest", "$(location //crates/pulsebeam:Cargo.toml)",
         "--config", "$(location distribution.toml)",
-        "--triple",
-    ] + TRIPLE + ["--out", "$(RULEDIR)/artifacts"],
+        "--triple", TRIPLE,
+        "--out", "$(RULEDIR)/artifacts",
+    ],
     out_dirs = ["artifacts"],
 )
 

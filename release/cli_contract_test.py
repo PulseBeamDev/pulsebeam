@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 
 from archive_contract import sha256
@@ -19,7 +20,8 @@ class CliReleaseTest(unittest.TestCase):
         self.manifest = json.loads(ARGS.manifest.read_text())
         self.version = self.manifest["version"]
         self.tag = f"npm-cli-v{self.version}"
-        self.plan = {"name": CLI, "version": self.version, "dist_tag": "latest"}
+        self.plan = {"name": CLI, "version": self.version, "dist_tag": "latest", "tag": self.tag,
+                     "targets": tomllib.loads(ARGS.config.read_text())["targets"]}
         self.document = self.root / "doc"
         self.document.write_text("documentation\n")
         self.binary = self.root / BIN
@@ -68,10 +70,13 @@ class CliReleaseTest(unittest.TestCase):
 
     def test_rejects_changed_release_target_matrix(self):
         config = self.root / "distribution.toml"
-        x64, arm64 = "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"
-        for targets in ([x64], [x64, arm64, arm64], [x64, arm64, "aarch64-apple-darwin"]):
+        x64, arm64 = self.plan["targets"]
+        for targets in ([x64], [x64, arm64, arm64], [x64, arm64, dict(arm64, target="aarch64-apple-darwin")],
+                        [dict(x64, npm=arm64["npm"]), dict(arm64, npm=x64["npm"])]):
             with self.subTest(targets=targets):
-                config.write_text(f'[cli]\ntag-prefix = "npm-cli-v"\ntargets = {json.dumps(targets)}\n')
+                config.write_text('[cli]\nname = "pulsebeam-cli"\ntag-prefix = "npm-cli-v"\n' + "".join(
+                    f'[[targets]]\ntarget = "{row["target"]}"\nnpm = "{row["npm"]}"\n' for row in targets
+                ))
                 with self.assertRaisesRegex(ValueError, "platform matrix"):
                     self.stage(config=config)
                 self.assertFalse(self.output.exists())

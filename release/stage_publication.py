@@ -4,7 +4,6 @@ import argparse
 import json
 from pathlib import Path
 import shutil
-import tomllib
 
 from archive_contract import sha256, verify_checksum
 
@@ -32,8 +31,9 @@ def stage(inputs, proofs, plan, output):
         raise ValueError("staged release plan differs from the authorized plan")
     installer_digest = verify_checksum(global_dir / INSTALLER)
 
-    for target in plan["targets"]:
-        bundle = inputs / target
+    for entry in plan["targets"]:
+        target = entry["target"]
+        bundle = inputs / f"release-{target}"
         stem = f"pulsebeam-{target}"
         archive = stem + ".tar.xz"
         files.extend(inventory(bundle, [archive, archive + ".sha256", stem + ".json"]))
@@ -44,7 +44,7 @@ def stage(inputs, proofs, plan, output):
         }
         if read_json(bundle / (stem + ".json")) != metadata:
             raise ValueError(f"staged metadata differs from the archive or plan for {target}")
-        receipt = read_json(proofs / target / "install-receipt.json")
+        receipt = read_json(proofs / f"qa-release-proof-{target}" / "receipts/install_contract/install-receipt.json")
         expected = {
             "target": target, "tag": plan["tag"], "version": plan["version"], "archive": archive,
             "archive_sha256": digest, "installer_sha256": installer_digest,
@@ -58,16 +58,16 @@ def stage(inputs, proofs, plan, output):
 
 
 def stage_cli(inputs, proofs, plan, output, config_path, tag):
-    from cli_contract import BIN, PLATFORMS, WRAPPER, archives
+    from cli_contract import BIN, PLATFORMS, WRAPPER, archives, cli_config
 
-    config = tomllib.loads(config_path.read_text())["cli"]
-    if (plan["name"] != "@pulsebeam/cli" or tag != config["tag-prefix"] + plan["version"]
-            or sorted(config["targets"]) != sorted(PLATFORMS)):
+    config = cli_config(config_path)
+    if (plan["name"] != "@pulsebeam/cli" or plan["tag"] != tag
+            or tag != config["cli"]["tag-prefix"] + plan["version"] or plan["targets"] != config["targets"]):
         raise ValueError("CLI release identity or platform matrix differs from the authorized plan")
 
     github_assets, npm_assets = [], []
     wrapper_digest = None
-    for target in config["targets"]:
+    for target in PLATFORMS:
         native, github = archives(target)
         metadata_name = github.removesuffix(".tar.xz") + ".json"
         bundle = inputs / target
