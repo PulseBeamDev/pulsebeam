@@ -1,5 +1,5 @@
-use arrayvec::ArrayVec;
 use pulsebeam_runtime::net;
+use slotmap::{DefaultKey as AliasKey, SlotMap};
 
 use crate::id::ShardId;
 use crate::route::{NodeTransportAddress, TransportRoute};
@@ -24,21 +24,105 @@ pub(super) fn is_rtc_datagram(packet: &[u8]) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct LruList {
-    head: Option<SocketAddr>,
-    tail: Option<SocketAddr>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct UdpFlow {
+    pub(crate) source: SocketAddr,
+    pub(crate) destination: SocketAddr,
+}
+
+impl From<&net::RecvPacketBatch> for UdpFlow {
+    fn from(batch: &net::RecvPacketBatch) -> Self {
+        Self {
+            source: batch.src,
+            destination: batch.dst,
+        }
+    }
+}
+
+// Link by slot, not by duplicating the entire flow tuple at every neighbor.
+type Aliases = SlotMap<AliasKey, Alias>;
+
+struct Alias {
+    flow: UdpFlow,
+    address: NodeTransportAddress,
+    authenticated: bool,
+    global: Links,
+    local: Links,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Links {
+    prev: Option<AliasKey>,
+    next: Option<AliasKey>,
+}
+
+#[derive(Default)]
+struct List {
+    head: Option<AliasKey>,
+    tail: Option<AliasKey>,
+}
+
+impl List {
+    fn unlink(
+        &mut self,
+        aliases: &mut Aliases,
+        key: AliasKey,
+        link: impl Fn(&mut Alias) -> &mut Links,
+    ) {
+        let Some(&mut Links { prev, next }) = aliases.get_mut(key).map(&link) else {
+            return;
+        };
+        if let Some(entry) = prev.and_then(|k| aliases.get_mut(k)) {
+            link(entry).next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(entry) = next.and_then(|k| aliases.get_mut(k)) {
+            link(entry).prev = prev;
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    fn prepend(
+        &mut self,
+        aliases: &mut Aliases,
+        key: AliasKey,
+        link: impl Fn(&mut Alias) -> &mut Links,
+    ) {
+        if let Some(entry) = self.head.and_then(|k| aliases.get_mut(k)) {
+            link(entry).prev = Some(key);
+        } else {
+            self.tail = Some(key);
+        }
+        if let Some(entry) = aliases.get_mut(key) {
+            *link(entry) = Links {
+                prev: None,
+                next: self.head.replace(key),
+            };
+        }
+    }
+}
+
+#[derive(Default)]
+struct Recency {
+    provisional: List,
+    authenticated: List,
     len: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct CachedRoute {
-    address: NodeTransportAddress,
-    authenticated: bool,
-    global_prev: Option<SocketAddr>,
-    global_next: Option<SocketAddr>,
-    route_prev: Option<SocketAddr>,
-    route_next: Option<SocketAddr>,
+impl Recency {
+    fn list(&mut self, authenticated: bool) -> &mut List {
+        if authenticated {
+            &mut self.authenticated
+        } else {
+            &mut self.provisional
+        }
+    }
+
+    fn victim(&self) -> Option<AliasKey> {
+        self.provisional.tail.or(self.authenticated.tail)
+    }
 }
 
 #[cfg(test)]
@@ -50,21 +134,13 @@ struct DemuxWork {
 }
 
 pub struct Demuxer {
-    addr_map: HashMap<SocketAddr, CachedRoute>,
-    route_addrs: HashMap<TransportRoute, RouteLists>,
-    unauthenticated: LruList,
-    authenticated: LruList,
-    cluster_id: u16,
-    node_id: u16,
-    shard_count: u16,
+    flows: HashMap<UdpFlow, AliasKey>,
+    aliases: Aliases,
+    global: Recency,
+    routes: HashMap<TransportRoute, Recency>,
+    scope: pulsebeam_steer::NodeScope,
     #[cfg(test)]
     work: DemuxWork,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct RouteLists {
-    unauthenticated: LruList,
-    authenticated: LruList,
 }
 
 impl Demuxer {
@@ -78,232 +154,92 @@ impl Demuxer {
 
     pub fn for_node(cluster_id: u16, node_id: u16, shard_count: u16) -> Self {
         debug_assert!(shard_count > 0);
+
         Self {
-            addr_map: HashMap::new(),
-            route_addrs: HashMap::new(),
-            unauthenticated: LruList::default(),
-            authenticated: LruList::default(),
-            cluster_id,
-            node_id,
-            shard_count,
+            flows: HashMap::new(),
+            aliases: SlotMap::new(),
+            routes: HashMap::new(),
+            global: Recency::default(),
+            scope: pulsebeam_steer::NodeScope {
+                cluster_id,
+                node_id,
+                shard_count,
+            },
             #[cfg(test)]
             work: DemuxWork::default(),
         }
     }
 
-    fn list_mut(&mut self, authenticated: bool) -> &mut LruList {
-        if authenticated {
-            &mut self.authenticated
-        } else {
-            &mut self.unauthenticated
-        }
-    }
-
-    fn route_list_mut(&mut self, route: TransportRoute, authenticated: bool) -> &mut LruList {
-        let lists = self.route_addrs.entry(route).or_default();
-        if authenticated {
-            &mut lists.authenticated
-        } else {
-            &mut lists.unauthenticated
-        }
-    }
-
-    fn unlink_global(&mut self, addr: SocketAddr) {
-        let Some(entry) = self.addr_map.get(&addr).copied() else {
-            debug_assert!(false, "the global LRU must point into the cache");
+    fn touch(&mut self, key: AliasKey, authenticate: bool) {
+        let Some(entry) = self.aliases.get(key) else {
             return;
         };
-        let list = self.list_mut(entry.authenticated);
-        if list.head == Some(addr) {
-            list.head = entry.global_next;
-        }
-        if list.tail == Some(addr) {
-            list.tail = entry.global_prev;
-        }
-        list.len = list.len.saturating_sub(1);
-        if let Some(prev) = entry.global_prev {
-            if let Some(previous) = self.addr_map.get_mut(&prev) {
-                previous.global_next = entry.global_next;
-            } else {
-                debug_assert!(false, "global LRU predecessor must be cached");
-            }
-        }
-        if let Some(next) = entry.global_next {
-            if let Some(next_entry) = self.addr_map.get_mut(&next) {
-                next_entry.global_prev = entry.global_prev;
-            } else {
-                debug_assert!(false, "global LRU successor must be cached");
-            }
-        }
-        if let Some(current) = self.addr_map.get_mut(&addr) {
-            current.global_prev = None;
-            current.global_next = None;
-        }
-    }
-
-    fn link_global_front(&mut self, addr: SocketAddr, authenticated: bool) {
-        let head = self.list_mut(authenticated).head;
-        {
-            let Some(entry) = self.addr_map.get_mut(&addr) else {
-                debug_assert!(false, "a cached entry must exist before LRU linking");
-                return;
-            };
-            entry.global_prev = None;
-            entry.global_next = head;
-        }
-        if let Some(head) = head {
-            if let Some(entry) = self.addr_map.get_mut(&head) {
-                entry.global_prev = Some(addr);
-            } else {
-                debug_assert!(false, "global LRU head must be cached");
-            }
-        }
-        let list = self.list_mut(authenticated);
-        list.head = Some(addr);
-        if list.tail.is_none() {
-            list.tail = Some(addr);
-        }
-        list.len = list.len.saturating_add(1);
-    }
-
-    fn unlink_route(&mut self, addr: SocketAddr, route: TransportRoute) {
-        let Some(entry) = self.addr_map.get(&addr).copied() else {
-            debug_assert!(false, "the route LRU must point into the cache");
+        let Some(route) = self.routes.get_mut(&entry.address.route) else {
             return;
         };
-        let list = self.route_list_mut(route, entry.authenticated);
-        if list.head == Some(addr) {
-            list.head = entry.route_next;
+        let old = entry.authenticated;
+        let new = old || authenticate;
+        if new == old && self.global.list(old).head == Some(key) {
+            return;
         }
-        if list.tail == Some(addr) {
-            list.tail = entry.route_prev;
+        self.global
+            .list(old)
+            .unlink(&mut self.aliases, key, |a| &mut a.global);
+        route
+            .list(old)
+            .unlink(&mut self.aliases, key, |a| &mut a.local);
+        if let Some(entry) = self.aliases.get_mut(key) {
+            entry.authenticated = new;
         }
-        list.len = list.len.saturating_sub(1);
-        if let Some(prev) = entry.route_prev {
-            if let Some(previous) = self.addr_map.get_mut(&prev) {
-                previous.route_next = entry.route_next;
-            } else {
-                debug_assert!(false, "route LRU predecessor must be cached");
-            }
-        }
-        if let Some(next) = entry.route_next {
-            if let Some(next_entry) = self.addr_map.get_mut(&next) {
-                next_entry.route_prev = entry.route_prev;
-            } else {
-                debug_assert!(false, "route LRU successor must be cached");
-            }
-        }
-        if let Some(current) = self.addr_map.get_mut(&addr) {
-            current.route_prev = None;
-            current.route_next = None;
-        }
-        if self
-            .route_addrs
-            .get(&route)
-            .is_some_and(|lists| lists.unauthenticated.len == 0 && lists.authenticated.len == 0)
-        {
-            self.route_addrs.remove(&route);
-        }
+        self.global
+            .list(new)
+            .prepend(&mut self.aliases, key, |a| &mut a.global);
+        route
+            .list(new)
+            .prepend(&mut self.aliases, key, |a| &mut a.local);
     }
 
-    fn link_route_front(&mut self, addr: SocketAddr, route: TransportRoute, authenticated: bool) {
-        let head = self.route_list_mut(route, authenticated).head;
-        {
-            let Some(entry) = self.addr_map.get_mut(&addr) else {
-                debug_assert!(false, "a cached entry must exist before route linking");
-                return;
-            };
-            entry.route_prev = None;
-            entry.route_next = head;
-        }
-        if let Some(head) = head {
-            if let Some(entry) = self.addr_map.get_mut(&head) {
-                entry.route_prev = Some(addr);
-            } else {
-                debug_assert!(false, "route LRU head must be cached");
-            }
-        }
-        let list = self.route_list_mut(route, authenticated);
-        list.head = Some(addr);
-        if list.tail.is_none() {
-            list.tail = Some(addr);
-        }
-        list.len = list.len.saturating_add(1);
-    }
-
-    fn touch(&mut self, addr: SocketAddr) {
-        let Some(entry) = self.addr_map.get(&addr).copied() else {
+    fn remove(&mut self, key: AliasKey) {
+        let Some(entry) = self.aliases.get(key) else {
             return;
         };
-        self.unlink_global(addr);
-        self.unlink_route(addr, entry.address.route);
-        self.link_global_front(addr, entry.authenticated);
-        self.link_route_front(addr, entry.address.route, entry.authenticated);
+        let route = entry.address.route;
+        let authenticated = entry.authenticated;
+        self.flows.remove(&entry.flow);
+        self.global
+            .list(authenticated)
+            .unlink(&mut self.aliases, key, |a| &mut a.global);
+        if let Some(lists) = self.routes.get_mut(&route) {
+            lists
+                .list(authenticated)
+                .unlink(&mut self.aliases, key, |a| &mut a.local);
+            lists.len = lists.len.saturating_sub(1);
+            if lists.len == 0 {
+                self.routes.remove(&route);
+            }
+        }
+        self.aliases.remove(key);
     }
 
-    fn remove_entry(&mut self, addr: SocketAddr) -> Option<CachedRoute> {
-        let entry = self.addr_map.get(&addr).copied()?;
-        self.unlink_global(addr);
-        self.unlink_route(addr, entry.address.route);
-        let removed = self.addr_map.remove(&addr);
-        debug_assert!(removed.is_some());
-        removed
-    }
-
-    fn evict_global(&mut self) {
-        let victim = self.unauthenticated.tail.or(self.authenticated.tail);
-        let Some(victim) = victim else {
-            debug_assert!(self.addr_map.is_empty());
+    pub fn unregister(&mut self, address: NodeTransportAddress) {
+        let Some(lists) = self.routes.get(&address.route) else {
             return;
         };
-        #[cfg(test)]
-        {
-            self.work.cache_entries_examined = self.work.cache_entries_examined.saturating_add(1);
+        for mut cursor in [lists.provisional.head, lists.authenticated.head] {
+            while let Some(key) = cursor {
+                let Some(alias) = self.aliases.get(key) else {
+                    break;
+                };
+                cursor = alias.local.next;
+                if alias.address == address {
+                    self.remove(key);
+                }
+            }
         }
-        #[cfg(feature = "sim")]
-        crate::sim_metrics::record_routing_work("cache_entries_examined", 1);
-        let _ = self.remove_entry(victim);
-        metrics::counter!("demux_addr_cache_evicted").increment(1);
-    }
-
-    fn evict_route(&mut self, route: TransportRoute) {
-        let victim = self
-            .route_addrs
-            .get(&route)
-            .and_then(|lists| lists.unauthenticated.tail.or(lists.authenticated.tail));
-        let Some(victim) = victim else {
-            debug_assert!(false, "a full route cache must have an entry");
-            return;
-        };
-        #[cfg(test)]
-        {
-            self.work.cache_entries_examined = self.work.cache_entries_examined.saturating_add(1);
-        }
-        #[cfg(feature = "sim")]
-        crate::sim_metrics::record_routing_work("cache_entries_examined", 1);
-        let _ = self.remove_entry(victim);
-        metrics::counter!("demux_route_addrs_evicted").increment(1);
-    }
-
-    pub fn unregister(&mut self, route: TransportRoute) -> Vec<SocketAddr> {
-        let mut freed = ArrayVec::<SocketAddr, MAX_ADDRS_PER_ROUTE>::new();
-        loop {
-            let next = self
-                .route_addrs
-                .get(&route)
-                .and_then(|lists| lists.unauthenticated.head.or(lists.authenticated.head));
-            let Some(addr) = next else {
-                break;
-            };
-            let removed = self.remove_entry(addr);
-            debug_assert!(removed.is_some());
-            freed.push(addr);
-        }
-        freed.into_iter().collect()
     }
 
     pub fn demux(&mut self, batch: &net::RecvPacketBatch) -> Option<NodeTransportAddress> {
-        let src = batch.src;
+        let flow = UdpFlow::from(batch);
         #[cfg(test)]
         {
             self.work.stun_sniffs = self.work.stun_sniffs.saturating_add(1);
@@ -311,7 +247,7 @@ impl Demuxer {
         #[cfg(feature = "sim")]
         crate::sim_metrics::record_routing_work("stun_sniffs", 1);
         if !pulsebeam_steer::stun::is_stun(batch.data()) {
-            return self.cached(src);
+            return self.cached(flow);
         }
 
         #[cfg(test)]
@@ -320,127 +256,93 @@ impl Demuxer {
         }
         #[cfg(feature = "sim")]
         crate::sim_metrics::record_routing_work("stun_parses", 1);
-        match pulsebeam_steer::classify_bootstrap(
-            batch.data(),
-            pulsebeam_steer::NodeScope {
-                cluster_id: self.cluster_id,
-                node_id: self.node_id,
-                shard_count: self.shard_count,
-            },
-        ) {
+        match pulsebeam_steer::classify_bootstrap(batch.data(), self.scope) {
             pulsebeam_steer::Bootstrap::Route { shard, slot, epoch } => {
                 let address = NodeTransportAddress::new(
                     TransportRoute::new(ShardId::new(usize::from(shard)), slot),
                     epoch,
                 );
-                if self
-                    .addr_map
-                    .get(&src)
-                    .is_some_and(|entry| entry.address == address)
-                {
-                    self.touch(src);
-                    return Some(address);
-                }
-                self.forget(src);
-                self.admit(src, address, false);
+                self.learn(flow, address);
                 Some(address)
             }
             pulsebeam_steer::Bootstrap::NotStun | pulsebeam_steer::Bootstrap::Reject(_) => {
-                self.cached(src)
+                self.cached(flow)
             }
         }
     }
 
-    fn cached(&mut self, src: SocketAddr) -> Option<NodeTransportAddress> {
-        let address = self.addr_map.get(&src).map(|entry| entry.address)?;
-        self.touch(src);
+    fn cached(&mut self, flow: UdpFlow) -> Option<NodeTransportAddress> {
+        let key = *self.flows.get(&flow)?;
+        let address = self.aliases.get(key)?.address;
+        self.touch(key, false);
         Some(address)
     }
 
-    pub fn learn(&mut self, src: SocketAddr, address: NodeTransportAddress) {
-        match self.addr_map.get(&src).copied() {
-            Some(entry) if entry.address.route == address.route => {
-                let authenticated = entry.authenticated && entry.address.epoch == address.epoch;
-                self.unlink_global(src);
-                self.unlink_route(src, address.route);
-                if let Some(entry) = self.addr_map.get_mut(&src) {
-                    entry.address = address;
-                    entry.authenticated = authenticated;
-                }
-                self.link_global_front(src, authenticated);
-                self.link_route_front(src, address.route, authenticated);
+    pub fn learn(&mut self, flow: UdpFlow, address: NodeTransportAddress) {
+        if let Some(&key) = self.flows.get(&flow) {
+            if self
+                .aliases
+                .get(key)
+                .is_some_and(|alias| alias.address == address)
+            {
+                self.touch(key, false);
+                return;
             }
-            Some(_) => {
-                self.forget(src);
-                self.admit(src, address, false);
-            }
-            None => self.admit(src, address, false),
+            self.remove(key);
         }
-    }
-
-    pub fn authenticate(&mut self, src: SocketAddr, address: NodeTransportAddress) {
-        match self.addr_map.get(&src).copied() {
-            Some(entry) if pulsebeam_steer::ownership::owns(Some(&entry.address), &address) => {
-                if !entry.authenticated {
-                    self.unlink_global(src);
-                    self.unlink_route(src, address.route);
-                    if let Some(entry) = self.addr_map.get_mut(&src) {
-                        entry.authenticated = true;
-                    }
-                    self.link_global_front(src, true);
-                    self.link_route_front(src, address.route, true);
-                } else {
-                    self.touch(src);
-                }
+        let local = self
+            .routes
+            .get(&address.route)
+            .filter(|r| r.len >= MAX_ADDRS_PER_ROUTE);
+        let victim = if let Some(route) = local {
+            route.victim()
+        } else if self.flows.len() >= MAX_ADDR_ENTRIES {
+            self.global.victim()
+        } else {
+            None
+        };
+        if let Some(key) = victim {
+            #[cfg(test)]
+            {
+                self.work.cache_entries_examined =
+                    self.work.cache_entries_examined.saturating_add(1);
             }
-            Some(_) | None => {
-                #[cfg(feature = "sim")]
-                crate::sim_metrics::record_routing_counter("demux_authentication_stale");
+            #[cfg(feature = "sim")]
+            crate::sim_metrics::record_routing_work("cache_entries_examined", 1);
+            if local.is_some() {
+                metrics::counter!("demux_route_addrs_evicted").increment(1);
+            } else {
+                metrics::counter!("demux_addr_cache_evicted").increment(1);
             }
+            self.remove(key);
         }
-    }
-
-    fn forget(&mut self, src: SocketAddr) {
-        let _ = self.remove_entry(src);
-    }
-
-    fn admit(&mut self, src: SocketAddr, address: NodeTransportAddress, authenticated: bool) {
-        if self.addr_map.len() >= MAX_ADDR_ENTRIES {
-            self.evict_global();
-        }
-        let route_len = self.route_addrs.get(&address.route).map_or(0, |lists| {
-            lists
-                .unauthenticated
-                .len
-                .saturating_add(lists.authenticated.len)
+        let route = self.routes.entry(address.route).or_default();
+        let key = self.aliases.insert(Alias {
+            flow,
+            address,
+            authenticated: false,
+            global: Links::default(),
+            local: Links::default(),
         });
-        if route_len >= MAX_ADDRS_PER_ROUTE {
-            self.evict_route(address.route);
+        self.flows.insert(flow, key);
+        route.len = route.len.saturating_add(1);
+        self.global
+            .provisional
+            .prepend(&mut self.aliases, key, |a| &mut a.global);
+        route
+            .provisional
+            .prepend(&mut self.aliases, key, |a| &mut a.local);
+    }
+
+    pub fn authenticate(&mut self, flow: UdpFlow, address: NodeTransportAddress) {
+        if let Some(&key) = self.flows.get(&flow)
+            && pulsebeam_steer::ownership::owns(self.aliases.get(key).map(|a| &a.address), &address)
+        {
+            self.touch(key, true);
+        } else {
+            #[cfg(feature = "sim")]
+            crate::sim_metrics::record_routing_counter("demux_authentication_stale");
         }
-        let route_len = self.route_addrs.get(&address.route).map_or(0, |lists| {
-            lists
-                .unauthenticated
-                .len
-                .saturating_add(lists.authenticated.len)
-        });
-        if route_len >= MAX_ADDRS_PER_ROUTE {
-            debug_assert!(false, "route eviction must free a cache slot");
-            return;
-        }
-        let previous = self.addr_map.insert(
-            src,
-            CachedRoute {
-                address,
-                authenticated,
-                global_prev: None,
-                global_next: None,
-                route_prev: None,
-                route_next: None,
-            },
-        );
-        debug_assert!(previous.is_none());
-        self.link_global_front(src, authenticated);
-        self.link_route_front(src, address.route, authenticated);
     }
 }
 
@@ -480,11 +382,11 @@ mod tests {
         buf
     }
 
-    fn batch(src: SocketAddr, data: Vec<u8>) -> RecvPacketBatch {
+    fn batch(flow: UdpFlow, data: Vec<u8>) -> RecvPacketBatch {
         let len = data.len();
         RecvPacketBatch {
-            src,
-            dst: "0.0.0.0:0".parse().unwrap(),
+            src: flow.source,
+            dst: flow.destination,
             buf: data,
             stride: len,
             len,
@@ -495,8 +397,11 @@ mod tests {
         }
     }
 
-    fn src(port: u16) -> SocketAddr {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), port)
+    fn src(port: u16) -> UdpFlow {
+        UdpFlow {
+            source: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), port),
+            destination: "192.0.2.1:3478".parse().unwrap(),
+        }
     }
 
     fn address(slot: u32) -> (IceUfrag, NodeTransportAddress) {
@@ -551,6 +456,16 @@ mod tests {
             demux.demux(&batch(client, stun_with_ufrag(&ufrag.encode()))),
             Some(expected)
         );
+        let other = UdpFlow {
+            destination: "192.0.2.2:3478".parse().unwrap(),
+            ..client
+        };
+        assert_eq!(demux.demux(&batch(other, vec![0x80, 0x60, 0, 1])), None);
+        let (second, owner) = address(2);
+        assert_eq!(
+            demux.demux(&batch(other, stun_with_ufrag(&second.encode()))),
+            Some(owner)
+        );
         let parses = demux.work.stun_parses;
         assert_eq!(
             demux.demux(&batch(client, vec![0x80, 0x60, 0, 1])),
@@ -570,27 +485,29 @@ mod tests {
         for (previous, current) in [(first, next_epoch), (next_epoch, next_route)] {
             demux.learn(client, previous);
             demux.authenticate(client, previous);
-            assert!(demux.addr_map[&client].authenticated);
+            assert!(demux.aliases[demux.flows[&client]].authenticated);
 
             demux.learn(client, current);
-            assert_eq!(demux.addr_map[&client].address, current);
-            assert!(!demux.addr_map[&client].authenticated);
+            assert_eq!(demux.aliases[demux.flows[&client]].address, current);
+            assert!(!demux.aliases[demux.flows[&client]].authenticated);
             demux.authenticate(client, previous);
-            assert_eq!(demux.addr_map[&client].address, current);
-            assert!(!demux.addr_map[&client].authenticated);
+            demux.unregister(previous);
+            assert_eq!(demux.aliases[demux.flows[&client]].address, current);
+            assert!(!demux.aliases[demux.flows[&client]].authenticated);
             demux.authenticate(client, current);
-            assert!(demux.addr_map[&client].authenticated);
+            assert!(demux.aliases[demux.flows[&client]].authenticated);
         }
     }
 
     #[test]
     fn global_cache_bound_evicts_one_provisional_entry_without_a_scan() {
         let mut demux = Demuxer::new();
-        let client = |index| {
-            SocketAddr::new(
+        let client = |index| UdpFlow {
+            source: SocketAddr::new(
                 IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + u32::try_from(index).unwrap())),
                 4000,
-            )
+            ),
+            ..src(0)
         };
         for index in 0..MAX_ADDR_ENTRIES {
             let (_, owner) = address(u32::try_from(index / MAX_ADDRS_PER_ROUTE).unwrap());
@@ -598,11 +515,11 @@ mod tests {
         }
         let (_, first) = address(0);
         demux.authenticate(client(0), first);
-        assert_eq!(demux.addr_map.len(), MAX_ADDR_ENTRIES);
+        assert_eq!(demux.flows.len(), MAX_ADDR_ENTRIES);
         let before = demux.work.cache_entries_examined;
         let (_, next) = address(u32::try_from(MAX_ADDR_ENTRIES / MAX_ADDRS_PER_ROUTE).unwrap());
         demux.learn(client(MAX_ADDR_ENTRIES), next);
-        assert_eq!(demux.addr_map.len(), MAX_ADDR_ENTRIES);
+        assert_eq!(demux.flows.len(), MAX_ADDR_ENTRIES);
         assert_eq!(demux.cached(client(MAX_ADDR_ENTRIES)), Some(next));
         assert_eq!(demux.cached(client(0)), Some(first));
         assert_eq!(demux.cached(client(1)), None);
@@ -625,10 +542,10 @@ mod tests {
         assert_eq!(demux.cached(src(first)), Some(owner));
         assert_eq!(demux.cached(src(first + 1)), None);
         assert_eq!(demux.cached(src(next)), Some(owner));
-        assert_eq!(demux.addr_map.len(), MAX_ADDRS_PER_ROUTE + 1);
-        assert_eq!(demux.unregister(owner.route).len(), MAX_ADDRS_PER_ROUTE);
-        assert_eq!(demux.addr_map.len(), 1);
-        assert_eq!(demux.route_addrs.len(), 1);
+        assert_eq!(demux.flows.len(), MAX_ADDRS_PER_ROUTE + 1);
+        demux.unregister(owner);
+        assert_eq!(demux.flows.len(), 1);
+        assert_eq!(demux.routes.len(), 1);
         assert_eq!(demux.cached(src(next + 1)), Some(other));
     }
 }

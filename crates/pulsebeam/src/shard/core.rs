@@ -1504,14 +1504,16 @@ impl ShardExecution {
                         debug_assert!(false, "authenticated participant must still be registered");
                         continue;
                     };
-                    self.registry.authenticate_addr(source, address);
+                    let flow = crate::shard::demux::UdpFlow {
+                        source,
+                        destination,
+                    };
+                    self.registry.authenticate_addr(flow, address);
                     self.pipeline
                         .push_shard_event(ShardEvent::TransportAuthenticated {
-                            source,
-                            destination,
+                            flow,
                             source_shard,
                             address,
-                            shard: self.shard_id,
                         });
                 }
                 ParticipantEvent::Lifecycle(ParticipantLifecycleEvent::Exited {
@@ -1611,8 +1613,8 @@ impl ShardExecution {
                 };
                 let _ = ack.send(prepared);
             }
-            ShardCommand::AuthenticateTransport { source, address } => {
-                self.registry.authenticate_addr(source, address);
+            ShardCommand::AuthenticateTransport { flow, address } => {
+                self.registry.authenticate_addr(flow, address);
                 metrics::counter!("demux_flow_authenticated").increment(1);
                 #[cfg(feature = "sim")]
                 crate::sim_metrics::record_routing_counter("demux_flow_authenticated");
@@ -1674,7 +1676,7 @@ impl ShardExecution {
         #[cfg(feature = "sim")]
         crate::sim_metrics::record_routing_counter("shard_ingress_forwarded");
         if self.registry.resolve_transport(address).is_some() {
-            self.registry.learn_addr(batch.src, address);
+            self.registry.learn_addr((&batch).into(), address);
         }
         self.on_owned_udp_batch(batch, address, source_shard);
     }
@@ -2055,7 +2057,11 @@ mod wrong_owner_tests {
             let source = "203.0.113.7:40000".parse().unwrap();
             let destination = "198.51.100.1:3478".parse().unwrap();
             let ingress = ShardId::new(0);
-            core.execution.registry.learn_addr(source, address);
+            let flow = crate::shard::demux::UdpFlow {
+                source,
+                destination,
+            };
+            core.execution.registry.learn_addr(flow, address);
             core.execution
                 .pipeline
                 .participant_sink(ParticipantBinding {
@@ -2068,13 +2074,11 @@ mod wrong_owner_tests {
             assert!(matches!(
                 core.pop_shard_event(),
                 Some(ShardEvent::TransportAuthenticated {
-                    source: actual_source,
-                    destination: actual_destination,
+                    flow: actual_flow,
                     source_shard,
                     address: actual_address,
-                    shard,
-                }) if actual_source == source && actual_destination == destination
-                    && source_shard == ingress && actual_address == address && shard == owner
+                }) if actual_flow == flow
+                    && source_shard == ingress && actual_address == address && address.shard() == owner
             ));
             assert!(core.pop_shard_event().is_none());
         });

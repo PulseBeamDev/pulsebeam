@@ -168,7 +168,7 @@ pub(crate) enum ShardCommand {
         >,
     },
     AuthenticateTransport {
-        source: std::net::SocketAddr,
+        flow: super::demux::UdpFlow,
         address: crate::route::NodeTransportAddress,
     },
     NativeReady {
@@ -206,11 +206,9 @@ pub(crate) enum ShardEvent {
     },
     DirectRtpMatchSettled(crate::fabric::InstallReport),
     TransportAuthenticated {
-        source: std::net::SocketAddr,
-        destination: std::net::SocketAddr,
+        flow: super::demux::UdpFlow,
         source_shard: ShardId,
         address: crate::route::NodeTransportAddress,
-        shard: ShardId,
     },
     ParticipantClosed {
         participant: ParticipantId,
@@ -717,6 +715,9 @@ fn append_owned_udp(
         && previous.ecn == datagram.ecn
         && previous.offset == 0
         && previous.stride == len
+        // A binding request can change the owner even on an existing tuple.
+        && !pulsebeam_steer::stun::is_stun(datagram.payload)
+        && !pulsebeam_steer::stun::is_stun(previous.data())
         && previous.len.div_ceil(previous.stride) < net::UDP_MAX_GSO_SEGMENTS
         && previous.len.saturating_add(len) <= net::MAX_UDP_GSO_PAYLOAD_SIZE
     {
@@ -795,6 +796,19 @@ mod tests {
         append_owned_udp(&mut out, net::UdpMode::Scalar, later);
         append_owned_udp(&mut out, net::UdpMode::Scalar, later);
         assert_eq!(out.len(), 7);
+        let mut stun = [0; 800];
+        stun[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+        for bytes in [&payload, &stun, &stun, &payload] {
+            append_owned_udp(
+                &mut out,
+                net::UdpMode::Batch,
+                pulsebeam_udp::ReceivedDatagram {
+                    payload: bytes,
+                    ..datagram
+                },
+            );
+        }
+        assert_eq!(out.len(), 11);
     }
 
     #[test]

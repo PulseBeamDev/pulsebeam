@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
 
 use pulsebeam_runtime::{net::RecvPacketBatch, rt::EndpointSchedule};
@@ -10,7 +9,7 @@ use crate::{
     id::ShardId,
     participant::{Connection, ConnectionConfig},
     route::NodeTransportAddress,
-    shard::demux::Demuxer,
+    shard::demux::{Demuxer, UdpFlow},
 };
 
 pub(crate) use crate::keys::ParticipantHandle;
@@ -193,7 +192,7 @@ impl ParticipantRegistry {
             meta.ingress,
             handle,
         );
-        self.demuxer.unregister(meta.ingress.route);
+        self.demuxer.unregister(meta.ingress);
         Some(meta)
     }
 
@@ -232,12 +231,12 @@ impl ParticipantRegistry {
     /// seen the flow's STUN and so cannot classify anything that follows it.
     /// Learning the address while forwarding is still happening is what makes
     /// that handover lossless.
-    pub fn learn_addr(&mut self, src: SocketAddr, address: NodeTransportAddress) {
-        self.demuxer.learn(src, address);
+    pub fn learn_addr(&mut self, flow: UdpFlow, address: NodeTransportAddress) {
+        self.demuxer.learn(flow, address);
     }
 
-    pub fn authenticate_addr(&mut self, src: SocketAddr, address: NodeTransportAddress) {
-        self.demuxer.authenticate(src, address);
+    pub fn authenticate_addr(&mut self, flow: UdpFlow, address: NodeTransportAddress) {
+        self.demuxer.authenticate(flow, address);
     }
 
     /// The route a participant's authenticated address belongs to.

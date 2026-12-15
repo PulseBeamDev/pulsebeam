@@ -2447,21 +2447,19 @@ impl ControllerActor {
                 }
             }
             ShardEvent::TransportAuthenticated {
-                source,
-                destination,
+                flow,
                 source_shard,
                 address,
-                shard: owner_shard,
-                ..
             } => {
+                let owner_shard = address.shard();
                 let Some(owner) = u16::try_from(owner_shard.index()).ok() else {
                     debug_assert!(false, "shard index must fit in u16");
                     return;
                 };
-                self.pin_flow_to_owner(source, destination, owner);
+                self.pin_flow_to_owner(flow.source, flow.destination, owner);
                 self.command_backlog.push_back((
                     source_shard,
-                    ShardCommand::AuthenticateTransport { source, address },
+                    ShardCommand::AuthenticateTransport { flow, address },
                 ));
                 self.emit_placeholder(owner_shard);
             }
@@ -5595,11 +5593,12 @@ mod replacement_tests {
             actor.handle_shard_event((
                 owner_shard,
                 ShardEvent::TransportAuthenticated {
-                    source,
-                    destination,
+                    flow: crate::shard::demux::UdpFlow {
+                        source,
+                        destination,
+                    },
                     source_shard,
                     address,
-                    shard: owner_shard,
                 },
             ));
 
@@ -5610,8 +5609,8 @@ mod replacement_tests {
             assert!(received.try_recv().is_err(), "one flow must be pinned once");
             assert!(matches!(
                 actor.command_backlog.pop_front(),
-                Some((target, ShardCommand::AuthenticateTransport { source: actual_source, address: actual_address }))
-                    if target == source_shard && actual_source == source && actual_address == address
+                Some((target, ShardCommand::AuthenticateTransport { flow, address: actual_address }))
+                    if target == source_shard && flow.source == source && flow.destination==destination && actual_address == address
             ));
             assert!(actor.command_backlog.is_empty());
         }
