@@ -132,9 +132,9 @@ async fn peer(ip: IpAddr, server: IpAddr, name: &str, publishes: bool) -> anyhow
 async fn ready(peer: &Peer) -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let snapshot = peer.agent.snapshot();
-            if snapshot.connection == api::ConnectionState::Connected
-                && snapshot.participant_id.as_deref() == Some(peer.name.as_str())
+            let state = peer.agent.state();
+            if state.status == api::AgentStatus::Joined
+                && state.participant_id.as_deref() == Some(peer.name.as_str())
                 && peer.data.installed()
             {
                 return;

@@ -101,7 +101,7 @@ impl Agent {
             let runtime = crate::BrowserRuntime::new(
                 config.endpoint,
                 config.token,
-                config.log_level.unwrap_or_default().into(),
+                config.log_level.unwrap_or_default(),
             )?;
             Ok(new_ffi_object(Self { runtime }))
         }
@@ -150,9 +150,7 @@ impl Agent {
     pub fn set_logging(&self, level: agent_core::ffi::LogLevel) -> Result<(), WebAgentError> {
         #[cfg(target_arch = "wasm32")]
         {
-            self.runtime
-                .configure_logging(level.into())
-                .map_err(Into::into)
+            self.runtime.configure_logging(level).map_err(Into::into)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

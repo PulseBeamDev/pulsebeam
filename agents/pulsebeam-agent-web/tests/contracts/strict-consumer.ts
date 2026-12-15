@@ -11,12 +11,8 @@ import {
 } from "../generated/bindings/pulsebeam_agent_core";
 import type {
   AgentConfig,
-  AgentError,
-  DesiredState,
-  MediaFrame,
-  Notification,
-  Snapshot,
-  TransportStatistics,
+  WatchState,
+  CatalogPublicationInfo,
 } from "../generated/bindings/pulsebeam_agent_core";
 import type * as GeneratedWeb from "../generated/bindings/pulsebeam_agent_web";
 import type {
@@ -87,26 +83,19 @@ export type StrictBoundaries = [
       number | undefined
     >
   >,
-  Assert<NoAny<DesiredState>>,
-  Assert<NoAny<Snapshot>>,
-  Assert<NoAny<Notification>>,
-  Assert<NoAny<MediaFrame>>,
-  Assert<NoAny<TransportStatistics>>,
-  Assert<NoAny<AgentError>>,
+  Assert<NoAny<WatchState>>,
+  Assert<NoAny<CatalogPublicationInfo>>,
   Assert<Equal<WebMediaTrack, MediaStreamTrack>>,
   Assert<Equal<WebMediaStream, MediaStream>>,
-  Assert<Equal<MediaFrame["data"], Uint8Array>>,
+  Assert<Equal<WatchState["cursor"], Uint8Array>>,
   Assert<Equal<AgentConfig["token"], string>>,
-  Assert<Equal<DesiredState["connected"], boolean>>,
-  Assert<Equal<Snapshot["desiredRevision"], bigint>>,
-  Assert<Equal<Snapshot["joinRevision"], bigint>>,
-  Assert<Equal<Snapshot["desiredRoom"], string | undefined>>,
-  Assert<Equal<AgentError["message"], string>>,
-  Assert<Equal<TransportStatistics["bytesSent"], bigint>>,
+  Assert<Equal<AgentState["evaluatedJoinRevision"], bigint>>,
+  Assert<Equal<AgentState["desiredCredentialRevision"], bigint>>,
+  Assert<Equal<AgentState["evaluatedCredentialRevision"], bigint>>,
   Assert<
     Equal<
       Extract<
-        keyof Snapshot,
+        keyof AgentState,
         | "participantExternalId"
         | "roomExternalId"
         | "canonicalParticipantId"
@@ -153,12 +142,9 @@ export type RejectAny = Assert<NoAny<any>>;
 export type RejectNestedAny = Assert<NoAny<{ entries: { payload: any }[] }>>;
 
 declare const config: AgentConfig;
-declare const desired: DesiredState;
-declare const snapshot: Snapshot;
-declare const notification: Notification;
-declare const frame: MediaFrame;
-declare const statistics: TransportStatistics;
-declare const error: AgentError;
+declare const state: AgentState;
+declare const watch: WatchState;
+declare const entry: CatalogPublicationInfo;
 declare const publication: GeneratedWeb.VideoPublication;
 declare const track: MediaStreamTrack;
 declare const stream: MediaStream;
@@ -166,9 +152,9 @@ declare const stream: MediaStream;
 const normalized: AgentConfig = config;
 const sameTrack: WebMediaTrack = track;
 const sameStream: WebMediaStream = stream;
-const bytes: Uint8Array = frame.data;
-const published: string = desired.publications[0].trackId;
-const participantId: string | undefined = snapshot.participantId;
+const bytes: Uint8Array = watch.cursor;
+const published: string = entry.trackId;
+const participantId: string | undefined = state.participantId;
 const publicationState: Readonly<PublicationState> = publication.state();
 const publicationUpdates: GeneratedWeb.PublicationUpdates =
   publication.updates();
@@ -176,9 +162,9 @@ const publicationKind: MediaKind = publicationState.kind;
 const admissionStatus: PublicationAdmissionStatus =
   publicationState.admission.status;
 // @ts-expect-error Generated session snapshots cannot enumerate joined-room metadata.
-snapshot.catalog;
+state.catalog;
 // @ts-expect-error Physical receiver mappings stay private to reconciliation.
-snapshot.mapping;
+state.mapping;
 // @ts-expect-error canonical room identity is not client configuration
 config.roomId;
 // @ts-expect-error arbitrary authentication headers are forbidden
@@ -188,11 +174,7 @@ config.manualSubscriptions;
 // @ts-expect-error generated media tracks are native objects, not handles
 const invalidTrack: WebMediaTrack = 1n;
 void [
-  desired,
-  snapshot,
-  notification,
-  statistics,
-  error,
+  state,
   normalized,
   sameTrack,
   sameStream,

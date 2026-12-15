@@ -2501,8 +2501,8 @@ fn participant_superseded_notice_is_typed_and_requires_a_new_agent() {
     let failure = agent.snapshot().terminal_failure.clone().unwrap();
     assert_eq!(failure.class, FailureClass::ParticipantSuperseded);
     assert_eq!(
-        crate::ffi::FailureClass::from(failure.class),
-        crate::ffi::FailureClass::ParticipantSuperseded
+        crate::ffi::ErrorInfo::from(&failure).code,
+        crate::ffi::ErrorCode::Replaced
     );
     let mut closed = false;
     let mut cancelled = false;

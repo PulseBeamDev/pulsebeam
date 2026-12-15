@@ -9,11 +9,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use pulsebeam_agent_core::{DataEvent, ffi as core_ffi};
-use pulsebeam_agent_native::ffi::{Agent, AudioSubscription, SnapshotUpdate, VideoSubscription};
+use pulsebeam_agent_core::{
+    ConnectionState, DataEvent, FailureClass, Generation, Snapshot, ffi as core_ffi,
+};
+use pulsebeam_agent_native::ffi::{Agent, AudioSubscription, VideoSubscription};
 use pulsebeam_agent_native::{
     Agent as RuntimeAgent, AsyncHttpClient, AudioInput, Config, H264Frame, Host, InputFrame,
-    MediaStreamUpdate, OpusFrame, OutputFrame, ReceiveMode, VideoInput,
+    MediaStreamUpdate, OpusFrame, OutputFrame, ReceiveMode, StreamUpdate, VideoInput,
 };
 use pulsebeam_core::identity::{ParticipantId, RoomId};
 
@@ -891,7 +893,7 @@ async fn prove_joined_recovery(
     })
     .await
     .map_err(|_| anyhow::anyhow!("roomless feed was not admitted while its source was absent"))??;
-    let waiting = viewer.snapshot();
+    let waiting = viewer.snapshot()?;
     anyhow::ensure!(waiting.room_id.is_none() && waiting.generation.is_some());
     let viewer_generation = waiting.generation;
     let viewer_support = viewer.support_report();
@@ -1039,11 +1041,11 @@ async fn prove_joined_recovery(
         .await
         .context("restored WAN DATA probe")?;
     anyhow::ensure!(feed.state().accepted_revision == bound.accepted_revision);
-    anyhow::ensure!(viewer.snapshot().generation == viewer_generation && !feed.is_closed());
+    anyhow::ensure!(viewer.snapshot()?.generation == viewer_generation && !feed.is_closed());
     anyhow::ensure!(viewer.support_report() == viewer_support);
     anyhow::ensure!(
-        agent.snapshot().generation == first.generation
-            && agent.snapshot().connection == core_ffi::ConnectionState::Connected
+        agent.snapshot()?.generation == first.generation
+            && agent.snapshot()?.connection == ConnectionState::Connected
     );
     let renewal = pulsebeam_server::sign_participant_token(
         &pulsebeam_server::insecure_dev_api_key().unwrap(),
@@ -1051,39 +1053,25 @@ async fn prove_joined_recovery(
         "viewer",
         unix_now() + 7200,
     )?;
-    let previous_credential = viewer.snapshot().accepted_credential_revision;
-    let snapshots = viewer.snapshots();
-    viewer.renew(renewal.token)?;
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let SnapshotUpdate::Snapshot { snapshot } = snapshots.next().await else {
-                anyhow::bail!("subscriber snapshot stream closed during renewal");
-            };
-            if snapshot.accepted_credential_revision > previous_credential {
-                return anyhow::Ok(());
-            }
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("subscriber credential renewal was not accepted"))??;
+    renew(&viewer, renewal.token).await?;
     anyhow::ensure!(viewer.support_report() == viewer_support);
-    let reconnect = agent.snapshots();
+    let (_, reconnect) = agent.snapshot_events()?;
     tokio::time::timeout(Duration::from_secs(3), runtime.reconnect())
         .await
         .context("submit publisher reconnect")??;
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
-            let SnapshotUpdate::Snapshot { snapshot } = reconnect.next().await else {
+            let StreamUpdate::Value(snapshot) = reconnect.next().await else {
                 anyhow::bail!("publisher snapshot stream closed during reconnect");
             };
             anyhow::ensure!(
-                snapshot.connection != core_ffi::ConnectionState::Connected
+                snapshot.connection != ConnectionState::Connected
                     || snapshot.generation == first.generation,
                 "receiver admitted a successor while the issuer still held the claim: HTTP statuses {:?}",
                 evidence.lock().unwrap().statuses
             );
-            if snapshot.failure.as_ref().is_some_and(|failure| {
-                failure.class == core_ffi::FailureClass::ParticipantSuperseded
+            if snapshot.terminal_failure.as_ref().is_some_and(|failure| {
+                failure.class == FailureClass::ParticipantSuperseded
             }) {
                 return anyhow::Ok(());
             }
@@ -1217,8 +1205,8 @@ fn mixed_codec_slots(default_seed: u64) {
             }))?;
             let h264 = wait_publication_admitted(camera.updates()?.as_ref()).await?;
             let av1 = wait_publication_admitted(screen.updates()?.as_ref()).await?;
-            anyhow::ensure!(h264.admission.connection_generation == connected.generation);
-            anyhow::ensure!(av1.admission.connection_generation == connected.generation);
+            anyhow::ensure!(h264.admission.connection_generation == connected.generation.map(Generation::get));
+            anyhow::ensure!(av1.admission.connection_generation == connected.generation.map(Generation::get));
             for (admission, mime, parameters) in [
                 (
                     &h264.admission,
@@ -1263,7 +1251,7 @@ fn mixed_codec_slots(default_seed: u64) {
             let attached = screen.state();
             anyhow::ensure!(attached.input_attached && attached.forwarding_requested);
             anyhow::ensure!(attached.admission.publication_id == av1.admission.publication_id);
-            anyhow::ensure!(agent.snapshot().generation == connected.generation);
+            anyhow::ensure!(agent.snapshot()?.generation == connected.generation);
             let make_viewer = |name: &str, h264_only: bool| -> anyhow::Result<_> {
                 let token = pulsebeam_server::sign_participant_token(
                     &pulsebeam_server::insecure_dev_api_key().unwrap(),
@@ -1352,8 +1340,8 @@ fn mixed_codec_slots(default_seed: u64) {
             let broad_camera = broad_entry.track.frames()?;
             let narrow_camera = narrow_entry.track.frames()?;
             camera.ready().await?;
-            let screen_generation = compatible_session.generation.context("screen viewer generation")?;
-            let camera_generation = late_session.generation.context("camera viewer generation")?;
+            let screen_generation = compatible_session.generation.context("screen viewer generation")?.get();
+            let camera_generation = late_session.generation.context("camera viewer generation")?.get();
             let phase = std::cell::Cell::new(0);
             let pump = async {
                 let mut frame = 0;
@@ -1409,8 +1397,8 @@ fn mixed_codec_slots(default_seed: u64) {
             anyhow::Ok((rejected_screen, updates))
             };
             let (_screen_subscription, updates) = tokio::select! { result = pump => result, result = scenario => result }?;
-            anyhow::ensure!(compatible.snapshot().generation == compatible_session.generation);
-            anyhow::ensure!(late.snapshot().generation == late_session.generation);
+            anyhow::ensure!(compatible.snapshot()?.generation == compatible_session.generation);
+            anyhow::ensure!(late.snapshot()?.generation == late_session.generation);
             screen.close().await?;
             anyhow::ensure!(screen.state().admission.effective_format.is_none());
             tokio::time::timeout(Duration::from_secs(4), async {
@@ -1439,7 +1427,7 @@ fn mixed_codec_slots(default_seed: u64) {
                     }
                 }
             }).await.context("waiting for compatible replacement")??;
-            anyhow::ensure!(late.snapshot().generation == late_session.generation);
+            anyhow::ensure!(late.snapshot()?.generation == late_session.generation);
             compatible.close().await?;
             late.close().await?;
             runtime.close().await?;
@@ -1587,7 +1575,7 @@ fn native_roomless_reception_survives_join_and_leave() {
 }
 
 async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> anyhow::Result<()> {
-    use core_ffi::{ConnectionState, PublicationAdmissionStatus as Admission};
+    use core_ffi::PublicationAdmissionStatus as Admission;
     let host = NativeHost::bind(client_ip)?;
     let make_agent = |participant: &str, grants: serde_json::Value| -> anyhow::Result<_> {
         let key = pulsebeam_server::insecure_dev_api_key().unwrap();
@@ -1663,7 +1651,7 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
         .await?
     };
     anyhow::ensure!(await_source(false).await?.is_none());
-    let replacement_generation = replacement_viewer.snapshot().generation;
+    let replacement_generation = replacement_viewer.snapshot()?.generation;
     anyhow::ensure!(replacement_generation.is_some());
 
     let sender = publisher
@@ -1723,7 +1711,7 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
         source.close().await?;
         anyhow::ensure!(await_source(false).await?.is_none());
         anyhow::ensure!(!replacement_receiver.is_closed());
-        anyhow::ensure!(replacement_viewer.snapshot().generation == replacement_generation);
+        anyhow::ensure!(replacement_viewer.snapshot()?.generation == replacement_generation);
     }
     replacement_viewer.close().await?;
 
@@ -1756,7 +1744,7 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
                 viewer_transport.leave_room()?;
             }
             anyhow::ensure!(
-                viewer.snapshot().room_id.is_none(),
+                viewer.snapshot()?.room_id.is_none(),
                 "old presence remained visible"
             );
         }
@@ -1852,22 +1840,20 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
         source = Some(publication);
     }
     viewer.join("stage".into())?;
-    let snapshots = viewer.snapshots();
+    let updates = viewer.updates()?;
     tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let SnapshotUpdate::Snapshot { snapshot } = snapshots.next().await else {
-                anyhow::bail!("viewer observation closed");
-            };
-            if snapshot.connection == ConnectionState::TerminalFailure {
-                anyhow::ensure!(snapshot.room_id.is_none(), "denied Join exposed presence");
+        while let Some(state) = updates.next().await? {
+            if state.status == core_ffi::AgentStatus::Failed {
+                anyhow::ensure!(state.room.is_none(), "denied Join exposed presence");
                 anyhow::ensure!(
-                    snapshot.failure.is_some_and(
-                        |failure| failure.class == core_ffi::FailureClass::Authorization
+                    state.error.is_some_and(
+                        |failure| failure.code == core_ffi::ErrorCode::PermissionDenied
                     )
                 );
-                break anyhow::Ok(());
+                return anyhow::Ok(());
             }
         }
+        anyhow::bail!("viewer observation closed")
     })
     .await??;
     viewer.close().await?;
@@ -1971,7 +1957,8 @@ async fn run_peer(
     }
     let generation = connected
         .generation
-        .ok_or_else(|| anyhow::anyhow!("connected without generation"))?;
+        .ok_or_else(|| anyhow::anyhow!("connected without generation"))?
+        .get();
     audio_owner.ready().await?;
     let admitted_video = wait_publication_admitted(&video_updates).await?;
     anyhow::ensure!(
@@ -2048,7 +2035,7 @@ async fn run_peer(
     let mut audio_probe =
         MediaProbe::start(remote_audio.clone(), generation, core_ffi::MediaKind::Audio);
     // The two Lossy cursors share one subscription stream.
-    native_payload_channels(&runtime, first_generation, 4, None).await?;
+    native_payload_channels(&runtime, first_generation.get(), 4, None).await?;
     let old_latest = latest_data
         .exchange(remote, &barriers.before_media, 1, &video)
         .await?;
@@ -2075,14 +2062,14 @@ async fn run_peer(
     )
     .await?;
     let (original_payloads, closed_before) =
-        native_payload_channels(&runtime, first_generation, 4, None).await?;
+        native_payload_channels(&runtime, first_generation.get(), 4, None).await?;
     barriers.before_reconnect.wait().await;
     latest_data.close().await?;
     let closed_after = closed_before
         .checked_add(2)
         .ok_or_else(|| anyhow::anyhow!("native closed-channel counter overflow"))?;
     let (continuing, _) =
-        native_payload_channels(&runtime, first_generation, 2, Some(closed_after)).await?;
+        native_payload_channels(&runtime, first_generation.get(), 2, Some(closed_after)).await?;
     for (stream, label) in &continuing {
         anyhow::ensure!(
             original_payloads.get(stream) == Some(label),
@@ -2092,7 +2079,7 @@ async fn run_peer(
     barriers.before_reconnect.wait().await;
     let latest_data = LatestData::new(&agent, &room, remote)?;
     let (reused, _) =
-        native_payload_channels(&runtime, first_generation, 4, Some(closed_after)).await?;
+        native_payload_channels(&runtime, first_generation.get(), 4, Some(closed_after)).await?;
     let new_latest = latest_data
         .exchange(remote, &barriers.before_reconnect, 2, &video)
         .await?;
@@ -2118,7 +2105,7 @@ async fn run_peer(
         }
     }
     anyhow::ensure!(
-        agent.snapshot().generation == Some(first_generation)
+        agent.snapshot()?.generation == Some(first_generation)
             && created.get() == 1
             && retired.get() == 0,
         "payload reuse replaced the native peer"
@@ -2160,11 +2147,11 @@ async fn run_peer(
         !video_subscription.is_closed() && !audio_subscription.is_closed(),
         "source absence ended a logical media interest"
     );
-    let absent = agent.snapshot();
+    let absent = agent.snapshot()?;
     anyhow::ensure!(
         absent.generation == Some(first_generation)
             && absent.participant_id.as_deref() == Some(participant.as_str())
-            && absent.connection == core_ffi::ConnectionState::Connected,
+            && absent.connection == ConnectionState::Connected,
         "media retirement replaced the established session"
     );
     barriers.before_reconnect.wait().await;
@@ -2223,7 +2210,7 @@ async fn run_peer(
     anyhow::ensure!(
         readded.generation == Some(first_generation)
             && readded.participant_id.as_deref() == Some(participant.as_str())
-            && readded.connection == core_ffi::ConnectionState::Connected,
+            && readded.connection == ConnectionState::Connected,
         "media re-addition replaced the established session"
     );
     remote_video = video_subscription.observe(ReceiveMode::Decoded).await?;
@@ -2235,12 +2222,12 @@ async fn run_peer(
     );
     video_probe = MediaProbe::start(
         remote_video.clone(),
-        first_generation,
+        first_generation.get(),
         core_ffi::MediaKind::Video,
     );
     audio_probe = MediaProbe::start(
         remote_audio.clone(),
-        first_generation,
+        first_generation.get(),
         core_ffi::MediaKind::Audio,
     );
     let same_peer = exchange(
@@ -2257,7 +2244,7 @@ async fn run_peer(
     let original_owned = owned_data.exchange(&barriers.before_reconnect, 2).await?;
     let same_peer_expected = same_peer.retained.clone();
     anyhow::ensure!(
-        agent.snapshot().generation == Some(first_generation)
+        agent.snapshot()?.generation == Some(first_generation)
             && created.get() == 1
             && retired.get() == 0,
         "same-peer media exchange reconstructed its native graph"
@@ -2400,8 +2387,8 @@ async fn run_peer(
         matches!(remote_audio.next().await, MediaStreamUpdate::Closed),
         "retired audio observer stayed open"
     );
-    video_probe.ready(first_generation)?;
-    audio_probe.ready(first_generation)?;
+    video_probe.ready(first_generation.get())?;
+    audio_probe.ready(first_generation.get())?;
     remote_video = video_subscription.observe(ReceiveMode::Decoded).await?;
     anyhow::ensure!(
         remote_video.source_track_id().as_deref() == Some(expected_video_id.as_str()),
@@ -2414,16 +2401,16 @@ async fn run_peer(
     );
     video_probe = MediaProbe::start(
         remote_video.clone(),
-        final_generation,
+        final_generation.get(),
         core_ffi::MediaKind::Video,
     );
     audio_probe = MediaProbe::start(
         remote_audio.clone(),
-        final_generation,
+        final_generation.get(),
         core_ffi::MediaKind::Audio,
     );
     barriers.after_reconnect.wait().await;
-    native_payload_channels(&runtime, final_generation, 4, None)
+    native_payload_channels(&runtime, final_generation.get(), 4, None)
         .await
         .with_context(|| {
             format!(
@@ -2612,8 +2599,8 @@ async fn run_peer(
     Ok(PeerReport {
         participant,
         reconnected: reconnect,
-        first_generation,
-        final_generation,
+        first_generation: first_generation.get(),
+        final_generation: final_generation.get(),
         video_frames: first
             .video_frames
             .saturating_add(same_peer.video_frames)
@@ -2658,7 +2645,7 @@ async fn prove_close_during_creation(
     tokio::time::timeout(Duration::from_secs(5), admitted_rx)
         .await
         .context("server did not create the held session")??;
-    anyhow::ensure!(agent.snapshot().participant_id.is_none());
+    anyhow::ensure!(agent.state().participant_id.is_none());
     tokio::time::timeout(Duration::from_secs(5), runtime.disconnect())
         .await
         .context("disconnect waited on the held creation response")??;
@@ -2666,8 +2653,8 @@ async fn prove_close_during_creation(
         .await
         .context("abandoned POST still waiting for delivery")?;
     anyhow::ensure!(
-        agent.snapshot().connection == core_ffi::ConnectionState::Disconnected
-            && agent.snapshot().participant_id.is_none(),
+        agent.snapshot()?.connection == ConnectionState::Disconnected
+            && agent.state().participant_id.is_none(),
         "canceled creation leaked an admitted snapshot"
     );
     agent.close().await?;
@@ -2778,33 +2765,46 @@ async fn wait_publication_admitted(
     .map_err(|_| anyhow::anyhow!("publication admission timed out"))?
 }
 
-async fn wait_connected(
-    agent: &Agent,
-    previous: Option<u64>,
-) -> anyhow::Result<core_ffi::Snapshot> {
+async fn renew(viewer: &Agent, token: String) -> anyhow::Result<()> {
+    let (before, updates) = viewer.snapshot_events()?;
+    viewer.renew(token)?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let StreamUpdate::Value(snapshot) = updates.next().await {
+            if snapshot.accepted_credential_revision > before.accepted_credential_revision {
+                return anyhow::Ok(());
+            }
+        }
+        anyhow::bail!("lost subscriber observations during renewal");
+    })
+    .await
+    .context("credential replacement never took effect")?
+}
+
+async fn wait_connected(agent: &Agent, previous: Option<Generation>) -> anyhow::Result<Snapshot> {
     wait_connected_when(agent, previous, |_| true).await
 }
 
 async fn wait_connected_when(
     agent: &Agent,
-    previous: Option<u64>,
-    ready: impl Fn(&core_ffi::Snapshot) -> bool,
-) -> anyhow::Result<core_ffi::Snapshot> {
-    let snapshots = agent.snapshots();
+    previous: Option<Generation>,
+    ready: impl Fn(&Snapshot) -> bool,
+) -> anyhow::Result<Snapshot> {
+    let (mut snapshot, updates) = agent.snapshot_events()?;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let SnapshotUpdate::Snapshot { snapshot } = snapshots.next().await else {
-                anyhow::bail!("native snapshot stream closed")
-            };
             let generation_ready = snapshot
                 .generation
                 .is_some_and(|generation| Some(generation) != previous);
-            if snapshot.connection == core_ffi::ConnectionState::Connected
+            if snapshot.connection == ConnectionState::Connected
                 && generation_ready
                 && ready(&snapshot)
             {
                 return Ok(snapshot);
             }
+            let StreamUpdate::Value(next) = updates.next().await else {
+                anyhow::bail!("lost native snapshot observations")
+            };
+            snapshot = next;
         }
     })
     .await
@@ -2851,7 +2851,7 @@ async fn wait_media_bindings(
     audio: &AudioSubscription,
     video_id: &str,
     audio_id: &str,
-) -> anyhow::Result<core_ffi::Snapshot> {
+) -> anyhow::Result<Snapshot> {
     let video_updates = video.updates()?;
     let audio_updates = audio.updates()?;
     let result = tokio::time::timeout(Duration::from_secs(20), async {
@@ -2867,7 +2867,7 @@ async fn wait_media_bindings(
                 && audio.admission == core_ffi::PublicationAdmissionStatus::Admitted
                 && audio.execution == core_ffi::PublicationExecution::Installed
             {
-                return Ok(agent.snapshot());
+                return Ok(agent.snapshot()?);
             }
             tokio::select! {
                 state = video_updates.next() => {
@@ -2894,7 +2894,7 @@ async fn wait_remote_media(
     video: &pulsebeam_agent_native::ffi::VideoSource,
     frame_number: &mut u64,
     retired: Option<(&str, &str)>,
-) -> anyhow::Result<(core_ffi::Snapshot, String, String)> {
+) -> anyhow::Result<(Snapshot, String, String)> {
     let video_updates = video_subscription.updates()?;
     let audio_updates = audio_subscription.updates()?;
     let mut tick = tokio::time::interval(Duration::from_millis(20));
@@ -2908,7 +2908,7 @@ async fn wait_remote_media(
                     (video_state.source_track_id, audio_state.source_track_id)
                 && retired.is_none_or(|(v, a)| v != video_id && a != audio_id)
             {
-                return Ok((agent.snapshot(), video_id, audio_id));
+                return Ok((agent.snapshot()?, video_id, audio_id));
             }
             tokio::select! {
                 _ = tick.tick() => {
@@ -2925,7 +2925,7 @@ async fn wait_remote_media(
         }
     }).await.map_err(|_| anyhow::anyhow!(
         "native named subscriptions did not resolve media: video={:?}, audio={:?}, session={:?}",
-        video_subscription.state(), audio_subscription.state(), agent.snapshot()
+        video_subscription.state(), audio_subscription.state(), agent.state()
     ));
     video_updates.close();
     audio_updates.close();
@@ -2970,9 +2970,10 @@ async fn exchange(
     frame_number: &mut u64,
 ) -> anyhow::Result<ExchangeReport> {
     let generation = agent
-        .snapshot()
+        .snapshot()?
         .generation
-        .ok_or_else(|| anyhow::anyhow!("exchange without generation"))?;
+        .ok_or_else(|| anyhow::anyhow!("exchange without generation"))?
+        .get();
     video_probe.begin_window()?;
     audio_probe.begin_window()?;
     let mut video_ready = false;
@@ -3033,7 +3034,7 @@ async fn exchange(
                         let observed = video_probe.state.lock().unwrap();
                         let error = observed.video.require(&observed.video_baseline, generation, (320, 180), 2, Instant::now()).err();
                         let native_rtp = native_rtp_report();
-                        tracing::warn!(round, participant = ?agent.snapshot().participant_id, ?error, frames = observed.blocks, submitted = *frame_number, ?native_rtp, native_video = ?observed.video, "native media boundary observation");
+                        tracing::warn!(round, participant = ?agent.state().participant_id, ?error, frames = observed.blocks, submitted = *frame_number, ?native_rtp, native_video = ?observed.video, "native media boundary observation");
                         video_diagnosed = true;
                     }
                     // Genuine first-IDR corpus inputs, held for 200ms so native
@@ -3064,12 +3065,12 @@ async fn exchange(
             let observed = video_probe.state.lock().unwrap();
             let video_error = observed.video.require(&observed.video_baseline, generation, (320, 180), 2, Instant::now()).err();
             let native_rtp = native_rtp_report();
-            tracing::warn!(round, generation, participant = ?agent.snapshot().participant_id,
+            tracing::warn!(round, generation, participant = ?agent.state().participant_id,
                 frames = observed.blocks, submitted = *frame_number, ?native_rtp,
                 native_video = ?observed.video, "native media boundary at final timeout");
             anyhow::anyhow!(
                 "native media exchange {round} timed out: participant={:?} video_ready={video_ready} audio_ready={audio_ready} video_oracle={video_error:?}",
-                agent.snapshot().participant_id,
+                agent.state().participant_id,
             )
     })??;
 

@@ -84,7 +84,7 @@ async fn exercise(
     let publication = warm(&source, &feed, b"scale-ready").await?;
     anyhow::ensure!(listed.as_deref() == Some(publication.as_str()));
     let generation = viewer
-        .snapshot()
+        .snapshot()?
         .generation
         .context("scale viewer not connected")?;
     let control = || {
@@ -100,7 +100,7 @@ async fn exercise(
         let actual = tokio::time::timeout(WAIT, expect(&feed, &stamp))
             .await
             .context("established viewer lost delivery during room churn")??;
-        anyhow::ensure!(actual == publication && viewer.snapshot().generation == Some(generation));
+        anyhow::ensure!(actual == publication && viewer.snapshot()?.generation == Some(generation));
         Ok::<(), anyhow::Error>(())
     };
     let before = control();

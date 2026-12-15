@@ -48,7 +48,7 @@ def main():
     text = native.read_text()
     if "import uniffi.pulsebeam_agent_core.AgentConfig" not in text:
         raise RuntimeError("native Kotlin bindings do not import the shared core AgentConfig")
-    if re.search(r"^data class (AgentConfig|DesiredState|MediaFrame|Snapshot)\b", text, re.MULTILINE):
+    if re.search(r"^data class (AgentConfig|AgentState|TrackSelector|VideoObservation|WatchState|ErrorInfo)\b", text, re.MULTILINE):
         raise RuntimeError("native Kotlin bindings duplicated a shared core DTO")
     for name in ("PulseBeamAgent.swift", "pulsebeam_agent_core.swift", "pulsebeam_agent_native.py", "pulsebeam_agent_core.py"):
         if not (output / name).is_file():

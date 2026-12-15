@@ -469,7 +469,7 @@ fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> an
             anyhow::ensure!(
                 neighbor_id == foreign_id && id.as_deref() == Some(foreign_id.as_str())
             );
-            anyhow::ensure!(foreign.snapshot().generation == neighbor.generation);
+            anyhow::ensure!(foreign.snapshot()?.generation == neighbor.generation);
             println!("[simulation-premise] regional-path cross-tenant-reconnect");
             Ok(())
         };
@@ -1007,7 +1007,7 @@ async fn prove_siblings(
     let (publisher, _) = regional_agent(client, ips[0], "alice", &["join", "publish"])?;
     let source = publish_feed(&publisher).await?;
     let publisher_generation = publisher
-        .snapshot()
+        .snapshot()?
         .generation
         .context("live sibling publisher")?;
     let world = fanout::World::new(&source, &ips, SIBLING_EDGES);
@@ -1111,11 +1111,11 @@ async fn prove_siblings(
     .context("sibling cost flip never moved the established viewer to the cheaper route")??;
     let generations = (
         viewer_a
-            .snapshot()
+            .snapshot()?
             .generation
             .context("live sibling viewer A")?,
         viewer_b
-            .snapshot()
+            .snapshot()?
             .generation
             .context("live sibling viewer B")?,
     );
@@ -1153,9 +1153,9 @@ async fn prove_siblings(
         .probe("rejoined-gateway", &remaining, pattern(primary, [0; 3]))
         .await?;
     anyhow::ensure!(
-        viewer_a.snapshot().generation == Some(generations.0)
-            && viewer_b.snapshot().generation == Some(generations.1)
-            && publisher.snapshot().generation == Some(publisher_generation)
+        viewer_a.snapshot()?.generation == Some(generations.0)
+            && viewer_b.snapshot()?.generation == Some(generations.1)
+            && publisher.snapshot()?.generation == Some(publisher_generation)
     );
 
     a.close().await?;
@@ -1195,7 +1195,11 @@ async fn prove_video_recovery(
             .subscribe(None)?)
     };
     let local = subscribe(local_viewer)?;
-    let generation = viewer.snapshot().generation.context("viewer generation")?;
+    let generation = viewer
+        .snapshot()?
+        .generation
+        .context("viewer generation")?
+        .get();
     let pictures = [StandbyPicture::new(Zero)?, StandbyPicture::new(One)?];
     let selected = Cell::new(0);
     let pump = async {
@@ -1214,9 +1218,10 @@ async fn prove_video_recovery(
             .await
             .context("install local camera demand")?;
         let local_generation = local_viewer
-            .snapshot()
+            .snapshot()?
             .generation
-            .context("local video viewer generation")?;
+            .context("local video viewer generation")?
+            .get();
         let local_frames = local.frames()?;
         decode_standby_picture(|| local_frames.next(), local_generation, &pictures, 0)
             .await
@@ -1444,7 +1449,7 @@ async fn prove_weighted(
         |index: usize, subject, allow| regional_agent(client, ips[index], subject, allow);
     let (publisher, _) = agent_for(0, "alice", &["join", "publish"][..])?;
     let source = publish_feed(&publisher).await?;
-    let publisher_generation = publisher.snapshot().generation.context("live publisher")?;
+    let publisher_generation = publisher.snapshot()?.generation.context("live publisher")?;
     let world = fanout::World::new(&source, &ips, EDGES);
     world.probe("metadata-only", &[], [0; 5]).await?;
 
@@ -1568,7 +1573,7 @@ async fn prove_weighted(
 
     let upstream_control = &control[2].counts;
     let control_before = upstream_control.get();
-    let viewer_generation = b.snapshot().generation.context("live viewer B")?;
+    let viewer_generation = b.snapshot()?.generation.context("live viewer B")?;
     pulsebeam_sim_net::set_pair(ips[0], ips[1], pulsebeam_sim_net::Path::Partitioned)?;
     tokio::time::sleep(Duration::from_secs(7)).await;
     world
@@ -1586,7 +1591,7 @@ async fn prove_weighted(
     world.warm("path-restored", &[&receiver_b]).await?;
     world.probe("after-blackhole", &b_only, relay_b).await?;
     println!("[simulation-premise] regional-path media-blackhole-control-progress");
-    anyhow::ensure!(b.snapshot().generation == Some(viewer_generation));
+    anyhow::ensure!(b.snapshot()?.generation == Some(viewer_generation));
 
     // Isolate viewer B's control plane on both the active relay and the
     // direct fallback, without interrupting any UDP link.
@@ -1626,8 +1631,8 @@ async fn prove_weighted(
     world.probe("control-restored", &b_only, relay_b).await?;
     println!("[simulation-premise] regional-path control-loss-media-lease-drain");
     anyhow::ensure!(
-        b.snapshot().generation == Some(viewer_generation)
-            && publisher.snapshot().generation == Some(publisher_generation)
+        b.snapshot()?.generation == Some(viewer_generation)
+            && publisher.snapshot()?.generation == Some(publisher_generation)
     );
 
     feed_b.close().await?;

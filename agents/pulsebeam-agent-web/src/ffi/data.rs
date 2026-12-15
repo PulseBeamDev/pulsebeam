@@ -88,7 +88,7 @@ impl Participant {
 #[uniffi::export]
 impl RemoteDataTrack {
     pub fn selector(&self) -> ffi::TrackSelector {
-        self.selector.clone().into()
+        self.selector.clone()
     }
 
     pub fn subscribe(&self) -> Result<Arc<DataSubscription>, WebAgentError> {

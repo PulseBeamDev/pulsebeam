@@ -133,7 +133,7 @@ async fn receive_regional(client: IpAddr, ingress: IpAddr, egress: IpAddr) -> an
                 .first()
                 .is_some_and(|luma| luma.abs_diff(170) <= 8)
             && subscription.state().source_track_id.as_deref() == Some(publication.as_str())
-            && viewer.snapshot().generation == initial.generation,
+            && viewer.snapshot()?.generation == initial.generation,
         "first regional decode was not from the current WHIP source"
     );
     let wire = observer.peaks();

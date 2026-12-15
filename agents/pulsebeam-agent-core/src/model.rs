@@ -43,7 +43,7 @@ impl core::fmt::Debug for AgentConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, uniffi::Enum)]
 pub enum LogLevel {
     Off,
     Error,
@@ -174,7 +174,7 @@ impl RtpSource {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, uniffi::Record)]
 #[serde(deny_unknown_fields)]
 pub struct PublicationIntent {
     pub slot: String,
@@ -207,7 +207,7 @@ impl AudioSubscription {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, uniffi::Record)]
 pub struct TrackSelector {
     pub room: String,
     pub participant_id: String,
@@ -231,7 +231,9 @@ pub struct SlotBinding {
     pub direction: MediaDirection,
 }
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, uniffi::Enum,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum MediaKind {
     Video,
@@ -288,7 +290,7 @@ pub enum ConnectionState {
     TerminalFailure,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum CredentialStatus {
     Accepted,
     Rejected,
@@ -370,7 +372,7 @@ impl Default for Snapshot {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum FailureClass {
     InvalidConfiguration,
     Authorization,
@@ -384,7 +386,7 @@ pub enum FailureClass {
     Initialization,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Failure {
     pub class: FailureClass,
     pub message: String,

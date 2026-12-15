@@ -177,8 +177,8 @@ async fn observe_program(
     runtime.connect().await?;
     warm(&source, &feed, WARM).await?;
 
-    let source_generation = publisher.snapshot().generation.context("live publisher")?;
-    let receiver_generation = viewer.snapshot().generation.context("live receiver")?;
+    let source_generation = publisher.snapshot()?.generation.context("live publisher")?;
+    let receiver_generation = viewer.snapshot()?.generation.context("live receiver")?;
     let (from, to) = (ips[program.cut.from], ips[program.cut.to]);
     let traffic = || pulsebeam::sim_metrics::wan_live_data(from, to).0;
     let before = traffic();
@@ -208,7 +208,7 @@ async fn observe_program(
             phase,
             reached_cut: program.cut,
             active_source,
-            source_generation,
+            source_generation: source_generation.get(),
             offending_output,
         })
     };
@@ -246,8 +246,8 @@ async fn observe_program(
     .await
     .context("no fresh output after repair")??;
     anyhow::ensure!(
-        publisher.snapshot().generation == Some(source_generation)
-            && viewer.snapshot().generation == Some(receiver_generation),
+        publisher.snapshot()?.generation == Some(source_generation)
+            && viewer.snapshot()?.generation == Some(receiver_generation),
         "cut/repair replaced the publisher or receiver connection"
     );
     if output.source != active_source

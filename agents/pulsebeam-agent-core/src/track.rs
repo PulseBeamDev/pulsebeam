@@ -254,7 +254,7 @@ impl DataEvent {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct VideoObservation {
     pub visible: bool,
     pub height: u32,

@@ -39,20 +39,15 @@ async fn join(ip: IpAddr, server: IpAddr, participant: &str) -> anyhow::Result<A
     tokio::task::spawn_local(actor);
     let agent = native::Agent::from_runtime(runtime);
     agent.join(DATA_ROOM.into())?;
-    let snapshots = agent.snapshots();
-    loop {
-        let native::SnapshotUpdate::Snapshot { snapshot } = snapshots.next().await else {
-            anyhow::bail!("connection observation ended before join");
-        };
-        if snapshot.connection == ffi::ConnectionState::Connected {
-            anyhow::ensure!(snapshot.room_id.as_deref() == Some(DATA_ROOM));
+    let updates = agent.updates()?;
+    while let Some(state) = updates.next().await? {
+        if state.status == ffi::AgentStatus::Joined {
+            anyhow::ensure!(state.room.as_deref() == Some(DATA_ROOM));
             return Ok(agent);
         }
-        anyhow::ensure!(
-            snapshot.connection != ffi::ConnectionState::TerminalFailure,
-            "{snapshot:?}"
-        );
+        anyhow::ensure!(state.status != ffi::AgentStatus::Failed, "{state:?}");
     }
+    anyhow::bail!("connection observation ended before join")
 }
 
 enum Step {
@@ -71,7 +66,7 @@ async fn publisher(
     let agent = join(ip, server, PUBLISHER).await?;
     let topic = agent.data(TRACK.into())?;
     let mut publication: Option<Arc<native::DataPublication>> = None;
-    let generation = agent.snapshot().generation;
+    let generation = agent.snapshot()?.generation;
     while let Some(step) = steps.recv().await {
         match step {
             Step::Publish => {
@@ -125,7 +120,7 @@ async fn publisher(
                 anyhow::ensure!(owner.state().closed && owner.send(vec![0xff]).await.is_err());
             }
         }
-        anyhow::ensure!(agent.snapshot().generation == generation);
+        anyhow::ensure!(agent.snapshot()?.generation == generation);
         done.send(()).await?;
     }
     anyhow::ensure!(publication.is_none());
@@ -198,7 +193,7 @@ async fn receiver(
     mut done: mpsc::Receiver<()>,
 ) -> anyhow::Result<()> {
     let agent = join(ip, server, "receiver").await?;
-    let generation = agent.snapshot().generation;
+    let generation = agent.snapshot()?.generation;
     let topic = agent
         .room(DATA_ROOM.into())?
         .participant(PUBLISHER.into())?
@@ -287,7 +282,7 @@ async fn receiver(
     .context("no fresh byte record after a lossy burst")??;
     step(Step::Retire).await?;
     source(&replacement, false).await?;
-    anyhow::ensure!(agent.snapshot().generation == generation);
+    anyhow::ensure!(agent.snapshot()?.generation == generation);
     replacement.close().await?;
     agent.close().await?;
     Ok(())

@@ -48,7 +48,7 @@ impl Agent {
         }
         Ok(PublicationState {
             observation_revision: 0,
-            kind: kind.into(),
+            kind,
             track_id: spec.track_id().into(),
             closed: false,
             configuration: PublicationConfigurationSnapshot {

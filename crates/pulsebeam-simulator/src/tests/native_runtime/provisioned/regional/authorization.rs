@@ -288,24 +288,6 @@ fn subscribe(
         .subscribe(None)?)
 }
 
-async fn renew(viewer: &Agent, token: String) -> anyhow::Result<()> {
-    let before = viewer.snapshot().accepted_credential_revision;
-    let snapshots = viewer.snapshots();
-    viewer.renew(token)?;
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let SnapshotUpdate::Snapshot { snapshot } = snapshots.next().await else {
-                anyhow::bail!("viewer closed during credential replacement");
-            };
-            if snapshot.accepted_credential_revision > before {
-                return anyhow::Ok(());
-            }
-        }
-    })
-    .await
-    .context("credential replacement never took effect")?
-}
-
 async fn next_picture(
     subscription: &VideoSubscription,
     frames: &VideoFrames,

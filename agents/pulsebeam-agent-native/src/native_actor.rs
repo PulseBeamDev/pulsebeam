@@ -375,11 +375,6 @@ enum Command {
         data: Vec<u8>,
         response: oneshot::Sender<Result<(), Error>>,
     },
-    #[cfg(test)]
-    ForeignDesired {
-        desired: agent_core::ffi::DesiredState,
-        response: oneshot::Sender<Result<(), agent_core::ffi::AgentError>>,
-    },
     Core {
         command: AgentCommand,
         response: oneshot::Sender<Result<(), Error>>,
@@ -643,24 +638,6 @@ impl Agent {
             .await
             .map_err(|_| Error::Closed)?;
         result.await.map_err(|_| Error::Closed)?
-    }
-    // Foreign callers submit complete states without revisions. Assign them in
-    // the shared core's control order, including close and Rust-originated commands.
-    #[cfg(test)]
-    pub(crate) async fn replace_foreign_desired(
-        &self,
-        desired: agent_core::ffi::DesiredState,
-    ) -> Result<(), agent_core::ffi::AgentError> {
-        let closed = || agent_core::ffi::AgentError {
-            code: agent_core::ffi::AgentOperationErrorCode::Closed,
-            message: "agent is closed".into(),
-        };
-        let (response, result) = oneshot::channel();
-        self.commands
-            .send(Command::ForeignDesired { desired, response })
-            .await
-            .map_err(|_| closed())?;
-        result.await.map_err(|_| closed())?
     }
 
     #[cfg(test)]
@@ -1313,24 +1290,6 @@ where
                     let _ = response.send(Err(error.into()));
                 }
             },
-            #[cfg(test)]
-            Command::ForeignDesired { desired, response } => {
-                let result = self.core.external(|core| {
-                    core.snapshot()
-                        .desired_revision
-                        .checked_add(1)
-                        .ok_or_else(|| agent_core::ffi::AgentError {
-                            code: agent_core::ffi::AgentOperationErrorCode::InvalidDesiredState,
-                            message: "desired revision space exhausted".into(),
-                        })
-                        .and_then(|revision| desired.into_core(revision))
-                        .and_then(|desired| {
-                            core.command(AgentCommand::ReplaceDesired(desired))
-                                .map_err(Into::into)
-                        })
-                });
-                let _ = response.send(result);
-            }
             Command::Core { command, response } => {
                 let _ = response.send(self.core.command(command).map_err(Error::Core));
             }

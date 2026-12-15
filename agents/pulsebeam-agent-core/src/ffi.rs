@@ -1,10 +1,8 @@
-use alloc::{
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::string::String;
 use core::time::Duration;
 
-use crate as model;
+use crate::{self as model, Failure, FailureClass};
+pub use crate::{LogLevel, MediaKind, TrackSelector, VideoObservation};
 
 mod catalog;
 mod pipe;
@@ -54,17 +52,6 @@ impl core::fmt::Debug for AgentConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
-pub enum LogLevel {
-    Off,
-    Error,
-    #[default]
-    Warn,
-    Info,
-    Debug,
-    Trace,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct PublicationConfig {
     pub enabled: bool,
@@ -74,48 +61,6 @@ impl Default for PublicationConfig {
     fn default() -> Self {
         Self { enabled: true }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct PublicationIntent {
-    pub slot: String,
-    pub kind: MediaKind,
-    pub track_id: String,
-    pub active: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct VideoDemand {
-    pub decode_target: Option<u32>,
-    pub slot: u32,
-    pub publication_id: String,
-    pub selector: Option<TrackSelector>,
-    pub height: u32,
-    pub min_height: u32,
-    pub min_fps: u32,
-    pub priority: u32,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
-pub struct VideoObservation {
-    pub visible: bool,
-    pub height: u32,
-    pub min_height: u32,
-    pub min_fps: u32,
-    pub priority: u32,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
-pub struct AudioDemand {
-    pub pinned: Vec<String>,
-    pub selected: Vec<TrackSelector>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct TrackSelector {
-    pub room: String,
-    pub participant_id: String,
-    pub track_id: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record)]
@@ -195,52 +140,6 @@ pub struct DataPublishOptions {
     /// Omission selects Reliable.
     #[uniffi(default = None)]
     pub delivery: Option<DataDelivery>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct TopicPublisher {
-    pub name: String,
-    pub mode: DataDelivery,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct TopicSubscriber {
-    pub room: String,
-    pub participant_id: String,
-    pub name: String,
-    pub mode: DataDelivery,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
-pub struct DesiredState {
-    pub connected: bool,
-    pub publications: Vec<PublicationIntent>,
-    pub video: Vec<VideoDemand>,
-    pub audio: AudioDemand,
-    pub rtp_sources: Vec<model::RtpSource>,
-    pub topic_publishers: Vec<TopicPublisher>,
-    pub topic_subscribers: Vec<TopicSubscriber>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum MediaKind {
-    Video,
-    Audio,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum ConnectionState {
-    Disconnected,
-    CreatingOffer,
-    Joining,
-    ApplyingAnswer,
-    WaitingForTransport,
-    WaitingForSignaling,
-    Connected,
-    Reconnecting,
-    RetryWaiting { attempt: u8, after_ms: u64 },
-    Closing,
-    TerminalFailure,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -468,33 +367,6 @@ impl From<&model::AgentError> for ErrorInfo {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum FailureClass {
-    InvalidConfiguration,
-    Authorization,
-    ParticipantSuperseded,
-    Protocol,
-    Transient,
-    ResourceExpired,
-    RetryExhausted,
-    Browser,
-    Native,
-    Unsupported,
-    Initialization,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct Failure {
-    pub class: FailureClass,
-    pub message: String,
-}
-
-impl From<&model::Failure> for ErrorInfo {
-    fn from(failure: &model::Failure) -> Self {
-        FailureClass::from(failure.class).error_info()
-    }
-}
-
 impl From<&Failure> for ErrorInfo {
     fn from(failure: &Failure) -> Self {
         failure.class.error_info()
@@ -517,8 +389,6 @@ impl FailureClass {
                 ErrorCode::ConnectionFailed,
                 "Could not establish a connection within the retry limit",
             ),
-            Self::Browser => (ErrorCode::ConnectionFailed, "Browser operation failed"),
-            Self::Native => (ErrorCode::ConnectionFailed, "Native operation failed"),
             Self::Unsupported => (
                 ErrorCode::Unsupported,
                 "This environment does not support the required WebRTC features",
@@ -532,303 +402,16 @@ impl FailureClass {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct TopicPublisherState {
-    pub publisher: TopicPublisher,
-    pub connected: bool,
-    pub publication_id: Option<String>,
-    pub next_sequence: u64,
-    pub accepted_history: u64,
-    pub queued_messages: u64,
-    pub send_pending: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct TopicSubscriberState {
-    pub subscriber: TopicSubscriber,
-    pub connected: bool,
-    pub publishers: u64,
-    pub buffered_messages: u64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
-pub struct TopicState {
-    pub publishers: Vec<TopicPublisherState>,
-    pub subscribers: Vec<TopicSubscriberState>,
-    pub accepted_sends: u64,
-    pub dropped_sends: u64,
-    pub delivered_messages: u64,
-    pub channel_failures: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum CredentialStatus {
-    Accepted,
-    Rejected,
-    Uncertain,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct CredentialOutcome {
-    pub revision: u64,
-    pub status: CredentialStatus,
-    pub error: Option<Failure>,
-}
-
-impl From<&model::CredentialOutcome> for CredentialOutcome {
-    fn from(value: &model::CredentialOutcome) -> Self {
-        Self {
-            revision: value.revision,
-            status: match value.status {
-                model::CredentialStatus::Accepted => CredentialStatus::Accepted,
-                model::CredentialStatus::Rejected => CredentialStatus::Rejected,
-                model::CredentialStatus::Uncertain => CredentialStatus::Uncertain,
-            },
-            error: value.error.clone().map(Into::into),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct Snapshot {
-    pub version: u64,
-    pub desired_revision: u64,
-    pub join_revision: u64,
-    pub credential_revision: u64,
-    pub accepted_credential_revision: Option<u64>,
-    pub credential_outcome: Option<CredentialOutcome>,
-    pub desired_room: Option<String>,
-    pub connection: ConnectionState,
-    pub generation: Option<u64>,
-    pub participant_id: Option<String>,
-    pub room_id: Option<String>,
-    pub authorization_expires_at: Option<i64>,
-    pub topics: TopicState,
-    pub failure: Option<Failure>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum Notification {
-    ConnectionChanged {
-        from: ConnectionState,
-        to: ConnectionState,
-    },
-    SnapshotChanged,
-    CatalogWatchChanged {
-        owner: u64,
-    },
-    CatalogWatchTerminated {
-        owner: u64,
-        state: WatchState,
-    },
-    DataReady {
-        owners: Vec<u64>,
-    },
-    DataSendFinished {
-        send: u64,
-        error: Option<ErrorInfo>,
-    },
-    Failure {
-        failure: Failure,
-    },
-    ServerError {
-        message: String,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct MediaFrame {
-    pub timestamp: u64,
-    pub clock_rate: u32,
-    pub data: Vec<u8>,
-    pub absolute_capture_time_unix_us: Option<u64>,
-    pub contiguous: bool,
-    pub keyframe: bool,
-    pub audio_level_dbov: Option<i8>,
-    pub voice_activity: Option<bool>,
-    pub target_bitrate_bps: Option<u64>,
-    pub width: Option<u16>,
-    pub height: Option<u16>,
-    pub frames_per_second: Option<u8>,
-    pub dependency_descriptor: Option<Vec<u8>>,
-    pub temporal_layers: Option<u8>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, uniffi::Record)]
-pub struct TransportStatistics {
-    pub bytes_sent: u64,
-    pub bytes_received: u64,
-    pub round_trip_time_ms: Option<f64>,
-    pub receive_loss: Option<f32>,
-    pub keyframe_requests: u64,
-    pub received_packets: u64,
-    pub sent_packets: u64,
-    pub unroutable_media_dropped: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum AgentOperationErrorCode {
-    InvalidConfiguration,
-    InvalidDesiredState,
-    InvalidTopic,
-    RenewalBusy,
-    Closed,
-    Runtime,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum ResourceFailure {
-    InvalidSpec { message: String },
-    WrongKind,
-    NotConnected,
-    AlreadyOwned,
-    OwnerInUse,
-    PublicationCapacityExceeded,
-    SelectorObservationCapacityExceeded,
-    OwnerSpaceExhausted,
-    InputOperationSpaceExhausted,
-    PublicationConfigurationSpaceExhausted,
-    SlotSpaceExhausted { kind: MediaKind },
-    Released,
-    ReceiveOverflow,
-    ReceiveFailed { error: ErrorInfo },
-}
-
-impl From<model::TrackResourceError> for ResourceFailure {
-    fn from(error: model::TrackResourceError) -> Self {
-        match error {
-            model::TrackResourceError::InvalidSpec(error) => Self::InvalidSpec {
-                message: error.to_string(),
-            },
-            model::TrackResourceError::WrongKind => Self::WrongKind,
-            model::TrackResourceError::NotConnected => Self::NotConnected,
-            model::TrackResourceError::AlreadyOwned => Self::AlreadyOwned,
-            model::TrackResourceError::OwnerInUse => Self::OwnerInUse,
-            model::TrackResourceError::PublicationCapacityExceeded => {
-                Self::PublicationCapacityExceeded
-            }
-            model::TrackResourceError::SelectorObservationCapacityExceeded => {
-                Self::SelectorObservationCapacityExceeded
-            }
-            model::TrackResourceError::OwnerSpaceExhausted => Self::OwnerSpaceExhausted,
-            model::TrackResourceError::InputOperationSpaceExhausted => {
-                Self::InputOperationSpaceExhausted
-            }
-            model::TrackResourceError::PublicationConfigurationSpaceExhausted => {
-                Self::PublicationConfigurationSpaceExhausted
-            }
-            model::TrackResourceError::SlotSpaceExhausted { kind } => {
-                Self::SlotSpaceExhausted { kind: kind.into() }
-            }
-            model::TrackResourceError::Released => Self::Released,
-            model::TrackResourceError::ReceiveOverflow => Self::ReceiveOverflow,
-            model::TrackResourceError::ReceiveFailed(error) => Self::ReceiveFailed { error },
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum TopicFailure {
-    InvalidTopic { name: String },
-    PayloadTooLarge { actual: u64, maximum: u64 },
-    PublisherNotRegistered { name: String },
-    PublisherUnavailable { name: String },
-    SendQueueFull { name: String },
-    SequenceExhausted { name: String },
-    MalformedMessage,
-    InvalidControl,
-    UnknownChannel,
-}
-
-impl From<model::TopicError> for TopicFailure {
-    fn from(error: model::TopicError) -> Self {
-        match error {
-            model::TopicError::InvalidTopic(name) => Self::InvalidTopic { name },
-            model::TopicError::PayloadTooLarge { actual, maximum } => Self::PayloadTooLarge {
-                actual: count(actual),
-                maximum: count(maximum),
-            },
-            model::TopicError::PublisherNotRegistered(name) => {
-                Self::PublisherNotRegistered { name }
-            }
-            model::TopicError::PublisherUnavailable(name) => Self::PublisherUnavailable { name },
-            model::TopicError::SendQueueFull(name) => Self::SendQueueFull { name },
-            model::TopicError::SequenceExhausted(name) => Self::SequenceExhausted { name },
-            model::TopicError::MalformedMessage => Self::MalformedMessage,
-            model::TopicError::InvalidControl => Self::InvalidControl,
-            model::TopicError::UnknownChannel => Self::UnknownChannel,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct AgentError {
-    pub code: AgentOperationErrorCode,
-    pub message: String,
-}
-
 impl AgentConfig {
-    pub fn into_core(self) -> Result<model::AgentConfig, AgentError> {
+    pub fn into_core(self) -> Result<model::AgentConfig, model::ValidationError> {
         let mut config = model::AgentConfig {
             endpoint: self.endpoint,
             token: self.token,
             retry: self.retry.into(),
-            log_level: self.log_level.into(),
+            log_level: self.log_level,
         };
-        config.validate().map_err(|error| AgentError {
-            code: AgentOperationErrorCode::InvalidConfiguration,
-            message: error.to_string(),
-        })?;
+        config.validate()?;
         Ok(config)
-    }
-}
-
-impl DesiredState {
-    pub fn into_core(self, revision: u64) -> Result<model::DesiredState, AgentError> {
-        let mut desired = model::DesiredState {
-            revision,
-            connected: self.connected,
-            publications: self.publications.into_iter().map(Into::into).collect(),
-            video: self.video.into_iter().map(Into::into).collect(),
-            audio: self.audio.into(),
-            rtp_sources: self.rtp_sources,
-            opaque_publications: Vec::new(),
-            opaque_subscriptions: Vec::new(),
-            topics: model::TopicRegistrations {
-                publishers: self.topic_publishers.into_iter().map(Into::into).collect(),
-                subscribers: self.topic_subscribers.into_iter().map(Into::into).collect(),
-            },
-        };
-        desired.normalize();
-        desired.validate().map_err(|error| AgentError {
-            code: AgentOperationErrorCode::InvalidDesiredState,
-            message: error.to_string(),
-        })?;
-        Ok(desired)
-    }
-}
-
-impl From<model::DesiredState> for DesiredState {
-    fn from(value: model::DesiredState) -> Self {
-        Self {
-            connected: value.connected,
-            publications: value.publications.into_iter().map(Into::into).collect(),
-            video: value.video.into_iter().map(Into::into).collect(),
-            audio: value.audio.into(),
-            rtp_sources: value.rtp_sources,
-            topic_publishers: value
-                .topics
-                .publishers
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-            topic_subscribers: value
-                .topics
-                .subscribers
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-        }
     }
 }
 
@@ -858,362 +441,7 @@ impl From<model::AgentConfig> for AgentConfig {
             endpoint: value.endpoint,
             token: value.token,
             retry: value.retry.into(),
-            log_level: value.log_level.into(),
-        }
-    }
-}
-
-impl From<LogLevel> for model::LogLevel {
-    fn from(value: LogLevel) -> Self {
-        match value {
-            LogLevel::Off => Self::Off,
-            LogLevel::Error => Self::Error,
-            LogLevel::Warn => Self::Warn,
-            LogLevel::Info => Self::Info,
-            LogLevel::Debug => Self::Debug,
-            LogLevel::Trace => Self::Trace,
-        }
-    }
-}
-
-impl From<model::LogLevel> for LogLevel {
-    fn from(value: model::LogLevel) -> Self {
-        match value {
-            model::LogLevel::Off => Self::Off,
-            model::LogLevel::Error => Self::Error,
-            model::LogLevel::Warn => Self::Warn,
-            model::LogLevel::Info => Self::Info,
-            model::LogLevel::Debug => Self::Debug,
-            model::LogLevel::Trace => Self::Trace,
-        }
-    }
-}
-
-impl From<PublicationIntent> for model::PublicationIntent {
-    fn from(value: PublicationIntent) -> Self {
-        Self {
-            slot: value.slot,
-            kind: value.kind.into(),
-            track_id: value.track_id,
-            active: value.active,
-        }
-    }
-}
-
-impl From<model::PublicationIntent> for PublicationIntent {
-    fn from(value: model::PublicationIntent) -> Self {
-        Self {
-            slot: value.slot,
-            kind: value.kind.into(),
-            track_id: value.track_id,
-            active: value.active,
-        }
-    }
-}
-
-impl From<VideoDemand> for model::VideoSubscription {
-    fn from(value: VideoDemand) -> Self {
-        Self {
-            decode_target: value.decode_target,
-            slot: value.slot,
-            publication_id: value.publication_id,
-            selector: value.selector.map(Into::into),
-            height: value.height,
-            min_height: value.min_height,
-            min_fps: value.min_fps,
-            priority: value.priority,
-        }
-    }
-}
-
-impl From<model::VideoSubscription> for VideoDemand {
-    fn from(value: model::VideoSubscription) -> Self {
-        Self {
-            decode_target: value.decode_target,
-            slot: value.slot,
-            publication_id: value.publication_id,
-            selector: value.selector.map(Into::into),
-            height: value.height,
-            min_height: value.min_height,
-            min_fps: value.min_fps,
-            priority: value.priority,
-        }
-    }
-}
-
-impl From<VideoObservation> for crate::VideoObservation {
-    fn from(value: VideoObservation) -> Self {
-        Self {
-            visible: value.visible,
-            height: value.height,
-            min_height: value.min_height,
-            min_fps: value.min_fps,
-            priority: value.priority,
-        }
-    }
-}
-
-impl From<crate::VideoObservation> for VideoObservation {
-    fn from(value: crate::VideoObservation) -> Self {
-        Self {
-            visible: value.visible,
-            height: value.height,
-            min_height: value.min_height,
-            min_fps: value.min_fps,
-            priority: value.priority,
-        }
-    }
-}
-
-impl From<AudioDemand> for model::AudioSubscription {
-    fn from(value: AudioDemand) -> Self {
-        Self {
-            pinned: value.pinned,
-            selected: value.selected.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-impl From<model::AudioSubscription> for AudioDemand {
-    fn from(value: model::AudioSubscription) -> Self {
-        Self {
-            pinned: value.pinned,
-            selected: value.selected.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-impl From<TrackSelector> for model::TrackSelector {
-    fn from(value: TrackSelector) -> Self {
-        Self {
-            room: value.room,
-            participant_id: value.participant_id,
-            track_id: value.track_id,
-        }
-    }
-}
-
-impl From<model::TrackSelector> for TrackSelector {
-    fn from(value: model::TrackSelector) -> Self {
-        Self {
-            room: value.room,
-            participant_id: value.participant_id,
-            track_id: value.track_id,
-        }
-    }
-}
-
-impl From<TopicPublisher> for model::TopicPublisher {
-    fn from(value: TopicPublisher) -> Self {
-        Self {
-            topic: value.name,
-            mode: value.mode,
-        }
-    }
-}
-
-impl From<model::TopicPublisher> for TopicPublisher {
-    fn from(value: model::TopicPublisher) -> Self {
-        Self {
-            name: value.topic,
-            mode: value.mode,
-        }
-    }
-}
-
-impl From<TopicSubscriber> for model::TopicSubscriber {
-    fn from(value: TopicSubscriber) -> Self {
-        Self {
-            room: value.room,
-            participant_id: value.participant_id,
-            topic: value.name,
-            mode: value.mode,
-        }
-    }
-}
-
-impl From<model::TopicSubscriber> for TopicSubscriber {
-    fn from(value: model::TopicSubscriber) -> Self {
-        Self {
-            room: value.room,
-            participant_id: value.participant_id,
-            name: value.topic,
-            mode: value.mode,
-        }
-    }
-}
-
-impl From<MediaKind> for model::MediaKind {
-    fn from(value: MediaKind) -> Self {
-        match value {
-            MediaKind::Video => Self::Video,
-            MediaKind::Audio => Self::Audio,
-        }
-    }
-}
-
-impl From<model::MediaKind> for MediaKind {
-    fn from(value: model::MediaKind) -> Self {
-        match value {
-            model::MediaKind::Video => Self::Video,
-            model::MediaKind::Audio => Self::Audio,
-        }
-    }
-}
-
-impl From<model::ConnectionState> for ConnectionState {
-    fn from(value: model::ConnectionState) -> Self {
-        match value {
-            model::ConnectionState::Disconnected => Self::Disconnected,
-            model::ConnectionState::CreatingOffer => Self::CreatingOffer,
-            model::ConnectionState::Joining => Self::Joining,
-            model::ConnectionState::ApplyingAnswer => Self::ApplyingAnswer,
-            model::ConnectionState::WaitingForTransport => Self::WaitingForTransport,
-            model::ConnectionState::WaitingForSignaling => Self::WaitingForSignaling,
-            model::ConnectionState::Connected => Self::Connected,
-            model::ConnectionState::Reconnecting => Self::Reconnecting,
-            model::ConnectionState::RetryWaiting { attempt, after } => Self::RetryWaiting {
-                attempt,
-                after_ms: duration_ms(after),
-            },
-            model::ConnectionState::Closing => Self::Closing,
-            model::ConnectionState::TerminalFailure => Self::TerminalFailure,
-        }
-    }
-}
-
-impl From<model::FailureClass> for FailureClass {
-    fn from(value: model::FailureClass) -> Self {
-        match value {
-            model::FailureClass::InvalidConfiguration => Self::InvalidConfiguration,
-            model::FailureClass::Authorization => Self::Authorization,
-            model::FailureClass::ParticipantSuperseded => Self::ParticipantSuperseded,
-            model::FailureClass::Protocol => Self::Protocol,
-            model::FailureClass::Transient => Self::Transient,
-            model::FailureClass::ResourceExpired => Self::ResourceExpired,
-            model::FailureClass::RetryExhausted => Self::RetryExhausted,
-            model::FailureClass::Unsupported => Self::Unsupported,
-            model::FailureClass::Initialization => Self::Initialization,
-        }
-    }
-}
-
-impl From<model::Failure> for Failure {
-    fn from(value: model::Failure) -> Self {
-        Self {
-            class: value.class.into(),
-            message: value.message,
-        }
-    }
-}
-
-impl From<&model::TopicSnapshot> for TopicState {
-    fn from(value: &model::TopicSnapshot) -> Self {
-        Self {
-            publishers: value
-                .publishers
-                .iter()
-                .cloned()
-                .map(|status| TopicPublisherState {
-                    publisher: status.registration.into(),
-                    connected: status.channel.is_some(),
-                    publication_id: status.publication_id,
-                    next_sequence: status.next_sequence,
-                    accepted_history: count(status.accepted_history),
-                    queued_messages: count(status.queued_messages),
-                    send_pending: status.send_pending,
-                })
-                .collect(),
-            subscribers: value
-                .subscribers
-                .iter()
-                .cloned()
-                .map(|status| TopicSubscriberState {
-                    subscriber: status.registration.into(),
-                    connected: status.channel.is_some(),
-                    publishers: count(status.publishers),
-                    buffered_messages: count(status.buffered_messages),
-                })
-                .collect(),
-            accepted_sends: value.accepted_sends,
-            dropped_sends: value.dropped_sends,
-            delivered_messages: value.delivered_messages,
-            channel_failures: value.channel_failures,
-        }
-    }
-}
-
-impl From<&model::Snapshot> for Snapshot {
-    fn from(value: &model::Snapshot) -> Self {
-        Self {
-            version: value.version,
-            desired_revision: value.desired_revision,
-            join_revision: value.join_revision,
-            credential_revision: value.credential_revision,
-            accepted_credential_revision: value.accepted_credential_revision,
-            credential_outcome: value.credential_outcome.as_ref().map(Into::into),
-            desired_room: value.desired_room.clone(),
-            connection: value.connection.clone().into(),
-            generation: value.generation.map(model::Generation::get),
-            participant_id: value.participant_id.clone(),
-            room_id: value.room_id.clone(),
-            authorization_expires_at: value.authorization_expires_at,
-            topics: (&value.topics).into(),
-            failure: value.terminal_failure.clone().map(Into::into),
-        }
-    }
-}
-
-impl From<model::Notification> for Notification {
-    fn from(value: model::Notification) -> Self {
-        match value {
-            model::Notification::ConnectionStateChanged { from, to } => Self::ConnectionChanged {
-                from: from.into(),
-                to: to.into(),
-            },
-            model::Notification::SnapshotChanged => Self::SnapshotChanged,
-            model::Notification::CatalogWatchChanged { owner } => {
-                Self::CatalogWatchChanged { owner }
-            }
-            model::Notification::CatalogWatchTerminated { owner, state } => {
-                Self::CatalogWatchTerminated { owner, state }
-            }
-            model::Notification::DataReady { owners } => Self::DataReady { owners },
-            model::Notification::DataSendFinished { send, error } => Self::DataSendFinished {
-                send: send.get(),
-                error: error.map(|error| ErrorInfo::from(&error)),
-            },
-            model::Notification::Failure(failure) => Self::Failure {
-                failure: failure.into(),
-            },
-            model::Notification::ServerError(message) => Self::ServerError { message },
-        }
-    }
-}
-
-impl From<model::AgentError> for AgentError {
-    fn from(value: model::AgentError) -> Self {
-        let code = match &value {
-            model::AgentError::InvalidConfiguration(_) => {
-                AgentOperationErrorCode::InvalidConfiguration
-            }
-            model::AgentError::StaleDesiredRevision { .. }
-            | model::AgentError::ConflictingDesiredRevision(_)
-            | model::AgentError::InvalidAuthorizationToken
-            | model::AgentError::InvalidResource(_) => AgentOperationErrorCode::InvalidDesiredState,
-            model::AgentError::RenewalBusy => AgentOperationErrorCode::RenewalBusy,
-            model::AgentError::InvalidTopic(_) => AgentOperationErrorCode::InvalidTopic,
-            model::AgentError::RenewalNotReady
-            | model::AgentError::OperationFailed(_)
-            | model::AgentError::Replaced
-            | model::AgentError::CredentialRevisionExhausted
-            | model::AgentError::RequestIdentityUnavailable
-            | model::AgentError::InvalidOffer(_)
-            | model::AgentError::InvalidSignaling(_) => AgentOperationErrorCode::Runtime,
-        };
-        Self {
-            code,
-            message: value.to_string(),
+            log_level: value.log_level,
         }
     }
 }
@@ -1222,16 +450,13 @@ fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn count(value: usize) -> u64 {
-    u64::try_from(value).unwrap_or(u64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::{string::ToString, vec};
     use core::fmt::Debug;
 
     use super::*;
+    use crate::{CredentialStatus, PublicationIntent};
 
     fn config() -> AgentConfig {
         AgentConfig {
@@ -1262,61 +487,11 @@ mod tests {
         let error = invalid
             .into_core()
             .expect_err("relative endpoint must fail");
-        assert_eq!(error.code, AgentOperationErrorCode::InvalidConfiguration);
-
-        let desired = DesiredState {
-            video: vec![VideoDemand {
-                decode_target: None,
-                slot: u32::MAX,
-                publication_id: String::new(),
-                selector: None,
-                height: 720,
-                min_height: 180,
-                min_fps: 15,
-                priority: 1,
-            }],
-            ..DesiredState::default()
-        };
-        let error = desired
-            .into_core(1)
-            .expect_err("empty source identity must fail");
-        assert_eq!(error.code, AgentOperationErrorCode::InvalidDesiredState);
+        assert_eq!(error, model::ValidationError::Endpoint);
     }
 
     #[test]
-    fn desired_conversion_normalizes_complete_state() {
-        let desired = DesiredState {
-            connected: true,
-            publications: vec![PublicationIntent {
-                slot: "v0".to_string(),
-                kind: MediaKind::Video,
-                track_id: "camera".to_string(),
-                active: true,
-            }],
-            topic_publishers: vec![
-                TopicPublisher {
-                    name: "z".to_string(),
-                    mode: DataDelivery::Latest,
-                },
-                TopicPublisher {
-                    name: "a".to_string(),
-                    mode: DataDelivery::Reliable,
-                },
-            ],
-            ..DesiredState::default()
-        };
-        let converted = desired.into_core(7).expect("valid desired state");
-        assert_eq!(converted.revision, 7);
-        assert_eq!(converted.topics.publishers[0].topic, "a");
-        assert_eq!(converted.topics.publishers[1].topic, "z");
-        let projected = DesiredState::from(converted);
-        assert_eq!(projected.publications.len(), 1);
-        assert_eq!(projected.topic_publishers[0].name, "a");
-        assert_eq!(projected.topic_publishers[1].name, "z");
-    }
-
-    #[test]
-    fn snapshots_are_deterministic_owned_identity_values() {
+    fn agent_state_owns_identity_and_filters_stale_credentials_and_catalog_details() {
         let mut snapshot = model::Snapshot {
             participant_id: Some("local-user".to_string()),
             room_id: Some("room".to_string()),
@@ -1352,34 +527,23 @@ mod tests {
                 },
             );
         }
-        let projected = Snapshot::from(&snapshot);
+        let projected = AgentState::from(&snapshot);
         assert_eq!(projected.participant_id.as_deref(), Some("local-user"));
-        assert_eq!(projected.room_id.as_deref(), Some("room"));
+        assert_eq!(projected.room.as_deref(), Some("room"));
         snapshot.desired_room = Some("later".into());
         assert_eq!(projected.desired_room.as_deref(), Some("会议/next"));
-        assert_eq!(projected.join_revision, u64::MAX - 3);
-        assert_eq!(projected.credential_revision, u64::MAX - 2);
-        assert_eq!(projected.accepted_credential_revision, Some(u64::MAX - 4));
-        let outcome = projected.credential_outcome.as_ref().unwrap();
-        assert_eq!(outcome.revision, u64::MAX - 3);
-        assert_eq!(outcome.status, CredentialStatus::Uncertain);
-        assert_eq!(
-            outcome.error.as_ref().unwrap().class,
-            FailureClass::Transient
-        );
-        assert_ffi_round_trip(projected.clone());
-        for status in [
-            CredentialStatus::Accepted,
-            CredentialStatus::Rejected,
-            CredentialStatus::Uncertain,
-        ] {
-            assert_ffi_round_trip(CredentialOutcome {
-                revision: u64::MAX - 3,
-                status,
-                error: None,
-            });
-        }
-        let before_reconnect = Snapshot::from(&snapshot);
+        assert_eq!(projected.desired_join_revision, u64::MAX - 3);
+        assert_eq!(projected.desired_credential_revision, u64::MAX - 2);
+        assert_eq!(projected.evaluated_credential_revision, u64::MAX - 3);
+        assert!(projected.error.is_none());
+        assert_ffi_round_trip(projected);
+        snapshot.credential_revision -= 1;
+        let current = AgentState::from(&snapshot);
+        assert_eq!(current.error.unwrap().code, ErrorCode::ConnectionFailed);
+        snapshot.join_revision += 1;
+        let before_reconnect = AgentState::from(&snapshot);
+        assert!(before_reconnect.error.is_none());
+        assert_eq!(before_reconnect.evaluated_credential_revision, 0);
         let mut participant = snapshot.participants.remove("canonical-a").unwrap();
         participant.id = "replacement-canonical-a".to_string();
         snapshot
@@ -1394,54 +558,20 @@ mod tests {
         snapshot.catalog_revision += 1;
         snapshot.accepted_intent_revision += 1;
         snapshot.video_mapping.insert(0, publication);
-        assert_eq!(Snapshot::from(&snapshot), before_reconnect);
+        assert_eq!(AgentState::from(&snapshot), before_reconnect);
         snapshot.participants.clear();
         snapshot.publications.clear();
         snapshot.remote_tracks.clear();
         snapshot.video_mapping.clear();
-        assert_eq!(Snapshot::from(&snapshot), before_reconnect);
+        assert_eq!(AgentState::from(&snapshot), before_reconnect);
     }
 
     #[test]
     fn every_portable_record_survives_uniffi_serialization() {
-        let publisher = TopicPublisher {
-            name: "chat".to_string(),
-            mode: DataDelivery::Reliable,
-        };
-        let subscriber = TopicSubscriber {
-            room: "room".into(),
-            participant_id: "remote".into(),
-            name: "chat".to_string(),
-            mode: DataDelivery::Reliable,
-        };
         let failure = Failure {
             class: FailureClass::Protocol,
             message: "invalid response".to_string(),
         };
-        let publisher_state = TopicPublisherState {
-            publisher: publisher.clone(),
-            connected: true,
-            publication_id: Some("data-track".to_string()),
-            next_sequence: 9,
-            accepted_history: 3,
-            queued_messages: 1,
-            send_pending: true,
-        };
-        let subscriber_state = TopicSubscriberState {
-            subscriber: subscriber.clone(),
-            connected: true,
-            publishers: 1,
-            buffered_messages: 2,
-        };
-        let topics = TopicState {
-            publishers: vec![publisher_state.clone()],
-            subscribers: vec![subscriber_state.clone()],
-            accepted_sends: 8,
-            dropped_sends: 1,
-            delivered_messages: 7,
-            channel_failures: 1,
-        };
-
         assert_ffi_round_trip(RetryPolicy::default());
         assert_ffi_round_trip(config());
         assert_ffi_round_trip(PublicationIntent {
@@ -1450,16 +580,6 @@ mod tests {
             track_id: "camera".to_string(),
             active: true,
         });
-        assert_ffi_round_trip(VideoDemand {
-            decode_target: Some(0),
-            slot: 1,
-            publication_id: "participant/video".into(),
-            selector: None,
-            height: 720,
-            min_height: 180,
-            min_fps: 15,
-            priority: 2,
-        });
         let observation = VideoObservation {
             visible: true,
             height: 720,
@@ -1467,116 +587,21 @@ mod tests {
             min_fps: 15,
             priority: 2,
         };
-        assert_ffi_round_trip(observation.clone());
-        let model = crate::VideoObservation::from(observation.clone());
-        assert_eq!(
-            model,
-            crate::VideoObservation {
-                visible: true,
-                height: 720,
-                min_height: 180,
-                min_fps: 15,
-                priority: 2,
-            }
-        );
-        assert_eq!(VideoObservation::from(model), observation);
-        assert_eq!(
-            crate::VideoObservation::from(VideoObservation::default()),
-            crate::VideoObservation::default()
-        );
+        assert_ffi_round_trip(observation);
         let selector = TrackSelector {
             room: "room".into(),
             participant_id: "web-sender".to_string(),
             track_id: "camera".to_string(),
         };
-        assert_ffi_round_trip(selector.clone());
-        assert_ffi_round_trip(AudioDemand {
-            pinned: vec!["participant/audio".to_string()],
-            selected: vec![selector],
-        });
-        assert_ffi_round_trip(publisher.clone());
-        assert_ffi_round_trip(subscriber.clone());
-        assert_ffi_round_trip(DesiredState {
-            connected: true,
-            publications: vec![PublicationIntent {
-                slot: "v0".to_string(),
-                kind: MediaKind::Video,
-                track_id: "camera".to_string(),
-                active: true,
-            }],
-            video: vec![],
-            audio: AudioDemand::default(),
-            rtp_sources: vec![model::RtpSource {
-                publication_id: "participant/video".into(),
-                room: "stage".into(),
-                mime_type: "video/h264".into(),
-                clock_rate: 90_000,
-                channels: None,
-                parameters: vec![model::RtpSourceParameter {
-                    name: "packetization-mode".into(),
-                    value: "1".into(),
-                }],
-            }],
-            topic_publishers: vec![publisher],
-            topic_subscribers: vec![subscriber],
-        });
-        assert_ffi_round_trip(failure.clone());
-        assert_ffi_round_trip(publisher_state);
-        assert_ffi_round_trip(subscriber_state);
-        assert_ffi_round_trip(topics.clone());
-        assert_ffi_round_trip(Snapshot {
-            version: 12,
-            desired_revision: 7,
-            join_revision: u64::MAX - 3,
-            credential_revision: u64::MAX - 2,
-            accepted_credential_revision: Some(u64::MAX - 4),
-            credential_outcome: Some(CredentialOutcome {
-                revision: u64::MAX - 3,
-                status: CredentialStatus::Rejected,
-                error: Some(failure.clone()),
-            }),
-            desired_room: Some("会议/next".into()),
-            connection: ConnectionState::RetryWaiting {
-                attempt: 2,
-                after_ms: 500,
-            },
-            generation: Some(3),
-            participant_id: Some("user".to_string()),
-            room_id: Some("room".to_string()),
-            authorization_expires_at: Some(1_720_000_000),
-            topics,
-            failure: Some(failure),
-        });
-        assert_ffi_round_trip(MediaFrame {
-            timestamp: 90_000,
-            clock_rate: 90_000,
-            data: vec![1, 2, 3],
-            absolute_capture_time_unix_us: Some(123),
-            contiguous: true,
-            keyframe: true,
-            audio_level_dbov: Some(42),
-            voice_activity: Some(true),
-            target_bitrate_bps: Some(1_000_000),
-            width: Some(1280),
-            height: Some(720),
-            frames_per_second: Some(30),
-            dependency_descriptor: Some(vec![4, 5]),
-            temporal_layers: Some(3),
-        });
-        assert_ffi_round_trip(TransportStatistics {
-            bytes_sent: 10,
-            bytes_received: 20,
-            round_trip_time_ms: Some(12.5),
-            receive_loss: Some(0.02),
-            keyframe_requests: 2,
-            received_packets: 3,
-            sent_packets: 4,
-            unroutable_media_dropped: 1,
-        });
-        assert_ffi_round_trip(AgentError {
-            code: AgentOperationErrorCode::Runtime,
-            message: "runtime unavailable".to_string(),
-        });
+        assert_ffi_round_trip(selector);
+        assert_ffi_round_trip(failure);
+        for status in [
+            CredentialStatus::Accepted,
+            CredentialStatus::Rejected,
+            CredentialStatus::Uncertain,
+        ] {
+            assert_ffi_round_trip(status);
+        }
     }
 
     #[test]
@@ -1602,24 +627,6 @@ mod tests {
             assert_ffi_round_trip(value);
         }
         for value in [
-            ConnectionState::Disconnected,
-            ConnectionState::CreatingOffer,
-            ConnectionState::Joining,
-            ConnectionState::ApplyingAnswer,
-            ConnectionState::WaitingForTransport,
-            ConnectionState::WaitingForSignaling,
-            ConnectionState::Connected,
-            ConnectionState::Reconnecting,
-            ConnectionState::RetryWaiting {
-                attempt: 2,
-                after_ms: 500,
-            },
-            ConnectionState::Closing,
-            ConnectionState::TerminalFailure,
-        ] {
-            assert_ffi_round_trip(value);
-        }
-        for value in [
             FailureClass::InvalidConfiguration,
             FailureClass::Authorization,
             FailureClass::ParticipantSuperseded,
@@ -1627,8 +634,6 @@ mod tests {
             FailureClass::Transient,
             FailureClass::ResourceExpired,
             FailureClass::RetryExhausted,
-            FailureClass::Browser,
-            FailureClass::Native,
             FailureClass::Unsupported,
             FailureClass::Initialization,
         ] {
@@ -1742,10 +747,6 @@ mod tests {
                 ErrorInfo::from(&model::AgentError::OperationFailed(info.clone())),
                 info,
             );
-            assert_ffi_round_trip(Notification::DataSendFinished {
-                send: 1,
-                error: Some(info.clone()),
-            });
             assert_ffi_round_trip(info);
             assert_ffi_round_trip(failure);
         }
@@ -1774,15 +775,6 @@ mod tests {
         });
         assert_eq!(expired.code, ErrorCode::ConnectionFailed);
         assert_eq!(expired.message, "Resource is no longer available");
-        for value in [
-            AgentOperationErrorCode::InvalidConfiguration,
-            AgentOperationErrorCode::InvalidDesiredState,
-            AgentOperationErrorCode::InvalidTopic,
-            AgentOperationErrorCode::Closed,
-            AgentOperationErrorCode::Runtime,
-        ] {
-            assert_ffi_round_trip(value);
-        }
         for mode in [
             DataDelivery::Latest,
             DataDelivery::Unreliable,
@@ -1796,31 +788,6 @@ mod tests {
                 sequence: u64::MAX.saturating_sub(1),
                 data: vec![0, 255],
             });
-        }
-        for value in [
-            Notification::ConnectionChanged {
-                from: ConnectionState::Joining,
-                to: ConnectionState::Connected,
-            },
-            Notification::SnapshotChanged,
-            Notification::DataReady {
-                owners: vec![1, u64::MAX],
-            },
-            Notification::DataSendFinished {
-                send: u64::MAX,
-                error: None,
-            },
-            Notification::Failure {
-                failure: Failure {
-                    class: FailureClass::Protocol,
-                    message: "invalid response".to_string(),
-                },
-            },
-            Notification::ServerError {
-                message: "unavailable".to_string(),
-            },
-        ] {
-            assert_ffi_round_trip(value);
         }
     }
 

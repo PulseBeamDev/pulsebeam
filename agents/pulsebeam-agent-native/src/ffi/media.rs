@@ -207,7 +207,7 @@ impl RemoteVideoTrack {
             visible: true,
             ..Default::default()
         });
-        let runtime = self.runtime.subscribe(configuration.into())?;
+        let runtime = self.runtime.subscribe(configuration)?;
         let observer = runtime.video_observer()?;
         Ok(Arc::new(VideoSubscription { runtime, observer }))
     }
@@ -292,7 +292,7 @@ impl VideoSubscription {
         configuration: core_ffi::VideoObservation,
     ) -> Result<(), NativeError> {
         self.runtime
-            .configure_video(configuration.into())
+            .configure_video(configuration)
             .await
             .map_err(Into::into)
     }

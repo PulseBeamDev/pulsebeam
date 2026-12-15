@@ -26,10 +26,11 @@ use crate::engine::{
     ActorHandle, ActorWorker, Host, PublicCommand, Turn, TurnErrorSource, prepare_actor,
 };
 use crate::local_operation::LocalOperationGate;
-use crate::logger::{BrowserLogger, LogLevel};
+use crate::logger::BrowserLogger;
 #[cfg(feature = "uniffi")]
 use crate::receiver_preference::{JitterBufferTarget, ReceiverPreferences};
 use crate::sender_config::{SenderConfig, media_kind_name, normalize_sender_config};
+use agent_core::LogLevel;
 
 pub(crate) mod catalog;
 pub(crate) mod media_observation;
@@ -423,7 +424,7 @@ impl BrowserRuntime {
             endpoint,
             token,
             retry: RetryPolicy::default(),
-            log_level: log_level.into(),
+            log_level,
         };
         let inner = Rc::new(RuntimeInner {
             actor: RefCell::new(None),
@@ -744,7 +745,7 @@ impl BrowserRuntime {
         use agent_core::ffi::{ErrorCode, ErrorInfo};
         self.inner
             .intent_actor()?
-            .send_public(PublicCommand::SetLogLevel(level.into()))
+            .send_public(PublicCommand::SetLogLevel(level))
             .map_err(|_| {
                 ErrorInfo::new(ErrorCode::CapacityExceeded, "Log update mailbox is full")
             })?;

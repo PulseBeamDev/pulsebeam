@@ -1018,7 +1018,7 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
             }
             let owner_control = &controls[&0];
             let encoder_control = &controls[&1];
-            let generation = viewing.generation.context("viewer generation")?;
+            let generation = viewing.generation.context("viewer generation")?.get();
             let select = async {
                 let (first, second) = tokio::try_join!(
                     async { wait_publication_admitted(primary.updates()?.as_ref()).await },
@@ -1038,7 +1038,8 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
                     direct_frames,
                     independent_viewing
                         .generation
-                        .context("direct viewer generation")?,
+                        .context("direct viewer generation")?
+                        .get(),
                     second_id.to_string(),
                 );
                 tokio::try_join!(
@@ -1955,7 +1956,7 @@ async fn prove_payload(
             feed.state()
         )
     })??;
-    anyhow::ensure!(viewer.snapshot().room_id.is_some() == local);
+    anyhow::ensure!(viewer.state().room.is_some() == local);
     let support = viewer.support_report();
     let (origin, _) = agent_for(
         publisher_ip,
@@ -2347,24 +2348,8 @@ async fn prove_payload(
         support
     };
     anyhow::ensure!(support.connection_id.is_some());
-    let before = viewer.snapshot().accepted_credential_revision;
-    let snapshots = viewer.snapshots();
     let renewed = token(VIEWER, &["subscribe"], 7200_u64)?;
-    viewer.renew(renewed.token)?;
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let SnapshotUpdate::Snapshot { snapshot } = snapshots.next().await else {
-                anyhow::bail!("subscriber closed during renewal");
-            };
-            if snapshot.accepted_credential_revision > before {
-                return anyhow::Ok(());
-            }
-        }
-    })
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!("provisioned subscriber did not acknowledge credential renewal")
-    })??;
+    renew(&viewer, renewed.token).await?;
     anyhow::ensure!(viewer.support_report() == support);
     if exercise_media_repair {
         let (listener, _) = agent_for(

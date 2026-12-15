@@ -50,8 +50,8 @@ impl Agent {
             evaluated_revision,
             accepted_revision,
             rejected_revision,
-            selector: selector.into(),
-            configuration: configuration.clone().into(),
+            selector: selector.clone(),
+            configuration: configuration.clone(),
             local_enabled: configuration.visible,
             closed: false,
             source_status,
@@ -104,7 +104,7 @@ impl Agent {
             evaluated_revision,
             accepted_revision,
             rejected_revision,
-            selector: selector.into(),
+            selector: selector.clone(),
             local_enabled: true,
             closed: false,
             source_status,
@@ -162,7 +162,7 @@ impl Agent {
             accepted_revision,
             rejected_revision,
             delivery: requested_delivery.or_else(|| data_delivery(self, &selector)),
-            selector: Some(selector.into()),
+            selector: Some(selector),
             local_enabled: true,
             closed: false,
             source_status,
@@ -773,27 +773,5 @@ fn receive_failure(failure: &crate::TrackResourceError) -> Option<ErrorInfo> {
             "Data receive buffer capacity was exceeded",
         )),
         _ => None,
-    }
-}
-
-impl From<&crate::TrackSelector> for crate::ffi::TrackSelector {
-    fn from(value: &crate::TrackSelector) -> Self {
-        Self {
-            room: value.room.clone(),
-            participant_id: value.participant_id.clone(),
-            track_id: value.track_id.clone(),
-        }
-    }
-}
-
-impl From<&crate::VideoObservation> for crate::ffi::VideoObservation {
-    fn from(value: &crate::VideoObservation) -> Self {
-        Self {
-            visible: value.visible,
-            height: value.height,
-            min_height: value.min_height,
-            min_fps: value.min_fps,
-            priority: value.priority,
-        }
     }
 }

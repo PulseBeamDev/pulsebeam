@@ -2,8 +2,6 @@
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use agent_core::{ffi as core_ffi, observer::AgentStateObserver};
-#[cfg(any(test, feature = "sim"))]
-use tokio::sync::Mutex;
 
 mod media;
 pub use media::*;
@@ -13,9 +11,6 @@ pub use collection::*;
 pub use frames::*;
 mod resource_state;
 pub use resource_state::*;
-
-#[cfg(any(test, feature = "sim"))]
-use crate::{AgentEvent as RuntimeEvent, SourceIdentity};
 
 use crate::{
     Agent as RuntimeAgent, Config, EncodingLimits, EncodingState, Error as RuntimeError, Host,
@@ -50,48 +45,6 @@ impl NativeError {
             info: core_ffi::ErrorInfo::new(code, message),
         }
     }
-}
-
-#[cfg(any(test, feature = "sim"))]
-#[derive(Clone, Debug, PartialEq)]
-pub enum NativeEvent {
-    Core {
-        notification: core_ffi::Notification,
-    },
-    ProducerFeedback {
-        slot: String,
-        source: SourceIdentity,
-        feedback: ProducerFeedback,
-    },
-    ChannelMessagesDropped {
-        generation: u64,
-        channel: u64,
-        messages: u64,
-        bytes: u64,
-    },
-    RuntimeFailed {
-        message: String,
-    },
-}
-
-#[cfg(any(test, feature = "sim"))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "Simulation diagnostic outcomes carry snapshots by value"
-)]
-pub enum SnapshotUpdate {
-    Snapshot { snapshot: core_ffi::Snapshot },
-    Lagged { skipped: u64 },
-    Closed,
-}
-
-#[cfg(any(test, feature = "sim"))]
-#[derive(Clone, Debug, PartialEq)]
-pub enum EventUpdate {
-    Event { event: NativeEvent },
-    Lagged { skipped: u64 },
-    Closed,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
@@ -270,29 +223,21 @@ impl Agent {
     }
 }
 
-#[cfg(any(test, feature = "sim"))]
+#[cfg(feature = "sim")]
 impl Agent {
-    pub fn snapshot(&self) -> core_ffi::Snapshot {
-        (&self
-            .runtime()
-            .map_or_else(|_| agent_core::Snapshot::default(), RuntimeAgent::snapshot))
-            .into()
+    pub fn snapshot(&self) -> Result<agent_core::Snapshot, NativeError> {
+        Ok(self.runtime()?.snapshot())
     }
-    pub fn snapshots(&self) -> Arc<SnapshotStream> {
-        let (initial, updates) = self
-            .runtime()
-            .map(RuntimeAgent::snapshot_events)
-            .ok()
-            .unzip();
-        Arc::new(SnapshotStream {
-            initial: Mutex::new(initial),
-            updates,
-        })
-    }
-    pub fn events(&self) -> Arc<EventStream> {
-        Arc::new(EventStream {
-            updates: self.runtime().ok().map(RuntimeAgent::events),
-        })
+    pub fn snapshot_events(
+        &self,
+    ) -> Result<
+        (
+            agent_core::Snapshot,
+            ObservationStream<agent_core::Snapshot>,
+        ),
+        NativeError,
+    > {
+        Ok(self.runtime()?.snapshot_events())
     }
 }
 
@@ -592,105 +537,6 @@ impl RemoteMediaReceiver {
     }
 }
 
-#[cfg(any(test, feature = "sim"))]
-pub struct SnapshotStream {
-    initial: Mutex<Option<agent_core::Snapshot>>,
-    updates: Option<ObservationStream<agent_core::Snapshot>>,
-}
-#[cfg(any(test, feature = "sim"))]
-impl SnapshotStream {
-    pub fn is_closed(&self) -> bool {
-        self.updates
-            .as_ref()
-            .is_none_or(ObservationStream::is_closed)
-    }
-    pub async fn close(&self) {
-        if let Some(updates) = &self.updates {
-            updates.close().await;
-        }
-        self.initial.lock().await.take();
-    }
-    pub async fn next(&self) -> SnapshotUpdate {
-        let initial = self.initial.lock().await.take();
-        let Some(updates) = &self.updates else {
-            return SnapshotUpdate::Closed;
-        };
-        if updates.is_closed() {
-            return SnapshotUpdate::Closed;
-        }
-        if let Some(snapshot) = initial {
-            return SnapshotUpdate::Snapshot {
-                snapshot: (&snapshot).into(),
-            };
-        }
-        match updates.next().await {
-            StreamUpdate::Value(snapshot) => SnapshotUpdate::Snapshot {
-                snapshot: (&snapshot).into(),
-            },
-            StreamUpdate::Lagged { skipped } => SnapshotUpdate::Lagged { skipped },
-            StreamUpdate::Closed => SnapshotUpdate::Closed,
-        }
-    }
-}
-
-#[cfg(any(test, feature = "sim"))]
-pub struct EventStream {
-    updates: Option<ObservationStream<RuntimeEvent>>,
-}
-#[cfg(any(test, feature = "sim"))]
-impl EventStream {
-    pub fn is_closed(&self) -> bool {
-        self.updates
-            .as_ref()
-            .is_none_or(ObservationStream::is_closed)
-    }
-    pub async fn close(&self) {
-        if let Some(updates) = &self.updates {
-            updates.close().await;
-        }
-    }
-    pub async fn next(&self) -> EventUpdate {
-        let Some(updates) = &self.updates else {
-            return EventUpdate::Closed;
-        };
-        match updates.next().await {
-            StreamUpdate::Value(event) => EventUpdate::Event {
-                event: match event {
-                    RuntimeEvent::Core(notification) => NativeEvent::Core {
-                        notification: notification.into(),
-                    },
-                    RuntimeEvent::ProducerFeedback {
-                        slot,
-                        source,
-                        feedback,
-                    } => NativeEvent::ProducerFeedback {
-                        slot: match slot {
-                            agent_core::MediaSlot::LocalVideo(slot) => slot,
-                            slot => format!("{slot:?}"),
-                        },
-                        source,
-                        feedback,
-                    },
-                    RuntimeEvent::ChannelMessagesDropped {
-                        generation,
-                        channel,
-                        messages,
-                        bytes,
-                    } => NativeEvent::ChannelMessagesDropped {
-                        generation,
-                        channel,
-                        messages,
-                        bytes,
-                    },
-                    RuntimeEvent::RuntimeFailed(message) => NativeEvent::RuntimeFailed { message },
-                },
-            },
-            StreamUpdate::Lagged { skipped } => EventUpdate::Lagged { skipped },
-            StreamUpdate::Closed => EventUpdate::Closed,
-        }
-    }
-}
-
 #[derive(uniffi::Object)]
 pub struct FeedbackStream {
     updates: ObservationStream<ProducerFeedback>,
@@ -801,32 +647,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn foreign_control_uses_actor_order_and_failed_desired_does_not_consume_a_revision() {
-        // No connect intent: this is a boundary/policy test, not native media proof.
+    async fn invalid_join_does_not_consume_a_revision_and_close_finishes_updates() {
         let agent = Agent::new(config().session).unwrap();
-        let runtime = agent.runtime().unwrap();
-        let mut desired = core_ffi::DesiredState::from(agent_core::DesiredState::default());
-        desired.publications.push(core_ffi::PublicationIntent {
-            slot: "publication".into(),
-            kind: core_ffi::MediaKind::Video,
-            active: true,
-            track_id: String::new(),
-        });
-        assert!(runtime.replace_foreign_desired(desired).await.is_err());
-        assert_eq!(agent.snapshot().desired_revision, 0);
-        let disconnected = || core_ffi::DesiredState::from(agent_core::DesiredState::default());
-        runtime
-            .replace_foreign_desired(disconnected())
-            .await
-            .unwrap();
-        assert_eq!(agent.snapshot().desired_revision, 1);
-        runtime
-            .replace_foreign_desired(disconnected())
-            .await
-            .unwrap();
-        assert_eq!(agent.snapshot().desired_revision, 2);
-        let events = agent.events();
-        let snapshots = agent.snapshots();
+        let updates = agent.updates().unwrap();
+        let initial = updates.next().await.unwrap().unwrap();
+        assert!(
+            matches!(agent.join(String::new()), Err(NativeError::Operation { info }) if info.code == ErrorCode::InvalidArgument)
+        );
+        assert_eq!(agent.state(), initial);
+        agent.join("room".into()).unwrap();
+        let joined = updates.next().await.unwrap().unwrap();
+        assert_eq!(
+            joined.desired_join_revision,
+            initial.desired_join_revision + 1
+        );
+        assert_eq!(joined.desired_room.as_deref(), Some("room"));
+        agent.leave().unwrap();
+        let left = agent.state();
+        assert_eq!(left.desired_join_revision, joined.desired_join_revision + 1);
+        assert!(left.desired_room.is_none());
         agent.close().await.unwrap();
         agent.close().await.unwrap();
         assert!(agent.is_closed());
@@ -834,14 +673,11 @@ mod tests {
             agent.join("room".into()),
             Err(NativeError::Operation { info }) if info.code == core_ffi::ErrorCode::Closed
         ));
-        assert!(
-            runtime
-                .replace_foreign_desired(disconnected())
-                .await
-                .is_err()
+        assert_eq!(
+            updates.next().await.unwrap().unwrap().status,
+            AgentStatus::Closed
         );
-        assert!(matches!(events.next().await, EventUpdate::Closed));
-        assert!(matches!(snapshots.next().await, SnapshotUpdate::Closed));
+        assert!(updates.next().await.unwrap().is_none());
         assert!(matches!(
             agent.audio("microphone".into()).unwrap().publish(None),
             Err(NativeError::Operation { info }) if info.code == ErrorCode::Closed

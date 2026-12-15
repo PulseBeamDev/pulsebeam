@@ -43,7 +43,7 @@ impl VideoSubscriptionOptions {
             min_fps: self.min_fps.unwrap_or_default(),
             priority: self.priority.unwrap_or_default(),
         };
-        Ok((observation.into(), target))
+        Ok((observation, target))
     }
 }
 
@@ -143,7 +143,7 @@ macro_rules! subscription {
         #[uniffi::export]
         impl $track {
             pub fn selector(&self) -> ffi::TrackSelector {
-                self.selector.clone().into()
+                self.selector.clone()
             }
 
             #[uniffi::method(default(options = None))]

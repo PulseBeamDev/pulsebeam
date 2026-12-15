@@ -283,8 +283,8 @@ async fn observe_recovery(
     receive_fresh(&new_source, &routed_feed, &fresh).await?;
     anyhow::ensure!(warm(&direct_source, &direct_feed, b"direct-after").await? == direct_id);
     anyhow::ensure!(
-        viewer.snapshot().generation == viewer_generation
-            && direct_viewer.snapshot().generation == direct_generation
+        viewer.snapshot()?.generation == viewer_generation
+            && direct_viewer.snapshot()?.generation == direct_generation
     );
     println!("[simulation-premise] regional-path live-routed-clock-loss-recovery");
     println!("[simulation-premise] regional-path stale-old-boot-reply-retired");
