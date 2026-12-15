@@ -889,7 +889,7 @@ impl Connection {
             }
 
             if self.transport.has_pending_ingress() {
-                self.transport.receive_pending(self.transport.clock());
+                self.transport.receive_pending();
                 continue;
             }
 

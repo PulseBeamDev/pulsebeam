@@ -448,7 +448,7 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
                 .packet(route, b"overflow", ReceiveTime::now())
                 .is_err()
         );
-        transport.receive_pending(pulsebeam_runtime::time::Instant::now());
+        transport.receive_pending();
         let queued = sender
             .packet(route, b"deferred", ReceiveTime::now())
             .unwrap();

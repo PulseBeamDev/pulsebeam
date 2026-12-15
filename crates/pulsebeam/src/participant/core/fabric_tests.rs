@@ -232,7 +232,7 @@ impl Pair {
             );
         });
         for _ in 0..64 {
-            let ingress = connection.transport.receive_pending(now);
+            let ingress = connection.transport.receive_pending();
             for _ in 0..64 {
                 let output = if let Some(observer) = observer.as_deref_mut() {
                     connection.transport.poll_output(Some(observer))
@@ -2332,7 +2332,7 @@ impl NativePublisherUdp {
         })
         .await;
         for _ in 0..64 {
-            let ingress = publisher.transport.receive_pending(now);
+            let ingress = publisher.transport.receive_pending();
             for _ in 0..64 {
                 let output = if let Some(observer) = observer.as_deref_mut() {
                     publisher.transport.poll_output(Some(observer))
@@ -2601,7 +2601,7 @@ impl NativeParticipantUdp {
                 ShardId::new(0),
             );
         });
-        let _ = receiver.transport.receive_pending(self.now);
+        let _ = receiver.transport.receive_pending();
         for _ in 0..64 {
             match receiver.poll_transport(self.now, &mut sink) {
                 TransportPollOutput::Event(e) => receiver.handle_event(self.now, *e, &mut sink),

@@ -923,11 +923,11 @@ impl RtcDriver {
 
     pub(super) fn service_ingress_before_drain(&mut self) {
         if self.needs_drain() && self.has_pending_ingress() && self.rtc.can_advance_ingress() {
-            self.receive_pending(self.rtc_clock);
+            self.receive_pending();
         }
     }
 
-    pub(crate) fn receive_pending(&mut self, at: Instant) -> IngressResult {
+    pub(crate) fn receive_pending(&mut self) -> IngressResult {
         let (protocol, local, remote, received_at, tcp_flow, source_shard, input) =
             match self.pending_ingress.front_mut() {
                 Some(EndpointInput::Udp((batch, source_shard))) => {
@@ -1009,7 +1009,12 @@ impl RtcDriver {
             source_shard,
             tcp_flow,
         });
-        if let Err(error) = self.rtc.receive(at.into(), arrival.into(), input) {
+        // Another worker can enqueue after our turn sampled its clock.
+        self.advance_clock(arrival);
+        if let Err(error) = self
+            .rtc
+            .receive(self.rtc_clock.into(), arrival.into(), input)
+        {
             metrics::counter!("participant_ingress_rtc_rejected").increment(1);
             tracing::debug!(?error, %remote, "RTC rejected ingress");
         }
@@ -1054,7 +1059,12 @@ mod tests {
             let (flow, mut original_output) = crate::ice_tcp::fixture(address, local, remote, 4);
             let original = flow.route;
             assert!(transport.bind_tcp_flow(flow));
-            assert!(port.offer(EndpointInput::Tcp(TcpPacket::fixture(original, &binding))));
+            // A pinned reader can post after the endpoint sampled this turn.
+            let turn = transport.clock();
+            let mut first = TcpPacket::fixture(original, &binding);
+            let arrival = turn.checked_add(Duration::from_millis(1)).unwrap();
+            first.received_at.monotonic = arrival;
+            assert!(port.offer(EndpointInput::Tcp(first)));
             transport.enqueue_ingress(
                 RecvPacketBatch {
                     src: remote,
@@ -1065,7 +1075,10 @@ mod tests {
                     transport: pulsebeam_runtime::net::Transport::Udp(
                         pulsebeam_runtime::net::UdpMode::Scalar,
                     ),
-                    received_at: pulsebeam_runtime::net::ReceiveTime::now(),
+                    received_at: pulsebeam_runtime::net::ReceiveTime {
+                        monotonic: turn,
+                        ..pulsebeam_runtime::net::ReceiveTime::now()
+                    },
                     ecn: None,
                     offset: 0,
                 },
@@ -1073,10 +1086,8 @@ mod tests {
             );
             assert!(port.offer(EndpointInput::Tcp(TcpPacket::fixture(original, &binding))));
             let receive_and_drain = |transport: &mut RtcDriver, expected: NetworkProtocol| {
-                let now = Instant::now();
-                transport.advance_clock(now);
                 assert!(matches!(
-                    transport.receive_pending(now),
+                    transport.receive_pending(),
                     IngressResult::Received
                 ));
                 assert_eq!(
@@ -1103,24 +1114,20 @@ mod tests {
             };
             receive_and_drain(&mut transport, NetworkProtocol::IceTcp);
             assert!(original_output.try_recv().is_ok());
+            assert_eq!(transport.clock(), arrival);
             receive_and_drain(&mut transport, NetworkProtocol::Udp);
+            assert_eq!(transport.clock(), arrival);
             transport.retire_tcp_flow(original);
             let (replacement, mut replacement_output) =
                 crate::ice_tcp::fixture(address, local, remote, 4);
             let replacement_route = replacement.route;
             assert!(transport.bind_tcp_flow(replacement));
-            assert!(matches!(
-                transport.receive_pending(Instant::now()),
-                IngressResult::Empty
-            ));
+            assert!(matches!(transport.receive_pending(), IngressResult::Empty));
             assert!(replacement_output.try_recv().is_err());
             // Late close and frame events cannot retire or feed a successor.
             transport.retire_tcp_flow(original);
             assert!(port.offer(EndpointInput::Tcp(TcpPacket::fixture(original, &binding))));
-            assert!(matches!(
-                transport.receive_pending(Instant::now()),
-                IngressResult::Empty
-            ));
+            assert!(matches!(transport.receive_pending(), IngressResult::Empty));
             assert_eq!(
                 transport.tcp_flows.get(&(local, remote)).unwrap().route,
                 replacement_route
