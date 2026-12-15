@@ -456,7 +456,7 @@ impl Input {
             && start < position
         {
             let expires = match packet.parent() {
-                Some(parent) if parent.window.contains(start) => packet.live_deadline(),
+                Some(parent) if parent.window.contains(start) => packet.repair_deadline(),
                 None if origin.initial_sequence.is_some() => packet.live_deadline(),
                 _ => None,
             };

@@ -876,6 +876,11 @@ impl Packet {
             .then(|| expires.min(parent.expires))
     }
 
+    // A missing primary can outlive the queue residence of the packet exposing it.
+    pub(crate) fn repair_deadline(&self) -> Option<Instant> {
+        self.deadline(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)
+    }
+
     pub(crate) fn live_deadline(&self) -> Option<Instant> {
         self.deadline(MAX_AGE)
     }
@@ -1720,7 +1725,7 @@ impl Driver {
             if let Some((_, held)) = next
                 && let Some(parent) = held.ingress.packet.parent()
                 && parent.window.contains(packet.position)
-                && let Some(expires) = held.ingress.packet.live_deadline()
+                && let Some(expires) = held.ingress.packet.repair_deadline()
                 && now < expires
                 && publication
                     .history
