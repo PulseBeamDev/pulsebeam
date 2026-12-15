@@ -51,7 +51,6 @@ struct TrackRuntime {
 pub(crate) struct InstalledTrackPlan {
     pub remote: Vec<crate::shard_update::CompiledRoute>,
     pub wan_transit: bool,
-    pub direct_demand: bool,
 }
 
 struct LocalSubscription {
@@ -127,10 +126,6 @@ impl ShardRuntime {
             .flat_map(|track| &track.subscriptions)
             .filter(move |entry| entry.destination == destination && entry.subscriber.is_live())
             .map(|entry| &entry.subscriber)
-    }
-
-    pub(crate) fn source_origin(&self, handle: TrackHandle) -> Option<ParticipantHandle> {
-        self.tracks.get(handle).and_then(|runtime| runtime.origin)
     }
 
     pub(crate) fn retire_track(&mut self, publication_id: crate::entity::PublicationKey) {

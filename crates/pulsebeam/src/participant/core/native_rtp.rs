@@ -499,10 +499,6 @@ impl Connection {
         );
     }
 
-    pub(crate) fn native_rtp_demand(&mut self, track: PublicationKey, demanded: bool) {
-        self.reconcile_rtp_demand(track, Some(demanded));
-    }
-
     pub(super) fn reconcile_rtp_demand(&mut self, track: PublicationKey, local: Option<bool>) {
         let Some(reference) = self.native_rtp.tracks.get(track.as_bytes()).copied() else {
             return;

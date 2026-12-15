@@ -25,6 +25,10 @@ pub enum ParticipantEffect {
     TrackUnsubscribed {
         publication_id: crate::entity::PublicationKey,
     },
+    LocalDemand {
+        publication_id: crate::entity::PublicationKey,
+        active: bool,
+    },
     TrackPublished {
         publication_id: crate::entity::PublicationKey,
     },
@@ -41,6 +45,7 @@ impl ParticipantEffect {
             Self::TrackCandidateRemoved { publication_id, .. }
             | Self::TrackSubscribed { publication_id }
             | Self::TrackUnsubscribed { publication_id }
+            | Self::LocalDemand { publication_id, .. }
             | Self::TrackPublished { publication_id }
             | Self::TrackUnpublished { publication_id } => Some(*publication_id),
         }

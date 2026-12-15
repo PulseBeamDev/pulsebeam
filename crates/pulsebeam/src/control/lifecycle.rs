@@ -290,7 +290,6 @@ struct RuntimePlan {
     publication_id: PublicationKey,
     remote: Vec<NodeRouteAddress>,
     wan_transit: bool,
-    direct_demand: bool,
 }
 
 #[derive(Clone)]
@@ -1323,9 +1322,23 @@ impl TrackLifecycle {
         self.reserve_candidate_destinations(identity, &desired, now);
 
         self.stage_participant_transitions(identity, &desired, registry, &mut stager);
+        let publication_id = identity.publication_id;
+        let had_viewers = self.fabric_subscribers.has_viewers(publication_id);
         self.stage_fabric_interests(identity, registry, Some(&desired), &mut stager);
         self.reconcile_remote_residency(identity, &desired, &mut stager);
         self.stage_active_views(identity, &desired, &mut stager);
+        if let Some(origin) = desired.origin.filter(|owner| owner.native_rtc) {
+            let active = self.fabric_subscribers.has_viewers(publication_id);
+            if active != had_viewers {
+                stager.participant(
+                    origin,
+                    ParticipantEffect::LocalDemand {
+                        publication_id,
+                        active,
+                    },
+                );
+            }
+        }
         self.release_unused_destinations(identity, &desired, now);
 
         self.candidates.insert(identity, desired.candidates);
@@ -1780,11 +1793,6 @@ impl TrackLifecycle {
                 publication_id: placement.placement.publication_id,
                 remote,
                 wan_transit: false,
-                direct_demand: self
-                    .direct_native_targets(identity, desired)
-                    .next()
-                    .is_some()
-                    || (origin.native_rtc && desired.direct_whep_locations().next().is_some()),
             },
         );
         self.set_resident(identity, origin.shard, true);
@@ -1882,7 +1890,6 @@ impl TrackLifecycle {
                     publication_id: destination.placement.publication_id,
                     remote: Vec::new(),
                     wan_transit: desired.transit == Some(shard),
-                    direct_demand: false,
                 },
             );
             self.set_resident(identity, shard, true);
@@ -1908,7 +1915,6 @@ impl TrackLifecycle {
         stager.update(runtime.shard, ShardUpdateOp::Placeholder);
         let mut plan = TrackPlan::new(runtime.remote);
         plan.wan_transit = runtime.wan_transit;
-        plan.direct_demand = runtime.direct_demand;
         stager.plan(runtime.shard, runtime.publication_id, Some(plan));
     }
 
@@ -2196,6 +2202,7 @@ mod tests {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum EffectKind {
+        LocalDemand,
         CandidateAdded,
         CandidateRemoved,
         Subscribed,
@@ -2206,6 +2213,7 @@ mod tests {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum OpKind {
+        LocalDemand,
         CandidateAdded,
         CandidateRemoved,
         Subscribed,
@@ -2288,6 +2296,7 @@ mod tests {
             | ParticipantEffect::NativeSourceRemoved { .. } => EffectKind::CandidateRemoved,
             ParticipantEffect::TrackSubscribed { .. } => EffectKind::Subscribed,
             ParticipantEffect::TrackUnsubscribed { .. } => EffectKind::Unsubscribed,
+            ParticipantEffect::LocalDemand { .. } => EffectKind::LocalDemand,
             ParticipantEffect::TrackPublished { .. } => EffectKind::Published,
             ParticipantEffect::TrackUnpublished { .. } => EffectKind::Unpublished,
         }
@@ -2320,8 +2329,24 @@ mod tests {
     }
 
     fn op_kinds(outcome: &TrackLifecycleOutcome) -> Vec<OpKind> {
+        operation_kinds(outcome.operations.iter())
+    }
+
+    fn operations_on(outcome: &TrackLifecycleOutcome, shard: usize) -> Vec<OpKind> {
+        let shard = ShardId::new(shard);
+        operation_kinds(outcome.operations.iter().filter(|op| match op {
+            TrackLifecycleOperation::Update { shard: held, .. }
+            | TrackLifecycleOperation::Plans { shard: held, .. }
+            | TrackLifecycleOperation::ParticipantEffect { shard: held, .. }
+            | TrackLifecycleOperation::Interests { shard: held, .. } => *held == shard,
+        }))
+    }
+
+    fn operation_kinds<'a>(
+        operations: impl Iterator<Item = &'a TrackLifecycleOperation>,
+    ) -> Vec<OpKind> {
         let mut kinds = Vec::new();
-        for operation in &outcome.operations {
+        for operation in operations {
             match operation {
                 TrackLifecycleOperation::ParticipantEffect { effect, .. } => {
                     kinds.push(match effect_kind(effect) {
@@ -2329,6 +2354,7 @@ mod tests {
                         EffectKind::CandidateRemoved => OpKind::CandidateRemoved,
                         EffectKind::Subscribed => OpKind::Subscribed,
                         EffectKind::Unsubscribed => OpKind::Unsubscribed,
+                        EffectKind::LocalDemand => OpKind::LocalDemand,
                         EffectKind::Published => OpKind::Published,
                         EffectKind::Unpublished => OpKind::Unpublished,
                     });
@@ -2351,50 +2377,6 @@ mod tests {
                     ShardUpdateOp::Placeholder => kinds.push(OpKind::Placeholder),
                     _ => {}
                 },
-            }
-        }
-        kinds
-    }
-
-    fn operations_on(outcome: &TrackLifecycleOutcome, shard: usize) -> Vec<OpKind> {
-        let shard = ShardId::new(shard);
-        let mut kinds = Vec::new();
-        for operation in &outcome.operations {
-            match operation {
-                TrackLifecycleOperation::ParticipantEffect {
-                    shard: held,
-                    effect,
-                    ..
-                } if *held == shard => {
-                    kinds.push(match effect_kind(effect) {
-                        EffectKind::CandidateAdded => OpKind::CandidateAdded,
-                        EffectKind::CandidateRemoved => OpKind::CandidateRemoved,
-                        EffectKind::Subscribed => OpKind::Subscribed,
-                        EffectKind::Unsubscribed => OpKind::Unsubscribed,
-                        EffectKind::Published => OpKind::Published,
-                        EffectKind::Unpublished => OpKind::Unpublished,
-                    });
-                }
-                TrackLifecycleOperation::Plans { shard: held, plans } if *held == shard => {
-                    for update in plans {
-                        kinds.push(if update.plan.is_some() {
-                            OpKind::PlanSet
-                        } else {
-                            OpKind::PlanClear
-                        });
-                    }
-                }
-                TrackLifecycleOperation::Update {
-                    shard: held, op, ..
-                } if *held == shard => match op {
-                    ShardUpdateOp::InstallRoute { .. } => kinds.push(OpKind::InstallForward),
-                    ShardUpdateOp::RetireRoute { .. } => kinds.push(OpKind::RetireRoute),
-                    ShardUpdateOp::InsertTrackRuntime { .. } => kinds.push(OpKind::InsertRuntime),
-                    ShardUpdateOp::RemoveTrackRuntime { .. } => kinds.push(OpKind::RemoveRuntime),
-                    ShardUpdateOp::Placeholder => kinds.push(OpKind::Placeholder),
-                    _ => {}
-                },
-                _ => {}
             }
         }
         kinds
@@ -3005,23 +2987,41 @@ mod tests {
         let identity = TrackAncestry::from_track(&source);
         let now = Instant::now();
         lifecycle.publish(source, &registry, now).unwrap();
-        assert_eq!(
-            lifecycle
-                .set_owned_subscription(
-                    receiver,
-                    super::super::topology::OwnedSubscription {
-                        subscriber: participant(2),
-                        source_room: room(1),
-                        reference: 1,
-                        track: publication,
-                        enabled: true,
-                    },
-                    &registry,
-                    now
-                )
-                .len(),
-            1
+        let subscribed = lifecycle.set_owned_subscription(
+            receiver,
+            super::super::topology::OwnedSubscription {
+                subscriber: participant(2),
+                source_room: room(1),
+                reference: 1,
+                track: publication,
+                enabled: true,
+            },
+            &registry,
+            now,
         );
+        assert_eq!(subscribed.len(), 1);
+        let demand = |outcome: &TrackLifecycleOutcome| {
+            outcome.operations.iter().find_map(|op| match op {
+                TrackLifecycleOperation::ParticipantEffect {
+                    connection,
+                    effect:
+                        ParticipantEffect::LocalDemand {
+                            publication_id,
+                            active,
+                        },
+                    ..
+                } => {
+                    assert_eq!(
+                        (*connection, *publication_id),
+                        (meta.connection_id, publication)
+                    );
+                    Some(*active)
+                }
+                _ => None,
+            })
+        };
+        let managed = sender_profile == SignalingProtocol::State;
+        assert_eq!(demand(&subscribed[0]), managed.then_some(true));
         assert!(
             !lifecycle
                 .placements
@@ -3096,9 +3096,17 @@ mod tests {
         assert!(grant.is_live());
         assert!(changes.operations.iter().any(|operation| matches!(operation,
             TrackLifecycleOperation::Plans { shard, plans } if *shard == ShardId::new(0)
-                && plans.iter().any(|update| update.plan.as_ref().is_some_and(|plan| plan.direct_demand == (native || sender_profile == SignalingProtocol::State) && plan.remote.is_empty()))
+                && plans.iter().any(|update| update.plan.as_ref().is_some_and(|plan| plan.remote.is_empty()))
         )));
-        lifecycle.unsubscribe_owned(room(1), Subscriber::Connection(receiver), 1, &registry, now);
+        assert_eq!(demand(&changes), None);
+        let unsubscribed = lifecycle.unsubscribe_owned(
+            room(1),
+            Subscriber::Connection(receiver),
+            1,
+            &registry,
+            now,
+        );
+        assert_eq!(demand(&unsubscribed[0]), managed.then_some(false));
         assert!(!grant.is_live());
         if native {
             lifecycle.set_owned_subscription(

@@ -488,6 +488,16 @@ impl Connection {
                     self.deactivate_track_binding(key, publication_id);
                 }
             }
+            ParticipantEffect::LocalDemand {
+                publication_id,
+                active,
+            } => {
+                if track_handle.is_some()
+                    && self.native_rtp.source_fanout(publication_id) == track_handle
+                {
+                    self.reconcile_rtp_demand(publication_id, Some(active));
+                }
+            }
             ParticipantEffect::TrackPublished { publication_id } => {
                 let Some(key) = track_handle else {
                     debug_assert!(false, "a track effect must resolve to a local handle");

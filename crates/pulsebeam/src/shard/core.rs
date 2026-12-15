@@ -320,14 +320,6 @@ impl ShardExecution {
         Some(installed)
     }
 
-    fn has_planned_subscribers(&self, track: crate::keys::TrackHandle) -> bool {
-        self.runtime.fabric_subscribers(track).next().is_some()
-            || self
-                .runtime
-                .fabric_plan(track)
-                .is_some_and(|plan| plan.direct_demand || !plan.remote.is_empty())
-    }
-
     pub(super) fn apply_lifecycle_op(&mut self, op: &crate::shard_update::ShardUpdateOp) {
         debug_assert!(op.is_owned_by(self.shard_id));
         match op {
@@ -487,8 +479,7 @@ impl ShardExecution {
         let Some(track_handle) = self.runtime.track_handle(operation.publication_id) else {
             return 0;
         };
-        let previous = self.has_planned_subscribers(track_handle);
-        let cost = match &operation.plan {
+        match &operation.plan {
             Some(plan) => {
                 debug_assert!(plan.is_valid());
                 if !plan.has_exact_compilation() {
@@ -500,15 +491,12 @@ impl ShardExecution {
                     Some(crate::shard::router::InstalledTrackPlan {
                         remote: plan.compiled_remote.clone(),
                         wan_transit: plan.wan_transit,
-                        direct_demand: plan.direct_demand,
                     }),
                 );
                 plan.compiled_remote.len()
             }
             None => usize::from(self.runtime.apply_fabric_plan(track_handle, None)),
-        };
-        self.update_fabric_demand(track_handle, operation.publication_id, previous);
-        cost
+        }
     }
 
     pub(super) fn apply_fabric_interests(
@@ -571,30 +559,12 @@ impl ShardExecution {
                 Some((handle, subscriber.clone()))
             })
             .collect();
-        let previous = self.has_planned_subscribers(track);
         self.runtime
             .change_fabric_interests(track, &revoke, &subscribe);
-        self.update_fabric_demand(track, change.publication, previous);
         for (destination, _) in subscribe {
             self.bind_import_receiver(track, destination);
         }
         change.revoke.len().saturating_add(change.subscribe.len())
-    }
-
-    fn update_fabric_demand(
-        &mut self,
-        track: crate::keys::TrackHandle,
-        publication: crate::entity::PublicationKey,
-        previous: bool,
-    ) {
-        let active = self.has_planned_subscribers(track);
-        if previous != active
-            && let Some(publisher) = self.runtime.source_origin(track)
-            && let Some(meta) = self.registry.resolve_mut(publisher)
-        {
-            meta.native_rtp_demand(publication, active);
-            self.registry.wake_rtc(publisher);
-        }
     }
 
     fn bind_import_receivers(&mut self, track: crate::keys::TrackHandle) {

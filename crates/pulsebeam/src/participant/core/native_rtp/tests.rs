@@ -404,7 +404,13 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         Some(id)
     );
 
-    participant.native_rtp_demand(id, true);
+    let demand = ParticipantEffect::LocalDemand {
+        publication_id: id,
+        active: true,
+    };
+    participant.apply(demand.clone(), Some(source_handles.insert(id)));
+    assert!(!participant.native_rtp.admits_ingress(0, id, source_fanout));
+    participant.apply(demand.clone(), Some(source_fanout));
     let live = participant.live(1, 1);
     assert_eq!(live.activity, Some(wire::MediaActivity::Active as i32));
     assert!(
@@ -455,7 +461,13 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         rejected.outcome,
         Some(wire::control_result::Outcome::Failure(_))
     ));
-    participant.native_rtp_demand(id, false);
+    participant.apply(
+        ParticipantEffect::LocalDemand {
+            publication_id: id,
+            active: false,
+        },
+        Some(source_fanout),
+    );
     assert_eq!(participant.result(1), Some(rejected));
     assert!(
         participant.native_rtp.publications[&resource(1)]
@@ -491,7 +503,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         .slot
         .unwrap();
     assert!(participant.upstream.track_mut(retired_slot).is_some());
-    participant.native_rtp_demand(id, true);
+    participant.apply(demand, Some(source_fanout));
     assert!(participant.native_rtp.publications[&resource(1)].retiring);
     let retired_binding = participant.native_rtp.publications[&resource(1)]
         .binding
@@ -562,9 +574,21 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         participant.upstream.track_for_fanout(fanout),
         Some(video_id)
     );
-    participant.native_rtp_demand(video_id, true);
+    participant.apply(
+        ParticipantEffect::LocalDemand {
+            publication_id: video_id,
+            active: true,
+        },
+        Some(fanout),
+    );
     let other_kind = PublicationKey::Audio(video_id.publication_id());
-    participant.native_rtp_demand(other_kind, false);
+    participant.apply(
+        ParticipantEffect::LocalDemand {
+            publication_id: other_kind,
+            active: false,
+        },
+        Some(fanout),
+    );
     assert!(participant.native_rtp.publications[&resource(7)].demanded);
     assert!(!participant.native_rtp.bind_source(other_kind, fanout));
     let video_slot = participant.native_rtp.publications[&resource(7)].slot;

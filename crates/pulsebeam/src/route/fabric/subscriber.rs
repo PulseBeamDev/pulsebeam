@@ -106,6 +106,10 @@ pub(crate) struct Change {
 }
 
 impl Interests {
+    pub(crate) fn has_viewers(&self, publication: PublicationKey) -> bool {
+        self.active.contains_key(&publication)
+    }
+
     pub(crate) fn get(&self, publication: PublicationKey, target: Target) -> Option<Subscriber> {
         self.active.get(&publication)?.get(&target).cloned()
     }

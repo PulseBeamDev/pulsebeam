@@ -28,7 +28,6 @@ impl CompiledRoute {
 pub(crate) struct TrackPlan {
     pub remote: Vec<NodeRouteAddress>,
     pub wan_transit: bool,
-    pub direct_demand: bool,
     pub compiled_remote: Vec<CompiledRoute>,
 }
 
@@ -37,7 +36,6 @@ impl TrackPlan {
         Self {
             remote,
             wan_transit: false,
-            direct_demand: false,
             compiled_remote: Vec::new(),
         }
     }
