@@ -30,6 +30,9 @@ impl EventPort {
         }
     }
 
+    pub(super) fn cancel_pending(&mut self) {
+        self.blocked = None;
+    }
     pub(super) fn poll_flush(
         &mut self,
         cx: &mut Context<'_>,

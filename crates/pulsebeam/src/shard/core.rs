@@ -194,9 +194,6 @@ impl ShardExecution {
             .extract_if(|_, retirement| retirement.poll(cx))
         {
             progressed = true;
-            let Closing::Draining(retirement) = retirement else {
-                pulsebeam_runtime::fatal!("endpoint retired before returning writes")
-            };
             retirement.finish();
         }
         progressed

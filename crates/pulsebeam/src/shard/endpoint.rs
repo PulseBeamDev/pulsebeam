@@ -14,10 +14,10 @@ use pulsebeam_runtime::{
 
 use super::{
     events::{EventPort, PipelineSinkRef},
-    participants::EndpointChange,
+    participants::{Drain, EndpointChange},
     worker::{ShardEvent, ShardEventMessage},
 };
-use crate::participant::{Connection, batcher::UdpWork, transport::Writes};
+use crate::participant::{Connection, batcher::UdpWork};
 
 const CHANGES: usize = 64;
 
@@ -89,18 +89,19 @@ impl Inbox {
 }
 
 pub(super) struct Port {
-    pub control: Control,
-    pub returned: oneshot::Receiver<Writes>,
+    pub(super) control: Control,
+    drained: oneshot::Receiver<()>,
 }
 impl Port {
-    pub(super) fn retire(self) -> oneshot::Receiver<Writes> {
+    pub(super) fn retire(self) -> oneshot::Receiver<()> {
         self.control.stop.close();
-        self.returned
+        self.drained
     }
 }
 
 struct Driver {
-    active: Option<(Box<Connection>, oneshot::Sender<Writes>)>,
+    active: Option<(Box<Connection>, oneshot::Sender<()>)>,
+    retiring: Option<Box<Drain>>,
     wakes: EndpointWake,
     changes: Receiver<EndpointChange>,
     stop: Receiver<()>,
@@ -121,11 +122,12 @@ impl Host {
             changes,
             stop,
         } = inbox;
-        let (result, returned) = oneshot::channel();
+        let (result, drained) = oneshot::channel();
         let origin = connection.connection_id;
         self.launcher
             .try_launch(Driver {
                 active: Some((connection, result)),
+                retiring: None,
                 wakes,
                 changes,
                 stop,
@@ -134,7 +136,7 @@ impl Host {
                 udp: self.udp.clone(),
             })
             .ok()?;
-        Some(Port { control, returned })
+        Some(Port { control, drained })
     }
 }
 
@@ -177,16 +179,30 @@ impl Service for Driver {
                 participant: owner.participant_id,
             };
             drop(owner);
-            let _ = result.send(writes);
-            if reason.is_none() {
-                return Poll::Ready(Ok(()));
-            }
+            let mut drain = writes.retire();
+            drain.fence(result);
+            self.retiring = Some(Box::new(drain));
             self.events.clear();
-            self.events.push_back(closed);
+            if reason.is_some() {
+                self.events.push_back(closed);
+            } else {
+                self.reports.cancel_pending();
+            }
+        }
+        if let Some(mut drain) = self.retiring.take() {
+            if drain.poll(cx, |_, _| {}) {
+                drain.finish();
+            } else {
+                self.retiring = Some(drain);
+            }
         }
         ready!(self.reports.poll_flush(cx, &mut self.events)).map_err(io::Error::other)?;
         let Some((owner, _)) = &mut self.active else {
-            return Poll::Ready(Ok(()));
+            return if self.retiring.is_some() {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            };
         };
         for _ in 0..CHANGES {
             let Ok(change) = self.changes.try_recv() else {

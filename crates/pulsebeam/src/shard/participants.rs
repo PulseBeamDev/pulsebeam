@@ -107,46 +107,52 @@ impl EndpointChange {
     }
 }
 
-type Drain = pulsebeam_runtime::rt::Retirement<
+pub(super) type Drain = pulsebeam_runtime::rt::Retirement<
     crate::participant::batcher::TcpFrame,
     crate::ice_tcp::TcpFlowId,
 >;
 
 pub(super) enum Closing {
-    Stopping {
-        returned: oneshot::Receiver<crate::participant::transport::Writes>,
+    Waiting {
+        drained: oneshot::Receiver<()>,
         waiters: Vec<oneshot::Sender<()>>,
     },
+    #[cfg(test)]
     Draining(Box<Drain>),
 }
 
 impl Closing {
     pub(super) fn fence(&mut self, ack: oneshot::Sender<()>) {
         match self {
-            Self::Stopping { waiters, .. } => waiters.push(ack),
+            Self::Waiting { waiters, .. } => waiters.push(ack),
+            #[cfg(test)]
             Self::Draining(drain) => drain.fence(ack),
         }
     }
 
     pub(super) fn poll(&mut self, cx: &mut std::task::Context<'_>) -> bool {
-        if let Self::Stopping { returned, waiters } = self {
-            let std::task::Poll::Ready(result) = std::pin::Pin::new(returned).poll(cx) else {
-                return false;
-            };
-            let mut drain = result
-                .unwrap_or_else(|_| {
+        match self {
+            Self::Waiting { drained, .. } => match std::pin::Pin::new(drained).poll(cx) {
+                std::task::Poll::Ready(Ok(())) => true,
+                std::task::Poll::Ready(Err(_)) => {
                     pulsebeam_runtime::fatal!("endpoint lost its outstanding writes")
-                })
-                .retire();
-            for ack in waiters.drain(..) {
-                drain.fence(ack);
-            }
-            *self = Self::Draining(Box::new(drain));
+                }
+                std::task::Poll::Pending => false,
+            },
+            #[cfg(test)]
+            Self::Draining(drain) => drain.poll(cx, |_, _| {}),
         }
-        let Self::Draining(drain) = self else {
-            return false;
-        };
-        drain.poll(cx, |_, _| {})
+    }
+    pub(super) fn finish(self) {
+        match self {
+            Self::Waiting { waiters, .. } => {
+                for ack in waiters {
+                    let _ = ack.send(());
+                }
+            }
+            #[cfg(test)]
+            Self::Draining(drain) => drain.finish(),
+        }
     }
 }
 
@@ -255,18 +261,15 @@ impl ParticipantRegistry {
             _ => return None,
         };
         let meta = entry.remove();
-        let returned = match meta.owner {
-            Owner::Launched(port) => port.retire(),
+        Some(match meta.owner {
+            Owner::Launched(port) => Closing::Waiting {
+                drained: port.retire(),
+                waiters: Vec::new(),
+            },
             #[cfg(test)]
             Owner::Captured(mut connection, _) => {
-                let (tx, rx) = oneshot::channel();
-                let _ = tx.send(std::mem::take(connection.writes()));
-                rx
+                Closing::Draining(Box::new(std::mem::take(connection.writes()).retire()))
             }
-        };
-        Some(Closing::Stopping {
-            returned,
-            waiters: Vec::new(),
         })
     }
 
