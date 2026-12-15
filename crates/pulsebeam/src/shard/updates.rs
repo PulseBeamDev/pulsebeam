@@ -137,9 +137,6 @@ impl ShardUpdateApplication {
                     .result
                     .send(execution.install_live_network_child(install.child, install.lifetime));
             }
-            for update in delta.publisher_sends.drain(..) {
-                execution.update_publisher_send(update);
-            }
             for (connection, ack) in delta.endpoint_cutoffs.drain(..) {
                 execution.fence_retirement(connection, ack);
             }

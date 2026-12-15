@@ -207,7 +207,11 @@ fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
 fn encodings_share_one_actor_but_retire_independently() {
     let mut control = Control::new();
     let mut spawned = control.capture_publication_actor();
-    let actor = control.publication_actor(publication()).unwrap();
+    let (tx, _rx) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
+    let (controller, endpoint) = crate::control::native::handoff::pair(ConnectionId::new(), tx);
+    let actor = control
+        .publication_actor(publication(), Some(endpoint.execution_guard()))
+        .unwrap();
     let mut driver = ManagedService::without_socket(spawned.try_recv().unwrap());
     let low = actor.publisher(h264(), None, None).unwrap();
     let high = actor.publisher(h264(), None, None).unwrap();
@@ -242,6 +246,9 @@ fn encodings_share_one_actor_but_retire_independently() {
     let delivery = receiver.try_receive().unwrap();
     assert_eq!(delivery.packet.position, 11);
     assert!(delivery.authority.is_live());
+    controller.stop_execution();
+    assert!(!high_source.authorized());
+    assert!(!delivery.authority.is_live());
     drop(actor);
     assert!(!delivery.authority.is_live());
     assert!(

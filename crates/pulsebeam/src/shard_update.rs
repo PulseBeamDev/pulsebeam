@@ -192,14 +192,6 @@ pub(crate) struct PublisherInterest {
 }
 
 #[derive(Debug)]
-pub(crate) struct UpdatePublisherSend {
-    pub shard: ShardId,
-    pub publisher: PublisherAnchor,
-    pub tx: crate::link::wan_host::WanTx,
-    pub result: oneshot::Sender<bool>,
-}
-
-#[derive(Debug)]
 pub(crate) struct ShardUpdate {
     pub shard: ShardId,
     pub generation: u64,
@@ -212,7 +204,6 @@ pub(crate) struct ShardUpdate {
     pub source_anchors: Vec<SamplePublisherAnchor>,
     pub publisher_interests: Vec<PublisherInterest>,
 
-    pub publisher_sends: Vec<UpdatePublisherSend>,
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub endpoint_cutoffs: Vec<(ConnectionId, oneshot::Sender<()>)>,
     pub packet_cutoffs: Vec<(PacketCutoff, oneshot::Sender<()>)>,
@@ -231,7 +222,6 @@ impl ShardUpdate {
             source_anchors: Vec::new(),
             publisher_interests: Vec::new(),
 
-            publisher_sends: Vec::new(),
             cutoff_acks: Vec::new(),
             endpoint_cutoffs: Vec::new(),
             packet_cutoffs: Vec::new(),
@@ -246,7 +236,6 @@ impl ShardUpdate {
             && self.fabric_children.is_empty()
             && self.source_anchors.is_empty()
             && self.publisher_interests.is_empty()
-            && self.publisher_sends.is_empty()
             && self.cutoff_acks.is_empty()
             && self.endpoint_cutoffs.is_empty()
             && self.packet_cutoffs.is_empty()
@@ -260,10 +249,6 @@ impl ShardUpdate {
                 .fabric_children
                 .iter()
                 .all(|install| install.child.destination.shard() == shard)
-            && self
-                .publisher_sends
-                .iter()
-                .all(|update| update.shard == shard)
     }
 }
 
@@ -299,16 +284,6 @@ impl ShardUpdateWriter {
             result,
         });
         receipt
-    }
-
-    pub(crate) fn stage_publisher_send(&mut self, generation: u64, install: UpdatePublisherSend) {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || install.shard != self.shard {
-            pulsebeam_runtime::fatal!("a publisher send must target its shard generation");
-        }
-        commit.publisher_sends.push(install);
     }
 
     pub(crate) fn stage_publisher_interest(

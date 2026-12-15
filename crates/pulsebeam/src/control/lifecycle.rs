@@ -854,6 +854,20 @@ impl TrackLifecycle {
         publication: PublicationKey,
         registry: &RoomRegistry,
     ) -> Option<(ShardId, crate::shard_update::PublisherAnchor)> {
+        self.network_publisher(room, publication, registry)
+            .map(|(shard, anchor, _)| (shard, anchor))
+    }
+
+    pub(super) fn network_publisher(
+        &self,
+        room: ProjectRoomKey,
+        publication: PublicationKey,
+        registry: &RoomRegistry,
+    ) -> Option<(
+        ShardId,
+        crate::shard_update::PublisherAnchor,
+        &crate::fabric::Source,
+    )> {
         let shard = self.network_source(room, publication, registry)?;
         let track = self.source_exact(room, publication)?;
         let source = self.local_network_source(track)?;
@@ -865,6 +879,7 @@ impl TrackLifecycle {
                 incarnation: source.incarnation(),
                 emission: source.emission(),
             },
+            source,
         ))
     }
 

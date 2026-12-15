@@ -534,31 +534,6 @@ impl ShardExecution {
         Some((participant, source))
     }
 
-    pub(super) fn update_publisher_send(
-        &mut self,
-        update: crate::shard_update::UpdatePublisherSend,
-    ) {
-        let crate::shard_update::UpdatePublisherSend {
-            shard,
-            publisher,
-            tx,
-            result,
-        } = update;
-        if shard == self.shard_id
-            && let Some(source) = self
-                .sctp_publisher(publisher)
-                .map(|(source, _)| source)
-                .or_else(|| {
-                    let (_, handle) = self.authorized_rtp_publisher_source(publisher)?;
-                    self.runtime.direct_source(handle)
-                })
-        {
-            source.export(tx, result);
-        } else {
-            let _ = result.send(false);
-        }
-    }
-
     fn authorized_rtp_publisher_source(
         &mut self,
         publisher: crate::shard_update::PublisherAnchor,
@@ -943,10 +918,12 @@ impl ShardExecution {
         let source =
             self.runtime
                 .install_fabric_source(track, publisher, emission, Some(encoding))?;
-        if let Some(port) =
-            self.runtime
-                .attach_direct_publisher(source, owner.authorization_expiry(), signal)
-        {
+        if let Some(port) = self.runtime.attach_direct_publisher(
+            source,
+            owner.authorization_expiry(),
+            signal,
+            owner.execution_guard(),
+        ) {
             let installed = port.source().clone();
             if owner.attach_fabric_media_source(port, inbox, ingress, source) {
                 return Some((source, installed));

@@ -3205,32 +3205,6 @@ impl ControllerActor {
         receipts
     }
 
-    fn stage_publisher_send(
-        &mut self,
-        shard: ShardId,
-        publisher: crate::shard_update::PublisherAnchor,
-        tx: crate::link::wan_host::WanTx,
-    ) -> Option<oneshot::Receiver<bool>> {
-        let writer = self
-            .updates
-            .get_mut(shard.index())
-            .filter(|writer| !writer.is_closed())?;
-        let generation = self.lifecycle.next_generation();
-        let (result, receipt) = oneshot::channel();
-        writer.stage_publisher_send(
-            generation,
-            crate::shard_update::UpdatePublisherSend {
-                shard,
-                publisher,
-                tx,
-                result,
-            },
-        );
-        self.mark_update_touched(shard);
-        self.publish_staged();
-        Some(receipt)
-    }
-
     fn stage_participant_at(
         &mut self,
         shard: ShardId,

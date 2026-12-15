@@ -175,7 +175,7 @@ impl Control {
     pub(crate) fn fixture(publication: PublicationKey) -> (Self, PublicationActor, Driver) {
         let mut control = Self::new();
         let mut spawned = control.capture_publication_actor();
-        let actor = control.publication_actor(publication).unwrap();
+        let actor = control.publication_actor(publication, None).unwrap();
         let driver = spawned.try_recv().unwrap();
         (control, actor, driver)
     }
@@ -194,10 +194,12 @@ impl Control {
     pub(crate) fn publication_actor(
         &self,
         publication: PublicationKey,
+        execution: Option<ExecutionGuard>,
     ) -> Option<PublicationActor> {
         let (ingress, packets) = pulsebeam_queue::bounded(PUBLICATION_RING);
         let (queue, changes) = pulsebeam_queue::bounded(LIFECYCLE_RING);
         let scope = Arc::new(PublicationScope {
+            execution,
             gate: Gate::new(self.fabric.clone()),
             available: AtomicUsize::new(PUBLICATION_RING.get()),
         });
@@ -384,7 +386,7 @@ impl Source {
     }
 
     pub(crate) fn is_live(&self) -> bool {
-        self.0.gate.is_live() && self.0.scope.gate.is_live()
+        self.0.gate.is_live() && self.0.scope.is_live()
     }
 
     pub(crate) fn authorized(&self) -> bool {
@@ -464,7 +466,7 @@ impl Import {
         incarnation: NonZeroU64,
         initial_sequence: Option<u16>,
     ) -> Option<Self> {
-        let actor = control.publication_actor(publication)?;
+        let actor = control.publication_actor(publication, None)?;
         let publisher = actor.imported_publisher(emission, incarnation, initial_sequence)?;
         Some(Self(actor.into(), publisher.into()))
     }
@@ -555,7 +557,7 @@ impl PublicationActor {
         refresh: Option<RefreshSignal>,
     ) -> Option<Publisher> {
         let scope = &self.lifecycle.scope;
-        if !scope.gate.is_live()
+        if !scope.is_live()
             || packet_budget <= pulsebeam_core::rtp_wire::RTP_HEADER_BYTES
             || packet_budget > pulsebeam_core::fabric::MAX_GCM_RTP_BYTES
         {
@@ -1218,12 +1220,19 @@ pub(crate) struct Dd {
 }
 
 struct PublicationScope {
+    execution: Option<ExecutionGuard>,
     gate: Gate,
     #[allow(
         clippy::disallowed_types,
         reason = "one independent slot count shared by ingress and reordered packets"
     )]
     available: AtomicUsize,
+}
+
+impl PublicationScope {
+    fn is_live(&self) -> bool {
+        self.gate.is_live() && !self.execution.as_ref().is_some_and(ExecutionGuard::stopped)
+    }
 }
 
 struct IngressSlot {

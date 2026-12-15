@@ -20,7 +20,6 @@ use crate::{
         },
         link::wan::PublisherSendSpec,
     },
-    id::ShardId,
     link::wan_host::{MAX_EPOCH_WINDOWS, PendingTx, SendPolicy, WanTx},
     route::fabric::LiveInput,
     shard_update::PublisherAnchor,
@@ -38,7 +37,6 @@ pub(in crate::control::controller) struct RegionalGrant {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Parent {
     Publisher {
-        shard: ShardId,
         publisher: PublisherAnchor,
         protected_wire_bps: Option<NonZeroU64>,
         regional: Option<RegionalGrant>,
@@ -65,11 +63,10 @@ pub(in crate::control::controller) struct SendPermit<'a> {
 }
 
 impl SendPermit<'_> {
-    fn route(self, shard: ShardId) -> Route {
+    fn route(self) -> Route {
         Route {
             ack: self.ack,
             parent: Parent::Publisher {
-                shard,
                 publisher: self.source.publisher,
                 protected_wire_bps: self.protected_wire_bps,
                 regional: self.regional,
@@ -79,7 +76,7 @@ impl SendPermit<'_> {
 }
 
 enum Candidate<'a> {
-    Publisher(SendPermit<'a>, ShardId),
+    Publisher(SendPermit<'a>, crate::fabric::Source),
     Transit(
         LiveInput,
         WanLiveRouteAck,
@@ -91,7 +88,7 @@ enum Candidate<'a> {
 impl Candidate<'_> {
     fn route(&self) -> Route {
         match *self {
-            Self::Publisher(send, shard) => send.route(shard),
+            Self::Publisher(send, _) => send.route(),
             Self::Transit(input, ack, stream, protected_wire_bps) => Route {
                 ack,
                 parent: Parent::Transit {
@@ -117,7 +114,7 @@ impl<'a> Plan<'a> {
         expires: Instant,
     ) {
         let source = send.source;
-        let Some((shard, publisher)) = actor.lifecycle.network_publisher_anchor(
+        let Some((_, publisher, capability)) = actor.lifecycle.network_publisher(
             source.room,
             source.publisher.publication,
             &actor.core.registry,
@@ -129,7 +126,7 @@ impl<'a> Plan<'a> {
         }
         self.desired.insert(
             send.ack.window.ssrc(),
-            (Candidate::Publisher(send, shard), expires),
+            (Candidate::Publisher(send, capability.clone()), expires),
         );
     }
 
@@ -166,7 +163,7 @@ struct Entry {
 }
 
 enum Phase {
-    Host(PendingTx, Instant, Option<crate::fabric::Source>),
+    Host(PendingTx, Instant, crate::fabric::Source),
     Installing(WanTx, oneshot::Receiver<bool>),
     Installed(WanTx),
 }
@@ -288,7 +285,7 @@ impl Sends {
                         && entry.route == candidate.route()
                         && entry.cutoff.is_live()
                         && now < expires
-                        && entry.advance(actor, now, expires, admit_publishers)
+                        && entry.advance(now, expires, admit_publishers)
                 });
             if !keep && let Some(links) = &mut actor.links {
                 links.retire_wan_send(&entry.cutoff);
@@ -307,7 +304,7 @@ impl Sends {
             }
             let route = candidate.route();
             let staged = match candidate {
-                Candidate::Publisher(send, _) if admit_publishers => links
+                Candidate::Publisher(send, source) if admit_publishers => links
                     .stage_wan_publisher_transport(
                         peer,
                         PublisherSendSpec {
@@ -318,7 +315,7 @@ impl Sends {
                         },
                         now,
                     )
-                    .map(|(cutoff, pending)| (cutoff, pending, None)),
+                    .map(|(cutoff, pending)| (cutoff, pending, source)),
                 Candidate::Publisher(..) => continue,
                 Candidate::Transit(input, ack, stream, protected_wire_bps) => links
                     .stage_wan_relay_transport(
@@ -333,8 +330,7 @@ impl Sends {
                             (None, Some(_)) => continue,
                         },
                         now,
-                    )
-                    .map(|(cutoff, pending, source)| (cutoff, pending, Some(source))),
+                    ),
             };
             if let Ok((cutoff, pending, source)) = staged {
                 self.used.insert(ssrc);
@@ -376,7 +372,7 @@ impl Sends {
                     label,
                     Entry {
                         peer,
-                        route: send.route(ShardId::new(0)),
+                        route: send.route(),
                         cutoff,
                         phase,
                         next_path_announcement
@@ -402,13 +398,7 @@ impl Entry {
         (tx.is_live() && now < tx.expires()).then_some(tx)
     }
 
-    fn advance(
-        &mut self,
-        actor: &mut ControllerActor,
-        now: Instant,
-        expires: Instant,
-        admit_publishers: bool,
-    ) -> bool {
+    fn advance(&mut self, now: Instant, expires: Instant, admit_publishers: bool) -> bool {
         if !admit_publishers && let Parent::Publisher { regional, .. } = self.route.parent {
             let Some(tx) = self.installed(now) else {
                 return false;
@@ -425,27 +415,8 @@ impl Entry {
                     Poll::Ready(None) => return false,
                     Poll::Ready(Some(tx)) => tx,
                 };
-                let receipt = match (self.route.parent, source) {
-                    (
-                        Parent::Publisher {
-                            shard, publisher, ..
-                        },
-                        None,
-                    ) => {
-                        let Some(receipt) =
-                            actor.stage_publisher_send(shard, publisher, tx.clone())
-                        else {
-                            return false;
-                        };
-                        receipt
-                    }
-                    (Parent::Transit { .. }, Some(source)) => {
-                        let (result, receipt) = oneshot::channel();
-                        source.export(tx.clone(), result);
-                        receipt
-                    }
-                    _ => return false,
-                };
+                let (result, receipt) = oneshot::channel();
+                source.export(tx.clone(), result);
                 self.phase = Phase::Installing(tx, receipt);
             }
             Phase::Installing(tx, receipt) => match receipt.try_recv() {

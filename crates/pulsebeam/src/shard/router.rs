@@ -139,9 +139,10 @@ impl TrackRuntime {
     fn publication_actor(
         &mut self,
         control: &crate::fabric::Control,
+        execution: Option<crate::control::native::handoff::ExecutionGuard>,
     ) -> Option<&crate::fabric::PublicationActor> {
         if self.publication_actor.is_none() {
-            self.publication_actor = Some(control.publication_actor(self.id)?);
+            self.publication_actor = Some(control.publication_actor(self.id, execution)?);
         }
         self.publication_actor.as_ref()
     }
@@ -333,6 +334,7 @@ impl ShardRuntime {
         source: FabricSourceHandle,
         expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         refresh: Option<crate::fabric::RefreshSignal>,
+        execution: Option<crate::control::native::handoff::ExecutionGuard>,
     ) -> Option<crate::fabric::PublishPort> {
         let bound = self.fabric_sources.get_mut(&source)?;
         if bound.direct_publisher.is_some() {
@@ -342,7 +344,7 @@ impl ShardRuntime {
         let control = self.fabric.as_ref()?;
         let emission = bound.emission;
         bound.direct_publisher = track
-            .publication_actor(control)?
+            .publication_actor(control, execution)?
             .publisher(emission, expiry, refresh);
         bound
             .direct_publisher
@@ -776,7 +778,7 @@ mod tests {
         let install = |runtime: &mut ShardRuntime, emission, encoding: RtpSourceEncoding| {
             let handle =
                 runtime.install_fabric_source(track, publisher, emission, Some(encoding))?;
-            runtime.attach_direct_publisher(handle, None, None)?;
+            runtime.attach_direct_publisher(handle, None, None, None)?;
             Some(handle)
         };
         let first = install(&mut runtime, dd, encoding(1, "q")).unwrap();

@@ -629,6 +629,14 @@ impl Connection {
             .filter(|at| *at > now)
     }
 
+    pub(crate) fn execution_guard(
+        &self,
+    ) -> Option<crate::control::native::handoff::ExecutionGuard> {
+        self.native_handoff
+            .as_ref()
+            .map(EndpointHandoff::execution_guard)
+    }
+
     pub(crate) fn authorization_expiry(&self) -> Option<pulsebeam_core::auth::AuthorizationExpiry> {
         self.authorization_expiry
     }
@@ -1155,10 +1163,7 @@ impl Connection {
                 self.connection_id,
                 Some(crate::fabric::EndpointOwner {
                     wake: wake.clone(),
-                    execution: self
-                        .native_handoff
-                        .as_ref()
-                        .map(EndpointHandoff::execution_guard),
+                    execution: self.execution_guard(),
                 }),
             ) else {
                 return false;

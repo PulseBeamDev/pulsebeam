@@ -428,7 +428,7 @@ impl DirectRtpFixture {
     ) -> (crate::fabric::PublicationActor, crate::fabric::Publisher) {
         let fabric = self.execution.runtime.fabric.as_mut().unwrap();
         let mut launched = fabric.capture_publication_actor();
-        let actor = fabric.publication_actor(self.publication).unwrap();
+        let actor = fabric.publication_actor(self.publication, None).unwrap();
         let publisher = actor.publisher(self.source.emission(), None, None).unwrap();
         self.driver =
             pulsebeam_runtime::rt::ManagedService::without_socket(launched.try_recv().unwrap());
@@ -1043,7 +1043,6 @@ fn participant(
 fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     use std::num::NonZeroU32;
 
-    use crate::shard_update::PublisherAnchor;
     use pulsebeam_core::fabric::wan::Window;
     use pulsebeam_runtime::time::Duration;
 
@@ -1092,23 +1091,13 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     let (signal, mut inbox) =
         crate::fabric::RefreshInbox::channel(std::task::Waker::noop().clone(), true, false, false);
     runtime
-        .attach_direct_publisher(source, None, Some(signal))
+        .attach_direct_publisher(source, None, Some(signal), None)
         .unwrap();
     let mut driver =
         pulsebeam_runtime::rt::ManagedService::without_socket(launched.try_recv().unwrap());
     let (reply, mut receipt) = pulsebeam_runtime::sync::oneshot::channel();
     let origin = runtime.direct_source(source).unwrap();
-    execution.update_publisher_send(crate::shard_update::UpdatePublisherSend {
-        shard,
-        publisher: PublisherAnchor {
-            publication,
-            connection,
-            incarnation: origin.incarnation(),
-            emission,
-        },
-        tx: tx.clone(),
-        result: reply,
-    });
+    origin.export(tx.clone(), reply);
     assert!(!origin.has_exports());
     assert!(receipt.try_recv().is_err());
     assert!(!tx.request_refresh(request.clone(), now));

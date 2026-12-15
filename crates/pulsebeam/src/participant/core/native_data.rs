@@ -616,7 +616,7 @@ impl Connection {
         let Some(actor) = self
             .fabric
             .as_ref()
-            .and_then(|fabric| fabric.publication_actor(id))
+            .and_then(|fabric| fabric.publication_actor(id, self.execution_guard()))
         else {
             self.fail_native_data(reference, ExecutionFailureKind::Capacity);
             return;
