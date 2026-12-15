@@ -3191,8 +3191,7 @@ fn late_sender_observations_complete_only_matching_pending_publications() {
     );
 }
 
-#[test]
-fn exact_subscription_receiver_follows_admission_and_live_owner_without_playback() {
+fn exact_subscriptions() -> (Agent, native_media::Media, u64, u64, u64) {
     let mut agent = Agent::new(config()).unwrap();
     agent
         .resource(ResourceCommand::claim_publication(TrackSpec::Video {
@@ -3227,7 +3226,7 @@ fn exact_subscription_receiver_follows_admission_and_live_owner_without_playback
             },
         })
         .unwrap();
-    let (mut agent, media) = native_media::connected_with(
+    let (agent, media) = native_media::connected_with(
         agent,
         DesiredState {
             revision: 1,
@@ -3236,6 +3235,59 @@ fn exact_subscription_receiver_follows_admission_and_live_owner_without_playback
         },
         2,
     );
+    (agent, media, video, hidden, audio)
+}
+
+#[test]
+fn terminal_signaling_fences_playback_even_with_a_retained_snapshot() {
+    let (mut agent, media, video, _, _) = exact_subscriptions();
+    media.install(&mut agent);
+    assert_only_data_timers(&mut agent);
+    let mut begin = || {
+        agent
+            .resource(ResourceCommand::BeginMediaObservation { owner: video })
+            .unwrap();
+        let Effect::MediaObservation(control) = next_without_data_timer(&mut agent) else {
+            panic!("expected observation");
+        };
+        control
+    };
+    let attached = begin();
+    let pending = begin();
+    let complete = |control| ResourceCommand::CompleteMediaObservation {
+        control,
+        succeeded: true,
+    };
+    assert!(matches!(
+        agent.resource(complete(attached.clone())).unwrap(),
+        ResourceResult::Updated
+    ));
+    agent
+        .host_failed(Failure {
+            class: FailureClass::Protocol,
+            message: "host stopped".into(),
+        })
+        .unwrap();
+    assert!(!agent.snapshot().video_mapping.is_empty());
+    assert!(agent.exact_subscription_receiver(video).is_none());
+    assert!(
+        matches!(next_without_data_timer(&mut agent), Effect::MediaObservation(control) if control.closed && control.observation == attached.observation)
+    );
+    assert!(matches!(
+        agent
+            .resource(ResourceCommand::AuthorizeMediaObservation { control: attached })
+            .unwrap(),
+        ResourceResult::Superseded
+    ));
+    assert!(matches!(
+        agent.resource(complete(pending)).unwrap(),
+        ResourceResult::Superseded
+    ));
+}
+
+#[test]
+fn exact_subscription_receiver_follows_admission_and_live_owner_without_playback() {
+    let (mut agent, media, video, hidden, audio) = exact_subscriptions();
     let generation = media.control.generation;
     assert!(agent.exact_subscription_receiver(audio).is_none());
     assert!(agent.exact_subscription_receiver(video).is_none());
@@ -3281,6 +3333,92 @@ fn exact_subscription_receiver_follows_admission_and_live_owner_without_playback
         crate::ffi::PublicationExecution::Installed
     );
     assert!(recovered.execution_error.is_none());
+
+    let ResourceResult::MediaObservation(request) = agent
+        .resource(ResourceCommand::BeginMediaObservation { owner: video })
+        .unwrap()
+    else {
+        panic!("video observation");
+    };
+    let Effect::MediaObservation(attached) = next_without_data_timer(&mut agent) else {
+        panic!("missing live target");
+    };
+    assert_eq!(attached.observation, request);
+    let complete = ResourceCommand::CompleteMediaObservation {
+        control: attached.clone(),
+        succeeded: true,
+    };
+    assert!(matches!(
+        agent.resource(complete.clone()).unwrap(),
+        ResourceResult::Updated
+    ));
+    let waiting = pulsebeam_proto::state::control_result::Outcome::Waiting(
+        pulsebeam_proto::state::ControlLive {
+            binding_id: native_media::resource(receiver),
+            publication_id: track.publication_id.clone(),
+            track: Some(track.clone()),
+            activity: None,
+        },
+    );
+    media
+        .control
+        .observe(&mut agent, receiver, 4, waiting.clone());
+    media
+        .control
+        .install(&mut agent, receiver, 3, track.clone());
+    assert!(agent.exact_subscription_receiver(video).is_none());
+    assert!(agent.snapshot().video_mapping.is_empty());
+    assert_eq!(
+        agent.video_subscription_state(video).unwrap().execution,
+        crate::ffi::PublicationExecution::Unavailable
+    );
+    let Effect::MediaObservation(paused) = next_without_data_timer(&mut agent) else {
+        panic!("missing route suspension");
+    };
+    assert!(!paused.closed);
+    assert!(paused.suspended);
+    assert_eq!(paused.target, attached.target);
+    let authorize = ResourceCommand::AuthorizeMediaObservation {
+        control: attached.clone(),
+    };
+    assert!(matches!(
+        agent.resource(authorize.clone()).unwrap(),
+        ResourceResult::Superseded
+    ));
+    agent
+        .resource(ResourceCommand::ObserveVideo {
+            owner: video,
+            observation: VideoObservation {
+                visible: true,
+                height: 360,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let updated = native_media::next(&mut agent, &media.control);
+    assert_eq!(
+        native_media::resource(&updated),
+        native_media::resource(receiver)
+    );
+    assert!(agent.exact_subscription_receiver(video).is_none());
+    assert_only_data_timers(&mut agent);
+    media
+        .control
+        .install(&mut agent, &updated, 5, track.clone());
+    media.control.observe(&mut agent, receiver, 4, waiting);
+    assert_eq!(agent.exact_subscription_receiver(video), attached.target);
+    let Effect::MediaObservation(resumed) = next_without_data_timer(&mut agent) else {
+        panic!("missing route resumption");
+    };
+    assert_eq!(resumed, attached);
+    assert!(matches!(
+        agent.resource(authorize).unwrap(),
+        ResourceResult::Updated
+    ));
+    assert!(matches!(
+        agent.resource(complete).unwrap(),
+        ResourceResult::Superseded
+    ));
 
     agent
         .resource(ResourceCommand::Release { owner: video })

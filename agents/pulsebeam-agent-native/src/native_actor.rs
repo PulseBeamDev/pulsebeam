@@ -179,16 +179,17 @@ impl From<rtc::PeerError> for Error {
 
 #[derive(Default)]
 struct Signal {
-    closed: AtomicBool,
+    // Stream suspension advances the minimum readable epoch. Close fences every epoch.
+    floor: AtomicU64,
     changed: Notify,
 }
 impl Signal {
     fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.floor.store(u64::MAX, Ordering::Release);
         self.changed.notify_waiters();
     }
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.floor.load(Ordering::Acquire) == u64::MAX
     }
     async fn wait(&self) {
         loop {
@@ -884,9 +885,9 @@ impl PhysicalSource {
 }
 
 struct StreamLease {
-    closed: Arc<Signal>,
+    closed: Signal,
     leases_changed: Arc<Notify>,
-    receiver: Mutex<Option<broadcast::Receiver<MediaStreamUpdate>>>,
+    receiver: Mutex<Option<broadcast::Receiver<(u64, MediaStreamUpdate)>>>,
 }
 impl StreamLease {
     fn close(&self) {
@@ -949,25 +950,25 @@ impl RemoteMedia {
         let Some(subscription) = receiver.as_mut() else {
             return MediaStreamUpdate::Closed;
         };
-        let value = tokio::select! {
-            _ = self.lease.closed.wait() => None,
-            result = subscription.recv() => Some(result),
-        };
-        // Closing an observation invalidates buffered values and stops holding
-        // the shared stream's queue open. Returned values remain owned.
-        let value = match value {
-            Some(value) if !self.lease.closed.is_closed() => value,
-            _ => {
-                receiver.take();
-                return MediaStreamUpdate::Closed;
-            }
-        };
-        match value {
-            Ok(value) => value,
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                MediaStreamUpdate::Lagged { skipped }
-            }
-            Err(broadcast::error::RecvError::Closed) => MediaStreamUpdate::Closed,
+        loop {
+            let value = tokio::select! {
+                _ = self.lease.closed.wait() => None,
+                result = subscription.recv() => Some(result),
+            };
+            // Check the cut after dequeue. A suspended or closed reader can
+            // invalidate buffered frames, but not values already returned.
+            let floor = self.lease.closed.floor.load(Ordering::Acquire);
+            return match value {
+                Some(Ok((epoch, _))) if epoch < floor && floor != u64::MAX => continue,
+                Some(Ok((_, update))) if floor != u64::MAX => update,
+                Some(Err(broadcast::error::RecvError::Lagged(skipped))) if floor != u64::MAX => {
+                    MediaStreamUpdate::Lagged { skipped }
+                }
+                _ => {
+                    receiver.take();
+                    MediaStreamUpdate::Closed
+                }
+            };
         }
     }
     pub async fn close(&self) {
@@ -1000,14 +1001,59 @@ struct SourceObservation {
     last_rates: Option<VideoRateControl>,
 }
 struct StreamObservation {
+    epoch: u64,
+    suspended: bool,
     mode: ReceiveMode,
     generation: u64,
     receiver: u64,
-    sender: broadcast::Sender<MediaStreamUpdate>,
+    sender: broadcast::Sender<(u64, MediaStreamUpdate)>,
     leases: Vec<Weak<StreamLease>>,
     native_dropped: u64,
     native_decoded_dropped: u64,
 }
+
+impl StreamObservation {
+    fn new(mode: ReceiveMode, generation: u64, receiver: u64) -> Self {
+        Self {
+            epoch: 0,
+            suspended: false,
+            mode,
+            generation,
+            receiver,
+            sender: broadcast::channel(STREAM_FRAMES).0,
+            leases: Vec::new(),
+            native_dropped: 0,
+            native_decoded_dropped: 0,
+        }
+    }
+
+    fn subscribe(&mut self, leases_changed: Arc<Notify>) -> Arc<StreamLease> {
+        let lease = Arc::new(StreamLease {
+            closed: Signal::default(),
+            leases_changed,
+            receiver: Mutex::new(Some(self.sender.subscribe())),
+        });
+        self.leases.push(Arc::downgrade(&lease));
+        lease
+    }
+
+    fn suspend(&mut self, suspended: bool) {
+        if suspended && !self.suspended {
+            self.epoch = self.epoch.saturating_add(1);
+            for lease in self.leases.iter().filter_map(Weak::upgrade) {
+                lease.closed.floor.fetch_max(self.epoch, Ordering::Release);
+            }
+        }
+        self.suspended = suspended;
+    }
+
+    fn send(&self, update: MediaStreamUpdate) {
+        if !self.suspended {
+            let _ = self.sender.send((self.epoch, update));
+        }
+    }
+}
+
 type Requests = BTreeMap<OperationId, crate::http_client::BoxFuture<'static, HttpEvent>>;
 
 async fn next_response(requests: &mut Requests) -> HttpEvent {
@@ -1100,6 +1146,8 @@ where
             self.progress_publication_inputs();
             let more = self.progress_peer();
             self.drain_effects();
+            let more = self.frames(false) || more;
+            self.producer_feedback();
             self.progress_observations();
             self.drain_effects();
             self.publish().await;
@@ -1568,30 +1616,16 @@ where
         let track = self
             .peer_mut()?
             .attach(&slot, mode, observer.as_ref(), encoded.as_ref())?;
-        let stream = self.streams.entry(slot.clone()).or_insert_with(|| {
-            let (sender, _) = broadcast::channel(STREAM_FRAMES);
-            StreamObservation {
-                mode,
-                generation: track.generation,
-                receiver: track.receiver,
-                sender,
-                leases: Vec::new(),
-                native_dropped: 0,
-                native_decoded_dropped: 0,
-            }
-        });
-        let receiver = stream.sender.subscribe();
-        let lease = Arc::new(StreamLease {
-            closed: Arc::new(Signal::default()),
-            leases_changed: self.leases_changed.clone(),
-            receiver: Mutex::new(Some(receiver)),
-        });
-        stream.leases.push(Arc::downgrade(&lease));
+        let stream = self
+            .streams
+            .entry(slot.clone())
+            .or_insert_with(|| StreamObservation::new(mode, track.generation, track.receiver));
+        let lease = stream.subscribe(self.leases_changed.clone());
         debug_assert_eq!(stream.generation, track.generation);
         debug_assert_eq!(stream.receiver, track.receiver);
         debug_assert_eq!(stream.mode, mode);
         debug_assert!(stream.leases.len() <= OBSERVERS);
-        let _ = stream.sender.send(MediaStreamUpdate::Track { track });
+        stream.send(MediaStreamUpdate::Track { track });
         let generation = stream.generation;
         let receiver = stream.receiver;
         if mode == ReceiveMode::Decoded
@@ -1914,7 +1948,7 @@ where
             match observation {
                 Observation::Track { slot, track } => {
                     if let Some(stream) = self.streams.get(&slot) {
-                        let _ = stream.sender.send(MediaStreamUpdate::Track { track });
+                        stream.send(MediaStreamUpdate::Track { track });
                     }
                 }
                 Observation::TrackRemoved { slot } => {
@@ -1937,9 +1971,7 @@ where
                 }
             }
         }
-        let more_frames = self.frames(false);
-        self.producer_feedback();
-        progress.more || more_frames
+        progress.more
     }
 
     fn frames(&mut self, playout: bool) -> bool {
@@ -1978,7 +2010,7 @@ where
                             more = true;
                         }
                         if let Some(stream) = self.streams.get(&slot) {
-                            let _ = stream.sender.send(MediaStreamUpdate::Frame { frame });
+                            stream.send(MediaStreamUpdate::Frame { frame });
                         }
                     }
                     Ok(None) => break,
@@ -2005,9 +2037,7 @@ where
             let skipped = drops.saturating_sub(stream.native_dropped);
             tracing::warn!(?slot, mode = ?stream.mode, skipped, drops, "native receive sink dropped media");
             stream.native_dropped = drops;
-            let _ = stream
-                .sender
-                .send(MediaStreamUpdate::NativeDropped { skipped });
+            stream.send(MediaStreamUpdate::NativeDropped { skipped });
         }
         if self
             .streams
@@ -2023,9 +2053,7 @@ where
             {
                 let skipped = drops.saturating_sub(stream.native_decoded_dropped);
                 stream.native_decoded_dropped = drops;
-                let _ = stream
-                    .sender
-                    .send(MediaStreamUpdate::NativeDecodedDropped { skipped });
+                stream.send(MediaStreamUpdate::NativeDecodedDropped { skipped });
             }
         }
     }
@@ -4216,22 +4244,18 @@ mod tests {
     // not decoded media injected into an RTC or an SFU acceptance scenario.
     #[tokio::test]
     async fn retiring_a_stream_clears_queued_frames_without_invalidating_returned_values() {
-        let (sender, receiver) = broadcast::channel(STREAM_FRAMES);
-        let mut sibling = sender.subscribe();
+        let mut source = StreamObservation::new(ReceiveMode::Decoded, 1, 7);
         let (commands, _) = mpsc::channel(COMMANDS);
-        let lease = Arc::new(StreamLease {
-            closed: Arc::new(Signal::default()),
-            leases_changed: Arc::new(Notify::new()),
-            receiver: Mutex::new(Some(receiver)),
-        });
-        let stream = RemoteMedia {
+        let reader = |source: &mut StreamObservation| RemoteMedia {
             observation: None,
             slot: MediaSlot::RemoteAudio(0),
             generation: 1,
             receiver: 7,
-            lease: lease.clone(),
-            commands,
+            lease: source.subscribe(Arc::new(Notify::new())),
+            commands: commands.clone(),
         };
+        let stream = reader(&mut source);
+        let sibling = reader(&mut source);
         let frame = RemoteFrame {
             track: NativeReceiverInfo {
                 generation: 1,
@@ -4247,31 +4271,47 @@ mod tests {
                 samples: vec![13, 17],
             },
         };
-        sender
-            .send(MediaStreamUpdate::Frame {
+        let send = |source: &StreamObservation| {
+            source.send(MediaStreamUpdate::Frame {
                 frame: frame.clone(),
-            })
-            .unwrap();
+            });
+        };
+        send(&source);
         let returned = match stream.next().await {
             MediaStreamUpdate::Frame { frame } => frame,
             other => panic!("expected owned frame, got {other:?}"),
         };
-        sender
-            .send(MediaStreamUpdate::Frame {
-                frame: frame.clone(),
-            })
-            .unwrap();
-        stream.close().await;
-        assert!(matches!(stream.next().await, MediaStreamUpdate::Closed));
-        assert!(lease.receiver.lock().await.is_none());
-        assert_eq!(sender.receiver_count(), 1);
-        for _ in 0..2 {
+        send(&source);
+        source.suspend(true);
+        send(&source);
+        let pending = |remote: &RemoteMedia| {
+            let mut read = Box::pin(remote.next());
+            assert!(
+                read.as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                    .is_pending()
+            );
+        };
+        pending(&stream);
+        pending(&sibling);
+        source.suspend(false);
+        send(&source);
+        for remote in [&stream, &sibling] {
             assert!(matches!(
-                sibling.recv().await,
-                Ok(MediaStreamUpdate::Frame { .. })
+                remote.next().await,
+                MediaStreamUpdate::Frame { .. }
             ));
         }
-        assert_eq!(sender.len(), 0);
+        send(&source);
+        stream.close().await;
+        assert!(matches!(stream.next().await, MediaStreamUpdate::Closed));
+        assert!(stream.lease.receiver.lock().await.is_none());
+        assert_eq!(source.sender.receiver_count(), 1);
+        assert!(matches!(
+            sibling.next().await,
+            MediaStreamUpdate::Frame { .. }
+        ));
+        assert_eq!(source.sender.len(), 0);
         assert_eq!(returned, frame);
         assert!(matches!(
             stream.request_keyframe().await,

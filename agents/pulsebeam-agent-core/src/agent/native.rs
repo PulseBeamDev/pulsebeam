@@ -1413,58 +1413,69 @@ fn allocate_media(
     });
 }
 
+pub(super) struct ReceiverRoute {
+    pub(super) target: crate::MediaObservationTarget,
+    pub(super) waiting: bool,
+}
+
+impl ReceiverRoute {
+    pub(super) fn installed(self) -> Option<crate::MediaObservationTarget> {
+        (!self.waiting).then_some(self.target)
+    }
+}
+
 pub(super) fn receiver_track<'a>(
     session: &'a WebRtcSession,
     slot: &MediaSlot,
-) -> Option<&'a state::Track> {
+) -> Option<(&'a state::Track, bool)> {
     let lease = session.media_leases.get(slot)?;
     let wanted = session.media_wanted.get(slot)?;
     if lease.retired || lease.identity_pending || lease.source != wanted.source {
         return None;
     }
     let source = lease.source.as_ref()?;
-    let track = session
-        .state
-        .receiver_installation(&lease.resource)?
-        .track
-        .as_ref()?;
-    (&track.publication_id == source).then_some(track)
+    let binding = session.state.receiver_binding(&lease.resource)?;
+    let track = binding.track.as_ref()?;
+    (&track.publication_id == source).then_some((
+        track,
+        binding.execution == state::ExecutionStatus::WaitingForSource as i32,
+    ))
 }
 
 impl Agent {
-    pub(super) fn media_observation_target(
-        &self,
-        slot: &MediaSlot,
-    ) -> Option<crate::MediaObservationTarget> {
+    pub(super) fn media_observation_target(&self, slot: &MediaSlot) -> Option<ReceiverRoute> {
         if !self.desired.connected || self.attempt.is_some() || self.closing.is_some() {
             return None;
         }
-        let active = self.active.as_ref().and_then(Session::webrtc)?;
+        let active = self.authorized_session()?;
         let lease = active.media_leases.get(slot)?;
-        let track = receiver_track(active, slot)?;
+        let (track, waiting) = receiver_track(active, slot)?;
         let binding = active.coordinates.get(slot)?.as_ref()?;
         if binding.mid != lease.mid || binding.direction != crate::MediaDirection::ReceiveOnly {
             return None;
         }
-        Some(crate::MediaObservationTarget {
-            generation: active.generation,
-            reference: active.state.reference(&lease.resource)?,
-            source: track.publication_id.clone(),
-            binding: binding.clone(),
+        Some(ReceiverRoute {
+            waiting,
+            target: crate::MediaObservationTarget {
+                generation: active.generation,
+                reference: active.state.reference(&lease.resource)?,
+                source: track.publication_id.clone(),
+                binding: binding.clone(),
+            },
         })
     }
 
     pub(super) fn named_video_observation_target(
         &self,
         selector: &crate::TrackSelector,
-    ) -> Option<crate::MediaObservationTarget> {
+    ) -> Option<ReceiverRoute> {
         let active = self.active.as_ref().and_then(Session::webrtc)?;
         let Resource::LogicalReception(slot) =
             logical_resource(active, selector, state::TrackKind::Video)?
         else {
             return None;
         };
-        let track = receiver_track(active, slot)?;
+        let (track, _) = receiver_track(active, slot)?;
         if track.room_id != selector.room
             || track.participant_id != selector.participant_id
             || track.track_id != selector.track_id
@@ -1477,16 +1488,13 @@ impl Agent {
     pub(super) fn audio_observation_target(
         &self,
         selector: &crate::TrackSelector,
-    ) -> Option<crate::MediaObservationTarget> {
+    ) -> Option<ReceiverRoute> {
         let active = self.active.as_ref().and_then(Session::webrtc)?;
         let source = selected(active, selector, state::TrackKind::Audio)?;
         self.audio_source_observation_target(source)
     }
 
-    pub(super) fn audio_source_observation_target(
-        &self,
-        source: &str,
-    ) -> Option<crate::MediaObservationTarget> {
+    pub(super) fn audio_source_observation_target(&self, source: &str) -> Option<ReceiverRoute> {
         self.active
             .as_ref()
             .and_then(Session::webrtc)?
@@ -1495,7 +1503,7 @@ impl Agent {
             .filter(|slot| matches!(slot, MediaSlot::RemoteAudio(_)))
             .find_map(|slot| {
                 self.media_observation_target(slot)
-                    .filter(|target| target.source == source)
+                    .filter(|route| route.target.source == source)
             })
     }
 
@@ -2345,8 +2353,7 @@ impl Agent {
                         } else {
                             &mut self.snapshot.video_mapping
                         };
-                        let track = receiver_track(active, slot);
-                        if let Some(track) = track {
+                        if let Some((track, false)) = receiver_track(active, slot) {
                             mappings.insert(
                                 coordinate.media_index,
                                 media_publication(track, slot.kind()),

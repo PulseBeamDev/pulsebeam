@@ -31,6 +31,7 @@ pub struct MediaObservationControl {
     pub(crate) effect: Option<crate::OperationId>,
     pub observation: MediaObservationId,
     pub target: Option<MediaObservationTarget>,
+    pub suspended: bool,
     pub closed: bool,
 }
 
@@ -166,6 +167,7 @@ impl TrackResources {
         &self,
         id: MediaObservationId,
         target: Option<MediaObservationTarget>,
+        waiting: bool,
     ) -> Option<MediaObservationControl> {
         let observation = self.observations.get(&id)?;
         let previous = observation
@@ -177,10 +179,20 @@ impl TrackResources {
         let pinned =
             observation.attached || (observation.admission.is_some() && previous.is_some());
         let closed = observation.closed || pinned && previous != target.as_ref();
+        let attached = observation.attached && !closed;
         Some(MediaObservationControl {
-            effect: None,
+            effect: if attached {
+                observation.control.as_ref()?.effect
+            } else {
+                None
+            },
+            suspended: attached && waiting,
             observation: id,
-            target: if closed { None } else { target },
+            target: if closed || (waiting && !attached) {
+                None
+            } else {
+                target
+            },
             closed,
         })
     }
@@ -190,7 +202,9 @@ impl TrackResources {
             .get(&control.observation)
             .is_some_and(|observation| {
                 observation.control.as_ref().is_none_or(|previous| {
-                    previous.target != control.target || previous.closed != control.closed
+                    previous.target != control.target
+                        || previous.closed != control.closed
+                        || previous.suspended != control.suspended
                 })
             })
     }
@@ -198,7 +212,7 @@ impl TrackResources {
     pub(crate) fn update_observation_control(&mut self, control: &MediaObservationControl) {
         if let Some(observation) = self.observations.get_mut(&control.observation) {
             observation.control = Some(control.clone());
-            observation.completed = false;
+            observation.completed = observation.attached;
             observation.closed = control.closed;
         }
     }
@@ -206,6 +220,7 @@ impl TrackResources {
     pub(crate) fn observation_control_current(&self, control: &MediaObservationControl) -> bool {
         control.effect.is_some()
             && !control.closed
+            && !control.suspended
             && control.target.is_some()
             && self
                 .observations
@@ -258,6 +273,7 @@ impl TrackResources {
             controls.push(MediaObservationControl {
                 effect: None,
                 observation: *id,
+                suspended: false,
                 target: None,
                 closed: true,
             });

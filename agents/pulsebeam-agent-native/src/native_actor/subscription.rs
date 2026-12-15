@@ -264,6 +264,17 @@ where
                 });
             }
         } else if let Some(io) = self.observations.get_mut(&id) {
+            if io.reply.is_none()
+                && let Some(target) = &control.target
+                && let Some(stream) = self.streams.get_mut(&target.binding.slot)
+                && stream.generation == target.generation.get()
+                && io
+                    .lease
+                    .upgrade()
+                    .is_some_and(|lease| !lease.closed.is_closed())
+            {
+                stream.suspend(control.suspended);
+            }
             io.control = Some(control);
         } else {
             let _ = self.core.resource(ResourceCommand::Release {

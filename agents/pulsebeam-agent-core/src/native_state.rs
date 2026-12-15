@@ -802,23 +802,25 @@ impl NativeState {
         ))
     }
 
-    pub(crate) fn receiver_installation(&self, resource: &Resource) -> Option<&wire::LiveResource> {
+    pub(crate) fn receiver_binding(&self, resource: &Resource) -> Option<&wire::LiveResource> {
         if let Some(live) = self.eligible(resource) {
             return Some(live);
-        }
-        // An in-flight preference change does not detach the installed receiver.
-        // Only the previous installation is observable, not the pending settings.
-        if !matches!(resource, Resource::Reception(_)) {
-            return None;
         }
         let (target, owned) = self.enabled_target(resource)?;
         let confirmed = owned.confirmed.as_ref()?;
         let live = self.live(target.reference?)?;
         let installed = live.spec.as_ref()?;
-        (!owned.retiring
+        if owned.retiring || installed.settings.as_ref()?.enabled != Some(true) {
+            return None;
+        }
+        let waiting = live.execution == wire::ExecutionStatus::WaitingForSource as i32;
+        if confirmed.evaluated_revision == owned.sent_revision {
+            return (waiting && confirmed.rejection.is_none()).then_some(live);
+        }
+        // A pending preference edit changes neither the physical binding nor its availability.
+        (matches!(resource, Resource::Reception(_))
             && confirmed.evaluated_revision < owned.sent_revision
-            && live.execution == wire::ExecutionStatus::Installed as i32
-            && installed.settings.as_ref()?.enabled == Some(true)
+            && (waiting || live.execution == wire::ExecutionStatus::Installed as i32)
             && owned.sent.settings.as_ref()?.enabled == Some(true)
             && validation::declarations_equivalent(installed, &owned.sent)
             && validation::declarations_equivalent(installed, &target.spec))

@@ -803,7 +803,9 @@ fn collection_observation_does_not_cross_a_readmission_of_the_same_publication()
         ))
         .unwrap();
     let mut issue = |resources: &mut TrackResources, request, target| {
-        let mut control = resources.observation_control(request, target).unwrap();
+        let mut control = resources
+            .observation_control(request, target, false)
+            .unwrap();
         assert!(resources.observation_control_changed(&control));
         control.effect = Some(ids.operation());
         resources.update_observation_control(&control);
@@ -864,7 +866,9 @@ fn hidden_video_demand_does_not_allocate_and_withdrawal_retains_logical_interest
         },
     };
     let mut issue = |resources: &mut TrackResources, request, target| {
-        let mut control = resources.observation_control(request, target).unwrap();
+        let mut control = resources
+            .observation_control(request, target, false)
+            .unwrap();
         assert!(resources.observation_control_changed(&control));
         control.effect = Some(ids.operation());
         resources.update_observation_control(&control);
@@ -906,7 +910,7 @@ fn hidden_video_demand_does_not_allocate_and_withdrawal_retains_logical_interest
     );
     let replacement_target = target("replacement", 19, "receiver-b");
     let still_ended = resources
-        .observation_control(request, Some(replacement_target.clone()))
+        .observation_control(request, Some(replacement_target.clone()), false)
         .unwrap();
     assert!(still_ended.closed);
     assert!(!resources.observation_control_changed(&still_ended));

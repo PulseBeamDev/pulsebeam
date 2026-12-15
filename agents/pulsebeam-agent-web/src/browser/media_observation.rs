@@ -61,6 +61,7 @@ struct Entry {
     reply: Option<Reply>,
     lease: Weak<Lease>,
     attempting: bool,
+    suspended: bool,
 }
 
 struct Lease {
@@ -68,10 +69,20 @@ struct Lease {
     control: MediaObservationControl,
     source: MediaStreamTrack,
     track: MediaStreamTrack,
+    resume_enabled: Cell<bool>,
     closed: Cell<bool>,
 }
 
 impl Lease {
+    fn suspend(&self, suspended: bool) {
+        if suspended {
+            self.resume_enabled.set(self.track.enabled());
+            self.track.set_enabled(false);
+        } else if self.resume_enabled.replace(false) {
+            self.track.set_enabled(true);
+        }
+    }
+
     fn stop(&self) -> bool {
         if self.closed.replace(true) {
             return false;
@@ -226,6 +237,7 @@ impl RuntimeInner {
                                     reply: Some(sender),
                                     lease: Weak::new(),
                                     attempting: false,
+                                    suspended: false,
                                 },
                             );
                             Ok((id, control))
@@ -321,6 +333,13 @@ impl RuntimeInner {
                         .await;
                 }
             });
+            return;
+        }
+        if entry.suspended != control.suspended {
+            entry.suspended = control.suspended;
+            if let Some(lease) = entry.lease.upgrade() {
+                lease.suspend(control.suspended);
+            }
             return;
         }
         entry.control = Some(control);
@@ -491,6 +510,7 @@ impl RuntimeInner {
             control: control.clone(),
             source,
             track,
+            resume_enabled: Cell::new(false),
             closed: Cell::new(false),
         });
         let mut observations = self.observations.borrow_mut();
@@ -500,6 +520,9 @@ impl RuntimeInner {
             return;
         };
         entry.attempting = false;
+        if entry.suspended {
+            lease.suspend(true);
+        }
         entry.lease = Rc::downgrade(&lease);
         let reply = entry.reply.take();
         drop(observations);

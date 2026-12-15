@@ -1438,7 +1438,10 @@ impl Agent {
 
     /// Resolve the current receiver for a live exact subscription, without attaching playback.
     pub fn exact_subscription_receiver(&self, owner: u64) -> Option<crate::MediaObservationTarget> {
-        let owner = TrackOwner(owner);
+        self.exact_receiver(TrackOwner(owner))?.installed()
+    }
+
+    fn exact_receiver(&self, owner: TrackOwner) -> Option<native::ReceiverRoute> {
         self.resources
             .named_video_selector(owner)
             .and_then(|selector| self.named_video_observation_target(selector))
@@ -1453,29 +1456,31 @@ impl Agent {
         for id in self.resources.observation_requests() {
             let source = self.resources.audio_observation_source(id);
             let admission = self.resources.observation_admission(id);
-            let authorized = if let Some(admission) = admission {
-                self.admitted_media_current(admission)
-            } else {
-                source.is_none_or(|source| self.audio_source_authorized(id.owner(), source))
-            };
-            let target = if !authorized {
-                None
-            } else if let Some(admission) = admission {
-                Some(admission.target.clone())
+            let (authorized, route) = if let Some(admission) = admission {
+                let current = self.admitted_route(admission);
+                (current.is_some(), current)
             } else if let Some(source) = source {
-                self.audio_source_observation_target(source)
+                (
+                    self.audio_source_authorized(id.owner(), source),
+                    self.audio_source_observation_target(source),
+                )
             } else {
-                self.exact_subscription_receiver(id.owner())
+                (true, self.exact_receiver(TrackOwner(id.owner())))
             };
-            let Some(mut control) = self.resources.observation_control(id, target) else {
+            let waiting = route.as_ref().is_some_and(|route| route.waiting);
+            let Some(mut control) =
+                self.resources
+                    .observation_control(id, route.map(|route| route.target), waiting)
+            else {
                 continue;
             };
             if !authorized {
                 control.closed = true;
                 control.target = None;
+                control.suspended = false;
             }
             if self.resources.observation_control_changed(&control) {
-                control.effect = Some(self.ids.operation());
+                control.effect.get_or_insert_with(|| self.ids.operation());
                 self.resources.update_observation_control(&control);
                 self.effects.push_back(Effect::MediaObservation(control));
             }
@@ -3365,7 +3370,7 @@ impl Agent {
             .into_iter()
             .filter_map(|matched| {
                 let membership = self.selectors.membership(owner, &matched)?;
-                let target = self.selector_media_target(owner, &matched)?;
+                let target = self.selector_media_target(owner, &matched)?.installed()?;
                 Some(AdmittedMedia::new(owner, matched, membership, target))
             })
             .collect();
@@ -3390,25 +3395,27 @@ impl Agent {
     }
 
     pub fn admitted_media_current(&self, admission: &AdmittedMedia) -> bool {
-        self.selectors
+        self.admitted_route(admission).is_some()
+    }
+
+    fn admitted_route(&self, admission: &AdmittedMedia) -> Option<native::ReceiverRoute> {
+        if self
+            .selectors
             .membership(admission.owner, &admission.matched)
-            == Some(admission.membership)
-            && self
-                .selector_media_target(admission.owner, &admission.matched)
-                .as_ref()
-                == Some(&admission.target)
+            != Some(admission.membership)
+        {
+            return None;
+        }
+        self.selector_media_target(admission.owner, &admission.matched)
+            .filter(|route| route.target == admission.target)
     }
 
     fn selector_media_target(
         &self,
         owner: TrackOwner,
         source: &SelectorMatch,
-    ) -> Option<crate::MediaObservationTarget> {
-        let active = self
-            .active
-            .as_ref()
-            .and_then(Session::webrtc)
-            .filter(|active| !active.signaling_terminal)?;
+    ) -> Option<native::ReceiverRoute> {
+        let active = self.authorized_session()?;
         if !self.selectors.contains_match(owner, source, &active.state) {
             return None;
         }
@@ -3431,7 +3438,7 @@ impl Agent {
         else {
             return None;
         };
-        let track = native::receiver_track(active, slot)?;
+        let (track, _) = native::receiver_track(active, slot)?;
         if track.room_id != source.room
             || track.participant_id != source.participant_id
             || track.track_id != source.track_id
