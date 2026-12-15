@@ -10,9 +10,8 @@ impl NativeState {
     ) -> Result<Option<Change>, SignalingError> {
         self.take_selector_assembly(reference)?;
         let Some(owned) = self
-            .owned
-            .get_mut(&reference)
-            .filter(|owned| !owned.retiring && owned.sent_revision == revision)
+            .current_owned(reference)
+            .filter(|owned| owned.sent_revision == revision)
         else {
             return Ok(None);
         };
@@ -44,9 +43,8 @@ impl NativeState {
         now: Duration,
     ) -> Result<Option<Change>, SignalingError> {
         let Some(owned) = self
-            .owned
-            .get_mut(&reference)
-            .filter(|owned| !owned.retiring && owned.sent_revision == revision)
+            .current_owned(reference)
+            .filter(|owned| owned.sent_revision == revision)
         else {
             return Ok(None);
         };

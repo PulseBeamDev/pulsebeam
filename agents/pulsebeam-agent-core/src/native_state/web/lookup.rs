@@ -4,13 +4,13 @@ use wire::control_source_lookup_result::Outcome as LookupOutcome;
 impl NativeState {
     pub(super) fn stage_web_lookups(&mut self, now: Duration) -> Result<bool, SignalingError> {
         for _ in 0..MAX_UPDATES_PER_TURN {
-            if let Some((reference, resource)) = self.retiring.iter().find_map(|&reference| {
-                let resource = &self.owned.get(&reference)?.resource;
-                resource.is_lookup().then(|| (reference, resource.clone()))
+            if let Some(&reference) = self.pending_retirements.iter().find(|reference| {
+                self.owned
+                    .get(reference)
+                    .is_some_and(|owned| owned.resource.is_lookup())
             }) {
                 let revision = self.next_revision()?;
-                self.mark_desired_sent(reference, revision, &resource, None, true)?;
-                self.web.control.sources.remove(reference);
+                self.mark_retirement_sent(reference, revision)?;
                 self.apply_owned(
                     reference,
                     wire::ConfirmedState {
@@ -45,7 +45,7 @@ impl NativeState {
                 .source
                 .clone()
                 .ok_or(SignalingError::Invalid("source lookup address"))?;
-            self.mark_desired_sent(reference, revision, &resource, Some(spec), false)?;
+            self.mark_desired_sent(reference, revision, &resource, spec)?;
             self.web.control.sources.lookup(reference, address, now);
         }
         Ok(true)
@@ -57,9 +57,8 @@ impl NativeState {
         outcome: LookupOutcome,
     ) -> Result<Option<Change>, SignalingError> {
         let Some(owned) = self
-            .owned
-            .get(&reference)
-            .filter(|owned| !owned.retiring && owned.resource.is_lookup())
+            .current_owned(reference)
+            .filter(|owned| owned.resource.is_lookup())
         else {
             return Ok(None);
         };
@@ -92,7 +91,7 @@ impl NativeState {
         reference: u64,
         source: Option<wire::Track>,
     ) -> Result<Option<Change>, SignalingError> {
-        let Some(owned) = self.owned.get(&reference).filter(|owned| !owned.retiring) else {
+        let Some(owned) = self.current_owned(reference) else {
             return Ok(None);
         };
         let source_revision = match owned.confirmed.as_ref().and_then(logical_state) {

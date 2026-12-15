@@ -760,9 +760,16 @@ fn replacement_waits_for_cutoff_and_releases_its_memory() {
     let first = poll(&mut client, now).intent.unwrap();
     assert_eq!(first.revision, 1);
     client.stage(resource(), Some(spec(true, 4))).unwrap();
+    assert!(client.retaining(&resource()));
+    assert_eq!(client.reference(&resource()), None);
     let retire = poll(&mut client, now).intent.unwrap();
     assert_eq!(retire.resource, first.resource);
     assert!(matches!(retire.action, Some(Action::Retire(_))));
+    client.stage(resource(), None).unwrap();
+    assert!(client.retaining(&resource()));
+    client.stage(resource(), Some(spec(false, 3))).unwrap();
+    client.stage(resource(), Some(spec(true, 4))).unwrap();
+    assert_eq!(client.reference(&resource()), None);
     assert!(client.poll_web(now).unwrap().is_none());
     let retired = Outcome::Retired(wire::control_result::Retired {});
     assert_eq!(
@@ -807,6 +814,7 @@ fn replacement_waits_for_cutoff_and_releases_its_memory() {
     assert_eq!(reply(&mut client, now, &retire, 17, 1, retired).len(), 1);
     assert_eq!(client.retained_bytes, session_bytes);
     assert!(client.targets.is_empty());
-    assert!(client.retiring_resources.is_empty());
+    assert!(client.predecessors.is_empty());
+    assert!(client.pending_retirements.is_empty());
     assert!(client.owned.is_empty());
 }

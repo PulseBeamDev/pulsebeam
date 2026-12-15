@@ -124,7 +124,6 @@ struct Target {
     spec: wire::ResourceSpec,
     terminal_evaluation: Option<wire::ConfirmedState>,
     reference: Option<u64>,
-    waiting_for: Option<u64>,
     blocked: Option<Block>,
 }
 
@@ -169,7 +168,6 @@ struct Owned {
     sent: wire::ResourceSpec,
     confirmed: Option<wire::ConfirmedState>,
     selector_assembly: Option<SelectorAssembly>,
-    retiring: bool,
 }
 
 impl Owned {
@@ -217,8 +215,9 @@ pub(crate) struct NativeState {
     targets: BTreeMap<Resource, Target>,
     owned: BTreeMap<u64, Owned>,
     dirty: BTreeSet<Resource>,
-    retiring: BTreeSet<u64>,
-    retiring_resources: BTreeMap<Resource, u64>,
+    pending_retirements: BTreeSet<u64>,
+    // A predecessor outlives both its queued retirement and a removed target.
+    predecessors: BTreeMap<Resource, u64>,
     source_references: BTreeMap<String, BTreeSet<u64>>,
     self_participant: Option<wire::Participant>,
     session: Option<wire::SessionState>,
@@ -247,8 +246,8 @@ impl NativeState {
             targets: BTreeMap::new(),
             owned: BTreeMap::new(),
             dirty: BTreeSet::new(),
-            retiring: BTreeSet::new(),
-            retiring_resources: BTreeMap::new(),
+            pending_retirements: BTreeSet::new(),
+            predecessors: BTreeMap::new(),
             source_references: BTreeMap::new(),
             self_participant,
             session: None,
@@ -288,16 +287,10 @@ impl NativeState {
             spec.as_ref()
                 .is_none_or(|spec| !validation::declarations_equivalent(&old.spec, spec))
         });
-        let waiting_for = if replace {
-            previous_reference.or_else(|| self.retiring_resources.get(&resource).copied())
-        } else {
-            self.retiring_resources.get(&resource).copied()
-        };
         let mut next = spec.map(|spec| Target {
             spec,
             terminal_evaluation: None,
             reference: (!replace).then_some(previous_reference).flatten(),
-            waiting_for,
             blocked: None,
         });
         let already_sent = next
@@ -333,15 +326,12 @@ impl NativeState {
         });
         self.account(old_bytes, new_bytes)?;
         if replace && let Some(reference) = previous_reference {
-            if let Some(owned) = self.owned.get_mut(&reference) {
-                owned.retiring = true;
-            }
             self.take_selector_assembly(reference)?;
-            self.retiring.insert(reference);
-            self.retiring_resources.insert(resource.clone(), reference);
+            self.pending_retirements.insert(reference);
+            self.predecessors.insert(resource.clone(), reference);
         }
         if let Some(next) = next {
-            if next.waiting_for.is_none() && needs_send {
+            if needs_send && !self.predecessors.contains_key(&resource) {
                 self.dirty.insert(resource.clone());
             } else {
                 self.dirty.remove(&resource);
@@ -379,7 +369,6 @@ impl NativeState {
     ) {
         if matches!(target.blocked, Some(Block::Permission { declared_grant }) if declared_grant < grant)
             && target.reference.is_none()
-            && target.waiting_for.is_none()
         {
             if let Some(state) = target.terminal_evaluation.take() {
                 *retained_bytes = retained_bytes.saturating_sub(state.encoded_len());
@@ -394,13 +383,9 @@ impl NativeState {
         reference: u64,
         revision: u64,
         resource: &Resource,
-        spec: Option<wire::ResourceSpec>,
-        retiring: bool,
+        sent: wire::ResourceSpec,
     ) -> Result<(), SignalingError> {
         let previous = self.owned.get(&reference);
-        let sent = spec
-            .or_else(|| previous.map(|owned| owned.sent.clone()))
-            .ok_or(SignalingError::Invalid("missing retirement declaration"))?;
         let next = Owned {
             resource: resource.clone(),
             sent_revision: revision,
@@ -408,21 +393,22 @@ impl NativeState {
             sent,
             confirmed: previous.and_then(|owned| owned.confirmed.clone()),
             selector_assembly: None,
-            retiring,
         };
         let old_bytes = previous.map_or(0, Owned::retained_bytes);
         self.account(old_bytes, next.retained_bytes())?;
         self.owned.insert(reference, next);
         self.revision = revision;
-        if retiring {
-            self.retiring.remove(&reference);
-        } else {
-            if let Some(target) = self.targets.get_mut(resource) {
-                target.reference = Some(reference);
-            }
-            self.dirty.remove(resource);
+        if let Some(target) = self.targets.get_mut(resource) {
+            target.reference = Some(reference);
         }
+        self.dirty.remove(resource);
         Ok(())
+    }
+
+    fn current_owned(&self, reference: u64) -> Option<&Owned> {
+        self.owned
+            .get(&reference)
+            .filter(|owned| self.reference(&owned.resource) == Some(reference))
     }
 
     fn take_selector_assembly(
@@ -495,12 +481,9 @@ impl NativeState {
             .confirmed
             .as_ref()
             .is_none_or(|previous| previous.evaluated_revision != state.evaluated_revision);
-        let evaluates_current = !owned.retiring
-            && state.evaluated_revision == owned.sent_revision
+        let evaluates_current = state.evaluated_revision == owned.sent_revision
             && self.targets.get(&owned.resource).is_some_and(|target| {
-                target.reference == Some(reference)
-                    && target.waiting_for.is_none()
-                    && specs_equal(&owned.sent, &target.spec)
+                target.reference == Some(reference) && specs_equal(&owned.sent, &target.spec)
             });
         let resource = owned.resource.clone();
         let absent = match &state.value {
@@ -584,9 +567,12 @@ impl NativeState {
                     .insert(reference);
             }
         }
+        let predecessor_settled = terminal && self.predecessors.get(&resource) == Some(&reference);
+        if predecessor_settled {
+            self.predecessors.remove(&resource);
+        }
         if let Some(target) = self.targets.get_mut(&resource) {
-            if terminal && target.waiting_for == Some(reference) {
-                target.waiting_for = None;
+            if predecessor_settled {
                 self.dirty.insert(resource.clone());
             } else if target.reference == Some(reference) {
                 if terminal {
@@ -621,17 +607,12 @@ impl NativeState {
         }
         if terminal {
             self.owned.remove(&reference);
-            self.retiring.remove(&reference);
-            if self.retiring_resources.get(&resource) == Some(&reference) {
-                self.retiring_resources.remove(&resource);
-            }
+            self.pending_retirements.remove(&reference);
         } else if let Some(owned) = self.owned.get_mut(&reference) {
             owned.confirmed = Some(state.clone());
-            if !owned.retiring
-                && !owned.awaiting_evaluation()
+            if !owned.awaiting_evaluation()
                 && self.targets.get(&resource).is_some_and(|target| {
                     target.reference == Some(reference)
-                        && target.waiting_for.is_none()
                         && target.blocked.is_none()
                         && !specs_equal(&owned.sent, &target.spec)
                 })
@@ -678,7 +659,7 @@ impl NativeState {
     }
 
     pub(crate) fn retaining(&self, resource: &Resource) -> bool {
-        self.retiring_resources.contains_key(resource)
+        self.predecessors.contains_key(resource)
             || self
                 .targets
                 .get(resource)
@@ -761,7 +742,7 @@ impl NativeState {
             return None;
         }
         let owned = self.owned.get(&target.reference?)?;
-        if owned.retiring || owned.awaiting_evaluation() {
+        if owned.awaiting_evaluation() {
             return None;
         }
         let state = owned.confirmed.as_ref()?;
@@ -790,9 +771,7 @@ impl NativeState {
         let reference = target.reference?;
         let owned = self.owned.get(&reference)?;
         let state = logical_state(owned.confirmed.as_ref()?)?;
-        if owned.retiring || state.source.is_none() {
-            return None;
-        }
+        state.source.as_ref()?;
         Some((
             Offer {
                 reference,
@@ -810,7 +789,7 @@ impl NativeState {
         let confirmed = owned.confirmed.as_ref()?;
         let live = self.live(target.reference?)?;
         let installed = live.spec.as_ref()?;
-        if owned.retiring || installed.settings.as_ref()?.enabled != Some(true) {
+        if installed.settings.as_ref()?.enabled != Some(true) {
             return None;
         }
         let waiting = live.execution == wire::ExecutionStatus::WaitingForSource as i32;
@@ -845,7 +824,7 @@ impl NativeState {
             return None;
         };
         session_effect::credit_installed(
-            owned.retiring,
+            self.predecessors.contains_key(resource),
             state.evaluated_revision,
             owned.sent_revision,
             live.execution == wire::ExecutionStatus::Installed as i32,

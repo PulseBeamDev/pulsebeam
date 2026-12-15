@@ -190,6 +190,22 @@ impl NativeState {
             .min()
     }
 
+    fn mark_retirement_sent(
+        &mut self,
+        reference: u64,
+        revision: u64,
+    ) -> Result<(), SignalingError> {
+        let owned = self
+            .owned
+            .get_mut(&reference)
+            .ok_or(SignalingError::Invalid("missing retirement declaration"))?;
+        owned.sent_revision = revision;
+        self.revision = revision;
+        self.pending_retirements.remove(&reference);
+        self.web.control.sources.remove(reference);
+        Ok(())
+    }
+
     pub(crate) fn poll_web(&mut self, now: Duration) -> Result<Option<Vec<u8>>, SignalingError> {
         if self.terminal {
             return Ok(None);
@@ -197,45 +213,44 @@ impl NativeState {
         let lookup_work_pending = self.stage_web_lookups(now)?;
         for _ in 0..MAX_UPDATES_PER_TURN {
             let retirement = self
-                .retiring
+                .pending_retirements
                 .range((wire::datagram::WEB_RESOURCE_KEY_BIT + 1)..)
                 .next()
                 .copied();
-            let candidate = if let Some(reference) = retirement {
-                self.owned
-                    .get(&reference)
-                    .map(|owned| (owned.resource.clone(), Some(reference), None))
-            } else {
-                self.dirty
-                    .iter()
-                    .filter(|resource| !resource.is_lookup())
-                    .find_map(|resource| {
-                        let target = self.targets.get(resource)?;
-                        if target.blocked.is_some()
-                            || target.waiting_for.is_some()
-                            || target
-                                .reference
-                                .and_then(|reference| self.owned.get(&reference))
-                                .is_some_and(|owned| {
-                                    owned.awaiting_evaluation()
-                                        && !matches!(
-                                            owned
-                                                .confirmed
-                                                .as_ref()
-                                                .and_then(|state| state.value.as_ref()),
-                                            Some(wire::confirmed_state::Value::Owned(_))
-                                        )
-                                })
-                        {
-                            return None;
-                        }
-                        Some((
-                            resource.clone(),
-                            target.reference,
-                            Some(target.spec.clone()),
-                        ))
-                    })
-            };
+            if let Some(reference) = retirement {
+                let revision = self.next_revision()?;
+                self.web
+                    .control
+                    .retire_resource(reference, revision, now)
+                    .map_err(|_| SignalingError::Encode)?;
+                self.mark_retirement_sent(reference, revision)?;
+                continue;
+            }
+            let candidate = self
+                .dirty
+                .iter()
+                .filter(|resource| !resource.is_lookup())
+                .find_map(|resource| {
+                    let target = self.targets.get(resource)?;
+                    if target.blocked.is_some()
+                        || target
+                            .reference
+                            .and_then(|reference| self.owned.get(&reference))
+                            .is_some_and(|owned| {
+                                owned.awaiting_evaluation()
+                                    && !matches!(
+                                        owned
+                                            .confirmed
+                                            .as_ref()
+                                            .and_then(|state| state.value.as_ref()),
+                                        Some(wire::confirmed_state::Value::Owned(_))
+                                    )
+                            })
+                    {
+                        return None;
+                    }
+                    Some((resource.clone(), target.reference, target.spec.clone()))
+                });
             let Some((resource, previous, spec)) = candidate else {
                 break;
             };
@@ -251,26 +266,20 @@ impl NativeState {
             if matches!(resource, Resource::SubscriptionSelector(_)) {
                 web.control.sources.remove(reference);
             }
-            if let Some(spec) = &spec {
-                let (action, attachment) = intent(&web.bootstrap, spec, previous)?;
-                web.control
-                    .submit_shared(
-                        web.generation,
-                        wire::ControlIntent {
-                            resource: reference,
-                            revision,
-                            action: Some(action),
-                        },
-                        attachment,
-                        now,
-                    )
-                    .map_err(|_| SignalingError::Encode)?;
-            } else {
-                web.control
-                    .retire_resource(reference, revision, now)
-                    .map_err(|_| SignalingError::Encode)?;
-            }
-            self.mark_desired_sent(reference, revision, &resource, spec, retirement.is_some())?;
+            let (action, attachment) = intent(&web.bootstrap, &spec, previous)?;
+            web.control
+                .submit_shared(
+                    web.generation,
+                    wire::ControlIntent {
+                        resource: reference,
+                        revision,
+                        action: Some(action),
+                    },
+                    attachment,
+                    now,
+                )
+                .map_err(|_| SignalingError::Encode)?;
+            self.mark_desired_sent(reference, revision, &resource, spec)?;
         }
         let web = &mut self.web;
         web.lookup_work_pending = lookup_work_pending;
@@ -380,8 +389,8 @@ impl NativeState {
         let waiting = matches!(outcome, Some(Outcome::Waiting(_)));
         let value = match outcome {
             Some(Outcome::Selector(_))
-                if !owned.retiring
-                    && matches!(owned.resource, Resource::SubscriptionSelector(_)) =>
+                if matches!(owned.resource, Resource::SubscriptionSelector(_))
+                    && self.predecessors.get(&owned.resource) != Some(&reference) =>
             {
                 web.control.sources.selector(reference, revision, now);
                 return Ok(self
