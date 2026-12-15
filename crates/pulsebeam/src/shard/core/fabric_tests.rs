@@ -1114,7 +1114,6 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
         tx: tx.clone(),
         result: reply,
     });
-    let runtime = &mut execution.runtime;
     assert!(!origin.has_exports());
     assert!(receipt.try_recv().is_err());
     assert!(!tx.request_refresh(request.clone(), now));
@@ -1125,22 +1124,22 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     origin.export(tx.clone(), duplicate);
     crate::fabric::turn(&mut driver);
     assert!(!outcome.try_recv().unwrap());
-    let refresh = |_, ssrc| {
+    let primary = execution.runtime.publisher_primary(source).unwrap();
+    let mut refresh = crate::fabric::FabricRefresh::new(NonZeroU32::new(primary).unwrap());
+    let send = |ssrc| {
         assert_eq!(ssrc, 123);
         true
     };
     assert!(tx.request_refresh(request.clone(), now));
     assert!(inbox.take(0, || false));
-    assert!(runtime.request_publisher_refresh(source, now, refresh));
+    assert!(refresh.request(now, send));
     let retry = now + crate::track::KEYFRAME_DEBOUNCE;
     assert!(tx.request_refresh(request.clone(), now));
     assert!(!inbox.take(0, || {
-        runtime.publisher_refresh_deadline(source, retry - Duration::from_millis(1)) == Some(retry)
+        refresh.blocked_until(retry - Duration::from_millis(1)) == Some(retry)
     }));
-    assert!(inbox.take(0, || {
-        runtime.publisher_refresh_deadline(source, retry).is_some()
-    }));
-    assert!(runtime.request_publisher_refresh(source, retry, refresh));
+    assert!(inbox.take(0, || { refresh.blocked_until(retry).is_some() }));
+    assert!(refresh.request(retry, send));
     assert!(tx.request_refresh(request.clone(), retry));
     tx.retire_publisher();
     crate::fabric::turn(&mut driver);

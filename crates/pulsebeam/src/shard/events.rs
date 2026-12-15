@@ -250,19 +250,6 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
             ));
     }
 
-    fn refresh_geometry(
-        &mut self,
-        source: super::router::FabricSourceHandle,
-        now: pulsebeam_runtime::time::Instant,
-        send: impl FnOnce(u32) -> bool,
-    ) {
-        if let Some(runtime) = &mut self.runtime {
-            runtime.request_publisher_refresh(source, now, |owner, ssrc| {
-                owner == self.key && send(ssrc)
-            });
-        }
-    }
-
     #[inline]
     fn exit(&mut self) {
         self.pipeline

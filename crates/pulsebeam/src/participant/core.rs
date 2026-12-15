@@ -158,6 +158,7 @@ struct BoundFabricIngress {
     fanout: TrackHandle,
     ingress: RtpIngress,
     publisher_source: FabricSourceHandle,
+    refresh: Option<crate::fabric::FabricRefresh>,
     geometry_refresh_at: Option<Instant>,
     direct_refresh: Option<crate::fabric::RefreshInbox>,
     loss_measurement: FabricLossMeasurement,
@@ -1398,7 +1399,16 @@ impl Connection {
         else {
             return false;
         };
+        let refresh = if ingress.refreshable() {
+            let Some(ssrc) = std::num::NonZeroU32::new(ingress.primary_ssrc()) else {
+                return false;
+            };
+            Some(crate::fabric::FabricRefresh::new(ssrc))
+        } else {
+            None
+        };
         entry.insert(Box::new(BoundFabricIngress {
+            refresh,
             publication,
             fanout,
             ingress,
@@ -1428,8 +1438,8 @@ impl Connection {
         &'a mut self,
         now: Instant,
         repairs: &'a mut Vec<(FabricSourceHandle, u32, crate::fabric::RepairRequest)>,
-        mut defer: impl FnMut(FabricSourceHandle) -> bool + 'a,
-    ) -> impl Iterator<Item = FabricSourceHandle> + 'a {
+        deadline: &'a mut Option<Instant>,
+    ) -> impl Iterator<Item = (FabricSourceHandle, u32)> + 'a {
         let unix_now = native_data::unix_now();
         let native_rtp = &self.native_rtp;
         let upstream = &mut self.upstream;
@@ -1456,7 +1466,16 @@ impl Connection {
                     .repairs()
                     .map(|request| (source, binding.ingress.primary_ssrc(), request)),
             );
-            inbox.take(unix_now, || defer(source)).then_some(source)
+            let refresh = binding.refresh.as_ref()?;
+            inbox
+                .take(unix_now, || {
+                    let Some(until) = refresh.blocked_until(now) else {
+                        return false;
+                    };
+                    *deadline = Some(deadline.map_or(until, |at| at.min(until)));
+                    true
+                })
+                .then_some((source, binding.ingress.primary_ssrc()))
         })
     }
 
@@ -1482,9 +1501,22 @@ impl Connection {
         self.feedback_binding(source, ssrc) && self.transport.request_fabric_repair(ssrc, position)
     }
 
-    pub(crate) fn request_fabric_refresh(&mut self, source: FabricSourceHandle, ssrc: u32) -> bool {
-        let sent =
-            self.feedback_binding(source, ssrc) && self.transport.request_fabric_refresh(ssrc);
+    pub(crate) fn request_fabric_refresh(
+        &mut self,
+        source: FabricSourceHandle,
+        ssrc: u32,
+        now: Instant,
+    ) -> bool {
+        let sent = self.feedback_binding(source, ssrc)
+            && self
+                .media_ingress
+                .get_mut(&ssrc)
+                .and_then(|binding| binding.refresh.as_mut())
+                .is_some_and(|refresh| {
+                    refresh.request(now, |primary| {
+                        self.transport.request_fabric_refresh(primary)
+                    })
+                });
         #[cfg(feature = "sim")]
         if sent
             && self.media_ingress.get(&ssrc).is_some_and(|binding| {
@@ -1659,7 +1691,7 @@ impl Connection {
                 let Ok(rid) = rid.as_deref().map(crate::media::Rid::new).transpose() else {
                     return;
                 };
-                self.measure_incoming_rtp(packet, mid, rid, now, events);
+                self.measure_incoming_rtp(packet, mid, rid, now);
             }
             Event::SenderReport(report) => self.handle_sender_report(now, report, events),
             Event::EncodingDiscovered(info) => {
@@ -1953,7 +1985,6 @@ impl Connection {
         mid: Mid,
         rid: Option<crate::media::Rid>,
         now: Instant,
-        events: &mut impl ParticipantSink,
     ) {
         let ssrc = rtp.header.ssrc;
         if !self.fabric_io_authorized() || self.authorization_expiry.is_none() {
@@ -1974,9 +2005,7 @@ impl Connection {
             && self.native_rtp.requires_dd_fabric(ssrc)
             && binding.geometry_refresh_due(rtp.arrival.into())
         {
-            events.refresh_geometry(source, now, |primary| {
-                primary == ssrc && self.request_fabric_refresh(source, primary)
-            });
+            self.request_fabric_refresh(source, ssrc, now);
         }
     }
 

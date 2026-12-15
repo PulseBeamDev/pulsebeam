@@ -22,12 +22,6 @@ pub(crate) trait ParticipantSink {
         enabled: bool,
     );
     fn unsubscribe_owned(&mut self, reference: u64, source_room: crate::entity::ProjectRoomKey);
-    fn refresh_geometry(
-        &mut self,
-        source: crate::shard::router::FabricSourceHandle,
-        now: pulsebeam_runtime::time::Instant,
-        send: impl FnOnce(u32) -> bool,
-    );
     fn exit(&mut self);
 
     fn publish_fabric_media(
@@ -132,14 +126,6 @@ pub mod test_utils {
             _source_room: crate::entity::ProjectRoomKey,
         ) {
             self.owned_unsubscribes.push(reference);
-        }
-
-        fn refresh_geometry(
-            &mut self,
-            _source: crate::shard::router::FabricSourceHandle,
-            _now: pulsebeam_runtime::time::Instant,
-            _send: impl FnOnce(u32) -> bool,
-        ) {
         }
 
         fn exit(&mut self) {

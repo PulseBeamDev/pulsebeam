@@ -509,17 +509,13 @@ impl ShardExecution {
                     index = index.saturating_add(1);
                     continue;
                 }
-                let registry = &mut self.registry;
-                let refreshed =
-                    self.runtime
-                        .request_publisher_refresh(source, now, |owner, ssrc| {
-                            owner == publisher
-                                && registry.resolve_mut(owner).is_some_and(|participant| {
-                                    participant.request_fabric_refresh(source, ssrc)
-                                })
-                        });
+                let refreshed = self.runtime.publisher_primary(source).is_some_and(|ssrc| {
+                    self.registry
+                        .resolve_mut(publisher)
+                        .is_some_and(|owner| owner.request_fabric_refresh(source, ssrc, now))
+                });
                 if refreshed {
-                    registry.wake_rtc(publisher);
+                    self.registry.wake_rtc(publisher);
                 }
                 // Initial feedback establishes a real window, which may arrive
                 // before any child can see the keyframe. Request one more once
@@ -983,13 +979,9 @@ impl ShardExecution {
             return None;
         }
         let encoding = ingress.source_encoding()?;
-        let source = self.runtime.install_fabric_source(
-            track,
-            publisher,
-            emission,
-            refresh,
-            Some(encoding),
-        )?;
+        let source =
+            self.runtime
+                .install_fabric_source(track, publisher, emission, Some(encoding))?;
         if !self.attach_fabric_ingress(source, publisher, ingress) {
             self.runtime.retire_fabric_source(source);
             return None;
@@ -1041,13 +1033,8 @@ impl ShardExecution {
             rid: None,
             payload_type: (emission.profile() as u8).into(),
         });
-        self.runtime.install_fabric_source(
-            track,
-            publisher,
-            emission,
-            refresh_ssrc.is_some(),
-            encoding,
-        )
+        self.runtime
+            .install_fabric_source(track, publisher, emission, encoding)
     }
 
     fn attach_fabric_ingress(
@@ -1207,23 +1194,15 @@ impl ShardExecution {
         let mut deadline = owner.poll_channel_feedback(now);
         let mut repairs = Vec::new();
         let sources = owner
-            .take_direct_refreshes(now, &mut repairs, |source| {
-                let Some(until) = runtime.publisher_refresh_deadline(source, now) else {
-                    return false;
-                };
-                deadline = Some(deadline.map_or(until, |at| at.min(until)));
-                true
-            })
+            .take_direct_refreshes(now, &mut repairs, &mut deadline)
             .collect::<Vec<_>>();
         for (source, ssrc, request) in repairs {
             runtime.request_publisher_repair(source, now, request, |position| {
                 owner.request_fabric_repair(source, ssrc, position)
             });
         }
-        for source in sources {
-            runtime.request_publisher_refresh(source, now, |_, ssrc| {
-                owner.request_fabric_refresh(source, ssrc)
-            });
+        for (source, ssrc) in sources {
+            owner.request_fabric_refresh(source, ssrc, now);
         }
         deadline
     }

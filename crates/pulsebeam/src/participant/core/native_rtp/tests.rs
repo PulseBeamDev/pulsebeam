@@ -599,7 +599,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         };
         participant.handle_event(now, Event::EncodingDiscovered(info), &mut sink);
         for incoming in keyframe(ssrc, 1000, now) {
-            participant.measure_incoming_rtp(incoming, Mid::from("camera"), None, now, &mut sink);
+            participant.measure_incoming_rtp(incoming, Mid::from("camera"), None, now);
         }
         assert_eq!(
             participant.native_rtp.fabric_measurement_slot(ssrc),

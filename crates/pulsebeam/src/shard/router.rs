@@ -1,4 +1,3 @@
-use crate::fabric::FabricRefresh;
 use crate::fabric::{Emission, MAX_BRANCHES, Rejection};
 use crate::id::ShardId;
 use crate::keys::ParticipantHandle;
@@ -70,10 +69,7 @@ impl Drop for NetworkChild {
 }
 
 enum FabricIngress {
-    Publisher {
-        participant: ParticipantHandle,
-        refresh: Option<FabricRefresh>,
-    },
+    Publisher(ParticipantHandle),
     Network {
         incarnation: NonZeroU64,
         children: Vec<NetworkChild>,
@@ -98,7 +94,7 @@ impl FabricIngress {
 
     fn publisher(&self) -> Option<ParticipantHandle> {
         match self {
-            Self::Publisher { participant, .. } => Some(*participant),
+            Self::Publisher(participant) => Some(*participant),
             Self::Network { .. } => None,
         }
     }
@@ -300,7 +296,6 @@ impl ShardRuntime {
         track: TrackHandle,
         publisher: ParticipantHandle,
         emission: Emission,
-        refreshable: bool,
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
     ) -> Option<FabricSourceHandle> {
         let bound = self.tracks.get_mut(track)?;
@@ -314,27 +309,19 @@ impl ShardRuntime {
                 bound.id.kind(),
                 encoding,
                 emission,
-                |ingress| matches!(ingress, FabricIngress::Publisher { participant, .. } if *participant == publisher),
+                |ingress| ingress.publisher() == Some(publisher),
             )
             || !fabric_profile_fits(bound.id.kind(), emission)
         {
             return None;
         }
-        let refresh_ssrc = if refreshable {
-            Some(std::num::NonZeroU32::new(*encoding?.primary)?)
-        } else {
-            None
-        };
         let source = FabricSourceHandle::allocate()?;
         self.fabric_sources.insert(
             source,
             FabricSource {
                 track,
                 encoding,
-                ingress: FabricIngress::Publisher {
-                    participant: publisher,
-                    refresh: refresh_ssrc.map(FabricRefresh::new),
-                },
+                ingress: FabricIngress::Publisher(publisher),
                 emission,
                 direct_publisher: None,
                 media: None,
@@ -706,7 +693,7 @@ impl ShardRuntime {
         let Some(bound) = self.fabric_sources.get_mut(&source) else {
             return false;
         };
-        let FabricIngress::Publisher { participant, .. } = bound.ingress else {
+        let FabricIngress::Publisher(participant) = bound.ingress else {
             return false;
         };
         if participant != publisher
@@ -773,7 +760,7 @@ impl ShardRuntime {
             .fabric_sources
             .get_mut(&source)
             .ok_or(Rejection::Binding)?;
-        let FabricIngress::Publisher { participant, .. } = &bound.ingress else {
+        let FabricIngress::Publisher(participant) = &bound.ingress else {
             return Err(Rejection::Binding);
         };
         if *participant != publisher {
@@ -824,16 +811,8 @@ impl ShardRuntime {
         Ok(())
     }
 
-    pub(super) fn publisher_refresh_deadline(
-        &self,
-        source: FabricSourceHandle,
-        now: Instant,
-    ) -> Option<Instant> {
-        let FabricIngress::Publisher { refresh, .. } = &self.fabric_sources.get(&source)?.ingress
-        else {
-            return None;
-        };
-        refresh.as_ref()?.blocked_until(now)
+    pub(super) fn publisher_primary(&self, source: FabricSourceHandle) -> Option<u32> {
+        Some(*self.fabric_sources.get(&source)?.encoding?.primary)
     }
 
     pub(super) fn request_publisher_repair(
@@ -858,26 +837,6 @@ impl ShardRuntime {
             |p| media.identity.can_replay(p, now.into_std()),
             || send(position),
         );
-    }
-
-    pub(super) fn request_publisher_refresh(
-        &mut self,
-        source: FabricSourceHandle,
-        now: Instant,
-        request: impl FnOnce(ParticipantHandle, u32) -> bool,
-    ) -> bool {
-        let Some(FabricIngress::Publisher {
-            participant,
-            refresh: Some(refresh),
-            ..
-        }) = self
-            .fabric_sources
-            .get_mut(&source)
-            .map(|bound| &mut bound.ingress)
-        else {
-            return false;
-        };
-        refresh.request(now, |ssrc| request(*participant, ssrc))
     }
 
     pub(crate) fn install_track(
@@ -976,7 +935,7 @@ mod tests {
             let track = runtime.install_track(publication, None, Some(publisher), None);
             let emission = Emission::new(profile, &[]).unwrap();
             let source = runtime
-                .install_fabric_source(track, publisher, emission, false, Some(encoding))
+                .install_fabric_source(track, publisher, emission, Some(encoding))
                 .unwrap();
             assert_eq!(runtime.fabric_sources[&source].emission, emission);
             assert_eq!(runtime.fabric_source_for_track(track), Some(source));
@@ -986,7 +945,6 @@ mod tests {
                         track,
                         publisher,
                         emission,
-                        false,
                         Some(RtpSourceEncoding {
                             primary: 74_u32.into(),
                             ..encoding
@@ -1018,7 +976,7 @@ mod tests {
         };
         let install = |runtime: &mut ShardRuntime, emission, encoding: RtpSourceEncoding| {
             let handle =
-                runtime.install_fabric_source(track, publisher, emission, true, Some(encoding))?;
+                runtime.install_fabric_source(track, publisher, emission, Some(encoding))?;
             runtime.attach_direct_publisher(handle, None, None)?;
             Some(handle)
         };
@@ -1067,7 +1025,7 @@ mod tests {
         let emission = Emission::new(pulsebeam_core::fabric::Profile::H264, &[]).unwrap();
         let bind = |runtime: &mut ShardRuntime| {
             runtime
-                .install_fabric_source(key, publisher, emission, false, None)
+                .install_fabric_source(key, publisher, emission, None)
                 .unwrap()
         };
         let source = bind(&mut runtime);
