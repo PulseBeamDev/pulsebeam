@@ -50,14 +50,44 @@ struct Placement;
 
 impl Signaling for Placement {
     async fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse> {
-        let mut request = request.clone();
-        request.headers.push(HttpHeader {
-            name: "x-forwarded-proto".into(),
-            value: "https".into(),
-        });
-        super::http_client::sim_placement(request)
+        use pulsebeam_agent_core::HttpMethod;
+        let method = match request.method {
+            HttpMethod::Post => http::Method::POST,
+            HttpMethod::Patch => http::Method::PATCH,
+            HttpMethod::Delete => http::Method::DELETE,
+        };
+        let origin = request
+            .uri
+            .strip_prefix("https://")
+            .context("Lite HTTPS origin")?;
+        let mut builder = http::Request::builder()
+            .method(method)
+            .uri(format!("http://{origin}"))
+            .header("x-forwarded-proto", "https");
+        for header in &request.headers {
+            builder = builder.header(header.name.as_str(), header.value.as_str());
+        }
+        let response = super::http_client::create_http_client()
+            .execute(builder.body(request.body.clone())?)
             .await
-            .context("simulated Lite signaling")
+            .map_err(anyhow::Error::from_boxed)
+            .context("simulated Lite signaling")?;
+        let (parts, body) = response.into_parts();
+        Ok(HttpResponse {
+            effective_uri: None,
+            status: parts.status.as_u16(),
+            headers: parts
+                .headers
+                .iter()
+                .filter_map(|(name, value)| {
+                    Some(HttpHeader {
+                        name: name.as_str().into(),
+                        value: value.to_str().ok()?.into(),
+                    })
+                })
+                .collect(),
+            body,
+        })
     }
 }
 
