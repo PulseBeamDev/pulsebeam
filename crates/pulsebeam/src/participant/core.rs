@@ -207,16 +207,14 @@ impl BoundFabricIngress {
         self.publisher.origin().publication()
     }
 
-    fn active(&self, native: &native_rtp::NativeRtp, upstream: &UpstreamAllocator) -> bool {
-        if !self.publisher.origin().is_live() {
-            return false;
-        }
-        let ssrc = self.ingress.primary_ssrc();
-        if native.owns_encoding(ssrc) {
-            native.admits_ingress(ssrc, self.publication(), self.fanout)
-        } else {
-            upstream.track_fanout(self.publication()) == Some(self.fanout)
-        }
+    fn active(&self, native: &native_rtp::NativeRtp, whip: bool) -> bool {
+        self.publisher.origin().is_live()
+            && (whip
+                || native.admits_ingress(
+                    self.ingress.primary_ssrc(),
+                    self.publication(),
+                    self.fanout,
+                ))
     }
 
     fn request_refresh(&mut self, now: Instant, transport: &mut RtcDriver) -> bool {
@@ -248,18 +246,18 @@ impl BoundFabricIngress {
         rtp: pulsebeam_rtc::AuthenticatedRtp<'_>,
         clock: Option<&mut crate::clock::reference::MediaClock>,
     ) -> Result<(), crate::fabric::Rejection> {
-        if !rtp.is_repair && !rtp.wire_payload().is_empty() {
-            self.loss_measurement
-                .observe_primary(rtp.wire_header().sequence);
-        }
         use crate::fabric::Rejection;
         use pulsebeam_core::fabric::{
             WireError,
             media_source::{Admission, Rejected},
         };
+        let primary = (!rtp.is_repair).then(|| rtp.wire_header().sequence);
         let Ok(Some(input)) = self.ingress.prepare(rtp) else {
             return Ok(());
         };
+        if let Some(sequence) = primary {
+            self.loss_measurement.observe_primary(sequence);
+        }
         let reference = clock.and_then(|clock| clock.now(now));
         let mut timing = None;
         let admission = self.ingress.admit(&input, now, |arrival, timestamp| {
@@ -510,14 +508,7 @@ impl Connection {
                 self.retain_media_ingress(|binding| {
                     binding.publication() != publication_id || binding.fanout == key
                 });
-                let native_rtp = self.native_rtp.bind_source(publication_id, key);
-                if publication_id.kind() != TrackKind::Data
-                    && (native_rtp
-                        || (!self.upstream.owns_managed_track(publication_id)
-                            && self.upstream.mid_for_track_id(publication_id).is_some()))
-                {
-                    self.upstream.bind_track_handle(publication_id, key);
-                }
+                self.native_rtp.bind_source(publication_id, key);
                 if let Some((meta, sources)) = self.install_rtp_publication(publication_id, key) {
                     for (encoding, source) in sources {
                         events.source_ready(meta.clone(), encoding, source);
@@ -532,11 +523,6 @@ impl Connection {
                 self.retain_media_ingress(|binding| {
                     binding.publication() != publication_id || binding.fanout != key
                 });
-                if publication_id.kind() != TrackKind::Data
-                    && !self.upstream.owns_managed_track(publication_id)
-                {
-                    self.upstream.unbind_track_handle(publication_id, key);
-                }
             }
         }
     }
@@ -1472,15 +1458,13 @@ impl Connection {
         Ok(())
     }
 
-    pub(crate) fn prepare_whip_rtp_ingress(
+    fn prepare_whip_rtp_ingress(
         &mut self,
         publication: PublicationKey,
-        fanout: TrackHandle,
     ) -> Option<(crate::track::TrackMeta, RtpIngress)> {
         if self.signaling_profile != SignalingProtocol::Whip
             || self.authorization_expiry.is_none()
             || !self.fabric_io_authorized()
-            || self.upstream.track_fanout(publication) != Some(fanout)
         {
             return None;
         }
@@ -1500,23 +1484,25 @@ impl Connection {
         track: TrackHandle,
     ) -> Option<(crate::track::TrackMeta, InstalledSources)> {
         if let Some((meta, group)) = self.prepare_dd_fabric_ingress(publication, track) {
-            return Some((meta, self.install_encodings(publication, group)?));
+            return Some((meta, self.install_encodings(publication, track, group)?));
         }
         let (meta, ingress) = self
             .prepare_local_rtp_ingress(publication, track)
-            .or_else(|| self.prepare_whip_rtp_ingress(publication, track))?;
-        Some((meta, self.install_encodings(publication, [ingress])?))
+            .or_else(|| self.prepare_whip_rtp_ingress(publication))?;
+        Some((meta, self.install_encodings(publication, track, [ingress])?))
     }
 
     pub(crate) fn install_encodings(
         &mut self,
         publication: PublicationKey,
+        fanout: TrackHandle,
         inputs: impl IntoIterator<Item = RtpIngress> + AsRef<[RtpIngress]>,
     ) -> Option<InstalledSources> {
-        let fanout = self
-            .native_rtp
-            .source_fanout(publication)
-            .or_else(|| self.upstream.track_fanout(publication))?;
+        if self.signaling_profile != SignalingProtocol::Whip
+            && self.native_rtp.source_fanout(publication) != Some(fanout)
+        {
+            return None;
+        }
         let group = inputs.as_ref();
         if !self.fabric_io_authorized()
             || group.is_empty()
@@ -1531,6 +1517,11 @@ impl Connection {
         for (index, ingress) in group.iter().enumerate() {
             let encoding = ingress.source_encoding()?;
             let emission = ingress.emission();
+            if self.signaling_profile == SignalingProtocol::Whip
+                && self.upstream.slot_for_mid(ingress.mid()?)?.1 != publication
+            {
+                return None;
+            }
             if !emission.fits(publication.kind())
                 || self.media_ingress.contains_key(&encoding.primary)
                 || group.len() > 1
@@ -1737,7 +1728,10 @@ impl Connection {
                 binding.interest = None;
                 expired.push(binding.publication());
             }
-            let active = !fenced && binding.active(&self.native_rtp, &self.upstream);
+            let active = binding.active(
+                &self.native_rtp,
+                self.signaling_profile == SignalingProtocol::Whip,
+            );
             if let Some(mut interest) = binding.interest.take() {
                 if interest.refresh_at.is_some_and(|at| now >= at) {
                     // A keyframe requested to establish a window may precede the
@@ -1848,7 +1842,7 @@ impl Connection {
         if self.media_ingress.is_empty() || !self.fabric_io_authorized() {
             return self.transport.poll_output(None);
         }
-        let upstream = &self.upstream;
+        let whip = self.signaling_profile == SignalingProtocol::Whip;
         let native_rtp = &self.native_rtp;
         let native_authorized = self.authorization_expiry.is_some();
         let ingress = &mut self.media_ingress;
@@ -1856,26 +1850,8 @@ impl Connection {
             let Some(binding) = ingress.get_mut(&rtp.primary_ssrc) else {
                 return;
             };
-            if !binding.publisher.origin().is_live() {
-                return;
-            }
-            let Ok(mid) = Mid::new(rtp.mid) else {
-                return;
-            };
-            let authorized = if native_rtp.owns_encoding(rtp.primary_ssrc) {
-                native_authorized
-                    && native_rtp.admits_ingress(
-                        rtp.primary_ssrc,
-                        binding.publication(),
-                        binding.fanout,
-                    )
-            } else {
-                upstream.track_fanout(binding.publication()) == Some(binding.fanout)
-                    && upstream
-                        .slot_for_mid(mid)
-                        .is_some_and(|(_, publication)| publication == binding.publication())
-            };
-            if authorized
+            if (whip || native_authorized)
+                && binding.active(native_rtp, whip)
                 && let Err(crate::fabric::Rejection::Conflict) =
                     binding.input(now, rtp, self.media_clock.as_mut())
             {
@@ -2833,10 +2809,16 @@ mod upstream_route_table_tests {
             Some(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0));
         assert!(
             connection
-                .install_encodings(publication_id, [low()])
+                .install_encodings(publication_id, old, [low()])
                 .is_none()
         );
         connection.authorization_expiry = None;
+        let wrong_kind = PublicationKey::Audio(publication_id.publication_id());
+        assert!(
+            connection
+                .install_encodings(wrong_kind, old, [low()])
+                .is_none()
+        );
         for conflict in [
             ingress(77, "h", true),
             ingress(78, "q", true),
@@ -2844,7 +2826,7 @@ mod upstream_route_table_tests {
         ] {
             assert!(
                 connection
-                    .install_encodings(publication_id, [low(), conflict])
+                    .install_encodings(publication_id, old, [low(), conflict])
                     .is_none()
             );
         }
@@ -2853,6 +2835,7 @@ mod upstream_route_table_tests {
         let sources = connection
             .install_encodings(
                 publication_id,
+                old,
                 [low(), ingress(78, "h", true), ingress(79, "f", true)],
             )
             .unwrap();
@@ -2860,7 +2843,7 @@ mod upstream_route_table_tests {
         assert_eq!(sources.len(), 3);
         assert!(
             connection
-                .install_encodings(publication_id, [ingress(80, "x", true)])
+                .install_encodings(publication_id, old, [ingress(80, "x", true)])
                 .is_none()
         );
         connection.media_ingress[&78].publisher.fence();
@@ -2878,7 +2861,7 @@ mod upstream_route_table_tests {
         );
         assert!(sources.iter().all(|(_, source)| !source.is_live()));
         let replacement = connection
-            .install_encodings(publication_id, [low()])
+            .install_encodings(publication_id, current, [low()])
             .unwrap();
         assert_ne!(replacement[0].1.incarnation(), sources[0].1.incarnation());
         connection.apply(
@@ -2890,14 +2873,7 @@ mod upstream_route_table_tests {
             !connection.media_ingress.is_empty(),
             "late removal cannot clear the successor"
         );
-        assert_eq!(
-            connection.upstream.track_fanout(publication_id),
-            Some(current)
-        );
-        assert_eq!(connection.upstream.track_for_fanout(old), None);
-        assert_eq!(
-            connection.upstream.track_for_fanout(current),
-            Some(publication_id)
-        );
+        assert!(replacement[0].1.is_live());
+        assert_eq!(connection.media_ingress[&77].fanout, current);
     }
 }

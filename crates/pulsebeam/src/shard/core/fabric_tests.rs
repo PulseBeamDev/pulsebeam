@@ -736,7 +736,7 @@ impl FabricRtpFixture {
         let connection = self.publisher().connection_id;
         let origin = self.publisher_execution();
         origin.registry.resolve_mut(publisher).unwrap().fabric = Some(control.clone());
-        origin.runtime.install_track(publication, Some(connection));
+        let binding = origin.runtime.install_track(publication, Some(connection));
         assert!(origin.apply_participant_effect(
             connection,
             crate::participant::ParticipantEffect::TrackPublished {
@@ -747,7 +747,7 @@ impl FabricRtpFixture {
             .registry
             .resolve_mut(publisher)
             .unwrap()
-            .install_encodings(publication, [ingress])
+            .install_encodings(publication, binding, [ingress])
             .unwrap()
             .pop()
             .unwrap();

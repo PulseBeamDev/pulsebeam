@@ -126,8 +126,10 @@ impl NativeRtp {
         }
     }
 
-    fn detach(&mut self, reference: u64) -> Option<(PublicationKey, Option<TrackHandle>)> {
-        let source = self.publications.get_mut(&reference)?;
+    fn detach(&mut self, reference: u64) {
+        let Some(source) = self.publications.get_mut(&reference) else {
+            return;
+        };
         self.active.remove(&reference);
         let publication_id = source.track.id();
         if self.tracks.get(publication_id.as_bytes()) == Some(&reference) {
@@ -143,7 +145,7 @@ impl NativeRtp {
                 self.ssrcs.remove(&encoding.primary);
             }
         }
-        Some((publication_id, source.fanout.take()))
+        source.fanout = None;
     }
 }
 
@@ -153,8 +155,6 @@ fn execution_bytes(spec_bytes: usize, encodings: usize) -> usize {
     std::mem::size_of::<RtpPublication>()
         .saturating_add(std::mem::size_of::<(usize, crate::track::UpstreamTrack)>())
         .saturating_add(std::mem::size_of::<((u8, [u8; 16]), UpstreamSlotKey)>())
-        .saturating_add(std::mem::size_of::<((u8, [u8; 16]), TrackHandle)>())
-        .saturating_add(std::mem::size_of::<(u64, PublicationKey)>())
         .saturating_add(256)
         .saturating_mul(12)
         .saturating_add(
@@ -564,9 +564,6 @@ impl Connection {
             .publications
             .into_values()
         {
-            if let Some(handle) = source.fanout {
-                self.upstream.unbind_track_handle(source.track.id(), handle);
-            }
             if !source.retiring {
                 for encoding in &source.binding.description().encodings {
                     self.transport.retire_encoding(encoding.primary);
@@ -608,7 +605,7 @@ impl Connection {
         {
             return;
         }
-        self.detach_native_rtp(reference);
+        self.native_rtp.detach(reference);
         let Some(source) = self.native_rtp.publications.get_mut(&reference) else {
             return;
         };
@@ -639,17 +636,11 @@ impl Connection {
         events.unpublish_owned_track(meta, reference);
     }
 
-    fn detach_native_rtp(&mut self, reference: u64) {
-        if let Some((track, Some(handle))) = self.native_rtp.detach(reference) {
-            self.upstream.unbind_track_handle(track, handle);
-        }
-    }
-
     pub(super) fn fence_native_resource(&mut self, reference: u64) {
         self.native_execution.fence(reference);
         self.fence_native_data(reference);
         self.fence_native_receiver(reference);
-        self.detach_native_rtp(reference);
+        self.native_rtp.detach(reference);
         if let Some(source) = self.native_rtp.publications.get_mut(&reference) {
             source.enabled = false;
             for encoding in &source.binding.description().encodings {

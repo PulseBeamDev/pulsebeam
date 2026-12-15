@@ -1,7 +1,6 @@
 #[cfg(test)]
 mod binding_tests;
 
-use crate::keys::TrackHandle;
 use crate::media::Mid;
 use crate::{
     entity::{PublicationKey, TrackKind},
@@ -9,7 +8,6 @@ use crate::{
     track::UpstreamTrack,
 };
 use pulsebeam_runtime::time::Instant;
-use slotmap::Key as _;
 use std::collections::BTreeMap;
 
 pub(crate) const MAX_UPSTREAM_SLOT_PER_TYPE: usize = 32;
@@ -97,8 +95,6 @@ pub struct Upstream {
     managed: BTreeMap<usize, UpstreamTrack>,
     next_managed: usize,
     managed_slots: BTreeMap<(u8, [u8; 16]), UpstreamSlotKey>,
-    track_handles: BTreeMap<(u8, [u8; 16]), TrackHandle>,
-    fanouts: BTreeMap<u64, PublicationKey>,
 }
 pub type UpstreamAllocator = Upstream;
 
@@ -110,8 +106,6 @@ impl Upstream {
             managed: BTreeMap::new(),
             next_managed: 0,
             managed_slots: BTreeMap::new(),
-            track_handles: BTreeMap::new(),
-            fanouts: BTreeMap::new(),
         }
     }
     pub fn add_published_track(
@@ -182,6 +176,7 @@ impl Upstream {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn owns_managed_track(&self, publication_id: PublicationKey) -> bool {
         self.managed_slots.contains_key(&track_key(publication_id))
     }
@@ -193,32 +188,6 @@ impl Upstream {
             UpstreamSlotKey::Managed(index) => return self.managed.get_mut(&index),
         }?;
         Some(&mut slot.track)
-    }
-
-    pub(crate) fn track_fanout(&self, publication_id: PublicationKey) -> Option<TrackHandle> {
-        self.track_handles.get(&track_key(publication_id)).copied()
-    }
-    #[cfg(test)]
-    pub(crate) fn track_for_fanout(&self, fanout: TrackHandle) -> Option<PublicationKey> {
-        self.fanouts.get(&fanout.data().as_ffi()).copied()
-    }
-    pub(crate) fn bind_track_handle(&mut self, publication_id: PublicationKey, key: TrackHandle) {
-        if let Some(previous) = self.track_handles.insert(track_key(publication_id), key)
-            && previous != key
-        {
-            self.fanouts.remove(&previous.data().as_ffi());
-        }
-        if let Some(previous) = self.fanouts.insert(key.data().as_ffi(), publication_id)
-            && previous != publication_id
-        {
-            self.track_handles.remove(&track_key(previous));
-        }
-    }
-    pub(crate) fn unbind_track_handle(&mut self, publication_id: PublicationKey, key: TrackHandle) {
-        if self.track_handles.get(&track_key(publication_id)) == Some(&key) {
-            self.track_handles.remove(&track_key(publication_id));
-            self.fanouts.remove(&key.data().as_ffi());
-        }
     }
 }
 

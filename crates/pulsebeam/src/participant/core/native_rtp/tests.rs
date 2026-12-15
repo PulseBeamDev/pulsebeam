@@ -403,8 +403,8 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         Some(source_fanout),
     );
     assert_eq!(
-        participant.upstream.track_for_fanout(source_fanout),
-        Some(id)
+        participant.native_rtp.source_fanout(id),
+        Some(source_fanout)
     );
 
     let demand = ParticipantEffect::LocalDemand {
@@ -493,7 +493,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
             && participant.native_rtp.ssrcs.is_empty()
             && participant.native_rtp.active.is_empty()
     );
-    assert_eq!(participant.upstream.track_for_fanout(source_fanout), None);
+    assert_eq!(participant.native_rtp.source_fanout(id), None);
     assert_eq!(sink.unpublish_track_calls, vec![id]);
     participant.retire_native_resource(resource(1), &mut sink);
     assert_eq!(sink.unpublish_track_calls, vec![id]);
@@ -575,10 +575,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
         },
         Some(fanout),
     );
-    assert_eq!(
-        participant.upstream.track_for_fanout(fanout),
-        Some(video_id)
-    );
+    assert_eq!(participant.native_rtp.source_fanout(video_id), Some(fanout));
     participant.apply(
         &mut sink,
         ParticipantEffect::LocalDemand {

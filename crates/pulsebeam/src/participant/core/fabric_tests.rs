@@ -1220,15 +1220,13 @@ async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media()
     );
     assert!(
         connection
-            .prepare_whip_rtp_ingress(publication_id, fanout)
+            .prepare_whip_rtp_ingress(publication_id)
             .is_none()
     );
     connection.authorization_expiry = Some(
         pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(native_data::unix_now() + 60),
     );
-    let (authorized, qualified) = connection
-        .prepare_whip_rtp_ingress(publication_id, fanout)
-        .unwrap();
+    let (authorized, qualified) = connection.prepare_whip_rtp_ingress(publication_id).unwrap();
     assert_eq!(authorized.id, publication_id);
     let ingress = ingress.unwrap();
     assert_eq!(qualified.primary_ssrc(), ingress.primary_ssrc());
@@ -1237,7 +1235,7 @@ async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media()
     connection.fabric = Some(control.clone());
     let primary = ingress.primary_ssrc();
     let (_, source) = connection
-        .install_encodings(publication_id, [ingress])
+        .install_encodings(publication_id, fanout, [ingress])
         .unwrap()
         .pop()
         .unwrap();
