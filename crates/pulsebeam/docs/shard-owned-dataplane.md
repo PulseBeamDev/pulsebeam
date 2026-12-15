@@ -1,71 +1,14 @@
-# Shard-Owned Movable Dataplane
+# Dataplane ownership and movement
 
-PulseBeam uses a **shard-owned dataplane** with runtime-managed execution.
+The socket owner classifies input and submits protected output. An endpoint
+service owns one connection's protocol state, and a publication service owns
+one source's fanout. These services exchange bounded work through lifetime-scoped
+ports. The worker running a service is not its identity or its address.
 
-It borrows the discipline of thread-per-core systems: partition hot state,
-preserve locality and avoid cross-core synchronization on the packet path.
-It is not a strict thread-per-core architecture.
-
-An adaptive worker normally executes multiple logical shards. The node controller
-chooses placement; the runtime transfers a whole service at an explicit quiescent
-poll boundary. The restart-time work-stealing profile retains the dedicated scheduler
-fallback. A shard owns its state regardless of which worker currently executes it.
-
-The design goal is:
-
-> Scale across many cores without making packet processing depend on cache-line contention, global serialization, or another core making progress.
-
-## Ownership model
-
-A shard exclusively owns the mutable dataplane state assigned to it, including its:
-
-* ingress state;
-* participant and transport state;
-* routing state;
-* packet processing state;
-* fanout state; and
-* egress state.
-
-The scheduler may move execution of that shard between workers, but ownership moves with the shard.
-
-At most one worker may execute a shard at a time.
-
-A worker is therefore an **execution resource**, not an ownership domain.
-
-This distinction is fundamental:
-
-```text
-ownership:  participant / transport / routing / fanout / egress
-                              │
-                            shard
-                              │
-                  scheduled dynamically onto
-                              │
-                           worker
-                              │
-                            core
-```
-
-Correctness must not depend on a particular worker or CPU continuing to own a shard.
-
-## Placement
-
-PulseBeam still wants locality.
-
-The placement controller should best-effort colocate shards that communicate heavily so that common packet paths stay on the same worker or nearby execution context whenever possible.
-
-Placement is nevertheless an optimization.
-
-The dataplane must remain correct when:
-
-* communicating shards are placed on different workers;
-* a shard migrates to another worker;
-* load causes placement to change; or
-* ideal colocation cannot be achieved.
-
-Do not encode correctness assumptions into current placement.
-
-A design that is only correct because two shards normally happen to run on the same worker is incorrect.
+Only one worker may poll a service at a time. The scheduler can move an
+endpoint and a publication independently. Their sockets stay on the original
+worker. Colocation can reduce wakeups, but delivery and revocation must still
+work when all three owners run on different workers.
 
 ## Runtime execution and movement
 
@@ -90,16 +33,11 @@ persistence. It moves only an independently useful whole service, not a lone
 indivisible hot shard. Every bounded tick explicitly yields before
 another tick, even when input remains ready.
 
-Native Linux handoff cancels reactor-bound waits, retains absolute deadlines,
-deregisters the same UDP descriptor and transfers exclusive ownership of the
-same pinned inner service allocation. The destination registers that descriptor
-and initially polls all current input and overdue deadlines with its own waker.
-No application-state extraction, socket clone or close/rebind is involved.
-Bounded destination capacity is reserved before transfer. Registration failure
-retains ownership for one rollback; unsafe restoration or worker failure is a
-fatal node error. Shutdown fences new moves and joins resident and queued work.
-
-Movement does not split one shard's mutable runtime across multiple workers.
+Native Linux handoff drops the reactor timer but keeps the absolute deadline.
+The executor reserves destination capacity and a return path before transfer.
+The destination polls the same pinned service with a new waker. If adoption
+fails, the source can recover that same allocation once. Shutdown fences new
+moves and joins resident and queued work.
 
 The scheduler must preserve:
 

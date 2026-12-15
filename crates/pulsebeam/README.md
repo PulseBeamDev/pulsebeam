@@ -39,17 +39,11 @@ without a second placement registry. Existing room partitions keep their logical
 shard. New partitions prefer measured worker occupancy, with participant counts
 as a fallback or tie-breaker, not an assumption of equal media cost. Explicit
 round-robin placement remains available for simulations.
-Adaptive balancing uses elapsed-time-normalized shard busy time across five
-two-second windows. A candidate must remain strongly beneficial for ten seconds,
-including pessimistic destination headroom and a migration reserve. At most one
-whole-shard move is outstanding. Every attempt is followed by a thirty-second
-observation-only hold and entirely fresh measurement history. These thresholds
-are conservative heuristics, not measured migration-cost or latency guarantees.
-Runtime-owned handoff preserves the same pinned service
-allocation, UDP descriptor and queued input, logical identity and TCP inbox.
-Every bounded shard tick returns to the executor, including under continuous
-readiness. Registration failures roll back once; unsafe restoration shuts down
-the node rather than rebuilding or abandoning a shard.
+Only socketless services can move. Each endpoint owns its connection and
+input queue. Each publication owns its history and fanout cursor. A move
+transfers one service between bounded polls, preserving its allocation,
+logical identity, queued input and absolute deadlines. UDP sockets and
+ICE-TCP writers stay on their original workers.
 
 Simulation retains `with_current_runtime()` with synthetic thread-local sockets
 and virtual time, without launching native dataplane threads. Cross-reactor

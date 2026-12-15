@@ -28,10 +28,12 @@ counters. No shared packet-rate polling registry is required.
 
 `rt::ManagedService` is allocated and pinned once. Its application logic performs
 one bounded poll/tick using runtime-owned UDP readiness and absolute deadlines.
-A handoff drops reactor-bound waits, deregisters the same Linux socket and
-transfers the same pinned box through reserved bounded control capacity. Failed
-destination registration retains ownership for one source rollback. Failed
-restoration or a dead service stops the runtime; services are not reconstructed.
+Socket owners stay on their original worker. For a socketless endpoint or
+publication, `ServiceLauncher::try_launch` returns a lifetime ID. Look it up
+in the executor's observations and pass it to `MigrationHandle` to request a
+move. A handoff drops reactor-bound waits and transfers the same pinned box
+through reserved control capacity. Adoption failure permits one rollback.
+A retired ID cannot address a new service, even if it uses the same worker slot.
 `DataExecutor::finish` joins owned workers and accounts for queued handoffs.
 
 `work-stealing` and `thread-per-core` profiles remain restart-time alternatives.

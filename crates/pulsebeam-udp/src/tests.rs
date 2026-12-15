@@ -278,81 +278,47 @@ fn borrowed_receive_splits_short_gro_tail_and_zero_length_datagrams() {
 
 #[cfg(not(feature = "sim"))]
 #[test]
-fn production_socket_can_move_with_its_single_owner_between_workers() {
+fn production_sockets_can_be_owned_by_worker_tasks() {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<BoundUdpSocket>();
     send_sync::<UdpSocket>();
 }
 
 #[cfg(all(target_os = "linux", not(feature = "sim")))]
-#[test]
-fn detached_socket_moves_between_reactors_and_recovers_failed_registration() {
-    use std::os::fd::{AsFd, AsRawFd};
+#[tokio::test]
+async fn activate_on_the_owner_with_queued_input_and_immediate_output() {
     use std::time::Duration;
-
-    let runtime = || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-    };
-    let first = runtime();
-    let (detached, address, caps) = first.block_on(async {
-        let mut options = BindOptions::new("127.0.0.1:0".parse().unwrap());
-        options.reuse_port = true;
-        let socket = bind(options).await.unwrap().activate().unwrap();
-        let address = socket.local_addr();
-        let caps = socket.capabilities();
-        (socket.detach(), address, caps)
-    });
-    let fd = detached.as_fd().as_raw_fd();
-    drop(first);
+    let mut options = BindOptions::new("127.0.0.1:0".parse().unwrap());
+    options.reuse_port = true;
+    let bound = bind(options).await.unwrap();
+    let address = bound.local_addr();
+    assert!(nix::sys::socket::getsockopt(&bound, nix::sys::socket::sockopt::ReusePort).unwrap());
     let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     sender.set_nonblocking(true).unwrap();
     sender.send_to(b"queued", address).unwrap();
-
-    let failed_runtime = runtime();
-    let handle = failed_runtime.handle().clone();
-    drop(failed_runtime);
-    let detached = {
-        let _guard = handle.enter();
-        match detached.activate() {
-            Ok(_) => panic!("registration on a stopped reactor succeeded"),
-            Err((detached, _)) => detached,
+    let mut socket = bound.activate().unwrap();
+    let report = socket.try_send_batch(&[SendDatagram {
+        destination: sender.local_addr().unwrap(),
+        payload: b"immediate",
+        gso_segment_size: None,
+    }]);
+    assert_eq!(report.accepted, 1);
+    assert!(report.stop.is_none());
+    let mut reply = [0; 16];
+    let (len, source) = sender.recv_from(&mut reply).unwrap();
+    assert_eq!(&reply[..len], b"immediate");
+    assert_eq!(source, address);
+    for payload in [b"queued".as_slice(), b"rearmed"] {
+        if payload == b"rearmed" {
+            sender.send_to(payload, address).unwrap();
         }
-    };
-    assert_eq!(detached.as_fd().as_raw_fd(), fd);
-    assert!(
-        nix::sys::socket::getsockopt(&*detached, nix::sys::socket::sockopt::ReusePort).unwrap()
-    );
-
-    let second = runtime();
-    second.block_on(async {
-        let mut socket = match detached.activate() {
-            Ok(socket) => socket,
-            Err((_, error)) => panic!("reactivation failed: {error}"),
-        };
-        assert_eq!(socket.local_addr(), address);
-        assert_eq!(socket.capabilities(), caps);
-        // No reactor poll has populated readiness since reactivation.
-        let report = socket.try_send_batch(&[SendDatagram {
-            destination: sender.local_addr().unwrap(),
-            payload: b"reactivated",
-            gso_segment_size: None,
-        }]);
-        assert_eq!(report.accepted, 1);
-        assert!(report.stop.is_none());
-        let mut reply = [0; 16];
-        let (len, source) = sender.recv_from(&mut reply).unwrap();
-        assert_eq!(&reply[..len], b"reactivated");
-        assert_eq!(source, address);
         tokio::time::timeout(Duration::from_secs(2), socket.readable())
             .await
             .unwrap()
             .unwrap();
         let batch = socket.try_recv_batch().unwrap();
         let packet = batch.iter().next().unwrap();
-        assert_eq!(packet.payload, b"queued");
+        assert_eq!(packet.payload, payload);
         assert_eq!(packet.source, sender.local_addr().unwrap());
         assert_eq!(packet.destination, address);
         assert!(packet.received_at.wall <= SystemTime::now());
@@ -360,16 +326,7 @@ fn detached_socket_moves_between_reactors_and_recovers_failed_registration() {
             socket.try_recv_batch().err().unwrap().kind(),
             io::ErrorKind::WouldBlock
         );
-        sender.send_to(b"rearmed", address).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), socket.readable())
-            .await
-            .unwrap()
-            .unwrap();
-        let batch = socket.try_recv_batch().unwrap();
-        assert_eq!(batch.iter().next().unwrap().payload, b"rearmed");
-        let detached = socket.detach();
-        assert_eq!(detached.as_fd().as_raw_fd(), fd);
-    });
+    }
 }
 
 #[cfg(not(feature = "sim"))]

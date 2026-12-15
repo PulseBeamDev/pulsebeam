@@ -60,12 +60,9 @@ Offloads are probed; callers must inspect capabilities before building GSO entri
 Explicit `Batch` fails on platforms without batching; `Auto` selects scalar there.
 The portable scalar backend requires a specific local address and separate IPv4
 and IPv6 sockets because it cannot recover wildcard/dual-stack destination metadata.
-On Linux, `UdpSocket::detach` deregisters the owned socket without closing it.
-`DetachedUdpSocket::activate` registers it on the current Tokio I/O reactor,
-returning the detached socket and error if registration fails. The current runtime
-must have its I/O driver enabled. The same FD, socket options, queued datagrams,
-capabilities, and counters survive the move. Only bound and detached Linux sockets
-expose their FD.
+On Linux, configure steering on the bound socket before activation. Activate
+it once on the worker that will own readiness, send batches and receive storage.
+Only the bound socket exposes its file descriptor.
 
 With `sim`, use the same API inside a `pulsebeam_sim_net` host. Wildcard
 sockets bind the host interface and loopback on one port. Reads alternate

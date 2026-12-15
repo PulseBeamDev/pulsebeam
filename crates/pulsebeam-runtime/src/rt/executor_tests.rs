@@ -49,11 +49,6 @@ async fn same_pinned_service_moves_with_pending_queue_timer_and_owned_cleanup() 
     let dropped = Arc::new(AtomicUsize::new(0));
     let (send, inbox) = mpsc::channel(8);
     let (observed, mut reports) = mpsc::unbounded_channel();
-    let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
-        "127.0.0.1:0".parse().unwrap(),
-    ))
-    .await
-    .unwrap();
     let drop_counter = dropped.clone();
     let deadline = Instant::now() + Duration::from_secs(1);
     let (ready, started) = oneshot::channel();
@@ -63,16 +58,13 @@ async fn same_pinned_service_moves_with_pending_queue_timer_and_owned_cleanup() 
             slot: source_slots.clone().try_acquire_owned().unwrap(),
             ready: Some(ready),
             factory: Box::new(move || {
-                Ok(Box::pin(ManagedService::new(
-                    Probe {
-                        inbox,
-                        observed,
-                        dropped: drop_counter,
-                        deadline,
-                        timer_fired: false,
-                    },
-                    socket.activate()?,
-                )))
+                Ok(Box::pin(ManagedService::without_socket(Probe {
+                    inbox,
+                    observed,
+                    dropped: drop_counter,
+                    deadline,
+                    timer_fired: false,
+                })))
             }),
         })
         .await
@@ -227,11 +219,6 @@ async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
         let dropped = Arc::new(AtomicUsize::new(0));
         let (send, inbox) = mpsc::channel(8);
         let (observed, mut reports) = mpsc::unbounded_channel();
-        let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
-            "127.0.0.1:0".parse().unwrap(),
-        ))
-        .await
-        .unwrap();
         let drop_counter = dropped.clone();
         let deadline = Instant::now() + Duration::from_secs(3600);
         let (ready, started) = oneshot::channel();
@@ -242,16 +229,13 @@ async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
                 slot: source_slots.clone().try_acquire_owned().unwrap(),
                 factory: Box::new(move || {
                     Ok(Box::pin(
-                        ManagedService::new(
-                            Probe {
-                                inbox,
-                                observed,
-                                dropped: drop_counter,
-                                deadline,
-                                timer_fired: false,
-                            },
-                            socket.activate()?,
-                        )
+                        ManagedService::without_socket(Probe {
+                            inbox,
+                            observed,
+                            dropped: drop_counter,
+                            deadline,
+                            timer_fired: false,
+                        })
                         .inject_failures(fail_detach, fail_activations),
                     ))
                 }),
@@ -304,11 +288,6 @@ async fn shutdown_drains_a_queued_handoff_without_polling_or_duplicate_drop() {
     let dropped = Arc::new(AtomicUsize::new(0));
     let (send, inbox) = mpsc::channel(8);
     let (observed, mut reports) = mpsc::unbounded_channel();
-    let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
-        "127.0.0.1:0".parse().unwrap(),
-    ))
-    .await
-    .unwrap();
     let drop_counter = dropped.clone();
     let deadline = Instant::now() + Duration::from_secs(3600);
     let (ready, started) = oneshot::channel();
@@ -318,16 +297,13 @@ async fn shutdown_drains_a_queued_handoff_without_polling_or_duplicate_drop() {
             ready: Some(ready),
             slot: slots.clone().try_acquire_owned().unwrap(),
             factory: Box::new(move || {
-                Ok(Box::pin(ManagedService::new(
-                    Probe {
-                        inbox,
-                        observed,
-                        dropped: drop_counter,
-                        deadline,
-                        timer_fired: false,
-                    },
-                    socket.activate()?,
-                )))
+                Ok(Box::pin(ManagedService::without_socket(Probe {
+                    inbox,
+                    observed,
+                    dropped: drop_counter,
+                    deadline,
+                    timer_fired: false,
+                })))
             }),
         })
         .await

@@ -146,61 +146,6 @@ pub(crate) struct Socket {
     gso_headers: SendHeaders,
 }
 
-pub(crate) struct Detached {
-    socket: socket2::Socket,
-    local_addr: SocketAddr,
-    caps: Capabilities,
-    recv_cmsg: Vec<u8>,
-    send_headers: SendHeaders,
-    gso_headers: SendHeaders,
-}
-
-impl AsFd for Detached {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.socket.as_fd()
-    }
-}
-
-impl Detached {
-    pub(crate) fn activate(self) -> Result<Socket, (Box<Self>, io::Error)> {
-        if tokio::runtime::Handle::try_current().is_err() {
-            return Err((Box::new(self), io::Error::other("no current Tokio runtime")));
-        }
-        let Self {
-            socket,
-            local_addr,
-            caps,
-            recv_cmsg,
-            send_headers,
-            gso_headers,
-        } = self;
-        match tokio::io::unix::AsyncFd::try_new(socket) {
-            Ok(socket) => Ok(Socket {
-                socket,
-                local_addr,
-                caps,
-                recv_cmsg,
-                send_headers,
-                gso_headers,
-            }),
-            Err(error) => {
-                let (socket, error) = error.into_parts();
-                Err((
-                    Box::new(Self {
-                        socket,
-                        local_addr,
-                        caps,
-                        recv_cmsg,
-                        send_headers,
-                        gso_headers,
-                    }),
-                    error,
-                ))
-            }
-        }
-    }
-}
-
 struct SendHeaders(MultiHeaders<SockaddrStorage>);
 
 // SAFETY: nix 0.31 keeps its owned header/address/cmsg arrays in stable Box
@@ -235,17 +180,6 @@ impl Socket {
 
     pub(crate) async fn writable(&self) -> io::Result<()> {
         self.socket.writable().await.map(|_| ())
-    }
-
-    pub(crate) fn detach(self) -> Detached {
-        Detached {
-            socket: self.socket.into_inner(),
-            local_addr: self.local_addr,
-            caps: self.caps,
-            recv_cmsg: self.recv_cmsg,
-            send_headers: self.send_headers,
-            gso_headers: self.gso_headers,
-        }
     }
 
     pub(crate) fn recv(

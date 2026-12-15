@@ -22,7 +22,7 @@ pub trait Service: Unpin + 'static {
 
 /// Resources belonging to one logical service across worker placements.
 pub struct ManagedIo {
-    primary: SocketSlot,
+    primary: Option<pulsebeam_udp::UdpSocket>,
     timer: Option<Pin<Box<Sleep>>>,
     deadline: Option<Instant>,
     runnable_since: Option<Instant>,
@@ -33,37 +33,6 @@ pub struct ManagedIo {
     fail_activations: usize,
 }
 
-struct SocketSlot {
-    attached: Option<pulsebeam_udp::UdpSocket>,
-    #[cfg(all(target_os = "linux", not(feature = "sim")))]
-    detached: Option<pulsebeam_udp::DetachedUdpSocket>,
-}
-
-#[cfg(all(target_os = "linux", not(feature = "sim")))]
-impl SocketSlot {
-    fn detach(&mut self) {
-        if let Some(socket) = self.attached.take() {
-            self.detached = Some(socket.detach());
-        }
-    }
-
-    fn attach(&mut self) -> io::Result<()> {
-        let Some(socket) = self.detached.take() else {
-            return Ok(());
-        };
-        match socket.activate() {
-            Ok(socket) => {
-                self.attached = Some(socket);
-                Ok(())
-            }
-            Err((socket, error)) => {
-                self.detached = Some(*socket);
-                Err(error)
-            }
-        }
-    }
-}
-
 impl ManagedIo {
     pub fn new(socket: pulsebeam_udp::UdpSocket) -> Self {
         Self::with_socket(Some(socket))
@@ -71,11 +40,7 @@ impl ManagedIo {
 
     fn with_socket(socket: Option<pulsebeam_udp::UdpSocket>) -> Self {
         Self {
-            primary: SocketSlot {
-                attached: socket,
-                #[cfg(all(target_os = "linux", not(feature = "sim")))]
-                detached: None,
-            },
+            primary: socket,
             timer: None,
             deadline: None,
             runnable_since: None,
@@ -93,7 +58,6 @@ impl ManagedIo {
             reason = "services that use UDP must be constructed with a socket"
         )]
         self.primary
-            .attached
             .as_mut()
             .expect("service has no attached UDP socket")
     }
@@ -121,7 +85,7 @@ impl ManagedIo {
                 .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
         }
         std::future::poll_fn(|cx| {
-            let Some(socket) = self.primary.attached.as_ref() else {
+            let Some(socket) = self.primary.as_ref() else {
                 return Poll::Ready(Err(io::Error::other("service has no attached UDP socket")));
             };
             if let Poll::Ready(result) = socket.poll_readable(cx) {
@@ -161,17 +125,11 @@ impl ManagedIo {
         if std::mem::take(&mut self.fail_detach) {
             return Err(io::Error::other("injected detach failure"));
         }
-        #[cfg(all(target_os = "linux", not(feature = "sim")))]
-        {
-            self.timer = None;
-            self.primary.detach();
-            Ok(())
+        if self.primary.is_some() {
+            return Err(io::Error::other("socket owners cannot move"));
         }
-        #[cfg(not(all(target_os = "linux", not(feature = "sim"))))]
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "cross-reactor transfer requires native Linux sockets",
-        ))
+        self.timer = None;
+        Ok(())
     }
 
     #[cfg(not(feature = "sim"))]
@@ -181,11 +139,6 @@ impl ManagedIo {
             self.fail_activations = self.fail_activations.saturating_sub(1);
             return Err(io::Error::other("injected registration failure"));
         }
-        #[cfg(all(target_os = "linux", not(feature = "sim")))]
-        {
-            self.primary.attach()
-        }
-        #[cfg(not(all(target_os = "linux", not(feature = "sim"))))]
         Ok(())
     }
 }
@@ -247,7 +200,11 @@ impl<S: Service + Send> Transferable for ManagedService<S> {
         self.get_mut().io.attach()
     }
     fn kind(&self) -> ServiceKind {
-        S::KIND
+        if self.io.primary.is_some() {
+            ServiceKind::Pinned
+        } else {
+            S::KIND
+        }
     }
     fn scheduling_wait(&self) -> std::time::Duration {
         self.io.scheduling_wait
@@ -263,7 +220,7 @@ mod tests {
 
     #[allow(clippy::unwrap_used, clippy::panic)]
     #[tokio::test]
-    async fn udp_wakes_a_parked_service_after_wait_future_drop_and_reattachment() {
+    async fn pinned_udp_rejects_a_move_and_wakes_after_wait_future_drop() {
         struct Signal(tokio::sync::Notify);
         impl std::task::Wake for Signal {
             fn wake(self: Arc<Self>) {
@@ -281,22 +238,9 @@ mod tests {
         let signal = Arc::new(Signal(tokio::sync::Notify::new()));
         let waker = std::task::Waker::from(signal.clone());
         let mut cx = Context::from_waker(&waker);
-        for reattach in [false, true] {
-            if reattach {
-                sender
-                    .send_to(b"before migration", destination)
-                    .await
-                    .unwrap();
-                io.detach().unwrap();
-                io.attach().unwrap();
-                assert_eq!(io.socket().local_addr(), destination);
-                tokio::time::timeout(Duration::from_secs(1), io.udp_ready(None, false))
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let batch = io.socket().try_recv_batch().unwrap();
-                assert_eq!(batch.iter().next().unwrap().payload, b"before migration");
-            }
+        assert!(io.detach().is_err());
+        assert_eq!(io.socket().local_addr(), destination);
+        for _ in 0..2 {
             match io.socket().try_recv_batch() {
                 Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
                 Ok(_) => panic!("unexpected queued datagram"),
