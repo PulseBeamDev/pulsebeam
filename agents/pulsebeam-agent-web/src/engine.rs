@@ -1,6 +1,5 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
-use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -8,20 +7,13 @@ use futures_channel::oneshot;
 
 use crate::channel::{self, mpsc, mpsc::TrySendError as MpscTrySendError};
 
+#[cfg(test)]
+use agent_core::Snapshot;
 use agent_core::ffi::{ErrorCode, ErrorInfo};
 use agent_core::{
     Agent, AgentCommand, AgentConfig, AgentError, Effect, Generation, HostEvent, Notification,
     TimerEvent, TimerId,
 };
-#[cfg(test)]
-use agent_core::{DesiredState, Failure, Snapshot, TopicSend};
-
-#[derive(Clone)]
-pub(crate) enum Input {
-    #[cfg(test)]
-    Command(AgentCommand),
-    Event(HostEvent),
-}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DataSendError {
@@ -39,13 +31,6 @@ mod resource_state;
 use agent_core::observer::ResourceObservers;
 pub(crate) type ResourceNotification = Box<dyn FnOnce()>;
 
-#[derive(Debug)]
-pub(crate) enum DataSendTarget {
-    #[cfg(test)]
-    Track(agent_core::TrackSpec),
-    Publication(agent_core::DataSendReceipt),
-}
-
 type DataSendCompletion = oneshot::Sender<Result<(), DataSendError>>;
 
 #[derive(Default)]
@@ -56,26 +41,8 @@ pub(crate) struct Turn {
     pub(crate) publications: Vec<(u64, agent_core::ffi::PublicationState, bool)>,
     resources: Vec<agent_core::observer::ResourceNotification>,
     pub(crate) watches: Vec<catalog::WatchProjection>,
-    pub(crate) error: Option<TurnError>,
+    pub(crate) error: Option<AgentError>,
     logs: Vec<agent_core::DeferredLog>,
-}
-
-pub(crate) struct TurnError {
-    pub(crate) source: TurnErrorSource,
-    error: AgentError,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TurnErrorSource {
-    #[cfg(test)]
-    Command,
-    HostEvent,
-}
-
-impl fmt::Display for TurnError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.error.fmt(formatter)
-    }
 }
 
 struct Control {
@@ -132,68 +99,28 @@ impl Driver {
         })
     }
 
-    pub(crate) fn set_log_level(&mut self, level: agent_core::LogLevel) {
-        self.control.agent.borrow_mut().set_log_level(level);
-    }
-
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Snapshot {
         self.control.agent.borrow().snapshot().clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn turn(&mut self, input: Input) -> Turn {
-        self.turn_at(input, Duration::ZERO)
-    }
-
-    fn turn_at(&mut self, input: Input, now: Duration) -> Turn {
-        let source = match &input {
-            #[cfg(test)]
-            Input::Command(_) => TurnErrorSource::Command,
-            Input::Event(_) => TurnErrorSource::HostEvent,
-        };
-        let error = match input {
-            #[cfg(test)]
-            Input::Command(command) => self.control.agent.borrow_mut().command(command),
-            Input::Event(event) => self.control.agent.borrow_mut().handle_at(event, now),
-        }
-        .err()
-        .map(|error| TurnError { source, error });
-
-        self.finish_turn(error)
-    }
-
-    #[cfg(test)]
-    fn host_failed(&mut self, failure: Failure) -> Turn {
-        let error = self
-            .control
-            .agent
-            .borrow_mut()
-            .host_failed(failure)
-            .err()
-            .map(|error| TurnError {
-                source: TurnErrorSource::HostEvent,
-                error,
-            });
+    fn handle_event(&mut self, event: HostEvent, now: Duration) -> Turn {
+        let error = self.control.agent.borrow_mut().handle_at(event, now).err();
         self.finish_turn(error)
     }
 
     fn send_data(
         &mut self,
-        target: DataSendTarget,
+        receipt: agent_core::DataSendReceipt,
         payload: Vec<u8>,
         now: Duration,
     ) -> (Result<agent_core::OperationId, AgentError>, Turn) {
-        let result = {
-            let mut agent = self.control.agent.borrow_mut();
-            match target {
-                #[cfg(test)]
-                DataSendTarget::Track(spec) => agent.send_data_at(spec, payload, now),
-                DataSendTarget::Publication(receipt) => {
-                    agent.send_owned_data_at(receipt, payload, now).0
-                }
-            }
-        };
+        let result = self
+            .control
+            .agent
+            .borrow_mut()
+            .send_owned_data_at(receipt, payload, now)
+            .0;
         let turn = self.finish_turn(None);
         (result, turn)
     }
@@ -226,7 +153,7 @@ impl Driver {
         (result, turn)
     }
 
-    fn finish_turn(&mut self, error: Option<TurnError>) -> Turn {
+    fn finish_turn(&mut self, error: Option<AgentError>) -> Turn {
         let mut agent = self.control.agent.borrow_mut();
         let mut effects = Vec::new();
         while let Some(effect) = agent.next_effect() {
@@ -283,8 +210,6 @@ pub(crate) trait Host {
     fn publish_agent_state(&self, version: u64, state: agent_core::ffi::AgentState);
     fn publish_turn(&self, turn: &Turn);
     fn execute_effect(&self, effect: Effect);
-    #[cfg(test)]
-    fn host_failed(&self, failure: &Failure);
     fn shutdown(&self);
     fn publication_claimed(
         &self,
@@ -317,25 +242,11 @@ pub(crate) trait Host {
 }
 
 #[derive(Debug)]
-pub(crate) enum PublicCommand {
-    #[cfg(test)]
-    SetConnected(bool),
-    SetLogLevel(agent_core::LogLevel),
-}
-
-#[derive(Debug)]
 pub(crate) enum Message {
     CoreChanged,
-    Public(PublicCommand),
-    #[cfg(test)]
-    Topic {
-        send: TopicSend,
-        expected_generation: u64,
-        expected_data_track_id: String,
-        completion: oneshot::Sender<Result<(), String>>,
-    },
+    SetLogLevel(agent_core::LogLevel),
     DataSend {
-        target: DataSendTarget,
+        receipt: agent_core::DataSendReceipt,
         payload: Vec<u8>,
         completion: DataSendCompletion,
     },
@@ -344,10 +255,6 @@ pub(crate) enum Message {
         completion: oneshot::Sender<Result<agent_core::ResourceResult, AgentError>>,
     },
     HostEvent(HostEvent),
-    #[cfg(test)]
-    Close,
-    #[cfg(test)]
-    HostFailure(Failure),
 }
 
 impl Message {
@@ -557,36 +464,10 @@ impl ActorHandle {
         self.control.agent.borrow().pipe_state(input)
     }
 
-    pub(crate) fn send_public(&self, message: PublicCommand) -> Result<(), String> {
-        self.send(Message::Public(message))?;
+    pub(crate) fn set_log_level(&self, level: agent_core::LogLevel) -> Result<(), String> {
+        self.send(Message::SetLogLevel(level))?;
         self.accepted_work();
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn send_topic(
-        &self,
-        send: TopicSend,
-        expected_generation: u64,
-        expected_data_track_id: String,
-    ) -> Result<oneshot::Receiver<Result<(), String>>, String> {
-        let (completion, receiver) = oneshot::channel();
-        self.send(Message::Topic {
-            send,
-            expected_generation,
-            expected_data_track_id,
-            completion,
-        })?;
-        Ok(receiver)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn send_data(
-        &self,
-        spec: agent_core::TrackSpec,
-        payload: Vec<u8>,
-    ) -> Result<oneshot::Receiver<Result<(), DataSendError>>, agent_core::ffi::ErrorInfo> {
-        self.queue_data(DataSendTarget::Track(spec), payload)
     }
 
     pub(crate) fn send_owned_data(
@@ -594,41 +475,24 @@ impl ActorHandle {
         owner: u64,
         payload: Vec<u8>,
     ) -> Result<oneshot::Receiver<Result<(), DataSendError>>, agent_core::ffi::ErrorInfo> {
-        self.ensure_data_open()?;
+        if !self.control.accepting.get() || self.sender.is_closed() {
+            return Err(ErrorInfo::new(ErrorCode::Closed, "Data runtime is closed"));
+        }
         let receipt = self
             .control
             .agent
             .borrow_mut()
             .begin_owned_data_send(owner, payload.len())
             .map_err(|error| ErrorInfo::from(&error))?;
-        self.queue_data(DataSendTarget::Publication(receipt), payload)
-    }
-
-    fn ensure_data_open(&self) -> Result<(), ErrorInfo> {
-        if !self.control.accepting.get() || self.sender.is_closed() {
-            return Err(ErrorInfo::new(ErrorCode::Closed, "Data runtime is closed"));
-        }
-        Ok(())
-    }
-
-    fn queue_data(
-        &self,
-        target: DataSendTarget,
-        payload: Vec<u8>,
-    ) -> Result<oneshot::Receiver<Result<(), DataSendError>>, agent_core::ffi::ErrorInfo> {
-        self.ensure_data_open()?;
         let (completion, receiver) = oneshot::channel();
         self.sender
             .try_send(Message::DataSend {
-                target,
+                receipt,
                 payload,
                 completion,
             })
             .map_err(|error| match error {
-                MpscTrySendError::Full(Message::DataSend {
-                    target: DataSendTarget::Publication(receipt),
-                    ..
-                }) => {
+                MpscTrySendError::Full(Message::DataSend { receipt, .. }) => {
                     let info = self
                         .control
                         .agent
@@ -672,12 +536,6 @@ impl ActorHandle {
         self.send(Message::HostEvent(event))
     }
 
-    #[cfg(test)]
-    pub(crate) fn request_close(&self) -> Result<(), String> {
-        self.control.accepting.set(false);
-        self.send(Message::Close)
-    }
-
     pub(crate) fn abort(&self) {
         self.control.accepting.set(false);
         if !self.control.aborted.replace(true) {
@@ -698,7 +556,6 @@ impl ActorHandle {
 pub(crate) struct Actor<H: Host> {
     driver: Driver,
     host: H,
-    running: bool,
     closed: bool,
     data_sends: BTreeMap<agent_core::OperationId, DataSendCompletion>,
     core_wakes: VecDeque<TimerId>,
@@ -711,7 +568,6 @@ impl<H: Host> Actor<H> {
         Ok(Self {
             driver,
             host,
-            running: true,
             closed: false,
             data_sends: BTreeMap::new(),
             core_wakes: VecDeque::new(),
@@ -726,77 +582,16 @@ impl<H: Host> Actor<H> {
         }
     }
 
-    #[cfg(test)]
-    fn set_connected(&mut self, connected: bool) {
-        self.turn(Input::Command(if connected {
-            AgentCommand::Connect
-        } else {
-            AgentCommand::Disconnect
-        }));
-    }
-
-    #[cfg(test)]
-    fn replace_desired(&mut self, mut desired: DesiredState) {
-        desired.revision = self.driver.snapshot().desired_revision.saturating_add(1);
-        self.turn(Input::Command(AgentCommand::ReplaceDesired(desired)));
-    }
-
-    #[cfg(test)]
-    fn send_topic(
-        &mut self,
-        send: TopicSend,
-        expected_generation: u64,
-        expected_data_track_id: &str,
-    ) -> Result<(), String> {
-        let snapshot = self.driver.snapshot();
-        if snapshot.generation.map(Generation::get) != Some(expected_generation) {
-            self.flush_core();
-            return Err("topic publication generation was replaced".to_owned());
-        }
-        let binding = snapshot
-            .topics
-            .publishers
-            .iter()
-            .find(|publisher| publisher.registration == send.publisher)
-            .and_then(|publisher| publisher.publication_id.as_deref());
-        if binding != Some(expected_data_track_id) {
-            self.flush_core();
-            return Err("topic publication binding was replaced".to_owned());
-        }
-        let turn = self.driver.turn_at(
-            Input::Command(AgentCommand::SendTopic(send)),
-            self.host.monotonic_time(),
-        );
-        let result = turn
-            .error
-            .as_ref()
-            .map_or(Ok(()), |error| Err(error.to_string()));
-        self.publish_turn(turn);
-        result
-    }
-
-    fn event(&mut self, event: HostEvent) {
-        self.turn(Input::Event(event));
-    }
-
-    #[cfg(test)]
-    fn host_failure(&mut self, failure: Failure) {
-        self.host.host_failed(&failure);
-        let turn = self.driver.host_failed(failure);
-        self.publish_turn(turn);
-    }
-
     fn flush_core(&mut self) {
         let turn = self.driver.finish_turn(None);
         self.publish_turn(turn);
     }
 
-    fn turn(&mut self, input: Input) {
+    fn event(&mut self, event: HostEvent) {
         if self.closed {
             return;
         }
-
-        let turn = self.driver.turn_at(input, self.host.monotonic_time());
+        let turn = self.driver.handle_event(event, self.host.monotonic_time());
         self.publish_turn(turn);
     }
 
@@ -879,18 +674,6 @@ impl<H: Host> Actor<H> {
         }
     }
 
-    #[cfg(test)]
-    fn close(&mut self) {
-        if self.closed || !self.running {
-            return;
-        }
-
-        self.driver.control.accepting.set(false);
-        self.running = false;
-        self.finalize_catalog_watches();
-        self.set_connected(false);
-    }
-
     fn shutdown(&mut self) {
         if self.closed {
             return;
@@ -898,7 +681,6 @@ impl<H: Host> Actor<H> {
 
         self.driver.control.accepting.set(false);
         self.closed = true;
-        self.running = false;
         self.core_wakes.clear();
         self.finalize_catalog_watches();
         for (_, completion) in std::mem::take(&mut self.data_sends) {
@@ -925,35 +707,18 @@ impl<H: Host> Actor<H> {
                 self.driver.control.wake_pending.set(false);
                 self.flush_core();
             }
-            Message::Public(command) => match command {
-                #[cfg(test)]
-                PublicCommand::SetConnected(connected) => self.set_connected(connected),
-                PublicCommand::SetLogLevel(level) => {
-                    self.driver.set_log_level(level);
-                    self.flush_core();
-                }
-            },
-            #[cfg(test)]
-            Message::Topic {
-                send,
-                expected_generation,
-                expected_data_track_id,
-                completion,
-            } => {
-                let _ = completion.send(self.send_topic(
-                    send,
-                    expected_generation,
-                    &expected_data_track_id,
-                ));
+            Message::SetLogLevel(level) => {
+                self.driver.control.agent.borrow_mut().set_log_level(level);
+                self.flush_core();
             }
             Message::DataSend {
-                target,
+                receipt,
                 payload,
                 completion,
             } => {
                 let (result, turn) =
                     self.driver
-                        .send_data(target, payload, self.host.monotonic_time());
+                        .send_data(receipt, payload, self.host.monotonic_time());
                 match result {
                     Ok(ticket) => {
                         self.data_sends.insert(ticket, completion);
@@ -1007,10 +772,6 @@ impl<H: Host> Actor<H> {
                 }
             }
             Message::HostEvent(event) => self.event(event),
-            #[cfg(test)]
-            Message::Close => self.close(),
-            #[cfg(test)]
-            Message::HostFailure(failure) => self.host_failure(failure),
         }
     }
 }
@@ -1077,71 +838,21 @@ pub(crate) fn prepare_actor<H: Host>(
 }
 
 #[cfg(test)]
-pub(crate) struct SerialQueue<T> {
-    items: VecDeque<T>,
-    draining: bool,
-}
-
-#[cfg(test)]
-impl<T> Default for SerialQueue<T> {
-    fn default() -> Self {
-        Self {
-            items: VecDeque::new(),
-            draining: false,
-        }
-    }
-}
-
-#[cfg(test)]
-impl<T> SerialQueue<T> {
-    pub(crate) fn push(&mut self, item: T) -> bool {
-        self.items.push_back(item);
-        if self.draining {
-            false
-        } else {
-            self.draining = true;
-            true
-        }
-    }
-
-    pub(crate) fn pop(&mut self) -> Option<T> {
-        self.items.pop_front()
-    }
-
-    pub(crate) fn finish(&mut self) {
-        debug_assert!(
-            self.items.is_empty(),
-            "serial queue finished with pending input"
-        );
-        debug_assert!(self.draining, "serial queue must be draining before finish");
-        self.draining = false;
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.items.clear();
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use futures_channel::oneshot;
-    use std::cell::RefCell;
-
-    use super::{
-        Actor, DataSendTarget, Driver, Host, Input, Message, PublicCommand, SerialQueue,
-        TurnErrorSource,
-    };
+    use super::{Actor, Driver, Host, Message};
     use agent_core::{
-        AgentCommand, ChannelId, ConnectionState, DataDelivery, DesiredState, Effect, Failure,
-        FailureClass, HostEvent, OfferResources, RtcEffect, RtcEvent, TopicPublisher, TopicSend,
+        AgentCommand, ChannelId, ConnectionState, DataDelivery, Effect, Failure, FailureClass,
+        HostEvent, OfferResources, ResourceCommand, ResourceResult, RtcEffect, RtcEvent, TrackSpec,
     };
+    use std::cell::RefCell;
+    use std::time::Duration;
 
     #[derive(Default)]
     struct FakeHost {
         states: RefCell<Vec<(u64, agent_core::ffi::AgentState)>>,
         turns: RefCell<Vec<String>>,
         effects: RefCell<Vec<agent_core::Effect>>,
-        failures: RefCell<Vec<FailureClass>>,
+        offers_at_release: RefCell<Vec<usize>>,
         shutdowns: RefCell<u8>,
         on_turn: RefCell<Option<Box<dyn Fn()>>>,
         watches: RefCell<Vec<(u64, agent_core::ffi::WatchState, bool)>>,
@@ -1193,11 +904,14 @@ mod tests {
             self.effects.borrow_mut().push(effect);
         }
 
-        fn host_failed(&self, failure: &Failure) {
-            self.failures.borrow_mut().push(failure.class);
-            self.turns
-                .borrow_mut()
-                .push(format!("host-failure:{}", failure.message));
+        fn resource_released(&self, _: u64) {
+            let offers = self
+                .effects
+                .borrow()
+                .iter()
+                .filter(|effect| matches!(effect, Effect::Rtc(RtcEffect::CreateOffer { .. })))
+                .count();
+            self.offers_at_release.borrow_mut().push(offers);
         }
 
         fn shutdown(&self) {
@@ -1216,6 +930,32 @@ mod tests {
         }
     }
 
+    fn opening_turn(driver: &mut Driver) -> super::Turn {
+        driver
+            .control
+            .agent
+            .borrow_mut()
+            .command(AgentCommand::Join("room".into()))
+            .unwrap();
+        driver.finish_turn(None)
+    }
+
+    fn declare_data(handle: &super::ActorHandle) -> u64 {
+        let ResourceResult::Owned { owner } = handle.resource_now(data_command()).unwrap() else {
+            panic!("expected owned publication")
+        };
+        owner
+    }
+
+    fn data_command() -> ResourceCommand {
+        ResourceCommand::DeclareDataPublication {
+            spec: TrackSpec::Data {
+                track_id: "events".into(),
+                delivery: DataDelivery::Reliable,
+            },
+        }
+    }
+
     fn failed_offer_timer(
         driver: &mut Driver,
         turn: super::Turn,
@@ -1223,10 +963,13 @@ mod tests {
         let Effect::Rtc(RtcEffect::CreateOffer { generation, .. }) = turn.effects[0] else {
             panic!("expected offer");
         };
-        let turn = driver.turn(Input::Event(HostEvent::Rtc(RtcEvent::Failed {
-            generation,
-            message: "offline".into(),
-        })));
+        let turn = driver.handle_event(
+            HostEvent::Rtc(RtcEvent::Failed {
+                generation,
+                message: "offline".into(),
+            }),
+            Duration::ZERO,
+        );
         let timer = turn
             .effects
             .into_iter()
@@ -1240,11 +983,7 @@ mod tests {
 
     #[test]
     fn intent_commits_without_actor_progress_and_wakes_through_a_full_mailbox() {
-        use agent_core::{DataDelivery, TrackSpec, ffi::ErrorCode};
-        let data = TrackSpec::Data {
-            track_id: "events".into(),
-            delivery: DataDelivery::Reliable,
-        };
+        use agent_core::ffi::ErrorCode;
         let mut actor = Actor::new(config(), FakeHost::default()).unwrap();
         let (sender, receiver) = super::channel::mpsc::channel(1);
         let handle = actor.handle(sender);
@@ -1295,11 +1034,11 @@ mod tests {
             Some(&(handle.snapshot().version, (&handle.snapshot()).into()))
         );
 
-        handle
-            .send_public(PublicCommand::SetLogLevel(agent_core::LogLevel::Off))
-            .unwrap();
+        let owner = declare_data(&handle);
+        actor.process(receiver.try_recv().unwrap());
+        handle.set_log_level(agent_core::LogLevel::Off).unwrap();
         assert_eq!(
-            handle.send_data(data.clone(), vec![1]).unwrap_err().code,
+            handle.send_owned_data(owner, vec![1]).unwrap_err().code,
             ErrorCode::CapacityExceeded
         );
         handle.join("mailbox-full".into()).unwrap();
@@ -1319,29 +1058,16 @@ mod tests {
         );
 
         let sibling = handle.clone();
-        handle.request_close().unwrap();
+        handle.abort();
         let closing = handle.snapshot();
         assert!(sibling.join("too-late".into()).is_err());
         assert!(sibling.renew("too-late".into()).is_err());
         assert_eq!(handle.snapshot(), closing);
-        actor.process(receiver.try_recv().unwrap());
-        assert_eq!(
-            handle.snapshot().desired_revision,
-            closing.desired_revision + 1
-        );
-        assert!(
-            actor
-                .host
-                .effect_events()
-                .iter()
-                .any(|effect| matches!(effect, Effect::Rtc(RtcEffect::Close { .. })))
-        );
-        handle.abort();
         assert!(receiver.try_recv().is_none());
         assert!(actor.stop_if_aborted());
         assert!(handle.join("after-shutdown".into()).is_err());
         assert_eq!(
-            handle.send_data(data.clone(), vec![1]).unwrap_err().code,
+            handle.send_owned_data(owner, vec![1]).unwrap_err().code,
             ErrorCode::Closed
         );
 
@@ -1353,7 +1079,7 @@ mod tests {
         assert!(handle.join("no-runtime".into()).is_err());
         assert_eq!(handle.snapshot(), before);
         assert_eq!(
-            handle.send_data(data, vec![1]).unwrap_err().code,
+            handle.send_owned_data(owner, vec![1]).unwrap_err().code,
             ErrorCode::Closed
         );
     }
@@ -1367,26 +1093,15 @@ mod tests {
         let handle = actor.handle(sender);
         let retained = handle.clone();
         handle.join("not-polled".into()).unwrap();
-        let data = handle
-            .send_data(
-                TrackSpec::Data {
-                    track_id: "mailbox".into(),
-                    delivery: agent_core::DataDelivery::Latest,
-                },
-                vec![1],
-            )
-            .unwrap();
+        let owner = declare_data(&handle);
+        let data = handle.send_owned_data(owner, vec![1]).unwrap();
         let resource = handle
             .send_resource(ResourceCommand::claim_publication(TrackSpec::Video {
                 track_id: "pipe".into(),
             }))
             .await
             .unwrap();
-        assert!(
-            retained
-                .send_public(PublicCommand::SetLogLevel(agent_core::LogLevel::Off))
-                .is_err()
-        );
+        assert!(retained.set_log_level(agent_core::LogLevel::Off).is_err());
 
         handle.abort();
         assert!(retained.sender.is_closed());
@@ -1409,9 +1124,7 @@ mod tests {
         let mut actor = Actor::new(config(), FakeHost::default()).unwrap();
         let (sender, receiver) = super::channel::mpsc::channel(1);
         let handle = actor.handle(sender);
-        handle
-            .send_public(PublicCommand::SetLogLevel(agent_core::LogLevel::Off))
-            .unwrap();
+        handle.set_log_level(agent_core::LogLevel::Off).unwrap();
         let ResourceResult::Publication { owner, .. } = handle
             .resource_now(ResourceCommand::claim_publication(TrackSpec::Video {
                 track_id: "pipe".into(),
@@ -1650,9 +1363,7 @@ mod tests {
         let mut actor = Actor::new(config(), FakeHost::default()).unwrap();
         let (sender, receiver) = super::channel::mpsc::channel(1);
         let handle = actor.handle(sender);
-        handle
-            .send_public(PublicCommand::SetLogLevel(agent_core::LogLevel::Off))
-            .unwrap();
+        handle.set_log_level(agent_core::LogLevel::Off).unwrap();
         let owners = (0..8)
             .map(|_| {
                 let (id, state) = handle
@@ -1688,7 +1399,7 @@ mod tests {
         actor.process(receiver.try_recv().expect("release must wake the actor"));
         assert!(receiver.try_recv().is_none());
         assert_eq!(handle.catalog_states().len(), 8);
-        actor.close();
+        actor.shutdown();
         assert!(handle.catalog_states().is_empty());
         assert_eq!(
             handle
@@ -1719,11 +1430,11 @@ mod tests {
                 assert!(reentrant.close_catalog_watch(1).is_none());
             }));
             // Root finalization cannot depend on admission or another mailbox turn.
-            handle.control.accepting.set(false);
             if abort {
-                actor.shutdown();
+                handle.abort();
+                assert!(actor.stop_if_aborted());
             } else {
-                actor.close();
+                actor.shutdown();
             }
             let states = actor.host.watches.borrow();
             assert_eq!(states.len(), 2);
@@ -1743,11 +1454,12 @@ mod tests {
         use agent_core::TimerEffect;
         use std::time::Duration;
         let mut driver = Driver::new(config()).unwrap();
-        let turn = driver.turn(Input::Command(AgentCommand::Join("room".into())));
+        let turn = opening_turn(&mut driver);
         let (timer, generation) = failed_offer_timer(&mut driver, turn);
-        let retry = driver.turn(Input::Event(HostEvent::Timer(
-            agent_core::TimerEvent::Fired { timer },
-        )));
+        let retry = driver.handle_event(
+            HostEvent::Timer(agent_core::TimerEvent::Fired { timer }),
+            Duration::ZERO,
+        );
         let (other, _) = failed_offer_timer(&mut driver, retry);
         assert_ne!(timer, other);
         let mut actor = Actor::new(config(), FakeHost::default()).unwrap();
@@ -1830,7 +1542,11 @@ mod tests {
         use std::time::Duration;
 
         let mut actor = Actor::new(config(), FakeHost::default()).unwrap();
-        actor.turn(Input::Command(AgentCommand::Join("room".into())));
+        let (sender, receiver) = super::channel::mpsc::channel(4);
+        let handle = actor.handle(sender);
+        handle.join("room".into()).unwrap();
+        let owner = declare_data(&handle);
+        actor.process(receiver.try_recv().unwrap());
         let generation = actor.driver.snapshot().generation.unwrap();
         actor.process(Message::HostEvent(HostEvent::Rtc(RtcEvent::Failed {
             generation,
@@ -1852,57 +1568,42 @@ mod tests {
             })],
             ..Default::default()
         });
-        let (sender, receiver) = super::channel::mpsc::channel(4);
-        sender
-            .try_send(Message::Public(PublicCommand::SetConnected(false)))
-            .unwrap();
-        sender
-            .try_send(Message::Public(PublicCommand::SetConnected(true)))
-            .unwrap();
-        drop(sender);
+        let enqueue = |command| {
+            let (completion, result) = futures_channel::oneshot::channel();
+            handle
+                .sender
+                .try_send(Message::Resource {
+                    command,
+                    completion,
+                })
+                .unwrap();
+            result
+        };
+        let mut released = enqueue(ResourceCommand::Release { owner });
+        let mut replacement = enqueue(data_command());
+        drop(handle);
         let mut run = Box::pin(super::run_actor(actor, receiver));
-        let Poll::Ready(mut actor) = run.as_mut().poll(&mut Context::from_waker(Waker::noop()))
-        else {
+        let Poll::Ready(actor) = run.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
             panic!("closed mailbox should finish without wall time");
         };
-        let effects = actor.host.effect_events();
-        let offers: Vec<_> = effects
-            .iter()
-            .enumerate()
-            .filter_map(|(index, effect)| match effect {
-                Effect::Rtc(RtcEffect::CreateOffer { generation, .. }) => {
-                    Some((index, *generation))
-                }
-                _ => None,
-            })
-            .collect();
         assert_eq!(
-            offers.len(),
-            2,
-            "the pending wake fires despite queued input"
+            *actor.host.offers_at_release.borrow(),
+            [2],
+            "the pending wake must fire before the first queued resource command"
         );
-        let (retry, retry_generation) = offers[1];
-        let close = effects
-            .iter()
-            .rposition(|effect| matches!(effect, Effect::Rtc(RtcEffect::Close { .. })))
-            .unwrap();
-        assert!(retry < close, "the retry runs before the queued disconnect");
-        assert_eq!(
-            effects[close],
-            Effect::Rtc(RtcEffect::Close {
-                generation: retry_generation
-            })
-        );
-        assert_eq!(actor.driver.snapshot().desired_revision, 3);
-        let before = actor.driver.snapshot();
-        actor.driver.turn(Input::Command(AgentCommand::Connect));
-        assert_eq!(actor.driver.snapshot(), before);
+        released.try_recv().unwrap().unwrap().unwrap();
+        let ResourceResult::Owned { owner: next } =
+            replacement.try_recv().unwrap().unwrap().unwrap()
+        else {
+            panic!("queued release must precede replacement");
+        };
+        assert_ne!(next, owner);
     }
 
     #[test]
     fn driver_coalesces_unchanged_snapshots_and_drains_effects() {
         let mut driver = Driver::new(config()).unwrap();
-        let first = driver.turn(Input::Command(AgentCommand::Join("room".into())));
+        let first = opening_turn(&mut driver);
         assert!(first.error.is_none());
         assert!(first.agent_state.is_some());
         let generation = match first.effects.as_slice() {
@@ -1912,63 +1613,42 @@ mod tests {
         assert!(!first.notifications.is_empty());
         assert_eq!(driver.snapshot().desired_revision, 1);
 
-        let stale_close = driver.turn(Input::Event(HostEvent::Rtc(RtcEvent::Closed {
-            generation,
-        })));
+        let stale_close = driver.handle_event(
+            HostEvent::Rtc(RtcEvent::Closed { generation }),
+            Duration::ZERO,
+        );
         assert!(stale_close.error.is_none());
         assert!(stale_close.agent_state.is_none());
 
-        let unchanged = driver.turn(Input::Command(AgentCommand::ReplaceDesired(DesiredState {
-            revision: 1,
-            connected: true,
-            ..DesiredState::default()
-        })));
+        let unchanged = opening_turn(&mut driver);
         assert!(unchanged.error.is_none());
         assert!(unchanged.effects.is_empty());
         assert!(unchanged.agent_state.is_none());
     }
 
     #[test]
-    fn driver_marks_host_rejections_separately_from_command_rejections() {
+    fn driver_reports_malformed_host_input() {
         let mut driver = Driver::new(config()).unwrap();
-        let opening = driver.turn(Input::Command(AgentCommand::Join("room".into())));
+        let opening = opening_turn(&mut driver);
         let generation = match opening.effects.as_slice() {
             [Effect::Rtc(RtcEffect::CreateOffer { generation, .. })] => *generation,
             effects => panic!("expected one create-offer effect, got {effects:?}"),
         };
 
-        let rejected = driver.turn(Input::Event(HostEvent::Rtc(RtcEvent::OfferCreated {
-            generation,
-            offer: String::new(),
-            resources: OfferResources {
-                reserved_mids: Vec::new(),
-                slots: Vec::new(),
-                signaling_channel: ChannelId::new(1).unwrap(),
-                data_channels: Vec::new(),
-            },
-        })));
-
-        assert_eq!(
-            rejected.error.as_ref().map(|error| error.source),
-            Some(TurnErrorSource::HostEvent)
+        let rejected = driver.handle_event(
+            HostEvent::Rtc(RtcEvent::OfferCreated {
+                generation,
+                offer: String::new(),
+                resources: OfferResources {
+                    reserved_mids: Vec::new(),
+                    slots: Vec::new(),
+                    signaling_channel: ChannelId::new(1).unwrap(),
+                    data_channels: Vec::new(),
+                },
+            }),
+            Duration::ZERO,
         );
-    }
-
-    #[test]
-    fn driver_tracks_complete_desired_revisions() {
-        let host = FakeHost::default();
-        let mut actor = Actor::new(config(), host).unwrap();
-
-        let mut desired = DesiredState {
-            connected: true,
-            ..DesiredState::default()
-        };
-        actor.replace_desired(desired.clone());
-        desired.revision = 1;
-        assert_eq!(actor.driver.snapshot().desired_revision, 1);
-
-        actor.replace_desired(desired);
-        assert_eq!(actor.driver.snapshot().desired_revision, 2);
+        assert!(rejected.error.is_some());
     }
 
     #[test]
@@ -1978,27 +1658,8 @@ mod tests {
         let (sender, receiver) = super::channel::mpsc::channel(1);
         let handle = actor.handle(sender);
 
-        actor.turn(Input::Command(AgentCommand::Join("room".into())));
-        let expected_generation = actor.driver.snapshot().generation.unwrap().get();
-        for generation in [expected_generation, expected_generation.saturating_add(1)] {
-            let before = actor.driver.snapshot();
-            let mut completion = handle
-                .send_topic(
-                    TopicSend {
-                        publisher: TopicPublisher {
-                            topic: "chat".into(),
-                            mode: DataDelivery::Latest,
-                        },
-                        payload: vec![1, 2, 3],
-                    },
-                    generation,
-                    "unbound-track".to_owned(),
-                )
-                .unwrap();
-            actor.process(receiver.try_recv().unwrap());
-            assert!(completion.try_recv().unwrap().unwrap().is_err());
-            assert_eq!(actor.driver.snapshot(), before);
-        }
+        handle.join("room".into()).unwrap();
+        actor.process(receiver.try_recv().unwrap());
 
         let effects = actor.host.effect_events();
         assert!(!effects.is_empty());
@@ -2021,6 +1682,20 @@ mod tests {
         assert!(after.len() > 1);
     }
 
+    fn fail_core(actor: &mut Actor<FakeHost>) {
+        actor
+            .driver
+            .control
+            .agent
+            .borrow_mut()
+            .host_failed(Failure {
+                class: FailureClass::Protocol,
+                message: "boom".into(),
+            })
+            .unwrap();
+        actor.flush_core();
+    }
+
     #[test]
     fn host_failure_becomes_snapshot_failure_and_is_deduped() {
         let host = FakeHost::default();
@@ -2029,10 +1704,7 @@ mod tests {
         let before_version = actor.driver.snapshot().version;
         assert!(actor.host.states.borrow().is_empty());
 
-        actor.process(Message::HostFailure(Failure {
-            class: FailureClass::Protocol,
-            message: "boom".into(),
-        }));
+        fail_core(&mut actor);
 
         let after = actor.driver.snapshot();
         assert_eq!(after.terminal_failure.as_ref().unwrap().message, "boom");
@@ -2046,10 +1718,7 @@ mod tests {
             ConnectionState::TerminalFailure
         );
 
-        actor.process(Message::HostFailure(Failure {
-            class: FailureClass::Protocol,
-            message: "boom".into(),
-        }));
+        fail_core(&mut actor);
         assert_eq!(actor.driver.snapshot(), after);
         assert_eq!(actor.host.states.borrow().len(), 1);
     }
@@ -2057,21 +1726,15 @@ mod tests {
     #[test]
     fn host_failure_rejects_owned_sends_and_explicit_connect_retries_core_state() {
         let mut actor = Actor::new(config(), FakeHost::default()).unwrap();
-        actor.turn(Input::Command(AgentCommand::Join("room".into())));
-        let (completion, mut pending) = oneshot::channel();
-        actor.process(Message::DataSend {
-            target: DataSendTarget::Track(agent_core::TrackSpec::Data {
-                track_id: "pending".into(),
-                delivery: agent_core::DataDelivery::Unreliable,
-            }),
-            payload: vec![0, 255],
-            completion,
-        });
+        let (sender, receiver) = super::channel::mpsc::channel(2);
+        let handle = actor.handle(sender);
+        handle.join("room".into()).unwrap();
+        let owner = declare_data(&handle);
+        actor.process(receiver.try_recv().unwrap());
+        let mut pending = handle.send_owned_data(owner, vec![0, 255]).unwrap();
+        actor.process(receiver.try_recv().unwrap());
         assert!(pending.try_recv().unwrap().is_none());
-        actor.process(Message::HostFailure(Failure {
-            class: FailureClass::Protocol,
-            message: "boom".into(),
-        }));
+        fail_core(&mut actor);
         assert!(matches!(
             pending.try_recv().unwrap(),
             Some(Err(super::DataSendError::Delivery(
@@ -2082,7 +1745,8 @@ mod tests {
             actor.driver.snapshot().connection,
             ConnectionState::TerminalFailure
         );
-        actor.process(Message::Public(PublicCommand::SetConnected(true)));
+        handle.intent(AgentCommand::Connect).unwrap();
+        actor.process(receiver.try_recv().unwrap());
         assert!(actor.driver.snapshot().terminal_failure.is_none());
         assert!(matches!(
             actor.driver.snapshot().connection,
@@ -2092,41 +1756,14 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_messages_are_idempotent() {
-        let host = FakeHost::default();
-        let mut actor = Actor::new(config(), host).unwrap();
-
-        actor.process(Message::Close);
-        actor.process(Message::Close);
+    fn abort_and_shutdown_are_idempotent() {
+        let mut actor = Actor::new(config(), FakeHost::default()).unwrap();
+        let (sender, _receiver) = super::channel::mpsc::channel(1);
+        let handle = actor.handle(sender);
+        handle.abort();
+        handle.abort();
+        assert!(actor.stop_if_aborted());
         actor.shutdown();
-        actor.shutdown();
-
-        let host = &actor.host;
-        assert_eq!(*host.shutdowns.borrow(), 1);
-    }
-
-    #[test]
-    fn serial_queue_defers_reentrant_input_and_preserves_order() {
-        let mut queue = SerialQueue::default();
-        assert!(queue.push(1));
-        assert_eq!(queue.pop(), Some(1));
-        assert!(!queue.push(2));
-        assert!(!queue.push(3));
-        assert_eq!(queue.pop(), Some(2));
-        assert_eq!(queue.pop(), Some(3));
-        assert_eq!(queue.pop(), None);
-        queue.finish();
-        assert!(queue.push(4));
-    }
-
-    #[test]
-    fn clearing_a_queue_clears_deferred_work() {
-        let mut queue = SerialQueue::default();
-        assert!(queue.push(1));
-        assert!(!queue.push(2));
-        queue.clear();
-        assert_eq!(queue.pop(), None);
-        queue.finish();
-        assert!(queue.push(3));
+        assert_eq!(*actor.host.shutdowns.borrow(), 1);
     }
 }

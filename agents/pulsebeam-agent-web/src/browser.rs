@@ -22,9 +22,7 @@ use web_sys::{
     RtcRtpTransceiverInit, RtcSdpType, RtcSessionDescriptionInit, RtcTrackEvent,
 };
 
-use crate::engine::{
-    ActorHandle, ActorWorker, Host, PublicCommand, Turn, TurnErrorSource, prepare_actor,
-};
+use crate::engine::{ActorHandle, ActorWorker, Host, Turn, prepare_actor};
 use crate::local_operation::LocalOperationGate;
 use crate::logger::BrowserLogger;
 #[cfg(feature = "uniffi")]
@@ -745,7 +743,7 @@ impl BrowserRuntime {
         use agent_core::ffi::{ErrorCode, ErrorInfo};
         self.inner
             .intent_actor()?
-            .send_public(PublicCommand::SetLogLevel(level))
+            .set_log_level(level)
             .map_err(|_| {
                 ErrorInfo::new(ErrorCode::CapacityExceeded, "Log update mailbox is full")
             })?;
@@ -1487,12 +1485,7 @@ impl RuntimeInner {
         #[cfg(feature = "uniffi")]
         self.wake_data_reads();
         if let Some(error) = &turn.error {
-            let class = match error.source {
-                #[cfg(test)]
-                TurnErrorSource::Command => "validation",
-                TurnErrorSource::HostEvent => "protocol",
-            };
-            self.report_error(format!("core rejected {class} input: {error}"));
+            self.report_error(format!("core rejected protocol input: {error}"));
         }
     }
 

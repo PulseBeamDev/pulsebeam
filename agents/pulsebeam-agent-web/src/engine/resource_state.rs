@@ -141,7 +141,6 @@ impl super::Host for TestHost {
     fn publish_agent_state(&self, _: u64, _: agent_core::ffi::AgentState) {}
     fn publish_turn(&self, _: &super::Turn) {}
     fn execute_effect(&self, _: agent_core::Effect) {}
-    fn host_failed(&self, _: &agent_core::Failure) {}
     fn shutdown(&self) {}
 }
 
@@ -252,7 +251,7 @@ fn owned_data_mailbox_pressure_projects_the_same_error_as_admission() {
 
 #[test]
 fn queued_owned_data_send_cannot_outlive_its_owner_or_join() {
-    use super::{Actor, DataSendError, Input, channel::mpsc};
+    use super::{Actor, DataSendError, channel::mpsc};
     use agent_core::ffi::{ErrorCode, ErrorInfo};
 
     for released in [false, true] {
@@ -276,9 +275,7 @@ fn queued_owned_data_send_cannot_outlive_its_owner_or_join() {
                 .resource_now(ResourceCommand::Release { owner })
                 .unwrap();
         } else {
-            actor.turn(Input::Command(agent_core::AgentCommand::Join(
-                "other-room".into(),
-            )));
+            handle.join("other-room".into()).unwrap();
         }
         while let Some(message) = receiver.try_recv() {
             actor.process(message);
