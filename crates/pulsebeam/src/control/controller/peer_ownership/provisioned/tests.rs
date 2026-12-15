@@ -101,15 +101,10 @@ async fn prove_regional_lanes() {
         router_reservation.local_addr().unwrap(),
     ];
     let stop = CancellationToken::new();
-    let (port, _mailbox, router_links) = {
-        let mut control = link_control(origin);
-        let (port, mailbox) = control.create_port().unwrap();
-        (port, mailbox, control)
-    };
     let mut actors = [actor(), actor()];
     let [edge, router] = &mut actors;
-    edge.set_links(link_control(origin), vec![], origin);
-    router.set_links(router_links, vec![port], origin);
+    edge.set_links(link_control(origin), origin);
+    router.set_links(link_control(origin), origin);
     let mut services = Vec::new();
     let mut admissions = Vec::new();
     let mut control_tasks = Vec::new();

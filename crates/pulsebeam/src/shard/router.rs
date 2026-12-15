@@ -3,6 +3,7 @@ use crate::id::ShardId;
 use crate::keys::ParticipantHandle;
 use crate::route::fabric::{LiveNetworkChild, subscriber::Subscriber};
 use crate::route::{NodeRouteAddress, RouteRuntime};
+use crate::shard_update::TrackPlan;
 use slotmap::SlotMap;
 use std::{collections::HashMap, num::NonZeroU64};
 
@@ -42,14 +43,8 @@ impl Drop for NetworkChild {
 struct TrackRuntime {
     id: crate::entity::PublicationKey,
     origin: Option<crate::entity::ConnectionId>,
-    plan: Option<InstalledTrackPlan>,
+    plan: Option<TrackPlan>,
     subscriptions: Vec<LocalSubscription>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct InstalledTrackPlan {
-    pub remote: Vec<crate::shard_update::CompiledRoute>,
-    pub wan_transit: bool,
 }
 
 struct LocalSubscription {
@@ -88,7 +83,7 @@ impl ShardRuntime {
         self.tracks.get(handle).map(|runtime| runtime.id)
     }
 
-    pub(crate) fn fabric_plan(&self, handle: TrackHandle) -> Option<&InstalledTrackPlan> {
+    pub(crate) fn fabric_plan(&self, handle: TrackHandle) -> Option<&TrackPlan> {
         self.tracks.get(handle)?.plan.as_ref()
     }
 
@@ -226,7 +221,7 @@ impl ShardRuntime {
     pub(crate) fn apply_fabric_plan(
         &mut self,
         track: TrackHandle,
-        plan: Option<InstalledTrackPlan>,
+        plan: Option<TrackPlan>,
     ) -> bool {
         let Some(bound) = self.tracks.get_mut(track) else {
             return false;
@@ -327,13 +322,10 @@ mod tests {
         let origin = crate::entity::ConnectionId::new();
         let publication_id = publication_id(crate::entity::TrackKind::Video, "video");
         let key = runtime.install_track(publication_id, Some(origin));
-        runtime.apply_fabric_plan(key, Some(InstalledTrackPlan::default()));
+        runtime.apply_fabric_plan(key, Some(TrackPlan::default()));
         assert_eq!(runtime.install_track(publication_id, Some(origin)), key);
         assert_eq!(runtime.tracks.get(key).unwrap().origin, Some(origin));
-        assert_eq!(
-            runtime.fabric_plan(key),
-            Some(&InstalledTrackPlan::default())
-        );
+        assert_eq!(runtime.fabric_plan(key), Some(&TrackPlan::default()));
         assert!(runtime.imports.is_empty());
     }
 }

@@ -20,10 +20,7 @@ use crate::{
     fabric::Emission,
     id::ShardId,
     participant::ParticipantEffect,
-    route::{
-        NodeRouteAddress,
-        fabric::{RtpSourceEncoding, subscriber::Target},
-    },
+    route::fabric::{RtpSourceEncoding, subscriber::Target},
     shard_update::{FabricInterests, ShardUpdateOp, TrackPlan, TrackPlanUpdate},
     track::{Track, TrackSelector},
 };
@@ -286,7 +283,6 @@ struct RuntimePlan {
     shard: ShardId,
     origin: Option<ConnectionId>,
     publication_id: PublicationKey,
-    remote: Vec<NodeRouteAddress>,
     wan_transit: bool,
 }
 
@@ -1758,7 +1754,6 @@ impl TrackLifecycle {
     fn stage_origin_view(
         &mut self,
         identity: TrackAncestry,
-        desired: &DesiredTrackState,
         origin: BoundParticipantLocation,
         stager: &mut TrackLifecycleStager,
     ) {
@@ -1771,25 +1766,12 @@ impl TrackLifecycle {
 
         debug_assert!(!placement.route_installed);
 
-        let remote = desired
-            .active_remote_shards()
-            .into_iter()
-            .map(|shard| {
-                self.placements
-                    .get(&(identity, shard))
-                    .expect("active remote shard must have a reserved placement")
-                    .placement
-                    .route
-            })
-            .collect();
-
         self.stage_runtime_and_plan(
             stager,
             RuntimePlan {
                 shard: origin.shard,
                 origin: Some(origin.connection),
                 publication_id: placement.placement.publication_id,
-                remote,
                 wan_transit: false,
             },
         );
@@ -1816,7 +1798,7 @@ impl TrackLifecycle {
         stager: &mut TrackLifecycleStager,
     ) {
         if let Some(origin) = desired.origin {
-            self.stage_origin_view(identity, desired, origin, stager);
+            self.stage_origin_view(identity, origin, stager);
         }
         let active = desired.active_remote_shards();
         let sources = self
@@ -1886,7 +1868,6 @@ impl TrackLifecycle {
                     shard,
                     origin: desired.origin.map(|origin| origin.connection),
                     publication_id: destination.placement.publication_id,
-                    remote: Vec::new(),
                     wan_transit: desired.transit == Some(shard),
                 },
             );
@@ -1906,8 +1887,9 @@ impl TrackLifecycle {
         // Keep the generation/update-stream marker between preparing the runtime
         // and publishing the forwarding plan for that shard.
         stager.update(runtime.shard, ShardUpdateOp::Placeholder);
-        let mut plan = TrackPlan::new(runtime.remote);
-        plan.wan_transit = runtime.wan_transit;
+        let plan = TrackPlan {
+            wan_transit: runtime.wan_transit,
+        };
         stager.plan(runtime.shard, runtime.publication_id, Some(plan));
     }
 
@@ -2398,7 +2380,7 @@ mod tests {
     fn forward_install_on(
         outcome: &TrackLifecycleOutcome,
         shard: usize,
-    ) -> Option<(NodeRouteAddress, PublicationKey)> {
+    ) -> Option<(crate::route::NodeRouteAddress, PublicationKey)> {
         let shard = ShardId::new(shard);
         outcome
             .operations
@@ -3089,7 +3071,7 @@ mod tests {
         assert!(grant.is_live());
         assert!(changes.operations.iter().any(|operation| matches!(operation,
             TrackLifecycleOperation::Plans { shard, plans } if *shard == ShardId::new(0)
-                && plans.iter().any(|update| update.plan.as_ref().is_some_and(|plan| plan.remote.is_empty()))
+                && plans.iter().any(|update| update.publication_id == publication && update.plan.is_some())
         )));
         assert_eq!(demand(&changes), None);
         let unsubscribed = lifecycle.unsubscribe_owned(

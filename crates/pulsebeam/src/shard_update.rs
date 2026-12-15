@@ -1,7 +1,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 #![deny(clippy::manual_find, clippy::manual_flatten)]
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
@@ -12,53 +12,9 @@ use pulsebeam_runtime::sync::oneshot;
 
 pub(crate) type RtcInstallReceipt = (ConnectionId, NodeTransportAddress);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CompiledRoute {
-    pub address: NodeRouteAddress,
-    pub tx: pulsebeam_link::LinkTx<crate::shard::worker::ShardFrame>,
-}
-
-impl CompiledRoute {
-    pub(crate) fn targets_local_route(&self) -> bool {
-        self.tx.delivery_tag() == crate::link::delivery_tag(self.address)
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TrackPlan {
-    pub remote: Vec<NodeRouteAddress>,
     pub wan_transit: bool,
-    pub compiled_remote: Vec<CompiledRoute>,
-}
-
-impl TrackPlan {
-    pub(crate) fn new(remote: Vec<NodeRouteAddress>) -> Self {
-        Self {
-            remote,
-            wan_transit: false,
-            compiled_remote: Vec::new(),
-        }
-    }
-
-    pub(crate) fn has_exact_compilation(&self) -> bool {
-        let matches = |address, route: &CompiledRoute| {
-            address == route.address && route.targets_local_route()
-        };
-        self.remote.len() == self.compiled_remote.len()
-            && self
-                .remote
-                .iter()
-                .copied()
-                .zip(&self.compiled_remote)
-                .all(|(address, route)| matches(address, route))
-    }
-
-    pub(crate) fn is_valid(&self) -> bool {
-        let mut shards = HashSet::with_capacity(self.remote.len());
-        self.remote
-            .iter()
-            .all(|address| shards.insert(address.shard()))
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -458,20 +414,6 @@ mod tests {
             plan: Some(TrackPlan::default()),
         }];
         (publication_id, plans)
-    }
-
-    #[test]
-    fn one_track_has_at_most_one_remote_route_per_destination_shard() {
-        let route = |shard, slot| {
-            NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(shard), slot), 1)
-        };
-        let mut plan = TrackPlan {
-            remote: vec![route(1, 0), route(1, 1)],
-            ..Default::default()
-        };
-        assert!(!plan.is_valid());
-        plan.remote[1] = route(2, 0);
-        assert!(plan.is_valid());
     }
 
     #[test]

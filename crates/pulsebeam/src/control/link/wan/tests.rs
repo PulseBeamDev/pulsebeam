@@ -73,7 +73,7 @@ fn member() -> Member {
 async fn border_media_network_cannot_back_an_ownership_session() {
     let origin = Instant::now();
     let control = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
-    let mut links = Links::new(control, Vec::new(), origin);
+    let mut links = Links::new(control, origin);
     let (_host, provisioner) = wan_host::Service::bind(
         "[::1]:0".parse().unwrap(),
         origin,
@@ -108,12 +108,11 @@ async fn border_media_network_cannot_back_an_ownership_session() {
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_close() {
     let origin = Instant::now();
-    let mut control = LinkControl::new(move || {
+    let control = LinkControl::new(move || {
         LinkTime::from_nanos(u64::try_from(origin.elapsed().as_nanos()).unwrap())
     })
     .unwrap();
-    let (port, _mailbox) = control.create_port().unwrap();
-    let mut links = Links::new(control, vec![port], origin);
+    let mut links = Links::new(control, origin);
     let address = "127.0.0.1:0".parse().unwrap();
     let (sender_host, sender) =
         wan_host::Service::bind(address, origin, None, crate::fabric::Control::new())

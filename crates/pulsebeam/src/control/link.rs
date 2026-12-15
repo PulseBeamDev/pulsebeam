@@ -3,13 +3,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use pulsebeam_link::{BindingId, Destination, LinkControl, NetworkId, PortId};
+use pulsebeam_link::{LinkControl, NetworkId};
 use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_runtime::time::Instant;
 
 use crate::route::NodeRouteAddress;
 use crate::shard::worker::ShardFrame;
-use crate::shard_update::CompiledRoute;
 pub(super) mod wan;
 
 use crate::{
@@ -33,30 +32,20 @@ pub(super) struct Links {
     control: LinkControl<ShardFrame>,
     wan: HashMap<NetworkId, wan::WanPeer>,
     node: Option<RelayNode>,
-    ports: Vec<PortId>,
     clock_origin: Instant,
-    routes: HashMap<NodeRouteAddress, (BindingId, CompiledRoute)>,
     installed: HashMap<NodeRouteAddress, ReceiveTarget>,
     installations: HashMap<NodeRouteAddress, (ReceiveTarget, oneshot::Receiver<()>, Option<bool>)>,
-    retirements: Vec<(BindingId, oneshot::Receiver<()>, bool)>,
 }
 
 impl Links {
-    pub(super) fn new(
-        control: LinkControl<ShardFrame>,
-        ports: Vec<PortId>,
-        clock_origin: Instant,
-    ) -> Self {
+    pub(super) fn new(control: LinkControl<ShardFrame>, clock_origin: Instant) -> Self {
         Self {
             control,
             wan: HashMap::new(),
             node: None,
-            ports,
             clock_origin,
-            routes: HashMap::new(),
             installed: HashMap::new(),
             installations: HashMap::new(),
-            retirements: Vec::new(),
         }
     }
 
@@ -138,43 +127,9 @@ impl Links {
         })
     }
 
-    pub(super) fn compile(&mut self, address: NodeRouteAddress) -> CompiledRoute {
-        if let Some((_, route)) = self.routes.get(&address) {
-            return route.clone();
-        }
-        let Some(&port) = self.ports.get(address.shard().index()) else {
-            pulsebeam_runtime::fatal!("compiled route must name a provisioned Link port");
-        };
-        let (binding, tx) = self
-            .control
-            .bind_send(Destination {
-                port,
-                tag: crate::link::delivery_tag(address),
-            })
-            .unwrap_or_else(|error| {
-                pulsebeam_runtime::fatal!("Link route capacity exhausted: {error:?}")
-            });
-        let route = CompiledRoute { address, tx };
-        self.routes.insert(address, (binding, route.clone()));
-        route
-    }
-
-    pub(super) fn contains(&self, address: NodeRouteAddress) -> bool {
-        self.routes.contains_key(&address)
-            || self.installed.contains_key(&address)
-            || self.installations.contains_key(&address)
-    }
-
-    pub(super) fn retire_after(
-        &mut self,
-        address: NodeRouteAddress,
-        stage: impl FnOnce() -> oneshot::Receiver<()>,
-    ) {
+    pub(super) fn retire(&mut self, address: NodeRouteAddress) {
         self.installed.remove(&address);
         self.installations.remove(&address);
-        if let Some((binding, _)) = self.routes.remove(&address) {
-            self.retirements.push((binding, stage(), false));
-        }
     }
 
     pub(super) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -186,12 +141,6 @@ impl Links {
                 *outcome = Some(result.is_ok());
             }
             ready |= outcome.is_some();
-        }
-        for (_, ack, done) in &mut self.retirements {
-            if !*done {
-                *done = Pin::new(ack).poll(cx).is_ready();
-            }
-            ready |= *done;
         }
         if ready {
             Poll::Ready(())
@@ -219,14 +168,6 @@ impl Links {
                 }
                 outcome.is_none()
             });
-        self.retirements.retain_mut(|(binding, ack, done)| {
-            let retired =
-                *done || !matches!(ack.try_recv(), Err(oneshot::error::TryRecvError::Empty));
-            if retired {
-                self.control.unbind(*binding);
-            }
-            !retired
-        });
     }
 }
 
@@ -239,7 +180,7 @@ mod tests {
     #[test]
     fn late_installation_ack_cannot_resurrect_a_retired_destination() {
         let control = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
-        let mut links = Links::new(control, Vec::new(), Instant::now());
+        let mut links = Links::new(control, Instant::now());
         let address = NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(0), 7), 1);
         let track = crate::entity::ConnectionId::from_bytes([9; 16])
             .fixture_publication(crate::entity::TrackKind::Audio, "retired");
@@ -247,38 +188,13 @@ mod tests {
         let ingress = links.reserve_wan_peer().unwrap();
         let room = ProjectRoomKey::fixture(crate::entity::RoomId::new("room").unwrap());
         links.install_after(address, track, RouteScope { room, ingress }, installation);
-        assert!(links.contains(address));
-        let (retired, retirement) = oneshot::channel();
-        links.retire_after(address, || retirement);
+        assert!(links.installations.contains_key(&address));
+        links.retire(address);
         // Dropping the obsolete observer cancels the old installation, even if
         // that shard's queued generation applies after retirement was staged.
         assert!(installed.send(()).is_err());
-        let _ = retired.send(());
         links.reap();
-        assert!(!links.contains(address));
+        assert!(!links.installations.contains_key(&address));
         assert!(!links.allows_live_scope(ingress, room, track, address));
-    }
-
-    #[test]
-    fn route_binding_retires_only_after_destination_cutoff() {
-        let mut control = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
-        let (port, _rx) = control.create_port().unwrap();
-        let mut links = Links::new(control, vec![port], Instant::now());
-        let address =
-            NodeRouteAddress::new(crate::route::RouteId::new(crate::id::ShardId::new(0), 1), 1);
-        let compiled = links.compile(address);
-        assert_eq!(compiled.tx, links.compile(address).tx);
-        let cutoff = compiled.tx.cutoff().unwrap();
-        let (ack, wait) = oneshot::channel();
-        links.retire_after(address, || wait);
-        links.reap();
-        assert!(cutoff.is_live());
-        ack.send(()).unwrap();
-        links.reap();
-        assert!(!cutoff.is_live());
-        let replacement = links.compile(address);
-        assert_ne!(compiled.tx, replacement.tx);
-        assert!(replacement.tx.is_live());
-        assert!(!cutoff.is_live());
     }
 }

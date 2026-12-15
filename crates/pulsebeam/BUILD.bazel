@@ -728,7 +728,7 @@ py_test(
         "participant::core::fabric_tests::imported_primary_retains_its_parent_until_socket_submission",
         "shard::core::fabric_tests::wan_child_receipt_requires_the_installed_plan_and_exact_window",
         "control::link::tests::late_installation_ack_cannot_resurrect_a_retired_destination",
-        "control::link::tests::route_binding_retires_only_after_destination_cutoff",
+        "fabric::tests::partial_fanout_keeps_its_frontier_and_pending_revoke_across_workers",
         "fabric::tests::bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed",
         "fabric::tests::revoke_fences_a_held_delivery_with_full_publication_ingress",
     ],

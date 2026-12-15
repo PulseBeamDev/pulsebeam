@@ -432,24 +432,8 @@ impl ShardExecution {
         let Some(track_handle) = self.runtime.track_handle(operation.publication_id) else {
             return 0;
         };
-        match &operation.plan {
-            Some(plan) => {
-                debug_assert!(plan.is_valid());
-                if !plan.has_exact_compilation() {
-                    tracing::warn!("ignored a plan whose compiled destinations do not match");
-                    return 0;
-                }
-                self.runtime.apply_fabric_plan(
-                    track_handle,
-                    Some(crate::shard::router::InstalledTrackPlan {
-                        remote: plan.compiled_remote.clone(),
-                        wan_transit: plan.wan_transit,
-                    }),
-                );
-                plan.compiled_remote.len()
-            }
-            None => usize::from(self.runtime.apply_fabric_plan(track_handle, None)),
-        }
+        self.runtime.apply_fabric_plan(track_handle, operation.plan);
+        1
     }
 
     pub(super) fn apply_fabric_interests(
@@ -1249,64 +1233,6 @@ mod wrong_owner_tests {
                 [new_handle]
             );
         });
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn stale_compilation_cannot_replace_the_live_route() {
-        let shard = ShardId::new(0);
-        let (_, update_rx) = crate::shard_update::new_shard_update(shard);
-        let origin = Instant::now();
-        let mut core = ShardCore::new(
-            shard,
-            1,
-            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, origin),
-            update_rx,
-        );
-        let publication_id = crate::entity::ConnectionId::from_bytes([6; 16])
-            .fixture_publication(crate::entity::TrackKind::Video, "compiled");
-        let handle = core.execution.runtime.install_track(publication_id, None);
-        let mut control =
-            pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
-        use pulsebeam_link::Destination;
-        let (port, _rx) = control.create_port().unwrap();
-        let address = crate::route::NodeRouteAddress::new(crate::route::RouteId::new(shard, 1), 1);
-        let (_, tx) = control
-            .bind_send(Destination {
-                port,
-                tag: crate::link::delivery_tag(address),
-            })
-            .unwrap();
-        let local = crate::shard_update::CompiledRoute { address, tx };
-        let plan = crate::shard_update::TrackPlan {
-            remote: vec![local.address],
-            compiled_remote: vec![local.clone()],
-            ..Default::default()
-        };
-        assert_eq!(
-            core.execution
-                .apply_plan(&crate::shard_update::TrackPlanUpdate {
-                    publication_id,
-                    plan: Some(plan.clone())
-                }),
-            1
-        );
-
-        // The candidate has a different epoch, but kept the previous Link
-        // binding. Matching cardinality must not let it replace the live plan.
-        let mut wrong = plan;
-        let wrong_address = crate::route::NodeRouteAddress::new(address.route, 2);
-        wrong.remote[0] = wrong_address;
-        wrong.compiled_remote[0].address = wrong_address;
-        assert_eq!(
-            core.execution
-                .apply_plan(&crate::shard_update::TrackPlanUpdate {
-                    publication_id,
-                    plan: Some(wrong),
-                }),
-            0
-        );
-        let installed = core.execution.runtime.fabric_plan(handle).unwrap();
-        assert_eq!(installed.remote, vec![local]);
     }
 
     #[cfg(debug_assertions)]

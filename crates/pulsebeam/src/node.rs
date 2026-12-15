@@ -831,7 +831,6 @@ impl NodeBuilder {
         }).map_err(|error| anyhow::anyhow!("creating Link owner: {error:?}"))?;
         let mut frame_txs = Vec::with_capacity(shard_count);
         let mut frame_rxs = Vec::with_capacity(shard_count);
-        let mut frame_ports = Vec::with_capacity(shard_count);
         for shard in 0..shard_count {
             let (port, rx) = links.create_port().map_err(|error| anyhow::anyhow!("creating Link port: {error:?}"))?;
             let (_, tx) = links.bind_send(pulsebeam_link::Destination {
@@ -840,7 +839,6 @@ impl NodeBuilder {
             }).map_err(|error| anyhow::anyhow!("binding Link port: {error:?}"))?;
             frame_txs.push(tx);
             frame_rxs.push(rx);
-            frame_ports.push(port);
         }
 
         let mut rng = self.rng.ok_or_else(|| {
@@ -976,7 +974,7 @@ impl NodeBuilder {
         if let Some(peer) = self.sim_ownership_peer.as_ref() {
             controller.set_sim_ownership_peer(peer.clone());
         }
-        controller.set_links(links, frame_ports, clock_origin);
+        controller.set_links(links, clock_origin);
         if let Some(node) = relay_node {
             controller.set_link_node(node);
         }

@@ -757,10 +757,9 @@ impl ControllerActor {
     pub(crate) fn set_links(
         &mut self,
         links: pulsebeam_link::LinkControl<crate::shard::worker::ShardFrame>,
-        ports: Vec<pulsebeam_link::PortId>,
         origin: pulsebeam_runtime::time::Instant,
     ) {
-        self.links = Some(super::link::Links::new(links, ports, origin));
+        self.links = Some(super::link::Links::new(links, origin));
     }
 
     pub(crate) fn set_link_node(&mut self, node: log::RelayNode) {
@@ -2975,32 +2974,25 @@ impl ControllerActor {
             debug_assert!(false, "an update must target a live shard");
             return;
         };
-        let retired = match &op {
-            crate::shard_update::ShardUpdateOp::RetireRoute { address } => Some(*address),
-            _ => None,
-        };
-        let installed = match &op {
-            crate::shard_update::ShardUpdateOp::InstallRoute {
+        use crate::shard_update::ShardUpdateOp;
+        let install = match &op {
+            ShardUpdateOp::InstallRoute {
                 address,
                 publication_id,
             } => Some((*address, *publication_id)),
+            ShardUpdateOp::RetireRoute { address } => {
+                if let Some(links) = &mut self.links {
+                    links.retire(*address);
+                }
+                None
+            }
             _ => None,
         };
         update.stage(generation, op);
-        if let (Some((address, publication)), Some(links)) = (installed, self.links.as_mut())
-            && let Some(route_scope) = route_scope
+        if let (Some((address, publication)), Some(links), Some(scope)) =
+            (install, &mut self.links, route_scope)
         {
-            links.install_after(
-                address,
-                publication,
-                route_scope,
-                update.stage_cutoff(generation),
-            );
-        }
-        if let (Some(address), Some(links)) = (retired, self.links.as_mut())
-            && links.contains(address)
-        {
-            links.retire_after(address, || update.stage_cutoff(generation));
+            links.install_after(address, publication, scope, update.stage_cutoff(generation));
         }
         self.mark_update_touched(shard);
     }
@@ -3009,21 +3001,12 @@ impl ControllerActor {
         &mut self,
         shard: ShardId,
         generation: u64,
-        mut plans: Vec<crate::shard_update::TrackPlanUpdate>,
+        plans: Vec<crate::shard_update::TrackPlanUpdate>,
     ) {
         let Some(update) = self.updates.get_mut(shard.index()) else {
             debug_assert!(false, "plans must target a live shard");
             return;
         };
-        if let Some(links) = &mut self.links {
-            for plan in plans.iter_mut().filter_map(|update| update.plan.as_mut()) {
-                plan.compiled_remote = plan
-                    .remote
-                    .iter()
-                    .map(|address| links.compile(*address))
-                    .collect();
-            }
-        }
         update.stage_plans(generation, plans);
         self.mark_update_touched(shard);
     }
@@ -7804,15 +7787,9 @@ mod replacement_tests {
         };
         let mut left = actor_with_shards(2);
         let mut right = actor();
-        let mut link =
+        let link =
             pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
-        let (source_port, _source_frames) = link.create_port().unwrap();
-        let (subscriber_port, _subscriber_frames) = link.create_port().unwrap();
-        left.links = Some(crate::control::link::Links::new(
-            link,
-            vec![source_port, subscriber_port],
-            now,
-        ));
+        left.links = Some(crate::control::link::Links::new(link, now));
         admit(&mut left, connection_id(1));
         admit(&mut right, connection_id(2));
         let subscriber = ParticipantId::new("receiver").unwrap();

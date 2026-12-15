@@ -16,7 +16,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     use crate::route::{NodeRouteAddress, RouteId};
     use crate::shard::updates::ShardUpdateApplication;
     use crate::shard_update::new_shard_update;
-    use pulsebeam_link::{Destination, FabricIngress, LinkControl, LinkTime, NodeRouteKey};
+    use pulsebeam_link::{FabricIngress, LinkControl, LinkTime, NodeRouteKey};
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let shard = ShardId::new(0);
@@ -32,19 +32,8 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     let destination = NodeRouteAddress::new(RouteId::new(shard, 2), 1);
     let mut link = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
     let association = link.reserve_network_id().unwrap();
-    let (port, _receiver) = link.create_port().unwrap();
-    let mut bind = || {
-        link.bind_send(Destination {
-            port,
-            tag: crate::link::delivery_tag(destination),
-        })
-        .unwrap()
-        .1
-        .cutoff()
-        .unwrap()
-    };
-    let binding = bind();
-    let adjacent = bind();
+    let binding = link.reserve_wan_binding(association).unwrap();
+    let adjacent = link.reserve_wan_binding(association).unwrap();
     let window = pulsebeam_core::fabric::wan::Window::new(
         Profile::Opus,
         1 << 32,

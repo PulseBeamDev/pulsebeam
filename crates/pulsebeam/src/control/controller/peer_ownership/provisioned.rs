@@ -1210,7 +1210,6 @@ impl ControllerActor {
                 crate::control::link::Links::new(
                     pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0))
                         .unwrap(),
-                    Vec::new(),
                     now,
                 )
             })
