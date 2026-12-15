@@ -244,7 +244,7 @@ impl Pair {
                         connection.handle_event(now, *event, sink);
                     }
                     TransportPollOutput::Transmit => {
-                        while let Some((remote, bytes)) = connection.udp_work().pop_packet() {
+                        for (remote, bytes) in connection.take_udp_work().into_control() {
                             let received =
                                 Receive::new(Protocol::Udp, self.local, remote, &bytes).unwrap();
                             self.peer
@@ -2324,7 +2324,7 @@ impl NativePublisherUdp {
                 match output {
                     TransportPollOutput::Event(event) => publisher.handle_event(now, *event, sink),
                     TransportPollOutput::Transmit => {
-                        while let Some((destination, bytes)) = publisher.udp_work().pop_packet() {
+                        for (destination, bytes) in publisher.take_udp_work().into_control() {
                             assert_eq!(destination, self.remote.local_addr());
                             send_capped_fixture_udp(&mut self.local, destination, &bytes);
                             self.feedback_sent += 1;

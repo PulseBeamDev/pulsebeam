@@ -5798,7 +5798,6 @@ mod replacement_tests {
             actor.updates.push(writer);
             shards.push(crate::shard::core::ShardCore::new(
                 shard,
-                4,
                 2,
                 crate::clock::WallAnchor::new(UNIX_EPOCH, now),
                 updates,
@@ -7910,7 +7909,6 @@ mod replacement_tests {
         left.updates[1] = writer;
         let mut route_shard = crate::shard::core::ShardCore::new(
             subscriber_shard,
-            4,
             2,
             crate::clock::WallAnchor::new(wall_now, now),
             reader,

@@ -4,7 +4,9 @@ use std::{collections::VecDeque, net::SocketAddr};
 
 #[derive(Default)]
 pub(crate) struct UdpWork {
-    packets: VecDeque<OwnedPacket>,
+    control: VecDeque<(SocketAddr, Vec<u8>)>,
+    // A protected media handoff ends the RTC turn until its receipt is resolved.
+    media: Option<(pulsebeam_udp::SendEntry, MediaWrite)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,15 +21,13 @@ struct MediaWrite {
     done: oneshot::Sender<bool>,
 }
 
-struct OwnedPacket {
-    dst: SocketAddr,
-    contents: Vec<u8>,
-    handoff: Option<MediaWrite>,
-}
-
 impl UdpWork {
     pub fn push_back(&mut self, dst: SocketAddr, contents: Vec<u8>) -> bool {
-        self.push(dst, contents, None)
+        if !self.admits(&contents) {
+            return false;
+        }
+        self.control.push_back((dst, contents));
+        true
     }
 
     pub(super) fn push_media(
@@ -36,43 +36,39 @@ impl UdpWork {
         contents: Vec<u8>,
         permit: crate::fabric::WritePermit,
     ) -> Option<oneshot::Receiver<bool>> {
+        if !self.admits(&contents) {
+            return None;
+        }
         let (done, receipt) = oneshot::channel();
-        self.push(dst, contents, Some(MediaWrite { permit, done }))
-            .then_some(receipt)
+        self.media = Some((
+            pulsebeam_udp::SendEntry::new(dst, contents),
+            MediaWrite { permit, done },
+        ));
+        Some(receipt)
     }
 
-    fn push(&mut self, dst: SocketAddr, contents: Vec<u8>, handoff: Option<MediaWrite>) -> bool {
-        if self.is_full()
-            || contents.is_empty()
-            || contents.len() > usize::from(pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES)
-        {
-            return false;
-        }
-        self.packets.push_back(OwnedPacket {
-            dst,
-            contents,
-            handoff,
-        });
-        true
+    fn admits(&self, contents: &[u8]) -> bool {
+        !self.is_full()
+            && !contents.is_empty()
+            && contents.len() <= usize::from(pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES)
     }
 
     pub fn is_full(&self) -> bool {
-        self.packets.len() >= net::BATCH_SIZE
+        self.media.is_some() || self.control.len() >= net::BATCH_SIZE
     }
 
     pub fn discard(&mut self) {
-        self.packets.clear();
+        *self = Self::default();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.packets.is_empty()
+        self.media.is_none() && self.control.is_empty()
     }
 
     #[cfg(test)]
-    pub(crate) fn pop_packet(&mut self) -> Option<(SocketAddr, Vec<u8>)> {
-        self.packets
-            .pop_front()
-            .map(|packet| (packet.dst, packet.contents))
+    pub(crate) fn into_control(self) -> impl Iterator<Item = (SocketAddr, Vec<u8>)> {
+        assert!(self.media.is_none());
+        self.control.into_iter()
     }
 }
 
@@ -95,20 +91,19 @@ impl UdpBatch {
 
     pub(crate) fn fill(&mut self, work: &mut UdpWork) -> bool {
         while !self.packets.is_full() {
-            let Some(first) = work.packets.pop_front() else {
+            let Some((dst, contents)) = work.control.pop_front() else {
+                if let Some((entry, write)) = work.media.take() {
+                    self.packets.push((entry, Some(write)));
+                }
                 return true;
             };
-            let mut entry = pulsebeam_udp::SendEntry::new(first.dst, first.contents);
-            // Each revocable write needs its own authorization and completion.
-            if first.handoff.is_none() {
-                while let Some(next) = work.packets.front()
-                    && next.handoff.is_none()
-                    && entry.try_append(next.dst, &next.contents, self.max_segments)
-                {
-                    work.packets.pop_front();
-                }
+            let mut entry = pulsebeam_udp::SendEntry::new(dst, contents);
+            while let Some((dst, payload)) = work.control.front()
+                && entry.try_append(*dst, payload, self.max_segments)
+            {
+                work.control.pop_front();
             }
-            self.packets.push((entry, first.handoff));
+            self.packets.push((entry, None));
         }
         work.is_empty()
     }
@@ -173,25 +168,26 @@ mod tests {
     #[test]
     fn revocation_and_a_short_udp_prefix_resolve_exact_handoffs() {
         let addr = create_test_addr();
-        let mut queue = UdpWork::default();
+        let mut batch = UdpBatch::new(4);
+        let mut stage = |byte, permit| {
+            let mut work = UdpWork::default();
+            let receipt = work.push_media(addr, vec![byte; 400], permit).unwrap();
+            assert!(work.is_full());
+            assert!(batch.fill(&mut work));
+            receipt
+        };
         let (revoked, _, _old) = crate::fabric::WritePermit::fixture();
         let (stopped, controller, _endpoint) = crate::fabric::WritePermit::fixture();
-        let mut stopped_receipt = queue.push_media(addr, vec![9; 400], stopped).unwrap();
         let (current, _, _new) = crate::fabric::WritePermit::fixture();
-        let mut first = queue
-            .push_media(addr, vec![1; 400], revoked.clone())
-            .unwrap();
-        let mut second = queue
-            .push_media(addr, vec![2; 400], current.clone())
-            .unwrap();
-        let cancelled = queue
-            .push_media(addr, vec![0; 400], current.clone())
-            .unwrap();
-        let mut third = queue.push_media(addr, vec![3; 400], current).unwrap();
-        assert!(queue.push_back(addr, vec![4; 400]));
-        assert!(queue.push_back(addr, vec![5; 400]));
-        let mut batch = UdpBatch::new(4);
-        assert!(batch.fill(&mut queue));
+        let mut stopped_receipt = stage(9, stopped);
+        let mut first = stage(1, revoked.clone());
+        let mut second = stage(2, current.clone());
+        let cancelled = stage(0, current.clone());
+        let mut third = stage(3, current);
+        let mut work = UdpWork::default();
+        assert!(work.push_back(addr, vec![4; 400]));
+        assert!(work.push_back(addr, vec![5; 400]));
+        assert!(batch.fill(&mut work));
         revoked.authority.revoke();
         controller.stop_execution();
         drop(cancelled);

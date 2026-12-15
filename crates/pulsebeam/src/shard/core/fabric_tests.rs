@@ -23,7 +23,6 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     let now = Instant::now();
     let mut execution = ShardExecution::new(
         shard,
-        8,
         1,
         WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
     );
@@ -287,7 +286,7 @@ impl DirectRtpOrigin {
     pub(crate) fn new(sender: ConnectionConfig) -> Self {
         let shard = ShardId::new(1);
         let anchor = WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now());
-        let mut execution = ShardExecution::new(shard, 8, 2, anchor);
+        let mut execution = ShardExecution::new(shard, 2, anchor);
         let id = sender.connection_id;
         let address = NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
         assert!(execution.add_participant(address, sender));
@@ -335,6 +334,7 @@ impl DirectRtpOrigin {
 }
 
 pub(crate) struct DirectRtpFixture {
+    udp: crate::participant::batcher::UdpBatch,
     pub(crate) origin: DirectRtpOrigin,
     execution: ShardExecution,
     receiver: ParticipantHandle,
@@ -353,7 +353,7 @@ impl DirectRtpFixture {
     ) -> Self {
         let now = Instant::now();
         let anchor = WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now);
-        let mut execution = ShardExecution::new(ShardId::new(0), 8, 2, anchor);
+        let mut execution = ShardExecution::new(ShardId::new(0), 2, anchor);
         let receiver_id = receiver.connection_id;
         receiver.resources.bind_fixture_receiver(publication);
         let address = NodeTransportAddress::new(TransportRoute::new(execution.shard_id, 1), 1);
@@ -403,6 +403,7 @@ impl DirectRtpFixture {
         };
         let driver = spawned.try_recv().unwrap();
         Self {
+            udp: crate::participant::batcher::UdpBatch::new(8),
             origin,
             execution,
             receiver,
@@ -492,13 +493,13 @@ impl DirectRtpFixture {
         let execution = &mut self.execution;
         execution.dispatch_staged_media(self.receiver);
         let receiver = execution.registry.resolve_mut(self.receiver).unwrap();
-        assert!(execution.udp_send_batch.fill(receiver.udp_work()));
+        assert!(self.udp.fill(&mut receiver.take_udp_work()));
     }
 
     pub(crate) fn submit_udp(&mut self, handoff: Handoff, mut accept: impl FnMut(&[u8])) {
         self.stage_udp(handoff);
         let execution = &mut self.execution;
-        let accepted = execution.udp_send_batch.submit(|offered| {
+        let accepted = self.udp.submit(|offered| {
             for packet in offered {
                 accept(packet.payload);
             }
@@ -519,8 +520,8 @@ impl DirectRtpFixture {
             "the carrier has not observed the revoke yet"
         );
         assert!(!owner.poll_udp_receipt());
-        let accepted = execution
-            .udp_send_batch
+        let accepted = self
+            .udp
             .submit(|_| panic!("revoked media must not reach socket submission"));
         assert_eq!(accepted, 0);
         assert!(owner.poll_udp_receipt());
@@ -665,6 +666,7 @@ impl DirectRtpFixture {
 }
 
 pub(crate) struct FabricRtpFixture {
+    udp: crate::participant::batcher::UdpBatch,
     execution: ShardExecution,
     cross_shard: Option<ShardExecution>,
     publisher: ParticipantHandle,
@@ -695,8 +697,8 @@ impl FabricRtpFixture {
         let origin_id = ShardId::new(1);
         let receiver_shard = ShardId::new(0);
         let anchor = WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now);
-        let mut origin = ShardExecution::new(origin_id, 8, 2, anchor);
-        let mut execution = ShardExecution::new(receiver_shard, 8, 2, anchor);
+        let mut origin = ShardExecution::new(origin_id, 2, anchor);
+        let mut execution = ShardExecution::new(receiver_shard, 2, anchor);
         let publisher_id = publisher.connection_id;
         let receiver_id = receiver.connection_id;
         let sender = if split { &mut origin } else { &mut execution };
@@ -719,6 +721,7 @@ impl FabricRtpFixture {
             )
         };
         Self {
+            udp: crate::participant::batcher::UdpBatch::new(8),
             execution,
             cross_shard,
             publisher,
@@ -964,20 +967,20 @@ impl FabricRtpFixture {
     }
 
     pub(crate) fn receiver_datagrams_queued(&self) -> bool {
-        !self.execution.udp_send_batch.is_empty()
+        !self.udp.is_empty()
     }
 
     pub(crate) fn queue_receiver_datagrams(&mut self) {
         let execution = &mut self.execution;
         execution.dispatch_staged_media(self.receiver);
         let receiver = execution.registry.resolve_mut(self.receiver).unwrap();
-        assert!(execution.udp_send_batch.fill(receiver.udp_work()));
+        assert!(self.udp.fill(&mut receiver.take_udp_work()));
     }
 
     #[cfg(feature = "transport-conformance")]
     pub(crate) fn flush_receiver_udp(&mut self, socket: &mut pulsebeam_udp::UdpSocket) -> bool {
         self.queue_receiver_datagrams();
-        let accepted = self.execution.flush_udp(socket);
+        let accepted = self.udp.flush_checked(socket) != 0;
         assert!(self.receiver().poll_udp_receipt());
         accepted
     }
@@ -987,7 +990,7 @@ impl FabricRtpFixture {
         send: impl FnOnce(&[pulsebeam_udp::SendDatagram<'_>]) -> usize,
     ) {
         self.queue_receiver_datagrams();
-        self.execution.udp_send_batch.submit(send);
+        self.udp.submit(send);
         assert!(self.receiver().poll_udp_receipt());
     }
 }
@@ -1034,7 +1037,6 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     let shard = ShardId::new(0);
     let mut execution = ShardExecution::new(
         shard,
-        4,
         1,
         WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, start),
     );

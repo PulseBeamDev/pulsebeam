@@ -12,7 +12,7 @@ use crate::{
     keys::ParticipantHandle,
     participant::{
         ConnectionConfig,
-        batcher::{Handoff, UdpBatch},
+        batcher::{Handoff, UdpWork},
     },
     shard::{
         events::EventPipeline,
@@ -79,7 +79,6 @@ pub(crate) struct ShardExecution {
     writer_cutoffs: Vec<WriterCutoff>,
     pub(super) runtime: ShardRuntime,
     publisher_interests: Vec<ActivePublisherInterest>,
-    udp_send_batch: UdpBatch,
     pipeline: EventPipeline,
     wall: WallAnchor,
     global_clock: Option<crate::clock::reference::ShardClock>,
@@ -88,14 +87,13 @@ pub(crate) struct ShardExecution {
 impl ShardCore {
     pub(crate) fn new(
         shard_id: impl Into<crate::id::ShardId>,
-        max_gso_segments: usize,
         shard_count: usize,
         wall: WallAnchor,
         update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
     ) -> Self {
         let shard_id = shard_id.into();
         Self {
-            execution: ShardExecution::new(shard_id, max_gso_segments, shard_count, wall),
+            execution: ShardExecution::new(shard_id, shard_count, wall),
             updates: ShardUpdateApplication::new(shard_id, update_rx),
         }
     }
@@ -245,7 +243,6 @@ impl ShardCore {
 
     pub(super) fn begin_endpoint_turns(&mut self, now: Instant, budget: usize) -> usize {
         self.execution.fire_timers(now);
-        debug_assert!(self.execution.udp_send_batch.is_empty());
         self.execution.registry.begin(now, budget)
     }
 
@@ -253,27 +250,13 @@ impl ShardCore {
         self.execution.registry.schedule.pop()
     }
 
-    pub(super) fn poll_rtc(
-        &mut self,
-        key: ParticipantHandle,
-        now: Instant,
-        udp: &mut pulsebeam_udp::UdpSocket,
-    ) {
-        self.execution.poll_rtc(key, now, udp);
-    }
-
-    pub(super) fn flush_endpoint_writes(&mut self, socket: &mut pulsebeam_udp::UdpSocket) {
-        self.execution.flush_udp(socket);
+    pub(super) fn poll_rtc(&mut self, key: ParticipantHandle, now: Instant) -> UdpWork {
+        self.execution.poll_rtc(key, now)
     }
 }
 
 impl ShardExecution {
-    fn new(
-        shard_id: crate::id::ShardId,
-        max_gso_segments: usize,
-        shard_count: usize,
-        wall: WallAnchor,
-    ) -> Self {
+    fn new(shard_id: crate::id::ShardId, shard_count: usize, wall: WallAnchor) -> Self {
         debug_assert!(shard_count > 0);
         // A node cannot bind more sockets than `PackedRoute` can address, and
         // the route's shard field is 12 bits — so this cannot overflow. Clamp
@@ -291,7 +274,6 @@ impl ShardExecution {
             writer_cutoffs: Vec::new(),
             runtime,
             publisher_interests: Vec::new(),
-            udp_send_batch: UdpBatch::new(max_gso_segments),
             pipeline: EventPipeline::with_capacity(PARTICIPANT_CAPACITY_HINT),
             wall,
             global_clock: None,
@@ -315,20 +297,6 @@ impl ShardExecution {
                 cancel.cancel();
             });
         true
-    }
-
-    fn drain_participant_network(
-        &mut self,
-        key: ParticipantHandle,
-        udp_socket: &mut pulsebeam_udp::UdpSocket,
-    ) {
-        self.dispatch_staged_media(key);
-        while let Some(participant) = self.registry.resolve_mut(key) {
-            if self.udp_send_batch.fill(participant.udp_work()) {
-                break;
-            }
-            self.flush_udp(udp_socket);
-        }
     }
 
     fn dispatch_staged_media(&mut self, key: ParticipantHandle) {
@@ -454,10 +422,6 @@ impl ShardExecution {
             completed: vec![completed],
             failed: false,
         });
-    }
-
-    fn flush_udp(&mut self, socket: &mut pulsebeam_udp::UdpSocket) -> bool {
-        self.udp_send_batch.flush_checked(socket) != 0
     }
 
     fn authorize_media_handoff(registry: &mut ParticipantRegistry, handoff: Handoff) -> bool {
@@ -1638,21 +1602,16 @@ impl ShardExecution {
         }
     }
 
-    fn poll_rtc(
-        &mut self,
-        key: ParticipantHandle,
-        now: Instant,
-        udp: &mut pulsebeam_udp::UdpSocket,
-    ) {
+    fn poll_rtc(&mut self, key: ParticipantHandle, now: Instant) -> UdpWork {
         let Some(participant) = self.registry.resolve_mut(key) else {
-            return;
+            return UdpWork::default();
         };
         for report in participant.take_direct_install_reports() {
             self.pipeline
                 .push_shard_event(ShardEvent::DirectRtpMatchSettled(report));
         }
         if self.writes.frame_pending(participant.connection_id) || !participant.poll_udp_receipt() {
-            return;
+            return UdpWork::default();
         }
         let who = crate::shard::events::ParticipantBinding {
             participant_id: participant.participant_id,
@@ -1669,12 +1628,16 @@ impl ShardExecution {
             .chain(direct_deadline)
             .chain(refresh_deadline)
             .min();
-        self.drain_participant_network(key, udp);
+        self.dispatch_staged_media(key);
         if let Some(deadline) = deadline
             && !self.writes.frame_pending(who.connection_id)
         {
             self.registry.schedule.arm(key, deadline);
         }
+        self.registry
+            .resolve_mut(key)
+            .map(|participant| participant.take_udp_work())
+            .unwrap_or_default()
     }
 }
 
@@ -1721,7 +1684,6 @@ mod wrong_owner_tests {
         let (mut writer, update_rx) = crate::shard_update::new_shard_update(shard);
         let mut core = ShardCore::new(
             shard,
-            4,
             1,
             WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
             update_rx,
@@ -1771,7 +1733,6 @@ mod wrong_owner_tests {
             let (_writer, update_rx) = crate::shard_update::new_shard_update(owner);
             let mut core = ShardCore::new(
                 owner,
-                4,
                 1,
                 WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
                 update_rx,
@@ -1845,7 +1806,6 @@ mod wrong_owner_tests {
             let (_writer, updates) = crate::shard_update::new_shard_update(ingress);
             let mut sibling = ShardCore::new(
                 ingress,
-                4,
                 3,
                 WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
                 updates,
@@ -1921,7 +1881,6 @@ mod wrong_owner_tests {
             let (mut writer, update_rx) = crate::shard_update::new_shard_update(shard);
             let mut core = ShardCore::new(
                 shard,
-                4,
                 1,
                 WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
                 update_rx,
@@ -2172,13 +2131,6 @@ mod wrong_owner_tests {
                     .is_none()
             );
 
-            let mut udp = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
-                "127.0.0.1:0".parse().unwrap(),
-            ))
-            .await
-            .unwrap()
-            .activate()
-            .unwrap();
             let wall_now = Instant::now();
             assert!(wall_now > turn_started + Duration::from_millis(1));
             let turns = core.begin_endpoint_turns(wall_now, 256);
@@ -2186,8 +2138,7 @@ mod wrong_owner_tests {
             assert_eq!(core.next_endpoint(), Some(new_handle));
             assert_eq!(core.next_endpoint(), None);
             for _ in 0..4 {
-                core.poll_rtc(new_handle, wall_now, &mut udp);
-                core.flush_endpoint_writes(&mut udp);
+                assert!(core.poll_rtc(new_handle, wall_now).is_empty());
                 if core.begin_endpoint_turns(wall_now, 1) == 0 {
                     break;
                 }
@@ -2268,7 +2219,6 @@ mod wrong_owner_tests {
         let origin = Instant::now();
         let mut core = ShardCore::new(
             shard,
-            4,
             1,
             WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, origin),
             update_rx,
@@ -2331,7 +2281,6 @@ mod wrong_owner_tests {
         let (_, update_rx) = crate::shard_update::new_shard_update(shard);
         let mut core = ShardCore::new(
             shard,
-            4,
             1,
             WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
             update_rx,
@@ -2357,7 +2306,6 @@ mod wrong_owner_tests {
         let (mut writer, update_rx) = crate::shard_update::new_shard_update(shard);
         let mut core = ShardCore::new(
             shard,
-            4,
             1,
             WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
             update_rx,

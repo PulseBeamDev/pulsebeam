@@ -540,8 +540,8 @@ impl Connection {
         self.transport.poll_udp_receipt(&self.wake)
     }
 
-    pub(crate) fn udp_work(&mut self) -> &mut UdpWork {
-        &mut self.transport.udp_packets
+    pub(crate) fn take_udp_work(&mut self) -> UdpWork {
+        std::mem::take(&mut self.transport.udp_packets)
     }
 
     pub(crate) fn handoff_pending(&self, id: u64) -> bool {

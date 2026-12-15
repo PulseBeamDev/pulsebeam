@@ -313,6 +313,7 @@ impl LinkTransport {
 
 pub(crate) struct ShardWorker {
     core: ShardCore,
+    udp_send_batch: crate::participant::batcher::UdpBatch,
     recv_batch: Vec<RecvPacketBatch>,
     tcp_inbox: Option<crate::ice_tcp::Inbox>,
     loop_start: Instant,
@@ -438,7 +439,7 @@ impl ShardWorker {
         clock_rx: mailbox::Receiver<crate::clock::reference::Snapshot>,
     ) -> Self {
         let shard_count = frame_txs.len();
-        let mut core = ShardCore::new(shard_id, max_gso_segments, shard_count, wall, update_rx);
+        let mut core = ShardCore::new(shard_id, shard_count, wall, update_rx);
         core.set_global_clock(global_clock);
         let router = LinkTransport {
             shard_id,
@@ -451,6 +452,7 @@ impl ShardWorker {
 
         Self {
             core,
+            udp_send_batch: crate::participant::batcher::UdpBatch::new(max_gso_segments),
             recv_batch: Vec::with_capacity(net::BATCH_SIZE),
             tcp_inbox,
             loop_start: Instant::now(),
@@ -655,9 +657,14 @@ impl ShardWorker {
             let Some(handle) = self.core.next_endpoint() else {
                 break;
             };
-            self.core.poll_rtc(handle, now, socket);
+            let mut work = self.core.poll_rtc(handle, now);
+            while !self.udp_send_batch.fill(&mut work) {
+                self.udp_send_batch.flush_checked(socket);
+            }
         }
-        self.core.flush_endpoint_writes(socket);
+        if !self.udp_send_batch.is_empty() {
+            self.udp_send_batch.flush_checked(socket);
+        }
         if turns == SHARD_PARTICIPANT_BUDGET {
             self.tick_budget_hit("participants");
         }
