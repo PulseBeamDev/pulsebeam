@@ -62,7 +62,7 @@ pub(super) fn data_binding(request: &state::ResourceRequest) -> &state::SctpRtpI
     binding
 }
 
-pub(super) fn data_channel(request: &state::ResourceRequest) -> ChannelId {
+pub(crate) fn data_channel(request: &state::ResourceRequest) -> ChannelId {
     ChannelId::new(u64::from(data_binding(request).primary)).unwrap()
 }
 

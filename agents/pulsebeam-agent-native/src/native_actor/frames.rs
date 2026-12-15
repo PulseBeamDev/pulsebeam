@@ -5,8 +5,8 @@ use agent_core::ffi::{
 };
 
 pub(crate) enum FrameState {
-    Video(Arc<agent_core::observer::VideoSubscriptionStateObserver>),
-    Audio(Arc<agent_core::observer::AudioSubscriptionStateObserver>),
+    Video(agent_core::observer::VideoSubscriptionStateObserver),
+    Audio(agent_core::observer::AudioSubscriptionStateObserver),
 }
 
 enum FrameChanges {

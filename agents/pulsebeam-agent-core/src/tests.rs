@@ -91,7 +91,7 @@ fn decode_data_payload(bytes: &[u8]) -> (pulsebeam_core::packet::RtpPacket<'_>, 
     )
 }
 
-fn browser_packet(
+pub(crate) fn browser_packet(
     (ssrc, pt): (u32, u8),
     sequence: u16,
     record: u64,
@@ -116,7 +116,7 @@ fn browser_packet(
     packet
 }
 
-fn browser_scope(channel: ChannelId) -> (u32, u8) {
+pub(crate) fn browser_scope(channel: ChannelId) -> (u32, u8) {
     (u32::try_from(channel.get()).unwrap(), 110)
 }
 

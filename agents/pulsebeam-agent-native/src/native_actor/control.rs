@@ -238,7 +238,7 @@ pub(super) struct Control {
         >,
     >,
     pipe_observers: PipeObservers,
-    resource_observers: Arc<std::sync::Mutex<Vec<resource_state::ResourceObservation>>>,
+    resource_observers: Arc<std::sync::Mutex<agent_core::observer::ResourceObservers>>,
     watch_observers: catalog::WatchObservers,
     data_ready: Arc<std::sync::Mutex<BTreeMap<u64, Arc<Notify>>>>,
 }
@@ -255,7 +255,7 @@ impl Control {
             changed: Arc::new(Notify::new()),
             publication_observers: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             pipe_observers: Arc::new(std::sync::Mutex::new(Vec::new())),
-            resource_observers: Arc::new(std::sync::Mutex::new(Vec::new())),
+            resource_observers: Arc::default(),
             watch_observers: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             data_ready: Arc::default(),
         }
@@ -445,11 +445,11 @@ impl Control {
         drop(pipes);
         let resource_notifications = self.resource_notifications(&core, false);
         drop(core);
+        // Foreign cursor wake callbacks may reenter this actor.
+        let _ = self.observer.publish_from(version, state);
         for notification in resource_notifications {
             notification();
         }
-        // Foreign cursor wake callbacks may reenter this actor.
-        let _ = self.observer.publish_from(version, state);
         for notification in notifications {
             let _ = notification.notify();
         }
@@ -510,10 +510,10 @@ impl Control {
         };
         let resource_notifications = self.resource_notifications(&core, true);
         drop(core);
+        let _ = self.observer.close(state);
         for notification in resource_notifications {
             notification();
         }
-        let _ = self.observer.close(state);
         for notification in publications {
             let _ = notification.notify();
         }
@@ -636,7 +636,12 @@ impl Control {
                 })
                 .collect::<Vec<_>>()
         };
-        let mut resource_notifications = self.resource_notifications(&core, false);
+        let mut resource_notifications = self
+            .resource_observers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prepare_release(&core, owner);
+        resource_notifications.extend(self.watch_notifications(&core, false));
         let result = core.resource(command);
         resource_notifications.extend(self.resource_notifications(&core, false));
         let snapshot = core.snapshot();
@@ -684,10 +689,10 @@ impl Control {
             Vec::new()
         };
         drop(core);
+        let _ = self.observer.publish_from(snapshot_version, snapshot_state);
         for notification in resource_notifications {
             notification();
         }
-        let _ = self.observer.publish_from(snapshot_version, snapshot_state);
         if let Some(notification) = released_notification {
             let _ = notification.notify();
         }

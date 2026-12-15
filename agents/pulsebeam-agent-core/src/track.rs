@@ -273,12 +273,6 @@ enum AudioView {
     Policy(crate::AudioSubscription),
 }
 
-#[derive(Default)]
-pub struct ReceiveUpdate {
-    pub ready: Vec<TrackOwner>,
-    pub registrations_changed: bool,
-}
-
 /// A logical input lifetime, independent of registration work and RTP bindings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PublicationInputId {
@@ -1935,25 +1929,34 @@ impl TrackResources {
             .or_else(|| receiver.queue.pop()))
     }
 
-    pub(crate) fn fail_receivers_for_source(
+    pub(crate) fn fail_receivers(
         &mut self,
-        source: &TrackSelector,
+        source: Option<&TrackSelector>,
         error: &crate::ffi::ErrorInfo,
-    ) -> ReceiveUpdate {
-        let mut update = ReceiveUpdate::default();
+    ) -> Vec<TrackOwner> {
+        let mut ready = Vec::new();
         for (owner, receiver) in &mut self.receivers {
             if receiver.failure.is_some()
-                || !receiver
-                    .intent
-                    .matches(&source.room, &source.participant_id, &source.track_id)
+                || source.is_some_and(|source| {
+                    !receiver
+                        .intent
+                        .matches(&source.room, &source.participant_id, &source.track_id)
+                })
             {
                 continue;
             }
             receiver.fail(TrackResourceError::ReceiveFailed(error.clone()));
-            update.ready.push(*owner);
-            update.registrations_changed = true;
+            ready.push(*owner);
         }
-        update
+        if source.is_none() {
+            for (owner, set) in &mut self.data_sets {
+                if set.is_ok() {
+                    *set = Err(error.clone());
+                    ready.push(*owner);
+                }
+            }
+        }
+        ready
     }
 
     pub(crate) fn retire_inherited_data_source(

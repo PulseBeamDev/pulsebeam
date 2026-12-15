@@ -326,6 +326,19 @@ impl Agent {
         })
     }
 
+    pub(super) fn terminal_receiver_failure(&self) -> Option<ErrorInfo> {
+        self.snapshot()
+            .terminal_failure
+            .as_ref()
+            .filter(|failure| {
+                !matches!(
+                    failure.class,
+                    super::FailureClass::Unsupported | super::FailureClass::Initialization
+                )
+            })
+            .map(ErrorInfo::from)
+    }
+
     pub(super) fn authorized_session(&self) -> Option<&super::WebRtcSession> {
         self.active
             .as_ref()
@@ -564,17 +577,7 @@ fn receiver_outcome(
     Option<ErrorInfo>,
 ) {
     let Some(active) = agent.authorized_session() else {
-        let failure = agent
-            .snapshot()
-            .terminal_failure
-            .as_ref()
-            .filter(|failure| {
-                !matches!(
-                    failure.class,
-                    super::FailureClass::Unsupported | super::FailureClass::Initialization
-                )
-            })
-            .map(|failure| ErrorInfo::from(&crate::ffi::Failure::from(failure.clone())));
+        let failure = agent.terminal_receiver_failure();
         return (
             PublicationAdmissionStatus::Pending,
             failure.is_none(),

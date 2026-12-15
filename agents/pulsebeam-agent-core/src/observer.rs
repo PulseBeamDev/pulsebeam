@@ -35,6 +35,7 @@ struct HubState<T> {
 // This hub is only a bounded, cold control-plane snapshot/waker boundary. No packet path
 // reaches it; locks are held only while updating state or registering/detaching wakers.
 #[allow(clippy::disallowed_types)]
+#[derive(Clone)]
 struct Hub<T> {
     inner: Arc<Mutex<HubState<T>>>,
 }
@@ -506,6 +507,7 @@ macro_rules! resource_observer {
             }
         }
 
+        #[derive(Clone)]
         pub struct $observer {
             hub: Hub<$state>,
         }
@@ -540,9 +542,7 @@ macro_rules! resource_observer {
                 }
                 let result = self.hub.prepare(state, closing, None)?;
                 Ok($notification {
-                    hub: Hub {
-                        inner: self.hub.inner.clone(),
-                    },
+                    hub: self.hub.clone(),
                     result,
                 })
             }
@@ -614,7 +614,100 @@ resource_observer!(
     crate::AdmittedMediaSnapshot
 );
 
-/// Core-owned bounded latest-state publisher. Main projects actor state into it.
+pub type ResourceNotification = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+pub struct ResourceObservers {
+    closed: bool,
+    owners: std::collections::BTreeMap<u64, ResourceObserver>,
+}
+
+macro_rules! resource_observations {
+    ($($kind:ident => ($observer:ident, $projection:ident, $register:ident)),+ $(,)?) => {
+        enum ResourceObserver {
+            $($kind($observer)),+
+        }
+
+        impl ResourceObservers {
+            $(pub fn $register(
+                &mut self,
+                agent: &crate::Agent,
+                owner: u64,
+            ) -> Result<$observer, crate::AgentError> {
+                use std::collections::btree_map::Entry;
+                if self.closed {
+                    return Err(crate::TrackResourceError::Released.into());
+                }
+                let registered = match self.owners.entry(owner) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(ResourceObserver::$kind(
+                        $observer::new(agent.$projection(owner)?),
+                    )),
+                };
+                match registered {
+                    ResourceObserver::$kind(observer) => Ok(observer.clone()),
+                    _ => Err(crate::TrackResourceError::WrongKind.into()),
+                }
+            })+
+        }
+
+        impl ResourceObserver {
+            fn prepare(
+                &self,
+                agent: &crate::Agent,
+                owner: u64,
+                closing: bool,
+                notifications: &mut Vec<ResourceNotification>,
+            ) -> bool {
+                match self {
+                    $(Self::$kind(observer) => {
+                        let state = agent.$projection(owner);
+                        let closing = closing || state.is_err();
+                        let state = state.unwrap_or_else(|_| observer.state());
+                        if let Ok(notification) = observer.prepare(state, closing)
+                            && notification.result == PublishResult::Published
+                        {
+                            notifications.push(Box::new(move || { notification.notify(); }));
+                        }
+                        !closing
+                    }),+
+                }
+            }
+        }
+    };
+}
+
+resource_observations! {
+    Video => (VideoSubscriptionStateObserver, video_subscription_state, video),
+    Audio => (AudioSubscriptionStateObserver, audio_subscription_state, audio),
+    DataPublication => (DataPublicationStateObserver, data_publication_state, data_publication),
+    DataSubscription => (DataSubscriptionStateObserver, data_subscription_state, data_subscription),
+    MediaCollection => (MediaCollectionObserver, media_collection_state, media_collection),
+}
+
+impl ResourceObservers {
+    /// Capture the final projection before Core drops the exact owner's state.
+    pub fn prepare_release(
+        &mut self,
+        agent: &crate::Agent,
+        owner: u64,
+    ) -> Vec<ResourceNotification> {
+        let mut notifications = Vec::new();
+        if let Some(observer) = self.owners.remove(&owner) {
+            observer.prepare(agent, owner, true, &mut notifications);
+        }
+        notifications
+    }
+
+    pub fn prepare(&mut self, agent: &crate::Agent, closing: bool) -> Vec<ResourceNotification> {
+        self.closed |= closing;
+        let mut notifications = Vec::new();
+        self.owners
+            .retain(|&owner, observer| observer.prepare(agent, owner, closing, &mut notifications));
+        notifications
+    }
+}
+
 pub struct AgentStateObserver {
     hub: Hub<AgentState>,
 }

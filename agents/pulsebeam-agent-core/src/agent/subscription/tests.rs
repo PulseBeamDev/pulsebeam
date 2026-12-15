@@ -386,6 +386,31 @@ fn failed_data_binding_does_not_reject_the_logical_admission() {
         let restored = agent.data_subscription_state(owner).unwrap();
         assert_eq!(restored.execution, Execution::Installed);
         assert_eq!(restored.execution_error, None);
+        assert_eq!(restored.terminal_error, None);
+        let channel = crate::tests::control::data_channel(&request);
+        let payload = crate::tests::browser_packet(
+            crate::tests::browser_scope(channel),
+            u16::try_from(version).unwrap(),
+            version,
+            0,
+            true,
+            b"resumed",
+        );
+        agent
+            .handle(crate::HostEvent::DataChannel(
+                crate::DataChannelEvent::Message {
+                    generation: control.generation,
+                    channel,
+                    binary: true,
+                    payload,
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            agent.resource(ResourceCommand::ReadData { owner }).unwrap(),
+            ResourceResult::Event { event: Some(crate::DataEvent::Message { data, sequence, .. }) }
+                if data == b"resumed" && sequence == version
+        ));
     }
 }
 
@@ -429,7 +454,8 @@ fn terminal_session_cause_survives_subscription_observer_close() {
     let (mut agent, control, owner, _) = receiver(true);
     let initial = agent.data_subscription_state(owner).unwrap();
     assert_eq!(initial.execution, Execution::Installed);
-    let observer = crate::observer::DataSubscriptionStateObserver::new(initial);
+    let mut observers = crate::observer::ResourceObservers::default();
+    let observer = observers.data_subscription(&agent, owner).unwrap();
 
     control.reply(
         &mut agent,
@@ -450,10 +476,7 @@ fn terminal_session_cause_survives_subscription_observer_close() {
     );
     let failed = agent.data_subscription_state(owner).unwrap();
     assert_eq!(failed.execution, Execution::Failed);
-    let cause = failed
-        .execution_error
-        .clone()
-        .expect("terminal execution cause");
+    let cause = failed.execution_error.expect("terminal execution cause");
     assert_eq!(cause.code, ErrorCode::Replaced);
     assert_eq!(cause.message, "Agent was replaced");
     let Err(crate::AgentError::OperationFailed(send_cause)) =
@@ -462,9 +485,19 @@ fn terminal_session_cause_survives_subscription_observer_close() {
         panic!("send must retain the terminal session cause");
     };
     assert_eq!(send_cause, cause);
-    observer.close(failed).unwrap();
+    let notifications = observers.prepare(&agent, true);
+    assert_eq!(notifications.len(), 1);
+    assert!(observers.data_subscription(&agent, owner).is_err());
+    for notify in notifications {
+        notify();
+    }
     let closed = observer.state();
     assert!(closed.closed);
     assert_eq!(closed.execution, Execution::Failed);
-    assert_eq!(closed.execution_error, Some(cause));
+    assert_eq!(closed.execution_error, Some(cause.clone()));
+    assert_eq!(closed.terminal_error, Some(cause.clone()));
+    assert!(matches!(
+        agent.resource(ResourceCommand::ReadData { owner }),
+        Err(crate::AgentError::InvalidResource(crate::TrackResourceError::ReceiveFailed(error))) if error == cause
+    ));
 }

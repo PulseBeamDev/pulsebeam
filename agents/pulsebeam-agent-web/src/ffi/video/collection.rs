@@ -4,7 +4,7 @@ use super::*;
 struct CollectionOwner {
     room: Arc<RoomRef>,
     owner: u64,
-    observer: std::rc::Rc<agent_core::observer::MediaCollectionObserver>,
+    observer: agent_core::observer::MediaCollectionObserver,
 }
 
 #[cfg(target_arch = "wasm32")]

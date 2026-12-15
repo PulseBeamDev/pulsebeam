@@ -34,7 +34,7 @@ impl VideoFrames {
 
     pub(super) fn new(
         subscription: RuntimeSubscription,
-        observer: Arc<agent_core::observer::VideoSubscriptionStateObserver>,
+        observer: agent_core::observer::VideoSubscriptionStateObserver,
     ) -> Result<Self, NativeError> {
         Ok(Self {
             runtime: FrameReader::new(subscription, FrameState::Video(observer))?,
@@ -83,7 +83,7 @@ impl AudioFrames {
 
     pub(super) fn new(
         subscription: RuntimeSubscription,
-        observer: Arc<agent_core::observer::AudioSubscriptionStateObserver>,
+        observer: agent_core::observer::AudioSubscriptionStateObserver,
     ) -> Result<Self, NativeError> {
         Ok(Self {
             runtime: FrameReader::new(subscription, FrameState::Audio(observer))?,

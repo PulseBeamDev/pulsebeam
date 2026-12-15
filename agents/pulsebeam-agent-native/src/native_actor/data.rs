@@ -51,7 +51,10 @@ impl LocalDataTrack {
         else {
             return Err(Error::Rtc("Core did not reserve a data publication".into()));
         };
-        let observer = match self.address.core.data_publication_observer(owner) {
+        let observer = match self.address.core.observe_resource(
+            owner,
+            agent_core::observer::ResourceObservers::data_publication,
+        ) {
             Ok(observer) => observer,
             Err(error) => {
                 let _ = self
@@ -75,7 +78,7 @@ impl LocalDataTrack {
 struct DataPublicationLease {
     owner: u64,
     address: DataAddress,
-    observer: Arc<agent_core::observer::DataPublicationStateObserver>,
+    observer: agent_core::observer::DataPublicationStateObserver,
     closed: Signal,
 }
 
@@ -160,7 +163,7 @@ pub struct RoomRef {
 pub(crate) struct MediaCollection {
     owner: agent_core::TrackOwner,
     core: Control,
-    pub(crate) observer: Arc<agent_core::observer::MediaCollectionObserver>,
+    pub(crate) observer: agent_core::observer::MediaCollectionObserver,
 }
 
 impl MediaCollection {
@@ -189,7 +192,10 @@ impl RoomRef {
             .core
             .external(|core| core.open_media_collection(self.name.clone(), kind, filter))
             .map_err(Error::Operation)?;
-        match self.core.media_collection_observer(owner.id()) {
+        match self.core.observe_resource(
+            owner.id(),
+            agent_core::observer::ResourceObservers::media_collection,
+        ) {
             Ok(observer) => Ok(MediaCollection {
                 owner,
                 core: self.core.clone(),
@@ -487,7 +493,7 @@ impl Drop for ChannelLease {
 
 struct DataLease {
     channel: ChannelLease,
-    observer: Arc<agent_core::observer::DataSubscriptionStateObserver>,
+    observer: agent_core::observer::DataSubscriptionStateObserver,
     failure: std::sync::OnceLock<Error>,
 }
 
@@ -504,7 +510,10 @@ impl DataReceiver {
         command: ResourceCommand,
     ) -> Result<Self, Error> {
         let channel = ChannelLease::open(core, closed, finished, command)?;
-        let observer = core.data_subscription_observer(channel.owner)?;
+        let observer = core.observe_resource(
+            channel.owner,
+            agent_core::observer::ResourceObservers::data_subscription,
+        )?;
         Ok(Self {
             inner: Arc::new(DataLease {
                 channel,
@@ -562,7 +571,12 @@ impl DataReceiver {
             .await;
         match event {
             Ok(Some(event)) => Ok(DataUpdate::Event { event }),
-            Ok(None) => Ok(DataUpdate::Closed),
+            Ok(None) => self
+                .inner
+                .observer
+                .state()
+                .terminal_error
+                .map_or(Ok(DataUpdate::Closed), |error| Err(Error::Operation(error))),
             Err(error) => {
                 let _ = self.inner.failure.set(error.clone());
                 let _ = lease.close();

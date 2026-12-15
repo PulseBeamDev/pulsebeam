@@ -177,7 +177,7 @@ macro_rules! subscription {
             #[cfg(target_arch = "wasm32")]
             owner: u64,
             #[cfg(target_arch = "wasm32")]
-            observer: std::rc::Rc<agent_core::observer::$observer>,
+            observer: agent_core::observer::$observer,
         }
 
         #[uniffi::export]

@@ -88,22 +88,16 @@ impl Agent {
                     .retire_data_sets_for_source(source, replacement),
             );
         }
-        let mut update = if let Some(error) = source_failure {
-            self.resources.fail_receivers_for_source(source, &error)
-        } else {
-            crate::ReceiveUpdate::default()
-        };
-        update.ready.extend(retired);
-        if update.registrations_changed {
-            self.refresh_resources()?;
+        if let Some(error) = source_failure {
+            let failed = self.resources.fail_receivers(Some(source), &error);
+            if !failed.is_empty() {
+                self.refresh_resources()?;
+                retired.extend(failed);
+            }
         }
-        if !update.ready.is_empty() {
+        if !retired.is_empty() {
             self.notifications.push_back(Notification::DataReady {
-                owners: update
-                    .ready
-                    .into_iter()
-                    .map(crate::TrackOwner::id)
-                    .collect(),
+                owners: retired.into_iter().map(crate::TrackOwner::id).collect(),
             });
         }
         Ok(())

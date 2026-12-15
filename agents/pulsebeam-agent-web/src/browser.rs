@@ -36,9 +36,9 @@ pub(crate) mod media_observation;
 mod preparation;
 pub(crate) mod publication;
 mod receiver;
-mod resource_state;
+#[cfg(feature = "uniffi")]
+use agent_core::observer::ResourceObservers;
 use publication::BrowserPipe;
-use resource_state::ResourceObserver;
 
 const LOG_TARGET: &str = "pulsebeam_agent_web::browser";
 
@@ -266,6 +266,12 @@ impl Host for BrowserHost {
         Duration::try_from_secs_f64(performance_now().mul_add(0.001, 0.0)).unwrap_or_default()
     }
 
+    fn publish_agent_state(&self, version: u64, state: agent_core::ffi::AgentState) {
+        if let Some(inner) = self.inner.upgrade() {
+            let _ = inner.agent_state.publish_from(version, state);
+        }
+    }
+
     fn publish_turn(&self, turn: &Turn) {
         let Some(inner) = self.inner.upgrade() else {
             return;
@@ -318,17 +324,6 @@ impl Host for BrowserHost {
             return;
         };
         inner.release_resource(owner);
-    }
-
-    fn prepare_resource_state(
-        &self,
-        owner: u64,
-        state: &crate::engine::ResourceState,
-        closing: bool,
-    ) -> Option<crate::engine::ResourceNotification> {
-        self.inner
-            .upgrade()?
-            .prepare_resource_state(owner, state, closing)
     }
 
     fn prepare_catalog_state(
@@ -386,7 +381,6 @@ struct RuntimeInner {
     agent_state: Rc<agent_core::observer::AgentStateObserver>,
     publication_observers:
         RefCell<BTreeMap<u64, Rc<agent_core::observer::PublicationStateObserver>>>,
-    resource_observers: RefCell<BTreeMap<u64, ResourceObserver>>,
     catalog_observers: RefCell<BTreeMap<u64, Rc<catalog::CatalogObserver>>>,
     pipe_observers: RefCell<
         Vec<(
@@ -439,7 +433,6 @@ impl BrowserRuntime {
                 (&agent_core::Snapshot::default()).into(),
             )),
             publication_observers: RefCell::new(BTreeMap::new()),
-            resource_observers: RefCell::new(BTreeMap::new()),
             catalog_observers: RefCell::new(BTreeMap::new()),
             pipe_observers: RefCell::new(Vec::new()),
             pending_pipe_notifications: RefCell::new(Vec::new()),
@@ -513,16 +506,15 @@ impl BrowserRuntime {
         selector: agent_core::TrackSelector,
         options: (agent_core::VideoObservation, Option<JitterBufferTarget>),
     ) -> Result<
-        (
-            u64,
-            Rc<agent_core::observer::VideoSubscriptionStateObserver>,
-        ),
+        (u64, agent_core::observer::VideoSubscriptionStateObserver),
         agent_core::ffi::ErrorInfo,
     > {
         use agent_core::ResourceCommand;
         self.claim_observed_resource(ResourceCommand::ClaimVideo { selector }, |owner| {
             self.configure_owned_video(owner, options)?;
-            self.video_state_observer(owner)
+            self.inner
+                .intent_actor()?
+                .observe_resource(owner, ResourceObservers::video)
         })
     }
 
@@ -532,17 +524,17 @@ impl BrowserRuntime {
         selector: agent_core::TrackSelector,
         target: Option<JitterBufferTarget>,
     ) -> Result<
-        (
-            u64,
-            Rc<agent_core::observer::AudioSubscriptionStateObserver>,
-        ),
+        (u64, agent_core::observer::AudioSubscriptionStateObserver),
         agent_core::ffi::ErrorInfo,
     > {
         use agent_core::ResourceCommand;
         self.claim_observed_resource(
             ResourceCommand::ClaimAudioSubscription { selector },
             |owner| {
-                let observer = self.audio_state_observer(owner)?;
+                let observer = self
+                    .inner
+                    .intent_actor()?
+                    .observe_resource(owner, ResourceObservers::audio)?;
                 self.set_receiver_intent(owner, target);
                 Ok(observer)
             },
@@ -587,13 +579,15 @@ impl BrowserRuntime {
     pub(crate) fn claim_data_publication(
         &self,
         spec: agent_core::TrackSpec,
-    ) -> Result<
-        (u64, Rc<agent_core::observer::DataPublicationStateObserver>),
-        agent_core::ffi::ErrorInfo,
-    > {
+    ) -> Result<(u64, agent_core::observer::DataPublicationStateObserver), agent_core::ffi::ErrorInfo>
+    {
         self.claim_observed_resource(
             agent_core::ResourceCommand::DeclareDataPublication { spec },
-            |owner| self.data_publication_state_observer(owner),
+            |owner| {
+                self.inner
+                    .intent_actor()?
+                    .observe_resource(owner, ResourceObservers::data_publication)
+            },
         )
     }
 
@@ -602,12 +596,16 @@ impl BrowserRuntime {
         &self,
         source: agent_core::TrackSelector,
     ) -> Result<
-        (u64, Rc<agent_core::observer::DataSubscriptionStateObserver>),
+        (u64, agent_core::observer::DataSubscriptionStateObserver),
         agent_core::ffi::ErrorInfo,
     > {
         self.claim_observed_resource(
             agent_core::ResourceCommand::ReceiveInheritedData { source },
-            |owner| self.data_subscription_state_observer(owner),
+            |owner| {
+                self.inner
+                    .intent_actor()?
+                    .observe_resource(owner, ResourceObservers::data_subscription)
+            },
         )
     }
 
@@ -617,12 +615,16 @@ impl BrowserRuntime {
         room: String,
         filter: agent_core::TrackFilter,
     ) -> Result<
-        (u64, Rc<agent_core::observer::DataSubscriptionStateObserver>),
+        (u64, agent_core::observer::DataSubscriptionStateObserver),
         agent_core::ffi::ErrorInfo,
     > {
         self.claim_observed_resource(
             agent_core::ResourceCommand::OpenDataSet { room, filter },
-            |owner| self.data_subscription_state_observer(owner),
+            |owner| {
+                self.inner
+                    .intent_actor()?
+                    .observe_resource(owner, ResourceObservers::data_subscription)
+            },
         )
     }
 
@@ -669,11 +671,15 @@ impl BrowserRuntime {
         room: String,
         kind: agent_core::SelectorTrackKind,
         filter: agent_core::TrackFilter,
-    ) -> Result<(u64, Rc<agent_core::observer::MediaCollectionObserver>), agent_core::ffi::ErrorInfo>
+    ) -> Result<(u64, agent_core::observer::MediaCollectionObserver), agent_core::ffi::ErrorInfo>
     {
         self.claim_observed_resource(
             agent_core::ResourceCommand::OpenMediaCollection { room, kind, filter },
-            |owner| self.media_collection_observer(owner),
+            |owner| {
+                self.inner
+                    .intent_actor()?
+                    .observe_resource(owner, ResourceObservers::media_collection)
+            },
         )
     }
 
@@ -756,19 +762,16 @@ impl BrowserRuntime {
             _ => None,
         };
         let final_state = release.and_then(|owner| actor.publication_state(owner));
-        let final_resource = release.and_then(|owner| actor.observed_resource_state(owner));
+        let mut resources = release
+            .map(|owner| actor.prepare_release(owner))
+            .unwrap_or_default();
         let result = actor.resource_now(command);
         let mut publications = Vec::new();
-        let mut resources = Vec::new();
         if let Some(owner) = release {
             self.inner.release_resource(owner);
             if let Some(mut state) = final_state {
                 state.closed = true;
                 publications.extend(self.inner.prepare_publication(owner, &state, true));
-            }
-            if let Some(mut state) = final_resource {
-                state.mark_closed();
-                resources.extend(self.inner.prepare_resource_state(owner, &state, true));
             }
         }
         // Preparing a publication mutably borrows these observers again.
@@ -782,7 +785,7 @@ impl BrowserRuntime {
         for owner in owners {
             publications.extend(self.inner.prepare_current_publication(owner));
         }
-        resources.extend(self.inner.prepare_current_resources());
+        resources.extend(actor.prepare_resources(false));
         for notification in publications {
             notification.notify();
         }
@@ -990,26 +993,28 @@ impl RuntimeInner {
         );
     }
 
-    fn snapshot(&self) -> agent_core::Snapshot {
-        let actor = self.actor.borrow();
-        actor
-            .as_ref()
-            .map_or_else(agent_core::Snapshot::default, ActorHandle::snapshot)
-    }
-
     fn agent_state(&self) -> agent_core::ffi::AgentState {
-        let snapshot = self.snapshot();
-        let _ = self
-            .agent_state
-            .publish_from(snapshot.version, (&snapshot).into());
+        let current = self.actor.borrow().as_ref().map(ActorHandle::agent_state);
+        if let Some((version, state)) = current {
+            let _ = self.agent_state.publish_from(version, state);
+        }
         self.agent_state.state()
     }
 
     fn close_publication_observers(&self) {
         self.prepare_pipe_shutdown();
-        let resources = self.prepare_resource_shutdown();
+        let resources = self
+            .actor
+            .borrow()
+            .as_ref()
+            .map(|actor| actor.prepare_resources(true))
+            .unwrap_or_default();
         let catalogs = self.prepare_catalog_shutdown();
-        let mut agent_state: agent_core::ffi::AgentState = (&self.snapshot()).into();
+        let mut agent_state = self
+            .actor
+            .borrow()
+            .as_ref()
+            .map_or_else(|| self.agent_state.state(), |actor| actor.agent_state().1);
         agent_state.room = None;
         let publications = std::mem::take(&mut *self.publication_observers.borrow_mut());
         let current = {
@@ -1480,9 +1485,6 @@ impl RuntimeInner {
     fn publish_turn(&self, turn: &Turn) {
         #[cfg(feature = "uniffi")]
         self.wake_data_reads();
-        if turn.snapshot.is_some() {
-            self.agent_state();
-        }
         if let Some(error) = &turn.error {
             let class = match error.source {
                 #[cfg(test)]

@@ -78,18 +78,20 @@ impl Subscription {
 
     pub(crate) fn video_observer(
         &self,
-    ) -> Result<Arc<agent_core::observer::VideoSubscriptionStateObserver>, Error> {
-        self.inner
-            .core
-            .video_subscription_observer(self.inner.owner)
+    ) -> Result<agent_core::observer::VideoSubscriptionStateObserver, Error> {
+        self.inner.core.observe_resource(
+            self.inner.owner,
+            agent_core::observer::ResourceObservers::video,
+        )
     }
 
     pub(crate) fn audio_observer(
         &self,
-    ) -> Result<Arc<agent_core::observer::AudioSubscriptionStateObserver>, Error> {
-        self.inner
-            .core
-            .audio_subscription_observer(self.inner.owner)
+    ) -> Result<agent_core::observer::AudioSubscriptionStateObserver, Error> {
+        self.inner.core.observe_resource(
+            self.inner.owner,
+            agent_core::observer::ResourceObservers::audio,
+        )
     }
 
     pub async fn observe(&self, mode: ReceiveMode) -> Result<RemoteMedia, Error> {

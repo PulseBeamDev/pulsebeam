@@ -232,7 +232,7 @@ macro_rules! subscription {
         #[derive(uniffi::Object)]
         pub struct $name {
             runtime: RuntimeSubscription,
-            observer: Arc<agent_core::observer::$observer>,
+            observer: agent_core::observer::$observer,
         }
 
         #[uniffi::export(async_runtime = "tokio")]

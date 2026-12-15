@@ -2830,6 +2830,15 @@ mod tests {
             .unwrap()
             .subscribe()
             .unwrap();
+        let closed_first = agent
+            .room("room".into())
+            .unwrap()
+            .participant("remote".into())
+            .unwrap()
+            .data("other".into())
+            .unwrap()
+            .subscribe()
+            .unwrap();
         let owner = cursor.owner();
         let mut queued = Box::pin(cursor.next());
         assert!(
@@ -2858,6 +2867,19 @@ mod tests {
                 )))
             ));
         }
+        actor
+            .core
+            .external(|core| {
+                core.host_failed(agent_core::Failure {
+                    class: agent_core::FailureClass::ResourceExpired,
+                    message: "expired".into(),
+                })
+            })
+            .unwrap();
+        closed_first.close().await.unwrap();
+        assert!(
+            matches!(closed_first.next().await, Err(Error::Operation(info)) if info.code == agent_core::ffi::ErrorCode::ConnectionFailed)
+        );
     }
 
     #[tokio::test]

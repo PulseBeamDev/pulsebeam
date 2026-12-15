@@ -1363,6 +1363,15 @@ impl Agent {
     }
 
     fn flush_notifications(&mut self) -> Result<(), AgentError> {
+        if let Some(error) = self.terminal_receiver_failure() {
+            let failed = self.resources.fail_receivers(None, &error);
+            if !failed.is_empty() {
+                self.notifications.push_back(Notification::DataReady {
+                    owners: failed.into_iter().map(TrackOwner::id).collect(),
+                });
+                self.refresh_resources()?;
+            }
+        }
         if self.transport != Transport::Lite {
             self.project_topic_bindings();
             self.project_packet_ports();

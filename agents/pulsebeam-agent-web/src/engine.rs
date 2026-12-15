@@ -6,15 +6,15 @@ use std::time::Duration;
 
 use futures_channel::oneshot;
 
-use crate::channel::{self, mpsc, mpsc::TrySendError as MpscTrySendError, watch};
+use crate::channel::{self, mpsc, mpsc::TrySendError as MpscTrySendError};
 
 use agent_core::ffi::{ErrorCode, ErrorInfo};
 use agent_core::{
     Agent, AgentCommand, AgentConfig, AgentError, Effect, Generation, HostEvent, Notification,
-    Snapshot, TimerEvent, TimerId,
+    TimerEvent, TimerId,
 };
 #[cfg(test)]
-use agent_core::{DesiredState, Failure, TopicSend};
+use agent_core::{DesiredState, Failure, Snapshot, TopicSend};
 
 #[derive(Clone)]
 pub(crate) enum Input {
@@ -34,8 +34,10 @@ pub(crate) enum DataSendError {
 }
 
 mod catalog;
+#[cfg(test)]
 mod resource_state;
-pub(crate) use resource_state::{ResourceKind, ResourceNotification, ResourceState};
+use agent_core::observer::ResourceObservers;
+pub(crate) type ResourceNotification = Box<dyn FnOnce()>;
 
 #[derive(Debug)]
 pub(crate) enum DataSendTarget {
@@ -50,9 +52,9 @@ type DataSendCompletion = oneshot::Sender<Result<(), DataSendError>>;
 pub(crate) struct Turn {
     pub(crate) effects: Vec<Effect>,
     pub(crate) notifications: Vec<Notification>,
-    pub(crate) snapshot: Option<Snapshot>,
+    agent_state: Option<(u64, agent_core::ffi::AgentState)>,
     pub(crate) publications: Vec<(u64, agent_core::ffi::PublicationState, bool)>,
-    pub(crate) resources: Vec<(u64, ResourceState, bool)>,
+    resources: Vec<agent_core::observer::ResourceNotification>,
     pub(crate) watches: Vec<catalog::WatchProjection>,
     pub(crate) error: Option<TurnError>,
     logs: Vec<agent_core::DeferredLog>,
@@ -82,7 +84,7 @@ struct Control {
     aborted: Cell<bool>,
     wake_pending: Cell<bool>,
     publication_owners: RefCell<BTreeMap<u64, ()>>,
-    resource_observers: RefCell<BTreeMap<u64, (ResourceKind, ResourceState)>>,
+    resource_observers: RefCell<ResourceObservers>,
     watch_owners: catalog::WatchOwners,
 }
 
@@ -102,7 +104,6 @@ impl Control {
         }
         if let Some(owner) = release {
             owners.remove(&owner);
-            self.resource_observers.borrow_mut().remove(&owner);
         }
         result
     }
@@ -124,7 +125,7 @@ impl Driver {
                 aborted: Cell::new(false),
                 wake_pending: Cell::new(false),
                 publication_owners: RefCell::new(BTreeMap::new()),
-                resource_observers: RefCell::new(BTreeMap::new()),
+                resource_observers: RefCell::default(),
                 watch_owners: RefCell::new(BTreeMap::new()),
             }),
             published_version: None,
@@ -135,6 +136,7 @@ impl Driver {
         self.control.agent.borrow_mut().set_log_level(level);
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Snapshot {
         self.control.agent.borrow().snapshot().clone()
     }
@@ -206,21 +208,16 @@ impl Driver {
         };
         let final_state =
             releasing.and_then(|owner| self.control.agent.borrow().publication_state(owner).ok());
-        let final_resource = releasing.and_then(|owner| {
+        let released = releasing.map(|owner| {
             self.control
                 .resource_observers
-                .borrow()
-                .get(&owner)
-                .map(|(kind, last)| {
-                    kind.state(&self.control.agent.borrow(), owner)
-                        .unwrap_or_else(|| last.clone())
-                })
+                .borrow_mut()
+                .prepare_release(&self.control.agent.borrow(), owner)
         });
         let result = self.control.resource(command);
         let mut turn = self.finish_turn(None);
-        if let (Some(owner), Some(mut state)) = (releasing, final_resource) {
-            state.mark_closed();
-            turn.resources.push((owner, state, true));
+        if let Some(released) = released {
+            turn.resources.extend(released);
         }
         if let (Some(owner), Some(mut state)) = (releasing, final_state) {
             state.closed = true;
@@ -255,34 +252,23 @@ impl Driver {
             })
             .collect();
 
-        let mut resources = Vec::new();
-        self.control
+        let resources = self
+            .control
             .resource_observers
             .borrow_mut()
-            .retain(|&owner, (kind, last)| {
-                if let Some(state) = kind.state(&agent, owner) {
-                    *last = state.clone();
-                    resources.push((owner, state, false));
-                    true
-                } else {
-                    let mut state = last.clone();
-                    state.mark_closed();
-                    resources.push((owner, state, true));
-                    false
-                }
-            });
+            .prepare(&agent, false);
         let version = agent.snapshot().version;
-        let snapshot = if self.published_version == Some(version) {
+        let agent_state = if self.published_version == Some(version) {
             None
         } else {
             self.published_version = Some(version);
-            Some(agent.snapshot().clone())
+            Some((version, agent.snapshot().into()))
         };
 
         Turn {
             effects,
             notifications,
-            snapshot,
+            agent_state,
             publications,
             resources,
             watches,
@@ -294,6 +280,7 @@ impl Driver {
 
 pub(crate) trait Host {
     fn monotonic_time(&self) -> Duration;
+    fn publish_agent_state(&self, version: u64, state: agent_core::ffi::AgentState);
     fn publish_turn(&self, turn: &Turn);
     fn execute_effect(&self, effect: Effect);
     #[cfg(test)]
@@ -314,14 +301,6 @@ pub(crate) trait Host {
         _state: &agent_core::ffi::PublicationState,
         _closing: bool,
     ) -> Option<agent_core::observer::PublicationNotification> {
-        None
-    }
-    fn prepare_resource_state(
-        &self,
-        _owner: u64,
-        _state: &ResourceState,
-        _closing: bool,
-    ) -> Option<ResourceNotification> {
         None
     }
     fn prepare_catalog_state(
@@ -389,25 +368,15 @@ fn resource_closed() -> AgentError {
     AgentError::OperationFailed(ErrorInfo::new(ErrorCode::Closed, "Actor is not running"))
 }
 
+#[derive(Clone)]
 pub(crate) struct ActorHandle {
     control: Rc<Control>,
     sender: mpsc::Sender<Message>,
-    snapshots: watch::Receiver<Snapshot>,
     on_work: Option<Rc<dyn Fn()>>,
 }
 
-impl Clone for ActorHandle {
-    fn clone(&self) -> Self {
-        Self {
-            control: Rc::clone(&self.control),
-            sender: self.sender.clone(),
-            snapshots: self.snapshots.clone(),
-            on_work: self.on_work.clone(),
-        }
-    }
-}
-
 impl ActorHandle {
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Snapshot {
         self.control.agent.borrow().snapshot().clone()
     }
@@ -446,9 +415,11 @@ impl ActorHandle {
         self.schedule_core_change()
     }
 
-    #[cfg(test)]
-    pub(crate) fn snapshots(&self) -> watch::Receiver<Snapshot> {
-        self.snapshots.clone()
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn agent_state(&self) -> (u64, agent_core::ffi::AgentState) {
+        let agent = self.control.agent.borrow();
+        let snapshot = agent.snapshot();
+        (snapshot.version, snapshot.into())
     }
 
     pub(crate) fn publication_state(
@@ -458,22 +429,18 @@ impl ActorHandle {
         self.control.agent.borrow().publication_state(owner).ok()
     }
 
-    pub(crate) fn observe_resource(&self, owner: u64, kind: ResourceKind) -> Option<ResourceState> {
-        let state = kind.state(&self.control.agent.borrow(), owner)?;
-        self.control
-            .resource_observers
-            .borrow_mut()
-            .insert(owner, (kind, state.clone()));
-        Some(state)
-    }
-
-    pub(crate) fn observed_resource_state(&self, owner: u64) -> Option<ResourceState> {
-        let observers = self.control.resource_observers.borrow();
-        let (kind, last) = observers.get(&owner)?;
-        Some(
-            kind.state(&self.control.agent.borrow(), owner)
-                .unwrap_or_else(|| last.clone()),
+    #[cfg(any(test, all(target_arch = "wasm32", feature = "uniffi")))]
+    pub(crate) fn observe_resource<T>(
+        &self,
+        owner: u64,
+        observe: impl FnOnce(&mut ResourceObservers, &Agent, u64) -> Result<T, AgentError>,
+    ) -> Result<T, ErrorInfo> {
+        observe(
+            &mut self.control.resource_observers.borrow_mut(),
+            &self.control.agent.borrow(),
+            owner,
         )
+        .map_err(|error| ErrorInfo::from(&error))
     }
 
     #[cfg(all(target_arch = "wasm32", feature = "uniffi"))]
@@ -506,16 +473,25 @@ impl ActorHandle {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn resource_states(&self) -> Vec<(u64, ResourceState)> {
-        let agent = self.control.agent.borrow();
+    pub(crate) fn prepare_resources(
+        &self,
+        closing: bool,
+    ) -> Vec<agent_core::observer::ResourceNotification> {
         self.control
             .resource_observers
-            .borrow()
-            .iter()
-            .filter_map(|(owner, (kind, _))| {
-                kind.state(&agent, *owner).map(|state| (*owner, state))
-            })
-            .collect()
+            .borrow_mut()
+            .prepare(&self.control.agent.borrow(), closing)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn prepare_release(
+        &self,
+        owner: u64,
+    ) -> Vec<agent_core::observer::ResourceNotification> {
+        self.control
+            .resource_observers
+            .borrow_mut()
+            .prepare_release(&self.control.agent.borrow(), owner)
     }
 
     /// Synchronously reserve a local resource while preserving actor acceptance.
@@ -722,10 +698,8 @@ impl ActorHandle {
 pub(crate) struct Actor<H: Host> {
     driver: Driver,
     host: H,
-    snapshots: watch::Sender<Snapshot>,
     running: bool,
     closed: bool,
-    last_snapshot: Option<Snapshot>,
     data_sends: BTreeMap<agent_core::OperationId, DataSendCompletion>,
     core_wakes: VecDeque<TimerId>,
 }
@@ -733,29 +707,21 @@ pub(crate) struct Actor<H: Host> {
 impl<H: Host> Actor<H> {
     pub(crate) fn new(config: AgentConfig, host: H) -> Result<Self, AgentError> {
         let driver = Driver::new(config)?;
-        let initial_snapshot = driver.snapshot();
-        let (snapshot_tx, _) = channel::watch::channel(initial_snapshot);
-        let snapshots = snapshot_tx;
 
         Ok(Self {
             driver,
             host,
-            snapshots,
             running: true,
             closed: false,
-            last_snapshot: None,
             data_sends: BTreeMap::new(),
             core_wakes: VecDeque::new(),
         })
     }
 
-    fn handle(&mut self, sender: mpsc::Sender<Message>) -> ActorHandle {
-        let (snapshots, receiver) = channel::watch::channel(self.driver.snapshot());
-        self.snapshots = snapshots;
+    fn handle(&self, sender: mpsc::Sender<Message>) -> ActorHandle {
         ActorHandle {
             control: Rc::clone(&self.driver.control),
             sender,
-            snapshots: receiver,
             on_work: None,
         }
     }
@@ -846,13 +812,6 @@ impl<H: Host> Actor<H> {
                 self.host.prepare_publication_state(*owner, state, *closing)
             })
             .collect::<Vec<_>>();
-        let resources = turn
-            .resources
-            .iter()
-            .filter_map(|(owner, state, closing)| {
-                self.host.prepare_resource_state(*owner, state, *closing)
-            })
-            .collect::<Vec<_>>();
         let watches = turn
             .watches
             .iter()
@@ -860,35 +819,19 @@ impl<H: Host> Actor<H> {
                 self.host.prepare_catalog_state(*owner, state, *closing)
             })
             .collect::<Vec<_>>();
+        if let Some((version, state)) = turn.agent_state.take() {
+            self.host.publish_agent_state(version, state);
+        }
         for publication in publications {
             publication.notify();
         }
         for notification in watches {
             notification();
         }
-        for notification in resources {
+        for notification in turn.resources.drain(..) {
             notification();
         }
         self.host.notify_prepared_pipe_states();
-        let snapshot = if let Some(snapshot) = turn.snapshot.clone() {
-            snapshot
-        } else {
-            self.driver.snapshot()
-        };
-        let should_publish_snapshot = self
-            .last_snapshot
-            .as_ref()
-            .is_none_or(|previous| *previous != snapshot);
-        if should_publish_snapshot {
-            let published = self.snapshots.send(snapshot.clone());
-            if published {
-                self.last_snapshot = Some(snapshot);
-            }
-            if !published {
-                self.shutdown();
-            }
-        }
-
         for notification in &turn.notifications {
             if let Notification::DataSendFinished { send, error } = notification
                 && let Some(completion) = self.data_sends.remove(send)
@@ -962,10 +905,6 @@ impl<H: Host> Actor<H> {
             let _ = completion.send(Err(DataSendError::Closed));
         }
         self.host.shutdown();
-        self.snapshots.close();
-        if self.last_snapshot.is_some() {
-            self.last_snapshot = None;
-        }
     }
 
     fn stop_if_aborted(&mut self) -> bool {
@@ -1130,7 +1069,7 @@ pub(crate) fn prepare_actor<H: Host>(
     host: H,
     on_work: impl Fn() + 'static,
 ) -> Result<(ActorHandle, ActorWorker<H>), AgentError> {
-    let mut actor = Actor::new(config, host)?;
+    let actor = Actor::new(config, host)?;
     let (sender, receiver) = channel::mpsc::channel(32);
     let mut handle = actor.handle(sender);
     handle.on_work = Some(Rc::new(on_work));
@@ -1199,6 +1138,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeHost {
+        states: RefCell<Vec<(u64, agent_core::ffi::AgentState)>>,
         turns: RefCell<Vec<String>>,
         effects: RefCell<Vec<agent_core::Effect>>,
         failures: RefCell<Vec<FailureClass>>,
@@ -1219,10 +1159,13 @@ mod tests {
             std::time::Duration::ZERO
         }
 
+        fn publish_agent_state(&self, version: u64, state: agent_core::ffi::AgentState) {
+            self.states.borrow_mut().push((version, state));
+        }
+
         fn publish_turn(&self, turn: &super::Turn) {
             self.turns.borrow_mut().push(format!(
-                "{}:{}:{:?}",
-                turn.snapshot.is_some(),
+                "{}:{:?}",
                 turn.notifications.len(),
                 turn.error.as_ref().map(|error| format!("{error}"))
             ));
@@ -1347,7 +1290,10 @@ mod tests {
         );
         actor.host.on_turn.borrow_mut().take();
         actor.process(receiver.try_recv().unwrap());
-        assert_eq!(handle.snapshots().current(), handle.snapshot());
+        assert_eq!(
+            actor.host.states.borrow().last(),
+            Some(&(handle.snapshot().version, (&handle.snapshot()).into()))
+        );
 
         handle
             .send_public(PublicCommand::SetLogLevel(agent_core::LogLevel::Off))
@@ -1360,11 +1306,17 @@ mod tests {
         let committed = handle.snapshot();
         assert_eq!(committed.desired_room.as_deref(), Some("mailbox-full"));
         actor.process(receiver.try_recv().unwrap());
-        assert_eq!(actor.last_snapshot.as_ref(), Some(&committed));
+        assert_eq!(
+            actor.host.states.borrow().last(),
+            Some(&(committed.version, (&committed).into()))
+        );
         assert!(receiver.try_recv().is_none());
         handle.join("awake-again".into()).unwrap();
         actor.process(receiver.try_recv().unwrap());
-        assert_eq!(actor.last_snapshot.as_ref(), Some(&handle.snapshot()));
+        assert_eq!(
+            actor.host.states.borrow().last(),
+            Some(&(handle.snapshot().version, (&handle.snapshot()).into()))
+        );
 
         let sibling = handle.clone();
         handle.request_close().unwrap();
@@ -1393,7 +1345,7 @@ mod tests {
             ErrorCode::Closed
         );
 
-        let mut actor = Actor::new(config(), FakeHost::default()).unwrap();
+        let actor = Actor::new(config(), FakeHost::default()).unwrap();
         let (sender, receiver) = super::channel::mpsc::channel(1);
         let handle = actor.handle(sender);
         drop(receiver);
@@ -1410,7 +1362,7 @@ mod tests {
     async fn abort_settles_a_full_mailbox_before_the_actor_polls() {
         use agent_core::{ResourceCommand, TrackSpec, ffi::ErrorCode};
 
-        let mut actor = Actor::new(config(), FakeHost::default()).unwrap();
+        let actor = Actor::new(config(), FakeHost::default()).unwrap();
         let (sender, receiver) = super::channel::mpsc::channel(3);
         let handle = actor.handle(sender);
         let retained = handle.clone();
@@ -1952,7 +1904,7 @@ mod tests {
         let mut driver = Driver::new(config()).unwrap();
         let first = driver.turn(Input::Command(AgentCommand::Join("room".into())));
         assert!(first.error.is_none());
-        assert!(first.snapshot.is_some());
+        assert!(first.agent_state.is_some());
         let generation = match first.effects.as_slice() {
             [Effect::Rtc(RtcEffect::CreateOffer { generation, .. })] => *generation,
             effects => panic!("expected one create-offer effect, got {effects:?}"),
@@ -1964,7 +1916,7 @@ mod tests {
             generation,
         })));
         assert!(stale_close.error.is_none());
-        assert!(stale_close.snapshot.is_none());
+        assert!(stale_close.agent_state.is_none());
 
         let unchanged = driver.turn(Input::Command(AgentCommand::ReplaceDesired(DesiredState {
             revision: 1,
@@ -1973,7 +1925,7 @@ mod tests {
         })));
         assert!(unchanged.error.is_none());
         assert!(unchanged.effects.is_empty());
-        assert!(unchanged.snapshot.is_none());
+        assert!(unchanged.agent_state.is_none());
     }
 
     #[test]
@@ -2075,16 +2027,20 @@ mod tests {
         let mut actor = Actor::new(config(), host).unwrap();
 
         let before_version = actor.driver.snapshot().version;
-        assert!(actor.published_snapshot().is_none());
+        assert!(actor.host.states.borrow().is_empty());
 
         actor.process(Message::HostFailure(Failure {
             class: FailureClass::Protocol,
             message: "boom".into(),
         }));
 
-        let after = actor.published_snapshot().unwrap();
-        assert_eq!(after.terminal_failure.unwrap().message, "boom");
+        let after = actor.driver.snapshot();
+        assert_eq!(after.terminal_failure.as_ref().unwrap().message, "boom");
         assert!(after.version > before_version);
+        assert_eq!(
+            *actor.host.states.borrow(),
+            [(after.version, (&after).into())]
+        );
         assert_eq!(
             actor.driver.snapshot().connection,
             ConnectionState::TerminalFailure
@@ -2094,9 +2050,8 @@ mod tests {
             class: FailureClass::Protocol,
             message: "boom".into(),
         }));
-        let final_snapshot = actor.published_snapshot().unwrap();
-        assert_eq!(final_snapshot.version, after.version);
-        assert_eq!(final_snapshot.terminal_failure.unwrap().message, "boom");
+        assert_eq!(actor.driver.snapshot(), after);
+        assert_eq!(actor.host.states.borrow().len(), 1);
     }
 
     #[test]
@@ -2173,11 +2128,5 @@ mod tests {
         assert_eq!(queue.pop(), None);
         queue.finish();
         assert!(queue.push(3));
-    }
-
-    impl<H: Host> Actor<H> {
-        fn published_snapshot(&self) -> Option<agent_core::Snapshot> {
-            self.last_snapshot.clone()
-        }
     }
 }
