@@ -130,10 +130,11 @@ fn protection_requires_qualified_h264_base_packets() {
     use pulsebeam_runtime::{rt::ManagedService, sync::oneshot};
     use std::num::NonZeroU32;
 
-    let (_, actor, driver) = Control::fixture(
-        crate::entity::ConnectionId::new()
-            .fixture_publication(pulsebeam_core::identity::TrackKind::Video, "protected"),
-    );
+    let (_, actor, driver) = Control::fixture(crate::entity::fixture_publication(
+        crate::entity::ConnectionId::new(),
+        pulsebeam_core::identity::TrackKind::Video,
+        "protected",
+    ));
     let mut service = ManagedService::without_socket(driver);
     let dd = ExtensionKind::DependencyDescriptor;
     let emission = Emission::new(Profile::H264, &[dd]).unwrap();
@@ -203,10 +204,11 @@ fn spatial_dd_reports_height_and_cumulative_target_bytes_before_subscribers_exis
         pin::pin,
         task::{Context, Waker},
     };
-    let (_, actor, driver) = Control::fixture(
-        crate::entity::ConnectionId::new()
-            .fixture_publication(pulsebeam_core::identity::TrackKind::Video, "spatial"),
-    );
+    let (_, actor, driver) = Control::fixture(crate::entity::fixture_publication(
+        crate::entity::ConnectionId::new(),
+        pulsebeam_core::identity::TrackKind::Video,
+        "spatial",
+    ));
     let mut service = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
     let (signal, mut inbox) = RefreshInbox::channel(Waker::noop().clone(), false, true, false);
     let publisher = actor

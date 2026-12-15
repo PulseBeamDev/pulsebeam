@@ -164,7 +164,8 @@ fn publish_catalog_audio_at(
         .update_authorization(&publisher, connection, lease);
     let track = crate::control::native::fixture::audio_track(crate::track::TrackMeta {
         room: room_key,
-        id: connection.fixture_publication_at(
+        id: crate::entity::fixture_publication_at(
+            connection,
             crate::entity::TrackKind::Audio,
             "events",
             std::num::NonZeroU64::new(1).unwrap(),
@@ -424,7 +425,8 @@ async fn neighbor_get_requires_a_live_interest_and_reads_a_filtered_owner_cut() 
         send_get(actor, cut.interest, after, revision, now).unwrap()
     };
     let hidden = crate::control::native::fixture::audio_track(crate::track::TrackMeta {
-        id: visible.meta().connection_id.fixture_publication_at(
+        id: crate::entity::fixture_publication_at(
+            visible.meta().connection_id,
             crate::entity::TrackKind::Audio,
             "hidden",
             NonZeroU64::MIN,
@@ -513,7 +515,8 @@ async fn regional_get_merges_filtered_native_pages_and_fences_a_replaced_lease()
     let b = publish_catalog_audio_at(&mut viewer, room, "b", connection_id(81));
     let c = publish_catalog_audio_at(&mut owner, room, "c", connection_id(82));
     let hidden = crate::control::native::fixture::audio_track(crate::track::TrackMeta {
-        id: a.meta().connection_id.fixture_publication_at(
+        id: crate::entity::fixture_publication_at(
+            a.meta().connection_id,
             crate::entity::TrackKind::Audio,
             "private",
             NonZeroU64::MIN,
@@ -1182,7 +1185,8 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
             project,
             room: source_room,
         },
-        id: publisher_connection.fixture_publication_at(
+        id: crate::entity::fixture_publication_at(
+            publisher_connection,
             crate::entity::TrackKind::Audio,
             "events",
             std::num::NonZeroU64::new(1).unwrap(),

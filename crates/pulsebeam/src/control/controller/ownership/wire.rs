@@ -476,8 +476,11 @@ mod tests {
         let endpoints = snapshot();
         let ack = WanLiveRouteAck {
             room: endpoints[0].0.room,
-            publication: ConnectionId::from_bytes([7; 16])
-                .fixture_publication(crate::entity::TrackKind::Video, "camera"),
+            publication: crate::entity::fixture_publication(
+                ConnectionId::from_bytes([7; 16]),
+                crate::entity::TrackKind::Video,
+                "camera",
+            ),
             incarnation: NonZeroU64::MIN,
             sequence_anchor: 37,
             offer_cut: Some(NonZeroU64::MIN),
@@ -600,8 +603,11 @@ mod tests {
             encode(&endpoints, source(Profile::Av1, publication)),
             Err(Error::Invalid)
         ));
-        let unknown =
-            ConnectionId::new().fixture_publication(crate::entity::TrackKind::Video, "camera");
+        let unknown = crate::entity::fixture_publication(
+            ConnectionId::new(),
+            crate::entity::TrackKind::Video,
+            "camera",
+        );
         assert!(matches!(
             encode(&endpoints, source(Profile::H264, unknown)),
             Err(Error::Invalid)

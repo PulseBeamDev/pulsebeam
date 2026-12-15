@@ -115,8 +115,11 @@ mod tests {
                 project: ProjectId::from_bytes([1; 16]),
                 room: RoomId::new("fabric").unwrap(),
             },
-            publication: crate::entity::ConnectionId::from_bytes([7; 16])
-                .fixture_publication(TrackKind::Data, "data"),
+            publication: crate::entity::fixture_publication(
+                crate::entity::ConnectionId::from_bytes([7; 16]),
+                TrackKind::Data,
+                "data",
+            ),
             incarnation: NonZeroU64::MIN,
             sequence_anchor: 0,
             offer_cut: None,
@@ -153,8 +156,11 @@ mod tests {
                 ]),
                 room: RoomId::new("fabric").unwrap(),
             },
-            publication: crate::entity::ConnectionId::from_bytes([7; 16])
-                .fixture_publication(TrackKind::Video, "video"),
+            publication: crate::entity::fixture_publication(
+                crate::entity::ConnectionId::from_bytes([7; 16]),
+                TrackKind::Video,
+                "video",
+            ),
             incarnation: NonZeroU64::MIN,
             sequence_anchor: 0x17fff,
             offer_cut: None,

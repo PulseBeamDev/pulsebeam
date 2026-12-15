@@ -21,7 +21,7 @@ rust_binary(
     aliases = aliases(),
     deps = all_crate_deps(normal = True) + [
         "//agents/pulsebeam-agent-native",
-        "//crates/pulsebeam-core:pulsebeam-core-portable",
+        "//crates/pulsebeam-core",
         "//crates/pulsebeam-proto",
         "//crates/pulsebeam-testdata",
         "//server/rust:pulsebeam-server",

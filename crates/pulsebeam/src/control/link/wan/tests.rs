@@ -208,7 +208,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         room: RoomId::new("wan").unwrap(),
     };
     let receiver = ConnectionId::from_bytes([7; 16]);
-    let publication = receiver.fixture_publication(TrackKind::Data, "wan");
+    let publication = crate::entity::fixture_publication(receiver, TrackKind::Data, "wan");
     let scope = ImportScope {
         room,
         publication,
@@ -606,7 +606,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     replacement.source.publisher.emission.service = pulsebeam_core::fabric::PacketService::LowDelay;
 
     replacement.source.publisher.publication =
-        receiver.fixture_publication(TrackKind::Data, "replacement");
+        crate::entity::fixture_publication(receiver, TrackKind::Data, "replacement");
     replacement.source.publisher.incarnation = NonZeroU64::new(2).unwrap();
     let replacement_source = replacement.source;
     let replacement_scope = ImportScope {

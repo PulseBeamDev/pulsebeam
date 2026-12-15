@@ -24,7 +24,7 @@ extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Car
     lint_config = ":lints",
     deps = [
         "//agents/pulsebeam-agent-core:pulsebeam-agent-core" + suffix,
-        "//crates/pulsebeam-core:pulsebeam-core-portable",
+        "//crates/pulsebeam-core",
         "//crates/pulsebeam-proto:pulsebeam-proto-json",
         "//crates/pulsebeam-rtc",
         "//crates/pulsebeam-udp:pulsebeam-udp" + suffix,

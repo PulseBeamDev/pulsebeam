@@ -14,7 +14,8 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let now = Instant::now();
     let receiver = ConnectionId::new();
-    let publication = receiver.fixture_publication(TrackKind::Audio, "fabric-network");
+    let publication =
+        crate::entity::fixture_publication(receiver, TrackKind::Audio, "fabric-network");
 
     let mut link = LinkControl::new().unwrap();
     let association = link.reserve_network_id().unwrap();
@@ -826,7 +827,8 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let start = Instant::now();
-    let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "video");
+    let publication =
+        crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Video, "video");
     let emission = Emission::new(Profile::H264, &[]).unwrap();
     let window = Window::new(Profile::H264, 0, 0, NonZeroU32::new(7).unwrap(), 0).unwrap();
     let expires_at = start + Duration::from_secs(4);

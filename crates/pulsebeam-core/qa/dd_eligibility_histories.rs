@@ -8,10 +8,13 @@
 use pulsebeam_core::dd::evidence::{
     Decision, DecodeTarget, Enqueue, FilteredBranch, FrameStatus, Frames, Qualified, SourceContext,
 };
-use pulsebeam_core::dd::test_utils::{keyframe, structure_l3t1_with_resolutions};
+use pulsebeam_core::dd::model;
+#[path = "../src/dd/test_utils.rs"]
+pub mod test_utils;
 use pulsebeam_core::dd::{
     DdFields, DecodeTargetIndication as Dti, DependencyDescriptorWriter, MAX_DD_LEN,
 };
+use test_utils::{keyframe, structure_l3t1_with_resolutions};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Fate {

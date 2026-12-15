@@ -100,7 +100,7 @@ test_suite(
     ],
 )
 
-_CORE_PACKET = "//crates/pulsebeam-core:pulsebeam-core-portable"
+_CORE_PACKET = "//crates/pulsebeam-core"
 
 filegroup(name = "packet_source", srcs = ["//crates/pulsebeam-core:src/packet.rs"])
 

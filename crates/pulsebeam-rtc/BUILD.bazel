@@ -14,7 +14,7 @@ filegroup(
 )
 filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "uniffi.toml", "src/**/*.rs", "benches/**/*.rs", "examples/**/*.rs"], allow_empty = True))
 
-CORE_DEPS = ["//crates/pulsebeam-core:pulsebeam-core-portable", "//crates/pulsebeam-cc:pulsebeam-cc", "//crates/pulsebeam-feedback:pulsebeam-feedback"]
+CORE_DEPS = ["//crates/pulsebeam-core", "//crates/pulsebeam-cc:pulsebeam-cc", "//crates/pulsebeam-feedback:pulsebeam-feedback"]
 TRANSPORT_DEPS = ["//crates/pulsebeam-transport"]
 RTC_SRCS = glob(["src/**/*.rs", "tests/support/**/*.rs"], exclude = ["src/bin/**"])
 RTC_COMPILE_DATA = glob(["README.md", "src/**"], exclude = ["src/**/*.rs"]) + glob(["tests/fixtures/**", "tests/traces/**"])

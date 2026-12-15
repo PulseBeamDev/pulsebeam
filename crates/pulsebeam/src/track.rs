@@ -1120,7 +1120,8 @@ pub mod test_utils {
         mid: Mid,
         layers: Vec<SimulcastLayer>,
     ) -> (UpstreamTrack, Track) {
-        let publication_id = connection_id.fixture_publication(TrackKind::Video, &mid);
+        let publication_id =
+            crate::entity::fixture_publication(connection_id, TrackKind::Video, &mid);
         let meta = TrackMeta {
             connection_id,
             track_id: None,
@@ -1138,7 +1139,8 @@ pub mod test_utils {
         connection_id: crate::entity::ConnectionId,
         mid: Mid,
     ) -> (UpstreamTrack, Track) {
-        let publication_id = connection_id.fixture_publication(TrackKind::Audio, &mid);
+        let publication_id =
+            crate::entity::fixture_publication(connection_id, TrackKind::Audio, &mid);
         let meta = TrackMeta {
             connection_id,
             track_id: None,

@@ -297,8 +297,11 @@ mod tests {
             connection_id,
             events: &mut events,
         };
-        let publication =
-            connection_id.fixture_publication(crate::entity::TrackKind::Audio, "voice");
+        let publication = crate::entity::fixture_publication(
+            connection_id,
+            crate::entity::TrackKind::Audio,
+            "voice",
+        );
         sink.set_owned_subscription(
             1,
             crate::entity::ProjectRoomKey::fixture(crate::entity::RoomId::new("room").unwrap()),

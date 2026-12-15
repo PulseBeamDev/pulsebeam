@@ -37,7 +37,7 @@ fn h264() -> Emission {
 }
 
 fn publication() -> PublicationKey {
-    ConnectionId::new().fixture_publication(TrackKind::Video, "source")
+    crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Video, "source")
 }
 
 fn grant(source: &Source, sink: &Sink) -> Grant {
@@ -109,7 +109,8 @@ fn packet(position: u32, raw: Option<&[u8]>) -> SharedPacket {
 
 #[test]
 fn imported_refresh_follows_the_granted_source_not_its_packet_profile() {
-    let publication = ConnectionId::new().fixture_publication(TrackKind::Data, "source");
+    let publication =
+        crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Data, "source");
     for refreshable in [false, true] {
         let emission = Emission::opaque(pulsebeam_proto::state::DataTrack {
             clock_rate: 90_000,
@@ -905,7 +906,7 @@ fn duplicate_and_late_revocation_never_fence_the_successor() {
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
-    let id = ConnectionId::new().fixture_publication(TrackKind::Data, "topic");
+    let id = crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Data, "topic");
     let (control, actor, driver) = Control::fixture(id);
     let mut service = ManagedService::without_socket(driver);
     let limit = usize::from(pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES);

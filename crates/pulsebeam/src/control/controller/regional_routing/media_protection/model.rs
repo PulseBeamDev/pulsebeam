@@ -100,7 +100,7 @@ impl Fixture {
             room: RoomId::new("model").unwrap(),
         };
         let connection = ConnectionId::from_bytes([1; 16]);
-        let publication = connection.fixture_publication(TrackKind::Video, "video");
+        let publication = crate::entity::fixture_publication(connection, TrackKind::Video, "video");
         let emission =
             Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
         let sources = [NonZeroU64::MIN, NonZeroU64::MAX].map(|incarnation| {

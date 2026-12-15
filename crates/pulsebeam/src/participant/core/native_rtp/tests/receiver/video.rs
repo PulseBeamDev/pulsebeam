@@ -56,7 +56,8 @@ pub(super) fn check(
     audio: &Track,
 ) {
     let mut meta = audio.meta().clone();
-    meta.id = meta.connection_id.fixture_publication_at(
+    meta.id = crate::entity::fixture_publication_at(
+        meta.connection_id,
         TrackKind::Video,
         "camera",
         std::num::NonZeroU64::new(2).unwrap(),

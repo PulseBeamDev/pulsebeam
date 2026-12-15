@@ -1192,7 +1192,7 @@ mod tests {
         let publisher = participant(publisher);
         let meta = TrackMeta {
             room: room(room_seed),
-            id: connection.fixture_publication(kind, label),
+            id: crate::entity::fixture_publication(connection, kind, label),
             origin: publisher,
             connection_id: connection,
             track_id: Some(
@@ -1619,7 +1619,8 @@ mod tests {
         for kind in [TrackKind::Audio, TrackKind::Video] {
             let mut publication = track(kind, 1, 1, "network");
             publication.meta_mut().connection_id = connection;
-            publication.meta_mut().id = connection.fixture_publication(kind, "network");
+            publication.meta_mut().id =
+                crate::entity::fixture_publication(connection, kind, "network");
             let id = publication.id();
             assert!(lifecycle.publish(publication, &registry).is_some());
             assert_eq!(
@@ -1654,7 +1655,8 @@ mod tests {
             .unwrap()
             .connection_id;
         publication.meta_mut().connection_id = connection;
-        publication.meta_mut().id = connection.fixture_publication(TrackKind::Audio, "audio");
+        publication.meta_mut().id =
+            crate::entity::fixture_publication(connection, TrackKind::Audio, "audio");
         let identity = TrackAncestry::from_track(&publication);
         let _ = lifecycle.publish(publication, &registry);
         assert!(
@@ -1887,7 +1889,7 @@ mod tests {
             let conn = connection(seed, room_seed);
             let mut source = track(TrackKind::Data, seed, room_seed, label);
             let meta = source.meta_mut();
-            meta.id = conn.fixture_publication(TrackKind::Data, label);
+            meta.id = crate::entity::fixture_publication(conn, TrackKind::Data, label);
             meta.connection_id = conn;
             lifecycle.publish(source, &registry).unwrap();
         }
@@ -1956,7 +1958,7 @@ mod tests {
             participant: ParticipantId::new("regional-source").unwrap(),
         };
         let publisher = ConnectionId::new();
-        let publication = publisher.fixture_publication(TrackKind::Data, "feed");
+        let publication = crate::entity::fixture_publication(publisher, TrackKind::Data, "feed");
         let track = Track::data_publication(
             TrackMeta {
                 room,
@@ -2043,7 +2045,8 @@ mod tests {
             Track::data_publication(
                 TrackMeta {
                     room: room_id,
-                    id: connection.fixture_publication_at(
+                    id: crate::entity::fixture_publication_at(
+                        connection,
                         TrackKind::Data,
                         "label",
                         NonZeroU64::new(incarnation).unwrap(),
@@ -2075,7 +2078,8 @@ mod tests {
             let track = Track::data_publication(
                 TrackMeta {
                     room: room_id,
-                    id: connection.fixture_publication_at(
+                    id: crate::entity::fixture_publication_at(
+                        connection,
                         TrackKind::Data,
                         "label",
                         NonZeroU64::new(1).unwrap(),

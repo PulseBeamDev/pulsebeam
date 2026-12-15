@@ -2618,8 +2618,11 @@ mod assignment_tests {
         add_slots(&mut allocator, 1);
         allocator.bind_sdp_slot(Mid::from("s0"), tracks.ids[0]);
 
-        let missing_track_id = crate::entity::ConnectionId::new()
-            .fixture_publication(TrackKind::Video, &Mid::from("missing"));
+        let missing_track_id = crate::entity::fixture_publication(
+            crate::entity::ConnectionId::new(),
+            TrackKind::Video,
+            &Mid::from("missing"),
+        );
         let mut intents = HashMap::new();
         intents.insert(
             Mid::from("s0"),
@@ -2808,8 +2811,11 @@ mod assignment_tests {
             allocator.selected_source(mid.into(), track.id()).unwrap().0,
             track.layers()[0].encoding
         );
-        let foreign =
-            ConnectionId::new().fixture_publication(TrackKind::Video, &Mid::from("foreign"));
+        let foreign = crate::entity::fixture_publication(
+            ConnectionId::new(),
+            TrackKind::Video,
+            &Mid::from("foreign"),
+        );
         assert_eq!(allocator.selected_source(mid.into(), foreign), None);
     }
 }

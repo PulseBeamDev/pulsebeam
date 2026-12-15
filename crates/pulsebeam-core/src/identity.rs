@@ -5,10 +5,6 @@ use pulsebeam_auth::identity::UUID_TEXT_LEN;
 pub use pulsebeam_auth::identity::{IdValidationError, MAX_APPLICATION_NAME_BYTES};
 use pulsebeam_auth::identity::{format_id, parse_id, validate_application_name};
 use serde::{Deserialize, Serialize};
-#[cfg(any(test, feature = "test-utils"))]
-use sha3::{Digest, Sha3_256};
-#[cfg(any(test, feature = "test-utils"))]
-use std::num::NonZeroU64;
 use std::{fmt, str::FromStr};
 use uuid::Variant;
 use uuid::{Uuid, Version};
@@ -281,39 +277,6 @@ impl fmt::Debug for PublicationKey {
             .field(&self.kind())
             .field(&self.publication_id())
             .finish()
-    }
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl ConnectionId {
-    pub fn fixture_publication(&self, kind: TrackKind, name: &str) -> PublicationKey {
-        self.fixture_publication_at(kind, name, NonZeroU64::MIN)
-    }
-
-    pub fn fixture_publication_at(
-        &self,
-        kind: TrackKind,
-        name: &str,
-        incarnation: NonZeroU64,
-    ) -> PublicationKey {
-        let mut hash = Sha3_256::new();
-        hash.update(b"pulsebeam.fixture.publication");
-        hash.update(self.as_bytes());
-        hash.update([kind as u8]);
-        hash.update(incarnation.get().to_be_bytes());
-        hash.update(name.as_bytes());
-        let digest = hash.finalize();
-        let mut bytes = [0u8; 16];
-        for (byte, input) in bytes.iter_mut().zip(digest.iter()) {
-            *byte = *input;
-        }
-        if let Some(version) = bytes.get_mut(6) {
-            *version = (*version & 0x0f) | 0x70;
-        }
-        if let Some(variant) = bytes.get_mut(8) {
-            *variant = (*variant & 0x3f) | 0x80;
-        }
-        PublicationKey::new(kind, PublicationId::from_bytes(bytes))
     }
 }
 

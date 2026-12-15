@@ -92,7 +92,6 @@ reqwest = "0.13.4"
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs"] }
 str0m = { workspace = true }
 pulsebeam-server = { path = "../../server/rust" }
-pulsebeam-core = { path = "../pulsebeam-core", features = ["test-utils"] }
 ctor = "1.0.10"
 hex = "0.4.3"
 more-asserts = { workspace = true }

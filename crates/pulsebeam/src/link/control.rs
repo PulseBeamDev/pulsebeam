@@ -76,8 +76,11 @@ mod tests {
             project: crate::entity::ProjectId::from_bytes([1; 16]),
             room: crate::entity::RoomId::new("control").unwrap(),
         };
-        let publication = crate::entity::ConnectionId::from_bytes([5; 16])
-            .fixture_publication(crate::entity::TrackKind::Video, "video");
+        let publication = crate::entity::fixture_publication(
+            crate::entity::ConnectionId::from_bytes([5; 16]),
+            crate::entity::TrackKind::Video,
+            "video",
+        );
         let inspect = || {
             control.submit(ControllerCommand::InspectMediaProtection {
                 room,

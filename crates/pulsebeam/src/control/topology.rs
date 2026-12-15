@@ -405,7 +405,7 @@ mod tests {
         let publisher = participant(publisher);
         let meta = crate::track::TrackMeta {
             room: room(room_seed),
-            id: connection.fixture_publication(kind, label),
+            id: crate::entity::fixture_publication(connection, kind, label),
             origin: publisher,
             connection_id: connection,
             track_id: Some(

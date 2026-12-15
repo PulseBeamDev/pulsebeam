@@ -6,8 +6,8 @@ pub mod read;
 pub mod temporal;
 pub mod write;
 
-#[cfg(any(test, feature = "test-utils"))]
-pub mod test_utils;
+#[cfg(test)]
+pub(crate) mod test_utils;
 #[cfg(test)]
 mod tests;
 

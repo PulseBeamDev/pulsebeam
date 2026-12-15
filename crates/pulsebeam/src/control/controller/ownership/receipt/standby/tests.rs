@@ -20,10 +20,11 @@ fn parallel_encoders_do_not_replace_the_selected_source_without_a_switch() {
         node: owner.issuer.node,
         generation: owner.issuer.incarnation,
         connection: owner.rank.connection(),
-        publication: owner
-            .rank
-            .connection()
-            .fixture_publication(TrackKind::Video, "camera"),
+        publication: crate::entity::fixture_publication(
+            owner.rank.connection(),
+            TrackKind::Video,
+            "camera",
+        ),
         track: TrackId::new("camera").unwrap(),
     };
     let independent = || {
@@ -31,7 +32,7 @@ fn parallel_encoders_do_not_replace_the_selected_source_without_a_switch() {
         Source {
             node: NodeId::new(),
             connection,
-            publication: connection.fixture_publication(TrackKind::Video, "camera"),
+            publication: crate::entity::fixture_publication(connection, TrackKind::Video, "camera"),
             ..primary
         }
     };
@@ -119,7 +120,11 @@ fn grant_matches_only_the_live_owner_and_exact_encoder() {
         node: NodeId::new(),
         generation: NonZeroU64::MIN,
         connection: ConnectionId::new(),
-        publication: ConnectionId::new().fixture_publication(TrackKind::Video, "camera"),
+        publication: crate::entity::fixture_publication(
+            ConnectionId::new(),
+            TrackKind::Video,
+            "camera",
+        ),
         track: TrackId::new("camera").unwrap(),
     };
     let grant = owner.issue(&trust, source, 120, 100).unwrap();
@@ -146,7 +151,11 @@ fn grant_matches_only_the_live_owner_and_exact_encoder() {
             ..source
         },
         Source {
-            publication: ConnectionId::new().fixture_publication(TrackKind::Video, "camera"),
+            publication: crate::entity::fixture_publication(
+                ConnectionId::new(),
+                TrackKind::Video,
+                "camera",
+            ),
             ..source
         },
         Source {

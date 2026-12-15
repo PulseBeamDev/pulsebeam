@@ -92,7 +92,7 @@ CODEC_REPLAY_ENV = {
 }
 CODEC_REPLAY_DEPS = [
     ":pulsebeam-agent-core",
-    "//crates/pulsebeam-core:pulsebeam-core-portable",
+    "//crates/pulsebeam-core",
     "//crates/pulsebeam-testdata:wire_capture",
     "@crates//:serde_json",
     "@crates//:sha2",

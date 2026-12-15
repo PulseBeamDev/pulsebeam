@@ -323,7 +323,8 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
     let stage = |commands: &Commands, control: &mut LinkControl, window: Window, rtx| {
         let mut fabric = crate::fabric::Control::new();
         let mut spawned = fabric.capture_publication_actor();
-        let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "protected");
+        let publication =
+            crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Video, "protected");
         let emission = Emission::new(Profile::H264, &[dd]).unwrap();
         let owner =
             crate::fabric::Import::new(&fabric, publication, emission, authority, None).unwrap();
@@ -734,7 +735,11 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
             association: right.id,
             key: NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
         },
-        publication: ConnectionId::from_bytes([7; 16]).fixture_publication(TrackKind::Video, "wan"),
+        publication: crate::entity::fixture_publication(
+            ConnectionId::from_bytes([7; 16]),
+            TrackKind::Video,
+            "wan",
+        ),
         incarnation: NonZeroU64::MIN,
         sequence_anchor: 0,
         emission: Emission::new(Profile::H264, &[]).unwrap(),
@@ -1006,7 +1011,8 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
 
     let mut fabric = crate::fabric::Control::new();
     let mut spawned = fabric.capture_publication_actor();
-    let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "wan");
+    let publication =
+        crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Video, "wan");
     let emission = Emission::new(Profile::Vp9, &[dd]).unwrap();
     let owner =
         crate::fabric::Import::new(&fabric, publication, emission, NonZeroU64::MIN, None).unwrap();

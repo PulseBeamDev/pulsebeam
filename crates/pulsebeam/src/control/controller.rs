@@ -3516,7 +3516,7 @@ mod replacement_tests {
             .unwrap();
         let meta = crate::track::TrackMeta {
             room: scope,
-            id: connection.fixture_publication(TrackKind::Audio, "feed"),
+            id: crate::entity::fixture_publication(connection, TrackKind::Audio, "feed"),
             origin: participant,
             connection_id: connection,
             track_id: Some(crate::entity::TrackId::new("feed").unwrap()),
@@ -3837,7 +3837,8 @@ mod replacement_tests {
             }
             let track = crate::control::native::fixture::audio_track(crate::track::TrackMeta {
                 room: crate::entity::ProjectRoomKey::fixture(source_room),
-                id: connection_id(1).fixture_publication_at(
+                id: crate::entity::fixture_publication_at(
+                    connection_id(1),
                     TrackKind::Audio,
                     "private-topic",
                     std::num::NonZeroU64::new(1).unwrap(),
@@ -5922,7 +5923,8 @@ mod replacement_tests {
             crate::track::Track::data(
                 crate::track::TrackMeta {
                     room: crate::entity::ProjectRoomKey::fixture(room_id),
-                    id: connection_id(1).fixture_publication_at(
+                    id: crate::entity::fixture_publication_at(
+                        connection_id(1),
                         crate::entity::TrackKind::Data,
                         "topic",
                         std::num::NonZeroU64::new(reference).unwrap(),
@@ -6856,7 +6858,8 @@ mod replacement_tests {
         assert_eq!(receiver.0.participant, subscriber);
         assert!(receiver.1.publications.is_empty());
         let publish = |events: &mailbox::Sender<EndpointReport>, connection: ConnectionId| {
-            let publication = connection.fixture_publication_at(
+            let publication = crate::entity::fixture_publication_at(
+                connection,
                 crate::entity::TrackKind::Data,
                 "feed",
                 NonZeroU64::MIN,
@@ -7614,8 +7617,11 @@ mod replacement_tests {
             "rejected"
         );
         assert_eq!(image(&actor).unwrap().claim, rank);
-        let publication =
-            connection.fixture_publication(crate::entity::TrackKind::Audio, "microphone");
+        let publication = crate::entity::fixture_publication(
+            connection,
+            crate::entity::TrackKind::Audio,
+            "microphone",
+        );
         let track = crate::control::native::fixture::audio_track(crate::track::TrackMeta {
             room,
             origin: participant,
@@ -7651,9 +7657,11 @@ mod replacement_tests {
             node: remote.node,
             generation: remote.incarnation,
             connection: target.connection,
-            publication: target
-                .connection
-                .fixture_publication(crate::entity::TrackKind::Audio, label),
+            publication: crate::entity::fixture_publication(
+                target.connection,
+                crate::entity::TrackKind::Audio,
+                label,
+            ),
             track: crate::entity::TrackId::new(label).unwrap(),
         };
         let grant = |source, expires_at| standby_egress::Operation::Grant { source, expires_at };
@@ -8206,7 +8214,11 @@ mod replacement_tests {
             node: pulsebeam_core::identity::NodeId::new(),
             generation: std::num::NonZeroU64::MIN,
             connection: encoder,
-            publication: encoder.fixture_publication(TrackKind::Audio, "microphone"),
+            publication: crate::entity::fixture_publication(
+                encoder,
+                TrackKind::Audio,
+                "microphone",
+            ),
             track: TrackId::new("microphone").unwrap(),
         };
         let wall_now = UNIX_EPOCH + Duration::from_secs(100);
@@ -8225,7 +8237,11 @@ mod replacement_tests {
         let alternate = Source {
             node: pulsebeam_core::identity::NodeId::new(),
             connection: alternate_connection,
-            publication: alternate_connection.fixture_publication(TrackKind::Audio, "microphone"),
+            publication: crate::entity::fixture_publication(
+                alternate_connection,
+                TrackKind::Audio,
+                "microphone",
+            ),
             ..source
         };
         let alternate_grant = owner.issue(trust, alternate, 110, 100).unwrap();
@@ -8233,7 +8249,11 @@ mod replacement_tests {
             node: issuer.node,
             generation: issuer.incarnation,
             connection,
-            publication: connection.fixture_publication(TrackKind::Audio, "microphone"),
+            publication: crate::entity::fixture_publication(
+                connection,
+                TrackKind::Audio,
+                "microphone",
+            ),
             ..source
         };
         let encoder_publisher = ParticipantId::new("independent-encoder").unwrap();
@@ -8686,8 +8706,11 @@ mod replacement_tests {
             crate::track::Track::data(
                 crate::track::TrackMeta {
                     room: crate::entity::ProjectRoomKey::fixture(room),
-                    id: connection_id
-                        .fixture_publication(crate::entity::TrackKind::Data, "rt/chat"),
+                    id: crate::entity::fixture_publication(
+                        connection_id,
+                        crate::entity::TrackKind::Data,
+                        "rt/chat",
+                    ),
                     origin: participant,
                     connection_id,
                     track_id: Some(crate::entity::TrackId::new("chat").unwrap()),
@@ -8702,7 +8725,8 @@ mod replacement_tests {
             room: stale_meta.room,
             participant,
         };
-        let publication_id = current.fixture_publication(crate::entity::TrackKind::Data, "rt/chat");
+        let publication_id =
+            crate::entity::fixture_publication(current, crate::entity::TrackKind::Data, "rt/chat");
 
         actor.handle_endpoint_event((stale, EndpointEvent::TrackPublished(stale_track)));
         assert!(

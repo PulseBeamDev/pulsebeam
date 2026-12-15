@@ -582,9 +582,11 @@ fn contradictory_execution_fact_terminates_its_connection() {
         work,
         Ok(ResourceExecution::Receiver(
             crate::participant::policy::ReceiverExecution {
-                source: participant
-                    .connection_id
-                    .fixture_publication(TrackKind::Data, "contradiction"),
+                source: crate::entity::fixture_publication(
+                    participant.connection_id,
+                    TrackKind::Data,
+                    "contradiction",
+                ),
                 enabled: true,
                 ready: true,
             },

@@ -518,7 +518,8 @@ async fn one_publication_projects_independent_targets_across_wrap() {
             9000_u32.saturating_add(picture.saturating_mul(3000))
         };
         let emission = Emission::new(profile, &[ExtensionKind::DependencyDescriptor]).unwrap();
-        let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "targets");
+        let publication =
+            crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Video, "targets");
         let (control, actor, driver) = fabric::Control::fixture(publication);
         let mut service = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
         let publisher = actor.publisher(emission, None, None).unwrap();
@@ -650,7 +651,8 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
     };
     use pulsebeam_link::LinkControl;
 
-    let publication = ConnectionId::new().fixture_publication(TrackKind::Video, "layers");
+    let publication =
+        crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Video, "layers");
     let (control, actor, driver) = fabric::Control::fixture(publication);
     let mut service = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
     let kind = ExtensionKind::DependencyDescriptor;

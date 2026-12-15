@@ -164,7 +164,7 @@ fn complete_publication(
     let room = RoomId::new("room").unwrap();
     let origin = ParticipantId::new("owner").unwrap();
     let connection = ConnectionId::new();
-    let id = connection.fixture_publication(TrackKind::Data, label);
+    let id = crate::entity::fixture_publication(connection, TrackKind::Data, label);
     let track = Track::native_data_publication(
         TrackMeta {
             room: crate::entity::ProjectRoomKey::fixture(room),
@@ -276,7 +276,11 @@ fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
         .observe_resource(ResourceObservation::Receiver {
             binding: SECOND,
             execution: crate::participant::policy::ReceiverExecution {
-                source: ConnectionId::new().fixture_publication(TrackKind::Data, "second"),
+                source: crate::entity::fixture_publication(
+                    ConnectionId::new(),
+                    TrackKind::Data,
+                    "second",
+                ),
                 enabled: true,
                 ready: false,
             },

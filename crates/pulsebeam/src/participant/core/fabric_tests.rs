@@ -2727,8 +2727,11 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
     let mut endpoint = NativeParticipantUdp::connect_with_cap(media, None, WIRE_CAP).await;
     let fid = [endpoint.udp.primary, endpoint.udp.repair.unwrap()];
     let receiver = endpoint.fixture.receiver();
-    let publication =
-        entity::ConnectionId::new().fixture_publication(crate::entity::TrackKind::Video, "stock");
+    let publication = crate::entity::fixture_publication(
+        entity::ConnectionId::new(),
+        crate::entity::TrackKind::Video,
+        "stock",
+    );
     receiver.negotiated.bind_fixture_receiver(publication);
     let [.., a, b, _, _, _, _] = *receiver.connection_id.as_bytes();
     let first_output_sequence = u16::from_be_bytes([a, b]);

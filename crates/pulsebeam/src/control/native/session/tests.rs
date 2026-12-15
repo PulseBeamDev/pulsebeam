@@ -153,7 +153,10 @@ fn web_selector_pages_resume_only_the_exact_authorized_cut() {
             kind: TrackKind::Video,
             track: TrackId::new(&label).unwrap(),
         };
-        (name, claimant.fixture_publication(TrackKind::Video, &label))
+        (
+            name,
+            crate::entity::fixture_publication(claimant, TrackKind::Video, &label),
+        )
     };
     session
         .refresh_selector(100, |_, _, _, _| {
@@ -301,7 +304,10 @@ fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membership_on_
             kind: TrackKind::Video,
             track: TrackId::new(&label).unwrap(),
         };
-        (name, claimant.fixture_publication(TrackKind::Video, &label))
+        (
+            name,
+            crate::entity::fixture_publication(claimant, TrackKind::Video, &label),
+        )
     };
     let observed = |session: &NativeSession| {
         let Some(wire::confirmed_state::Value::SubscriptionSelector(state)) =
@@ -560,7 +566,8 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
         Outcome::SourceArrivesAfterRenewal,
     ] {
         let connection = ConnectionId::new();
-        let source = connection.fixture_publication_at(
+        let source = crate::entity::fixture_publication_at(
+            connection,
             TrackKind::Data,
             "not-yet-observed",
             NonZeroU64::new(1).unwrap(),
@@ -702,7 +709,8 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
                     let mut replacement = track.clone();
                     let replacement_connection = ConnectionId::new();
                     replacement.meta_mut().connection_id = replacement_connection;
-                    replacement.meta_mut().id = replacement_connection.fixture_publication_at(
+                    replacement.meta_mut().id = crate::entity::fixture_publication_at(
+                        replacement_connection,
                         TrackKind::Data,
                         "not-yet-observed",
                         NonZeroU64::new(1).unwrap(),
@@ -1422,7 +1430,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
     {
         let reference = index as u64 * 2 + 1;
         let label = format!("Literal_{lane:?}");
-        let id = connection.fixture_publication(TrackKind::Data, &label);
+        let id = crate::entity::fixture_publication(connection, TrackKind::Data, &label);
         let source = Track::native_data_publication(
             TrackMeta {
                 room: crate::entity::ProjectRoomKey::fixture(room),
@@ -1580,8 +1588,11 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
         }),
     };
     let mut track = source(1, "literal");
-    let source_id = crate::entity::ConnectionId::new()
-        .fixture_publication(crate::entity::TrackKind::Data, "literal");
+    let source_id = crate::entity::fixture_publication(
+        crate::entity::ConnectionId::new(),
+        crate::entity::TrackKind::Data,
+        "literal",
+    );
     track.publication_id = source_id.as_str();
     let execution = crate::participant::policy::ReceiverExecution {
         source: source_id,
@@ -1746,8 +1757,11 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
         ..execution
     };
     let wrong_source = crate::participant::policy::ReceiverExecution {
-        source: crate::entity::ConnectionId::new()
-            .fixture_publication(crate::entity::TrackKind::Data, "wrong-source"),
+        source: crate::entity::fixture_publication(
+            crate::entity::ConnectionId::new(),
+            crate::entity::TrackKind::Data,
+            "wrong-source",
+        ),
         ..disabled_execution
     };
     assert!(
@@ -1919,7 +1933,7 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
     let track = Track::native_data_publication(
         TrackMeta {
             room: ProjectRoomKey::fixture(room),
-            id: connection.fixture_publication(TrackKind::Data, "label"),
+            id: crate::entity::fixture_publication(connection, TrackKind::Data, "label"),
             origin: publisher,
             connection_id: connection,
             track_id: Some(TrackId::new("label").unwrap()),
@@ -1959,7 +1973,7 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
     let mut replacement = track.clone();
     let next = ConnectionId::new();
     replacement.meta_mut().connection_id = next;
-    replacement.meta_mut().id = next.fixture_publication(TrackKind::Data, "label");
+    replacement.meta_mut().id = crate::entity::fixture_publication(next, TrackKind::Data, "label");
     let lookup = |candidate: &Track| {
         model
             .lookup_source(request(1, "label"), 99, |_| Poll::Ready(Some(candidate)))

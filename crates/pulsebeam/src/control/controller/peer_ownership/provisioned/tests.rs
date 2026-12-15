@@ -344,7 +344,8 @@ async fn open_data(
     let deadline = now + Duration::from_secs(5);
     let start = fabric::wan::Window::start_for(0x1_8000);
     let connection = ConnectionId::from_bytes([7; 16]);
-    let publication = connection.fixture_publication(TrackKind::Data, "regional-data");
+    let publication =
+        crate::entity::fixture_publication(connection, TrackKind::Data, "regional-data");
     let publisher = PublisherAnchor {
         publication,
         connection,

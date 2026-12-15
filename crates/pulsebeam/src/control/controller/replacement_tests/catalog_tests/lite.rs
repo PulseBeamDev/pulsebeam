@@ -87,7 +87,8 @@ async fn lite_catalog_retries_and_paginates_one_coherent_cut() {
     for i in 0..18 {
         let name = format!("events-{i:02}");
         let mut meta = first.meta().clone();
-        meta.id = meta.connection_id.fixture_publication_at(
+        meta.id = crate::entity::fixture_publication_at(
+            meta.connection_id,
             crate::entity::TrackKind::Audio,
             &name,
             NonZeroU64::MIN,

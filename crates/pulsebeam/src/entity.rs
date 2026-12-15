@@ -4,6 +4,43 @@ pub use pulsebeam_core::identity::{
 };
 
 #[cfg(test)]
+pub(crate) fn fixture_publication(
+    connection: ConnectionId,
+    kind: TrackKind,
+    name: &str,
+) -> PublicationKey {
+    fixture_publication_at(connection, kind, name, std::num::NonZeroU64::MIN)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_publication_at(
+    connection: ConnectionId,
+    kind: TrackKind,
+    name: &str,
+    incarnation: std::num::NonZeroU64,
+) -> PublicationKey {
+    use sha3::{Digest, Sha3_256};
+    let mut hash = Sha3_256::new();
+    hash.update(b"pulsebeam.fixture.publication");
+    hash.update(connection.as_bytes());
+    hash.update([kind as u8]);
+    hash.update(incarnation.get().to_be_bytes());
+    hash.update(name.as_bytes());
+    let digest = hash.finalize();
+    let mut bytes = [0u8; 16];
+    for (byte, input) in bytes.iter_mut().zip(digest.iter()) {
+        *byte = *input;
+    }
+    if let Some(version) = bytes.get_mut(6) {
+        *version = (*version & 0x0f) | 0x70;
+    }
+    if let Some(variant) = bytes.get_mut(8) {
+        *variant = (*variant & 0x3f) | 0x80;
+    }
+    PublicationKey::new(kind, PublicationId::from_bytes(bytes))
+}
+
+#[cfg(test)]
 pub(crate) fn fixture_authorization_expiry() -> pulsebeam_core::auth::AuthorizationExpiry {
     pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(i64::MAX as u64)
 }

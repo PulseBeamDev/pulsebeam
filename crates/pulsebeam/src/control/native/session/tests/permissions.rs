@@ -167,7 +167,8 @@ fn reduced_permissions_fence_pending_and_installed_resources_before_absence() {
 #[test]
 fn subscriptions_require_resolved_filters_but_no_discovery_projection() {
     let connection = ConnectionId::new();
-    let id = connection.fixture_publication_at(
+    let id = crate::entity::fixture_publication_at(
+        connection,
         TrackKind::Audio,
         "allowed",
         std::num::NonZeroU64::new(1).unwrap(),
@@ -189,7 +190,8 @@ fn subscriptions_require_resolved_filters_but_no_discovery_projection() {
             )
             .unwrap();
         assert!(settle_sweep(&mut model).is_empty());
-        let id = connection.fixture_publication_at(
+        let id = crate::entity::fixture_publication_at(
+            connection,
             TrackKind::Audio,
             label,
             std::num::NonZeroU64::new(1).unwrap(),

@@ -57,7 +57,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
     let connection = ConnectionId::new();
     let publisher = PublisherAnchor {
         connection,
-        publication: connection.fixture_publication(TrackKind::Data, "feed"),
+        publication: crate::entity::fixture_publication(connection, TrackKind::Data, "feed"),
         emission: Emission::opaque(DataTrack::topic(DataDelivery::Latest)).unwrap(),
         incarnation: NonZeroU64::new(7).unwrap(),
     };
@@ -146,7 +146,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
 
     let video_source = WanSourceWindow {
         publisher: PublisherAnchor {
-            publication: connection.fixture_publication(TrackKind::Video, "feed"),
+            publication: crate::entity::fixture_publication(connection, TrackKind::Video, "feed"),
             emission: Emission::new(
                 pulsebeam_core::fabric::Profile::H264,
                 &[pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor],

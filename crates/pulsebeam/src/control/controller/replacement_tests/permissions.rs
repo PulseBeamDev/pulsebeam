@@ -415,7 +415,7 @@ pub(super) fn source(
 ) -> Track {
     let meta = TrackMeta {
         room: crate::entity::ProjectRoomKey::fixture(room),
-        id: connection.fixture_publication(kind, label),
+        id: crate::entity::fixture_publication(connection, kind, label),
         origin,
         connection_id: connection,
         track_id: Some(crate::entity::TrackId::new(label).unwrap()),

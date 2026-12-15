@@ -34,7 +34,7 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
     let connection = ConnectionId::new();
     let track = crate::control::native::fixture::audio_track(TrackMeta {
         room: crate::entity::ProjectRoomKey::fixture(RoomId::new("room").unwrap()),
-        id: connection.fixture_publication(TrackKind::Audio, "allowed"),
+        id: crate::entity::fixture_publication(connection, TrackKind::Audio, "allowed"),
         origin: publisher,
         connection_id: connection,
         track_id: Some(crate::entity::TrackId::new("allowed").unwrap()),
@@ -89,7 +89,8 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
     assert_eq!(model.control_result(1, 100).unwrap(), live);
     assert!(permissions::settle_sweep(&mut model).is_empty());
     assert!(model.wants_media(1));
-    let replacement = ConnectionId::new().fixture_publication(TrackKind::Audio, "allowed");
+    let replacement =
+        crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Audio, "allowed");
     model
         .observe_resource(crate::participant::policy::ResourceObservation::Receiver {
             binding: 1,
