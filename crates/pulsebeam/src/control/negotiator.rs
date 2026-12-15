@@ -84,7 +84,6 @@ pub(super) struct WhepBinding {
 pub struct NegotiatedResources {
     pub(crate) whep_video: Option<Box<crate::track::Track>>,
     media: Vec<NegotiatedMedia>,
-    pub(crate) local_ufrag: String,
     pub(crate) web_resource_channel: Option<pulsebeam_rtc::DataChannelInstallation>,
     pub(crate) native_handoff: Option<super::native::handoff::EndpointHandoff>,
 }
@@ -94,7 +93,6 @@ impl NegotiatedResources {
     pub(crate) fn empty_for_test() -> Self {
         Self {
             media: Vec::new(),
-            local_ufrag: "test".to_owned(),
             web_resource_channel: None,
             whep_video: None,
             native_handoff: None,
@@ -271,7 +269,6 @@ impl Negotiator {
         at: Instant,
         rtp_capabilities: Option<pulsebeam_rtc::RtpCapabilities>,
     ) -> Result<(AcceptedConnection, String, NegotiatedResources), NegotiatorError> {
-        let local_ufrag = creds.ufrag.clone();
         let credentials = LocalIceCredentials::new(creds.ufrag, creds.pass)
             .map_err(NegotiatorError::Initialization)?;
         let mut seed = [0; 32];
@@ -294,7 +291,7 @@ impl Negotiator {
             ConnectionEntropy::new(seed),
         )
         .map_err(NegotiatorError::from_accept)?;
-        let resources = Self::negotiated_resources(&accepted.session, local_ufrag)?;
+        let resources = Self::negotiated_resources(&accepted.session)?;
         let answer = accepted.answer.as_str().to_owned();
         Ok((accepted, answer, resources))
     }
@@ -346,10 +343,9 @@ impl Negotiator {
         )
         .map_err(NegotiatorError::Initialization)?;
         let local = bootstrap.parameters();
-        let local_ufrag = local.ice.ufrag().to_owned();
         let answer = UdpAssociation::new(
             AssociationRole::Edge,
-            local_ufrag.clone(),
+            local.ice.ufrag().to_owned(),
             local.ice.password().to_owned(),
             local.fingerprint,
             local.candidates.clone(),
@@ -397,7 +393,6 @@ impl Negotiator {
             control,
             NegotiatedResources {
                 media: Vec::new(),
-                local_ufrag,
                 web_resource_channel: None,
                 whep_video: None,
                 native_handoff: None,
@@ -405,10 +400,7 @@ impl Negotiator {
         ))
     }
 
-    fn negotiated_resources(
-        session: &SessionInfo,
-        local_ufrag: String,
-    ) -> Result<NegotiatedResources, NegotiatorError> {
+    fn negotiated_resources(session: &SessionInfo) -> Result<NegotiatedResources, NegotiatorError> {
         let mut media = Vec::new();
         for section in session
             .offered_media
@@ -474,7 +466,6 @@ impl Negotiator {
         }
         Ok(NegotiatedResources {
             media,
-            local_ufrag,
             web_resource_channel: None,
             whep_video: None,
             native_handoff: None,

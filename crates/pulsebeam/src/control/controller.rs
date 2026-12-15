@@ -5915,7 +5915,7 @@ mod replacement_tests {
             endpoints.push(endpoint);
         }
         let make_track = |reference| {
-            crate::track::Track::data(
+            crate::track::Track::data_publication(
                 crate::track::TrackMeta {
                     room: crate::entity::ProjectRoomKey::fixture(room_id),
                     id: crate::entity::fixture_publication_at(
@@ -5928,8 +5928,7 @@ mod replacement_tests {
                     connection_id: connection_id(1),
                     track_id: Some(crate::entity::TrackId::new("topic").unwrap()),
                 },
-                crate::track::Topic::for_test("topic"),
-                crate::track::DataLane::Ordered,
+                pulsebeam_proto::state::DataDelivery::Ordered,
             )
         };
         let mut subscriber_input = actor.core.registry.capture(connection_id(3));
@@ -6867,7 +6866,7 @@ mod replacement_tests {
                     connection_id: connection,
                     track_id: Some(crate::entity::TrackId::new("feed").unwrap()),
                 },
-                crate::track::DataLane::Ordered,
+                pulsebeam_proto::state::DataDelivery::Ordered,
             );
             assert!(
                 events
@@ -8698,7 +8697,7 @@ mod replacement_tests {
                 .unwrap();
         }
         let make_track = |room: RoomId, connection_id: ConnectionId| {
-            crate::track::Track::data(
+            crate::track::Track::data_publication(
                 crate::track::TrackMeta {
                     room: crate::entity::ProjectRoomKey::fixture(room),
                     id: crate::entity::fixture_publication(
@@ -8710,8 +8709,7 @@ mod replacement_tests {
                     connection_id,
                     track_id: Some(crate::entity::TrackId::new("chat").unwrap()),
                 },
-                crate::track::Topic::for_test("chat"),
-                crate::track::DataLane::Latest,
+                pulsebeam_proto::state::DataDelivery::Latest,
             )
         };
         let stale_track = make_track(room_id, stale);

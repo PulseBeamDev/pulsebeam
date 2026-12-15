@@ -16,7 +16,7 @@ mod data_set;
 mod observation;
 pub use observation::{MediaObservationControl, MediaObservationId, MediaObservationTarget};
 
-pub const DATA_RECEIVE_CAPACITY: usize = 256;
+pub(crate) const DATA_RECEIVE_CAPACITY: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TrackSpec {
@@ -735,7 +735,7 @@ pub enum ResourceResult {
 
 /// Portable resource policy. Browser objects and pending promises remain in the host.
 #[derive(Default)]
-pub struct TrackResources {
+pub(crate) struct TrackResources {
     next_owner: u64,
     publications: BTreeMap<TrackSpec, PublicationOwner>,
     data_publications: BTreeMap<String, OwnedDataPublication>,
@@ -1417,17 +1417,6 @@ impl TrackResources {
             entry.settle_configuration_without_input();
         }
         Ok(entry.input_state())
-    }
-
-    pub fn release_publication(&mut self, owner: TrackOwner, spec: &TrackSpec) -> Option<String> {
-        if !self
-            .publications
-            .get(spec)
-            .is_some_and(|entry| entry.owner == owner)
-        {
-            return None;
-        }
-        self.publications.remove(spec).map(|entry| entry.slot)
     }
 
     pub(crate) fn publication_spec(&self, owner: TrackOwner) -> Option<TrackSpec> {

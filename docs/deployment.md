@@ -154,6 +154,8 @@ Scrape `/metrics` on the internal listener. `regional_control_boot_slots`
 counts available and unavailable `direct` control lanes and `routed` boot slots.
 If routed slots stay unavailable and `regional_boot_discovery_clock_qualified`
 is zero, check the host clock and leap-second policy before investigating routes.
+Even a synchronized host can lose qualification if its kernel reports more
+than 100 ms of maximum error between clock updates.
 These gauges do not indicate that a media path is carrying traffic.
 
 `regional_media_protection_sources` reports aggregate receiver-side source counts

@@ -44,19 +44,9 @@ pub enum Vad {
     Off,
 }
 
-/// All capture options except `Unmapped` require that the output represents
-/// the bound capture identity. Clock differences are signed Q32.32 seconds.
-#[derive(Clone, Copy)]
-pub enum CaptureClock {
-    Unmapped,
-    SameSender,
-    SenderDelta(i64),
-}
-
 #[derive(Clone, Copy)]
 pub struct SourceMetadata {
     pub vad: Vad,
-    pub capture: CaptureClock,
     pub same_topology: bool,
 }
 
@@ -525,23 +515,12 @@ impl Projection {
 }
 
 struct ProjectedHints<'a> {
-    values: ArrayVec<(u8, Value<'a>), 7>,
-}
-
-enum Value<'a> {
-    Borrowed(&'a [u8]),
-    Capture([u8; 16]),
+    values: ArrayVec<(u8, &'a [u8]), 7>,
 }
 
 impl<'a> ProjectedHints<'a> {
     pub fn iter(&self) -> impl Iterator<Item = (u8, &[u8])> {
-        self.values.iter().map(|(id, value)| {
-            let bytes = match value {
-                Value::Borrowed(bytes) => *bytes,
-                Value::Capture(bytes) => bytes.as_slice(),
-            };
-            (*id, bytes)
-        })
+        self.values.iter().copied()
     }
 }
 
@@ -711,45 +690,22 @@ impl EndpointHints {
             let Some(hint) = self.hints.iter().find(|hint| hint.kind == ext.kind) else {
                 continue;
             };
-            let value = match ext.kind {
-                ExtensionKind::AbsoluteCaptureTime => capture(source.capture, ext.value),
-                ExtensionKind::AudioLevel if source.vad == Vad::Off && self.vad == Vad::On => None,
-                ExtensionKind::VideoLayersAllocation if !source.same_topology => None,
-                _ => Some(Value::Borrowed(ext.value)),
-            };
-            if let Some(value) = value {
-                let len = match &value {
-                    Value::Borrowed(bytes) => bytes.len(),
-                    Value::Capture(bytes) => bytes.len(),
-                };
-                if self.form == ExtensionForm::OneByte && !(1..=16).contains(&len) {
-                    return Err(pulsebeam_rtc::WriteError::InvalidRtp);
+            match ext.kind {
+                ExtensionKind::AudioLevel if source.vad == Vad::Off && self.vad == Vad::On => {
+                    continue;
                 }
-                values
-                    .try_push((hint.id, value))
-                    .map_err(|_| pulsebeam_rtc::WriteError::InvalidRtp)?;
+                ExtensionKind::VideoLayersAllocation if !source.same_topology => continue,
+                _ => {}
             }
+            if self.form == ExtensionForm::OneByte && !(1..=16).contains(&ext.value.len()) {
+                return Err(pulsebeam_rtc::WriteError::InvalidRtp);
+            }
+            values
+                .try_push((hint.id, ext.value))
+                .map_err(|_| pulsebeam_rtc::WriteError::InvalidRtp)?;
         }
         Ok(ProjectedHints { values })
     }
-}
-
-fn capture(clock: CaptureClock, input: &[u8]) -> Option<Value<'_>> {
-    let delta = match clock {
-        CaptureClock::Unmapped => return None,
-        CaptureClock::SameSender => return Some(Value::Borrowed(input)),
-        CaptureClock::SenderDelta(delta) => delta,
-    };
-    let words: &[u8; 16] = input.try_into().ok()?;
-    let (capture, offset) = words.split_at(8);
-    let shifted = i64::from_be_bytes(offset.try_into().ok()?)
-        .checked_add(delta)?
-        .to_be_bytes();
-    let mut output = [0; 16];
-    let (time, offset) = output.split_at_mut(8);
-    time.copy_from_slice(capture);
-    offset.copy_from_slice(&shifted);
-    Some(Value::Capture(output))
 }
 
 #[cfg(test)]

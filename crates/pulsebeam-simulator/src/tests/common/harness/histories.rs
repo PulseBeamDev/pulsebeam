@@ -16,7 +16,7 @@ struct Bound {
 
 struct HeldNativeMedia {
     participant_id: String,
-    admission: pulsebeam::entity::ConnectionId,
+    admission: pulsebeam_core::identity::ConnectionId,
     held_at_us: i64,
     baseline: NativeTrafficStatistics,
 }
@@ -383,7 +383,7 @@ impl Transition {
             .context("admitted publisher binding")?;
         let fresh_id = bound
             .expected
-            .publication_id(pulsebeam::entity::TrackKind::Video, "video")
+            .publication_id(pulsebeam_core::identity::TrackKind::Video, "video")
             .as_str();
         tokio::time::timeout(Duration::from_secs(5), async {
             // The independent crash witness must see this incarnation before
@@ -405,7 +405,7 @@ impl Transition {
         &mut self,
         handles: &PlanHandles,
         who: &'static str,
-        previous: Option<pulsebeam::entity::ConnectionId>,
+        previous: Option<pulsebeam_core::identity::ConnectionId>,
     ) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
@@ -468,7 +468,7 @@ impl Transition {
                         .find(|b| b.expected.id.as_str() == *id && b.retired.is_none())
                         .map(|b| {
                             b.expected
-                                .publication_id(pulsebeam::entity::TrackKind::Video, "video")
+                                .publication_id(pulsebeam_core::identity::TrackKind::Video, "video")
                                 .as_str()
                         })
                         .context("issued receive target has no live incarnation")
@@ -659,7 +659,7 @@ async fn execute_inner(
                         })
                         .context("held source admission binding")?;
                     witness.record(format!("held-media participant={id} admission={} publication={} native_generation={} held_at_us={} baseline_us={} ending_us={} old_senders={:?} ending_senders={:?}",
-                        held.admission, binding.expected.publication_id(pulsebeam::entity::TrackKind::Video, "video").as_str(),
+                        held.admission, binding.expected.publication_id(pulsebeam_core::identity::TrackKind::Video, "video").as_str(),
                         held.baseline.generation, held.held_at_us, held.baseline.timestamp_us, ending.timestamp_us,
                         held.baseline.outbound_video, ending.outbound_video));
                     witness.reach("previous-generation-in-flight");
@@ -1067,7 +1067,7 @@ async fn recover(state: &mut Transition, handles: &PlanHandles, final_check: boo
                     binding.id.as_str() == **id
                         && state.desired_tracks.contains(
                             &binding
-                                .publication_id(pulsebeam::entity::TrackKind::Video, "video")
+                                .publication_id(pulsebeam_core::identity::TrackKind::Video, "video")
                                 .as_str(),
                         )
                 })
@@ -1118,7 +1118,7 @@ async fn recover(state: &mut Transition, handles: &PlanHandles, final_check: boo
         })
         .map(|binding| {
             binding
-                .publication_id(pulsebeam::entity::TrackKind::Video, "video")
+                .publication_id(pulsebeam_core::identity::TrackKind::Video, "video")
                 .as_str()
         })
         .collect::<BTreeSet<_>>();

@@ -220,11 +220,9 @@ fn publication_claim_is_atomic_exclusive_and_reuses_released_coordinates() {
                 .iter()
                 .all(|value| value.kind == kind)
         );
-        assert_eq!(resources.release_publication(second, &camera), None);
-        assert_eq!(
-            resources.release_publication(first, &camera),
-            Some(format!("{prefix}0"))
-        );
+        resources.release(second);
+        assert_eq!(resources.publication_spec(first), Some(camera.clone()));
+        resources.release(first);
         assert_eq!(
             resources.update_publication(first, &camera, true),
             Err(TrackResourceError::Released)
@@ -415,7 +413,7 @@ fn new_lifetime_fences_stale_source_updates_and_cleanup_after_reacquisition() {
     resources
         .claim_default_publication(previous, spec.clone())
         .unwrap();
-    resources.release_publication(previous, &spec).unwrap();
+    resources.release(previous);
     let current = resources.new_owner().unwrap();
     resources
         .claim_default_publication(current, spec.clone())
@@ -424,7 +422,7 @@ fn new_lifetime_fences_stale_source_updates_and_cleanup_after_reacquisition() {
         resources.update_publication(previous, &spec, true),
         Err(TrackResourceError::Released)
     );
-    assert_eq!(resources.release_publication(previous, &spec), None);
+    resources.release(previous);
     assert_eq!(resources.publications().len(), 1);
     resources.update_publication(current, &spec, true).unwrap();
     let (obsolete, paused) = resources.attach_publication_input(current).unwrap();
@@ -564,7 +562,7 @@ fn new_lifetime_fences_stale_source_updates_and_cleanup_after_reacquisition() {
             .complete_publication_input(&canceled, Ok(()))
             .is_none()
     );
-    resources.release_publication(current, &spec).unwrap();
+    resources.release(current);
     let replacement = resources.new_owner().unwrap();
     resources
         .claim_default_publication(replacement, spec.clone())
@@ -648,9 +646,7 @@ fn source_availability_does_not_gate_declarations_and_audio_cleanup_is_owner_sco
         resources.attach_publication_input(first),
         Err(TrackResourceError::InputOperationSpaceExhausted)
     );
-    resources
-        .release_publication(first, &video("camera"))
-        .unwrap();
+    resources.release(first);
     assert_eq!(resources.publications().len(), 1);
     assert_eq!(resources.publications()[0].track_id, "screen");
 }

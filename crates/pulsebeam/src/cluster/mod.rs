@@ -31,7 +31,7 @@ use anyhow::{Context, Result};
 use chitchat::transport::Socket;
 #[cfg(not(feature = "sim"))]
 use chitchat::transport::UdpSocket;
-use pulsebeam_membership::{Config, Handle, Incarnation, Membership, Metadata};
+use pulsebeam_membership::{Config, Incarnation, Membership, Metadata};
 use pulsebeam_runtime::sync::CancellationToken;
 use pulsebeam_runtime::task::JoinHandle;
 
@@ -76,10 +76,11 @@ pub fn prepare_provisioned_fixture(
     Ok((identity.node_id, next))
 }
 
-pub struct Service {
+pub(crate) struct Service {
     shutdown: CancellationToken,
     task: Option<JoinHandle<Result<()>>>,
-    observations: Handle,
+    #[cfg(all(test, feature = "cluster-tests"))]
+    observations: pulsebeam_membership::Handle,
     #[cfg(not(all(test, feature = "cluster-tests")))]
     incarnation: Incarnation,
     pub(crate) boot: Option<admission::LocalBoot>,
@@ -217,11 +218,14 @@ impl Service {
         let (membership, observations) = Membership::start(config, socket).await?;
         let shutdown = CancellationToken::new();
         let cancellation = shutdown.clone();
+        #[cfg(not(all(test, feature = "cluster-tests")))]
+        drop(observations);
         let task = pulsebeam_runtime::task::spawn(membership.run(cancellation));
         tracing::info!(node_id = %incarnation.node_id, generation = incarnation.generation_id, gossip = %incarnation.gossip_advertise_addr, "cluster membership started (trusted network only)");
         Ok(Self {
             shutdown,
             task: Some(task),
+            #[cfg(all(test, feature = "cluster-tests"))]
             observations,
             #[cfg(not(all(test, feature = "cluster-tests")))]
             incarnation,
@@ -256,11 +260,7 @@ impl Service {
         result.and(service.finish().await)
     }
 
-    pub fn observations(&self) -> &Handle {
-        &self.observations
-    }
-
-    pub async fn wait(&mut self) -> Result<()> {
+    async fn wait(&mut self) -> Result<()> {
         let result = self
             .task
             .as_mut()
@@ -270,7 +270,7 @@ impl Service {
         result.context("membership supervisor task failed")?
     }
 
-    pub async fn finish(mut self) -> Result<()> {
+    pub(crate) async fn finish(mut self) -> Result<()> {
         self.shutdown.cancel();
         if let Some(task) = self.task.take() {
             task.await.context("membership supervisor task failed")??;
@@ -456,7 +456,7 @@ mod tests {
                 .unwrap();
             assert!(identity::Identity::allocate(dir.path()).is_err());
             assert_eq!(
-                service.observations().snapshot().highest_generations[&id],
+                service.observations.snapshot().highest_generations[&id],
                 generation
             );
             if failure.is_empty() {

@@ -15,12 +15,8 @@ fn packet<'a>(profile: Profile, extensions: &[Extension<'a>]) -> FabricPacket<&'
     .unwrap()
 }
 
-fn policy(vad: Vad, capture: CaptureClock, same_topology: bool) -> SourceMetadata {
-    SourceMetadata {
-        vad,
-        capture,
-        same_topology,
-    }
+fn policy(vad: Vad, same_topology: bool) -> SourceMetadata {
+    SourceMetadata { vad, same_topology }
 }
 
 #[test]
@@ -48,9 +44,7 @@ fn output_vad_default_and_asymmetric_omission() {
             }],
         )
         .unwrap();
-        let projection = endpoint
-            .project(policy(source, CaptureClock::Unmapped, true), &packet)
-            .unwrap();
+        let projection = endpoint.project(policy(source, true), &packet).unwrap();
         assert_eq!(
             projection.iter().next(),
             emitted.then_some((12, &[0x95][..]))
@@ -59,7 +53,7 @@ fn output_vad_default_and_asymmetric_omission() {
 }
 
 #[test]
-fn capture_clock_offset_is_signed_and_missing_is_not_zero() {
+fn negotiated_capture_time_preserves_signed_offset_and_absence() {
     let endpoint = EndpointHints::new(
         Profile::Opus,
         ExtensionForm::TwoByte,
@@ -71,7 +65,6 @@ fn capture_clock_offset_is_signed_and_missing_is_not_zero() {
     )
     .unwrap();
     let original = [1, 2, 3, 4, 5, 6, 7, 8, 0xff, 0xff, 0xff, 0xfe, 0, 0, 0, 0];
-    let shifted = [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 1, 0, 0, 0, 0];
     let long = packet(
         Profile::Opus,
         &[Extension {
@@ -86,23 +79,9 @@ fn capture_clock_offset_is_signed_and_missing_is_not_zero() {
             value: &[1, 2, 3, 4, 5, 6, 7, 8],
         }],
     );
-    for (packet, clock, expected) in [
-        (&long, CaptureClock::SameSender, Some(original.as_slice())),
-        (
-            &long,
-            CaptureClock::SenderDelta(3_i64 << 32),
-            Some(shifted.as_slice()),
-        ),
-        (&long, CaptureClock::SenderDelta(i64::MIN), None),
-        (&long, CaptureClock::Unmapped, None),
-        (&short, CaptureClock::SenderDelta(3_i64 << 32), None),
-        (&short, CaptureClock::SameSender, Some(&original[..8])),
-        (&short, CaptureClock::Unmapped, None),
-    ] {
-        let projection = endpoint
-            .project(policy(Vad::On, clock, true), packet)
-            .unwrap();
-        assert_eq!(projection.iter().next(), expected.map(|bytes| (42, bytes)));
+    for (packet, expected) in [(&long, original.as_slice()), (&short, &original[..8])] {
+        let projection = endpoint.project(policy(Vad::On, true), packet).unwrap();
+        assert_eq!(projection.iter().next(), Some((42, expected)));
     }
 }
 
@@ -176,7 +155,7 @@ fn whole_source_hints_respect_topology_form_and_presence() {
         (ExtensionForm::Mixed, false, Some(vec![(5, hdr.as_slice())])),
     ] {
         let endpoint = EndpointHints::new(Profile::H264, form, &mappings).unwrap();
-        let policy = policy(Vad::On, CaptureClock::Unmapped, same);
+        let policy = policy(Vad::On, same);
         match expected {
             Some(expected) => assert_eq!(
                 endpoint

@@ -14,7 +14,7 @@ use pulsebeam_steer::ownership::{Change, Update, owns};
 
 use crate::bitrate::Bitrate;
 use crate::ice_tcp::{Adoption, FlowRoute, TcpFlow, TcpFlowId, TcpInput};
-use crate::media::{ChannelId, KeyframeRequest, KeyframeRequestKind, Mid, Rid, Ssrc};
+use crate::media::{ChannelId, KeyframeRequest, Mid, Rid, Ssrc};
 use crate::participant::batcher::{Handoff, UdpWork};
 
 pub(crate) const MAX_PENDING_INGRESS: usize = 256;
@@ -892,11 +892,7 @@ impl RtcDriver {
 
     pub(crate) fn keyframe_request(&self, ssrc: u32) -> Option<KeyframeRequest> {
         let mid = Mid::new(self.rtc.rtp_sender_mid(ssrc)?).ok()?;
-        Some(KeyframeRequest {
-            mid,
-            rid: None,
-            kind: KeyframeRequestKind::Pli,
-        })
+        Some(KeyframeRequest { mid, rid: None })
     }
     pub(crate) fn has_pending_ingress(&mut self) -> bool {
         self.pending_ingress.front_mut().is_some()

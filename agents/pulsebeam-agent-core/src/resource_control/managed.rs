@@ -1,5 +1,5 @@
 use super::{Error, ResourceControl};
-use crate::{DataDelivery, LiteResource, LiteTarget};
+use crate::{DataDelivery, LiteResource, agent::LiteTarget};
 use pulsebeam_proto::{native_lite::Direction, state::LiteRtpInstance};
 use std::{
     collections::{BTreeMap, BTreeSet},

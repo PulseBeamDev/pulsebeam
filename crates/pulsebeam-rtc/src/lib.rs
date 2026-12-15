@@ -17,7 +17,13 @@ mod sctp;
 mod sent_history;
 mod session;
 pub use egress::{PreparedRtp, RepairMiss};
-pub use rtp_config::*;
+pub use rtp_config::{
+    CompiledRtpBinding, CompiledRtpConfiguration, CompiledRtpConfigurationPatch, MID_EXTENSION,
+    REPAIRED_RID_EXTENSION, RID_EXTENSION, RtcpParameters, RtpBinding, RtpBindingCompiler,
+    RtpCapabilities, RtpCodec, RtpCodecCapability, RtpCodecParameters, RtpConfiguration,
+    RtpConfigurationError, RtpConfigurationLimits, RtpConfigurationPatch, RtpEncoding,
+    RtpExtensionMapping, TWCC_EXTENSION,
+};
 mod time;
 mod transport;
 
@@ -38,7 +44,13 @@ pub use bootstrap::{
 };
 pub use connection::{AcceptedConnection, RtcConnection, RtpDataBatch, RtpDataChannel};
 pub use id::{DataChannelId, SenderId};
-pub use io::*;
+pub use io::{
+    AcceptError, AuthenticatedPath, CloseReason, ConnectionState, ConnectionStats,
+    ConnectionWarning, DataChannelEvent, EcnCodepoint, EncodingInfo, EncodingRetireReason,
+    EncodingStats, Event, NetworkInput, NetworkProtocol, Output, ReceiveError, ReceiverReport,
+    RejectedData, RejectedRtp, RtpPayloadInfo, SenderStats, StatsSnapshot, Transmit, TransmitKind,
+    TransmitTarget, WriteError,
+};
 pub use negotiation::ValidatedOffer;
 pub use packet::RtpPacket as ParsedRtpPacket;
 pub use pulsebeam_core::rtp_wire::{

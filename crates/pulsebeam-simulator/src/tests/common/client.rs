@@ -3550,7 +3550,7 @@ impl Drop for ReceiverObservation {
 
 #[derive(Clone, Debug, Default)]
 pub struct ClientObservation {
-    pub admission: Option<pulsebeam::entity::ConnectionId>,
+    pub admission: Option<pulsebeam_core::identity::ConnectionId>,
     pub snapshot: pulsebeam_agent_native::agent_core::Snapshot,
     pub catalog_complete: bool,
     pub owned_receivers: Vec<OwnedReceiverEvidence>,
@@ -3659,7 +3659,7 @@ struct VideoInterest {
 pub struct ClientContext {
     pub agent: Agent,
     admission: Arc<Mutex<AdmissionRecords>>,
-    current_admission: Option<(u64, pulsebeam::entity::ConnectionId)>,
+    current_admission: Option<(u64, pulsebeam_core::identity::ConnectionId)>,
     statistics: NativeTrafficUpdates,
     desired: DesiredState,
     video_capacity: usize,
@@ -5523,20 +5523,20 @@ impl BootstrapHold {
 #[derive(Default)]
 struct AdmissionRecords {
     create_requests: u64,
-    by_offer: BTreeMap<String, pulsebeam::entity::ConnectionId>,
+    by_offer: BTreeMap<String, pulsebeam_core::identity::ConnectionId>,
     passive_tcp: Option<PassiveTcpRoute>,
 }
 
 struct PassiveTcpRoute {
     listener: SocketAddr,
-    answer: Option<(pulsebeam::entity::ConnectionId, String)>,
+    answer: Option<(pulsebeam_core::identity::ConnectionId, String)>,
 }
 
 impl PassiveTcpRoute {
     fn record_answer(
         &mut self,
         body: &[u8],
-        connection: pulsebeam::entity::ConnectionId,
+        connection: pulsebeam_core::identity::ConnectionId,
     ) -> anyhow::Result<()> {
         let body: serde_json::Value = serde_json::from_slice(body)?;
         let answer = body["answer"]
@@ -5560,7 +5560,7 @@ impl PassiveTcpRoute {
     fn check_selected(
         &self,
         entries: &[&serde_json::Value],
-        connection: pulsebeam::entity::ConnectionId,
+        connection: pulsebeam_core::identity::ConnectionId,
     ) -> anyhow::Result<bool> {
         let (admission, fragment) = self
             .answer
@@ -5617,7 +5617,7 @@ impl AdmissionRecords {
     fn record(
         &mut self,
         offer: &str,
-        connection: pulsebeam::entity::ConnectionId,
+        connection: pulsebeam_core::identity::ConnectionId,
     ) -> anyhow::Result<()> {
         let fragments = offer
             .lines()
@@ -5655,7 +5655,10 @@ impl AdmissionRecords {
         Ok(())
     }
 
-    fn active(&self, report: &[u8]) -> anyhow::Result<Option<pulsebeam::entity::ConnectionId>> {
+    fn active(
+        &self,
+        report: &[u8],
+    ) -> anyhow::Result<Option<pulsebeam_core::identity::ConnectionId>> {
         let report: serde_json::Value = serde_json::from_slice(report)?;
         let entries = match &report {
             serde_json::Value::Array(entries) => entries.iter().collect::<Vec<_>>(),

@@ -1,4 +1,4 @@
-pub use pulsebeam_core::identity::{
+pub(crate) use pulsebeam_core::identity::{
     ConnectionId, IdValidationError, ParticipantId, ProjectId, PublicationId, PublicationKey,
     RoomId, TrackId, TrackKind,
 };
@@ -75,7 +75,7 @@ impl ProjectRoomKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConnectionScope {
+pub(crate) struct ConnectionScope {
     pub project: ProjectId,
     pub room: Option<RoomId>,
 }

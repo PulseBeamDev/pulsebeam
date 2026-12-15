@@ -1,5 +1,4 @@
 use super::*;
-use pulsebeam::entity::ParticipantId;
 use pulsebeam_agent_native::agent_core::{
     DataDelivery, Participant, Snapshot, TopicPublisher, TopicSubscriber,
     ffi::{
@@ -7,6 +6,7 @@ use pulsebeam_agent_native::agent_core::{
         PublicationExecution, SubscriptionSourceStatus, TrackSelector,
     },
 };
+use pulsebeam_core::identity::ParticipantId;
 
 type Mutation<T> = (&'static str, fn(&mut T));
 
@@ -15,7 +15,7 @@ fn fixture() -> (ApplicationStateOracle, ClientObservation) {
     let viewer = ParticipantId::new("viewer").unwrap();
     let source_connection = ConnectionId::new();
     let receiver_connection = ConnectionId::new();
-    let canonical = pulsebeam::entity::PublicationId::mint();
+    let canonical = pulsebeam_core::identity::PublicationId::mint();
     let model = ApplicationStateOracle {
         participants: [
             (publisher, "publisher", true, source_connection),
@@ -85,7 +85,7 @@ fn audio_fixture(capacity: u32) -> (ApplicationStateOracle, ClientObservation) {
             ..model.participants[0].clone()
         };
         source.media = vec![Publication {
-            id: pulsebeam::entity::PublicationId::mint().as_str(),
+            id: pulsebeam_core::identity::PublicationId::mint().as_str(),
             participant_id: source.id.as_str().to_owned(),
             kind: MediaKind::Audio,
             track_id: "audio".into(),

@@ -395,87 +395,6 @@ pub enum PublishResult {
     Closed,
 }
 
-/// Core-internal resource snapshot; foreign APIs expose concrete records and cursors.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ObserverSnapshot<T> {
-    pub revision: u64,
-    pub value: T,
-}
-
-impl<T: Clone + PartialEq> RevisionedState for ObserverSnapshot<T> {
-    fn set_revision(&mut self, revision: u64) {
-        self.revision = revision;
-    }
-}
-
-pub struct BoundedUpdates<T: Clone> {
-    cursor: Cursor<ObserverSnapshot<T>>,
-}
-
-impl<T: Clone> BoundedUpdates<T> {
-    pub fn next(
-        &self,
-    ) -> Result<impl Future<Output = Option<ObserverSnapshot<T>>>, ConcurrentNext> {
-        self.cursor.next()
-    }
-
-    pub fn close(&self) {
-        self.cursor.close();
-    }
-}
-
-/// Core-internal shared coordinator, not a generic foreign observable API.
-pub struct BoundedObserver<T> {
-    hub: Hub<ObserverSnapshot<T>>,
-}
-
-impl<T: Clone + PartialEq> BoundedObserver<T> {
-    pub fn new(value: T) -> Self {
-        Self {
-            hub: Hub::new(ObserverSnapshot { revision: 1, value }, 1),
-        }
-    }
-
-    pub fn state(&self) -> ObserverSnapshot<T> {
-        lock(&self.hub.inner).value.clone()
-    }
-
-    pub fn updates(&self) -> Result<BoundedUpdates<T>, ObserverLimit> {
-        Ok(BoundedUpdates {
-            cursor: self.hub.subscribe()?,
-        })
-    }
-
-    pub fn publish(&self, value: T) -> Result<PublishResult, RevisionExhausted> {
-        self.set(value, false, None)
-    }
-
-    pub fn publish_from(
-        &self,
-        source_revision: u64,
-        value: T,
-    ) -> Result<PublishResult, RevisionExhausted> {
-        self.set(value, false, Some(source_revision))
-    }
-
-    pub fn close(&self, value: T) -> Result<PublishResult, RevisionExhausted> {
-        self.set(value, true, None)
-    }
-
-    fn set(
-        &self,
-        value: T,
-        closing: bool,
-        source_revision: Option<u64>,
-    ) -> Result<PublishResult, RevisionExhausted> {
-        self.hub.set(
-            ObserverSnapshot { revision: 0, value },
-            closing,
-            source_revision,
-        )
-    }
-}
-
 macro_rules! resource_observer {
     ($observer:ident, $updates:ident, $notification:ident, $state:ty) => {
         pub struct $updates {
@@ -545,19 +464,6 @@ macro_rules! resource_observer {
                     hub: self.hub.clone(),
                     result,
                 })
-            }
-
-            pub fn publish_from(
-                &self,
-                source_revision: u64,
-                state: $state,
-            ) -> Result<PublishResult, RevisionExhausted> {
-                self.hub.set(state, false, Some(source_revision))
-            }
-
-            pub fn close(&self, mut state: $state) -> Result<PublishResult, RevisionExhausted> {
-                state.mark_closed();
-                self.hub.set(state, true, None)
             }
         }
     };
@@ -732,33 +638,19 @@ impl AgentStateObserver {
         })
     }
 
-    /// Equal state is a no-op and does not advance the revision or wake readers.
-    pub fn publish(&self, state: AgentState) -> Result<PublishResult, RevisionExhausted> {
-        self.set(state, false, None)
-    }
-
     /// Ignore a projection superseded before its caller released the actor lock.
     pub fn publish_from(
         &self,
         source_revision: u64,
         state: AgentState,
     ) -> Result<PublishResult, RevisionExhausted> {
-        self.set(state, false, Some(source_revision))
+        self.hub.set(state, false, Some(source_revision))
     }
 
     /// Publish one final `Closed` snapshot. Repeated closes are idempotent.
     pub fn close(&self, mut final_state: AgentState) -> Result<PublishResult, RevisionExhausted> {
         final_state.status = AgentStatus::Closed;
-        self.set(final_state, true, None)
-    }
-
-    fn set(
-        &self,
-        value: AgentState,
-        closing: bool,
-        source_revision: Option<u64>,
-    ) -> Result<PublishResult, RevisionExhausted> {
-        self.hub.set(value, closing, source_revision)
+        self.hub.set(final_state, true, None)
     }
 }
 
@@ -1038,11 +930,14 @@ mod tests {
         let counter = Arc::new(Counter(AtomicUsize::new(0)));
         assert_eq!(poll_next(&a, &counter), Poll::Ready(Some(state(7))));
         assert_eq!(poll_next(&b, &counter), Poll::Ready(Some(state(7))));
-        assert_eq!(observer.publish(state(7)), Ok(PublishResult::Unchanged));
+        assert_eq!(
+            observer.publish_from(1, state(7)),
+            Ok(PublishResult::Unchanged)
+        );
         let mut changed = state(7);
         changed.desired_room = Some(String::from("room"));
         assert_eq!(
-            observer.publish(changed.clone()),
+            observer.publish_from(2, changed.clone()),
             Ok(PublishResult::Published)
         );
         assert_eq!(observer.state(), changed_with_revision(changed, 8));
@@ -1080,7 +975,7 @@ mod tests {
         assert_eq!(cursor.next().err(), Some(ConcurrentNext));
         let mut changed = state(0);
         changed.status = AgentStatus::Joined;
-        observer.publish(changed.clone()).unwrap();
+        observer.publish_from(1, changed.clone()).unwrap();
         changed.observation_revision = 2;
         assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(Some(changed)));
     }
@@ -1102,7 +997,7 @@ mod tests {
         assert_eq!(next.as_mut().poll(&mut cx), Poll::Pending);
         let mut changed = state(0);
         changed.status = AgentStatus::Joined;
-        observer.publish(changed.clone()).unwrap();
+        observer.publish_from(1, changed.clone()).unwrap();
         changed.observation_revision = 2;
         assert_eq!(next.as_mut().poll(&mut cx), Poll::Ready(Some(changed)));
     }
@@ -1138,7 +1033,10 @@ mod tests {
                 2,
             )))
         );
-        assert_eq!(observer.publish(state(2)), Ok(PublishResult::Closed));
+        assert_eq!(
+            observer.publish_from(1, state(2)),
+            Ok(PublishResult::Closed)
+        );
         assert_eq!(observer.close(state(9)), Ok(PublishResult::Closed));
         assert_eq!(observer.state().observation_revision, 2);
         let mut end = Box::pin(cursor.next().unwrap());
@@ -1156,13 +1054,23 @@ mod tests {
         assert!(observer.updates().is_ok());
         let mut changed = state(0);
         changed.status = AgentStatus::Joined;
-        assert_eq!(observer.publish(changed), Ok(PublishResult::Published));
+        assert_eq!(
+            observer.publish_from(1, changed),
+            Ok(PublishResult::Published)
+        );
         assert_eq!(observer.state().observation_revision, 42);
     }
 
     #[test]
-    fn resource_observers_share_bounded_cursors_and_source_fencing() {
-        let observer = BoundedObserver::new(0_u8);
+    fn resource_observers_share_bounded_cursors_and_fence_after_close() {
+        use crate::ffi::{PipeState, PipeStatus};
+
+        let pipe = |status| PipeState {
+            observation_revision: 0,
+            status,
+        };
+        let observer = PipeStateObserver::new(pipe(PipeStatus::Pending));
+        let publish = |status, closing| observer.prepare(pipe(status), closing).unwrap().notify();
         let cursors = (0..MAX_OBSERVERS)
             .map(|_| observer.updates().unwrap())
             .collect::<Vec<_>>();
@@ -1179,31 +1087,28 @@ mod tests {
         let mut pending = Box::pin(cursors[0].next().unwrap());
         assert!(pending.as_mut().poll(&mut context).is_pending());
         assert!(cursors[0].next().is_err());
-        assert_eq!(observer.publish_from(4, 0), Ok(PublishResult::Unchanged));
-        assert_eq!(observer.publish_from(3, 1), Ok(PublishResult::Unchanged));
         assert_eq!(
-            observer.state(),
-            ObserverSnapshot {
-                revision: 1,
-                value: 0
-            }
+            publish(PipeStatus::Pending, false),
+            PublishResult::Unchanged
         );
-        assert_eq!(observer.publish_from(5, 1), Ok(PublishResult::Published));
+        assert_eq!(observer.state().observation_revision, 1);
+        assert_eq!(
+            publish(PipeStatus::Unavailable, false),
+            PublishResult::Published
+        );
         assert_eq!(
             pending.as_mut().poll(&mut context),
             Poll::Ready(Some(observer.state()))
         );
         drop(pending);
-        assert_eq!(observer.close(2), Ok(PublishResult::Published));
-        let final_state = observer.state();
         assert_eq!(
-            final_state,
-            ObserverSnapshot {
-                revision: 3,
-                value: 2
-            }
+            publish(PipeStatus::Unavailable, true),
+            PublishResult::Published
         );
-        assert_eq!(observer.publish_from(6, 3), Ok(PublishResult::Closed));
+        let final_state = observer.state();
+        assert_eq!(final_state.observation_revision, 3);
+        assert_eq!(final_state.status, PipeStatus::Closed);
+        assert_eq!(publish(PipeStatus::Pending, false), PublishResult::Closed);
         let mut final_read = Box::pin(cursors[1].next().unwrap());
         assert_eq!(
             final_read.as_mut().poll(&mut context),
@@ -1226,9 +1131,12 @@ mod tests {
         let observer = AgentStateObserver::new(state(u64::MAX));
         let mut changed = state(u64::MAX);
         changed.status = AgentStatus::Joined;
-        assert_eq!(observer.publish(changed.clone()), Err(RevisionExhausted));
+        assert_eq!(
+            observer.publish_from(1, changed.clone()),
+            Err(RevisionExhausted)
+        );
         assert_eq!(observer.state().observation_revision, u64::MAX);
         assert_eq!(observer.close(changed.clone()), Err(RevisionExhausted));
-        assert_eq!(observer.publish(changed), Err(RevisionExhausted));
+        assert_eq!(observer.publish_from(2, changed), Err(RevisionExhausted));
     }
 }

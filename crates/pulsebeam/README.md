@@ -36,7 +36,15 @@ writers stay on their original workers.
 Simulation runs the workers on the host's virtual clock without starting
 native worker threads. Cross-reactor migration requires Linux.
 
-## Native signaling ownership
+## Admission and signaling
+
+The issuer signs the participant's rights. The controller checks scope, limits
+and expiry before committing a connection. For Native and Lite creation,
+retry an uncertain POST with the original UUID, token and body. A pending
+request cannot start a second installation. A retained success replays the
+original response. A retry key cannot override expiry or replace a successor.
+Credential renewal uses PATCH with the current authorization ETag. WHIP and
+WHEP use SDP creation and the returned resource location instead.
 
 The controller owns each connection's native session, resource declarations,
 source resolution, authorization, and signaling projection. It compiles transport

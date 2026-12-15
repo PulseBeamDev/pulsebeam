@@ -3032,7 +3032,10 @@ async fn execute_plan(
                     .find(|peer| peer.id.as_str() == id)
                     .context("relabel publisher has no plan binding")?;
                 let publication = publisher
-                    .publication_id(pulsebeam::entity::TrackKind::Video, &publisher.video_label)
+                    .publication_id(
+                        pulsebeam_core::identity::TrackKind::Video,
+                        &publisher.video_label,
+                    )
                     .as_str();
                 for (name, receiver) in handles.iter() {
                     let receivers = receiver
@@ -4034,7 +4037,7 @@ async fn execute_plan(
                 let label = publisher_binding.video_label.as_str();
                 let source_inputs = publisher_handle.shared.h264_publishers.clone();
                 let publication_id = publisher_binding
-                    .publication_id(pulsebeam::entity::TrackKind::Video, label)
+                    .publication_id(pulsebeam_core::identity::TrackKind::Video, label)
                     .as_str();
                 let baseline = relabel_baselines.get(&(*publisher, *participant));
                 if let Some(baseline) = baseline {

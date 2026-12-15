@@ -37,7 +37,7 @@
 </defs>
 
 <text x="450" y="28" text-anchor="middle" class="muted tiny">YOUR BACKEND</text>
-<text x="450" y="51" text-anchor="middle" class="ink sub">auth · authorization · participant tokens</text>
+<text x="450" y="51" text-anchor="middle" class="ink sub">sign scoped participant tokens</text>
 
 <path d="M405 64 C340 78 270 90 215 112" class="line" marker-end="url(#grayArrow)"/>
 <path d="M495 64 C560 78 630 90 685 112" class="line" marker-end="url(#grayArrow)"/>
@@ -56,7 +56,7 @@
 
 <rect x="350" y="145" width="200" height="94" rx="12" class="server"/>
 <text x="450" y="180" text-anchor="middle" class="ink head">PulseBeam</text>
-<text x="450" y="205" text-anchor="middle" class="muted sub">discovery + routing</text>
+<text x="450" y="205" text-anchor="middle" class="muted sub">authorize · discover · route</text>
 
 <rect x="600" y="126" width="240" height="132" rx="12" class="card"/>
 <text x="720" y="158" text-anchor="middle" class="ink head">Participant B</text>

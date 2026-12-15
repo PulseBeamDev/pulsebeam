@@ -547,7 +547,7 @@ fn successor_receipt_updates_independently_of_grant_and_is_cleared_on_close() {
 fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_the_source() {
     use crate::entity::{ConnectionId, ParticipantId, RoomId, TrackKind};
     use crate::participant::policy::ResourceObservation;
-    use crate::track::{DataLane, TrackMeta};
+    use crate::track::TrackMeta;
     use pulsebeam_runtime::time::Instant;
     use std::{num::NonZeroU64, time::Duration};
 
@@ -683,7 +683,7 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
                         connection_id: connection,
                         track_id: Some(crate::entity::TrackId::new("not-yet-observed").unwrap()),
                     },
-                    DataLane::Ordered,
+                    wire::DataDelivery::Ordered,
                 );
                 if matches!(outcome, Outcome::SourceArrivesAfterIncompleteObservation) {
                     let mut incomplete = track.clone();
@@ -1415,15 +1415,15 @@ fn preparation_completion_cannot_replace_the_model_owned_target() {
 #[test]
 fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_claim() {
     use crate::entity::{ConnectionId, RoomId, TrackKind};
-    use crate::track::{DataLane, Track, TrackMeta};
+    use crate::track::{Track, TrackMeta};
     let mut session = datagrams(3);
     let connection = ConnectionId::new();
     let origin = crate::entity::fixture_participant_id();
     let room = RoomId::new("discovery").unwrap();
-    for (index, (lane, expected)) in [
-        (DataLane::Latest, wire::DataDelivery::Latest),
-        (DataLane::Lossy, wire::DataDelivery::Lossy),
-        (DataLane::Ordered, wire::DataDelivery::Ordered),
+    for (index, lane) in [
+        wire::DataDelivery::Latest,
+        wire::DataDelivery::Lossy,
+        wire::DataDelivery::Ordered,
     ]
     .into_iter()
     .enumerate()
@@ -1431,7 +1431,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
         let reference = index as u64 * 2 + 1;
         let label = format!("Literal_{lane:?}");
         let id = crate::entity::fixture_publication(connection, TrackKind::Data, &label);
-        let source = Track::native_data_publication(
+        let source = Track::opaque(
             TrackMeta {
                 room: crate::entity::ProjectRoomKey::fixture(room),
                 id,
@@ -1439,7 +1439,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
                 connection_id: connection,
                 track_id: Some(crate::entity::TrackId::new(&label).unwrap()),
             },
-            lane,
+            wire::DataTrack::topic(lane),
             std::num::NonZeroU64::new(reference),
         );
         let observed = track_descriptor(&source).unwrap();
@@ -1448,7 +1448,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
         assert_eq!(observed.track_id, label);
         assert_eq!(
             observed.kind,
-            Some(wire::track::Kind::Data(wire::DataTrack::topic(expected)))
+            Some(wire::track::Kind::Data(wire::DataTrack::topic(lane)))
         );
         let compatible = subscription(&observed.publication_id);
         let mut smaller = compatible.clone();
@@ -1479,7 +1479,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
         let Some(wire::publication_spec::Kind::Data(data)) = &mut declaration.kind else {
             panic!("data")
         };
-        data.opaque = Some(wire::OpaqueOptions::topic(expected));
+        data.opaque = Some(wire::OpaqueOptions::topic(lane));
         assert!(resolve(&mut session, reference, 1, spec.clone(), 100).is_none());
         let work = session.take_preparation().unwrap().unwrap();
         let fact = crate::participant::policy::PublicationExecution {
@@ -1904,7 +1904,7 @@ fn private_counter_exhaustion_never_wraps() {
 #[test]
 fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
     use crate::entity::{ConnectionId, ParticipantId, ProjectRoomKey, RoomId, TrackId, TrackKind};
-    use crate::track::{DataLane, TrackMeta};
+    use crate::track::TrackMeta;
     use pulsebeam_core::auth::grants::{Action, Grant, GrantSet, TrackKind as GrantKind};
     use wire::control_source_lookup_result::Outcome;
 
@@ -1930,7 +1930,7 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
         )
         .unwrap();
     let connection = ConnectionId::new();
-    let track = Track::native_data_publication(
+    let track = Track::opaque(
         TrackMeta {
             room: ProjectRoomKey::fixture(room),
             id: crate::entity::fixture_publication(connection, TrackKind::Data, "label"),
@@ -1938,7 +1938,7 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
             connection_id: connection,
             track_id: Some(TrackId::new("label").unwrap()),
         },
-        DataLane::Ordered,
+        wire::DataTrack::topic(wire::DataDelivery::Ordered),
         Some(core::num::NonZeroU64::MIN),
     );
     let request = |grant_revision, track_id: &str| wire::ControlSourceLookupRequest {

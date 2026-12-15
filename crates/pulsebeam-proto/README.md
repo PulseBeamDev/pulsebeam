@@ -78,16 +78,17 @@ coordinates. The source descriptor supplies its admitted codec envelope; HTTP
 capabilities supply server support.
 
 The server authorizes the exact source and validates its format, binding,
-identity conflicts and limits before admitting the configuration. It confirms the
-accepted resource and can forward without another installation acknowledgment.
-There is no server-authored receive plan or `Preparing` phase. Bindings remain
-immutable for their owned lifetime. A new source incarnation requires a fresh
-receiver and binding, not silent active-binding retargeting.
+identity conflicts and limits before admitting the configuration. For an
+enabled subscription, `Waiting` confirms the binding but says its exact route
+is unavailable. A newer `Waiting` can supersede `Live`. Keep the receiver and
+continue checking the same request. Only a current `Live` for that binding
+restores readiness. Ignore older versions. Recovery needs no second installation
+acknowledgment. A new source incarnation requires a fresh receiver and binding.
 
 Local readiness follows successful platform description completion and current
 generation/operation/owner correlation. It does not require packet arrival,
 frames, unmuting or exhaustive receiver readback. Application-visible readiness
-also requires authoritative server acceptance and the current receiver lifetime.
+also requires a live route for the current receiver lifetime.
 
 A successful source lookup does not prove receiver installation. Report local
 preparation or execution failure against the affected lifetime. A later source

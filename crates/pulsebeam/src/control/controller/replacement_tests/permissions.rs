@@ -423,7 +423,9 @@ pub(super) fn source(
     match kind {
         TrackKind::Audio => Track::audio(meta),
         TrackKind::Video => Track::video(meta, Vec::new()),
-        TrackKind::Data => Track::data_publication(meta, crate::track::DataLane::Ordered),
+        TrackKind::Data => {
+            Track::data_publication(meta, pulsebeam_proto::state::DataDelivery::Ordered)
+        }
     }
 }
 

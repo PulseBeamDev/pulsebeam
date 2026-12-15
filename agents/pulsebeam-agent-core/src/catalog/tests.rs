@@ -277,7 +277,7 @@ fn shared_page_is_immutable_and_observers_are_bounded() {
         current.page.as_deref().unwrap(),
         observer.state().page.as_deref().unwrap()
     ));
-    observer.close(current).unwrap();
+    observer.prepare(current, true).unwrap().notify();
     assert!(observer.state().page.is_none());
     drop(observers);
     catalogs.disconnect();

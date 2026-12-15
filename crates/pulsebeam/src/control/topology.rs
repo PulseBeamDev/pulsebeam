@@ -414,12 +414,15 @@ mod tests {
         };
         match kind {
             TrackKind::Data => {
-                let (lane, topic) = label
-                    .strip_prefix("rel:")
-                    .map_or((crate::track::DataLane::Latest, label), |topic| {
-                        (crate::track::DataLane::Ordered, topic)
-                    });
-                Track::data(meta, crate::track::Topic::for_test(topic), lane)
+                use pulsebeam_proto::state::DataDelivery;
+                Track::data_publication(
+                    meta,
+                    if label.starts_with("rel:") {
+                        DataDelivery::Ordered
+                    } else {
+                        DataDelivery::Latest
+                    },
+                )
             }
             TrackKind::Audio => Track::audio(meta),
             TrackKind::Video => Track::video(meta, Vec::new()),

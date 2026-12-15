@@ -13,8 +13,11 @@ or require secrets.
 
 Run on the architecture-appropriate Linux runner: x86_64 or aarch64. Aarch64
 release support does not expand the full development/browser host matrix.
-The application version comes from the server Cargo manifest; the distribution
-contract in `release/distribution.toml` owns target identities and the tag prefix.
+The server version comes from its Cargo manifest. The CLI version comes from
+`release/npm/package.json`. Both plans read target triples, npm platforms and
+native runners from `release/distribution.toml`. Each package has its own tag
+prefix. Check the CLI plan without publishing with
+`./bazel run //release/npm:plan -- --package cli`.
 Release tags identify the package and version: `pulsebeam-v<version>` for the
 server distribution. Bare version tags and alternative package-tag forms are
 intentionally unsupported. This package-scoped convention permits independent release schedules without
@@ -87,7 +90,11 @@ No independent container Cargo compilation graph remains.
 ## Non-publishing assembly acceptance
 
 Run the portable commands above on native Linux x86_64 and aarch64 for the
-same candidate. Also run these distinct checks on native x86_64:
+same candidate. Also run these distinct checks on native x86_64. The regional
+witness requires synchronized, unsmeared UTC, a current system leap-second
+list and a kernel TAI offset consistent with that list. Check the kernel's
+maximum time error, not just the last NTP offset: a value above 100 ms
+prevents routed boot discovery.
 
 ```sh
 ./bazel test --config=local --config=release //release:regional_media_contract //release:oci_artifact_contract

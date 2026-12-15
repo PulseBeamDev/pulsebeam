@@ -13,7 +13,7 @@ use std::{
 use anyhow::Context;
 use pulsebeam::{
     cluster::{Options, ProvisionedPeer, Topology, prepare_provisioned_fixture},
-    control::controller::SimStandbyControl,
+    node::SimStandbyControl,
 };
 use pulsebeam_agent_native::{NativeReceiverInfo, ffi::VideoFrames};
 use pulsebeam_core::{auth::ApiSigningKey, identity::NodeId};

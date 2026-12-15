@@ -26,7 +26,7 @@ compile_error!(
 mod bitrate;
 mod clock;
 pub mod cluster;
-pub mod control;
+mod control;
 pub mod entity;
 mod fabric;
 mod ice_tcp;
@@ -34,15 +34,14 @@ use pulsebeam_steer::{SocketBinding, SocketId};
 pub(crate) mod keys;
 pub mod link;
 pub(crate) mod log;
-pub mod media;
-pub mod message;
+mod media;
 pub mod node;
-pub mod participant;
-pub mod rtp;
+mod participant;
+mod rtp;
 #[cfg(feature = "sim")]
 pub mod sim_metrics;
 mod socket;
-pub mod track;
+mod track;
 
 #[cfg(all(test, feature = "transport-conformance"))]
 #[path = "../../pulsebeam-rtc/tests/support/mod.rs"]

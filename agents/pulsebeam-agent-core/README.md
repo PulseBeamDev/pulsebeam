@@ -103,10 +103,10 @@ endpoint receiver.
 
 Successful description completion establishes local configuration, correlated to
 its generation, operation and owner. Core then requests admission. The server
-validates source compatibility, authorization, identities and limits before
-accepting the binding and forwarding. There is no server-plan wait or initial
-installation-success report. Application-visible readiness requires accepted
-server state and the current local receiver lifetime.
+validates source compatibility, authorization, identities and limits. On
+`Waiting`, Core keeps the prepared receiver and its readers but suspends
+delivery. A current `Live` result restores the same binding without preparing
+it again. A lost route can return to `Waiting` without ending the publication.
 
 Configured and receiving are distinct: packets, frames and track unmuting are
 observations, not prerequisites for forwarding. Exhaustive parameter readback is

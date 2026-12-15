@@ -277,7 +277,7 @@ RTP and SCTP share bounded service without sharing acknowledgment or capacity
 accounting.
 
 `install_data_channel` accepts an exact explicitly identified negotiated config
-with finite prepaid channel/config/reset/notification storage. RTC owns waiting
+with prepaid storage for channel state, resets and notifications. RTC owns waiting
 through connection establishment and the previous SID's reset barrier. Its
 association- and lifetime-fenced token is not an application resource reference.
 Ordinary channel events wake the caller, which correlates actual state using

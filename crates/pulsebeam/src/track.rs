@@ -16,7 +16,6 @@ use crate::entity::{TrackId, TrackKind};
 use crate::media::Mid;
 use crate::media::{Rid, SimulcastLayer, Ssrc};
 use crate::rtp::monitor::{StreamFacts, StreamMonitor, StreamStats};
-pub use data_track::*;
 pub use pulsebeam_core::simulcast::LayerQuality;
 use pulsebeam_runtime::time::Instant;
 
@@ -200,14 +199,13 @@ pub(crate) fn vla_stream_framerate(
 pub enum UpstreamStats {
     Video(VideoStats),
     Audio(NullStats),
-    Data(NullStats),
 }
 
 impl UpstreamStats {
     fn update(&mut self, monitor: &TrackMonitor) {
         match self {
             Self::Video(stats) => stats.update(monitor),
-            Self::Audio(stats) | Self::Data(stats) => stats.update(monitor),
+            Self::Audio(stats) => stats.update(monitor),
         }
     }
 }
@@ -404,17 +402,6 @@ impl TrackMonitor {
             encoding.poll_stats(now, is_any_sibling_active);
         }
     }
-
-    /// Aggregate slow-decay demand across every active encoding — the whole
-    /// track's stable bitrate, for demand/reservation reasoning that wants the
-    /// ladder as one figure rather than per layer.
-    pub fn aggregate_stable_bitrate_bps(&self) -> f64 {
-        self.encodings
-            .iter()
-            .filter(|s| !s.monitor.stats().is_inactive())
-            .map(|s| s.monitor.stats().stable_bitrate_bps())
-            .sum()
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -446,7 +433,6 @@ pub struct DataTrack {
     pub(crate) fabric_source: Option<std::num::NonZeroU64>,
     pub(crate) facts: pulsebeam_proto::state::DataTrack,
     layers: Option<Box<(Vec<TrackLayer>, VideoStats)>>,
-    topic: Option<(crate::track::DataLane, crate::track::Topic)>,
 }
 
 mod wan_budget;
@@ -779,28 +765,16 @@ impl Track {
         })
     }
 
-    pub fn data(meta: TrackMeta, topic: Topic, lane: DataLane) -> Self {
-        Self::Data(DataTrack {
-            layers: None,
-            meta,
-            topic: Some((lane, topic)),
-            fabric_source: None,
-            facts: lane.topic_facts(),
-        })
-    }
-
     #[cfg(test)]
-    pub(crate) fn data_publication(meta: TrackMeta, lane: DataLane) -> Self {
-        Self::native_data_publication(meta, lane, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn native_data_publication(
+    pub(crate) fn data_publication(
         meta: TrackMeta,
-        lane: DataLane,
-        fabric_source: Option<std::num::NonZeroU64>,
+        delivery: pulsebeam_proto::state::DataDelivery,
     ) -> Self {
-        Self::opaque(meta, lane.topic_facts(), fabric_source)
+        Self::opaque(
+            meta,
+            pulsebeam_proto::state::DataTrack::topic(delivery),
+            None,
+        )
     }
 
     pub(crate) fn opaque(
@@ -821,7 +795,6 @@ impl Track {
         Self::Data(DataTrack {
             layers,
             meta,
-            topic: None,
             fabric_source,
             facts,
         })
@@ -842,6 +815,7 @@ impl Track {
         }
     }
 
+    #[cfg(test)]
     pub fn meta_mut(&mut self) -> &mut TrackMeta {
         match self {
             Self::Audio(track) => &mut track.meta,
@@ -856,16 +830,6 @@ impl Track {
 
     pub fn kind(&self) -> TrackKind {
         self.id().kind()
-    }
-
-    pub fn publication_label(&self) -> Option<String> {
-        match self {
-            Self::Data(track) => track.topic.as_ref().map_or_else(
-                || track.meta.track_id.map(|id| id.to_string()),
-                |(lane, topic)| Some(publication_label(*lane, topic)),
-            ),
-            Self::Audio(_) | Self::Video(_) => None,
-        }
     }
 
     pub(crate) fn described(&self) -> bool {
@@ -913,37 +877,9 @@ impl Track {
         self.layers().iter().min_by_key(|l| l.quality)
     }
 
-    /// Lowest layer that is currently healthy, falling back to the absolute
-    /// lowest when no layer is healthy yet. Prefer this over `lowest_quality`
-    /// when staging an initial layer so the slot can actually receive a keyframe
-    /// (an inactive layer never produces packets and the slot would stall).
-    pub fn lowest_healthy_quality(
-        &self,
-        is_healthy: impl Fn(&TrackLayer) -> bool,
-    ) -> Option<&TrackLayer> {
-        self.layers()
-            .iter()
-            .filter(|l| is_healthy(l))
-            .min_by_key(|l| l.quality)
-            .or_else(|| self.lowest_quality())
-    }
-
+    #[cfg(test)]
     pub fn by_quality(&self, quality: LayerQuality) -> Option<&TrackLayer> {
         self.layers().iter().find(|l| l.quality == quality)
-    }
-
-    pub fn higher_quality(&self, current: LayerQuality) -> Option<&TrackLayer> {
-        self.layers()
-            .iter()
-            .filter(|l| l.quality > current)
-            .min_by_key(|l| l.quality)
-    }
-
-    pub fn lower_quality(&self, current: LayerQuality) -> Option<&TrackLayer> {
-        self.layers()
-            .iter()
-            .filter(|l| l.quality < current)
-            .max_by_key(|l| l.quality)
     }
 }
 
@@ -973,14 +909,6 @@ impl PartialEq for TrackLayer {
 impl TrackLayer {
     pub fn stream_id(&self) -> StreamId {
         (self.meta.id, self.encoding)
-    }
-
-    pub fn is(&self, stream_id: &StreamId) -> bool {
-        self.meta.id == stream_id.0 && self.encoding == stream_id.1
-    }
-
-    pub fn request_keyframe(&self) {
-        // self.keyframe_requester.request();
     }
 }
 
@@ -1086,7 +1014,6 @@ fn new_layered_encodings(
             meta: meta.clone(),
             facts,
             layers: Some(Box::new((layers, stats.clone()))),
-            topic: None,
             fabric_source: None,
         })
     } else {
@@ -1151,82 +1078,6 @@ pub mod test_utils {
             origin: participant_id,
         };
         crate::track::new_audio(meta)
-    }
-}
-
-mod data_track {
-    use std::fmt::Display;
-
-    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-    pub struct Topic(String);
-
-    impl Topic {
-        #[cfg(test)]
-        pub fn for_test(topic: &str) -> Self {
-            Self(topic.to_string())
-        }
-    }
-
-    impl AsRef<str> for Topic {
-        #[inline]
-        fn as_ref(&self) -> &str {
-            &self.0
-        }
-    }
-
-    impl Display for Topic {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str(&self.0)
-        }
-    }
-
-    impl std::ops::Deref for Topic {
-        type Target = str;
-
-        #[inline]
-        fn deref(&self) -> &Self::Target {
-            &self.0
-        }
-    }
-
-    impl std::borrow::Borrow<str> for Topic {
-        #[inline]
-        fn borrow(&self) -> &str {
-            &self.0
-        }
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    pub enum DataLane {
-        Latest,
-        Lossy,
-        Ordered,
-    }
-
-    impl DataLane {
-        pub(crate) fn topic_facts(self) -> pulsebeam_proto::state::DataTrack {
-            use pulsebeam_proto::state::{DataDelivery, DataTrack};
-            DataTrack::topic(match self {
-                Self::Latest => DataDelivery::Latest,
-                Self::Lossy => DataDelivery::Lossy,
-                Self::Ordered => DataDelivery::Ordered,
-            })
-        }
-        pub fn as_str(self) -> &'static str {
-            match self {
-                DataLane::Latest => "latest",
-                DataLane::Lossy => "lossy",
-                DataLane::Ordered => "ordered",
-            }
-        }
-    }
-
-    /// The canonical label naming a data *publication*: a topic on a lane.
-    ///
-    /// Direction describes a channel, not its publication. Topic names cannot
-    /// contain a separator, so (mode, topic) has an unambiguous routing label.
-    pub fn publication_label(lane: DataLane, topic: &crate::track::Topic) -> String {
-        format!("v2/{}/{}", lane.as_str(), topic)
     }
 }
 

@@ -1,11 +1,12 @@
 use std::{collections::BTreeMap, net::SocketAddr, ops::Range};
 
-use pulsebeam::entity::{ProjectRoomKey, PublicationKey};
+use pulsebeam::entity::ProjectRoomKey;
 use pulsebeam_agent_native::{
     DecodedVideoObserver, EncodedVideoObservation, EncodedVideoObserver, NativeReceiverInfo,
     OutputFrame, ReceiveMode,
 };
 use pulsebeam_core::fabric::ExtensionKind;
+use pulsebeam_core::identity::PublicationKey;
 use pulsebeam_runtime::{
     net::shaper::observe_directed_udp,
     time::{sleep, timeout},

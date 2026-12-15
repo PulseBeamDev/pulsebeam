@@ -1,8 +1,6 @@
 use std::{fmt, ops::Deref, str::FromStr};
 
-pub use pulsebeam_rtc::{
-    DataChannelConfig as ChannelConfig, DataChannelId as ChannelId, MediaKind,
-};
+pub use pulsebeam_rtc::{DataChannelId as ChannelId, MediaKind};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Direction {
@@ -160,17 +158,10 @@ impl Pt {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum KeyframeRequestKind {
-    Pli,
-    Fir,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct KeyframeRequest {
     pub mid: Mid,
     pub rid: Option<Rid>,
-    pub kind: KeyframeRequestKind,
 }
 
 #[derive(Clone, Copy, Debug)]

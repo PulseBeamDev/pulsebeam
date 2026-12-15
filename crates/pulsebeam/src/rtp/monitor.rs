@@ -237,6 +237,7 @@ impl StreamStats {
         self.height
     }
 
+    #[cfg(test)]
     pub fn quality(&self) -> StreamQuality {
         self.quality
     }
@@ -300,22 +301,9 @@ impl StreamStats {
         self
     }
 
-    #[cfg(test)]
-    pub fn stable_bitrate(&mut self, bps: u64) -> &mut Self {
-        self.stable_bitrate_bps = u32::try_from(bps).unwrap_or(u32::MAX);
-        self
-    }
-
     pub fn set_height(&mut self, height: u32) -> &mut Self {
         self.height = height;
         self.observed_height = height;
-        self
-    }
-
-    #[cfg(test)]
-    pub fn set_quality(&mut self, q: StreamQuality) -> &mut Self {
-        self.quality = q;
-        self.healthy = q != StreamQuality::Bad && !self.inactive;
         self
     }
 
@@ -999,6 +987,7 @@ impl BitrateEstimate {
         self.tick_bps
     }
 
+    #[cfg(test)]
     pub fn is_warm(&self) -> bool {
         self.warm
     }

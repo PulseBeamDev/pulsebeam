@@ -7,13 +7,13 @@ use core::time::Duration;
 
 use crate::{Generation, TopicRegistrations, TopicSnapshot};
 
-pub const MAX_MID_BYTES: usize = 16;
+pub(crate) const MAX_MID_BYTES: usize = 16;
 
 const MAX_AUTHORIZATION_TOKEN_BYTES: usize = 8_192;
 
 /// Preflight credential input before a host retains or queues it.
 /// Agent commands revalidate when they apply the credential intent.
-pub fn validate_authorization_token(token: &str) -> Result<(), ValidationError> {
+pub(crate) fn validate_authorization_token(token: &str) -> Result<(), ValidationError> {
     if token.is_empty()
         || token.len() > MAX_AUTHORIZATION_TOKEN_BYTES
         || token.bytes().any(|byte| !(b'!'..=b'~').contains(&byte))

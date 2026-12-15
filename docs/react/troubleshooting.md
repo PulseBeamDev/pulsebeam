@@ -87,7 +87,9 @@ Check in order:
    Discover; discovery alone does not create receive ownership.
 4. **Owned?** Create the matching video or audio subscription with `useSubscribe`
    and pass it to playback through `source`. Inspect its `state()` for admission
-   and execution. Playback alone does not create reception. Confirm topology has capacity.
+   and execution. A source can appear in a roster before its route is available.
+   Keep the subscription while execution is unavailable and check for errors.
+   An installed receiver does not prove that a frame arrived.
 5. **Playing?** Handle `Video.onPlaybackError` and `Audio.onPlaybackError`.
    Also check sender silence and browser or OS output.
 

@@ -1,5 +1,5 @@
-pub mod api;
-pub mod controller;
+pub(crate) mod api;
+pub(crate) mod controller;
 pub(crate) mod core;
 mod egress;
 pub(crate) mod lifecycle;
@@ -12,7 +12,7 @@ mod registry;
 pub(crate) mod rtp;
 pub(crate) mod sdp;
 pub(crate) mod topology;
-pub mod ufrag;
+pub(crate) mod ufrag;
 
 pub(super) const MAX_NATIVE_SDP_BYTES: usize = 131_072;
 

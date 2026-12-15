@@ -4,7 +4,7 @@ use super::*;
 use crate::control::native::ExecutionCompletion;
 use crate::entity::{ConnectionId, ParticipantId, RoomId, TrackId, TrackKind};
 use crate::participant::policy::{PublicationExecution, ResourceObservation};
-use crate::track::{DataLane, TrackMeta};
+use crate::track::TrackMeta;
 use wire::{control_intent::Action, control_result::Outcome, resource_request::Attachment};
 
 const NOW: u64 = 100;
@@ -165,7 +165,7 @@ fn complete_publication(
     let origin = ParticipantId::new("owner").unwrap();
     let connection = ConnectionId::new();
     let id = crate::entity::fixture_publication(connection, TrackKind::Data, label);
-    let track = Track::native_data_publication(
+    let track = Track::opaque(
         TrackMeta {
             room: crate::entity::ProjectRoomKey::fixture(room),
             id,
@@ -173,7 +173,7 @@ fn complete_publication(
             connection_id: connection,
             track_id: Some(TrackId::new(label).unwrap()),
         },
-        DataLane::Ordered,
+        wire::DataTrack::topic(wire::DataDelivery::Ordered),
         NonZeroU64::new(work.reference),
     );
     model

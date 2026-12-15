@@ -41,12 +41,6 @@ const POLL_WORK_BUDGET: usize = 256;
 const PACKET_WORK: usize = POLL_WORK_BUDGET / (crate::fabric::INGRESS_BATCH / 2);
 const NATIVE_PREPARATION_BUDGET: usize = 32;
 
-pub struct TrackMapping {
-    pub mid: Mid,
-    pub publication_id: PublicationKey,
-    pub kind: MediaKind,
-}
-
 #[derive(thiserror::Error, Debug)]
 pub enum DisconnectReason {
     #[error("RTC connection closed: {0:?}")]
@@ -57,16 +51,10 @@ pub enum DisconnectReason {
     SignalingOutput,
     #[error("Native signaling channel closed")]
     SignalingClosed,
-    #[error("ICE connection disconnected")]
-    IceDisconnected,
     #[error("Unsupported media direction (must be SendOnly or RecvOnly)")]
     InvalidMediaDirection,
     #[error("Exceeded maximum upstream tracks: only 2 video and 2 audio allowed")]
     TooManyUpstreamTracks,
-    #[error("Room closed")]
-    RoomClosed,
-    #[error("System terminated")]
-    SystemTerminated,
 }
 
 pub struct EndpointRtc {
@@ -121,12 +109,6 @@ impl std::fmt::Debug for ConnectionConfig {
             .field("connection_id", &self.connection_id)
             .field("profile", &self.profile)
             .finish_non_exhaustive()
-    }
-}
-
-impl ConnectionConfig {
-    pub fn ufrag(&self) -> String {
-        self.resources.local_ufrag.clone()
     }
 }
 
@@ -874,7 +856,7 @@ impl Connection {
         emission: crate::fabric::Emission,
         requires_dd: bool,
     ) -> bool {
-        use crate::rtp::fabric_egress::{CaptureClock, EndpointHints, Mapping, OutputLeg, Vad};
+        use crate::rtp::fabric_egress::{EndpointHints, Mapping, OutputLeg, Vad};
         use crate::rtp::fabric_ingress::AUDIO_LEVEL_URI;
         use pulsebeam_core::fabric::ExtensionKind;
         let profile = emission.profile();
@@ -965,7 +947,6 @@ impl Connection {
             leg,
             SourceMetadata {
                 vad: Vad::On,
-                capture: CaptureClock::SameSender,
                 same_topology: false,
             },
         )

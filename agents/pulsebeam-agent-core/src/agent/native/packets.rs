@@ -197,7 +197,7 @@ impl PacketHandle {
 impl Port {
     fn deliver(&mut self, event: PacketEvent) {
         // This is the async reader's only storage. Never delay a different channel.
-        if self.events.len() == crate::DATA_RECEIVE_CAPACITY {
+        if self.events.len() == crate::track::DATA_RECEIVE_CAPACITY {
             self.events.pop_front();
         }
         self.events.push_back(event);

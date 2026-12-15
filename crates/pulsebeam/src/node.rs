@@ -23,7 +23,7 @@ use crate::cluster::ProvisionedPeer;
 use crate::control::api;
 use crate::control::controller::ControllerActor;
 #[cfg(feature = "sim")]
-pub use crate::control::controller::ownership::sim::SimOwnershipPeer;
+pub use crate::control::controller::{SimStandbyControl, ownership::sim::SimOwnershipPeer};
 use crate::socket::driver::SocketService;
 
 /// Defines how a service listener is acquired.
@@ -78,9 +78,7 @@ pub struct NodeBuilder {
     #[cfg(feature = "sim")]
     sim_regional_boot: Option<pulsebeam_runtime::sync::oneshot::Sender<SimRegionalBoot>>,
     #[cfg(feature = "sim")]
-    sim_standby_control: Option<
-        pulsebeam_runtime::sync::mpsc::Sender<crate::control::controller::SimStandbyControl>,
-    >,
+    sim_standby_control: Option<pulsebeam_runtime::sync::mpsc::Sender<SimStandbyControl>>,
     workers: usize,
 
     // Configuration
@@ -230,9 +228,7 @@ impl NodeBuilder {
     #[cfg(feature = "sim")]
     pub fn with_sim_standby_control(
         mut self,
-        control: pulsebeam_runtime::sync::mpsc::Sender<
-            crate::control::controller::SimStandbyControl,
-        >,
+        control: pulsebeam_runtime::sync::mpsc::Sender<SimStandbyControl>,
     ) -> Self {
         self.sim_standby_control = Some(control);
         self
@@ -909,7 +905,7 @@ impl NodeBuilder {
         #[cfg(feature = "sim")]
         if let Some(control) = self.sim_standby_control {
             let registry = self.key_registry.clone().context("simulated operator requires a key registry")?;
-            let _ = control.try_send(crate::control::controller::SimStandbyControl::new(
+            let _ = control.try_send(SimStandbyControl::new(
                 controller_command_tx.clone(), registry,
             ));
         }
@@ -1024,10 +1020,6 @@ impl NodeBuilder {
     }
 }
 
-pub struct NodeContext {
-    pub rng: pulsebeam_runtime::rand::Rng,
-}
-
 #[cfg(feature = "sim")]
 async fn run_sim_enrolled_sessions(
     remote: pulsebeam_core::identity::NodeId,
@@ -1128,7 +1120,7 @@ fn udp_advertisement(
     }
 }
 
-pub async fn ignore<T>(fut: impl Future<Output = T>) {
+async fn ignore<T>(fut: impl Future<Output = T>) {
     let _ = fut.await;
 }
 
@@ -1152,7 +1144,7 @@ mod internal {
     use serde::Deserialize;
 
     #[derive(Deserialize)]
-    pub struct ProfileParams {
+    struct ProfileParams {
         #[serde(default = "default_seconds")]
         seconds: u64,
         #[serde(default)]
@@ -1205,8 +1197,6 @@ mod internal {
   <li><a href="/metrics">Metrics</a></li>
   <li><a href="/debug/pprof/profile?seconds=30">CPU Profile (pprof)</a></li>
   <li><a href="/debug/pprof/profile?seconds=30&flamegraph=true">CPU Flamegraph</a></li>
-  <li><a href="/debug/pprof/allocs?seconds=30">Memory Profile (pprof)</a></li>
-  <li><a href="/debug/pprof/allocs?seconds=30&flamegraph=true">Memory Flamegraph</a></li>
 </ul>
 "#;
 
@@ -1216,7 +1206,6 @@ mod internal {
                 let prometheus = self.prometheus.clone();
                 Router::new()
                     .route("/debug/pprof/profile", get(pprof_profile))
-                    // .route("/debug/pprof/allocs", get(heap_profile))
                     .route("/healthz", get(healthcheck))
                     .route("/", get(async move || Html(INDEX_HTML)))
                     .route("/metrics", get(async move || prometheus.render()))
@@ -1254,64 +1243,6 @@ mod internal {
             Ok(())
         }
     }
-
-    // pub async fn heap_profile(
-    //     Query(params): Query<ProfileParams>,
-    // ) -> Result<Response, (StatusCode, String)> {
-    //     // Safe access to jemalloc control
-    //     let mut prof_ctl = match jemalloc_pprof::PROF_CTL.as_ref() {
-    //         Some(ctl) => ctl.lock().await,
-    //         None => {
-    //             return Err((
-    //                 StatusCode::NOT_IMPLEMENTED,
-    //                 "Jemalloc not enabled or configured".to_string(),
-    //             ));
-    //         }
-    //     };
-    //
-    //     require_profiling_activated(&prof_ctl)?;
-    //
-    //     let resp = if params.flamegraph {
-    //         let svg = prof_ctl
-    //             .dump_flamegraph()
-    //             .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    //
-    //         (
-    //             StatusCode::OK,
-    //             [
-    //                 (CONTENT_TYPE, "image/svg+xml"),
-    //                 (CONTENT_DISPOSITION, "attachment; filename=allocs.svg"),
-    //             ],
-    //             svg,
-    //         )
-    //             .into_response()
-    //     } else {
-    //         let pprof = prof_ctl
-    //             .dump_pprof()
-    //             .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    //
-    //         (
-    //             StatusCode::OK,
-    //             [
-    //                 (CONTENT_TYPE, "application/octet-stream"),
-    //                 (CONTENT_DISPOSITION, "attachment; filename=allocs.pprof"),
-    //             ],
-    //             pprof,
-    //         )
-    //             .into_response()
-    //     };
-    //     Ok(resp)
-    // }
-    //
-    // fn require_profiling_activated(
-    //     prof_ctl: &jemalloc_pprof::JemallocProfCtl,
-    // ) -> Result<(), (StatusCode, String)> {
-    //     if prof_ctl.activated() {
-    //         Ok(())
-    //     } else {
-    //         Err((StatusCode::FORBIDDEN, "heap profiling not activated".into()))
-    //     }
-    // }
 
     async fn pprof_profile(
         Query(params): Query<ProfileParams>,

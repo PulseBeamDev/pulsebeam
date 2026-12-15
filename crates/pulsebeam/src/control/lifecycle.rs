@@ -1157,7 +1157,7 @@ mod tests {
     use crate::SocketId;
     use crate::{
         entity::{RoomId, TrackKind},
-        track::{DataLane, Topic, TrackMeta},
+        track::TrackMeta,
     };
 
     fn room(seed: u8) -> ProjectRoomKey {
@@ -1201,12 +1201,15 @@ mod tests {
         };
         match kind {
             TrackKind::Data => {
-                let (lane, topic) = label
-                    .strip_prefix("rel:")
-                    .map_or((DataLane::Latest, label), |topic| {
-                        (DataLane::Ordered, topic)
-                    });
-                Track::data(meta, Topic::for_test(topic), lane)
+                use pulsebeam_proto::state::DataDelivery;
+                Track::data_publication(
+                    meta,
+                    if label.starts_with("rel:") {
+                        DataDelivery::Ordered
+                    } else {
+                        DataDelivery::Latest
+                    },
+                )
             }
             TrackKind::Audio => Track::audio(meta),
             TrackKind::Video => Track::video(meta, Vec::new()),
@@ -1967,7 +1970,7 @@ mod tests {
                 connection_id: publisher,
                 track_id: Some(TrackId::new("feed").unwrap()),
             },
-            DataLane::Latest,
+            pulsebeam_proto::state::DataDelivery::Latest,
         );
         let mut control = LinkControl::new().unwrap();
         let peer = control.reserve_network_id().unwrap();
@@ -2055,7 +2058,7 @@ mod tests {
                     connection_id: connection,
                     track_id: Some(crate::entity::TrackId::new("label").unwrap()),
                 },
-                DataLane::Latest,
+                pulsebeam_proto::state::DataDelivery::Latest,
             )
         };
         let first = publication(1);
@@ -2088,7 +2091,7 @@ mod tests {
                     connection_id: connection,
                     track_id: Some(crate::entity::TrackId::new("label").unwrap()),
                 },
-                DataLane::Latest,
+                pulsebeam_proto::state::DataDelivery::Latest,
             );
             lifecycle.publish(track, &registry).unwrap();
         }

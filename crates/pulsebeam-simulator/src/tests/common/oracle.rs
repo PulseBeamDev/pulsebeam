@@ -1,9 +1,9 @@
 use super::client::ClientObservation;
 use anyhow::{Result, ensure};
-use pulsebeam::entity::{ConnectionId, ParticipantId, PublicationKey, TrackKind};
 use pulsebeam_agent_native::agent_core::{
     ConnectionState, MediaKind, Publication, TopicRegistrations,
 };
+use pulsebeam_core::identity::{ConnectionId, ParticipantId, PublicationKey, TrackKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Admission and public catalog descriptors bind opaque identities. Kind,
@@ -47,7 +47,9 @@ impl ExpectedParticipant {
                 descriptors.next().is_none(),
                 "duplicate publisher descriptor for {kind:?}/{label}"
             );
-            descriptor.id.parse::<pulsebeam::entity::PublicationId>()?;
+            descriptor
+                .id
+                .parse::<pulsebeam_core::identity::PublicationId>()?;
             self.media.push(Publication {
                 id: descriptor.id.clone(),
                 participant_id: self.id.as_str().to_owned(),

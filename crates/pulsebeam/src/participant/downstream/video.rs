@@ -2692,7 +2692,6 @@ mod assignment_tests {
         let request = KeyframeRequest {
             mid: Mid::from("s0"),
             rid: slot.rid,
-            kind: crate::media::KeyframeRequestKind::Pli,
         };
 
         let now = Instant::now();
