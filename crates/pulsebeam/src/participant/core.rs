@@ -2297,7 +2297,6 @@ mod rtc_clock_tests {
                         room_id: Some(room_id),
                         participant_id: crate::entity::fixture_participant_id(),
                         connection_id,
-                        old_connection_id: None,
                         authorization: None,
                         selection: crate::control::sdp::Selection::Native,
                         profile,

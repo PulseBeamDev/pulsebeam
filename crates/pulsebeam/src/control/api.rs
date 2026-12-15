@@ -573,7 +573,6 @@ fn native_participant_state(
         room_id: authorization.room_id,
         participant_id: authorization.participant_id,
         connection_id: ConnectionId::new(),
-        old_connection_id: None,
         authorization: Some(lease),
         profile: SignalingProtocol::State,
         rtp_capabilities,
@@ -791,19 +790,18 @@ async fn create_sdp_profile(
         .controller
         .try_send(
             (
-                controller::CreateParticipant {
+                Box::new(controller::CreateParticipant {
                     state: ParticipantState {
                         room_id: room,
                         selection,
                         participant_id: authorization.participant_id,
                         connection_id,
-                        old_connection_id: None,
                         authorization: Some(lease),
                         profile,
                         rtp_capabilities: None,
                     },
                     offer,
-                },
+                }),
                 reply_tx,
             )
                 .into(),

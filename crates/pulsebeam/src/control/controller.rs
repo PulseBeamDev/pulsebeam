@@ -60,7 +60,6 @@ pub struct ParticipantState {
     pub room_id: Option<RoomId>,
     pub participant_id: ParticipantId,
     pub connection_id: ConnectionId,
-    pub old_connection_id: Option<ConnectionId>,
     pub authorization: Option<AuthorizationLease>,
     pub profile: SignalingProtocol,
     pub rtp_capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
@@ -256,10 +255,9 @@ pub enum ControllerCommand {
     PublisherHandoff(PublisherHandoffCommand),
     StandbyControl(StandbyControlCommand),
     CreateParticipant(
-        CreateParticipant,
+        Box<CreateParticipant>,
         oneshot::Sender<Result<CreateParticipantReply, ControllerError>>,
     ),
-    DeleteParticipant(DeleteParticipant),
     DeleteSdpResource(DeleteSdpResource),
     DeleteNative(
         NativeResourceRequest,
@@ -269,10 +267,6 @@ pub enum ControllerCommand {
         NativeResourceRequest,
         u64,
         oneshot::Sender<Result<u64, ControllerError>>,
-    ),
-    PatchParticipant(
-        PatchParticipant,
-        oneshot::Sender<Result<PatchParticipantReply, ControllerError>>,
     ),
 }
 
@@ -355,14 +349,6 @@ pub struct CreateParticipantReply {
     pub answer: String,
 }
 
-#[derive(Debug)]
-pub struct DeleteParticipant {
-    pub room_id: RoomId,
-    pub participant_id: ParticipantId,
-    pub connection_id: ConnectionId,
-    pub profile: SignalingProtocol,
-}
-
 pub struct DeleteSdpResource {
     pub principal: VerifiedPrincipal,
     pub connection_id: ConnectionId,
@@ -403,17 +389,6 @@ pub struct ReplaceAuthorization {
     pub authorization: VerifiedAuthorization,
     pub connection_id: ConnectionId,
     pub expected_revision: u64,
-}
-
-#[derive(Debug)]
-pub struct PatchParticipant {
-    pub state: ParticipantState,
-    pub offer: String,
-}
-
-#[derive(Debug)]
-pub struct PatchParticipantReply {
-    pub answer: String,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -686,7 +661,6 @@ type OwnedReplies = arrayvec::ArrayVec<OwnedWaiter, { ownership::MAX_WAITERS }>;
 
 enum MaterializationReply {
     Create(oneshot::Sender<Result<CreateParticipantReply, ControllerError>>),
-    Patch(oneshot::Sender<Result<PatchParticipantReply, ControllerError>>),
     Owned(Box<OwnedReplies>),
 }
 
@@ -1063,19 +1037,6 @@ impl ControllerActor {
                     }
                 }
             }
-            ControllerCommand::DeleteParticipant(message) => {
-                if self
-                    .core
-                    .registry
-                    .get_incarnation(message.participant_id, message.connection_id)
-                    .is_some_and(|meta| {
-                        meta.scope.room == Some(message.room_id) && meta.profile == message.profile
-                    })
-                {
-                    self.remove_incarnation(message.participant_id, message.connection_id);
-                }
-                None
-            }
             ControllerCommand::DeleteSdpResource(message) => {
                 let wall_now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1173,22 +1134,6 @@ impl ControllerActor {
                         });
                 let _ = reply.send(result);
                 None
-            }
-            ControllerCommand::PatchParticipant(message, reply) => {
-                if self.materializations.len() >= MAX_PENDING_MATERIALIZATIONS {
-                    let _ = reply.send(Err(ControllerError::ServiceUnavailable));
-                    return None;
-                }
-                match self.begin_patch_participant(message.state, message.offer) {
-                    Ok(pending) => Some(RequiredAction::Materialize {
-                        pending,
-                        reply: MaterializationReply::Patch(reply),
-                    }),
-                    Err(error) => {
-                        let _ = reply.send(Err(error));
-                        None
-                    }
-                }
             }
         }
     }
@@ -2112,14 +2057,6 @@ impl ControllerActor {
                         );
                     };
                     CreateParticipantReply { answer }
-                }));
-            }
-            MaterializationReply::Patch(reply) => {
-                let _ = reply.send(result.map(|success| {
-                    let MaterializationSuccess::Answer(answer) = success else {
-                        pulsebeam_runtime::fatal!("owned creation cannot return a patch answer");
-                    };
-                    PatchParticipantReply { answer }
                 }));
             }
             MaterializationReply::Owned(replies) => {
@@ -3638,30 +3575,6 @@ impl ControllerActor {
         })
     }
 
-    fn begin_patch_participant(
-        &mut self,
-        state: ParticipantState,
-        offer: String,
-    ) -> Result<PendingMaterialization, ControllerError> {
-        let current = self
-            .core
-            .registry
-            .get_endpoint(EndpointKey {
-                room: Self::admission_room(
-                    state
-                        .room_id
-                        .ok_or(ControllerError::AuthorizationRejected)?,
-                    state.authorization.as_ref(),
-                )?,
-                participant: state.participant_id,
-            })
-            .map(|meta| meta.connection_id);
-        if current != state.old_connection_id {
-            return Err(ControllerError::Superseded);
-        }
-        self.begin_create_participant(state, Negotiator::parse_offer(offer)?)
-    }
-
     fn remove_incarnation(&mut self, participant: ParticipantId, connection_id: ConnectionId) {
         let Some(meta) = self
             .core
@@ -4829,10 +4742,22 @@ mod replacement_tests {
     fn pending_materialization_does_not_block_other_completion_or_teardown() {
         let (mut actor, _receivers) = actor_with_receivers(2);
         let room_id = RoomId::new("materializations").unwrap();
-        let participants = [
-            crate::entity::fixture_participant_id(),
-            crate::entity::fixture_participant_id(),
-        ];
+        let wall = SystemTime::now();
+        let unix = wall.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let keys = development_keys(*pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID);
+        let principals = ["pending", "installed"].map(|name| {
+            let credential = pulsebeam_server::sign_participant_token(
+                &pulsebeam_server::insecure_dev_api_key().unwrap(),
+                &full_grants(room_id.as_str()),
+                name,
+                unix + 300,
+            )
+            .unwrap();
+            authenticate_participant_token(&keys, &credential.token, unix).unwrap()
+        });
+        let participants = principals
+            .each_ref()
+            .map(|principal| *principal.participant_id());
         let mut acknowledgements = VecDeque::new();
         let mut replies = Vec::new();
         for (index, participant) in participants.into_iter().enumerate() {
@@ -4849,9 +4774,17 @@ mod replacement_tests {
                     command: None,
                     ack: None,
                     participant,
-
-                    claim: ownership::ClaimRank::root(connection_id(1)),
-                    authorization: None,
+                    claim: ownership::ClaimRank::root(connection_id(
+                        u8::try_from(index + 1).unwrap(),
+                    )),
+                    authorization: Some(
+                        AuthorizationLease::from_verified(
+                            principals[index].clone().authorize_room(room_id).unwrap(),
+                            wall,
+                            Instant::now(),
+                        )
+                        .unwrap(),
+                    ),
                     profile: SignalingProtocol::Whip,
                     transport,
                     scope: ProjectRoomKey::fixture(room_id).into(),
@@ -4907,25 +4840,27 @@ mod replacement_tests {
                 .get_participant(&participants[1])
                 .is_some()
         );
-        command_tx
-            .try_send(
-                DeleteParticipant {
-                    room_id,
-                    participant_id: participants[1],
-                    connection_id: connection_id(1),
-                    profile: SignalingProtocol::Whip,
-                }
-                .into(),
-            )
-            .unwrap();
-        actor.tick(&mut commands, &mut events, false);
-        assert!(
-            actor
-                .core
-                .registry
-                .get_participant(&participants[1])
-                .is_none()
-        );
+        for profile in [SignalingProtocol::Whep, SignalingProtocol::Whip] {
+            command_tx
+                .try_send(
+                    DeleteSdpResource {
+                        principal: principals[1].clone(),
+                        connection_id: installed.connection,
+                        profile,
+                    }
+                    .into(),
+                )
+                .unwrap();
+            actor.tick(&mut commands, &mut events, false);
+            assert_eq!(
+                actor
+                    .core
+                    .registry
+                    .get_participant(&participants[1])
+                    .is_some(),
+                profile == SignalingProtocol::Whep,
+            );
+        }
         drop(acknowledgements);
         actor.tick(&mut commands, &mut events, false);
         assert!(matches!(
@@ -5025,6 +4960,17 @@ mod replacement_tests {
 
     fn connection_id(sequence: u8) -> ConnectionId {
         ConnectionId::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, sequence])
+    }
+
+    fn development_keys(project: crate::entity::ProjectId) -> KeyRegistry {
+        KeyRegistry::new(
+            project,
+            vec![pulsebeam_core::auth::KeyRegistryEntry {
+                key_id: *pulsebeam_core::auth::DEVELOPMENT_API_KEY_ID,
+                public_key: *pulsebeam_core::auth::DEVELOPMENT_API_PUBLIC_KEY,
+            }],
+        )
+        .unwrap()
     }
 
     fn full_grants(room_pattern: &str) -> pulsebeam_core::auth::grants::GrantSet {
@@ -5265,14 +5211,7 @@ mod replacement_tests {
         )
         .unwrap()
         .token;
-        let registry = KeyRegistry::new(
-            *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID,
-            vec![pulsebeam_core::auth::KeyRegistryEntry {
-                key_id: *pulsebeam_core::auth::DEVELOPMENT_API_KEY_ID,
-                public_key: *pulsebeam_core::auth::DEVELOPMENT_API_PUBLIC_KEY,
-            }],
-        )
-        .unwrap();
+        let registry = development_keys(*pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID);
         let authenticated =
             pulsebeam_core::auth::authenticate_participant_token(&registry, &credential, 1_000)
                 .unwrap();
@@ -5427,7 +5366,6 @@ mod replacement_tests {
                 participant_id: next_participant,
 
                 connection_id,
-                old_connection_id: None,
                 authorization: Some(next_lease.clone()),
                 selection: super::super::sdp::Selection::Whip(Default::default()),
                 profile: SignalingProtocol::Whip,
@@ -6710,14 +6648,7 @@ mod replacement_tests {
 
         let key = pulsebeam_server::insecure_dev_api_key().unwrap();
         let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
-        let registry = KeyRegistry::new(
-            project,
-            vec![pulsebeam_core::auth::KeyRegistryEntry {
-                key_id: *pulsebeam_core::auth::DEVELOPMENT_API_KEY_ID,
-                public_key: *pulsebeam_core::auth::DEVELOPMENT_API_PUBLIC_KEY,
-            }],
-        )
-        .unwrap();
+        let registry = development_keys(project);
         let now = SystemTime::now();
         let unix_now = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
         let issue = |participant, expiry| {
@@ -7160,7 +7091,6 @@ mod replacement_tests {
                 room_id: Some(room),
                 participant_id: participant,
                 connection_id: candidate,
-                old_connection_id: None,
                 authorization: Some(lease.clone()),
                 selection: super::super::sdp::Selection::Native,
                 profile: SignalingProtocol::State,
@@ -7571,7 +7501,6 @@ mod replacement_tests {
                         participant_id: participant,
 
                         connection_id: connection_id(101),
-                        old_connection_id: None,
                         authorization: Some(current_lease.clone()),
                         selection: super::super::sdp::Selection::Native,
                         profile: SignalingProtocol::State,
@@ -7606,7 +7535,6 @@ mod replacement_tests {
                     participant_id,
 
                     connection_id: connection_id(101),
-                    old_connection_id: None,
                     authorization: Some(unrepresentable.clone()),
                     selection: super::super::sdp::Selection::Native,
                     profile: SignalingProtocol::State,
@@ -7724,15 +7652,7 @@ mod replacement_tests {
             Err(CommitCandidateError::Superseded)
         );
 
-        actor.process_command(
-            DeleteParticipant {
-                room_id,
-                participant_id,
-                connection_id: old,
-                profile: SignalingProtocol::State,
-            }
-            .into(),
-        );
+        actor.remove_incarnation(participant_id, old);
         for _ in 0..3 {
             actor.handle_endpoint_event((
                 old,
@@ -7751,32 +7671,7 @@ mod replacement_tests {
             current
         );
 
-        actor.process_command(
-            DeleteParticipant {
-                room_id,
-                participant_id,
-                connection_id: current,
-                profile: SignalingProtocol::Whip,
-            }
-            .into(),
-        );
-        assert!(
-            actor
-                .core
-                .registry
-                .get_participant(&participant_id)
-                .is_some()
-        );
-
-        actor.process_command(
-            DeleteParticipant {
-                room_id,
-                participant_id,
-                connection_id: current,
-                profile: SignalingProtocol::State,
-            }
-            .into(),
-        );
+        actor.remove_incarnation(participant_id, current);
         assert!(
             actor
                 .core
@@ -7990,14 +7885,7 @@ mod replacement_tests {
                 deadline: None,
             },
         );
-        let keys = KeyRegistry::new(
-            room.project,
-            vec![pulsebeam_core::auth::KeyRegistryEntry {
-                key_id: *pulsebeam_core::auth::DEVELOPMENT_API_KEY_ID,
-                public_key: *pulsebeam_core::auth::DEVELOPMENT_API_PUBLIC_KEY,
-            }],
-        )
-        .unwrap();
+        let keys = development_keys(room.project);
         let key = pulsebeam_server::insecure_dev_api_key().unwrap();
         let token_for = |subject: &str, room_pattern: &str| {
             pulsebeam_server::sign_participant_token(
@@ -8450,7 +8338,6 @@ mod replacement_tests {
                 room_id: Some(room.room),
                 participant_id: participant,
                 connection_id: proposed,
-                old_connection_id: None,
                 authorization: Some(authorization_lease(
                     expiry,
                     wall_now,

@@ -93,7 +93,6 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
                     room_id: Some(room),
                     participant_id: participant,
                     connection_id: connection_id(2),
-                    old_connection_id: None,
                     authorization: Some(lease.clone()),
                     selection: crate::control::sdp::Selection::Native,
                     profile: SignalingProtocol::State,
@@ -173,7 +172,6 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
         room_id: Some(room),
         participant_id: participant,
         connection_id: connection_id(1),
-        old_connection_id: None,
         authorization: Some(lease),
         profile: SignalingProtocol::Whip,
         rtp_capabilities: None,
@@ -368,7 +366,6 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
             room_id: None,
             participant_id: listener,
             connection_id: listener_connection,
-            old_connection_id: None,
             authorization: Some(
                 AuthorizationLease::from_verified(authorization, wall, now).unwrap(),
             ),
