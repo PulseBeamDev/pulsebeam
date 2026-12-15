@@ -1,7 +1,7 @@
 use std::{fmt, num::NonZeroU64, task::Poll};
 
 use pulsebeam_core::fabric::PacketService;
-use pulsebeam_link::{BindError, BindingCutoff, BindingId, wan::Codec};
+use pulsebeam_link::{BindError, BindingCutoff, BindingId};
 use pulsebeam_runtime::sync::oneshot;
 
 use super::*;
@@ -119,7 +119,7 @@ impl Drop for Departures {
 
 struct Active {
     class: Class,
-    route: Staged<Window>,
+    route: Staged,
     protection: Option<Envelope>,
     deadline: Option<wan::LiveDeadline>,
     cutoff: BindingCutoff,
@@ -211,7 +211,7 @@ impl Media {
         now: Instant,
         binding: BindingId,
         deadline: Instant,
-        request: wan::Repair<Window>,
+        request: wan::Repair,
         packet: &OwnedPacket,
     ) -> Self {
         let position = request.position();
@@ -232,11 +232,11 @@ impl Media {
 
 enum MediaMode {
     Live,
-    Rtx(Box<wan::Repair<Window>>),
+    Rtx(Box<wan::Repair>),
 }
 
 pub(crate) struct PeerRepair {
-    request: wan::Repair<Window>,
+    request: wan::Repair,
     pub(crate) downstream: BindingCutoff,
     pub(crate) expires: Instant,
     lane: pulsebeam_queue::Sender<Media>,
@@ -1070,12 +1070,7 @@ impl Egress {
         }
     }
 
-    pub(super) fn fence_stale(
-        &mut self,
-        driver: &mut wan::Driver<FabricWanCodec, Window>,
-        now: Instant,
-        changed: bool,
-    ) {
+    pub(super) fn fence_stale(&mut self, driver: &mut wan::Driver, now: Instant, changed: bool) {
         self.routes.retain(|_, active| {
             if changed || now.into_std() >= active.expires() || !active.is_live() {
                 active.cutoff.fence();
@@ -1106,7 +1101,7 @@ impl Egress {
 }
 
 impl WanHost {
-    pub(super) fn dispatch_feedback(&mut self, now: Instant, requests: Vec<wan::Feedback<Window>>) {
+    pub(super) fn dispatch_feedback(&mut self, now: Instant, requests: Vec<wan::Feedback>) {
         let Some(repair_limit) = now.checked_add(crate::fabric::MAX_REPAIR_LIFETIME) else {
             return;
         };
@@ -1264,7 +1259,7 @@ impl WanHost {
         } else {
             None
         };
-        let route = match self.driver.stage_with_deadline(
+        let route = match self.driver.stage(
             now.into_std(),
             self.binding(),
             spec,
@@ -1278,25 +1273,24 @@ impl WanHost {
                 return;
             }
         };
-        let repair = acknowledged
-            .rtx
-            .map(|alias| (alias, window.payload_types()));
-        let rtx =
-            match self
-                .driver
-                .activate(now.into_std(), route, acknowledged.window, spec, repair)
-            {
-                Ok(stream) => stream.map(|stream| ActiveRtx {
-                    stream,
-                    sequence: 0,
-                }),
-                Err(error) => {
-                    self.driver.retire(route);
-                    cutoff.fence();
-                    let _ = report.send(Err(error.into()));
-                    return;
-                }
-            };
+        let rtx = match self.driver.activate(
+            now.into_std(),
+            route,
+            acknowledged.window,
+            spec,
+            acknowledged.rtx,
+        ) {
+            Ok(stream) => stream.map(|stream| ActiveRtx {
+                stream,
+                sequence: 0,
+            }),
+            Err(error) => {
+                self.driver.retire(route);
+                cutoff.fence();
+                let _ = report.send(Err(error.into()));
+                return;
+            }
+        };
         self.egress.routes.insert(
             window.ssrc(),
             Active {
@@ -1393,7 +1387,7 @@ impl WanHost {
                 let prepared = match media.mode {
                     MediaMode::Live => self.prepare(now, ticket, media.position, &media.packet),
                     MediaMode::Rtx(request) => {
-                        if request.primary() != ticket {
+                        if request.primary() != ticket || request.position() != media.position {
                             continue;
                         }
                         let Some(rtx) = self
@@ -1410,20 +1404,13 @@ impl WanHost {
                         }
                         rtx.sequence = sequence.saturating_add(1);
                         self.driver
-                            .prepare_repair_with(
+                            .prepare_repair(
                                 now.into_std(),
                                 rtx.stream,
                                 *request,
                                 sequence,
                                 media.scope.deadline.into_std(),
-                                |codec, primary, bytes| {
-                                    codec.encode(
-                                        primary.descriptor(),
-                                        media.position,
-                                        &media.packet,
-                                        bytes,
-                                    )
-                                },
+                                &media.packet,
                             )
                             .map_err(Error::from)
                     }
@@ -1477,7 +1464,7 @@ impl WanHost {
             } else {
                 0
             };
-            let (prepared, wait) = match self.submit_with_reserve(now, prepared, reserve) {
+            let (prepared, wait) = match self.submit(now, prepared, reserve) {
                 Submission::Retry(prepared) => (prepared, Wait::Writable),
                 Submission::Deferred { prepared, deadline } => {
                     if class == Class::LowDelay {

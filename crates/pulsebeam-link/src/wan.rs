@@ -3,9 +3,10 @@
 
 use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroU32, time::Instant};
 
+use pulsebeam_core::fabric::{OwnedPacket, WireError, wan::Window};
 use pulsebeam_transport::{
     PacketKind, classify,
-    dtls_srtp::wan::session::{Session, WindowTicket},
+    dtls_srtp::wan::session::{Config, Session, WindowTicket},
 };
 
 pub use pulsebeam_transport::dtls_srtp::wan::{
@@ -13,33 +14,23 @@ pub use pulsebeam_transport::dtls_srtp::wan::{
     handoff::{Dropped, Prepared, SocketOutcome, Submission},
     path::{Binding, Lease},
     session::{
-        Config, Ecn, Fingerprint, LiveDeadline, LocalIdentity, Purpose, Role, SendBudget,
-        WindowSpec,
+        Ecn, Fingerprint, LiveDeadline, LocalIdentity, Purpose, Role, SendBudget, WindowSpec,
     },
 };
 
-use crate::{CodecError, Fence, LinkTime, Ordering, PeerControl, Shared, control};
+use crate::{Fence, LinkTime, Ordering, PeerControl, Shared, control};
 
 type Send<'a> = dyn FnMut(SocketAddr, &[u8]) -> SocketOutcome + 'a;
 
-pub trait Codec<P> {
-    type Window: Copy + Eq;
-
-    fn route(&self, window: Self::Window) -> (NonZeroU32, u64);
-    fn encode(
-        &self,
-        window: Self::Window,
-        position: u64,
-        packet: &P,
-        dst: &mut [u8],
-    ) -> Result<usize, CodecError>;
-    fn decode(&self, window: Self::Window, plaintext: &[u8]) -> Result<(u64, P), CodecError>;
-}
+const _: () = assert!(
+    pulsebeam_core::fabric::MAX_GCM_RTP_BYTES + pulsebeam_core::fabric::SRTP_GCM_TAG_BYTES
+        == MAX_DATAGRAM_BYTES
+);
 
 #[derive(Debug)]
 pub enum Error {
     Transport(pulsebeam_transport::dtls_srtp::wan::session::Error),
-    Codec(CodecError),
+    Wire(WireError),
     Scope,
 }
 
@@ -49,22 +40,22 @@ impl From<pulsebeam_transport::dtls_srtp::wan::session::Error> for Error {
     }
 }
 
-impl From<CodecError> for Error {
-    fn from(error: CodecError) -> Self {
-        Self::Codec(error)
+impl From<WireError> for Error {
+    fn from(error: WireError) -> Self {
+        Self::Wire(error)
     }
 }
 
 /// Exact locally staged facts. The controller must compare the authenticated
 /// peer ACK and child receipt before asking Link to activate this ticket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Staged<W> {
+pub struct Staged {
     route: WindowTicket,
-    descriptor: W,
+    descriptor: Window,
 }
 
-impl<W: Copy> Staged<W> {
-    pub fn descriptor(self) -> W {
+impl Staged {
+    pub fn descriptor(self) -> Window {
         self.descriptor
     }
 
@@ -73,34 +64,34 @@ impl<W: Copy> Staged<W> {
     }
 }
 
-pub struct Received<P, W> {
-    pub route: Staged<W>,
+pub struct Received {
+    pub route: Staged,
     pub expires: Instant,
     pub position: u64,
     pub repaired: bool,
-    pub packet: P,
+    pub packet: OwnedPacket,
 }
 
-pub enum Ingress<P, W> {
-    Media(Received<P, W>),
-    Feedback(Vec<Feedback<W>>),
+pub enum Ingress {
+    Media(Received),
+    Feedback(Vec<Feedback>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Feedback<W> {
-    Nack(Repair<W>),
-    Pli(Staged<W>),
+pub enum Feedback {
+    Nack(Repair),
+    Pli(Staged),
 }
 
 /// A request resolved against the exact send ticket, not just its wire alias.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Repair<W> {
-    primary: Staged<W>,
+pub struct Repair {
+    primary: Staged,
     position: u64,
 }
 
-impl<W: Copy> Repair<W> {
-    pub const fn primary(self) -> Staged<W> {
+impl Repair {
+    pub const fn primary(self) -> Staged {
         self.primary
     }
 
@@ -113,15 +104,13 @@ impl<W: Copy> Repair<W> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RepairStream(WindowTicket);
 
-/// The host provisions this separately from the legacy Link driver. A media
-/// packet can be delivered only on a previously activated receive ticket.
-pub struct Driver<C, W> {
+/// A packet can be delivered only on a previously activated receive ticket.
+pub struct Driver {
     binding: Binding,
     session: Session,
-    codec: C,
     origin: Instant,
     control: Option<ControlLane>,
-    windows: BTreeMap<(Direction, NonZeroU32), Staged<W>>,
+    windows: BTreeMap<(Direction, NonZeroU32), Staged>,
 }
 
 struct ControlLane {
@@ -129,29 +118,15 @@ struct ControlLane {
     host: control::HostLane,
 }
 
-impl<C, W> Driver<C, W>
-where
-    W: Copy + Eq,
-{
-    pub fn new(config: Config<'_>, codec: C, now: Instant) -> Result<Self, Error> {
+impl Driver {
+    fn new(config: Config<'_>, now: Instant) -> Result<Self, Error> {
         Ok(Self {
             binding: config.binding,
             session: Session::new(config, now)?,
-            codec,
             origin: now,
             control: None,
             windows: BTreeMap::new(),
         })
-    }
-
-    pub fn with_control(
-        config: Config<'_>,
-        codec: C,
-        now: Instant,
-    ) -> Result<(Self, PeerControl), Error> {
-        let mut driver = Self::new(config, codec, now)?;
-        let peer = driver.attach_control()?;
-        Ok((driver, peer))
     }
 
     pub fn with_pinned_peer(
@@ -159,11 +134,10 @@ where
         id: crate::NetworkId,
         generation: std::num::NonZeroU64,
         limits: Limits,
-        codec: C,
         now: Instant,
         origin: Instant,
     ) -> Result<(Self, PeerControl), Error> {
-        let mut driver = Self::media_only(peer, id, generation, limits, codec, now)?;
+        let mut driver = Self::media_only(peer, id, generation, limits, now)?;
         driver.origin = origin;
         let control = driver.attach_control()?;
         Ok((driver, control))
@@ -174,7 +148,6 @@ where
         id: crate::NetworkId,
         generation: std::num::NonZeroU64,
         limits: Limits,
-        codec: C,
         now: Instant,
     ) -> Result<Self, Error> {
         let epoch = std::num::NonZeroU64::new(id.epoch()).ok_or(Error::Scope)?;
@@ -190,7 +163,6 @@ where
                 peer: peer.expected_peer,
                 limits,
             },
-            codec,
             now,
         )
     }
@@ -307,33 +279,17 @@ where
         }
     }
 
-    pub fn stage<P>(
+    pub fn stage(
         &mut self,
         now: Instant,
         binding: Binding,
         spec: WindowSpec,
-        descriptor: W,
-    ) -> Result<Staged<W>, Error>
-    where
-        C: Codec<P, Window = W>,
-    {
-        self.stage_with_deadline(now, binding, spec, descriptor, None)
-    }
-
-    pub fn stage_with_deadline<P>(
-        &mut self,
-        now: Instant,
-        binding: Binding,
-        spec: WindowSpec,
-        descriptor: W,
+        descriptor: Window,
         deadline: Option<LiveDeadline>,
-    ) -> Result<Staged<W>, Error>
-    where
-        C: Codec<P, Window = W>,
-    {
+    ) -> Result<Staged, Error> {
         let key = (spec.direction, spec.ssrc);
         if matches!(spec.purpose, Purpose::Rtx(_))
-            || self.codec.route(descriptor) != (spec.ssrc, spec.start)
+            || (descriptor.ssrc(), descriptor.start()) != (spec.ssrc, spec.start)
             || self.windows.contains_key(&key)
         {
             return Err(Error::Scope);
@@ -351,10 +307,10 @@ where
     pub fn activate(
         &mut self,
         now: Instant,
-        staged: Staged<W>,
-        acknowledged: W,
+        staged: Staged,
+        acknowledged: Window,
         spec: WindowSpec,
-        repair: Option<(NonZeroU32, [u8; 2])>,
+        repair: Option<NonZeroU32>,
     ) -> Result<Option<RepairStream>, Error> {
         if staged.descriptor != acknowledged
             || staged.spec() != spec
@@ -363,13 +319,13 @@ where
             return Err(Error::Scope);
         }
         self.session.activate_window(now, staged.route)?;
-        let Some((alias, payload_types)) = repair else {
+        let Some(alias) = repair else {
             return Ok(None);
         };
         // Activation is exclusive: no media or feedback can observe a partial pair.
         let paired = self
             .session
-            .stage_rtx(now, staged.route, alias, payload_types)
+            .stage_rtx(now, staged.route, alias, acknowledged.payload_types())
             .and_then(|rtx| {
                 if let Err(error) = self.session.activate_window(now, rtx) {
                     self.session.retire_window(rtx);
@@ -383,7 +339,7 @@ where
         paired.map(Some).map_err(Error::from)
     }
 
-    pub fn retire(&mut self, staged: Staged<W>) -> bool {
+    pub fn retire(&mut self, staged: Staged) -> bool {
         let spec = staged.spec();
         let key = (spec.direction, spec.ssrc);
         if self.windows.get(&key) != Some(&staged) {
@@ -393,7 +349,7 @@ where
         self.session.retire_window(staged.route)
     }
 
-    fn receive_ticket(&self, primary: Staged<W>) -> Result<WindowTicket, Error> {
+    fn receive_ticket(&self, primary: Staged) -> Result<WindowTicket, Error> {
         if self.windows.get(&(Direction::Receive, primary.spec().ssrc)) != Some(&primary) {
             return Err(Error::Scope);
         }
@@ -403,7 +359,7 @@ where
     pub fn send_pli(
         &mut self,
         now: Instant,
-        primary: Staged<W>,
+        primary: Staged,
         send: &mut Send<'_>,
     ) -> Result<bool, Error> {
         Ok(self
@@ -414,7 +370,7 @@ where
     pub fn send_nack(
         &mut self,
         now: Instant,
-        primary: Staged<W>,
+        primary: Staged,
         pair: (u16, u16),
         send: &mut Send<'_>,
     ) -> Result<bool, Error> {
@@ -425,22 +381,24 @@ where
 
     /// Serialize the retained image using the original primary mapping. Only
     /// the transport translates the wire image to the installed RTX alias.
-    pub fn prepare_repair_with(
+    pub fn prepare_repair(
         &mut self,
         now: Instant,
         stream: RepairStream,
-        repair: Repair<W>,
+        repair: Repair,
         repair_sequence: u16,
         expires: Instant,
-        encode: impl FnOnce(&C, Staged<W>, &mut [u8]) -> Result<usize, CodecError>,
+        packet: &OwnedPacket,
     ) -> Result<Prepared, Error> {
         let primary = repair.primary;
         if self.windows.get(&(Direction::Send, primary.spec().ssrc)) != Some(&primary) {
             return Err(Error::Scope);
         }
         let mut bytes = [0; MAX_DATAGRAM_BYTES];
-        let written = encode(&self.codec, primary, &mut bytes)?;
-        let original = bytes.get(..written).ok_or(CodecError::TooLarge)?;
+        let written = primary
+            .descriptor
+            .write(repair.position, packet, &mut bytes)?;
+        let original = bytes.get(..written).ok_or(WireError::OutputTooSmall)?;
         Ok(self.session.prepare_rtx(
             now,
             stream.0,
@@ -464,16 +422,13 @@ where
         true
     }
 
-    pub fn prepare<P>(
+    pub fn prepare(
         &mut self,
         now: Instant,
-        staged: Staged<W>,
+        staged: Staged,
         position: u64,
-        packet: &P,
-    ) -> Result<Prepared, Error>
-    where
-        C: Codec<P, Window = W>,
-    {
+        packet: &OwnedPacket,
+    ) -> Result<Prepared, Error> {
         let spec = staged.spec();
         if spec.direction != Direction::Send
             || self.windows.get(&(spec.direction, spec.ssrc)) != Some(&staged)
@@ -481,10 +436,8 @@ where
             return Err(Error::Scope);
         }
         let mut bytes = [0; MAX_DATAGRAM_BYTES];
-        let written = self
-            .codec
-            .encode(staged.descriptor(), position, packet, &mut bytes)?;
-        let plaintext = bytes.get(..written).ok_or(CodecError::TooLarge)?;
+        let written = staged.descriptor.write(position, packet, &mut bytes)?;
+        let plaintext = bytes.get(..written).ok_or(WireError::OutputTooSmall)?;
         self.session
             .prepare_media(now, staged.route, position, plaintext)
             .map_err(Error::from)
@@ -494,11 +447,7 @@ where
         self.session.ecn_marking_allowed()
     }
 
-    pub fn submit(&mut self, now: Instant, prepared: Prepared, send: &mut Send<'_>) -> Submission {
-        self.submit_with_reserve(now, prepared, 0, send)
-    }
-
-    pub fn submit_with_reserve(
+    pub fn submit(
         &mut self,
         now: Instant,
         prepared: Prepared,
@@ -514,30 +463,14 @@ where
         outcome
     }
 
-    pub fn receive<P>(
-        &mut self,
-        now: Instant,
-        binding: Binding,
-        bytes: &[u8],
-        send: &mut Send<'_>,
-    ) -> Result<Option<Ingress<P, W>>, Error>
-    where
-        C: Codec<P, Window = W>,
-    {
-        self.receive_with_ecn(now, binding, bytes, None, send)
-    }
-
-    pub fn receive_with_ecn<P>(
+    pub fn receive(
         &mut self,
         now: Instant,
         binding: Binding,
         bytes: &[u8],
         ecn: Option<Ecn>,
         send: &mut Send<'_>,
-    ) -> Result<Option<Ingress<P, W>>, Error>
-    where
-        C: Codec<P, Window = W>,
-    {
+    ) -> Result<Option<Ingress>, Error> {
         if binding != self.binding {
             return Ok(None);
         }
@@ -581,8 +514,7 @@ where
                     .copied()
                     .filter(|route| route.route == opened.window)
                     .ok_or(Error::Scope)?;
-                let (position, packet) =
-                    self.codec.decode(route.descriptor(), &opened.plaintext)?;
+                let (position, packet) = route.descriptor.decode(&opened.plaintext)?;
                 if position != opened.position {
                     return Err(Error::Scope);
                 }
@@ -591,7 +523,7 @@ where
                     expires: opened.expires,
                     position,
                     repaired: opened.repaired,
-                    packet,
+                    packet: packet.into_owned(),
                 })))
             }
             _ => Ok(None),
@@ -599,7 +531,7 @@ where
     }
 }
 
-impl<C, W> Drop for Driver<C, W> {
+impl Drop for Driver {
     fn drop(&mut self) {
         if let Some(control) = &self.control {
             control.state.store(control::CLOSED, Ordering::Release);

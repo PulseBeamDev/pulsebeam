@@ -51,7 +51,7 @@ impl<F: Future<Output = io::Result<()>> + 'static> rt::Service for Pinned<F> {
 
 struct Open {
     id: NetworkId,
-    driver: wan::Driver<FabricWanCodec, Window>,
+    driver: wan::Driver,
     commands: pulsebeam_queue::Receiver<Command>,
     media: egress::MediaInbox,
 }
@@ -177,7 +177,6 @@ impl Provisioner {
             id,
             generation,
             LIMITS,
-            FabricWanCodec,
             Instant::now().into_std(),
             origin.into_std(),
         )
@@ -191,23 +190,13 @@ impl Provisioner {
         id: NetworkId,
         generation: NonZeroU64,
     ) -> Result<Commands, LinkError> {
-        let driver = wan::Driver::media_only(
-            peer,
-            id,
-            generation,
-            LIMITS,
-            FabricWanCodec,
-            Instant::now().into_std(),
-        )
-        .map_err(|_| LinkError::Security)?;
+        let driver =
+            wan::Driver::media_only(peer, id, generation, LIMITS, Instant::now().into_std())
+                .map_err(|_| LinkError::Security)?;
         self.install(id, driver)
     }
 
-    fn install(
-        &self,
-        id: NetworkId,
-        driver: wan::Driver<FabricWanCodec, Window>,
-    ) -> Result<Commands, LinkError> {
+    fn install(&self, id: NetworkId, driver: wan::Driver) -> Result<Commands, LinkError> {
         let (port, commands, media) = command_channel(id, self.publications.clone());
         self.opens
             .try_send(Open {

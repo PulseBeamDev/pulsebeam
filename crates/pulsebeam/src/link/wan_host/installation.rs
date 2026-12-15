@@ -366,10 +366,10 @@ impl WanHost {
             crate::fabric::REORDER_WAIT
         };
         let repair = rtx.map(|alias| super::ReceiveRepair::new(alias, reorder));
-        let pair = repair.as_ref().map(|r| (r.alias, window.payload_types()));
+        let alias = repair.as_ref().map(|r| r.alias);
         if let Err(error) =
             self.driver
-                .activate(now.into_std(), ticket, window, ticket.spec(), pair)
+                .activate(now.into_std(), ticket, window, ticket.spec(), alias)
         {
             self.driver.retire(ticket);
             cutoff.fence();
@@ -413,7 +413,7 @@ impl WanHost {
         &mut self,
         now: Instant,
         command: &ReceiveCommand,
-    ) -> Result<Staged<Window>, Error> {
+    ) -> Result<Staged, Error> {
         let input = command.input;
         let window = input.window;
         let source = command.publication.owner.publisher().source();
@@ -445,7 +445,7 @@ impl WanHost {
             expires: command.deadline.expires(),
         };
         self.driver
-            .stage_with_deadline(
+            .stage(
                 now.into_std(),
                 self.binding(),
                 spec,

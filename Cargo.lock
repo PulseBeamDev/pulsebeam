@@ -3956,6 +3956,7 @@ name = "pulsebeam-link"
 version = "0.3.2"
 dependencies = [
  "futures-lite",
+ "pulsebeam-core",
  "pulsebeam-queue",
  "pulsebeam-transport",
 ]

@@ -8609,35 +8609,35 @@ mod replacement_tests {
     ) -> impl FnMut(Box<[u8]>) -> Box<[u8]> {
         use std::num::NonZeroU64;
 
-        use crate::link::fabric_codec::FabricWanCodec;
         use pulsebeam_link::{LinkTime, wan};
 
         let now = now.into_std();
         let client_key = wan::LocalIdentity::generate().unwrap();
         let server_key = wan::LocalIdentity::generate().unwrap();
-        let build = |role, local: &wan::LocalIdentity, remote: &wan::LocalIdentity, port| {
-            wan::Driver::with_control(
-                wan::Config {
-                    binding: wan::Binding {
-                        epoch: NonZeroU64::MIN,
-                        generation: NonZeroU64::MIN,
-                        peer: ([127, 0, 0, 1], port).into(),
-                    },
+        let client_pin = client_key.fingerprint();
+        let server_pin = server_key.fingerprint();
+        let mut links = pulsebeam_link::LinkControl::new().unwrap();
+        let mut build = |role, credential, expected_peer, port| {
+            wan::Driver::with_pinned_peer(
+                pulsebeam_link::NetworkPeer {
+                    endpoint: ([127, 0, 0, 1], port).into(),
                     role,
-                    local,
-                    peer: remote.fingerprint(),
-                    limits: wan::Limits {
-                        active_windows: 1,
-                        epoch_windows: 1,
-                    },
+                    credential,
+                    expected_peer,
                 },
-                FabricWanCodec,
+                links.reserve_network_id().unwrap(),
+                NonZeroU64::MIN,
+                wan::Limits {
+                    active_windows: 1,
+                    epoch_windows: 1,
+                },
+                now,
                 now,
             )
             .unwrap()
         };
-        let (mut client, tx) = build(wan::Role::Client, &client_key, &server_key, 10001);
-        let (mut server, mut rx) = build(wan::Role::Server, &server_key, &client_key, 10002);
+        let (mut client, tx) = build(wan::Role::Client, client_key, server_pin, 10001);
+        let (mut server, mut rx) = build(wan::Role::Server, server_key, client_pin, 10002);
         let mut pump = move || {
             let mut wire = std::collections::VecDeque::new();
             let enqueue = |wire: &mut std::collections::VecDeque<_>,
@@ -8663,9 +8663,9 @@ mod replacement_tests {
                 };
                 assert!(
                     target
-                        .receive(now, target.binding(), &packet, &mut |to, bytes| enqueue(
-                            &mut wire, to, bytes
-                        ))
+                        .receive(now, target.binding(), &packet, None, &mut |to, bytes| {
+                            enqueue(&mut wire, to, bytes)
+                        })
                         .unwrap()
                         .is_none()
                 );

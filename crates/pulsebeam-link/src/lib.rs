@@ -8,7 +8,7 @@ mod control;
 mod network;
 pub mod wan;
 pub use control::{CONTROL_FRAME_BYTES, PeerControl, StreamControl, StreamInbound, StreamOutbound};
-pub use network::{CodecError, LinkError, NetworkId, NetworkPeer, NodeRouteKey};
+pub use network::{LinkError, NetworkId, NetworkPeer, NodeRouteKey};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LinkTime(pub u64);

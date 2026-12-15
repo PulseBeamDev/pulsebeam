@@ -185,7 +185,7 @@ pub struct WanEvictionReport {
     pub premature_parent_nack: bool,
 }
 
-type WanPrimary = (NetworkId, Staged<Window>);
+type WanPrimary = (NetworkId, Staged);
 
 #[derive(Clone, Debug)]
 struct WanLoss {

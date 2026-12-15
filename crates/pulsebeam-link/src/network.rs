@@ -44,12 +44,6 @@ pub enum LinkError {
     Closed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CodecError {
-    Malformed,
-    TooLarge,
-}
-
 impl LinkControl {
     pub fn reserve_network_id(&mut self) -> Result<NetworkId, LinkError> {
         let serial = self

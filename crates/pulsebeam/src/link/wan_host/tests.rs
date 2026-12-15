@@ -46,59 +46,52 @@ async fn ready_pair_with_windows(
         .map_err(bind_error)?;
     let left_addr = left_socket.local_addr();
     let right_addr = right_socket.local_addr();
-    fn config(
-        id: NetworkId,
-        role: wan::Role,
-        local: &wan::LocalIdentity,
-        peer: wan::Fingerprint,
-        address: SocketAddr,
-        active_windows: usize,
-    ) -> anyhow::Result<wan::Config<'_>> {
-        Ok(wan::Config {
-            binding: Binding {
-                epoch: NonZeroU64::new(id.epoch())
-                    .ok_or_else(|| anyhow::anyhow!("zero WAN association epoch"))?,
-                generation: NonZeroU64::MIN,
-                peer: address,
+    let host_error = |error| anyhow::anyhow!("WAN host setup: {error:?}");
+    let build = |socket: UdpSocket, id, role, credential, expected_peer, endpoint| {
+        assert_eq!(
+            socket
+                .nonfragmenting_max_datagram_bytes()
+                .map(|cap| usize::from(cap.get())),
+            Some(wan::MAX_DATAGRAM_BYTES)
+        );
+        assert!(!socket.local_addr().ip().is_unspecified());
+        let (driver, lane) = wan::Driver::with_pinned_peer(
+            pulsebeam_link::NetworkPeer {
+                endpoint,
+                role,
+                credential,
+                expected_peer,
             },
-            role,
-            local,
-            peer,
-            limits: wan::Limits {
+            id,
+            NonZeroU64::MIN,
+            wan::Limits {
                 active_windows,
                 epoch_windows: 4,
             },
-        })
-    }
-    let host_error = |error| anyhow::anyhow!("WAN host setup: {error:?}");
-    let (mut left, left_lane) = WanHost::new(
+            origin.into_std(),
+            origin.into_std(),
+        )
+        .map_err(|error| host_error(Error::from(error)))?;
+        Ok::<_, anyhow::Error>((WanHost::attach(socket, id, origin, driver), lane))
+    };
+    let left_pin = left_secret.fingerprint();
+    let right_pin = right_secret.fingerprint();
+    let (mut left, left_lane) = build(
         left_socket,
         left_id,
-        config(
-            left_id,
-            wan::Role::Client,
-            &left_secret,
-            right_secret.fingerprint(),
-            right_addr,
-            active_windows,
-        )?,
-        origin,
-    )
-    .map_err(host_error)?;
-    let (mut right, right_lane) = WanHost::new(
+        wan::Role::Client,
+        left_secret,
+        right_pin,
+        right_addr,
+    )?;
+    let (mut right, right_lane) = build(
         right_socket,
         right_id,
-        config(
-            right_id,
-            wan::Role::Server,
-            &right_secret,
-            left_secret.fingerprint(),
-            left_addr,
-            active_windows,
-        )?,
-        origin,
-    )
-    .map_err(host_error)?;
+        wan::Role::Server,
+        right_secret,
+        left_pin,
+        left_addr,
+    )?;
     for _ in 0..128 {
         let now = Instant::now();
         left.poll(now).map_err(host_error)?;
@@ -449,16 +442,10 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
 
     let sender = left
         .driver
-        .stage(now.into_std(), left.binding(), spec, window)
+        .stage(now.into_std(), left.binding(), spec, window, None)
         .unwrap();
     left.driver
-        .activate(
-            now.into_std(),
-            sender,
-            window,
-            spec,
-            Some((repair_ssrc, window.payload_types())),
-        )
+        .activate(now.into_std(), sender, window, spec, Some(repair_ssrc))
         .unwrap();
     let position = start + 2;
     let packet = |bytes| {
@@ -708,7 +695,7 @@ async fn submit_paced(
     mut prepared: wan::Prepared,
 ) -> Submission {
     loop {
-        match host.submit(*now, prepared) {
+        match host.submit(*now, prepared, 0) {
             Submission::Deferred {
                 prepared: deferred,
                 deadline: Some(deadline),
@@ -796,7 +783,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
     };
     let sender = left
         .driver
-        .stage(now.into_std(), left.binding(), spec, window)
+        .stage(now.into_std(), left.binding(), spec, window, None)
         .unwrap();
     let packet = |sequence, len| {
         FabricPacket::new(
@@ -931,7 +918,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
     };
     let next = left
         .driver
-        .stage(now.into_std(), left.binding(), next_spec, next_window)
+        .stage(now.into_std(), left.binding(), next_spec, next_window, None)
         .unwrap();
     assert!(
         left.prepare(now, next, next_start, &packet(0x20000, 16).unwrap())
@@ -1073,7 +1060,7 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         };
         let sender = left
             .driver
-            .stage(now.into_std(), left.binding(), spec, window)
+            .stage(now.into_std(), left.binding(), spec, window, None)
             .unwrap();
         left.driver
             .activate(now.into_std(), sender, window, spec, None)

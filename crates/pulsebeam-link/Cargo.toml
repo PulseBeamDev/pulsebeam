@@ -13,6 +13,7 @@ publish = false
 workspace = true
 
 [dependencies]
+pulsebeam-core = { path = "../pulsebeam-core" }
 pulsebeam-queue = { path = "../pulsebeam-queue" }
 pulsebeam-transport = { path = "../pulsebeam-transport" }
 

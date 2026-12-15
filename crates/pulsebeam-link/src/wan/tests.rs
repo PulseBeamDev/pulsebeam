@@ -2,54 +2,26 @@ use std::{collections::VecDeque, num::NonZeroU64, time::Duration};
 
 use super::*;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct TestWindow {
-    key: NonZeroU32,
-    start: u64,
-    forms: u8,
+use pulsebeam_core::fabric::{Header, Profile};
+
+fn sample(position: u64, value: u8) -> OwnedPacket {
+    let [a, b, c, d, ..] = position.to_le_bytes();
+    OwnedPacket::new(
+        Header {
+            profile: Profile::Opaque,
+            sequence: u32::from_le_bytes([a, b, c, d]),
+            timestamp: 0x01020304,
+            marker: false,
+        },
+        &[],
+        vec![value].into(),
+    )
+    .unwrap()
 }
 
-struct TestCodec;
-
-impl Codec<u8> for TestCodec {
-    type Window = TestWindow;
-
-    fn route(&self, window: TestWindow) -> (NonZeroU32, u64) {
-        (window.key, window.start)
-    }
-
-    fn encode(
-        &self,
-        window: TestWindow,
-        position: u64,
-        value: &u8,
-        dst: &mut [u8],
-    ) -> Result<usize, CodecError> {
-        let [_, _, _, _, _, _, high, low] = position.to_be_bytes();
-        let [a, b, c, d] = window.key.get().to_be_bytes();
-        let out = dst.get_mut(..13).ok_or(CodecError::TooLarge)?;
-        out.copy_from_slice(&[0x80, 0x66, high, low, 1, 2, 3, 4, a, b, c, d, *value]);
-        Ok(out.len())
-    }
-
-    fn decode(&self, window: TestWindow, plaintext: &[u8]) -> Result<(u64, u8), CodecError> {
-        let [0x80, 0x66, high, low, .., payload] = plaintext else {
-            return Err(CodecError::Malformed);
-        };
-        if *payload == 0 {
-            return Err(CodecError::Malformed);
-        }
-        Ok((
-            (window.start & !0xffff) | u64::from(u16::from_be_bytes([*high, *low])),
-            *payload,
-        ))
-    }
-}
-
-type Link = Driver<TestCodec, TestWindow>;
 type Wire = VecDeque<(SocketAddr, Vec<u8>)>;
 
-fn link_pair(now: Instant, limits: Limits) -> ((Link, PeerControl), (Link, PeerControl)) {
+fn link_pair(now: Instant, limits: Limits) -> ((Driver, PeerControl), (Driver, PeerControl)) {
     let client = LocalIdentity::generate().unwrap();
     let server = LocalIdentity::generate().unwrap();
     let pin = client.fingerprint();
@@ -62,10 +34,10 @@ fn pinned_pair(
     client: LocalIdentity,
     server: LocalIdentity,
     client_pin: Fingerprint,
-) -> ((Link, PeerControl), (Link, PeerControl)) {
+) -> ((Driver, PeerControl), (Driver, PeerControl)) {
     let mut links = crate::LinkControl::new().unwrap();
     let mut build = |role, credential, expected_peer, port| {
-        Link::with_pinned_peer(
+        Driver::with_pinned_peer(
             crate::NetworkPeer {
                 endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
                 role,
@@ -75,7 +47,6 @@ fn pinned_pair(
             links.reserve_network_id().unwrap(),
             NonZeroU64::MIN,
             limits,
-            TestCodec,
             now,
             now,
         )
@@ -95,8 +66,8 @@ fn capture(wire: &mut Wire) -> impl FnMut(SocketAddr, &[u8]) -> SocketOutcome + 
 }
 
 fn deliver(
-    tx: &mut Link,
-    rx: &mut Link,
+    tx: &mut Driver,
+    rx: &mut Driver,
     now: Instant,
     wire: &mut Wire,
     limit: usize,
@@ -115,7 +86,7 @@ fn deliver(
         };
         assert!(
             target
-                .receive(now, target.binding(), &packet, &mut capture(wire))?
+                .receive(now, target.binding(), &packet, None, &mut capture(wire))?
                 .is_none()
         );
     }
@@ -123,7 +94,7 @@ fn deliver(
     Ok(())
 }
 
-fn open_pair(tx: &mut Link, rx: &mut Link, now: Instant, wire: &mut Wire) {
+fn open_pair(tx: &mut Driver, rx: &mut Driver, now: Instant, wire: &mut Wire) {
     tx.tick(now, &mut capture(wire)).unwrap();
     rx.tick(now, &mut capture(wire)).unwrap();
     deliver(tx, rx, now, wire, MAX_DATAGRAM_BYTES).unwrap();
@@ -176,27 +147,30 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
         Err(crate::SendErrorKind::NotReady)
     );
     let mut wire = Wire::new();
-    let window = TestWindow {
-        start: (1 << 48) | 0x18000,
-        key: NonZeroU32::new(0x05060708).unwrap(),
-        forms: 1,
-    };
-    let position = window.start | 0x7fff;
+    let window = Window::new(
+        Profile::Opaque,
+        (1 << 48) | 0x18000,
+        1,
+        NonZeroU32::new(0x05060708).unwrap(),
+        0,
+    )
+    .unwrap();
+    let position = window.start() | 0x7fff;
     let spec = WindowSpec {
         authority: NonZeroU64::MIN,
         direction: Direction::Send,
-        start: window.start,
-        ssrc: window.key,
+        start: window.start(),
+        ssrc: window.ssrc(),
         purpose: Purpose::Live,
         expires: now.checked_add(Duration::from_secs(4)).unwrap(),
     };
-    assert!(tx.stage(now, tx.binding(), spec, window).is_err());
+    assert!(tx.stage(now, tx.binding(), spec, window, None).is_err());
     tx.tick(now, &mut capture(&mut wire)).unwrap();
     rx.tick(now, &mut capture(&mut wire)).unwrap();
     deliver(&mut tx, &mut rx, now, &mut wire, 1200).unwrap();
     assert!(tx_control.is_ready() && rx_control.is_ready());
     assert!(tx.lease(now).is_none() && rx.lease(now).is_none());
-    assert!(tx.stage(now, tx.binding(), spec, window).is_err());
+    assert!(tx.stage(now, tx.binding(), spec, window, None).is_err());
     assert!(tx.send_budget(now).is_none());
     let mut full = vec![1; 1024].into_boxed_slice();
     full[1] = 2;
@@ -219,7 +193,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     assert_eq!(&control[..2], &[0x84, 204]);
     assert_eq!(control.len(), 16 + 1024 + 20);
     assert!(
-        rx.receive(now, rx.binding(), &control, &mut |to, bytes| {
+        rx.receive(now, rx.binding(), &control, None, &mut |to, bytes| {
             wire.push_back((to, bytes.to_vec()));
             SocketOutcome::Accepted { bytes: bytes.len() }
         })
@@ -228,7 +202,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     );
     assert_eq!(rx_control.try_recv(), Some(full));
     assert!(
-        rx.receive(now, rx.binding(), &control, &mut capture(&mut wire))
+        rx.receive(now, rx.binding(), &control, None, &mut capture(&mut wire))
             .is_err()
     );
     assert!(rx_control.try_recv().is_none());
@@ -241,19 +215,21 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     assert!(wire.is_empty());
     let now = now + Duration::from_secs(2);
     open_pair(&mut tx, &mut rx, now, &mut wire);
-    let send = tx.stage(now, tx.binding(), spec, window).unwrap();
+    let send = tx.stage(now, tx.binding(), spec, window, None).unwrap();
     let receive_spec = WindowSpec {
         direction: Direction::Receive,
         ..spec
     };
-    let receive = rx.stage(now, rx.binding(), receive_spec, window).unwrap();
-    let wrong = TestWindow { forms: 2, ..window };
+    let receive = rx
+        .stage(now, rx.binding(), receive_spec, window, None)
+        .unwrap();
+    let wrong = Window::new(Profile::Opaque, window.start(), 2, window.ssrc(), 0).unwrap();
     assert!(matches!(
-        tx.stage(now, tx.binding(), spec, window),
+        tx.stage(now, tx.binding(), spec, window, None),
         Err(Error::Scope)
     ));
     assert!(matches!(
-        tx.stage(now, tx.binding(), spec, wrong),
+        tx.stage(now, tx.binding(), spec, wrong, None),
         Err(Error::Scope)
     ));
     assert!(matches!(
@@ -273,12 +249,19 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
         ),
         Err(Error::Scope)
     ));
-    assert!(tx.prepare(now, send, position, &42).is_err());
+    assert!(
+        tx.prepare(now, send, position, &sample(position, 42))
+            .is_err()
+    );
     tx.activate(now, send, window, spec, None).unwrap();
     assert!(tx.activate(now, send, window, spec, None).is_err());
-    let sealed = tx.prepare(now, send, position, &42).unwrap();
+    let image = sample(position, 42);
+    let mut rtp = [0; 13];
+    assert_eq!(window.write(position, &image, &mut rtp).unwrap(), 13);
+    assert_eq!(rtp, [0x80, 102, 0xff, 0xff, 1, 2, 3, 4, 5, 6, 7, 8, 42]);
+    let sealed = tx.prepare(now, send, position, &image).unwrap();
     let mut attempted = None;
-    let Submission::Retry(sealed) = tx.submit(now, sealed, &mut |destination, bytes| {
+    let Submission::Retry(sealed) = tx.submit(now, sealed, 0, &mut |destination, bytes| {
         attempted = Some((destination, bytes.to_vec()));
         SocketOutcome::WouldBlock
     }) else {
@@ -287,7 +270,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     let (expected_destination, expected_datagram) = attempted.unwrap();
     assert!(tx.lease(now).is_some());
     assert!(matches!(
-        tx.submit(now, sealed, &mut |destination, bytes| {
+        tx.submit(now, sealed, 0, &mut |destination, bytes| {
             assert_eq!(destination, expected_destination);
             assert_eq!(bytes, expected_datagram);
             wire.push_back((destination, bytes.to_vec()));
@@ -301,13 +284,13 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
         SocketOutcome::Accepted { bytes: bytes.len() }
     };
     assert!(
-        rx.receive(now, rx.binding(), &packet, &mut collect)
+        rx.receive(now, rx.binding(), &packet, None, &mut collect)
             .is_err()
     );
     rx.activate(now, receive, window, receive_spec, None)
         .unwrap();
     let Ingress::Media(opened) = rx
-        .receive(now, rx.binding(), &packet, &mut collect)
+        .receive(now, rx.binding(), &packet, None, &mut collect)
         .unwrap()
         .unwrap()
     else {
@@ -315,7 +298,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     };
     assert_eq!(opened.position, position);
     assert_eq!(opened.route, receive);
-    assert_eq!(opened.packet, 42);
+    assert_eq!(opened.packet.payload(), &[42]);
     assert_eq!(opened.route.spec(), receive_spec);
     assert!(wire.is_empty());
     tx_control.try_send(ownership, LinkTime(u64::MAX)).unwrap();
@@ -326,9 +309,13 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     })
     .unwrap();
     for (_, feedback) in wire.drain(..) {
-        tx.receive(feedback_at, tx.binding(), &feedback, &mut |_, bytes| {
-            SocketOutcome::Accepted { bytes: bytes.len() }
-        })
+        tx.receive(
+            feedback_at,
+            tx.binding(),
+            &feedback,
+            None,
+            &mut |_, bytes| SocketOutcome::Accepted { bytes: bytes.len() },
+        )
         .unwrap();
     }
     let budget = tx
@@ -347,29 +334,39 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
             .is_err()
     );
     assert!(
-        rx.receive(feedback_at, rx.binding(), &packet, &mut capture(&mut wire))
-            .is_err()
+        rx.receive(
+            feedback_at,
+            rx.binding(),
+            &packet,
+            None,
+            &mut capture(&mut wire)
+        )
+        .is_err()
     );
     assert!(tx.retire(send));
     let next_position = position.saturating_sub(1);
-    let next_key = window.key.saturating_add(1);
-    let next_window = TestWindow {
-        key: next_key,
-        ..window
-    };
+    let next_key = window.ssrc().saturating_add(1);
+    let next_window = Window::new(Profile::Opaque, window.start(), 1, next_key, 0).unwrap();
     let next_spec = WindowSpec {
         ssrc: next_key,
         ..spec
     };
     let staged = tx
-        .stage(feedback_at, tx.binding(), next_spec, next_window)
+        .stage(feedback_at, tx.binding(), next_spec, next_window, None)
         .unwrap();
     tx.activate(feedback_at, staged, next_window, next_spec, None)
         .unwrap();
-    let sealed = tx.prepare(feedback_at, staged, next_position, &43).unwrap();
+    let sealed = tx
+        .prepare(
+            feedback_at,
+            staged,
+            next_position,
+            &sample(next_position, 43),
+        )
+        .unwrap();
     let expected_len = sealed.wire_len();
     let mut mtu_attempts = 0_usize;
-    let result = tx.submit(feedback_at, sealed, &mut |destination, bytes| {
+    let result = tx.submit(feedback_at, sealed, 0, &mut |destination, bytes| {
         assert_eq!(destination, expected_destination);
         assert_eq!(bytes.len(), expected_len);
         mtu_attempts = mtu_attempts.saturating_add(1);
@@ -380,7 +377,15 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     assert!(wire.is_empty());
     assert!(tx.lease(feedback_at).is_none());
     assert!(tx_control.is_ready());
-    assert!(tx.prepare(feedback_at, staged, next_position, &43).is_err());
+    assert!(
+        tx.prepare(
+            feedback_at,
+            staged,
+            next_position,
+            &sample(next_position, 43)
+        )
+        .is_err()
+    );
 
     let binding = Binding {
         generation: NonZeroU64::MIN.saturating_add(1),
@@ -403,30 +408,26 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
     );
     let mut wire = Wire::new();
     open_pair(&mut tx, &mut rx, now, &mut wire);
-    let window = TestWindow {
-        key: NonZeroU32::MIN,
-        start: 0x18000,
-        forms: 1,
-    };
+    let window = Window::new(Profile::Opaque, 0x18000, 1, NonZeroU32::MIN, 0).unwrap();
     let spec = WindowSpec {
         authority: NonZeroU64::MIN,
         direction: Direction::Send,
-        start: window.start,
-        ssrc: window.key,
+        start: window.start(),
+        ssrc: window.ssrc(),
         purpose: Purpose::Live,
         expires: now + Duration::from_millis(5),
     };
     let tx_deadline = LiveDeadline::new(spec.expires);
     let rx_deadline = LiveDeadline::new(spec.expires);
     let send = tx
-        .stage_with_deadline(now, tx.binding(), spec, window, Some(tx_deadline.clone()))
+        .stage(now, tx.binding(), spec, window, Some(tx_deadline.clone()))
         .unwrap();
     let receive_spec = WindowSpec {
         direction: Direction::Receive,
         ..spec
     };
     let receive = rx
-        .stage_with_deadline(
+        .stage(
             now,
             rx.binding(),
             receive_spec,
@@ -435,46 +436,54 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
         )
         .unwrap();
     let alias = NonZeroU32::MIN.saturating_add(1);
-    let apt = [102, 111];
-    let collision = TestWindow {
-        key: alias.saturating_add(1),
-        ..window
-    };
+    let collision = Window::new(
+        Profile::Opaque,
+        window.start(),
+        1,
+        alias.saturating_add(1),
+        0,
+    )
+    .unwrap();
     let other = WindowSpec {
-        ssrc: collision.key,
+        ssrc: collision.ssrc(),
         ..spec
     };
-    let rejected = tx.stage(now, tx.binding(), other, collision).unwrap();
+    let rejected = tx.stage(now, tx.binding(), other, collision, None).unwrap();
     assert!(
-        tx.activate(now, rejected, collision, other, Some((window.key, apt)))
+        tx.activate(now, rejected, collision, other, Some(window.ssrc()))
             .is_err()
     );
     assert!(!tx.retire(rejected));
-    assert!(tx.stage(now, tx.binding(), other, collision).is_err());
+    assert!(tx.stage(now, tx.binding(), other, collision, None).is_err());
     let stream = tx
-        .activate(now, send, window, spec, Some((alias, apt)))
+        .activate(now, send, window, spec, Some(alias))
         .unwrap()
         .unwrap();
-    rx.activate(now, receive, window, receive_spec, Some((alias, apt)))
+    rx.activate(now, receive, window, receive_spec, Some(alias))
         .unwrap();
     let expires = now + Duration::from_secs(1);
     assert!(tx_deadline.renew(now, expires));
     assert!(rx_deadline.renew(now, expires));
 
-    let first = tx.prepare(now, send, window.start, &0).unwrap();
+    // Transport-authenticated RTP with a payload type outside the installed window.
+    let wrong_pt = [0x80, 96, 0x80, 0, 1, 2, 3, 4, 0, 0, 0, 1, 0];
+    let first = tx
+        .session
+        .prepare_media(now, send.route, window.start(), &wrong_pt)
+        .unwrap();
     assert!(matches!(
-        tx.submit(now, first, &mut capture(&mut wire)),
+        tx.submit(now, first, 0, &mut capture(&mut wire)),
         Submission::Accepted { .. }
     ));
     let (_, primary) = wire.pop_front().unwrap();
     assert!(matches!(
-        rx.receive(now, rx.binding(), &primary, &mut capture(&mut wire)),
-        Err(Error::Codec(CodecError::Malformed))
+        rx.receive(now, rx.binding(), &primary, None, &mut capture(&mut wire)),
+        Err(Error::Wire(WireError::PayloadType))
     ));
     let at = now + Duration::from_millis(10);
     rx.tick(at, &mut capture(&mut wire)).unwrap();
     let (_, report) = wire.pop_front().unwrap();
-    tx.receive(at, tx.binding(), &report, &mut capture(&mut wire))
+    tx.receive(at, tx.binding(), &report, None, &mut capture(&mut wire))
         .unwrap();
     assert_eq!(
         tx.send_budget(at).unwrap().feedback_at,
@@ -487,7 +496,7 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
     );
     let (_, nack) = wire.pop_front().unwrap();
     let Ingress::Feedback(requests) = tx
-        .receive(at, tx.binding(), &nack, &mut capture(&mut wire))
+        .receive(at, tx.binding(), &nack, None, &mut capture(&mut wire))
         .unwrap()
         .unwrap()
     else {
@@ -499,28 +508,25 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
     assert!(rx.send_pli(at, receive, &mut capture(&mut wire)).unwrap());
     let (_, pli) = wire.pop_front().unwrap();
     let Some(Ingress::Feedback(feedback)) = tx
-        .receive(at, tx.binding(), &pli, &mut capture(&mut wire))
+        .receive(at, tx.binding(), &pli, None, &mut capture(&mut wire))
         .unwrap()
     else {
         panic!("expected protected PLI")
     };
     assert_eq!(feedback, [Feedback::Pli(send)]);
     assert_eq!(request.primary(), send);
-    assert_eq!(request.position(), window.start + 1);
-    let encode = |codec: &TestCodec, primary: Staged<TestWindow>, dst: &mut [u8]| {
-        assert_eq!(primary, send);
-        codec.encode(primary.descriptor(), request.position(), &42, dst)
-    };
+    assert_eq!(request.position(), window.start() + 1);
+    let original = sample(request.position(), 42);
     let prepared = tx
-        .prepare_repair_with(at, stream, *request, 0, expires, encode)
+        .prepare_repair(at, stream, *request, 0, expires, &original)
         .unwrap();
     assert!(matches!(
-        tx.submit(at, prepared, &mut capture(&mut wire)),
+        tx.submit(at, prepared, 0, &mut capture(&mut wire)),
         Submission::Accepted { .. }
     ));
     let (_, repair) = wire.pop_front().unwrap();
     let Ingress::Media(opened) = rx
-        .receive(at, rx.binding(), &repair, &mut capture(&mut wire))
+        .receive(at, rx.binding(), &repair, None, &mut capture(&mut wire))
         .unwrap()
         .unwrap()
     else {
@@ -529,18 +535,20 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
     assert!(opened.repaired);
     assert_eq!(opened.route, receive);
     assert_eq!(opened.position, request.position());
-    assert_eq!(opened.packet, 42);
+    assert_eq!(opened.packet.payload(), &[42]);
 
     let held = tx
-        .prepare_repair_with(at, stream, *request, 1, expires, encode)
+        .prepare_repair(at, stream, *request, 1, expires, &original)
         .unwrap();
     assert!(tx.retire(send));
     assert!(matches!(
-        tx.submit(at, held, &mut |_, _| panic!("retired writer submitted RTX")),
+        tx.submit(at, held, 0, &mut |_, _| panic!(
+            "retired writer submitted RTX"
+        )),
         Submission::Dropped(Dropped::Stale)
     ));
     assert!(matches!(
-        tx.prepare_repair_with(at, stream, *request, 2, expires, encode),
+        tx.prepare_repair(at, stream, *request, 2, expires, &original),
         Err(Error::Scope)
     ));
 }

@@ -22,7 +22,6 @@ use pulsebeam_link::{
 use pulsebeam_runtime::time::Instant;
 use pulsebeam_udp::{BindOptions, SendStop, UdpSocket};
 
-use super::fabric_codec::FabricWanCodec;
 use crate::fabric::{InputDomain, LiveInput};
 
 mod egress;
@@ -107,7 +106,7 @@ impl ReceiveActivity {
 
 struct LiveReceive {
     publication: installation::BoundImport,
-    window: Staged<Window>,
+    window: Staged,
     last_pli: Option<Instant>,
     domain: InputDomain,
     deadline: wan::LiveDeadline,
@@ -216,7 +215,7 @@ pub(crate) struct WanHost {
     id: NetworkId,
     origin: Instant,
     socket: UdpSocket,
-    driver: wan::Driver<FabricWanCodec, Window>,
+    driver: wan::Driver,
     receives: BTreeMap<NonZeroU32, LiveReceive>,
 
     commands: Option<pulsebeam_queue::Receiver<Command>>,
@@ -239,34 +238,7 @@ async fn bind_socket(address: SocketAddr) -> io::Result<pulsebeam_udp::BoundUdpS
 }
 
 impl WanHost {
-    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-    fn new(
-        socket: UdpSocket,
-        id: NetworkId,
-        config: wan::Config<'_>,
-        origin: Instant,
-    ) -> Result<(Self, pulsebeam_link::PeerControl), Error> {
-        if socket
-            .nonfragmenting_max_datagram_bytes()
-            .map(|cap| usize::from(cap.get()))
-            != Some(wan::MAX_DATAGRAM_BYTES)
-            || socket.local_addr().ip().is_unspecified()
-            || config.binding.epoch.get() != id.epoch()
-        {
-            return Err(Error::Binding);
-        }
-
-        let (driver, control) =
-            wan::Driver::with_control(config, FabricWanCodec, origin.into_std())?;
-        Ok((Self::attach(socket, id, origin, driver), control))
-    }
-
-    fn attach(
-        socket: UdpSocket,
-        id: NetworkId,
-        origin: Instant,
-        driver: wan::Driver<FabricWanCodec, Window>,
-    ) -> Self {
+    fn attach(socket: UdpSocket, id: NetworkId, origin: Instant, driver: wan::Driver) -> Self {
         Self {
             id,
             origin,
@@ -284,12 +256,7 @@ impl WanHost {
         self.driver.binding()
     }
 
-    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-    pub(crate) fn submit(&mut self, now: Instant, prepared: wan::Prepared) -> Submission {
-        self.submit_with_reserve(now, prepared, 0)
-    }
-
-    fn submit_with_reserve(
+    fn submit(
         &mut self,
         now: Instant,
         prepared: wan::Prepared,
@@ -297,7 +264,7 @@ impl WanHost {
     ) -> Submission {
         let socket = &mut self.socket;
         let ect0 = socket.supports_ect0() && self.driver.ecn_marking_allowed();
-        let result = self.driver.submit_with_reserve(
+        let result = self.driver.submit(
             now.into_std(),
             prepared,
             reserve_bytes,
@@ -310,13 +277,20 @@ impl WanHost {
     pub(crate) fn prepare(
         &mut self,
         now: Instant,
-        staged: Staged<Window>,
+        staged: Staged,
         position: u64,
         packet: &OwnedPacket,
     ) -> Result<wan::Prepared, Error> {
         self.driver
             .prepare(now.into_std(), staged, position, packet)
-            .map_err(Error::from)
+            .map_err(|error| {
+                #[cfg(feature = "sim")]
+                if matches!(error, wan::Error::Wire(_)) && packet.header().profile == pulsebeam_core::fabric::Profile::Opus {
+                    crate::sim_metrics::record_routing_counter("fabric_wan_opus_encode_rejected");
+                    tracing::debug!(?error, source_bytes = ?packet.source_protected_bytes(), plaintext_bytes = packet.rtp_plaintext_len(), "WAN Opus encoding rejected");
+                }
+                Error::from(error)
+            })
     }
 
     pub(crate) fn poll(&mut self, now: Instant) -> Result<(), Error> {
@@ -510,7 +484,7 @@ impl WanHost {
         ecn: Option<wan::Ecn>,
     ) -> Result<(), Error> {
         let socket = &mut self.socket;
-        let received = self.driver.receive_with_ecn(
+        let received = self.driver.receive(
             now.into_std(),
             binding,
             bytes,
@@ -698,12 +672,7 @@ impl WanHost {
         }
     }
 
-    fn deliver(
-        &mut self,
-        image: wan::Received<OwnedPacket, Window>,
-        observed: ReceiveTime,
-        now: Instant,
-    ) {
+    fn deliver(&mut self, image: wan::Received, observed: ReceiveTime, now: Instant) {
         let spec = image.route.spec();
         let packet = image.packet;
         let Some(arrival) = self.origin.checked_add(std::time::Duration::from_nanos(
