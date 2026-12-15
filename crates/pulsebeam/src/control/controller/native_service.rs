@@ -327,7 +327,6 @@ impl ControllerActor {
         let lease = meta.authorization.as_ref()?;
         if matches!(key, InterestKey::Read { grant, expires, .. } if grant != lease.revision() || Instant::now() >= expires)
             || meta.profile != SignalingProtocol::State
-            || !meta.materialized
             || meta.scope.project != project
             || lease.is_expired_at(wall_now)
             || !lease.allows_current_room()
@@ -455,7 +454,6 @@ impl ControllerActor {
             };
             if let Some(lease) = meta.authorization.as_ref()
                 && meta.profile == SignalingProtocol::State
-                && meta.materialized
                 && meta.scope.project == source.room.project
                 && !lease.is_expired_at(wall_now)
                 && lease.allows_current_room()
@@ -705,7 +703,7 @@ impl ControllerActor {
             || !self.ownership.accepted_incarnation(ownership::Incarnation {
                 participant: endpoint.participant,
                 connection: meta.connection_id,
-                transport: meta.transport?,
+                transport: meta.transport,
             })
         {
             return None;
@@ -898,10 +896,7 @@ impl ControllerActor {
         mut handler: StateProtocolHandler,
         reason: CloseReason,
     ) -> bool {
-        if self.retiring_native.len() >= MAX_TERMINAL_HANDOFFS
-            || meta.transport.is_none()
-            || handler.close(reason).is_err()
-        {
+        if self.retiring_native.len() >= MAX_TERMINAL_HANDOFFS || handler.close(reason).is_err() {
             return false;
         }
         debug_assert_eq!(handler.participant, participant);

@@ -119,7 +119,6 @@ fn register_viewer_at(
             deadline: None,
         },
     );
-    actor.core.registry.mark_materialized(&participant);
     (participant, connection, lease, endpoint)
 }
 
@@ -1170,7 +1169,6 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
         .get_participant(&publisher)
         .unwrap()
         .connection_id;
-    actor.core.registry.mark_materialized(&publisher);
     let mut publisher_lease = authorization_lease(
         u64::MAX,
         UNIX_EPOCH,

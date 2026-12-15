@@ -736,7 +736,7 @@ impl ControllerActor {
             .core
             .registry
             .get_endpoint(endpoint)
-            .filter(|meta| meta.connection_id == requester && meta.materialized)
+            .filter(|meta| meta.connection_id == requester)
             .cloned()
             .ok_or(Error::Scope)?;
         let rank = meta.claim.ok_or(Error::NoAuthority)?;
@@ -751,7 +751,7 @@ impl ControllerActor {
         let incarnation = Incarnation {
             participant: endpoint.participant,
             connection: requester,
-            transport: meta.transport.ok_or(Error::NoAuthority)?,
+            transport: meta.transport,
         };
         if !self.ownership.accepted_incarnation(incarnation)
             || self.publisher_handoffs.transfer.is_some()

@@ -955,7 +955,7 @@ impl ControllerActor {
                 continue;
             }
             let mut publications = Vec::new();
-            if publishes && meta.materialized {
+            if publishes {
                 for track in self.lifecycle.publisher_sources(
                     endpoint.room,
                     endpoint.participant,

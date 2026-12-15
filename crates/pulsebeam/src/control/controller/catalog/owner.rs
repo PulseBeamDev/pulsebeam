@@ -199,10 +199,6 @@ fn catalog_entry(
     participant: ParticipantId,
     publisher: &ParticipantMeta,
 ) -> Result<Option<wire::CatalogParticipantEntry>, wire::FailureCode> {
-    if !publisher.materialized {
-        return Ok(None);
-    }
-
     let presence = permissions.allows_at_room(
         Action::Discover,
         literal,

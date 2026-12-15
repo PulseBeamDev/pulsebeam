@@ -1,21 +1,13 @@
 #[derive(Clone, Copy)]
 pub(super) enum Scope {
-    Local {
-        materialized: bool,
-        current_connection: bool,
-    },
-    Remote {
-        visible: bool,
-    },
+    Local { current_connection: bool },
+    Remote { visible: bool },
 }
 
 impl Scope {
     fn includes(self, routed: bool) -> bool {
         match self {
-            Self::Local {
-                materialized,
-                current_connection,
-            } => !routed && materialized && current_connection,
+            Self::Local { current_connection } => !routed && current_connection,
             Self::Remote { visible } => routed && visible,
         }
     }

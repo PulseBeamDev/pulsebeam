@@ -7,26 +7,19 @@ use std::ops::Bound::{Excluded, Unbounded};
 use crate::{
     control::controller::{SignalingProtocol, ownership::ClaimRank},
     entity::{ConnectionId, ConnectionScope, EndpointKey, ParticipantId, ProjectRoomKey},
-    id::ShardId,
     route::NodeTransportAddress,
 };
 
 /// Control-plane state owned by one physical connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParticipantMeta {
-    pub shard_id: ShardId,
     participant_id: ParticipantId,
     pub scope: ConnectionScope,
-    /// The client's ICE association, kept so teardown can retire it. The
-    /// route outlives the negotiation that produced it, so something has to
-    /// remember it, and this is the record that already knows who it belongs
-    /// to.
-    pub transport: Option<NodeTransportAddress>,
+    pub transport: NodeTransportAddress,
     pub connection_id: ConnectionId,
     pub profile: SignalingProtocol,
     pub(super) native_rtc: bool,
     pub authorization: Option<super::controller::AuthorizationLease>,
-    pub materialized: bool,
     pub(super) claim: Option<ClaimRank>,
 }
 
@@ -67,36 +60,23 @@ impl RoomRegistry {
         &mut self,
         participant_id: ParticipantId,
         room_id: RoomId,
-        shard_id: ShardId,
-        transport: Option<NodeTransportAddress>,
+        transport: NodeTransportAddress,
     ) {
-        let room_id = ProjectRoomKey::fixture(room_id);
-        let endpoint = EndpointKey {
-            room: room_id,
+        let room = ProjectRoomKey::fixture(room_id);
+        if let Some(meta) = self.get_endpoint(EndpointKey {
+            room,
             participant: participant_id,
-        };
-        let connection_id = ConnectionId::new();
-        if self
-            .install_joined(
-                endpoint,
-                ParticipantMeta {
-                    shard_id,
-                    participant_id,
-                    scope: room_id.into(),
-                    transport,
-                    connection_id,
-                    profile: SignalingProtocol::State,
-                    native_rtc: false,
-                    authorization: None,
-                    materialized: false,
-                    claim: Some(ClaimRank::root(connection_id)),
-                },
-            )
-            .is_some()
-        {
-            self.unindex_participant(room_id, participant_id);
+        }) {
+            self.remove_incarnation(&participant_id, meta.connection_id);
         }
-        self.index_participant(room_id, participant_id);
+        self.commit_candidate(
+            participant_id,
+            room,
+            transport,
+            ConnectionId::new(),
+            SignalingProtocol::State,
+        )
+        .unwrap();
     }
 
     pub(super) fn connections(&self) -> impl Iterator<Item = &ParticipantMeta> {
@@ -257,15 +237,13 @@ impl RoomRegistry {
         let previous = self.install_joined(
             endpoint,
             ParticipantMeta {
-                shard_id: transport.shard(),
                 participant_id,
                 scope: room_id.into(),
-                transport: Some(transport),
+                transport,
                 connection_id,
                 profile,
                 native_rtc: false,
                 authorization: None,
-                materialized: true,
                 claim: Some(claim),
             },
         );
@@ -290,18 +268,16 @@ impl RoomRegistry {
             return Err(CommitCandidateError::Superseded);
         };
         entry.insert(ParticipantMeta {
-            shard_id: transport.shard(),
             participant_id,
             scope: ConnectionScope {
                 project,
                 room: None,
             },
-            transport: Some(transport),
+            transport,
             connection_id,
             profile,
             native_rtc: false,
             authorization: None,
-            materialized: true,
             claim: None,
         });
         Ok(())
@@ -324,24 +300,14 @@ impl RoomRegistry {
     }
 
     #[cfg(test)]
-    pub fn mark_materialized(&mut self, participant_id: &ParticipantId) {
-        if let Some(connection) = self
-            .fixture_endpoint(participant_id)
-            .and_then(|endpoint| self.endpoints.get(&endpoint))
-            && let Some(meta) = self.connections.get_mut(connection)
-        {
-            meta.materialized = true;
-        }
-    }
-
-    /// The transport route to retire when this participant goes away.
-    /// Returns the shard_id that was hosting the participant, if found.
-    #[cfg(test)]
-    pub fn remove_participant(&mut self, participant_id: &ParticipantId) -> Option<ShardId> {
+    pub fn remove_participant(
+        &mut self,
+        participant_id: &ParticipantId,
+    ) -> Option<NodeTransportAddress> {
         let endpoint = self.fixture_endpoint(participant_id)?;
         let connection = self.get_endpoint(endpoint)?.connection_id;
         self.remove_incarnation(participant_id, connection)
-            .map(|meta| meta.shard_id)
+            .map(|meta| meta.transport)
     }
 
     pub fn remove_incarnation(
@@ -383,7 +349,7 @@ pub enum CommitCandidateError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{entity::RoomId, route::TransportRoute};
+    use crate::{entity::RoomId, id::ShardId, route::TransportRoute};
 
     #[test]
     fn unjoined_commit_and_remove_leave_the_joined_catalog_unchanged() {
@@ -392,7 +358,7 @@ mod tests {
         let room = room_id("stage");
         let joined = ProjectRoomKey::fixture(room);
         let shard = ShardId::new(0);
-        registry.add_participant(participant, room, shard, None);
+        registry.add_participant(participant, room, transport(0, 0));
         let version = registry.catalog_version();
         let endpoint = EndpointKey {
             room: joined,
@@ -581,10 +547,9 @@ mod tests {
         let room = room_id("catalog");
         let other = room_id("other");
         let mut expected = Vec::new();
-        for name in ["zulu", "alpha", "bravo", "echo"] {
-            let external = ParticipantId::new(name).unwrap();
-            let participant = external;
-            registry.add_participant(participant, room, ShardId::new(0), None);
+        for (slot, name) in (0..).zip(["zulu", "alpha", "bravo", "echo"]) {
+            let participant = ParticipantId::new(name).unwrap();
+            registry.add_participant(participant, room, transport(0, slot));
             expected.push(participant.to_string());
         }
         expected.sort();
@@ -593,7 +558,7 @@ mod tests {
             .take(2)
             .map(|(canonical, _, meta)| {
                 assert_eq!(meta.scope.room, Some(room));
-                assert!(meta.transport.is_none());
+                assert!(registry.get_connection(meta.connection_id).is_some());
                 canonical.to_owned()
             })
             .collect();
@@ -618,7 +583,7 @@ mod tests {
             .unwrap()
             .1;
         registry.remove_participant(&moving).unwrap();
-        registry.add_participant(moving, other, ShardId::new(1), None);
+        registry.add_participant(moving, other, transport(1, 1));
         assert_eq!(
             registry
                 .ordered_participants_in_room(&ProjectRoomKey::fixture(room), None)
@@ -650,12 +615,12 @@ mod tests {
         let rid = room_id("room-a");
         let pid = participant_id();
 
-        reg.add_participant(pid, rid, ShardId::new(0), None);
+        reg.add_participant(pid, rid, transport(0, 1));
 
         assert!(reg.has_room(&ProjectRoomKey::fixture(rid)));
         let meta = reg.get_participant(&pid).expect("participant should exist");
         assert_eq!(meta.scope.room, Some(rid));
-        assert_eq!(meta.shard_id, ShardId::new(0));
+        assert_eq!(meta.transport, transport(0, 1));
     }
 
     #[test]
@@ -665,8 +630,8 @@ mod tests {
         let pid1 = participant_id();
         let pid2 = participant_id();
 
-        reg.add_participant(pid1, rid, ShardId::new(0), None);
-        reg.add_participant(pid2, rid, ShardId::new(1), None);
+        reg.add_participant(pid1, rid, transport(0, 1));
+        reg.add_participant(pid2, rid, transport(1, 1));
 
         assert_eq!(
             reg.local_participant_ids_in_room(&ProjectRoomKey::fixture(rid))
@@ -682,9 +647,9 @@ mod tests {
         let new_room = room_id("room-b-new");
         let pid = participant_id();
 
-        reg.add_participant(pid, old_room, ShardId::new(0), None);
+        reg.add_participant(pid, old_room, transport(0, 1));
         reg.remove_participant(&pid).unwrap();
-        reg.add_participant(pid, new_room, ShardId::new(1), None);
+        reg.add_participant(pid, new_room, transport(1, 1));
 
         assert!(!reg.has_room(&ProjectRoomKey::fixture(old_room)));
         assert_eq!(
@@ -693,19 +658,17 @@ mod tests {
         );
         let meta = reg.get_participant(&pid).unwrap();
         assert_eq!(meta.scope.room, Some(new_room));
-        assert_eq!(meta.shard_id, ShardId::new(1));
+        assert_eq!(meta.transport, transport(1, 1));
     }
 
     #[test]
-    fn remove_participant_returns_shard_id() {
+    fn remove_participant_returns_exact_transport() {
         let mut reg = RoomRegistry::new();
         let rid = room_id("room-c");
         let pid = participant_id();
 
-        reg.add_participant(pid, rid, ShardId::new(3), None);
-        let shard = reg.remove_participant(&pid);
-
-        assert_eq!(shard, Some(ShardId::new(3)));
+        reg.add_participant(pid, rid, transport(3, 1));
+        assert_eq!(reg.remove_participant(&pid), Some(transport(3, 1)));
     }
 
     #[test]
@@ -721,7 +684,7 @@ mod tests {
         let rid = room_id("room-d");
         let pid = participant_id();
 
-        reg.add_participant(pid, rid, ShardId::new(0), None);
+        reg.add_participant(pid, rid, transport(0, 1));
         reg.remove_participant(&pid);
 
         assert!(!reg.has_room(&ProjectRoomKey::fixture(rid)));
@@ -734,10 +697,10 @@ mod tests {
         let pid1 = participant_id();
         let pid2 = participant_id();
 
-        reg.add_participant(pid1, rid, ShardId::new(0), None);
+        reg.add_participant(pid1, rid, transport(0, 1));
         reg.remove_participant(&pid1);
 
-        reg.add_participant(pid2, rid, ShardId::new(1), None);
+        reg.add_participant(pid2, rid, transport(1, 1));
 
         assert_eq!(
             reg.local_participant_ids_in_room(&ProjectRoomKey::fixture(rid)),
@@ -751,7 +714,7 @@ mod tests {
         let rid = room_id("room-h");
         let pid = participant_id();
 
-        reg.add_participant(pid, rid, ShardId::new(0), None);
+        reg.add_participant(pid, rid, transport(0, 1));
         reg.remove_participant(&pid);
 
         assert!(reg.get_participant(&pid).is_none());
@@ -765,8 +728,8 @@ mod tests {
         let pid1 = participant_id();
         let pid2 = participant_id();
 
-        reg.add_participant(pid1, rid1, ShardId::new(0), None);
-        reg.add_participant(pid2, rid2, ShardId::new(1), None);
+        reg.add_participant(pid1, rid1, transport(0, 1));
+        reg.add_participant(pid2, rid2, transport(1, 1));
         reg.remove_participant(&pid1);
         assert!(!reg.has_room(&ProjectRoomKey::fixture(rid1)));
         assert!(reg.has_room(&ProjectRoomKey::fixture(rid2)));

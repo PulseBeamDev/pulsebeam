@@ -314,7 +314,6 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
                 wall,
             )
             .unwrap();
-        actor.core.registry.mark_materialized(&owner);
         let media_kind = if kind == TrackKind::Audio {
             pulsebeam_rtc::MediaKind::Audio
         } else {
@@ -507,7 +506,6 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
                 wall,
             )
             .unwrap();
-        actor.core.registry.mark_materialized(&participant);
     }
     for (selector, selection) in [
         (TrackSelector::audio(), SelectionPolicy::All),

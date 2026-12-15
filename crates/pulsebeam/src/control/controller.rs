@@ -1761,7 +1761,7 @@ impl ControllerActor {
                 .core
                 .registry
                 .get_incarnation(incarnation.participant, incarnation.connection)
-                .filter(|meta| meta.transport == Some(incarnation.transport))
+                .filter(|meta| meta.transport == incarnation.transport)
                 .cloned();
             if let Some(meta) = previous {
                 self.retire_defeated_lineage(&meta, winner);
@@ -2239,7 +2239,7 @@ impl ControllerActor {
             .get_endpoint(endpoint)
             .is_some_and(|owner| {
                 owner.connection_id == track.connection_id
-                    && owner.shard_id == shard
+                    && owner.transport.shard() == shard
                     && owner
                         .claim
                         .is_none_or(|rank| !self.peer_lineage_retired(endpoint, rank))
@@ -2252,7 +2252,7 @@ impl ControllerActor {
                 let grant = report.authority.grant();
                 if self.lifecycle.is_current_fabric_grant(grant)
                     && let Some((_, owner)) = self.core.registry.get_connection(grant.connection())
-                    && owner.shard_id == shard
+                    && owner.transport.shard() == shard
                 {
                     #[cfg(feature = "sim")]
                     if report.state == crate::fabric::InstallState::Installed
@@ -2263,7 +2263,7 @@ impl ControllerActor {
                             .get_connection(source.meta().connection_id)
                     {
                         crate::sim_metrics::record_routing_counter(
-                            if publisher.shard_id == shard {
+                            if publisher.transport.shard() == shard {
                                 "direct_match_same_owner"
                             } else {
                                 "direct_match_split_owners"
@@ -2423,9 +2423,7 @@ impl ControllerActor {
                 let Some((_, endpoint)) = self.core.registry.get_connection(connection_id) else {
                     return;
                 };
-                let Some(address) = endpoint.transport else {
-                    return;
-                };
+                let address = endpoint.transport;
                 let owner_shard = address.shard();
                 let Some(owner) = u16::try_from(owner_shard.index()).ok() else {
                     debug_assert!(false, "shard index must fit in u16");
@@ -2506,7 +2504,7 @@ impl ControllerActor {
                         .as_ref()
                         .is_none_or(|track| current.scope.joined_room() == Some(track.room))
                     && self.native_connections.contains_key(&connection_id))
-                .then_some(current.shard_id)
+                .then_some(current.transport.shard())
             })
         else {
             return;
@@ -2579,7 +2577,7 @@ impl ControllerActor {
         } else if receiver_cutoff
             && let Some((_, owner)) = self.core.registry.get_connection(connection_id)
             && owner.native_rtc
-            && let Some(touched) = affected.get_mut(owner.shard_id.index())
+            && let Some(touched) = affected.get_mut(owner.transport.shard().index())
         {
             // A disabled receiver can still have its exact TCP writer draining.
             *touched = Fence::Packet;
@@ -2589,7 +2587,7 @@ impl ControllerActor {
                 let Some((_, owner)) = self.core.registry.get_connection(op.connection()) else {
                     continue;
                 };
-                if let Some(touched) = affected.get_mut(owner.shard_id.index()) {
+                if let Some(touched) = affected.get_mut(owner.transport.shard().index()) {
                     if matches!(op, TrackLifecycleOperation::Revoke(_)) {
                         *touched = Fence::Packet;
                     } else if matches!(touched, Fence::None) {
@@ -2910,7 +2908,7 @@ impl ControllerActor {
         let Some((_, owner)) = self.core.registry.get_connection(connection) else {
             return;
         };
-        let shard = owner.shard_id;
+        let shard = owner.transport.shard();
         let Some(writer) = self.updates.get_mut(shard.index()) else {
             debug_assert!(false, "endpoint has no socket owner");
             return;
@@ -3961,16 +3959,14 @@ impl ControllerActor {
         remove_current: bool,
         end: ConnectionEnd,
     ) {
-        if let Some(transport) = meta.transport {
-            self.ownership.withdraw_incarnation(
-                ownership::Incarnation {
-                    participant,
-                    connection: meta.connection_id,
-                    transport,
-                },
-                meta.endpoint().zip(meta.claim),
-            );
-        }
+        self.ownership.withdraw_incarnation(
+            ownership::Incarnation {
+                participant,
+                connection: meta.connection_id,
+                transport: meta.transport,
+            },
+            meta.endpoint().zip(meta.claim),
+        );
         let native = self.retire_native_connection(meta.connection_id);
         if let Some(lease) = meta.authorization.as_ref() {
             self.authorization_expiries
@@ -4029,11 +4025,9 @@ impl ControllerActor {
         participant: ParticipantId,
         meta: &crate::control::registry::ParticipantMeta,
     ) {
-        let Some(address) = meta.transport else {
-            return;
-        };
+        let address = meta.transport;
         let generation = self.lifecycle.next_generation();
-        if let Some(update) = self.updates.get_mut(meta.shard_id.index()) {
+        if let Some(update) = self.updates.get_mut(meta.transport.shard().index()) {
             update.stage(
                 generation,
                 crate::shard_update::ShardUpdateOp::RetireTransport { address },
@@ -4045,7 +4039,7 @@ impl ControllerActor {
                     address,
                 },
             );
-            self.mark_update_touched(meta.shard_id);
+            self.mark_update_touched(meta.transport.shard());
             self.publish_staged();
         }
         self.core
@@ -4262,7 +4256,6 @@ mod replacement_tests {
                 wall,
             )
             .unwrap();
-        actor.core.registry.mark_materialized(&participant);
         let meta = crate::track::TrackMeta {
             room: scope,
             id: connection.fixture_publication(TrackKind::Audio, "feed"),
@@ -4577,7 +4570,6 @@ mod replacement_tests {
                         SignalingProtocol::State,
                     )
                     .unwrap();
-                actor.core.registry.mark_materialized(&participant);
             }
             let track = crate::control::native::fixture::audio_track(crate::track::TrackMeta {
                 room: crate::entity::ProjectRoomKey::fixture(source_room),
@@ -5285,7 +5277,7 @@ mod replacement_tests {
             actor
                 .core
                 .registry
-                .add_participant(participant, room, owner_shard, Some(address));
+                .add_participant(participant, room, address);
             let connection_id = actor
                 .core
                 .registry
@@ -5325,7 +5317,7 @@ mod replacement_tests {
             actor
                 .core
                 .registry
-                .add_participant(participant, room, owner_shard, Some(address));
+                .add_participant(participant, room, address);
             actor.handle_shard_event(authenticated());
             assert!(received.try_recv().is_err());
             assert!(actor.command_backlog.is_empty());
@@ -5687,12 +5679,10 @@ mod replacement_tests {
             installed: None,
         });
         assert!(other_ready.await.unwrap());
-        actor.core.registry.add_participant(
-            other,
-            other_room,
-            ShardId::new(1),
-            Some(other_transport),
-        );
+        actor
+            .core
+            .registry
+            .add_participant(other, other_room, other_transport);
         assert_eq!(shards[1].participant_count(), 1);
 
         let next_participant = participant;
@@ -6632,7 +6622,6 @@ mod replacement_tests {
                     SignalingProtocol::State,
                 )
                 .unwrap();
-            actor.core.registry.mark_materialized(&participant);
             let (handoff, endpoint) =
                 super::super::native::handoff::pair(connection, actor.native_ready_tx.clone());
             let handler = StateProtocolHandler::new(participant, Some(room_id), None, handoff);

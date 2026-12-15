@@ -60,16 +60,16 @@ impl BoundParticipantLocation {
             room,
             participant: *participant,
         })?;
-        Self::new(*participant, meta)
+        Some(Self::new(*participant, meta))
     }
 
-    fn new(participant: ParticipantId, meta: &super::registry::ParticipantMeta) -> Option<Self> {
-        meta.materialized.then_some(Self {
+    fn new(participant: ParticipantId, meta: &super::registry::ParticipantMeta) -> Self {
+        Self {
             participant,
             connection: meta.connection_id,
             profile: meta.profile,
             native_rtc: meta.native_rtc,
-        })
+        }
     }
 
     fn for_subscriber(registry: &RoomRegistry, subscriber: Subscriber) -> Option<Self> {
@@ -79,7 +79,7 @@ impl BoundParticipantLocation {
             }
             Subscriber::Connection(connection) => {
                 let (participant, meta) = registry.get_connection(connection)?;
-                Self::new(participant, meta)
+                Some(Self::new(participant, meta))
             }
         }
     }
@@ -760,7 +760,7 @@ impl TrackLifecycle {
         }
         let meta = source.meta();
         let publisher = registry.get_incarnation(meta.origin, meta.connection_id)?;
-        (publisher.materialized && publisher.scope.joined_room() == Some(room_id)).then_some(source)
+        (publisher.scope.joined_room() == Some(room_id)).then_some(source)
     }
 
     pub(super) fn network_publisher(
@@ -821,7 +821,7 @@ impl TrackLifecycle {
     ) -> Option<SelectorPage> {
         let (_, receiver) = registry.get_connection(subscriber)?;
         let project = receiver.scope.project;
-        if !receiver.materialized || !permissions.admits_selector(project, selector) {
+        if !permissions.admits_selector(project, selector) {
             return None;
         }
         let mut sources = Vec::new();
@@ -986,7 +986,6 @@ impl TrackLifecycle {
             let routed = self.ingress.contains_key(&identity);
             let scope = match local {
                 Some(local) => source_selection::Scope::Local {
-                    materialized: local.materialized,
                     current_connection: track.meta().connection_id == local.connection_id,
                 },
                 None => source_selection::Scope::Remote {
@@ -1005,7 +1004,7 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
     ) -> Option<&Track> {
         let (_, receiver) = registry.get_connection(subscriber)?;
-        if !receiver.materialized || source_room.project != receiver.scope.project {
+        if source_room.project != receiver.scope.project {
             return None;
         }
         let source = self.topology.source(source_room, track)?;
@@ -1027,8 +1026,7 @@ impl TrackLifecycle {
                 .then_some(source);
         }
         let publisher = registry.get_incarnation(meta.origin, meta.connection_id)?;
-        (publisher.materialized && publisher.scope.joined_room() == Some(source_room))
-            .then_some(source)
+        (publisher.scope.joined_room() == Some(source_room)).then_some(source)
     }
 
     #[cfg(test)]
@@ -1515,8 +1513,9 @@ impl TrackLifecycle {
         );
         for grant in change.opened {
             if let Some((participant, meta)) = registry.get_connection(grant.connection())
-                && let Some(location) = BoundParticipantLocation::new(participant, meta)
-                && !desired.is_some_and(|desired| desired.direct_rtp(location))
+                && !desired.is_some_and(|desired| {
+                    desired.direct_rtp(BoundParticipantLocation::new(participant, meta))
+                })
             {
                 stager
                     .operations
@@ -1615,7 +1614,7 @@ impl TrackLifecycle {
             let origin = (!self.ingress.contains_key(&identity))
                 .then(|| registry.get_incarnation(identity.publisher, track.meta().connection_id))
                 .flatten()
-                .and_then(|meta| BoundParticipantLocation::new(identity.publisher, meta));
+                .map(|meta| BoundParticipantLocation::new(identity.publisher, meta));
             is_direct_rtp(track, origin, location)
         });
         if direct {
@@ -1753,8 +1752,11 @@ mod tests {
 
     fn register(registry: &mut RoomRegistry, seed: u8, room_id: ProjectRoomKey, shard: usize) {
         let participant = participant(seed);
-        registry.add_participant(participant, room_id.room, ShardId::new(shard), None);
-        registry.mark_materialized(&participant);
+        let transport = crate::route::NodeTransportAddress::new(
+            crate::route::TransportRoute::new(ShardId::new(shard), u32::from(seed)),
+            1,
+        );
+        registry.add_participant(participant, room_id.room, transport);
     }
 
     fn track(kind: TrackKind, publisher: u8, room_seed: u8, label: &str) -> Track {
@@ -2640,7 +2642,7 @@ mod tests {
                 )
                 .is_some()
         );
-        registry.add_participant(participant(2), room(1).room, ShardId::new(1), None);
+        registry.remove_participant(&participant(2)).unwrap();
         assert!(
             lifecycle
                 .source(
@@ -2663,7 +2665,7 @@ mod tests {
                 )
                 .is_some()
         );
-        registry.mark_materialized(&participant(2));
+        register(&mut registry, 2, room(1), 1);
         assert!(
             lifecycle
                 .source(
@@ -2675,19 +2677,7 @@ mod tests {
                 )
                 .is_some()
         );
-        registry.add_participant(participant(1), room(1).room, ShardId::new(0), None);
-        assert!(
-            lifecycle
-                .source(
-                    room(2),
-                    room(1),
-                    participant(3),
-                    identity.publication_id,
-                    &registry
-                )
-                .is_none()
-        );
-        registry.mark_materialized(&participant(1));
+        register(&mut registry, 1, room(1), 0);
         assert!(
             lifecycle
                 .source(
@@ -3361,7 +3351,6 @@ mod tests {
     fn unbound_subscriber_is_not_compiled_into_the_track() {
         let mut registry = RoomRegistry::new();
         register(&mut registry, 1, room(1), 0);
-        registry.add_participant(participant(2), room(1).room, ShardId::new(1), None);
         let mut lifecycle = TrackLifecycle::new();
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
 
