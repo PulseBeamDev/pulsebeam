@@ -172,11 +172,6 @@ pub(crate) enum ShardCommand {
         reference: u64,
         success: bool,
     },
-    AuthorizationResult {
-        connection_id: crate::entity::ConnectionId,
-        revision: u64,
-        expiry: Option<i64>,
-    },
 }
 
 /// A datagram received on another worker's socket before steering settled.

@@ -1288,25 +1288,7 @@ impl ShardExecution {
                 if let Some(key) = self.registry.resolve_connection(connection_id)
                     && let Some(current) = self.registry.resolve_mut(key)
                 {
-                    current.input(crate::participant::ParticipantInput::PublicationCutoff {
-                        reference,
-                        success,
-                    });
-                    self.registry.wake_rtc(key);
-                }
-            }
-            ShardCommand::AuthorizationResult {
-                connection_id,
-                revision,
-                expiry,
-            } => {
-                if let Some(key) = self.registry.resolve_connection(connection_id)
-                    && let Some(current) = self.registry.resolve_mut(key)
-                {
-                    current.input(crate::participant::ParticipantInput::Authorization {
-                        revision,
-                        expiry,
-                    });
+                    current.complete_native_resource_cutoff(reference, success);
                     self.registry.wake_rtc(key);
                 }
             }

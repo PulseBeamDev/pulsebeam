@@ -141,6 +141,13 @@ impl NativeControl {
     pub(crate) fn web_profiles(&mut self, profiles: Vec<pulsebeam_proto::native_lite::RtpProfile>) {
         self.handler.use_web(&web_bootstrap(profiles)).unwrap();
     }
+    pub(crate) fn replace_grant(&self, revision: u64, expiry: u64) {
+        self.handler.handoff.replace_grant(
+            revision,
+            pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(expiry),
+        );
+    }
+
     pub(crate) fn command(&self, command: super::ExecutionCommand) {
         assert!(self.handler.handoff.command(command).is_ok());
     }

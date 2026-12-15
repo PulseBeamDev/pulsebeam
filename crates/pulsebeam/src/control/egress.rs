@@ -7,7 +7,6 @@ use pulsebeam_queue as mailbox;
 pub(super) struct CommandBacklog {
     queues: Vec<VecDeque<ShardCommand>>,
     pending: VecDeque<ShardId>,
-    len: usize,
 }
 
 impl CommandBacklog {
@@ -15,7 +14,6 @@ impl CommandBacklog {
         Self {
             queues: (0..shards).map(|_| VecDeque::new()).collect(),
             pending: VecDeque::new(),
-            len: 0,
         }
     }
 
@@ -27,7 +25,6 @@ impl CommandBacklog {
             self.pending.push_back(shard);
         }
         queue.push_back(command);
-        self.len = self.len.saturating_add(1);
     }
 
     pub(super) fn flush(&mut self, router: &mut ShardRouter, budget: usize) -> (usize, bool) {
@@ -59,7 +56,6 @@ impl CommandBacklog {
                     }
                 },
             }
-            self.len = self.len.saturating_sub(1);
             if !queue.is_empty() {
                 self.pending.push_back(shard);
             }
@@ -77,7 +73,6 @@ impl CommandBacklog {
         let shard = self.pending.pop_front()?;
         let queue = self.queues.get_mut(shard.index())?;
         let command = queue.pop_front()?;
-        self.len = self.len.saturating_sub(1);
         if !queue.is_empty() {
             self.pending.push_back(shard);
         }
@@ -85,21 +80,7 @@ impl CommandBacklog {
     }
 
     #[cfg(test)]
-    pub(super) fn back(&self) -> Option<(ShardId, &ShardCommand)> {
-        let shard = *self.pending.back()?;
-        Some((shard, self.queues.get(shard.index())?.back()?))
-    }
-
-    #[cfg(test)]
-    pub(super) fn iter(&self) -> impl Iterator<Item = (ShardId, &ShardCommand)> {
-        self.queues.iter().enumerate().flat_map(|(index, queue)| {
-            queue
-                .iter()
-                .map(move |command| (ShardId::new(index), command))
-        })
-    }
-
     pub(super) fn len(&self) -> usize {
-        self.len
+        self.queues.iter().map(VecDeque::len).sum()
     }
 }

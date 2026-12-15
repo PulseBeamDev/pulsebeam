@@ -2855,25 +2855,12 @@ impl ControllerActor {
                 revision: previous.revision(),
             });
         }
-        let expiry = i64::try_from(verified.expiry.unix_seconds())
+        i64::try_from(verified.expiry.unix_seconds())
             .map_err(|_| ControllerError::AuthorizationRejected)?;
-        // Bound queued imperative work, not live connections or grant lifetimes.
-        const GRANT_COMMAND_BACKLOG_BYTES: usize = 64 * 1024;
-        if self
-            .command_backlog
-            .len()
-            .saturating_add(1)
-            .saturating_mul(std::mem::size_of::<(ShardId, ShardCommand)>())
-            > GRANT_COMMAND_BACKLOG_BYTES
-        {
-            return Err(ControllerError::ServiceUnavailable);
-        }
-        let shard = meta.shard_id;
         let participant = verified.participant_id;
         let lease = previous.replacing(verified, wall_now, runtime_now)?;
         let revision = lease.revision();
         self.install_authorization(participant, request.connection_id, &previous, lease)?;
-        self.send_authorization_update(shard, request.connection_id, revision, Some(expiry));
         Ok(revision)
     }
 
@@ -2926,23 +2913,6 @@ impl ControllerActor {
         }
         self.observe_native_authorization(connection_id, &lease);
         Ok(())
-    }
-
-    fn send_authorization_update(
-        &mut self,
-        shard: ShardId,
-        connection_id: ConnectionId,
-        revision: u64,
-        expiry: Option<i64>,
-    ) {
-        self.command_backlog.push_back((
-            shard,
-            ShardCommand::AuthorizationResult {
-                connection_id,
-                revision,
-                expiry,
-            },
-        ));
     }
 }
 
@@ -5285,10 +5255,7 @@ mod replacement_tests {
                     Err(ControllerError::GrantGone)
                 ));
                 assert!(actor.core.registry.get_participant(&participant).is_none());
-                assert!(!actor.command_backlog.iter().any(|(_, command)| matches!(
-                    command,
-                    ShardCommand::AuthorizationResult { .. }
-                )));
+                assert!(endpoint.grant_update().is_none());
                 CloseReason::AuthorizationRevoked
             } else {
                 let replacement = actor.core.reserve_transport(shard, now);
@@ -7484,6 +7451,15 @@ mod replacement_tests {
                 now,
             )
             .unwrap();
+        let (handoff, mut endpoint) =
+            super::super::native::handoff::pair(connection, actor.native_ready_tx.clone());
+        actor.native_connections.insert(
+            connection,
+            NativeService {
+                handler: StateProtocolHandler::new(participant_id, Some(room_id), None, handoff),
+                deadline: None,
+            },
+        );
         let verified = VerifiedAuthorization {
             token_id: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
             grants: full_grants("*"),
@@ -7534,13 +7510,7 @@ mod replacement_tests {
         assert_eq!(accepted.expiry().unix_seconds(), unix_now + 120);
         assert_eq!(accepted.authority.token_id, verified.token_id);
         assert_eq!(actor.authorization_expiries.len(), 1);
-        assert!(matches!(
-            &actor.command_backlog.back().unwrap().1,
-            ShardCommand::AuthorizationResult {
-                expiry: Some(_),
-                ..
-            }
-        ));
+        assert_eq!(endpoint.grant_update(), Some((2, verified.expiry)));
         let mut narrowed = verified.clone();
         narrowed.expiry = AuthorizationExpiry::from_unix_seconds(unix_now + 30);
         let request = || ReplaceAuthorization {
@@ -7577,10 +7547,7 @@ mod replacement_tests {
             3
         );
         assert_eq!(actor.authorization_expiries.len(), 1);
-        assert!(matches!(&actor.command_backlog.back().unwrap().1,
-            ShardCommand::AuthorizationResult { revision: 3, expiry: Some(expiry), .. }
-                if *expiry == i64::try_from(unix_now + 30).unwrap()));
-        let delivered = actor.command_backlog.len();
+        assert_eq!(endpoint.grant_update(), Some((3, narrowed.expiry)));
         assert!(matches!(
             actor.replace_authorization(request(), now, pulsebeam_runtime::time::Instant::now()),
             Err(ControllerError::AuthorizationPrecondition { revision: 3 })
@@ -7589,11 +7556,10 @@ mod replacement_tests {
             replace(&mut actor, verified.clone(), 1),
             Err(ControllerError::AuthorizationPrecondition { revision: 3 })
         ));
-        assert_eq!(actor.command_backlog.len(), delivered);
+        assert!(endpoint.grant_update().is_none());
         let mut unrepresentable = request();
         unrepresentable.expected_revision = 3;
         unrepresentable.authorization.expiry = AuthorizationExpiry::from_unix_seconds(u64::MAX);
-        let queued = actor.command_backlog.len();
         assert!(matches!(
             actor.replace_authorization(
                 unrepresentable,
@@ -7611,7 +7577,7 @@ mod replacement_tests {
                 .authorization,
             Some(current.clone())
         );
-        assert_eq!(actor.command_backlog.len(), queued);
+        assert!(endpoint.grant_update().is_none());
         for invalid in [
             {
                 let mut value = request();
@@ -7659,7 +7625,7 @@ mod replacement_tests {
             actor.replace_authorization(stale, now, pulsebeam_runtime::time::Instant::now()),
             Err(ControllerError::GrantGone)
         ));
-        assert_eq!(actor.command_backlog.len(), delivered);
+        assert!(endpoint.grant_update().is_none());
         assert_eq!(
             actor
                 .core
@@ -7684,7 +7650,7 @@ mod replacement_tests {
                 .get_participant(&participant_id)
                 .is_none()
         );
-        assert_eq!(actor.command_backlog.len(), delivered);
+        assert!(endpoint.grant_update().is_none());
     }
 
     #[test]

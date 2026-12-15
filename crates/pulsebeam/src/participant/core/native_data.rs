@@ -242,13 +242,14 @@ impl Connection {
         execution_bytes(label).saturating_add(monitor)
     }
 
-    pub(super) fn observe_native_terminal(&mut self) {
-        if !self.native_terminal
-            && self
-                .native_handoff
-                .as_ref()
-                .is_some_and(EndpointHandoff::execution_stopped)
-        {
+    pub(super) fn observe_native_authority(&mut self) {
+        if self.native_terminal {
+            return;
+        }
+        let Some(handoff) = &mut self.native_handoff else {
+            return;
+        };
+        if handoff.execution_stopped() {
             self.native_terminal = true;
             // Fence media and topic I/O without blocking the terminal resource datagram.
             self.authorization_expiry =
@@ -256,6 +257,11 @@ impl Connection {
             self.quiesce_native_data();
             self.quiesce_native_receivers();
             self.quiesce_native_rtp();
+        } else if let Some((revision, expiry)) = handoff.grant_update()
+            && revision > self.authorization_revision
+        {
+            self.authorization_revision = revision;
+            self.authorization_expiry = Some(expiry);
         }
     }
 
@@ -428,6 +434,8 @@ impl Connection {
         command: ExecutionCommand,
         events: &mut impl ParticipantSink,
     ) {
+        // The controller may have renewed between the turn and this dequeue.
+        self.observe_native_authority();
         match command.into_action() {
             ExecutionAction::Prepare { work, resource } => {
                 if !self.admit_native_preparation(work) {

@@ -131,11 +131,6 @@ impl std::fmt::Debug for ConnectionConfig {
     }
 }
 
-pub(crate) enum ParticipantInput {
-    PublicationCutoff { reference: u64, success: bool },
-    Authorization { revision: u64, expiry: Option<i64> },
-}
-
 impl ConnectionConfig {
     pub fn ufrag(&self) -> String {
         self.resources.local_ufrag.clone()
@@ -336,7 +331,6 @@ pub struct Connection {
     native_terminal: bool,
     web_resource_channel: Option<crate::media::ChannelId>,
     web_resource_sequence: u16,
-    renewal_pending: bool,
     authorization_expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     authorization_revision: u64,
     last_slow_poll: Instant,
@@ -400,7 +394,6 @@ impl Connection {
             native_terminal: false,
             web_resource_channel: None,
             web_resource_sequence: 0,
-            renewal_pending: false,
             authorization_expiry: cfg.authorization_expiry,
             authorization_revision: u64::from(cfg.authorization_expiry.is_some()),
             last_slow_poll: now,
@@ -511,38 +504,6 @@ impl Connection {
                 {
                     self.upstream.unbind_track_handle(publication_id, key);
                 }
-            }
-        }
-    }
-
-    pub(crate) fn input(&mut self, input: ParticipantInput) {
-        match input {
-            ParticipantInput::Authorization { revision, expiry } => {
-                if self.native_terminal {
-                    return;
-                }
-                if revision > self.authorization_revision
-                    && let Some(expiry) = expiry
-                {
-                    let Ok(expiry_seconds) = u64::try_from(expiry) else {
-                        return;
-                    };
-                    self.authorization_revision = revision;
-                    self.authorization_expiry = Some(
-                        pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(
-                            expiry_seconds,
-                        ),
-                    );
-                    self.renewal_pending = false;
-                } else if revision == self.authorization_revision
-                    && expiry.is_none()
-                    && self.renewal_pending
-                {
-                    self.renewal_pending = false;
-                }
-            }
-            ParticipantInput::PublicationCutoff { reference, success } => {
-                self.complete_native_resource_cutoff(reference, success);
             }
         }
     }
@@ -787,7 +748,7 @@ impl Connection {
     }
 
     pub(crate) fn turn(&mut self, now: Instant, events: &mut impl ParticipantSink) -> EndpointTurn {
-        self.observe_native_terminal();
+        self.observe_native_authority();
         let mut turn = EndpointTurn {
             udp: UdpWork::default(),
             deadline: None,
@@ -854,7 +815,7 @@ impl Connection {
                 return None;
             }
             work_budget = work_budget.saturating_sub(1);
-            self.observe_native_terminal();
+            self.observe_native_authority();
             self.poll_resource_datagram();
             if self.transport.needs_drain() {
                 match self.poll_rtc(now, events, &mut work_budget) {
@@ -2000,7 +1961,7 @@ impl Connection {
     }
 
     fn evaluate_native_preparations(&mut self, events: &mut impl ParticipantSink) {
-        self.observe_native_terminal();
+        self.observe_native_authority();
         if self.native_terminal {
             return;
         }
@@ -2496,7 +2457,7 @@ mod rtc_clock_tests {
     fn grant_replacement_updates_without_in_band_request_and_fences_stale_completions() {
         let (rtc, mut resources, _) =
             crate::control::application_only_test_connection_and_binding();
-        let (connection_id, _controller, _ready) = execution_handoff(&mut resources);
+        let (connection_id, controller, _ready) = execution_handoff(&mut resources);
         let (mut participant, _) = Connection::new(
             ConnectionConfig {
                 scope: crate::entity::ProjectRoomKey::fixture(
@@ -2514,7 +2475,12 @@ mod rtc_clock_tests {
             },
             std::task::Waker::noop().clone(),
         );
-        assert!(!participant.renewal_pending);
+        let replace = |revision, seconds| {
+            controller.replace_grant(
+                revision,
+                pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(seconds),
+            );
+        };
         let old_scope = crate::participant::policy::ExecutionScope {
             binding: 1,
             sequence: 1,
@@ -2522,39 +2488,34 @@ mod rtc_clock_tests {
         };
         assert!(participant.native_execution.begin(old_scope));
         assert!(participant.native_execution_current(old_scope, 100));
-        participant.input(ParticipantInput::Authorization {
-            revision: 2,
-            expiry: Some(150),
-        });
+        replace(2, 150);
+        participant.observe_native_authority();
         assert_eq!(participant.authorization_revision, 2);
         assert_eq!(
             participant.authorization_expiry.unwrap().unix_seconds(),
             150
         );
-        participant.renewal_pending = true;
-        for (revision, expiry) in [(1, Some(300)), (1, None), (2, Some(400))] {
-            participant.input(ParticipantInput::Authorization { revision, expiry });
-            assert_eq!(participant.authorization_revision, 2);
-            assert_eq!(
-                participant.authorization_expiry.unwrap().unix_seconds(),
-                150
-            );
-            assert!(participant.renewal_pending);
-        }
-        participant.input(ParticipantInput::Authorization {
-            revision: 3,
-            expiry: Some(160),
-        });
-        assert_eq!(participant.authorization_revision, 3);
+        replace(1, 300);
+        replace(2, 400);
+        participant.observe_native_authority();
+        assert_eq!(participant.authorization_revision, 2);
+        assert_eq!(
+            participant.authorization_expiry.unwrap().unix_seconds(),
+            150
+        );
+        replace(3, 155);
+        replace(4, 160);
+        replace(3, 170);
+        participant.observe_native_authority();
+        assert_eq!(participant.authorization_revision, 4);
         assert_eq!(
             participant.authorization_expiry.unwrap().unix_seconds(),
             160
         );
-        assert!(!participant.renewal_pending);
         assert!(!participant.native_execution_current(old_scope, 100));
         let current = crate::participant::policy::ExecutionScope {
             sequence: 2,
-            authorization: 3,
+            authorization: 4,
             ..old_scope
         };
         assert!(participant.native_execution.begin(current));

@@ -1,7 +1,9 @@
 use core::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
 
+use pulsebeam_core::auth::AuthorizationExpiry;
 use pulsebeam_queue as mailbox;
+use pulsebeam_runtime::sync::watch;
 
 use super::{ExecutionCommand, ExecutionCompletion, ExecutionDeferral};
 use crate::entity::ConnectionId;
@@ -122,7 +124,10 @@ struct DatagramOutput {
     terminal: bool,
 }
 
+type Grant = (u64, AuthorizationExpiry);
+
 pub(crate) struct ControllerHandoff {
+    grant: watch::Sender<Option<Grant>>,
     datagrams: mailbox::Receiver<Vec<u8>>,
     facts: mailbox::Receiver<Fact>,
     commands: mailbox::Sender<ExecutionCommand>,
@@ -133,6 +138,7 @@ pub(crate) struct ControllerHandoff {
 }
 
 pub(crate) struct EndpointHandoff {
+    grant: watch::Receiver<Option<Grant>>,
     datagrams: mailbox::Sender<Vec<u8>>,
     facts: mailbox::Sender<Fact>,
     commands: mailbox::Receiver<ExecutionCommand>,
@@ -157,7 +163,9 @@ pub(crate) fn pair(
         sender: readiness,
         endpoint: Default::default(),
     });
+    let (grant_tx, grant_rx) = watch::channel(None);
     let controller = ControllerHandoff {
+        grant: grant_tx,
         datagrams: datagram_rx,
         facts: facts_rx,
         commands: commands_tx,
@@ -167,6 +175,7 @@ pub(crate) fn pair(
         signal: signal.clone(),
     };
     let endpoint = EndpointHandoff {
+        grant: grant_rx,
         datagrams: datagram_tx,
         facts: facts_tx,
         commands: commands_rx,
@@ -178,6 +187,18 @@ pub(crate) fn pair(
 }
 
 impl ControllerHandoff {
+    pub(crate) fn replace_grant(&self, revision: u64, expiry: AuthorizationExpiry) {
+        if self.grant.send_if_modified(|current| {
+            if current.is_some_and(|(installed, _)| installed >= revision) {
+                return false;
+            }
+            *current = Some((revision, expiry));
+            true
+        }) {
+            self.signal.wake_endpoint();
+        }
+    }
+
     pub(crate) fn stop_execution(&self) {
         self.signal
             .state
@@ -268,6 +289,13 @@ impl std::fmt::Debug for EndpointHandoff {
 }
 
 impl EndpointHandoff {
+    pub(crate) fn grant_update(&mut self) -> Option<Grant> {
+        if !self.grant.has_changed().unwrap_or(false) || self.execution_stopped() {
+            return None;
+        }
+        *self.grant.borrow_and_update()
+    }
+
     // The first turn drains anything queued before the endpoint was installed.
     pub(crate) fn bind_wake(&self, wake: &std::task::Waker) {
         assert!(self.signal.endpoint.set(wake.clone()).is_ok());

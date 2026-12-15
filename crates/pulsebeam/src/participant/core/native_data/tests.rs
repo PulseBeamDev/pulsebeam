@@ -557,7 +557,7 @@ fn terminal_handoff_fences_prefetched_and_in_flight_work_without_blocking_output
         participant
             .endpoint
             .execute_native_command(delayed, &mut sink);
-        participant.observe_native_terminal();
+        participant.observe_native_authority();
         if let Some(installation) = retained {
             assert!(
                 participant
@@ -566,10 +566,8 @@ fn terminal_handoff_fences_prefetched_and_in_flight_work_without_blocking_output
                     .is_none()
             );
         }
-        participant.input(ParticipantInput::Authorization {
-            revision: 100,
-            expiry: Some(i64::MAX),
-        });
+        participant.signaling.replace_grant(100, u64::MAX);
+        participant.observe_native_authority();
         assert!(participant.native_terminal);
         assert_eq!(participant.authorization_expiry.unwrap().unix_seconds(), 0);
         assert!(!participant.native_scope_authorized(work.scope(), unix_now()));

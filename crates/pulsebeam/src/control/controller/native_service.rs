@@ -1032,6 +1032,11 @@ impl ControllerActor {
             }
             Err(_) => Err(crate::control::native::OutputError::InvalidObservation),
         };
+        if result.is_ok() {
+            native
+                .handoff
+                .replace_grant(lease.revision(), lease.expiry());
+        }
         self.finish_native_observation(connection, result.map(|_| ()));
     }
 }
