@@ -985,9 +985,9 @@ fn exercise_direct_data_match(
         .expect("the exact match acknowledges the prepared subscription");
     assert_eq!(installed.publication_id, id.as_str());
     assert_eq!(installed.binding_id, reference);
-    let (owner, mut sink) = shard.receiver_with_sink();
+    let owner = shard.receiver();
     for _ in 0..2 {
-        owner.advance_native_source(&mut sink);
+        owner.advance_native_source();
     }
     assert!(!owner.native_receivers.contains_source(id));
     let payload: &[u8] = b"opaque";

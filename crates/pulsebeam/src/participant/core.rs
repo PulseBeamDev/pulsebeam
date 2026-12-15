@@ -696,17 +696,15 @@ impl Connection {
         }
     }
 
-    fn update_downstream_allocations(&mut self, now: Instant) -> bool {
+    fn update_downstream_allocations(&mut self, now: Instant) {
         let receivers = &self.native_receivers;
-        let changed = self
-            .downstream
+        self.downstream
             .update_allocations(now, |output, publication| {
                 receivers.video_source(output, publication)
             });
         if let Some(inbox) = &self.direct_rtp {
             inbox.publish_viewers(self, now, native_data::unix_now());
         }
-        changed
     }
 
     fn refresh_video(&mut self, now: Instant, request: Option<crate::media::KeyframeRequest>) {
@@ -740,14 +738,11 @@ impl Connection {
         self.upstream.poll_slow(now);
         self.native_rtp.poll_stats(&mut self.upstream, now);
         self.native_data.poll_stats(now);
-        let assignments_changed = self.update_downstream_allocations(now);
+        self.update_downstream_allocations(now);
         self.downstream.video.reconcile_subscriptions(events);
         self.refresh_video(now, None);
         self.transport
             .set_desired_bitrate(self.downstream.desired_bitrate());
-        if assignments_changed {
-            self.stage_allocated_rtp_receivers(events);
-        }
     }
 
     pub(crate) fn turn(&mut self, now: Instant, events: &mut impl ParticipantSink) -> EndpointTurn {
@@ -842,7 +837,7 @@ impl Connection {
             }
             debug_assert!(self.transport.deadline().is_some());
 
-            if self.advance_native_source(events) {
+            if self.advance_native_source() {
                 continue;
             }
 
@@ -859,14 +854,11 @@ impl Connection {
             }
 
             if self.downstream.dirty_allocation {
-                let assignments_changed = self.update_downstream_allocations(now);
+                self.update_downstream_allocations(now);
                 self.transport
                     .set_desired_bitrate(self.downstream.desired_bitrate());
                 self.downstream.video.reconcile_subscriptions(events);
                 self.refresh_video(now, None);
-                if assignments_changed {
-                    self.stage_allocated_rtp_receivers(events);
-                }
                 self.transport.mark_needs_drain();
                 continue;
             }

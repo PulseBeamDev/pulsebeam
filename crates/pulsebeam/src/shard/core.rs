@@ -316,27 +316,8 @@ impl ShardExecution {
             return None;
         }
         let installed = self.runtime.install_live_network_child(child, lifetime)?;
-        self.wake_installed_fabric_receivers(track, child.input.publication);
+        self.bind_import_receivers(track);
         Some(installed)
-    }
-
-    fn wake_installed_fabric_receivers(
-        &mut self,
-        track: crate::keys::TrackHandle,
-        publication: crate::entity::PublicationKey,
-    ) {
-        if publication.kind() != crate::entity::TrackKind::Data
-            || self.runtime.imported_source(track).is_some()
-        {
-            self.bind_import_receivers(track);
-        } else {
-            for member in self.runtime.fabric_subscribers(track) {
-                if let Some(receiver) = self.registry.resolve_mut(member) {
-                    receiver.wake_fabric_receiver(publication);
-                    self.registry.wake_rtc(member);
-                }
-            }
-        }
     }
 
     fn has_planned_subscribers(&self, track: crate::keys::TrackHandle) -> bool {
@@ -596,12 +577,6 @@ impl ShardExecution {
         self.update_fabric_demand(track, change.publication, previous);
         for (destination, _) in subscribe {
             self.bind_import_receiver(track, destination);
-            if change.publication.kind() == crate::entity::TrackKind::Data
-                && let Some(receiver) = self.registry.resolve_mut(destination)
-            {
-                receiver.wake_fabric_receiver(change.publication);
-                self.registry.wake_rtc(destination);
-            }
         }
         change.revoke.len().saturating_add(change.subscribe.len())
     }
@@ -652,19 +627,6 @@ impl ShardExecution {
                 self.registry.wake_rtc(destination);
             }
         }
-    }
-
-    fn stage_local_rtp_receiver(&mut self, destination: ParticipantHandle, reference: u64) {
-        let Some(receiver) = self.registry.resolve_mut(destination) else {
-            return;
-        };
-        let Some(track) = receiver
-            .local_rtp_receiver(reference)
-            .or_else(|| receiver.pending_data_source(reference))
-        else {
-            return;
-        };
-        self.bind_import_receiver(track, destination);
     }
 
     fn deliver_udp(&mut self, frame: ShardFrame) {
@@ -764,14 +726,6 @@ impl ShardExecution {
                 ParticipantEvent::Control(ev) => {
                     self.pipeline.push_shard_event(ev);
                 }
-                ParticipantEvent::Internal(ev) => match ev {
-                    crate::shard::events::ShardInternalEvent::StageLocalRtpReceiver {
-                        receiver,
-                        reference,
-                    } => {
-                        self.stage_local_rtp_receiver(receiver, reference);
-                    }
-                },
             }
         }
         processed

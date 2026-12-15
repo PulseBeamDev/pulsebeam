@@ -352,10 +352,7 @@ impl Connection {
         }
     }
 
-    pub(in crate::participant::core) fn advance_native_source(
-        &mut self,
-        events: &mut impl ParticipantSink,
-    ) -> bool {
+    pub(super) fn advance_native_source(&mut self) -> bool {
         let Some(id) = self.native_receivers.source_work.pop_front() else {
             return false;
         };
@@ -386,7 +383,7 @@ impl Connection {
             return true;
         };
         source.cursor = reference;
-        let (handle, retired, bound) = (source.handle, source.retired, source.bound);
+        let (handle, retired) = (source.handle, source.retired);
         self.native_receivers.source_work.push_back(id);
         if retired {
             self.native_resource_ended(reference);
@@ -396,16 +393,6 @@ impl Connection {
             return true;
         };
         if receiver.transport.data().is_some() && !receiver.installed() {
-            if receiver.opened
-                && bound
-                && handle.is_some()
-                && receiver
-                    .preparation
-                    .as_ref()
-                    .is_some_and(|(_, policy)| policy.enabled)
-            {
-                events.stage_local_rtp_receiver(reference);
-            }
             return true;
         }
         receiver.handle = handle;
@@ -417,9 +404,6 @@ impl Connection {
         if self.apply_native_receiver_gate(reference, ready).is_err() {
             self.disconnect(DisconnectReason::SignalingOutput);
             return true;
-        }
-        if ready && self.local_rtp_receiver(reference).is_some() {
-            events.stage_local_rtp_receiver(reference);
         }
         self.record_native_resource_observation(
             crate::participant::policy::ResourceObservation::Receiver {
@@ -706,31 +690,6 @@ impl Connection {
             events.set_owned_subscription(reference, room, source, true);
             self.native_receivers.queue_source(*source.as_bytes());
         }
-    }
-
-    pub(crate) fn wake_fabric_receiver(&mut self, publication: crate::entity::PublicationKey) {
-        self.native_receivers.queue_source(*publication.as_bytes());
-    }
-
-    pub(crate) fn pending_data_source(&self, reference: u64) -> Option<TrackHandle> {
-        let receiver = self.native_receivers.receivers.get(&reference)?;
-        let (work, policy) = receiver.preparation.as_ref()?;
-        self.native_preparation_time(*work)?;
-        let data = receiver.transport.data()?;
-        let source = self
-            .native_receivers
-            .sources
-            .get(receiver.source.as_bytes())?;
-        if !policy.enabled
-            || !receiver.opened
-            || receiver.retiring
-            || source.retired
-            || !source.bound
-            || source.track.fabric_data_source() != data.incarnation
-        {
-            return None;
-        }
-        source.handle
     }
 
     pub(super) fn direct_native_rtp_output(
@@ -1055,19 +1014,9 @@ impl Connection {
         rtp.fid()
     }
 
-    pub(super) fn stage_allocated_rtp_receivers(&self, events: &mut impl ParticipantSink) {
-        for (&reference, receiver) in &self.native_receivers.receivers {
-            if receiver.video.is_some() && self.ready_rtp_binding(receiver).is_some() {
-                events.stage_local_rtp_receiver(reference);
-            }
-        }
-    }
-
-    pub(crate) fn local_rtp_receiver(&self, reference: u64) -> Option<TrackHandle> {
-        self.ready_rtp_binding(self.native_receivers.receivers.get(&reference)?)
-    }
-
-    fn ready_rtp_binding(&self, receiver: &Receiver) -> Option<TrackHandle> {
+    #[cfg(test)]
+    pub(super) fn local_rtp_receiver(&self, reference: u64) -> Option<TrackHandle> {
+        let receiver = self.native_receivers.receivers.get(&reference)?;
         if self.native_receivers.receiver_ready(receiver)
             && matches!(receiver.transport, ReceiveTransport::Rtp(_))
         {
@@ -1185,9 +1134,6 @@ impl Connection {
         receiver.enabled = enabled;
         receiver.handle = handle;
         events.set_owned_subscription(reference, receiver.source_room, receiver.source, enabled);
-        if ready && self.local_rtp_receiver(reference).is_some() {
-            events.stage_local_rtp_receiver(reference);
-        }
         self.record_native_preparation(work, Ok(ResourceExecution::Receiver(execution)), now);
     }
 

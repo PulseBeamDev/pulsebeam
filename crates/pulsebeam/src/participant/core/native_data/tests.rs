@@ -212,7 +212,7 @@ impl NativeParticipant {
         sink: &mut impl ParticipantSink,
     ) -> bool {
         self.pump(sink);
-        let progressed = self.endpoint.advance_native_source(sink);
+        let progressed = self.endpoint.advance_native_source();
         self.service_control();
         progressed
     }

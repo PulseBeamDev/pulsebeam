@@ -385,20 +385,12 @@ impl VideoAllocator {
         self.slots.insert(slot);
     }
 
-    /// Runs one allocation pass.
-    ///
-    /// Returns `(desired, assignments_changed, unfunded)`, where `unfunded` is
-    /// the cost of the cheapest layer the allocator was allowed to forward and
-    /// could not afford. `None` means everything it wanted fit.
-    ///
-    /// Only the allocator knows this; it cannot be recovered from a bitrate
-    /// afterwards, which is why it is reported rather than inferred.
     pub fn update_allocations<'a>(
         &mut self,
         now: Instant,
         available_bandwidth: Bitrate,
         owned_source: impl Fn(VideoOutput, PublicationKey) -> Option<&'a Track>,
-    ) -> (Bitrate, bool, Option<Bitrate>) {
+    ) -> Bitrate {
         let available_bandwidth = available_bandwidth.max(MIN_ESTIMATE).min(MAX_BANDWIDTH);
         // 1. Prepare the input views
         let mut views: Vec<SlotView> = self
@@ -514,11 +506,6 @@ impl VideoAllocator {
             }
         }
 
-        // What it would take to unblock the cheapest thing the allocator wanted
-        // and could not fund. `None` means everything it was allowed to forward
-        // fit.
-        let unfunded = engine.cheapest_unfunded(&views, &decisions);
-
         let mut changed = false;
         for view in &views {
             let Some(decision) = decisions.get(view.key) else {
@@ -557,7 +544,7 @@ impl VideoAllocator {
             log_allocation(self.ctx, available_bandwidth, desired, &decisions, &views);
         }
 
-        (desired, changed, unfunded)
+        desired
     }
 
     #[cfg(test)]
@@ -1969,26 +1956,6 @@ impl AllocationEngine {
             })
             .collect()
     }
-
-    /// The cheapest layer the allocator was allowed to forward and could not
-    /// afford, if any. See [`Self::eligible_but_unfunded`].
-    ///
-    /// This is an allocation shortfall, not spare path capacity or permission
-    /// to reset the transport estimate.
-    pub fn cheapest_unfunded<'a>(
-        &self,
-        slots: &'a [SlotView<'a>],
-        decisions: &SecondaryMap<DownstreamSlotKey, AllocationDecision<'a>>,
-    ) -> Option<Bitrate> {
-        slots
-            .iter()
-            .filter(|slot| self.eligible_but_unfunded(slot))
-            .filter_map(|slot| match decisions.get(slot.key) {
-                Some(AllocationDecision::Pause(_, needed)) => Some(*needed),
-                _ => None,
-            })
-            .min_by(|a, b| a.as_f64().total_cmp(&b.as_f64()))
-    }
 }
 
 #[cfg(test)]
@@ -2889,7 +2856,7 @@ mod assignment_tests {
             },
             true,
         );
-        let (desired, _, _) = allocator.update_allocations(
+        let desired = allocator.update_allocations(
             Instant::now(),
             Bitrate::from(5_000_000),
             |output, publication| {

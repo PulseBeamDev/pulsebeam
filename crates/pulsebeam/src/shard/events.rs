@@ -23,7 +23,6 @@ pub(super) enum ParticipantEvent {
     Binding(ParticipantBindingEvent),
     Lifecycle(ParticipantLifecycleEvent),
     Control(ShardEvent),
-    Internal(ShardInternalEvent),
 }
 
 pub enum ParticipantBindingEvent {
@@ -49,13 +48,6 @@ pub enum ParticipantLifecycleEvent {
     Exited {
         participant_id: ParticipantId,
         connection_id: ConnectionId,
-    },
-}
-
-pub(super) enum ShardInternalEvent {
-    StageLocalRtpReceiver {
-        receiver: ParticipantHandle,
-        reference: u64,
     },
 }
 
@@ -226,17 +218,6 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
                 ParticipantLifecycleEvent::Exited {
                     participant_id: self.id,
                     connection_id: self.connection_id,
-                },
-            ));
-    }
-
-    fn stage_local_rtp_receiver(&mut self, reference: u64) {
-        self.pipeline
-            .participant_events
-            .push_back(ParticipantEvent::Internal(
-                ShardInternalEvent::StageLocalRtpReceiver {
-                    receiver: self.key,
-                    reference,
                 },
             ));
     }

@@ -179,14 +179,12 @@ impl Downstream {
         &mut self,
         now: Instant,
         owned_source: impl Fn(VideoOutput, PublicationKey) -> Option<&'a Track>,
-    ) -> bool {
+    ) {
         self.available_bandwidth.tick(now);
         self.dirty_allocation = false;
-        let (desired, assignments_changed, _) =
+        self.last_desired =
             self.video
                 .update_allocations(now, self.available_bandwidth.current(), owned_source);
-        self.last_desired = desired;
-        assignments_changed
     }
 
     pub(crate) fn desired_bitrate(&self) -> Bitrate {

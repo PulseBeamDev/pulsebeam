@@ -25,7 +25,6 @@ pub(crate) trait ParticipantSink {
     fn unsubscribe_owned(&mut self, reference: u64, source_room: crate::entity::ProjectRoomKey);
     fn exit(&mut self);
 
-    fn stage_local_rtp_receiver(&mut self, reference: u64);
     fn source_ready(
         &mut self,
         meta: TrackMeta,
@@ -114,8 +113,6 @@ pub mod test_utils {
         fn exit(&mut self) {
             self.exit_count = self.exit_count.saturating_add(1);
         }
-
-        fn stage_local_rtp_receiver(&mut self, _reference: u64) {}
 
         fn source_ready(
             &mut self,
