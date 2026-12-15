@@ -340,7 +340,7 @@ pub(in crate::tests) async fn receive(
     )
     .then_some(180);
     let mut spec = video_subscription(publication, binding, ceiling);
-    if let Check::WanRepair {
+    let installed = if let Check::WanRepair {
         publisher, track, ..
     }
     | Check::ColdStart {
@@ -351,13 +351,13 @@ pub(in crate::tests) async fn receive(
             viewer
                 .lookup_video("stage", publisher, track, publication)
                 .await?;
-            install(&mut viewer, reference, reference, &spec).await
+            viewer.install(reference, reference, &spec).await
         })
         .await
-        .context("VP9 logical subscription did not install")??;
+        .context("VP9 logical subscription did not install")??
     } else {
-        install(&mut viewer, reference, reference, &spec).await?;
-    }
+        viewer.install(reference, reference, &spec).await?
+    };
     start_replay()?;
     match check {
         Check::WanRepair {
@@ -440,11 +440,24 @@ pub(in crate::tests) async fn receive(
             let (binding, replacement_sink) =
                 outputs.next().context("missing replacement VP9 slot")?;
             tokio::time::timeout(Duration::from_secs(21), async {
-                let retired = viewer.result().await?;
-                anyhow::ensure!(
-                    matches!(retired, wire::control_result::Outcome::Gone(_)),
-                    "original binding not fenced: {retired:?}"
-                );
+                use wire::control_result::Outcome;
+                loop {
+                    match viewer.result().await? {
+                        Outcome::Live(live)
+                            if live.publication_id == publication
+                                && live.track.as_ref() == Some(&installed) => {}
+                        Outcome::Gone(failure)
+                            if failure.code() == wire::FailureCode::ResourceGone =>
+                        {
+                            break;
+                        }
+                        other => anyhow::bail!("original binding changed before cutoff: {other:?}"),
+                    }
+                    anyhow::ensure!(
+                        viewer.playback(sink).try_next_frame().is_none(),
+                        "viewer decoded during transient route settlement"
+                    );
+                }
                 pulsebeam_sim_net::set_path(
                     edge.0.ip(),
                     edge.1.ip(),
