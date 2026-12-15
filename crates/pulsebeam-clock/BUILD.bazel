@@ -49,6 +49,7 @@ py_test(
     main = AFFINE_PROOF,
     args = ["$(rootpath :unit_tests)"] + ["$(rootpath :%s)" % path for path in AFFINE_PROOF_INPUTS],
     data = [":unit_tests"] + AFFINE_PROOF_INPUTS,
+    visibility = ["//:__pkg__"],
     deps = ["//tools:proof_receipt", "//tools:proof_resources"],
 )
 
