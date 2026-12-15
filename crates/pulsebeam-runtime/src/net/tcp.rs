@@ -99,7 +99,7 @@ fn bind_native(addr: SocketAddr, ipv6_only: bool) -> io::Result<TcpListener> {
 /// A framed TCP connection. Framing limits and protocol policy belong to the caller.
 pub type Connection = TcpStream;
 pub type Reader = pulsebeam_tcp::FrameReader<OwnedReadHalf>;
-pub type Writer = pulsebeam_tcp::FrameWriter<OwnedWriteHalf>;
+pub type Writer<W = OwnedWriteHalf> = pulsebeam_tcp::FrameWriter<W>;
 
 pub fn split(connection: Connection, max_frame_bytes: usize) -> io::Result<(Reader, Writer)> {
     pulsebeam_tcp::framed(connection.into_split(), max_frame_bytes)

@@ -51,12 +51,7 @@ pub fn framed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     (read, write): (R, W),
     max_frame_bytes: usize,
 ) -> io::Result<(FrameReader<R>, FrameWriter<W>)> {
-    if max_frame_bytes > usize::from(u16::MAX) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "RFC 4571 limit exceeds u16",
-        ));
-    }
+    let writer = FrameWriter::new(write, max_frame_bytes)?;
     Ok((
         FrameReader {
             io: read,
@@ -67,10 +62,7 @@ pub fn framed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             payload_read: 0,
             ended: false,
         },
-        FrameWriter {
-            io: write,
-            max: max_frame_bytes,
-        },
+        writer,
     ))
 }
 
@@ -150,43 +142,64 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 }
 
 impl<W: AsyncWrite + Unpin> FrameWriter<W> {
+    pub fn new(io: W, max: usize) -> io::Result<Self> {
+        if max > usize::from(u16::MAX) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RFC 4571 limit exceeds u16",
+            ));
+        }
+        Ok(Self { io, max })
+    }
+
     /// Write one complete frame, preserving FIFO order across completed sends.
     ///
     /// Cancellation or an I/O error can leave a partial frame on the wire. The
     /// caller must retire the stream, never retry or send another frame on it.
     pub async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
-        self.send_checked(packet, |_| Ok(())).await
+        self.send_checked(packet, |_| true).await.map(|_| ())
     }
 
-    /// Check the caller's write permission before each underlying write, including
-    /// between the frame header and payload. On denial, retire the stream.
+    /// Check permission before each underlying write. `Ok(false)` means no bytes
+    /// were written and the next frame may proceed. Any error requires retirement.
     pub async fn send_checked(
         &mut self,
         packet: &[u8],
-        mut check: impl FnMut(&mut Context<'_>) -> io::Result<()>,
-    ) -> io::Result<()> {
+        mut allowed: impl FnMut(&mut Context<'_>) -> bool,
+    ) -> io::Result<bool> {
         let len = u16::try_from(packet.len())
             .ok()
             .filter(|_| packet.len() <= self.max)
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "RFC 4571 frame exceeds limit")
             })?;
+        let mut started = false;
         for mut remaining in [len.to_be_bytes().as_slice(), packet] {
             while !remaining.is_empty() {
-                let written = poll_fn(|cx| {
-                    if let Err(error) = check(cx) {
-                        return Poll::Ready(Err(error));
+                let Some(written) = poll_fn(|cx| {
+                    if !allowed(cx) {
+                        return Poll::Ready(Ok(None));
                     }
-                    Pin::new(&mut self.io).poll_write(cx, remaining)
+                    Pin::new(&mut self.io)
+                        .poll_write(cx, remaining)
+                        .map_ok(Some)
                 })
-                .await?;
+                .await?
+                else {
+                    return if started {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    } else {
+                        Ok(false)
+                    };
+                };
+                started = true;
                 if written == 0 {
                     return Err(io::ErrorKind::WriteZero.into());
                 }
                 remaining = remaining.get(written..).ok_or(io::ErrorKind::InvalidData)?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -319,19 +332,18 @@ mod tests {
                     .unwrap();
                     {
                         let mut send = pin!(old.send_checked(packet, |_| {
-                            if matches!(ending, Ending::Revoke) && old_wire.borrow().len() == cut {
-                                return Err(io::ErrorKind::PermissionDenied.into());
-                            }
-                            Ok(())
+                            !matches!(ending, Ending::Revoke) || old_wire.borrow().len() != cut
                         }));
                         let first = send.as_mut().poll(&mut cx);
-                        if matches!(ending, Ending::Revoke) {
+                        if matches!(ending, Ending::Revoke) && cut == 0 {
+                            assert!(matches!(first, Poll::Ready(Ok(false))));
+                        } else if matches!(ending, Ending::Revoke) {
                             let Poll::Ready(Err(error)) = first else {
                                 panic!("authorization was not checked at byte {cut}");
                             };
                             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
                         } else if cut == wire.len() {
-                            assert!(matches!(first, Poll::Ready(Ok(()))));
+                            assert!(matches!(first, Poll::Ready(Ok(true))));
                         } else {
                             assert!(first.is_pending());
                         }
@@ -342,7 +354,7 @@ mod tests {
                                     disposition.set(WriteDisposition::Resume);
                                     assert!(matches!(
                                         send.as_mut().poll(&mut cx),
-                                        Poll::Ready(Ok(()))
+                                        Poll::Ready(Ok(true))
                                     ));
                                 }
                                 Ending::Close | Ending::Revoke => {} // Retire the writer below.

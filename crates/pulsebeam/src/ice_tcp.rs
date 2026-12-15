@@ -639,28 +639,17 @@ async fn flow(
             }
         }
     };
-    drive_adopted(
-        writer,
-        outgoing,
-        read,
-        &cancel,
-        limits.stalled_io_timeout,
-        async |writer: &mut tcp::Writer, packet, check| writer.send_checked(packet, check).await,
-    )
-    .await
+    drive_adopted(writer, outgoing, read, &cancel, limits.stalled_io_timeout).await
 }
-
-type WriteCheck<'a> = dyn FnMut(&mut std::task::Context<'_>) -> io::Result<()> + Send + 'a;
 
 // The writer, in-flight send and queue are all owned by this incarnation.
 // Leaving the select retires them together, rather than retrying on a new flow.
-async fn drive_adopted<W>(
-    mut writer: W,
+async fn drive_adopted<W: pulsebeam_runtime::io::AsyncWrite + Unpin>(
+    mut writer: tcp::Writer<W>,
     mut outgoing: mpsc::Receiver<TcpWrite>,
     read: impl Future<Output = io::Result<()>>,
     cancel: &CancellationToken,
     stalled_io_timeout: Duration,
-    mut send: impl AsyncFnMut(&mut W, &[u8], &mut WriteCheck<'_>) -> io::Result<()>,
 ) -> io::Result<()> {
     let write = async {
         while let Some(packet) = outgoing.recv().await {
@@ -669,30 +658,19 @@ async fn drive_adopted<W>(
                 mut done,
                 direct,
             } = packet;
-            let revoked = || {
-                direct
-                    .as_ref()
-                    .is_some_and(|authority| !authority.is_live())
-            };
-            if revoked() || done.as_ref().is_some_and(oneshot::Sender::is_closed) {
-                continue;
-            }
-            let mut check = |cx: &mut std::task::Context<'_>| {
-                if cancel.is_cancelled()
-                    || done
+            let write = writer.send_checked(&payload, |cx| {
+                !cancel.is_cancelled()
+                    && !done
                         .as_mut()
                         .is_some_and(|done| done.poll_closed(cx).is_ready())
-                {
-                    Err(io::ErrorKind::Interrupted.into())
-                } else if revoked() {
-                    Err(io::ErrorKind::PermissionDenied.into())
-                } else {
-                    Ok(())
-                }
-            };
-            let write = send(&mut writer, &payload, &mut check);
+                    && direct
+                        .as_ref()
+                        .is_none_or(crate::fabric::WritePermit::is_live)
+            });
             match time::timeout(stalled_io_timeout, write).await {
-                Ok(result) => result?,
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => continue,
+                Ok(Err(error)) => return Err(error),
                 Err(error) => {
                     metrics::counter!("ice_tcp_stalled_write_close").increment(1);
                     return Err(io::Error::other(error));

@@ -136,8 +136,8 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
 fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
     use std::{
         cell::{Cell, RefCell},
-        future::{pending, poll_fn},
-        pin::pin,
+        future::pending,
+        pin::{Pin, pin},
         task::{Context, Poll, Waker},
     };
 
@@ -150,7 +150,7 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
 
     struct LocalWriter<'a> {
         wire: &'a RefCell<Vec<u8>>,
-        split: Option<usize>,
+        remaining: usize,
         disposition: &'a Cell<Disposition>,
         closed: &'a Cell<bool>,
     }
@@ -161,34 +161,33 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
         }
     }
 
-    impl LocalWriter<'_> {
-        async fn send(&mut self, packet: &[u8], check: &mut WriteCheck<'_>) -> io::Result<()> {
-            poll_fn(|cx| Poll::Ready(check(cx))).await?;
-            // Script a prefix from the local writer. Real short byte writes and
-            // framing are checked independently against raw bytes in pulsebeam-tcp.
-            let wire = match packet {
-                b"abc" => b"\0\x03abc".as_slice(),
-                b"queued" => b"\0\x06queued",
-                b"new" => b"\0\x03new",
-                _ => panic!("unexpected queued packet: {packet:?}"),
+    impl pulsebeam_runtime::io::AsyncWrite for LocalWriter<'_> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let count = if self.remaining == 0 {
+                match self.disposition.get() {
+                    Disposition::Hold => return Poll::Pending,
+                    Disposition::Resume => bytes.len(),
+                    Disposition::Fail => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                }
+            } else {
+                let count = self.remaining.min(bytes.len());
+                self.remaining -= count;
+                count
             };
-            let cut = self.split.take().unwrap_or(wire.len());
-            self.wire.borrow_mut().extend_from_slice(&wire[..cut]);
-            if cut < wire.len() {
-                poll_fn(|cx| {
-                    if let Err(error) = check(cx) {
-                        return Poll::Ready(Err(error));
-                    }
-                    match self.disposition.get() {
-                        Disposition::Hold => Poll::Pending,
-                        Disposition::Resume => Poll::Ready(Ok(())),
-                        Disposition::Fail => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-                    }
-                })
-                .await?;
-                self.wire.borrow_mut().extend_from_slice(&wire[cut..]);
-            }
-            Ok(())
+            self.wire.borrow_mut().extend_from_slice(&bytes[..count]);
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
         }
     }
 
@@ -217,19 +216,20 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                 let old_closed = Cell::new(false);
                 let disposition = Cell::new(Disposition::Hold);
                 let mut old_owner = pin!(drive_adopted(
-                    LocalWriter {
-                        wire: &old_wire,
-                        closed: &old_closed,
-                        split: Some(cut),
-                        disposition: &disposition
-                    },
+                    tcp::Writer::new(
+                        LocalWriter {
+                            wire: &old_wire,
+                            closed: &old_closed,
+                            remaining: cut,
+                            disposition: &disposition
+                        },
+                        32
+                    )
+                    .unwrap(),
                     outgoing,
                     pending(),
                     &old.cancel,
                     Duration::from_secs(2),
-                    async |socket: &mut LocalWriter<'_>, packet, check| socket
-                        .send(packet, check)
-                        .await,
                 ));
                 let mut expired = old
                     .try_send_tracked(
@@ -268,19 +268,20 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                 let fresh_closed = Cell::new(false);
                 let fresh_disposition = Cell::new(Disposition::Resume);
                 let mut fresh_owner = pin!(drive_adopted(
-                    LocalWriter {
-                        wire: &fresh_wire,
-                        closed: &fresh_closed,
-                        split: None,
-                        disposition: &fresh_disposition
-                    },
+                    tcp::Writer::new(
+                        LocalWriter {
+                            wire: &fresh_wire,
+                            closed: &fresh_closed,
+                            remaining: 0,
+                            disposition: &fresh_disposition
+                        },
+                        32
+                    )
+                    .unwrap(),
                     outgoing,
                     pending(),
                     &replacement.cancel,
                     Duration::from_secs(2),
-                    async |socket: &mut LocalWriter<'_>, packet, check| socket
-                        .send(packet, check)
-                        .await,
                 ));
                 let mut fresh_receipt = replacement
                     .try_send_tracked(b"new".to_vec(), permit.clone())
@@ -351,13 +352,25 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                         assert_eq!(outcome, Some(fully_written));
                         &old_frame[..cut]
                     }
+                    Ending::Revoke if cut == 0 => {
+                        drop(old_receipt.take());
+                        disposition.set(Disposition::Resume);
+                        assert!(old_owner.as_mut().poll(&mut cx).is_pending());
+                        assert!(!old_closed.get());
+                        old.cancel.cancel();
+                        assert!(matches!(
+                            old_owner.as_mut().poll(&mut cx),
+                            Poll::Ready(Ok(()))
+                        ));
+                        b"\0\x06queued".as_slice()
+                    }
                     Ending::Revoke => {
                         drop(old_receipt.take());
                         disposition.set(Disposition::Resume);
                         let Poll::Ready(Err(error)) = old_owner.as_mut().poll(&mut cx) else {
                             panic!("revoked write resumed at {cut}");
                         };
-                        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
                         &old_frame[..cut]
                     }
                     Ending::Fail => {
@@ -379,6 +392,7 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                 assert_eq!(
                     queued_receipt.try_recv().is_ok(),
                     matches!(ending, Ending::Resume)
+                        || cut == 0 && matches!(ending, Ending::Revoke)
                 );
                 assert!(old_closed.get());
                 assert!(!old.is_open());
