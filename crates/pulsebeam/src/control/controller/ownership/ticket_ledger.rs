@@ -25,8 +25,8 @@ pub(crate) struct Record<K, F, R, W> {
 }
 
 pub enum Change<K, F, R, W> {
-    Issue(F, R),
-    Start { key: K, data: W, keep_fresh: [bool; FRESH_PER_PRINCIPAL] },
+    Remember(F, R),
+    Start { key: K, data: W },
     Commit(K),
     Cancel(K),
     Expire([bool; FRESH_PER_PRINCIPAL]),
@@ -287,7 +287,8 @@ impl<K: Eq + Hash + Copy, F, R, W> Record<K, F, R, W> {
         ensures
             final(self).wf(),
             final(self).pending as int <= old(self).pending as int + if change is Start { 1int } else { 0int },
-            fresh_count(final(self).fresh) <= fresh_count(old(self).fresh) + if change is Issue { 1int } else { 0int },
+            change is Start ==> final(self).fresh == old(self).fresh,
+            fresh_count(final(self).fresh) <= fresh_count(old(self).fresh) + if change is Remember { 1int } else { 0int },
             outcome is Refused ==> *final(self) == *old(self),
             change is Cancel && old(self).work_image().contains_key(change->Cancel_0) ==> {
                 &&& outcome == Outcome::Removed(old(self).work_image()[change->Cancel_0])
@@ -298,7 +299,7 @@ impl<K: Eq + Hash + Copy, F, R, W> Record<K, F, R, W> {
             },
     {
         match change {
-            Change::Issue(fresh, _) => {
+            Change::Remember(fresh, _) => {
                 if self.fresh[0].is_none() {
                     self.fresh[0] = Some(fresh);
                 } else if self.fresh[1].is_none() {
@@ -312,11 +313,10 @@ impl<K: Eq + Hash + Copy, F, R, W> Record<K, F, R, W> {
                 }
                 Outcome::Applied
             },
-            Change::Start { key, data, keep_fresh } => {
+            Change::Start { key, data } => {
                 if self.work(&key).is_some() || self.pending == usize::MAX {
                     return Outcome::Refused;
                 }
-                self.retain_fresh(keep_fresh);
                 self.insert_work(key, Work { pending: true, data });
                 Outcome::Applied
             },
@@ -530,7 +530,7 @@ impl<P: Eq + Hash, K: Eq + Hash + Copy, F, R, W> Ledger<P, K, F, R, W> {
             },
     {
         let at_capacity = match &change {
-            Change::Issue(..) => self.fresh == usize::MAX,
+            Change::Remember(..) => self.fresh == usize::MAX,
             Change::Start { .. } => self.in_flight == usize::MAX,
             _ => false,
         };
@@ -567,7 +567,7 @@ impl<P: Eq + Hash, K: Eq + Hash + Copy, F, R, W> Ledger<P, K, F, R, W> {
                 }
             }
             outcome
-        } else if let Change::Issue(fresh, data) = change {
+        } else if let Change::Remember(fresh, data) = change {
             let mut record = Record::new(data);
             record.fresh[0] = Some(fresh);
             self.replace(principal, None, Some(record), snapshot);

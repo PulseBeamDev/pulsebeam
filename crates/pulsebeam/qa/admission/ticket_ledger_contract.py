@@ -52,7 +52,7 @@ if __name__ == "__main__":
         function_mode="proof",
         postcondition=PENDING,
         false_postcondition=PENDING + " + 1",
-        property_name="arbitrary history conservation of fresh slots, pending work and principal-local pins",
+        property_name="arbitrary history conservation of UUID binding slots, pending work and principal-local pins",
         domain="all finite histories of the controller's logical ticket ledger, lawful keys, all usize balances",
         trust=("pinned vstd HashMap, finite sets/maps, array and integer specifications",
                "controller PrincipalKey and attempt Eq/Hash obey the key laws",

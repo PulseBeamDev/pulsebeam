@@ -61,7 +61,7 @@ if __name__ == "__main__":
             "Removal::into_ticket", "Indexes::new", "Indexes::ticket", "Indexes::edit", "step",
             "Applied::target", "InstallObservation::applied", "InstallCut::for_attempt", "InstallCut::ready",
             "confirm_rank", "Publication::target", "Publication::record", "Published::into_target",
-            "finish", "matches_submitted", "Ticket::clone", "Ticket::key", "PhysicalWork::physical", "Completion::new",
+            "finish", "matches_submitted", "Ticket::clone", "PhysicalWork::physical", "Completion::new",
             "Completion::finish_retirement", "Ledger::store_failed", "install_cut",
         ),
         proof_checks=("Ledger::conservation", "sum_empty", "sum_insert", "sum_frame", "sum_nonnegative",

@@ -160,9 +160,10 @@ credential, and separate Ed25519 receipt keys. Its
 credentials for the control stream. Keep private keys readable only by the
 server account and never reuse tenant signing keys.
 
-Give each node a stable HTTP origin. Route a Native admission attempt and its
-`Location` to the same node. Recovery on another node requires a new
-admission ticket there.
+Give each node a stable HTTP origin. Route Native and Lite creation retries
+and the returned `Location` to the same node. Retry an uncertain request
+with the same `Idempotency-Key`, body and credential. Recovery on another
+node requires fresh admission. A retry key does not authorize replacement.
 
 For operational correlation, use the SDK support report's connection key, a
 publication key, or a project-scoped token ID with

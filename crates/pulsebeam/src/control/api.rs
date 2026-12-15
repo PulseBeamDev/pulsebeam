@@ -247,15 +247,14 @@ impl From<controller::OwnedAdmissionError> for ProblemResponse {
                 };
             }
             OwnedAdmissionError::Request(error) => ApiError::JoinError(error),
-            OwnedAdmissionError::Authority(Error::UnknownProof | Error::ReplayUnavailable) => {
+            OwnedAdmissionError::Authority(Error::ReplayUnavailable) => {
                 ApiError::AttemptUnavailable
             }
-            OwnedAdmissionError::ChangedHttp
-            | OwnedAdmissionError::Authority(Error::Replaced | Error::StaleAttempt) => {
+            OwnedAdmissionError::Authority(Error::Replaced | Error::ChangedAttempt) => {
                 ApiError::OwnershipSuperseded
             }
-            OwnedAdmissionError::Authority(Error::InvalidProof | Error::ChangedAttempt) => {
-                ApiError::BadRequest("invalid ownership attempt".to_owned())
+            OwnedAdmissionError::Authority(Error::InvalidReceipt) => {
+                ApiError::BadRequest("invalid successor receipt".to_owned())
             }
             OwnedAdmissionError::Authority(Error::Capacity | Error::QuiescencePending) => {
                 ApiError::ServiceUnavailable
@@ -2321,11 +2320,9 @@ mod tests {
         assert_eq!(unavailable.status(), StatusCode::GONE);
         assert_eq!(unavailable.problem.unwrap().r#type, "about:blank");
         for (error, status) in [
-            (Error::InvalidProof, StatusCode::BAD_REQUEST),
-            (Error::UnknownProof, StatusCode::GONE),
+            (Error::InvalidReceipt, StatusCode::BAD_REQUEST),
             (Error::Replaced, StatusCode::CONFLICT),
-            (Error::StaleAttempt, StatusCode::CONFLICT),
-            (Error::ChangedAttempt, StatusCode::BAD_REQUEST),
+            (Error::ChangedAttempt, StatusCode::CONFLICT),
             (Error::Capacity, StatusCode::SERVICE_UNAVAILABLE),
             (Error::ReplayUnavailable, StatusCode::GONE),
             (Error::QuiescencePending, StatusCode::SERVICE_UNAVAILABLE),

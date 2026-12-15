@@ -50,7 +50,7 @@ pub struct State {
     pub attempt: nat,
     pub pending: Option<Selection>,
     pub reserved: Option<Reservation>,
-    pub proof_current: bool,
+    pub authority_current: bool,
     pub fresh: Set<nat>,
     pub revisions: Map<nat, nat>,
     pub generation: nat,
@@ -64,7 +64,7 @@ pub enum Action {
     PeerView(nat, bool, nat),
     Offer(nat, bool),
     Reserve,
-    RevokeProof,
+    RevokeAuthority,
     RequestCutoff(nat, nat),
     ObserveCutoff(nat, Stamp, bool),
     RetryCutoff,
@@ -91,20 +91,20 @@ pub open spec fn current_stamp(s: State, p: Selection) -> Stamp {
 }
 
 pub open spec fn revalidated(d: Domain, s: State, p: Selection) -> bool {
-    s.proof_current && s.fresh == d.peers && s.revisions == p.pin && s.current == p.predecessor
+    s.authority_current && s.fresh == d.peers && s.revisions == p.pin && s.current == p.predecessor
 }
 
 pub open spec fn init(d: Domain) -> State {
     State {
         current: d.incumbent, live: Set::empty().insert(d.incumbent), attempt: 0,
-        pending: None, reserved: None, proof_current: false, fresh: d.peers,
+        pending: None, reserved: None, authority_current: false, fresh: d.peers,
         revisions: Map::new(d.peers, |p: nat| 0nat), generation: 0,
         batch: None, issued: Set::empty(), retirement: None, installed: None,
     }
 }
 
 pub open spec fn clear(s: State) -> State {
-    State { pending: None, reserved: None, proof_current: false, batch: None, ..s }
+    State { pending: None, reserved: None, authority_current: false, batch: None, ..s }
 }
 
 pub open spec fn accounted(d: Domain, batch: Batch) -> bool {
@@ -143,7 +143,7 @@ pub open spec fn step(d: Domain, s: State, action: Action) -> Option<State> {
             } else if authorized && s.fresh == d.peers {
                 Some(State {
                     pending: Some(Selection { candidate, predecessor: s.current, pin: s.revisions }),
-                    proof_current: true, attempt: s.attempt + 1, ..s
+                    authority_current: true, attempt: s.attempt + 1, ..s
                 })
             } else { Some(s) }
         },
@@ -152,9 +152,9 @@ pub open spec fn step(d: Domain, s: State, action: Action) -> Option<State> {
                 Some(State { reserved: Some(selected(s, p)), ..s }),
             _ => None,
         },
-        Action::RevokeProof => {
-            if s.pending.is_some() && s.proof_current {
-                Some(State { proof_current: false, ..s })
+        Action::RevokeAuthority => {
+            if s.pending.is_some() && s.authority_current {
+                Some(State { authority_current: false, ..s })
             } else { None }
         },
         Action::RequestCutoff(part, generation) => match s.pending {
@@ -236,7 +236,7 @@ pub open spec fn replacement_safe(d: Domain, s: State) -> bool {
         None => s.current == d.incumbent,
     }
     &&& match s.pending {
-        None => s.reserved.is_none() && s.batch.is_none() && !s.proof_current,
+        None => s.reserved.is_none() && s.batch.is_none() && !s.authority_current,
         Some(p) => {
             &&& 0 < s.attempt
             &&& p.candidate != s.current && d.candidates.contains(p.candidate)
@@ -370,7 +370,7 @@ pub struct EdgeState {
     pub attempt: u32,
     pub pending: Option<EdgeSelection>,
     pub reserved: Option<EdgeReservation>,
-    pub proof_current: bool,
+    pub authority_current: bool,
     pub fresh: (bool, bool),
     pub revisions: (u32, u32),
     pub generation: u32,
@@ -385,7 +385,7 @@ pub enum EdgeAction {
     PeerView(u32, bool, u32),
     Offer(u32, bool),
     Reserve,
-    RevokeProof,
+    RevokeAuthority,
     RequestCutoff(u32, u32),
     ObserveCutoff(u32, EdgeStamp, bool),
     RetryCutoff,
@@ -482,7 +482,7 @@ pub open spec fn edge_state(e: EdgeState) -> State {
             None => None,
         },
         reserved: match e.reserved { Some(r) => Some(edge_reservation(r)), None => None },
-        proof_current: e.proof_current, fresh: edge_pair(e.fresh), revisions: edge_pin(e.revisions),
+        authority_current: e.authority_current, fresh: edge_pair(e.fresh), revisions: edge_pin(e.revisions),
         generation: e.generation as nat,
         batch: match e.batch {
             Some(b) => Some(Batch {
@@ -507,7 +507,7 @@ pub open spec fn edge_action(a: EdgeAction) -> Action {
         EdgeAction::PeerView(i, f, r) => Action::PeerView(i as nat, f, r as nat),
         EdgeAction::Offer(c, a) => Action::Offer(c as nat, a),
         EdgeAction::Reserve => Action::Reserve,
-        EdgeAction::RevokeProof => Action::RevokeProof,
+        EdgeAction::RevokeAuthority => Action::RevokeAuthority,
         EdgeAction::RequestCutoff(i, g) => Action::RequestCutoff(i as nat, g as nat),
         EdgeAction::ObserveCutoff(i, t, ok) => Action::ObserveCutoff(i as nat, edge_stamp(t), ok),
         EdgeAction::RetryCutoff => Action::RetryCutoff,
@@ -561,7 +561,7 @@ pub fn edge_init() -> (e: EdgeState)
 {
     let e = EdgeState {
         current: 0, live: (true, false, false), attempt: 0, pending: None, reserved: None,
-        proof_current: false, fresh: (true, true), revisions: (0, 0), generation: 0,
+        authority_current: false, fresh: (true, true), revisions: (0, 0), generation: 0,
         batch: None, issued: [false; 24], retirement: None, installed: None,
     };
     proof {
@@ -664,7 +664,7 @@ fn edge_revalidated(s: &EdgeState, p: EdgeSelection) -> (out: bool)
         assert(edge_pin(s.revisions)[0] == s.revisions.0 && edge_pin(s.revisions)[1] == s.revisions.1);
         assert(edge_pin(p.pin)[0] == p.pin.0 && edge_pin(p.pin)[1] == p.pin.1);
     }
-    s.proof_current && s.fresh.0 && s.fresh.1 && s.revisions.0 == p.pin.0
+    s.authority_current && s.fresh.0 && s.fresh.1 && s.revisions.0 == p.pin.0
         && s.revisions.1 == p.pin.1 && s.current == p.predecessor
 }
 
@@ -688,7 +688,7 @@ fn edge_clear(s: EdgeState) -> (out: EdgeState)
     requires state_in_bounds(s),
     ensures state_in_bounds(out), edge_state(out) == clear(edge_state(s)),
 {
-    EdgeState { pending: None, reserved: None, proof_current: false, batch: None, ..s }
+    EdgeState { pending: None, reserved: None, authority_current: false, batch: None, ..s }
 }
 
 fn edge_selected(s: &EdgeState, p: EdgeSelection) -> (out: bool)
@@ -746,7 +746,7 @@ fn edge_apply(s: EdgeState, a: EdgeAction) -> (out: Option<EdgeState>)
             if s.attempt == 2 { return None; }
             Some(EdgeState {
                 pending: Some(EdgeSelection { candidate, predecessor: s.current, pin: s.revisions }),
-                proof_current: true, attempt: s.attempt + 1, ..s
+                authority_current: true, attempt: s.attempt + 1, ..s
             })
         },
         EdgeAction::Reserve => match s.pending {
@@ -757,8 +757,8 @@ fn edge_apply(s: EdgeState, a: EdgeAction) -> (out: Option<EdgeState>)
             },
             _ => None,
         },
-        EdgeAction::RevokeProof => {
-            if s.pending.is_some() && s.proof_current { Some(EdgeState { proof_current: false, ..s }) }
+        EdgeAction::RevokeAuthority => {
+            if s.pending.is_some() && s.authority_current { Some(EdgeState { authority_current: false, ..s }) }
             else { None }
         },
         EdgeAction::RequestCutoff(i, generation) => {
@@ -930,7 +930,7 @@ pub open spec fn edge_label_spec(id: nat) -> Action {
         Action::ObserveCutoff(key.0, key.1, id % 2 == 1)
     }
     else if id == 64 { Action::Reserve }
-    else if id == 65 { Action::RevokeProof }
+    else if id == 65 { Action::RevokeAuthority }
     else if id == 66 { Action::RetryCutoff }
     else if id == 67 { Action::RetirePredecessor }
     else if id == 68 { Action::Abort }
@@ -944,7 +944,7 @@ pub open spec fn edge_label_id(a: Action) -> int {
         Action::RequestCutoff(i, g) => 12 + i * 2 + (g - 1),
         Action::ObserveCutoff(i, t, ok) => 16 + issued_slot(i, t) * 2 + (if ok { 1int } else { 0int }),
         Action::Reserve => 64,
-        Action::RevokeProof => 65,
+        Action::RevokeAuthority => 65,
         Action::RetryCutoff => 66,
         Action::RetirePredecessor => 67,
         Action::Abort => 68,
@@ -983,7 +983,7 @@ pub fn edge_label(id: u32) -> (a: EdgeAction)
         EdgeAction::ObserveCutoff(part, stamp, id % 2 == 1)
     }
     else if id == 64 { EdgeAction::Reserve }
-    else if id == 65 { EdgeAction::RevokeProof }
+    else if id == 65 { EdgeAction::RevokeAuthority }
     else if id == 66 { EdgeAction::RetryCutoff }
     else if id == 67 { EdgeAction::RetirePredecessor }
     else if id == 68 { EdgeAction::Abort }

@@ -328,11 +328,11 @@ def progress_contract(tlc, model, output, imports):
         constants=constants.replace("DropCommitFairness = FALSE", "DropCommitFairness = TRUE"),
     ), imports)
     require(all(all(part in state for part in ("attempt = 1", "current = incumbent", "retired |-> TRUE",
-                                               "reserved = <<candidateA, 1>>", "proofCurrent = TRUE"))
+                                               "reserved = <<candidateA, 1>>", "authorityCurrent = TRUE"))
                 for state in control["recurring_states"]),
             "starvation control did not reach an eligible retired predecessor awaiting commit")
     publish(output, "admission_progress", fair, result, assumptions=(
-        "eventual stable matching proof, placement, credit, and responses for a named pending attempt",
+        "eventual stable matching authority, placement, credit, and responses for a named pending attempt",
         "weak fairness of enabled owner actions and each matching part response",
         "one attempted replacement and two bounded cutoff generations",
     ))

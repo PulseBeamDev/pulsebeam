@@ -1,8 +1,6 @@
-use std::{cmp::Ordering, collections::BTreeSet, fmt, num::NonZeroU64, time::Duration};
+use std::{cmp::Ordering, collections::BTreeSet, fmt, time::Duration};
 
 use pulsebeam_core::auth::VerifiedAuthorization;
-#[cfg(test)]
-use pulsebeam_core::auth::VerifiedPrincipal;
 use pulsebeam_runtime::time::Instant;
 use sha3::{Digest, Sha3_256};
 
@@ -19,8 +17,6 @@ pub(crate) mod ticket_ledger;
 use ticket_ledger::retirement;
 pub(crate) mod wire;
 
-#[cfg(test)]
-use super::SignalingProtocol;
 use crate::{
     SocketBinding,
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectId, RoomId},
@@ -92,20 +88,10 @@ pub(crate) struct PrincipalKey {
     project: ProjectId,
     participant: ParticipantId,
     room: Option<RoomId>,
-    roomless_attempt: Option<Proof>,
+    roomless_attempt: Option<AttemptId>,
 }
 
 impl PrincipalKey {
-    #[cfg(test)]
-    pub(crate) fn from_principal(principal: &VerifiedPrincipal, room: Option<RoomId>) -> Self {
-        Self {
-            project: principal.project_id(),
-            participant: *principal.participant_id(),
-            room,
-            roomless_attempt: None,
-        }
-    }
-
     pub(crate) fn from_verified(authorization: &VerifiedAuthorization) -> Self {
         Self {
             project: authorization.project_id,
@@ -115,8 +101,11 @@ impl PrincipalKey {
         }
     }
 
-    pub(super) fn roomless(mut self, proof: Proof) -> Self {
-        self.roomless_attempt = Some(proof);
+    pub(super) fn scoped(mut self, key: AttemptId) -> Self {
+        // Roomless requests share neither presence nor replacement rights.
+        if self.room.is_none() {
+            self.roomless_attempt = Some(key);
+        }
         self
     }
 }
@@ -144,48 +133,11 @@ impl fmt::Debug for PrincipalKey {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum Proof {
-    #[cfg(test)]
-    Issued([u8; 32]),
-    Http(uuid::Uuid),
-}
+pub(crate) struct AttemptId(pub(super) uuid::Uuid);
 
-impl Proof {
-    pub(super) fn http_key(self) -> Option<uuid::Uuid> {
-        match self {
-            Self::Http(key) => Some(key),
-            #[cfg(test)]
-            Self::Issued(_) => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn encode(self) -> String {
-        match self {
-            Self::Issued(bytes) => base32::encode(base32::Alphabet::Crockford, &bytes),
-            Self::Http(_) => pulsebeam_runtime::fatal!("an HTTP attempt key is not a bearer proof"),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn parse(encoded: &str) -> Result<Self, Error> {
-        if encoded.len() != 52 {
-            return Err(Error::InvalidProof);
-        }
-        let bytes = base32::decode(base32::Alphabet::Crockford, encoded)
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or(Error::InvalidProof)?;
-        let proof = Self::Issued(bytes);
-        if proof.encode() != encoded {
-            return Err(Error::InvalidProof);
-        }
-        Ok(proof)
-    }
-}
-
-impl fmt::Debug for Proof {
+impl fmt::Debug for AttemptId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("Proof([redacted])")
+        formatter.write_str("AttemptId([redacted])")
     }
 }
 
@@ -193,40 +145,18 @@ impl fmt::Debug for Proof {
 pub(crate) struct RequestBinding([u8; 32]);
 
 impl RequestBinding {
+    fn check(self, retained: Self) -> Result<(), Error> {
+        if self == retained {
+            Ok(())
+        } else {
+            Err(Error::ChangedAttempt)
+        }
+    }
+
     pub(crate) fn for_native(body: &[u8], credential: &str) -> Result<Self, Error> {
-        Self::hash(
-            b"pulsebeam.admission.native-request.v1",
-            [body, credential.as_bytes()],
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_request<'a>(
-        protocol: SignalingProtocol,
-        room: impl Into<Option<&'a RoomId>>,
-        offer: &str,
-        credential: &str,
-    ) -> Result<Self, Error> {
-        let protocol = [match protocol {
-            SignalingProtocol::State => 1,
-            SignalingProtocol::Whip => 2,
-            SignalingProtocol::Whep => 3,
-        }];
-        Self::hash(
-            b"pulsebeam.admission.fixture-request.v1",
-            [
-                protocol.as_slice(),
-                room.into().map_or(&[][..], |room| room.as_str().as_bytes()),
-                offer.as_bytes(),
-                credential.as_bytes(),
-            ],
-        )
-    }
-
-    fn hash<'a>(domain: &[u8], parts: impl IntoIterator<Item = &'a [u8]>) -> Result<Self, Error> {
         let mut digest = Sha3_256::new();
-        digest.update(domain);
-        for part in parts {
+        digest.update(b"pulsebeam.admission.native-request.v1");
+        for part in [body, credential.as_bytes()] {
             let length = u64::try_from(part.len()).map_err(|_| Error::Capacity)?;
             digest.update(length.to_be_bytes());
             digest.update(part);
@@ -241,33 +171,34 @@ impl fmt::Debug for RequestBinding {
     }
 }
 
-pub(crate) type Ticket = retirement::Ticket<PrincipalKey, Proof, NonZeroU64>;
-pub(super) type RetirementCompletion =
-    retirement::Completion<PrincipalKey, Proof, NonZeroU64, Incarnation>;
+pub(crate) type Ticket = retirement::Ticket<PrincipalKey, AttemptId>;
+pub(super) type RetirementCompletion = retirement::Completion<PrincipalKey, AttemptId, Incarnation>;
 
 impl Ticket {
-    pub(super) fn sequence(&self) -> NonZeroU64 {
-        self.sequence
-    }
-
     pub(crate) fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(self.principal.participant.as_str().len())
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Admission {
-    Start(Ticket),
-    Pending(Ticket),
+pub(super) struct PreparedStart {
+    ticket: Ticket,
+    binding: RequestBinding,
+    base: u64,
+    deadline: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Admission {
+    Start(PreparedStart),
+    Pending,
     Replay(Ticket),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
-    InvalidProof,
-    UnknownProof,
+    InvalidReceipt,
     Replaced,
-    StaleAttempt,
     ChangedAttempt,
     Capacity,
     ReplayUnavailable,
@@ -295,24 +226,21 @@ impl Default for Limits {
 }
 
 struct Fresh {
-    proof: Proof,
-    http_binding: Option<RequestBinding>,
-    base: Option<Proof>,
+    key: AttemptId,
+    binding: RequestBinding,
+    base: u64,
     deadline: Instant,
 }
 
-struct Family {
-    proof: Proof,
-    sequence: NonZeroU64,
+struct Selection {
+    key: AttemptId,
     binding: RequestBinding,
     retryable_materialization: bool,
     idle: Option<Instant>,
-    expired: bool,
 }
 
 struct Accepted {
-    proof: Proof,
-    sequence: NonZeroU64,
+    key: AttemptId,
     binding: RequestBinding,
     result: Option<CachedResult>,
     withdrawn: bool,
@@ -320,14 +248,14 @@ struct Accepted {
 
 impl Accepted {
     fn matches(&self, ticket: &Ticket) -> bool {
-        self.proof == ticket.proof && self.sequence == ticket.sequence
+        self.key == ticket.key
     }
 }
 
 #[derive(Default)]
 struct RecordData {
-    generation: Option<Proof>,
-    family: Option<Family>,
+    generation: u64,
+    selection: Option<Selection>,
     accepted: Option<Accepted>,
     deadline: Option<Instant>,
 }
@@ -339,7 +267,6 @@ pub(crate) struct Incarnation {
     pub transport: SocketBinding,
 }
 
-type AttemptId = (Proof, NonZeroU64);
 type Work = ticket_ledger::Work<WorkData>;
 type Ledger = ticket_ledger::Ledger<PrincipalKey, AttemptId, Fresh, RecordData, WorkData>;
 
@@ -368,340 +295,134 @@ impl Authority {
         self.book.ledger()
     }
 
-    // The caller supplies runtime OS-seeded entropy, never request-derived randomness.
-    #[cfg(test)]
-    pub(crate) fn issue(
-        &mut self,
-        principal: PrincipalKey,
-        now: Instant,
-        entropy: &mut impl rand::CryptoRng,
-    ) -> Result<Proof, Error> {
-        self.expire_principal(&principal, now);
-        let record = self.ledger().record(&principal);
-        if self.ledger().fresh() >= self.limits.fresh
-            || record.is_some_and(|record| record.fresh_slots().iter().all(Option::is_some))
-            || record.is_none() && self.ledger().records().len() >= self.limits.records
-        {
-            return Err(Error::Capacity);
-        }
-        let deadline = now.checked_add(FRESH_LIFETIME).ok_or(Error::Capacity)?;
-        let proof = (0..4)
-            .find_map(|_| {
-                let mut bytes = [0; 32];
-                entropy.fill_bytes(&mut bytes);
-                let proof = Proof::Issued(bytes);
-                record
-                    .is_none_or(|record| {
-                        record.data.generation != Some(proof)
-                            && !record
-                                .fresh_slots()
-                                .iter()
-                                .flatten()
-                                .any(|fresh| fresh.proof == proof)
-                            && !record
-                                .works()
-                                .keys()
-                                .any(|(work_proof, _)| *work_proof == proof)
-                    })
-                    .then_some(proof)
-            })
-            .ok_or(Error::Capacity)?;
-        let base = record.and_then(|record| record.data.generation);
-        self.issue_fresh(
-            principal,
-            Fresh {
-                proof,
-                http_binding: None,
-                base,
-                deadline,
-            },
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn issue_roomless(
-        &mut self,
-        principal: PrincipalKey,
-        now: Instant,
-        entropy: &mut impl rand::CryptoRng,
-    ) -> Result<Proof, Error> {
-        if self.ledger().fresh() >= self.limits.fresh
-            || self.ledger().records().len() >= self.limits.records
-        {
-            return Err(Error::Capacity);
-        }
-        let deadline = now.checked_add(FRESH_LIFETIME).ok_or(Error::Capacity)?;
-        for _ in 0..4 {
-            let mut bytes = [0; 32];
-            entropy.fill_bytes(&mut bytes);
-            let proof = Proof::Issued(bytes);
-            let key = principal.clone().roomless(proof);
-            if self.ledger().record(&key).is_some() {
-                continue;
-            }
-            return self.issue_fresh(
-                key,
-                Fresh {
-                    proof,
-                    http_binding: None,
-                    base: None,
-                    deadline,
-                },
-            );
-        }
-        Err(Error::Capacity)
-    }
-
-    // Roomless requests do not share a presence or a replacement domain.
-    pub(super) fn http_attempt(
-        &mut self,
-        principal: PrincipalKey,
-        key: uuid::Uuid,
-        binding: RequestBinding,
-        now: Instant,
-    ) -> Result<Ticket, Error> {
-        let proof = Proof::Http(key);
-        let principal = if principal.room.is_none() {
-            principal.roomless(proof)
-        } else {
-            principal
-        };
-        self.expire_principal(&principal, now);
-        let ticket = Ticket {
-            principal: principal.clone(),
-            proof,
-            sequence: NonZeroU64::MIN,
-        };
-        let record = self.ledger().record(&principal);
-        if let Some(record) = record {
-            let retained = record
-                .data
-                .accepted
-                .as_ref()
-                .filter(|accepted| accepted.matches(&ticket))
-                .map(|accepted| accepted.binding)
-                .or_else(|| {
-                    record
-                        .data
-                        .family
-                        .as_ref()
-                        .filter(|family| family.proof == proof)
-                        .map(|family| family.binding)
-                })
-                .or_else(|| {
-                    record
-                        .fresh_slots()
-                        .iter()
-                        .flatten()
-                        .find(|entry| entry.proof == proof)
-                        .and_then(|entry| entry.http_binding)
-                });
-            if let Some(retained) = retained {
-                return if retained == binding {
-                    Ok(ticket)
-                } else {
-                    Err(Error::ChangedAttempt)
-                };
-            }
-            if record.work(&ticket.key()).is_some() {
-                return Err(Error::Replaced);
-            }
-        }
-        if self.ledger().fresh() >= self.limits.fresh
-            || record.is_some_and(|record| record.fresh_slots().iter().all(Option::is_some))
-            || record.is_none() && self.ledger().records().len() >= self.limits.records
-        {
-            return Err(Error::Capacity);
-        }
-        let deadline = now.checked_add(FRESH_LIFETIME).ok_or(Error::Capacity)?;
-        self.issue_fresh(
-            principal,
-            Fresh {
-                proof,
-                http_binding: Some(binding),
-                base: record.and_then(|record| record.data.generation),
-                deadline,
-            },
-        )?;
-        Ok(ticket)
-    }
-
-    fn issue_fresh(&mut self, principal: PrincipalKey, fresh: Fresh) -> Result<Proof, Error> {
-        let proof = fresh.proof;
-        if !self.book.issue(principal.clone(), fresh) {
-            return Err(Error::Capacity);
-        }
-        self.reschedule(&principal);
-        Ok(proof)
-    }
-
-    fn work(&self, ticket: &Ticket) -> Option<&Work> {
-        self.book.work(ticket)
-    }
-
-    #[cfg(test)]
-    pub(super) fn can_continue(
+    pub(super) fn decide(
         &mut self,
         principal: &PrincipalKey,
-        proof: Proof,
-        now: Instant,
-    ) -> bool {
-        self.expire_principal(principal, now);
-        self.ledger().record(principal).is_some_and(|record| {
-            record.data.generation == Some(proof)
-                && record
-                    .data
-                    .family
-                    .as_ref()
-                    .is_some_and(|family| family.proof == proof && !family.expired)
-        })
-    }
-
-    pub(crate) fn preview(
-        &mut self,
-        principal: &PrincipalKey,
-        proof: Proof,
-        sequence: NonZeroU64,
+        key: AttemptId,
         binding: RequestBinding,
         now: Instant,
     ) -> Result<Admission, Error> {
-        self.expire_principal(principal, now);
-        let record = self.ledger().record(principal).ok_or(Error::UnknownProof)?;
         let ticket = Ticket {
             principal: principal.clone(),
-            proof,
-            sequence,
+            key,
         };
-        if let Some(accepted) = self.accepted(&ticket) {
+        self.expire_principal(principal, now);
+        let record = self.ledger().record(principal);
+        let base = record.map_or(0, |record| record.data.generation);
+        let deadline = if let Some(accepted) = self.accepted(&ticket) {
+            binding.check(accepted.binding)?;
             if !self.is_current(&ticket) {
                 return Err(Error::Replaced);
-            }
-            if accepted.binding != binding {
-                return Err(Error::ChangedAttempt);
             }
             return accepted
                 .result
                 .as_ref()
                 .map(|_| Admission::Replay(ticket))
                 .ok_or(Error::ReplayUnavailable);
-        }
-        let continuation = record
-            .data
-            .family
-            .as_ref()
-            .is_some_and(|family| family.proof == proof && !family.expired);
-        if continuation {
-            let family = record
-                .data
-                .family
-                .as_ref()
-                .ok_or(Error::InvalidTransition)?;
-            match sequence.cmp(&family.sequence) {
-                Ordering::Less => return Err(Error::StaleAttempt),
-                Ordering::Equal => {
-                    if family.binding != binding {
-                        return Err(Error::ChangedAttempt);
-                    }
-                    if self.work(&ticket).is_some_and(Work::pending) {
-                        if family.retryable_materialization {
-                            return Err(Error::QuiescencePending);
-                        }
-                        return Ok(Admission::Pending(ticket));
-                    }
-                    if !family.retryable_materialization {
-                        return Err(Error::ReplayUnavailable);
-                    }
-                    // Only an uncommitted materialization failure can repeat this request.
-                    // Physical retirement must clear pending before allocation is retried.
-                }
-                Ordering::Greater => {}
+        } else if let Some(selected) = record
+            .and_then(|record| record.data.selection.as_ref())
+            .filter(|selected| selected.key == key)
+        {
+            binding.check(selected.binding)?;
+            if !selected.retryable_materialization {
+                return if self.work(&ticket).is_some_and(Work::pending) {
+                    Ok(Admission::Pending)
+                } else {
+                    Err(Error::ReplayUnavailable)
+                };
             }
-        } else {
-            let fresh = record
+            if self.work(&ticket).is_some() {
+                return Err(Error::QuiescencePending);
+            }
+            selected.idle
+        } else if let Some(fresh) = record.and_then(|record| {
+            record
                 .fresh_slots()
                 .iter()
                 .flatten()
-                .find(|fresh| fresh.proof == proof && fresh.base == record.data.generation);
-            if fresh.is_some_and(|fresh| fresh.http_binding.is_some_and(|value| value != binding)) {
-                return Err(Error::ChangedAttempt);
+                .find(|entry| entry.key == key)
+        }) {
+            binding.check(fresh.binding)?;
+            if fresh.base != base {
+                return Err(Error::Replaced);
             }
-            if fresh.is_none()
-                || matches!(proof, Proof::Http(_)) && record.data.generation == Some(proof)
+            Some(fresh.deadline)
+        } else {
+            if self.work(&ticket).is_some() {
+                return Err(Error::Replaced);
+            }
+            if self.ledger().fresh() >= self.limits.fresh
+                || record.is_none() && self.ledger().records().len() >= self.limits.records
             {
-                return Err(if record.data.generation.is_some() {
-                    Error::Replaced
-                } else {
-                    Error::UnknownProof
-                });
+                return Err(Error::Capacity);
             }
-        }
-        if self.work(&ticket).is_some() {
-            return Err(Error::QuiescencePending);
-        }
-        self.book.admission_bytes(&self.limits)?;
-        Ok(Admission::Start(ticket))
-    }
-
-    pub(crate) fn reserve_binding(&mut self, principal: &PrincipalKey) -> Result<(), Error> {
-        self.book.reserve_binding(principal)
-    }
-
-    pub(crate) fn begin(
-        &mut self,
-        principal: &PrincipalKey,
-        proof: Proof,
-        sequence: NonZeroU64,
-        binding: RequestBinding,
-        now: Instant,
-    ) -> Result<Admission, Error> {
-        let admission = self.preview(principal, proof, sequence, binding, now)?;
-        let Admission::Start(ticket) = admission else {
-            return Ok(admission);
+            let deadline = now.checked_add(FRESH_LIFETIME).ok_or(Error::Capacity)?;
+            if !self.book.remember(
+                principal.clone(),
+                Fresh {
+                    key,
+                    binding,
+                    base,
+                    deadline,
+                },
+            ) {
+                return Err(Error::Capacity);
+            }
+            self.reschedule(principal);
+            Some(deadline)
         };
-        let record = self.ledger().record(principal).ok_or(Error::UnknownProof)?;
-        let continuation = record
-            .data
-            .family
-            .as_ref()
-            .is_some_and(|family| family.proof == proof && !family.expired);
-        let keep_fresh = std::array::from_fn(|index| {
-            continuation
-                || record
-                    .fresh_slots()
-                    .get(index)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|fresh| {
-                        // Preserve the HTTP binding for the full request lifetime even
-                        // if another attempt supersedes this key before it commits.
-                        fresh.http_binding.is_some()
-                    })
-        });
-        self.book.start(&ticket, keep_fresh, &self.limits)?;
+        self.book.admission_bytes(&self.limits)?;
+        Ok(Admission::Start(PreparedStart {
+            ticket,
+            binding,
+            base,
+            deadline,
+        }))
+    }
+
+    fn work(&self, ticket: &Ticket) -> Option<&Work> {
+        self.book.work(ticket)
+    }
+
+    pub(super) fn start(&mut self, prepared: PreparedStart, now: Instant) -> Result<Ticket, Error> {
+        let PreparedStart {
+            ticket,
+            binding,
+            base,
+            deadline,
+        } = prepared;
+        if deadline.is_some_and(|deadline| deadline <= now)
+            || self
+                .ledger()
+                .record(&ticket.principal)
+                .is_none_or(|record| record.data.generation != base)
+        {
+            return Err(Error::Replaced);
+        }
+        let generation = base.checked_add(1).ok_or(Error::Capacity)?;
+        self.book.start(&ticket, &self.limits)?;
         self.book.select(
-            principal,
-            (!continuation).then_some(proof),
-            Family {
-                proof,
-                sequence,
+            &ticket.principal,
+            generation,
+            Selection {
+                key: ticket.key,
                 binding,
                 retryable_materialization: false,
                 idle: None,
-                expired: false,
             },
         );
-        self.reschedule(principal);
-        Ok(Admission::Start(ticket))
+        self.reschedule(&ticket.principal);
+        Ok(ticket)
     }
 
     pub(crate) fn retry_failed_materialization(&mut self, ticket: &Ticket) {
         if !self.work(ticket).is_some_and(Work::pending) {
             return;
         }
-        if let Some(family) = self.book.family_mut(&ticket.principal)
-            && family.proof == ticket.proof
-            && family.sequence == ticket.sequence
+        if let Some(selection) = self.book.selection_mut(&ticket.principal)
+            && selection.key == ticket.key
         {
-            family.retryable_materialization = true;
+            selection.retryable_materialization = true;
         }
     }
 
@@ -712,9 +433,8 @@ impl Authority {
     ) -> install::InstallCut<AttemptId, Incarnation> {
         let record = self.ledger().record(&ticket.principal);
         let selected = record
-            .and_then(|record| record.data.family.as_ref())
-            .filter(|family| !family.expired)
-            .map(|family| (family.proof, family.sequence));
+            .and_then(|record| record.data.selection.as_ref())
+            .map(|selection| selection.key);
         retirement::install_cut(record, self.book.ticket(&incarnation), ticket, selected)
     }
 
@@ -725,12 +445,12 @@ impl Authority {
         superseded: E,
     ) -> Result<Option<install::Applied<Incarnation>>, E> {
         self.install_cut(ticket, receipt.target())
-            .for_attempt(ticket.key(), receipt, superseded)
+            .for_attempt(ticket.key, receipt, superseded)
     }
 
     fn can_commit_install(&self, ticket: &Ticket, incarnation: Incarnation) -> bool {
         self.install_cut(ticket, incarnation)
-            .ready(ticket.key(), incarnation)
+            .ready(ticket.key, incarnation)
     }
 
     pub(super) fn commit_install(
@@ -763,7 +483,7 @@ impl Authority {
         now: Instant,
     ) -> Result<(), Error> {
         self.expire_principal(&ticket.principal, now);
-        let binding = self.family(ticket)?.binding;
+        let binding = self.selection(ticket)?.binding;
         self.book.commit(ticket, binding, bytes, now)?;
         self.reschedule(&ticket.principal);
         Ok(())
@@ -772,7 +492,7 @@ impl Authority {
     pub(crate) fn result(&mut self, ticket: &Ticket, now: Instant) -> Result<ResultBytes, Error> {
         self.expire_principal(&ticket.principal, now);
         let Some(accepted) = self.accepted(ticket) else {
-            self.family(ticket)?;
+            self.selection(ticket)?;
             return Err(Error::ReplayUnavailable);
         };
         if !self.is_current(ticket) {
@@ -812,13 +532,8 @@ impl Authority {
         authorization: &VerifiedAuthorization,
         incarnation: Incarnation,
     ) -> Result<(), Error> {
-        self.family(ticket)?;
-        let principal = PrincipalKey::from_verified(authorization);
-        let principal = if authorization.room_id.is_none() {
-            principal.roomless(ticket.proof)
-        } else {
-            principal
-        };
+        self.selection(ticket)?;
+        let principal = PrincipalKey::from_verified(authorization).scoped(ticket.key);
         if ticket.principal != principal || incarnation.participant != authorization.participant_id
         {
             return Err(Error::InvalidTransition);
@@ -841,8 +556,7 @@ impl Authority {
             .as_ref()?;
         let prior = Ticket {
             principal: ticket.principal.clone(),
-            proof: accepted.proof,
-            sequence: accepted.sequence,
+            key: accepted.key,
         };
         if prior == *ticket || !self.is_current(&prior) {
             return None;
@@ -863,7 +577,7 @@ impl Authority {
     }
 
     pub(super) fn selected(&self, ticket: &Ticket) -> bool {
-        self.family(ticket).is_ok()
+        self.selection(ticket).is_ok()
     }
 
     pub(super) fn predecessors_retired(&self, ticket: &Ticket) -> bool {
@@ -877,7 +591,7 @@ impl Authority {
             .record(&ticket.principal)
             .into_iter()
             .flat_map(ticket_ledger::Record::works)
-            .filter(|(older, _)| **older != ticket.key())
+            .filter(|(older, _)| **older != ticket.key)
             .filter_map(|(_, work)| Some(work.data.physical()?.incarnation))
             .collect()
     }
@@ -898,11 +612,11 @@ impl Authority {
         if self.book.ticket(&incarnation) != Some(ticket) {
             return Err(Error::InvalidTransition);
         }
-        self.family(ticket)?;
+        self.selection(ticket)?;
         let pins = self
             .ledger()
             .record(&ticket.principal)
-            .ok_or(Error::UnknownProof)?
+            .ok_or(Error::Replaced)?
             .pins();
         let permitted = if self.live_predecessor(ticket).is_some() {
             2
@@ -1002,9 +716,9 @@ impl Authority {
             .ledger()
             .record(principal)
             .is_some_and(|record| record.pins() == 0)
-            && let Some(family) = self.book.family_mut(principal)
+            && let Some(selection) = self.book.selection_mut(principal)
         {
-            family.idle = Some(now.checked_add(IDLE_LIFETIME).unwrap_or(now));
+            selection.idle = Some(now.checked_add(IDLE_LIFETIME).unwrap_or(now));
             self.reschedule(principal);
         }
     }
@@ -1025,16 +739,16 @@ impl Authority {
         budget
     }
 
-    fn family(&self, ticket: &Ticket) -> Result<&Family, Error> {
-        let family = self
+    fn selection(&self, ticket: &Ticket) -> Result<&Selection, Error> {
+        let selection = self
             .ledger()
             .record(&ticket.principal)
-            .and_then(|record| record.data.family.as_ref())
-            .ok_or(Error::UnknownProof)?;
-        if family.proof != ticket.proof || family.sequence != ticket.sequence || family.expired {
+            .and_then(|record| record.data.selection.as_ref())
+            .ok_or(Error::Replaced)?;
+        if selection.key != ticket.key {
             return Err(Error::Replaced);
         }
-        Ok(family)
+        Ok(selection)
     }
 
     fn expire_principal(&mut self, principal: &PrincipalKey, now: Instant) {
@@ -1059,15 +773,7 @@ impl Authority {
             self.book.expire_fresh(principal, keep);
         }
         self.book.expire_cache(principal, now);
-        let family_expired = no_work
-            && self.book.family_mut(principal).is_none_or(|family| {
-                if family.idle.is_some_and(|deadline| deadline <= now) {
-                    family.expired = true;
-                    family.idle = None;
-                }
-                family.expired
-            });
-        if no_fresh && family_expired {
+        if no_work && self.book.expire_selection(principal, now) && no_fresh {
             self.book.remove_empty(principal);
             if let Some(deadline) = deadline {
                 self.deadlines.remove(&(deadline, principal.clone()));
@@ -1087,7 +793,13 @@ impl Authority {
                 .iter()
                 .flatten()
                 .map(|fresh| fresh.deadline)
-                .chain(record.data.family.iter().filter_map(|family| family.idle))
+                .chain(
+                    record
+                        .data
+                        .selection
+                        .iter()
+                        .filter_map(|selection| selection.idle),
+                )
                 .chain(
                     record.data.accepted.iter().filter_map(|accepted| {
                         accepted.result.as_ref().map(|result| result.deadline)
@@ -1110,7 +822,6 @@ impl Authority {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::{SeedableRng, rngs::StdRng};
 
     fn rtc_binding(value: u8) -> RequestBinding {
         RequestBinding([value; 32])
@@ -1125,79 +836,95 @@ mod tests {
         }
     }
 
+    fn id(value: u128) -> AttemptId {
+        AttemptId(uuid::Uuid::from_u128(value))
+    }
+
+    fn prepare(
+        authority: &mut Authority,
+        principal: &PrincipalKey,
+        key: AttemptId,
+        now: Instant,
+    ) -> PreparedStart {
+        let Admission::Start(prepared) = authority
+            .decide(principal, key, rtc_binding(1), now)
+            .unwrap()
+        else {
+            panic!("expected eligible attempt");
+        };
+        prepared
+    }
+
+    fn start(
+        authority: &mut Authority,
+        principal: &PrincipalKey,
+        key: AttemptId,
+        now: Instant,
+    ) -> Ticket {
+        let prepared = prepare(authority, principal, key, now);
+        authority.start(prepared, now).unwrap()
+    }
+
     #[test]
-    fn superseded_http_keys_keep_their_original_binding_until_expiry() {
+    fn superseded_keys_keep_their_original_binding_until_expiry() {
         let now = Instant::now();
         let principal = principal("alice");
-        let binding = RequestBinding::for_native(b"original", "token").unwrap();
-        let changed = RequestBinding::for_native(b"changed", "token").unwrap();
-        let first_key = uuid::Uuid::from_u128(1);
-        let second_key = uuid::Uuid::from_u128(2);
         let mut authority = Authority::default();
-        let first = authority
-            .http_attempt(principal.clone(), first_key, binding, now)
-            .unwrap();
-        assert_eq!(
-            authority.begin(&principal, first.proof, first.sequence, binding, now),
-            Ok(Admission::Start(first.clone())),
-        );
-        let second = authority
-            .http_attempt(principal.clone(), second_key, binding, now)
-            .unwrap();
-        assert_eq!(
-            authority.begin(&principal, second.proof, second.sequence, binding, now),
-            Ok(Admission::Start(second)),
-        );
+        let rival = prepare(&mut authority, &principal, id(3), now);
+        let first = start(&mut authority, &principal, id(1), now);
+        assert_eq!(authority.start(rival, now), Err(Error::Replaced));
+        start(&mut authority, &principal, id(2), now);
         authority.retire(&first, now);
         assert_eq!(
-            authority.http_attempt(principal.clone(), first_key, changed, now),
-            Err(Error::ChangedAttempt),
+            authority.decide(&principal, id(1), rtc_binding(2), now),
+            Err(Error::ChangedAttempt)
         );
-        assert_eq!(
-            authority.preview(&principal, first.proof, first.sequence, binding, now),
-            Err(Error::Replaced),
-        );
+        for key in [id(1), id(3)] {
+            assert_eq!(
+                authority.decide(&principal, key, rtc_binding(1), now),
+                Err(Error::Replaced)
+            );
+        }
+        let stale = prepare(&mut authority, &principal, id(4), now);
         let expired = now + FRESH_LIFETIME;
-        assert_eq!(
-            authority.http_attempt(principal.clone(), first_key, changed, expired),
-            Ok(first.clone()),
-        );
-        assert_eq!(
-            authority.preview(&principal, first.proof, first.sequence, changed, expired),
-            Ok(Admission::Start(first)),
-        );
+        assert_eq!(authority.start(stale, expired), Err(Error::Replaced));
+        assert!(matches!(
+            authority.decide(&principal, id(1), rtc_binding(2), expired),
+            Ok(Admission::Start(_))
+        ));
         check(&authority);
     }
 
     #[test]
-    fn joined_tickets_cannot_cross_rooms_or_fence_another_room() {
+    fn equal_keys_do_not_cross_rooms_and_roomless_keys_are_independent() {
         let mut authority = Authority::default();
-        let mut entropy = StdRng::seed_from_u64(41);
         let stage = principal("alice");
         let workshop = PrincipalKey {
             room: Some(RoomId::new("workshop").unwrap()),
             ..stage.clone()
         };
+        let roomless = PrincipalKey {
+            room: None,
+            ..stage.clone()
+        };
         let now = Instant::now();
-        let proof = authority.issue(stage.clone(), now, &mut entropy).unwrap();
-        let binding = rtc_binding(1);
+        let first = start(&mut authority, &stage, id(1), now);
         assert_eq!(
-            authority.begin(&workshop, proof, sequence(1), binding, now),
-            Err(Error::UnknownProof)
+            authority.bind(&first, &authorization(&workshop), incarnation(&workshop, 1)),
+            Err(Error::InvalidTransition)
         );
-        let first = start(&mut authority, &stage, proof, 1, now);
-        let second_proof = authority
-            .issue(workshop.clone(), now, &mut entropy)
-            .unwrap();
-        let second = start(&mut authority, &workshop, second_proof, 1, now);
-        assert_eq!(
-            authority.preview(&stage, proof, sequence(1), binding, now),
-            Ok(Admission::Pending(first))
-        );
-        assert_eq!(
-            authority.preview(&workshop, second_proof, sequence(1), binding, now),
-            Ok(Admission::Pending(second))
-        );
+        for (scope, key) in [
+            (workshop, id(1)),
+            (roomless.clone(), id(1)),
+            (roomless, id(2)),
+        ] {
+            let scoped = scope.scoped(key);
+            let ticket = start(&mut authority, &scoped, key, now);
+            assert!(authority.selected(&ticket));
+        }
+        assert!(authority.selected(&first));
+        assert_eq!(authority.ledger().records().len(), 4);
+        check(&authority);
     }
 
     #[test]
@@ -1221,32 +948,6 @@ mod tests {
         assert!(exhausted.successor(connection_id(4)).is_none());
     }
 
-    fn sequence(value: u64) -> NonZeroU64 {
-        NonZeroU64::new(value).unwrap()
-    }
-
-    fn start(
-        authority: &mut Authority,
-        principal: &PrincipalKey,
-        proof: Proof,
-        value: u64,
-        now: Instant,
-    ) -> Ticket {
-        let Admission::Start(ticket) = authority
-            .begin(
-                principal,
-                proof,
-                sequence(value),
-                rtc_binding(u8::try_from(value).unwrap()),
-                now,
-            )
-            .unwrap()
-        else {
-            panic!("expected a new fenced attempt");
-        };
-        ticket
-    }
-
     fn check(authority: &Authority) {
         let ledger = authority.ledger();
         let records = ledger.records();
@@ -1262,7 +963,7 @@ mod tests {
             if let Some(accepted) = &record.data.accepted {
                 assert!(
                     record
-                        .work(&(accepted.proof, accepted.sequence))
+                        .work(&accepted.key)
                         .is_some_and(|work| !work.pending())
                 );
                 cached += accepted
@@ -1270,11 +971,10 @@ mod tests {
                     .as_ref()
                     .map_or(0, |result| result.bytes.len());
             }
-            for (&(proof, sequence), work) in record.works() {
+            for (&key, work) in record.works() {
                 let ticket = Ticket {
                     principal: principal.clone(),
-                    proof,
-                    sequence,
+                    key,
                 };
                 assert_eq!(work.pending(), work.data.has_reservation());
                 assert_eq!(
@@ -1356,85 +1056,49 @@ mod tests {
     }
 
     #[test]
-    fn reissuing_an_older_pinned_proof_cannot_overwrite_work() {
+    fn expired_key_cannot_overwrite_pinned_physical_work() {
         let mut authority = Authority::default();
         let alice = principal("alice");
-        let bob = principal("bob");
         let now = Instant::now();
-        let mut first_entropy = StdRng::seed_from_u64(31);
-        let first_proof = authority
-            .issue(alice.clone(), now, &mut first_entropy)
-            .unwrap();
-        let first = start(&mut authority, &alice, first_proof, 1, now);
-        let second_proof = authority
-            .issue(alice.clone(), now, &mut first_entropy)
-            .unwrap();
-        let second = start(&mut authority, &alice, second_proof, 1, now);
-
-        let mut repeated_entropy = StdRng::seed_from_u64(31);
-        let next = authority
-            .issue(alice.clone(), now, &mut repeated_entropy)
-            .unwrap();
-        assert_ne!(next, first_proof);
-        assert_ne!(next, second_proof);
-        let third = start(&mut authority, &alice, next, 1, now);
-        let fresh_b = authority
-            .issue(bob.clone(), now, &mut repeated_entropy)
-            .unwrap();
+        let first = start(&mut authority, &alice, id(1), now);
+        let second = start(&mut authority, &alice, id(2), now);
+        let third = start(&mut authority, &alice, id(3), now);
         assert_eq!(authority.ledger().in_flight(), 3);
-        assert_eq!(authority.ledger().record(&alice).unwrap().pins(), 3);
-        assert_eq!(authority.ledger().record(&bob).unwrap().pins(), 0);
-        check(&authority);
-
         authority.retry_failed_materialization(&third);
         assert_eq!(
-            authority.begin(&alice, next, sequence(1), rtc_binding(1), now),
+            authority.decide(&alice, id(3), rtc_binding(1), now),
             Err(Error::QuiescencePending)
         );
         authority.retire(&third, now);
         authority.retire(&third, now);
-        assert_eq!(authority.ledger().record(&alice).unwrap().pins(), 2);
-        assert!(authority.work(&first).is_some() && authority.work(&second).is_some());
-        check(&authority);
-
         let later = now + FRESH_LIFETIME;
         assert_eq!(authority.expire(later, 0), 0);
-        assert_eq!(authority.ledger().fresh(), 1);
+        assert_eq!(authority.ledger().fresh(), 3);
         assert_eq!(authority.expire(later, 1), 1);
         assert_eq!(authority.ledger().fresh(), 0);
         assert_eq!(
-            authority.begin(&bob, fresh_b, sequence(1), rtc_binding(1), later),
-            Err(Error::UnknownProof)
+            authority.decide(&alice, id(1), rtc_binding(1), later),
+            Err(Error::Replaced)
         );
         assert_eq!(authority.ledger().record(&alice).unwrap().pins(), 2);
         assert_eq!(authority.ledger().in_flight(), 2);
+        assert!(authority.work(&first).is_some() && authority.work(&second).is_some());
         check(&authority);
     }
 
     #[test]
     fn conditional_claim_replay_and_quiescence_survive_lost_replacement_notice() {
         let mut authority = Authority::default();
-        let mut entropy = StdRng::seed_from_u64(1);
         let principal = principal("alice");
         let now = Instant::now();
-        let a = authority
-            .issue(principal.clone(), now, &mut entropy)
-            .unwrap();
-        let rival = authority
-            .issue(principal.clone(), now, &mut entropy)
-            .unwrap();
-        assert_ne!(a, rival);
-        let old = start(&mut authority, &principal, a, 1, now);
+        let a = id(1);
+        let old = start(&mut authority, &principal, a, now);
         assert_eq!(
-            authority.begin(&principal, rival, sequence(1), rtc_binding(1), now),
-            Err(Error::Replaced)
+            authority.decide(&principal, a, rtc_binding(1), now),
+            Ok(Admission::Pending)
         );
         assert_eq!(
-            authority.begin(&principal, a, sequence(1), rtc_binding(1), now),
-            Ok(Admission::Pending(old.clone()))
-        );
-        assert_eq!(
-            authority.begin(&principal, a, sequence(1), rtc_binding(9), now),
+            authority.decide(&principal, a, rtc_binding(9), now),
             Err(Error::ChangedAttempt)
         );
         authority
@@ -1445,20 +1109,19 @@ mod tests {
             b"first answer"
         );
         assert_eq!(
-            authority.begin(&principal, a, sequence(1), rtc_binding(1), now),
+            authority.decide(&principal, a, rtc_binding(1), now),
             Ok(Admission::Replay(old.clone()))
         );
-        let b = authority
-            .issue(principal.clone(), now, &mut entropy)
-            .unwrap();
+        let b = id(2);
+        prepare(&mut authority, &principal, b, now);
         assert!(
             authority.is_current(&old),
-            "issuing a capability cannot displace"
+            "preparing a replacement cannot displace"
         );
-        let new = start(&mut authority, &principal, b, 1, now);
+        let new = start(&mut authority, &principal, b, now);
         assert!(authority.is_current(&old));
         assert_eq!(
-            authority.begin(&principal, a, sequence(1), rtc_binding(1), now),
+            authority.decide(&principal, a, rtc_binding(1), now),
             Ok(Admission::Replay(old.clone()))
         );
         authority.retry_failed_materialization(&new);
@@ -1468,7 +1131,7 @@ mod tests {
             authority.result(&old, now).unwrap().as_ref(),
             b"first answer"
         );
-        let new = start(&mut authority, &principal, b, 1, now);
+        let new = start(&mut authority, &principal, b, now);
         assert_eq!(
             authority.commit(&new, vec![], now),
             Err(Error::QuiescencePending)
@@ -1477,7 +1140,7 @@ mod tests {
         authority.commit(&new, b"new answer".to_vec(), now).unwrap();
         assert!(authority.is_current(&new));
         assert_eq!(
-            authority.begin(&principal, a, sequence(2), rtc_binding(2), now),
+            authority.decide(&principal, a, rtc_binding(1), now),
             Err(Error::Replaced)
         );
         authority.retire(&old, now);
@@ -1491,16 +1154,12 @@ mod tests {
     #[test]
     fn failed_materialization_retries_exact_request_only_after_retirement() {
         let mut authority = Authority::default();
-        let mut entropy = StdRng::seed_from_u64(17);
         let principal = principal("alice");
         let now = Instant::now();
-        let proof = authority
-            .issue(principal.clone(), now, &mut entropy)
-            .unwrap();
-        let ticket = start(&mut authority, &principal, proof, 1, now);
+        let key = id(1);
+        let ticket = start(&mut authority, &principal, key, now);
         let old = incarnation(&principal, 1);
         let attach = |authority: &mut Authority, incarnation| {
-            authority.reserve_binding(&principal).unwrap();
             authority
                 .bind(&ticket, &authorization(&principal), incarnation)
                 .unwrap();
@@ -1522,7 +1181,7 @@ mod tests {
         check(&authority);
         authority.retire(&ticket, now);
         assert_eq!(
-            authority.preview(&principal, proof, sequence(1), rtc_binding(1), now),
+            authority.decide(&principal, key, rtc_binding(1), now),
             Err(Error::QuiescencePending)
         );
         authority.start_retirement(&ticket);
@@ -1547,16 +1206,16 @@ mod tests {
         check(&authority);
         assert!(authority.retiring_claims().next().is_none());
         assert_eq!(
-            authority.begin(&principal, proof, sequence(1), rtc_binding(2), now),
+            authority.decide(&principal, key, rtc_binding(2), now),
             Err(Error::ChangedAttempt)
         );
-        assert_eq!(start(&mut authority, &principal, proof, 1, now), ticket);
+        assert_eq!(start(&mut authority, &principal, key, now), ticket);
         let current = incarnation(&principal, 2);
         attach(&mut authority, current);
         check(&authority);
         authority.commit(&ticket, b"answer".to_vec(), now).unwrap();
         assert_eq!(
-            authority.begin(&principal, proof, sequence(1), rtc_binding(1), now),
+            authority.decide(&principal, key, rtc_binding(1), now),
             Ok(Admission::Replay(ticket.clone()))
         );
         authority.retry_failed_materialization(&ticket);
@@ -1573,7 +1232,7 @@ mod tests {
         assert!(authority.finish_retirement(&ticket, current, true, due));
         check_result_credit(&authority, 0, 0);
         assert_eq!(
-            authority.begin(&principal, proof, sequence(1), rtc_binding(1), due),
+            authority.decide(&principal, key, rtc_binding(1), due),
             Err(Error::ReplayUnavailable)
         );
         check(&authority);
@@ -1582,18 +1241,17 @@ mod tests {
     #[test]
     fn failed_submit_can_cancel_unsubmitted_and_retry_without_losing_the_replacement_reservation() {
         let mut authority = Authority::default();
-        let mut entropy = StdRng::seed_from_u64(43);
         let alice = principal("alice");
         let authorization = authorization(&alice);
         let now = Instant::now();
-        let proof = authority.issue(alice.clone(), now, &mut entropy).unwrap();
-        let old = start(&mut authority, &alice, proof, 1, now);
+        let key = id(1);
+        let old = start(&mut authority, &alice, key, now);
         let old_incarnation = incarnation(&alice, 1);
         authority
             .bind(&old, &authorization, old_incarnation)
             .unwrap();
         authority.submit(old_incarnation).unwrap();
-        let next = start(&mut authority, &alice, proof, 2, now);
+        let next = start(&mut authority, &alice, id(2), now);
         let rejected = incarnation(&alice, 2);
         assert_eq!(
             authority.bind(&next, &authorization, old_incarnation),
@@ -1612,7 +1270,7 @@ mod tests {
         assert!(authority.has_incarnation(old_incarnation));
         check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
         check(&authority);
-        assert_eq!(start(&mut authority, &alice, proof, 2, now), next);
+        assert_eq!(start(&mut authority, &alice, id(2), now), next);
         // Retrying on the same socket must not reuse the previous binding.
         let replacement = Incarnation {
             transport: SocketBinding::new(rejected.transport.socket, rejected.transport.serial + 1),
@@ -1664,7 +1322,6 @@ mod tests {
     #[test]
     fn bounded_expiry_releases_only_visited_cache_lengths_and_frames_a_failed_retirement() {
         let mut authority = Authority::default();
-        let mut entropy = StdRng::seed_from_u64(44);
         let now = Instant::now();
         for (name, at, payload) in [
             ("alice", now, b"first".as_slice()),
@@ -1675,10 +1332,8 @@ mod tests {
             ),
         ] {
             let principal = principal(name);
-            let proof = authority
-                .issue(principal.clone(), at, &mut entropy)
-                .unwrap();
-            let ticket = start(&mut authority, &principal, proof, 1, at);
+            let key = id(1);
+            let ticket = start(&mut authority, &principal, key, at);
             authority.commit(&ticket, payload.to_vec(), at).unwrap();
             check(&authority);
         }
@@ -1686,12 +1341,10 @@ mod tests {
             room: None,
             ..principal("carol")
         };
-        let proof = authority
-            .issue_roomless(roomless.clone(), now, &mut entropy)
-            .unwrap();
-        let principal = roomless.roomless(proof);
-        let ticket = start(&mut authority, &principal, proof, 1, now);
-        assert!(authority.can_continue(&principal, proof, now));
+        let key = id(1);
+        let principal = roomless.scoped(key);
+        let pinned_at = now + Duration::from_secs(2);
+        let ticket = start(&mut authority, &principal, key, pinned_at);
         let incarnation = incarnation(&principal, 3);
         authority
             .bind(&ticket, &authorization(&principal), incarnation)
@@ -1699,8 +1352,8 @@ mod tests {
         authority.submit(incarnation).unwrap();
         authority.queue_retirement(incarnation);
         authority.start_retirement(&ticket);
-        assert!(!authority.finish_retirement(&ticket, incarnation, false, now));
-        let due = now + RESULT_LIFETIME + Duration::from_secs(1);
+        assert!(!authority.finish_retirement(&ticket, incarnation, false, pinned_at));
+        let due = pinned_at + FRESH_LIFETIME;
         let all = MAX_RESULT_BYTES + b"first".len() + b"second image".len();
         assert_eq!(authority.expire(due, 0), 0);
         check_result_credit(&authority, all, all);
@@ -1720,6 +1373,10 @@ mod tests {
         check(&authority);
         assert_eq!(authority.expire(due, 1), 1);
         check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
+        assert_eq!(authority.ledger().fresh(), 1);
+        assert_eq!(authority.expire(due, 1), 1);
+        assert_eq!(authority.ledger().fresh(), 0);
+        check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
         assert_eq!(authority.expire(due, 1), 0);
         check(&authority);
         authority.retry_retirement(incarnation);
@@ -1732,14 +1389,11 @@ mod tests {
     #[test]
     fn high_water_pins_late_installs_and_survives_result_expiry_and_history_loss() {
         let mut authority = Authority::default();
-        let mut entropy = StdRng::seed_from_u64(2);
         let principal = principal("alice");
         let now = Instant::now();
-        let proof = authority
-            .issue(principal.clone(), now, &mut entropy)
-            .unwrap();
-        let old = start(&mut authority, &principal, proof, 1, now);
-        let current = start(&mut authority, &principal, proof, 2, now);
+        let key = id(1);
+        let old = start(&mut authority, &principal, key, now);
+        let current = start(&mut authority, &principal, id(2), now);
         assert_eq!(authority.commit(&old, vec![], now), Err(Error::Replaced));
         assert_eq!(
             authority.commit(&current, vec![], now),
@@ -1756,34 +1410,19 @@ mod tests {
         assert_eq!(authority.expire(later, 1), 1);
         assert!(authority.is_current(&current));
         assert_eq!(
-            authority.begin(&principal, proof, sequence(2), rtc_binding(2), later),
+            authority.decide(&principal, id(2), rtc_binding(1), later),
             Err(Error::ReplayUnavailable)
-        );
-        assert_eq!(
-            authority.begin(&principal, proof, sequence(1), rtc_binding(1), later),
-            Err(Error::StaleAttempt)
         );
         authority.retire(&current, later);
         let gone = later + IDLE_LIFETIME;
         assert_eq!(authority.expire(gone, 1), 1);
         assert!(authority.ledger().records().is_empty());
-        assert_eq!(
-            authority.begin(&principal, proof, sequence(3), rtc_binding(3), gone),
-            Err(Error::UnknownProof)
-        );
-        let replacement = authority
-            .issue(principal.clone(), gone, &mut entropy)
-            .unwrap();
-        assert_ne!(proof, replacement);
-        assert_eq!(
-            authority.begin(&principal, proof, sequence(3), rtc_binding(3), gone),
-            Err(Error::UnknownProof)
-        );
         let mut restarted = Authority::default();
-        assert_eq!(
-            restarted.begin(&principal, replacement, sequence(1), rtc_binding(1), gone),
-            Err(Error::UnknownProof)
-        );
+        for state in [&mut authority, &mut restarted] {
+            assert!(!state.is_current(&current));
+            assert_eq!(state.commit(&current, vec![], gone), Err(Error::Replaced));
+            assert!(!state.can_commit_install(&current, incarnation(&principal, 1)));
+        }
         check(&authority);
     }
 
@@ -1807,12 +1446,11 @@ mod tests {
             result_bytes: MAX_RESULT_BYTES,
             ..Limits::default()
         });
-        let mut entropy = StdRng::seed_from_u64(5);
         let alice = principal("alice");
         let now = Instant::now();
-        let proof = authority.issue(alice.clone(), now, &mut entropy).unwrap();
+        let key = id(1);
         check_result_credit(&authority, 0, 0);
-        let ticket = start(&mut authority, &alice, proof, 1, now);
+        let ticket = start(&mut authority, &alice, key, now);
         check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
         assert_eq!(
             authority.commit(&ticket, vec![0; MAX_RESULT_BYTES + 1], now),
@@ -1850,7 +1488,6 @@ mod tests {
             in_flight: 1,
             result_bytes: MAX_RESULT_BYTES,
         });
-        let mut entropy = StdRng::seed_from_u64(3);
         let alice = principal("alice");
         let bob = PrincipalKey {
             project: alice.project,
@@ -1859,20 +1496,15 @@ mod tests {
             roomless_attempt: None,
         };
         let now = Instant::now();
-        let a = authority.issue(alice.clone(), now, &mut entropy).unwrap();
-        assert_eq!(
-            authority.begin(&bob, a, sequence(1), rtc_binding(1), now),
-            Err(Error::UnknownProof)
-        );
-        assert_eq!(authority.ledger().records().len(), 1);
-        let old = start(&mut authority, &alice, a, 1, now);
+        let a = id(1);
+        let old = start(&mut authority, &alice, a, now);
         check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
-        let b = authority.issue(bob.clone(), now, &mut entropy).unwrap();
+        let b = id(1);
         assert_eq!(
-            authority.begin(&bob, b, sequence(1), rtc_binding(1), now),
+            authority.decide(&bob, b, rtc_binding(1), now),
             Err(Error::Capacity)
         );
-        assert_eq!(authority.ledger().records()[&bob].data.generation, None);
+        assert_eq!(authority.ledger().records()[&bob].data.generation, 0);
         let mut oversized_allocation = Vec::with_capacity(2 * MAX_RESULT_BYTES);
         oversized_allocation.extend_from_slice(b"answer");
         authority.commit(&old, oversized_allocation, now).unwrap();
@@ -1884,17 +1516,13 @@ mod tests {
         drop(delivery);
         check_result_credit(&authority, b"answer".len(), b"answer".len());
         assert_eq!(
-            authority.begin(&bob, b, sequence(1), rtc_binding(1), now),
+            authority.decide(&bob, b, rtc_binding(1), now),
             Err(Error::Capacity),
             "cached bytes also count"
         );
-        let next = authority.issue(alice.clone(), now, &mut entropy).unwrap();
+        let next = id(2);
         assert_eq!(
-            authority.issue(alice.clone(), now, &mut entropy),
-            Err(Error::Capacity)
-        );
-        assert_eq!(
-            authority.begin(&alice, next, sequence(1), rtc_binding(1), now),
+            authority.decide(&alice, next, rtc_binding(1), now),
             Err(Error::Capacity)
         );
         assert!(
@@ -1903,18 +1531,17 @@ mod tests {
         );
         drop(frame);
         assert_eq!(
-            authority.begin(&alice, next, sequence(1), rtc_binding(1), now),
+            authority.decide(&alice, next, rtc_binding(1), now),
             Err(Error::Capacity)
         );
         drop(last_frame);
         assert_eq!(
-            authority.begin(&alice, next, sequence(1), rtc_binding(1), now),
+            authority.decide(&alice, next, rtc_binding(1), now),
             Err(Error::Capacity),
             "an admitted replay image is not evicted to fund its contender"
         );
         let now = now + RESULT_LIFETIME;
-        let next = authority.issue(alice.clone(), now, &mut entropy).unwrap();
-        let new = start(&mut authority, &alice, next, 1, now);
+        let new = start(&mut authority, &alice, next, now);
         assert_eq!(
             authority.commit(&new, vec![], now),
             Err(Error::QuiescencePending)
@@ -1932,10 +1559,7 @@ mod tests {
         let later = now + FRESH_LIFETIME;
         assert_eq!(authority.expire(later, 0), 0);
         assert_eq!(authority.expire(later, 2), 2);
-        assert_eq!(
-            authority.begin(&bob, b, sequence(1), rtc_binding(1), later),
-            Err(Error::UnknownProof)
-        );
+        assert!(authority.ledger().record(&bob).is_none());
         assert_eq!(authority.deadlines.len(), 0);
         assert!(authority.is_current(&new));
         assert_eq!(
@@ -1946,16 +1570,16 @@ mod tests {
         drop(held_result);
         check_result_credit(&authority, 0, b"final answer".len());
         assert_eq!(held_frame.as_ref(), b"final answer");
-        let fresh_b = authority.issue(bob.clone(), later, &mut entropy).unwrap();
+        let fresh_b = id(1);
         assert_eq!(
-            authority.begin(&bob, fresh_b, sequence(1), rtc_binding(1), later),
+            authority.decide(&bob, fresh_b, rtc_binding(1), later),
             Err(Error::Capacity),
             "cache expiry cannot reclaim a delivered frame's allocation"
         );
-        assert_eq!(authority.ledger().records()[&bob].data.generation, None);
+        assert_eq!(authority.ledger().records()[&bob].data.generation, 0);
         drop(held_frame);
         check_result_credit(&authority, 0, 0);
-        let other = start(&mut authority, &bob, fresh_b, 1, later);
+        let other = start(&mut authority, &bob, fresh_b, later);
         check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
         authority.retire(&other, later);
         check_result_credit(&authority, 0, 0);
@@ -1963,9 +1587,8 @@ mod tests {
     }
 
     #[test]
-    fn proof_wire_format_and_debug_do_not_disclose_secrets() {
+    fn request_digests_are_framed_and_debug_does_not_disclose_secrets() {
         let mut authority = Authority::default();
-        let mut entropy = StdRng::seed_from_u64(4);
         let principal = principal("private-external-name");
         let now = Instant::now();
         for room in ["main", "breakout"] {
@@ -1981,70 +1604,27 @@ mod tests {
             let scoped = PrincipalKey::from_verified(&authorization);
             assert_eq!(scoped == principal, room == "main");
         }
-        let proof = authority
-            .issue(principal.clone(), now, &mut entropy)
-            .unwrap();
-        let encoded = proof.encode();
-        assert_eq!(encoded.len(), 52);
-        assert_eq!(Proof::parse(&encoded), Ok(proof));
-        for invalid in [
-            String::new(),
-            "A".repeat(53),
-            "!".repeat(52),
-            encoded.to_lowercase(),
-        ] {
-            assert_eq!(Proof::parse(&invalid), Err(Error::InvalidProof));
-        }
-        let diagnostic = format!("{principal:?} {proof:?} {:?}", rtc_binding(42));
-        assert!(!diagnostic.contains(&encoded));
+        let key = id(42);
+        let diagnostic = format!("{principal:?} {key:?} {:?}", rtc_binding(42));
+        assert!(!diagnostic.contains(&key.0.to_string()));
         assert!(!diagnostic.contains("private-external-name"));
         assert!(!diagnostic.contains("42"));
-        let main = RoomId::new("main").unwrap();
-        let binding =
-            RequestBinding::for_request(SignalingProtocol::State, &main, "offer", "secret")
-                .unwrap();
-        assert_eq!(
-            RequestBinding::for_request(SignalingProtocol::State, &main, "offer", "secret"),
-            Ok(binding)
-        );
-        for (protocol, room, offer, credential) in [
-            (SignalingProtocol::Whip, "main", "offer", "secret"),
-            (SignalingProtocol::Whep, "main", "offer", "secret"),
-            (SignalingProtocol::State, "breakout", "offer", "secret"),
-            (SignalingProtocol::State, "main", "other", "secret"),
-            (SignalingProtocol::State, "main", "offer", "new-secret"),
+        let binding = RequestBinding::for_native(b"offer", "secret").unwrap();
+        for (body, token) in [
+            ("offer", "other"),
+            ("changed", "secret"),
+            ("offers", "ecret"),
         ] {
             assert_ne!(
-                RequestBinding::for_request(
-                    protocol,
-                    &RoomId::new(room).unwrap(),
-                    offer,
-                    credential
-                ),
+                RequestBinding::for_native(body.as_bytes(), token),
                 Ok(binding)
             );
         }
-        assert_ne!(
-            RequestBinding::for_request(
-                SignalingProtocol::State,
-                &RoomId::new("ab").unwrap(),
-                "c",
-                "secret"
-            ),
-            RequestBinding::for_request(
-                SignalingProtocol::State,
-                &RoomId::new("a").unwrap(),
-                "bc",
-                "secret"
-            ),
-        );
-        for _ in 1..ticket_ledger::FRESH_PER_PRINCIPAL {
-            authority
-                .issue(principal.clone(), now, &mut entropy)
-                .unwrap();
+        for n in 0..ticket_ledger::FRESH_PER_PRINCIPAL {
+            prepare(&mut authority, &principal, id(n as u128), now);
         }
         assert_eq!(
-            authority.issue(principal.clone(), now, &mut entropy),
+            authority.decide(&principal, key, binding, now),
             Err(Error::Capacity)
         );
         check(&authority);
@@ -2052,9 +1632,9 @@ mod tests {
             records: 1,
             ..Limits::default()
         });
-        full.issue(principal, now, &mut entropy).unwrap();
+        prepare(&mut full, &principal, key, now);
         assert_eq!(
-            full.issue(self::principal("other"), now, &mut entropy),
+            full.decide(&self::principal("other"), key, binding, now),
             Err(Error::Capacity)
         );
         check(&full);

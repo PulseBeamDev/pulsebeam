@@ -250,7 +250,7 @@ PROOFS = {
     "//crates/pulsebeam:result_credit_numeric_proof": verus("crates/pulsebeam/src/control/controller/ownership/result/credit.rs",
         "consume_reservation: exact substitution of one reservation by the materialized byte charge and conservation at the permit split"),
     "//crates/pulsebeam:ticket_ledger_proof": verus("crates/pulsebeam/src/control/controller/ownership/ticket_ledger.rs",
-        "Ledger::conservation: arbitrary history conservation of fresh slots, pending work and principal-local pins"),
+        "Ledger::conservation: arbitrary history conservation of UUID binding slots, pending work and principal-local pins"),
     "//crates/pulsebeam:ownership_physical_index_proof": verus(
         "crates/pulsebeam/src/control/controller/ownership/physical_index.rs",
         "step: physical slots and both indices agree; an inexact receipt never earns the right to remove work"),

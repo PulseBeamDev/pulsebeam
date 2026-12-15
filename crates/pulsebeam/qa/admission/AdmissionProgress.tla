@@ -36,7 +36,7 @@ ChangeResources == /\ available' \in SUBSET Resources
 AdmissionService == \/ \E p \in Peers, f \in BOOLEAN, r \in 0..MaxRevision : PeerView(p, f, r)
                     \/ \E c \in Candidates : Offer(c, TRUE)
                     \/ OwnerReserve
-                    \/ RevokeProof
+                    \/ RevokeAuthority
                     \/ \E s \in CutoffParts : OwnerDispatch(s) \/ MatchingResponse(s) \/ InterruptedResponse(s)
                     \/ RetryCutoff
                     \/ RetirePredecessor
@@ -69,7 +69,7 @@ StableUntilSettled == NamedPending => Ready
 \* From a reached eligible suffix, no more invalidation, capacity loss or
 \* interference. This does not require the environment to become stable.
 EligibleCommits == []((Ready /\ []StableUntilSettled) => <>Committed)
-IrreversiblyInvalid == NamedPending /\ (~proofCurrent \/ \E p \in Peers : revisions[p] > pending.pin[p])
+IrreversiblyInvalid == NamedPending /\ (~authorityCurrent \/ \E p \in Peers : revisions[p] > pending.pin[p])
 InvalidReleases == IrreversiblyInvalid ~> Refused
 ProgressAndRelease == EligibleCommits /\ InvalidReleases
 

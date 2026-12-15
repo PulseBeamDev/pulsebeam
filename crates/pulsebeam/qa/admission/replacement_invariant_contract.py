@@ -86,7 +86,7 @@ def qualify_export(path):
 
     init = graph["init"]
     require(init == 0 and states[init] == dict(
-        current=0, live=[0], attempt=0, pending=None, reserved=None, proof_current=False,
+        current=0, live=[0], attempt=0, pending=None, reserved=None, authority_current=False,
         fresh=[0, 1], revisions=[0, 0], generation=0, batch=None, issued=[], retirement=None, installed=None,
     ), "wrong normalized Init")
     first, retry = [1, 0, 1], [1, 0, 2]
@@ -123,7 +123,7 @@ def qualify_export(path):
     r = advance(r, "RequestCutoff", 1, 2)
     r = advance(r, "ObserveCutoff", 1, retry, True)
     retired = advance(r, "RetirePredecessor")
-    invalid = advance(retired, "RevokeProof")
+    invalid = advance(retired, "RevokeAuthority")
     require(edge(invalid, "Commit") is None, "revoked proof did not block commit")
     aborted = advance(invalid, "Abort")
     require(states[aborted]["live"] == [] and states[aborted]["retirement"] == [retry, [0, 1]],
@@ -136,7 +136,7 @@ def qualify_export(path):
             "attempt cap filtered the refusal or allowed an out-of-domain increment")
 
     # Same part, different attempt: a prior completion must not apply to a new request.
-    old = advance(advance(p, "RevokeProof"), "Abort")
+    old = advance(advance(p, "RevokeAuthority"), "Abort")
     new = advance(advance(old, "Offer", 2, True), "Reserve")
     new = advance(new, "RequestCutoff", 0, 2)
     require(edge(new, "ObserveCutoff", 0, first, True) == new

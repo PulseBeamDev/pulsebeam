@@ -1,7 +1,7 @@
 use super::{
-    Accepted, AttemptId, ClaimRank, EndpointKey, Error, Family, Fresh, Incarnation, Instant,
-    Ledger, Limits, MAX_RESULT_BYTES, PrincipalKey, RESULT_LIFETIME, RecordData, RequestBinding,
-    RetirementCompletion, Ticket, Work, admission_credit,
+    Accepted, AttemptId, ClaimRank, EndpointKey, Error, Fresh, Incarnation, Instant, Ledger,
+    Limits, MAX_RESULT_BYTES, PrincipalKey, RESULT_LIFETIME, RecordData, RequestBinding,
+    RetirementCompletion, Selection, Ticket, Work, admission_credit,
     physical_index::{Edit, Effect, Indexes, Phase, Removal, Slot},
     result::{
         CachedResult, ResultBudget, ResultReservation,
@@ -49,7 +49,7 @@ impl Bookkeeping {
     }
 
     pub(super) fn work(&self, ticket: &Ticket) -> Option<&Work> {
-        self.ledger.record(&ticket.principal)?.work(&ticket.key())
+        self.ledger.record(&ticket.principal)?.work(&ticket.key)
     }
 
     fn apply(
@@ -60,19 +60,12 @@ impl Bookkeeping {
         self.ledger.apply(ticket.principal.clone(), change)
     }
 
-    pub(super) fn issue(&mut self, principal: PrincipalKey, fresh: Fresh) -> bool {
+    pub(super) fn remember(&mut self, principal: PrincipalKey, fresh: Fresh) -> bool {
         matches!(
             self.ledger
-                .apply(principal, Change::Issue(fresh, RecordData::default())),
+                .apply(principal, Change::Remember(fresh, RecordData::default())),
             Outcome::Applied
         )
-    }
-
-    pub(super) fn reserve_binding(&mut self, principal: &PrincipalKey) -> Result<(), Error> {
-        if !self.ledger.reserve_work(principal) {
-            return Err(Error::Capacity);
-        }
-        self.indexes.try_reserve().map_err(|_| Error::Capacity)
     }
 
     pub(super) fn admission_bytes(&self, limits: &Limits) -> Result<usize, Error> {
@@ -86,23 +79,19 @@ impl Bookkeeping {
         .ok_or(Error::Capacity)
     }
 
-    pub(super) fn start(
-        &mut self,
-        ticket: &Ticket,
-        keep_fresh: [bool; super::ticket_ledger::FRESH_PER_PRINCIPAL],
-        limits: &Limits,
-    ) -> Result<(), Error> {
+    pub(super) fn start(&mut self, ticket: &Ticket, limits: &Limits) -> Result<(), Error> {
         let approved = self.admission_bytes(limits)?;
         if !self.ledger.reserve_work(&ticket.principal) {
             return Err(Error::Capacity);
         }
+        self.indexes.try_reserve().map_err(|_| Error::Capacity)?;
         let reservation = self.result_budget.reserve()?;
         let before = self.ledger.in_flight();
         if !matches!(
             self.apply(
                 ticket,
                 Change::Start {
-                    key: ticket.key(),
+                    key: ticket.key,
                     data: WorkData {
                         slot: Slot::empty(),
                         resources: Resources {
@@ -110,7 +99,6 @@ impl Bookkeeping {
                             retiring_claim: None,
                         },
                     },
-                    keep_fresh,
                 }
             ),
             Outcome::Applied
@@ -131,8 +119,8 @@ impl Bookkeeping {
         let record = self
             .ledger
             .record(&ticket.principal)
-            .ok_or(Error::UnknownProof)?;
-        if !record.work(&ticket.key()).is_some_and(|work| {
+            .ok_or(Error::Replaced)?;
+        if !record.work(&ticket.key).is_some_and(|work| {
             work.pending()
                 && work
                     .data
@@ -150,12 +138,12 @@ impl Bookkeeping {
         let deadline = now.checked_add(RESULT_LIFETIME).ok_or(Error::Capacity)?;
         let reservation = self
             .ledger
-            .work_data_mut(&ticket.principal, &ticket.key())
+            .work_data_mut(&ticket.principal, &ticket.key)
             .and_then(|work| work.resources.result_reservation.take())
             .ok_or(Error::InvalidTransition)?;
         let before = self.ledger.in_flight();
         if !matches!(
-            self.apply(ticket, Change::Commit(ticket.key())),
+            self.apply(ticket, Change::Commit(ticket.key)),
             Outcome::Applied
         ) {
             pulsebeam_runtime::fatal!("ownership commit lost pending ledger work");
@@ -163,8 +151,7 @@ impl Bookkeeping {
         let bytes = reservation.finish(bytes);
         let size = bytes.len();
         self.record_mut(&ticket.principal).accepted = Some(Accepted {
-            proof: ticket.proof,
-            sequence: ticket.sequence,
+            key: ticket.key,
             binding,
             result: Some(CachedResult { bytes, deadline }),
             withdrawn: false,
@@ -201,7 +188,7 @@ impl Bookkeeping {
     }
 
     pub(super) fn edit_physical(&mut self, ticket: &Ticket, edit: Edit<Incarnation>) -> bool {
-        let Some(work) = self.ledger.work_data_mut(&ticket.principal, &ticket.key()) else {
+        let Some(work) = self.ledger.work_data_mut(&ticket.principal, &ticket.key) else {
             return false;
         };
         match self.indexes.edit(ticket.clone(), &mut work.slot, edit) {
@@ -217,7 +204,7 @@ impl Bookkeeping {
     fn remove(&mut self, removal: Removal<Ticket>) {
         let ticket = removal.into_ticket();
         let before = self.ledger.in_flight();
-        let Outcome::Removed(work) = self.apply(&ticket, Change::Cancel(ticket.key())) else {
+        let Outcome::Removed(work) = self.apply(&ticket, Change::Cancel(ticket.key)) else {
             pulsebeam_runtime::fatal!("ownership physical removal lost its ledger work");
         };
         self.release_removed(&ticket, before, work);
@@ -265,7 +252,7 @@ impl Bookkeeping {
         let Some(ticket) = self.indexes.ticket(&incarnation) else {
             return;
         };
-        if let Some(work) = self.ledger.work_data_mut(&ticket.principal, &ticket.key())
+        if let Some(work) = self.ledger.work_data_mut(&ticket.principal, &ticket.key)
             && work
                 .physical()
                 .is_some_and(|physical| !matches!(physical.phase, Phase::Bound))
@@ -334,21 +321,32 @@ impl Bookkeeping {
         record
     }
 
-    pub(super) fn family_mut(&mut self, principal: &PrincipalKey) -> Option<&mut Family> {
-        self.ledger.record_data_mut(principal)?.family.as_mut()
+    pub(super) fn selection_mut(&mut self, principal: &PrincipalKey) -> Option<&mut Selection> {
+        self.ledger.record_data_mut(principal)?.selection.as_mut()
+    }
+
+    pub(super) fn expire_selection(&mut self, principal: &PrincipalKey, now: Instant) -> bool {
+        let record = self.record_mut(principal);
+        if record
+            .selection
+            .as_ref()
+            .and_then(|selection| selection.idle)
+            .is_some_and(|deadline| deadline <= now)
+        {
+            record.selection = None;
+        }
+        record.selection.is_none()
     }
 
     pub(super) fn select(
         &mut self,
         principal: &PrincipalKey,
-        generation: Option<super::Proof>,
-        family: Family,
+        generation: u64,
+        selection: Selection,
     ) {
         let record = self.record_mut(principal);
-        if generation.is_some() {
-            record.generation = generation;
-        }
-        record.family = Some(family);
+        record.generation = generation;
+        record.selection = Some(selection);
     }
 
     pub(super) fn set_deadline(&mut self, principal: &PrincipalKey, next: Option<Instant>) {

@@ -10,18 +10,9 @@ use super::*;
 verus! {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Ticket<P, F, S> {
+pub(crate) struct Ticket<P, F> {
     pub principal: P,
-    pub proof: F,
-    pub sequence: S,
-}
-
-impl<P, F: Copy, S: Copy> Ticket<P, F, S> {
-    pub(crate) fn key(&self) -> (key: (F, S))
-        ensures key == (self.proof, self.sequence),
-    {
-        (self.proof, self.sequence)
-    }
+    pub key: F,
 }
 
 pub(crate) struct PhysicalWork<I, D> {
@@ -38,15 +29,15 @@ impl<I: Copy, D> PhysicalWork<I, D> {
 }
 
 #[derive(Debug)]
-pub(crate) struct Completion<P, F, S, I> {
-    pub(crate) ticket: Ticket<P, F, S>,
+pub(crate) struct Completion<P, F, I> {
+    pub(crate) ticket: Ticket<P, F>,
     pub(crate) incarnation: I,
     pub(crate) generation: u64,
     success: bool,
 }
 
-impl<P, F, S, I> Completion<P, F, S, I> {
-    pub(crate) fn new(ticket: Ticket<P, F, S>, incarnation: I, generation: u64, success: bool) -> (completion: Self)
+impl<P, F, I> Completion<P, F, I> {
+    pub(crate) fn new(ticket: Ticket<P, F>, incarnation: I, generation: u64, success: bool) -> (completion: Self)
         ensures completion.ticket == ticket, completion.incarnation == incarnation,
             completion.generation == generation, completion.success == success,
     {
@@ -58,26 +49,26 @@ spec fn work_slot<K: Eq + Hash + Copy, F, R, I, D>(record: Record<K, F, R, Physi
     if record.work_image().contains_key(key) { record.work_image()[key].data.slot.state() } else { None }
 }
 
-type InstallRecord<F, S, A, R, I, D> = Record<(F, S), A, R, PhysicalWork<I, D>>;
+type InstallRecord<F, A, R, I, D> = Record<F, A, R, PhysicalWork<I, D>>;
 
-pub(crate) fn install_cut<P, F, S, A, R, I, D>(
-    record: Option<&InstallRecord<F, S, A, R, I, D>>,
-    indexed: Option<&Ticket<P, F, S>>,
-    ticket: &Ticket<P, F, S>,
-    selected: Option<(F, S)>,
-) -> (cut: InstallCut<(F, S), I>)
-    where P: Eq, F: Eq + Hash + Copy, S: Eq + Hash + Copy, I: Copy,
-    requires lawful::<(F, S)>(), vstd::laws_eq::obeys_concrete_eq::<P>(),
+pub(crate) fn install_cut<P, F, A, R, I, D>(
+    record: Option<&InstallRecord<F, A, R, I, D>>,
+    indexed: Option<&Ticket<P, F>>,
+    ticket: &Ticket<P, F>,
+    selected: Option<F>,
+) -> (cut: InstallCut<F, I>)
+    where P: Eq, F: Eq + Hash + Copy, I: Copy,
+    requires lawful::<F>(), vstd::laws_eq::obeys_concrete_eq::<P>(),
         record is Some ==> record->Some_0.wf(),
     ensures
         cut.selected == selected,
         cut.indexed == match indexed {
-            Some(t) if t.principal == ticket.principal => Some((t.proof, t.sequence)),
+            Some(t) if t.principal == ticket.principal => Some(t.key),
             _ => None,
         },
         cut.pins == if record is Some { record->Some_0.work_image().len() } else { 0 },
         cut.pending == {
-            let key = (ticket.proof, ticket.sequence);
+            let key = ticket.key;
             if record is Some && record->Some_0.work_image().contains_key(key)
                 && record->Some_0.work_image()[key].pending {
                 work_slot(*record->Some_0, key)
@@ -86,13 +77,13 @@ pub(crate) fn install_cut<P, F, S, A, R, I, D>(
 {
     proof { reveal(vstd::laws_eq::obeys_concrete_eq); }
     let indexed = match indexed {
-        Some(t) if t.principal == ticket.principal => Some(t.key()),
+        Some(t) if t.principal == ticket.principal => Some(t.key),
         _ => None,
     };
     let Some(record) = record else {
         return InstallCut { selected, indexed, pins: 0, pending: None };
     };
-    let pending = match record.work(&ticket.key()) {
+    let pending = match record.work(&ticket.key) {
         Some(work) if work.pending() => work.data.physical(),
         _ => None,
     };
@@ -103,24 +94,24 @@ spec fn exact_finish<I>(slot: Option<Physical<I>>, incarnation: I) -> bool {
     slot is Some && slot->Some_0.phase is InFlight && slot->Some_0.incarnation == incarnation
 }
 
-impl<P, F, S, I> Completion<P, F, S, I> {
+impl<P, F, I> Completion<P, F, I> {
     pub(crate) fn finish_retirement<A, R, D>(
         &self,
-        ledger: &mut Ledger<P, (F, S), A, R, PhysicalWork<I, D>>,
-        indexes: &mut Indexes<Ticket<P, F, S>, I>,
+        ledger: &mut Ledger<P, F, A, R, PhysicalWork<I, D>>,
+        indexes: &mut Indexes<Ticket<P, F>, I>,
     ) -> (removed: Option<Work<PhysicalWork<I, D>>>)
-        where P: Eq + Hash + Clone, F: Eq + Hash + Copy, S: Eq + Hash + Copy,
-            Ticket<P, F, S>: Ord, I: Eq + Hash + Copy,
+        where P: Eq + Hash + Clone, F: Eq + Hash + Copy,
+            Ticket<P, F>: Ord, I: Eq + Hash + Copy,
         requires
-            lawful::<P>(), lawful::<(F, S)>(), lawful::<I>(),
-            vstd::laws_cmp::obeys_cmp::<Ticket<P, F, S>>(),
-            vstd::laws_cmp::obeys_cmp_concrete_eq::<Ticket<P, F, S>>(),
+            lawful::<P>(), lawful::<F>(), lawful::<I>(),
+            vstd::laws_cmp::obeys_cmp::<Ticket<P, F>>(),
+            vstd::laws_cmp::obeys_cmp_concrete_eq::<Ticket<P, F>>(),
             vstd::pervasive::obeys_clone_eq::<P>(),
             old(ledger).valid(), old(indexes).valid(),
             {
                 let prior = old(ledger).image();
                 let principal = self.ticket.principal;
-                let key = (self.ticket.proof, self.ticket.sequence);
+                let key = self.ticket.key;
                 let slot = if prior.contains_key(principal) { work_slot(prior[principal], key) } else { None };
                 slot == old(indexes).physicals().get(self.ticket)
             },
@@ -130,7 +121,7 @@ impl<P, F, S, I> Completion<P, F, S, I> {
             final(ledger).image().remove(self.ticket.principal) == old(ledger).image().remove(self.ticket.principal),
             {
                 let p = self.ticket.principal;
-                let key = (self.ticket.proof, self.ticket.sequence);
+                let key = self.ticket.key;
                 let before = old(ledger).image();
                 let after = final(ledger).image();
                 let prior = if before.contains_key(p) { work_slot(before[p], key) } else { None };
@@ -143,7 +134,7 @@ impl<P, F, S, I> Completion<P, F, S, I> {
                     &&& after[p].work_image().len() + 1 == before[p].work_image().len()
                     &&& after[p].record_data() == before[p].record_data()
                     &&& final(ledger).pending_credit() as int == old(ledger).pending_credit() as int
-                        - Record::<(F, S), A, R, PhysicalWork<I, D>>::weight(removed->Some_0)
+                        - Record::<F, A, R, PhysicalWork<I, D>>::weight(removed->Some_0)
                     &&& final(indexes).owners() == old(indexes).owners().remove(self.incarnation)
                     &&& final(indexes).physicals() == old(indexes).physicals().remove(self.ticket)
                 } else {
@@ -168,13 +159,13 @@ impl<P, F, S, I> Completion<P, F, S, I> {
             },
     {
         let principal = &self.ticket.principal;
-        let key = self.ticket.key();
+        let key = self.ticket.key;
         let record = ledger.record(principal)?;
         let work = record.work(&key)?;
         // A successful edit consumes the ledger work. Only the failed phase
         // is written back to the surviving work.
         let mut slot = Slot::from_state(work.data.physical());
-        let indexed = Ticket { principal: principal.clone(), proof: self.ticket.proof, sequence: self.ticket.sequence };
+        let indexed = Ticket { principal: principal.clone(), key: self.ticket.key };
         proof {
             assert(cloned(*principal, indexed.principal));
             assert(indexed == self.ticket);
@@ -194,7 +185,7 @@ impl<P, F, S, I> Completion<P, F, S, I> {
             },
             Effect::Removed(removal) => {
                 let ticket = removal.into_ticket();
-                let key = ticket.key();
+                let key = ticket.key;
                 match ledger.apply(ticket.principal, Change::Cancel(key)) {
                     Outcome::Removed(work) => Some(work),
                     _ => None,

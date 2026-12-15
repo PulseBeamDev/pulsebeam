@@ -12,7 +12,7 @@ EdgeState ==
     <<current, live, attempt,
       IF pending = None THEN None ELSE <<pending.candidate, pending.predecessor,
                                           <<pending.pin[peerA], pending.pin[peerB]>>>>,
-      reserved, proofCurrent, fresh, <<revisions[peerA], revisions[peerB]>>, generation,
+      reserved, authorityCurrent, fresh, <<revisions[peerA], revisions[peerB]>>, generation,
       IF batch = EmptyBatch THEN None ELSE
           <<StampValue(batch.stamp), batch.requested,
             <<StampValue(batch.observed[socketPart]), StampValue(batch.observed[endpointPart])>>,

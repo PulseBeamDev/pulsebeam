@@ -29,7 +29,7 @@ DOMAIN = {
     "incumbent": IDENTITIES["owners"]["incumbent"],
     **BOUNDS,
 }
-FIELDS = ("current", "live", "attempt", "pending", "reserved", "proof_current", "fresh",
+FIELDS = ("current", "live", "attempt", "pending", "reserved", "authority_current", "fresh",
           "revisions", "generation", "batch", "issued", "retirement", "installed", "witnessed")
 TOKENS = {"<<": "[", ">>": "]", "{": "[", "}": "]", "TRUE": "true", "FALSE": "false", "absent": "null",
           **{name: json.dumps(name) for group in IDENTITIES.values() for name in group}}

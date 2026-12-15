@@ -332,31 +332,10 @@ impl AdmissionCommand {
         successor_receipt: Option<Vec<u8>>,
         reply: OwnedReply,
     ) -> Self {
-        Self::create(
-            message,
-            ownership::Proof::Http(key),
-            std::num::NonZeroU64::MIN,
-            location,
-            binding,
-            successor_receipt,
-            reply,
-        )
-    }
-
-    fn create(
-        message: OwnedRtcCreate,
-        proof: ownership::Proof,
-        sequence: std::num::NonZeroU64,
-        location: axum::http::HeaderValue,
-        binding: ownership::RequestBinding,
-        successor_receipt: Option<Vec<u8>>,
-        reply: OwnedReply,
-    ) -> Self {
         Self(Box::new(OwnedCreateCommand {
             message,
             attempt: OwnershipAttempt {
-                proof,
-                sequence,
+                key: ownership::AttemptId(key),
                 binding,
                 location,
                 successor_receipt,
@@ -537,8 +516,7 @@ impl PendingMaterialization {
 }
 
 struct OwnershipAttempt {
-    proof: ownership::Proof,
-    sequence: std::num::NonZeroU64,
+    key: ownership::AttemptId,
     binding: ownership::RequestBinding,
     location: axum::http::HeaderValue,
     successor_receipt: Option<Vec<u8>>,
@@ -585,7 +563,6 @@ pub(crate) enum OwnedAdmissionError {
     Authority(ownership::Error),
     Image(creation::Error),
     PendingHttp,
-    ChangedHttp,
 }
 
 impl From<ControllerError> for OwnedAdmissionError {
@@ -1143,37 +1120,6 @@ impl ControllerActor {
         }
     }
 
-    #[cfg(test)]
-    fn issue_ownership(
-        &mut self,
-        principal: &VerifiedPrincipal,
-        room: Option<RoomId>,
-        wall_now: SystemTime,
-    ) -> Result<ownership::Proof, ControllerError> {
-        if !self
-            .receipt_trust
-            .as_ref()
-            .is_some_and(ownership::receipt::Authority::ready)
-        {
-            return Err(ControllerError::ServiceUnavailable);
-        }
-        let unix_now = wall_now
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO);
-        if principal.expiry().is_expired_at(unix_now.as_secs()) {
-            return Err(ControllerError::AuthorizationExpired);
-        }
-        let key = ownership::PrincipalKey::from_principal(principal, room);
-        let now = pulsebeam_runtime::time::Instant::now();
-        match room {
-            None => self
-                .ownership
-                .issue_roomless(key, now, &mut self.ownership_entropy),
-            Some(_) => self.ownership.issue(key, now, &mut self.ownership_entropy),
-        }
-        .map_err(|_| ControllerError::ServiceUnavailable)
-    }
-
     fn submit_owned_create(
         &mut self,
         message: OwnedRtcCreate,
@@ -1217,8 +1163,7 @@ impl ControllerActor {
         wall_now: SystemTime,
     ) -> Result<OwnedPreparation, OwnedAdmissionError> {
         let OwnershipAttempt {
-            proof,
-            sequence,
+            key,
             binding,
             successor_receipt,
             location,
@@ -1258,43 +1203,18 @@ impl ControllerActor {
         if lease.is_expired_at(wall_now) {
             return Err(ControllerError::AuthorizationExpired.into());
         }
-        let principal = ownership::PrincipalKey::from_verified(&lease.authority);
-        let principal = if lease.authority.room_id.is_none() {
-            principal.roomless(proof)
-        } else {
-            principal
-        };
+        let principal = ownership::PrincipalKey::from_verified(&lease.authority).scoped(key);
         let now = pulsebeam_runtime::time::Instant::now();
-        let http = if let Some(key) = proof.http_key() {
-            self.ownership
-                .http_attempt(
-                    ownership::PrincipalKey::from_verified(&lease.authority),
-                    key,
-                    binding,
-                    now,
-                )
-                .map_err(|error| match error {
-                    ownership::Error::ChangedAttempt => OwnedAdmissionError::ChangedHttp,
-                    error => error.into(),
-                })?;
-            true
-        } else {
-            false
-        };
-        let preview = self
-            .ownership
-            .preview(&principal, proof, sequence, binding, now)?;
-        match preview {
-            ownership::Admission::Pending(_) => return Err(OwnedAdmissionError::PendingHttp),
+        let eligible = match self.ownership.decide(&principal, key, binding, now)? {
+            ownership::Admission::Pending => return Err(OwnedAdmissionError::PendingHttp),
             ownership::Admission::Replay(ticket) => return Ok(OwnedPreparation::Replay(ticket)),
-            ownership::Admission::Start(_) => {}
-        }
+            ownership::Admission::Start(prepared) => prepared,
+        };
         let endpoint = endpoint_for_authorization(&lease.authority);
         let claim = self.admission_claim(
             endpoint,
             state.connection_id,
             successor_receipt.as_deref(),
-            http,
             wall_now,
         )?;
         if let Some(endpoint) =
@@ -1325,7 +1245,6 @@ impl ControllerActor {
         {
             return Err(ControllerError::ServiceUnavailable.into());
         }
-        self.ownership.reserve_binding(&principal)?;
         let mut pending = match bootstrap {
             OwnedBootstrap::Web(offer) => self.begin_web_participant(state, offer),
             OwnedBootstrap::Lite(request) => self.begin_lite_participant(state, *request),
@@ -1344,17 +1263,11 @@ impl ControllerActor {
             self.discard_materialization(pending, DeleteWaiters::new());
             return Err(ControllerError::AuthorizationExpired.into());
         }
-        let ticket = match self
-            .ownership
-            .begin(&principal, proof, sequence, binding, claim_now)
-        {
-            Ok(ownership::Admission::Start(ticket)) => ticket,
+        let ticket = match self.ownership.start(eligible, claim_now) {
+            Ok(ticket) => ticket,
             Err(error) => {
                 self.discard_materialization(pending, DeleteWaiters::new());
                 return Err(error.into());
-            }
-            Ok(_) => {
-                pulsebeam_runtime::fatal!("prepared ownership claim changed without a transition")
             }
         };
         let image = prepared.encode();
@@ -1375,7 +1288,7 @@ impl ControllerActor {
             tracing::trace!(target: log::ADMISSION_REFINEMENT,
                 event = "reserved", project = %pending.scope.project,
                 candidate = %pending.connection_id(), socket = pending.transport.socket.index(),
-                transport = %pending.transport, sequence = ticket.sequence().get(),
+                transport = %pending.transport, owned = true,
                 predecessor = live.as_ref().map(|prior| tracing::field::display(prior.connection)));
         }
         pending.owned = Some(OwnedMaterialization {
@@ -1394,15 +1307,13 @@ impl ControllerActor {
         endpoint: Option<EndpointKey>,
         connection: ConnectionId,
         successor: Option<&[u8]>,
-        require_successor: bool,
         wall_now: SystemTime,
     ) -> Result<ownership::ClaimRank, OwnedAdmissionError> {
         if let Some(receipt) = successor {
             return self.successor_rank(receipt, endpoint, connection, wall_now);
         }
-        if require_successor
-            && endpoint.is_some_and(|key| {
-                self.core.registry.get_endpoint(key).is_some()
+        if endpoint.is_some_and(|key| {
+            self.core.registry.get_endpoint(key).is_some()
                     || self
                         .materializations
                         .iter()
@@ -1416,8 +1327,7 @@ impl ControllerActor {
                                 !self.peer_lineage_retired(key, rank)
                             })
                             .is_some())
-            })
-        {
+        }) {
             return Err(ControllerError::Superseded.into());
         }
         Ok(ownership::ClaimRank::root(connection))
@@ -1431,7 +1341,7 @@ impl ControllerActor {
         wall_now: SystemTime,
     ) -> Result<ownership::ClaimRank, OwnedAdmissionError> {
         use ownership::receipt::Error;
-        let endpoint = endpoint.ok_or(ownership::Error::InvalidProof)?;
+        let endpoint = endpoint.ok_or(ownership::Error::InvalidReceipt)?;
         let trust = self
             .receipt_trust
             .as_deref()
@@ -1443,7 +1353,7 @@ impl ControllerActor {
         let predecessor = ownership::receipt::validate_predecessor(trust, proof, endpoint, now)
             .map_err(|error| -> OwnedAdmissionError {
                 match error {
-                    Error::Invalid | Error::Scope => ownership::Error::InvalidProof.into(),
+                    Error::Invalid | Error::Scope => ownership::Error::InvalidReceipt.into(),
                     Error::Unfresh => ControllerError::ServiceUnavailable.into(),
                     Error::Expired | Error::NoAuthority => {
                         ControllerError::RecoveryUnavailable.into()
@@ -1464,7 +1374,7 @@ impl ControllerActor {
         }
         predecessor
             .successor(connection)
-            .ok_or_else(|| ownership::Error::InvalidProof.into())
+            .ok_or_else(|| ownership::Error::InvalidReceipt.into())
     }
 
     fn validate_pending_successor(
@@ -1618,7 +1528,7 @@ impl ControllerActor {
         tracing::trace!(target: log::ADMISSION_REFINEMENT,
             event = "submitted", candidate = %pending.connection_id(),
             socket = pending.transport.socket.index(), transport = %pending.transport,
-            sequence = pending.owned.as_ref().map(|owned| owned.ticket.sequence().get()));
+            owned = pending.owned.is_some());
         self.command_backlog
             .push_back((pending.transport.socket, command));
     }
@@ -1629,7 +1539,7 @@ impl ControllerActor {
             tracing::trace!(target: log::ADMISSION_REFINEMENT,
                 event = "reserved", project = %pending.scope.project,
                 candidate = %pending.connection_id(), socket = pending.transport.socket.index(),
-                transport = %pending.transport);
+                transport = %pending.transport, owned = false);
         }
         let submitted = match self.submit_materialization(&pending) {
             Ok(submitted) => submitted,
@@ -1825,9 +1735,8 @@ impl ControllerActor {
         let committed = result.is_ok();
         let result = result.and_then(|(published, answer)| {
             let installed = published.into_target();
-            let (success, sequence) = if let Some(OwnedMaterialization { ticket, image, .. }) =
-                owned
-            {
+            let is_owned = owned.is_some();
+            let success = if let Some(OwnedMaterialization { ticket, image, .. }) = owned {
                 let now = pulsebeam_runtime::time::Instant::now();
                 self.ownership
                     .commit_install(&ticket, installed, image, now)
@@ -1835,18 +1744,15 @@ impl ControllerActor {
                 let bytes = self.ownership.result(&ticket, now).unwrap_or_else(|_| {
                     pulsebeam_runtime::fatal!("committed ownership image must remain available");
                 });
-                (
-                    MaterializationSuccess::Owned(bytes),
-                    Some(ticket.sequence().get()),
-                )
+                MaterializationSuccess::Owned(bytes)
             } else {
-                (MaterializationSuccess::Answer(answer), None)
+                MaterializationSuccess::Answer(answer)
             };
             if scope.joined_room().is_some() {
                 tracing::trace!(target: log::ADMISSION_REFINEMENT,
                     event = "committed", project = %scope.project,
                     candidate = %installed.connection, socket = socket.index(),
-                    transport = %installed.transport, sequence);
+                    transport = %installed.transport, owned = is_owned);
             }
             Ok(success)
         });
@@ -4957,62 +4863,20 @@ mod replacement_tests {
         let expiry = u64::try_from(i64::MAX).unwrap();
         let lease = authorization_lease(expiry, UNIX_EPOCH, now, "late-cutoff", room, participant);
         let authorization = lease.authority.as_ref().clone();
-        let credential = pulsebeam_server::sign_participant_token(
-            &pulsebeam_server::insecure_dev_api_key().unwrap(),
-            &full_grants("capability-only"),
-            "alice",
-            2_000,
-        )
-        .unwrap()
-        .token;
-        let registry = development_keys(*pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID);
-        let authenticated =
-            pulsebeam_core::auth::authenticate_participant_token(&registry, &credential, 1_000)
-                .unwrap();
-        let wall_now = UNIX_EPOCH + Duration::from_secs(1_000);
-        let issue = |actor: &mut ControllerActor, wall_now| {
-            actor.issue_ownership(&authenticated, Some(room), wall_now)
-        };
-        assert!(matches!(
-            issue(&mut actor, wall_now),
-            Err(ControllerError::ServiceUnavailable)
-        ));
-        actor.set_ownership_mode(OwnershipMode::Standalone);
-        assert!(matches!(
-            issue(&mut actor, UNIX_EPOCH + Duration::from_secs(2_000)),
-            Err(ControllerError::AuthorizationExpired)
-        ));
-        let proofs: [ownership::Proof; 4] =
-            std::array::from_fn(|_| issue(&mut actor, wall_now).unwrap());
-        assert!(matches!(
-            issue(&mut actor, wall_now),
-            Err(ControllerError::ServiceUnavailable)
-        ));
-        assert!(actor.core.registry.get_participant(&participant).is_none());
-        assert!(actor.materializations.is_empty());
-        assert!(actor.command_backlog.is_empty());
-        let principal = ownership::PrincipalKey::from_principal(&authenticated, Some(room));
-        assert_eq!(
-            principal,
-            ownership::PrincipalKey::from_verified(&authorization)
-        );
-        let original = proofs[0];
+        let principal = ownership::PrincipalKey::from_verified(&authorization);
+        let original = ownership::AttemptId(uuid::Uuid::from_u128(1));
         let transport = actor.core.reserve_transport(SocketId::new(0));
-        let binding = ownership::RequestBinding::for_request(
-            SignalingProtocol::State,
-            authorization.room_id.as_ref().unwrap(),
-            "original offer",
-            "original credential",
-        )
-        .unwrap();
-        let one = std::num::NonZeroU64::new(1).unwrap();
-        let ownership::Admission::Start(old_ticket) = actor
+        let binding =
+            ownership::RequestBinding::for_native(b"original offer", "original credential")
+                .unwrap();
+        let ownership::Admission::Start(prepared) = actor
             .ownership
-            .begin(&principal, original, one, binding, now)
+            .decide(&principal, original, binding, now)
             .unwrap()
         else {
             panic!("expected original attempt");
         };
+        let old_ticket = actor.ownership.start(prepared, now).unwrap();
         let incarnation = ownership::Incarnation {
             participant,
             connection,
@@ -5123,54 +4987,55 @@ mod replacement_tests {
                 Negotiator::parse_native_web_offer(offer.to_owned()).unwrap(),
             ),
         };
-        let proof = issue(&mut actor, wall_now).unwrap();
-        assert_eq!(
-            actor
-                .ownership
-                .preview(&principal, original, one, binding, now),
-            Ok(ownership::Admission::Pending(old_ticket.clone()))
-        );
-        let attempt = |proof, sequence, offer: &str| OwnershipAttempt {
-            proof,
-            sequence,
+        let one = uuid::Uuid::from_u128(2);
+        let two = uuid::Uuid::from_u128(3);
+        let wall_now = SystemTime::now();
+        let attempt = |key, receipt| OwnershipAttempt {
+            key: ownership::AttemptId(key),
             location: axum::http::HeaderValue::from_static("https://edge.test/native/first"),
-            successor_receipt: None,
+            successor_receipt: receipt,
             binding: ownership::RequestBinding::for_native(offer.as_bytes(), "next credential")
                 .unwrap(),
-        };
-        let create = |message: OwnedRtcCreate, sequence, reply| {
-            let attempt = attempt(proof, sequence, &offer);
-            AdmissionCommand::create(
-                message,
-                attempt.proof,
-                attempt.sequence,
-                attempt.location,
-                attempt.binding,
-                attempt.successor_receipt,
-                reply,
-            )
         };
         actor.set_ownership_mode(OwnershipMode::Unavailable);
         assert!(matches!(
             actor.begin_owned_create(
                 message(connection_id(3), &offer),
-                attempt(proof, one, &offer),
-                UNIX_EPOCH
+                attempt(one, None),
+                wall_now
             ),
             Err(OwnedAdmissionError::Request(
                 ControllerError::ServiceUnavailable
             ))
         ));
         actor.set_ownership_mode(OwnershipMode::Standalone);
-        let unknown = ownership::Proof::parse(&"0".repeat(52)).unwrap();
         assert!(matches!(
             actor.begin_owned_create(
                 message(connection_id(3), &offer),
-                attempt(unknown, one, &offer),
-                UNIX_EPOCH
+                attempt(one, None),
+                wall_now
             ),
-            Err(OwnedAdmissionError::Authority(_))
+            Err(OwnedAdmissionError::Request(ControllerError::Superseded))
         ));
+        let receipt = ownership::receipt::issue_accepted(
+            actor.receipt_trust.as_deref_mut().unwrap(),
+            endpoint_for_authorization(&authorization).unwrap(),
+            ownership::ClaimRank::root(connection),
+            wall_now.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+        )
+        .unwrap();
+        let replacement = |key| attempt(key, Some(receipt.proof.clone()));
+        let create = |message, key, reply| {
+            let request = replacement(key);
+            AdmissionCommand::create_http(
+                message,
+                key,
+                request.location,
+                request.binding,
+                request.successor_receipt,
+                reply,
+            )
+        };
         assert!(matches!(
             actor.begin_owned_create(
                 message(connection_id(3), &offer),
@@ -5180,18 +5045,16 @@ mod replacement_tests {
                         ownership::MAX_RESULT_BYTES
                     ],)
                     .unwrap(),
-                    ..attempt(proof, one, &offer)
+                    ..replacement(one)
                 },
-                UNIX_EPOCH,
+                wall_now,
             ),
             Err(OwnedAdmissionError::Image(creation::Error::TooLarge))
         ));
         assert!(!actor.materializations.front().unwrap().superseded);
         assert_eq!(
-            actor
-                .ownership
-                .preview(&principal, original, one, binding, now),
-            Ok(ownership::Admission::Pending(old_ticket.clone()))
+            actor.ownership.decide(&principal, original, binding, now),
+            Ok(ownership::Admission::Pending)
         );
         assert!(
             !actor
@@ -5204,14 +5067,12 @@ mod replacement_tests {
         drop(canceled);
         actor.process_admission(
             create(message(connection_id(3), &offer), one, reply),
-            UNIX_EPOCH,
+            wall_now,
         );
         assert!(!actor.materializations.front().unwrap().superseded);
         assert_eq!(
-            actor
-                .ownership
-                .preview(&principal, original, one, binding, now),
-            Ok(ownership::Admission::Pending(old_ticket.clone()))
+            actor.ownership.decide(&principal, original, binding, now),
+            Ok(ownership::Admission::Pending)
         );
 
         let saturated: Vec<_> = (0..creation::MAX_DELIVERIES)
@@ -5220,23 +5081,21 @@ mod replacement_tests {
         let (reply, mut busy) = oneshot::channel();
         let command = create(message(connection_id(3), &offer), one, reply);
         assert_eq!(format!("{command:?}"), "AdmissionCommand([redacted])");
-        actor.process_admission(command, UNIX_EPOCH);
+        actor.process_admission(command, wall_now);
         assert_eq!(
             busy.try_recv().unwrap().err().unwrap().status(),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
         assert!(!actor.materializations.front().unwrap().superseded);
         assert_eq!(
-            actor
-                .ownership
-                .preview(&principal, original, one, binding, now),
-            Ok(ownership::Admission::Pending(old_ticket.clone()))
+            actor.ownership.decide(&principal, original, binding, now),
+            Ok(ownership::Admission::Pending)
         );
         drop(saturated);
         let (reply, mut unsent_response) = oneshot::channel();
         actor.process_admission(
             create(message(connection_id(3), &offer), one, reply),
-            UNIX_EPOCH,
+            wall_now,
         );
         let unsent_transport = actor.materializations.back().unwrap().pending.transport;
         assert_eq!(unsent_transport.socket, SocketId::new(0));
@@ -5252,20 +5111,19 @@ mod replacement_tests {
         assert!(matches!(
             actor.submit_owned_create(
                 message(connection_id(99), &offer),
-                attempt(proof, one, &offer),
+                replacement(one),
                 reply,
-                UNIX_EPOCH,
+                wall_now,
             ),
             Err((_, OwnedAdmissionError::PendingHttp))
         ));
-        let two = std::num::NonZeroU64::new(2).unwrap();
         let (reply, mut next_response) = oneshot::channel();
         let next_ticket = actor
             .submit_owned_create(
                 message(connection_id(2), &offer),
-                attempt(proof, two, &offer),
+                replacement(two),
                 reply,
-                UNIX_EPOCH,
+                wall_now,
             )
             .unwrap();
         assert_eq!(
@@ -5282,9 +5140,9 @@ mod replacement_tests {
         assert!(matches!(
             actor.submit_owned_create(
                 message(connection_id(99), &offer),
-                attempt(proof, two, &offer),
+                replacement(two),
                 reply,
-                UNIX_EPOCH,
+                wall_now,
             ),
             Err((_, OwnedAdmissionError::PendingHttp))
         ));
@@ -5461,7 +5319,7 @@ mod replacement_tests {
         let recovered = actor
             .submit_owned_create(
                 message(connection_id(100), &offer),
-                attempt(proof, two, &offer),
+                replacement(two),
                 reply,
                 UNIX_EPOCH,
             )
@@ -5476,7 +5334,7 @@ mod replacement_tests {
         assert!(matches!(
             actor.submit_owned_create(
                 message(connection_id(101), &offer),
-                attempt(proof, two, &offer),
+                replacement(two),
                 reply,
                 UNIX_EPOCH.checked_add(Duration::from_secs(expiry)).unwrap(),
             ),
@@ -5532,6 +5390,7 @@ mod replacement_tests {
             .token;
             let (controller, mut commands) =
                 mailbox::bounded(const { std::num::NonZeroUsize::new(4).unwrap() });
+            let registry = development_keys(*pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID);
             let app = super::super::api::owned_native_router(
                 controller,
                 super::super::api::ApiConfig {
@@ -6767,9 +6626,8 @@ mod replacement_tests {
     }
 
     #[test]
-    fn remote_receipt_needs_a_local_attempt_and_fresh_authority() {
+    fn remote_receipt_needs_a_bound_request_and_fresh_authority() {
         use ownership::{Error, RequestBinding, receipt::tests::offline_issuer_fixture};
-        use std::num::NonZeroU64;
 
         let now = pulsebeam_runtime::time::Instant::now();
         let wall_now = UNIX_EPOCH + Duration::from_secs(1000);
@@ -6786,22 +6644,13 @@ mod replacement_tests {
         let predecessor = ownership::ClaimRank::root(connection_id(10));
         let candidate = connection_id(1);
         let (receipt, receiving_trust) = offline_issuer_fixture(endpoint, predecessor, 1000, 1030);
-        let mut issuer = actor();
         let mut receiver = actor();
         receiver.ownership_entropy = pulsebeam_runtime::rand::seeded_rng(43);
         receiver.receipt_trust = Some(ownership::receipt::Authority::Local(receiving_trust));
         receiver.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
             "127.0.0.1:6000".parse().unwrap(),
         )]);
-        let principal = ownership::PrincipalKey::from_verified(&lease.authority);
-        let issuer_attempt = issuer
-            .ownership
-            .issue(principal.clone(), now, &mut issuer.ownership_entropy)
-            .unwrap();
-        let receiver_attempt = receiver
-            .ownership
-            .issue(principal, now, &mut receiver.ownership_entropy)
-            .unwrap();
+        let receiver_attempt = ownership::AttemptId(uuid::Uuid::from_u128(1));
         let (_, offer) = crate::control::negotiator::application_only_test_connection_and_offer();
         let message = || OwnedRtcCreate {
             state: ParticipantState {
@@ -6812,17 +6661,17 @@ mod replacement_tests {
                 Negotiator::parse_native_web_offer(offer.clone()).unwrap(),
             ),
         };
-        let attempt = |proof, body: &[u8]| OwnershipAttempt {
-            proof,
-            sequence: NonZeroU64::MIN,
+        let attempt = |key, body: &[u8]| OwnershipAttempt {
+            key,
             binding: RequestBinding::for_native(body, "credential").unwrap(),
             location: axum::http::HeaderValue::from_static("https://receiver.test/native/resource"),
             successor_receipt: Some(receipt.proof.clone()),
         };
-        drop(issuer);
+        let mut invalid = attempt(receiver_attempt, b"request");
+        invalid.successor_receipt = Some(Vec::new());
         assert!(matches!(
-            receiver.begin_owned_create(message(), attempt(issuer_attempt, b"request"), wall_now),
-            Err(OwnedAdmissionError::Authority(Error::UnknownProof))
+            receiver.begin_owned_create(message(), invalid, wall_now),
+            Err(OwnedAdmissionError::Authority(Error::InvalidReceipt))
         ));
         let OwnedPreparation::Start(_, pending) = receiver
             .begin_owned_create(message(), attempt(receiver_attempt, b"request"), wall_now)
@@ -7532,18 +7381,16 @@ mod replacement_tests {
         };
         let rank = ClaimRank::root(connection);
         let principal = PrincipalKey::from_verified(&lease.authority);
-        let proof = actor
-            .ownership
-            .issue(principal.clone(), now, &mut actor.ownership_entropy)
-            .unwrap();
+        let key = ownership::AttemptId(uuid::Uuid::from_u128(7));
         let request = RequestBinding::for_native(b"offer", "credential").unwrap();
-        let Admission::Start(ticket) = actor
+        let Admission::Start(prepared) = actor
             .ownership
-            .begin(&principal, proof, NonZeroU64::MIN, request, now)
+            .decide(&principal, key, request, now)
             .unwrap()
         else {
             panic!("fresh attempt")
         };
+        let ticket = actor.ownership.start(prepared, now).unwrap();
         actor
             .ownership
             .bind(&ticket, &lease.authority, incarnation)
@@ -8067,16 +7914,11 @@ mod replacement_tests {
                 Negotiator::parse_native_web_offer(offer.clone()).unwrap(),
             ),
         };
-        let principal = principal_for(participant.as_str(), "*");
-        let admit = |successor: &mut ControllerActor| {
-            let proof = successor
-                .issue_ownership(&principal, Some(room.room), wall_now)
-                .unwrap();
+        let admit = |successor: &mut ControllerActor, key| {
             successor.begin_owned_create(
                 message(),
                 OwnershipAttempt {
-                    proof,
-                    sequence,
+                    key: ownership::AttemptId(uuid::Uuid::from_u128(key)),
                     binding: RequestBinding::for_native(b"successor offer", "credential").unwrap(),
                     location: axum::http::HeaderValue::from_str(&format!(
                         "https://receiver.test/native/{proposed}"
@@ -8087,7 +7929,7 @@ mod replacement_tests {
                 wall_now,
             )
         };
-        let OwnedPreparation::Start(_, pending) = admit(&mut successor).unwrap() else {
+        let OwnedPreparation::Start(_, pending) = admit(&mut successor, 1).unwrap() else {
             panic!("fresh target admission");
         };
         assert_eq!(pending.connection_id(), target.connection);
@@ -8098,7 +7940,7 @@ mod replacement_tests {
         );
         assert!(successor.reserved_handoff_connection(endpoint).is_none());
         assert!(matches!(
-            admit(&mut successor),
+            admit(&mut successor, 2),
             Err(OwnedAdmissionError::Request(ControllerError::Superseded))
         ));
         drop(successor);

@@ -41,7 +41,7 @@ fn label(a: EdgeAction) -> String {
         PeerView(p, f, r) => format!(r#"["PeerView", {p}, {f}, {r}]"#),
         Offer(c, ok) => format!(r#"["Offer", {c}, {ok}]"#),
         Reserve => r#"["Reserve"]"#.into(),
-        RevokeProof => r#"["RevokeProof"]"#.into(),
+        RevokeAuthority => r#"["RevokeAuthority"]"#.into(),
         RequestCutoff(i, g) => format!(r#"["RequestCutoff", {i}, {g}]"#),
         ObserveCutoff(i, t, ok) => format!(r#"["ObserveCutoff", {i}, {:?}, {ok}]"#, stamp(t)),
         RetryCutoff => r#"["RetryCutoff"]"#.into(),
@@ -98,7 +98,7 @@ fn state(s: EdgeState) -> String {
     format!(
         concat!(
             r#"{{"current": {}, "live": {:?}, "attempt": {}, "pending": {}, "reserved": {}, "#,
-            r#""proof_current": {}, "fresh": {:?}, "revisions": {:?}, "generation": {}, "batch": {}, "#,
+            r#""authority_current": {}, "fresh": {:?}, "revisions": {:?}, "generation": {}, "batch": {}, "#,
             r#""issued": [{}], "retirement": {}, "installed": {}}}"#
         ),
         s.current,
@@ -106,7 +106,7 @@ fn state(s: EdgeState) -> String {
         s.attempt,
         pending,
         reserved,
-        s.proof_current,
+        s.authority_current,
         members([s.fresh.0, s.fresh.1]),
         [s.revisions.0, s.revisions.1],
         s.generation,

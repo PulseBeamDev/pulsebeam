@@ -11,7 +11,7 @@ spec fn alpha_before<K, I, E>(
     let retirement = if cut.pins == 1 { history.retirement } else { None };
     State {
         reserved: if reserved { Some(selected(history, p)) } else { None },
-        proof_current: cut.selected == Some(ticket) && validation.is_ok(),
+        authority_current: cut.selected == Some(ticket) && validation.is_ok(),
         retirement,
         live: if retirement.is_some() { Set::empty() } else { Set::empty().insert(history.current) },
         ..history

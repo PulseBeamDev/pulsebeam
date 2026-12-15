@@ -36,10 +36,8 @@ def install_chain(records, candidate, carrier):
     candidate_records = [e for e in records if e.get("candidate") == candidate]
     reserve, submit, install, commit = (one(candidate_records, kind) for kind in
                                         ("reserved", "submitted", "socket_install", "committed"))
-    sequence = reserve.get("sequence")
-    require(sequence == submit.get("sequence") == commit.get("sequence")
-            and (sequence is None if carrier == "rtc" else type(sequence) is int and sequence > 0),
-            "install changed the selected attempt")
+    require(all(e.get("owned") is (carrier != "rtc") for e in (reserve, submit, commit)),
+            "install changed ownership mode")
     require(len({(e["socket"], e["transport"]) for e in (reserve, submit, install, commit)}) == 1,
             "install changed the reserved socket or transport incarnation")
     require(reserve["project"] == commit["project"], "commit changed the reserved project")
@@ -307,7 +305,8 @@ def main():
         ("missing-install", "socket_install", "candidate", None),
         ("wrong-transport", "socket_install", "candidate", {"transport": "different-incarnation"}),
         ("wrong-socket", "socket_install", "candidate", {"socket": -1}),
-        ("wrong-attempt", "submitted", "candidate", {"sequence": 0}),
+        ("wrong-attempt", "submitted", "candidate", {"candidate": "unrelated-attempt"}),
+        ("wrong-ownership", "submitted", "candidate", {"owned": False}),
         ("wrong-generation", "cutoff_observed", "predecessor", {"generation": 0}),
         ("wrong-cutoff-part", "cutoff_observed", "predecessor", {"part": "Other"}),
         ("wrong-cutoff-transport", "cutoff_observed", "predecessor", {"transport": "other"}),
