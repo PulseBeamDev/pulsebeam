@@ -70,6 +70,9 @@ impl Control {
 
 #[cfg(test)]
 impl Inbox {
+    pub(crate) fn changes(&mut self) -> impl Iterator<Item = EndpointChange> + '_ {
+        std::iter::from_fn(|| self.changes.try_recv().ok())
+    }
     pub(crate) fn effects(
         &mut self,
     ) -> impl Iterator<
@@ -78,7 +81,7 @@ impl Inbox {
             crate::keys::PublicationLifetime,
         ),
     > + '_ {
-        std::iter::from_fn(|| self.changes.try_recv().ok()).filter_map(|change| match change {
+        self.changes().filter_map(|change| match change {
             EndpointChange::Effect(effect, lifetime) => Some((effect, lifetime)),
             _ => None,
         })

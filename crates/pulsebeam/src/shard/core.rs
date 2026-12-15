@@ -291,27 +291,6 @@ impl ShardExecution {
     pub(super) fn apply_lifecycle_op(&mut self, op: crate::shard_update::ShardUpdateOp) {
         debug_assert!(op.is_owned_by(self.shard_id));
         match op {
-            crate::shard_update::ShardUpdateOp::InstallDirectRtp {
-                grant,
-                source,
-                selected_encoding,
-                ..
-            } => {
-                self.registry.change(
-                    grant.connection(),
-                    EndpointChange::Install {
-                        input: if source.is_imported() {
-                            crate::participant::DirectInput::Link
-                        } else {
-                            crate::participant::DirectInput::Local(selected_encoding)
-                        },
-                        source,
-                        grant,
-                    },
-                    #[cfg(test)]
-                    &mut self.events,
-                );
-            }
             crate::shard_update::ShardUpdateOp::RemoveParticipant {
                 connection,
                 address,
@@ -339,25 +318,10 @@ impl ShardExecution {
         )
     }
 
-    pub(super) fn revoke(
-        &mut self,
-        grant: &crate::route::fabric::subscriber::Subscriber,
-        cutoff: Option<PacketCutoff>,
-    ) {
-        if grant.is_live() {
-            return;
-        }
-        let drained = cutoff.map(|key| {
-            let (tx, receipt) = oneshot::channel();
-            let drain = self.packet_drains.entry(key).or_default();
-            drain.pending = drain.pending.saturating_add(1);
-            self.packet_fences.push(PacketFence { key, receipt });
-            tx
-        });
-        self.fence_writer(
-            grant.connection(),
-            WriterFence::Revoke(grant.clone(), drained),
-        );
+    pub(super) fn await_writer(&mut self, key: PacketCutoff, receipt: oneshot::Receiver<()>) {
+        let drain = self.packet_drains.entry(key).or_default();
+        drain.pending = drain.pending.saturating_add(1);
+        self.packet_fences.push(PacketFence { key, receipt });
     }
     fn deliver_udp(&mut self, frame: ShardFrame) {
         let ShardFrame {
@@ -875,7 +839,7 @@ mod wrong_owner_tests {
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn grant_cutoff_waits_for_the_bounded_interest_cursor() {
+    async fn grant_cutoff_waits_for_all_writer_receipts_across_turns() {
         let shard = ShardId::new(0);
         let (mut writer, update_rx) = crate::shard_update::new_shard_update(shard);
         let mut core = ShardCore::new(
@@ -885,17 +849,15 @@ mod wrong_owner_tests {
             update_rx,
         );
         let connection = crate::entity::ConnectionId::new();
-        let publication = connection.fixture_publication(crate::entity::TrackKind::Audio, "audio");
-        for _ in 0..=crate::shard::worker::INTEREST_BUDGET {
-            let mut grants = crate::route::fabric::subscriber::Interests::default();
-            grants.replace(
-                publication,
-                &std::collections::BTreeSet::from([connection.into()]),
-            );
-            let withdrawn = grants.replace(publication, &Default::default());
-            writer.stage_revoke(1, withdrawn.closed.into_iter().next().unwrap(), None);
+        let key = PacketCutoff {
+            connection,
+            reference: 1,
+        };
+        let mut receipts = Vec::new();
+        for _ in 0..=crate::shard::worker::SHARD_UPDATE_OP_BUDGET {
+            receipts.push(writer.stage_receipt(1, key));
         }
-        let mut retirement = writer.stage_cutoff(1);
+        let mut retirement = writer.stage_packet_cutoff(1, key);
         assert_eq!(writer.publish(), Some(1));
 
         assert_eq!(core.apply_updates(1), 0);
@@ -917,7 +879,27 @@ mod wrong_owner_tests {
         ));
 
         assert_eq!(core.apply_updates(1), 1);
-        assert_eq!(retirement.try_recv(), Ok(()));
+        assert!(matches!(
+            retirement.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        for tx in receipts {
+            tx.send(()).unwrap();
+        }
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(core.execution.poll_retirements(&mut cx));
+        assert!(matches!(
+            retirement.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        std::future::poll_fn(|cx| {
+            if core.poll_retirements(cx) {
+                cx.waker().wake_by_ref();
+            }
+            std::pin::Pin::new(&mut retirement).poll(cx)
+        })
+        .await
+        .unwrap();
         assert!(matches!(
             cutoff.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)

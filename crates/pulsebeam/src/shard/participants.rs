@@ -68,6 +68,21 @@ impl WriterFence {
 }
 
 impl EndpointChange {
+    pub(crate) fn install(
+        grant: Subscriber,
+        source: crate::fabric::Source,
+        selected_encoding: Option<crate::route::fabric::RtpSourceEncoding>,
+    ) -> Self {
+        Self::Install {
+            input: if source.is_imported() {
+                crate::participant::DirectInput::Link
+            } else {
+                crate::participant::DirectInput::Local(selected_encoding)
+            },
+            source,
+            grant,
+        }
+    }
     pub(super) fn apply(
         self,
         owner: &mut Connection,

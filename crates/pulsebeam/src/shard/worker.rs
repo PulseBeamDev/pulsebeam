@@ -51,7 +51,6 @@ pub(crate) const SHARD_UPDATE_CAPACITY: usize = 1024;
 
 pub(crate) const SHARD_COMMAND_BUDGET: usize = 64;
 pub(crate) const SHARD_UPDATE_OP_BUDGET: usize = 256;
-pub(crate) const INTEREST_BUDGET: usize = 256;
 pub(crate) const SHARD_EVENT_BUDGET: usize = 1024;
 pub(crate) const SHARD_UDP_BATCH_BUDGET: usize = 256;
 pub(super) const UDP_WRITE_BUDGET: usize = 64;

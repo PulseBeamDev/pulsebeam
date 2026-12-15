@@ -3,8 +3,8 @@
 
 use std::collections::VecDeque;
 
+use crate::entity::ConnectionId;
 use crate::id::ShardId;
-use crate::{entity::ConnectionId, route::fabric::subscriber::Subscriber};
 
 use crate::route::NodeTransportAddress;
 use pulsebeam_queue as mailbox;
@@ -18,12 +18,6 @@ pub(crate) struct PacketCutoff {
 
 #[derive(Debug)]
 pub(crate) enum ShardUpdateOp {
-    InstallDirectRtp {
-        shard: ShardId,
-        grant: crate::route::fabric::subscriber::Subscriber,
-        source: crate::fabric::Source,
-        selected_encoding: Option<crate::route::fabric::RtpSourceEncoding>,
-    },
     RemoveParticipant {
         connection: ConnectionId,
         address: NodeTransportAddress,
@@ -35,7 +29,7 @@ pub(crate) struct ShardUpdate {
     pub shard: ShardId,
     pub generation: u64,
     pub lifecycle: Vec<ShardUpdateOp>,
-    pub revocations: Vec<(Subscriber, Option<PacketCutoff>)>,
+    pub receipts: std::collections::VecDeque<(PacketCutoff, oneshot::Receiver<()>)>,
 
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub endpoint_cutoffs: Vec<(ConnectionId, oneshot::Sender<()>)>,
@@ -48,7 +42,7 @@ impl ShardUpdate {
             shard,
             generation,
             lifecycle: Vec::new(),
-            revocations: Vec::new(),
+            receipts: Default::default(),
 
             cutoff_acks: Vec::new(),
             endpoint_cutoffs: Vec::new(),
@@ -58,7 +52,7 @@ impl ShardUpdate {
 
     fn is_empty(&self) -> bool {
         self.lifecycle.is_empty()
-            && self.revocations.is_empty()
+            && self.receipts.is_empty()
             && self.cutoff_acks.is_empty()
             && self.endpoint_cutoffs.is_empty()
             && self.packet_cutoffs.is_empty()
@@ -140,19 +134,16 @@ impl ShardUpdateWriter {
         commit.lifecycle.push(op);
     }
 
-    pub fn stage_revoke(
-        &mut self,
-        generation: u64,
-        grant: Subscriber,
-        cutoff: Option<PacketCutoff>,
-    ) {
+    pub fn stage_receipt(&mut self, generation: u64, cutoff: PacketCutoff) -> oneshot::Sender<()> {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
         if commit.generation != generation {
             pulsebeam_runtime::fatal!("grant withdrawal must target its generation");
         }
-        commit.revocations.push((grant, cutoff));
+        let (tx, rx) = oneshot::channel();
+        commit.receipts.push_back((cutoff, rx));
+        tx
     }
 
     pub fn publish(&mut self) -> Option<u64> {
@@ -258,7 +249,6 @@ pub(crate) fn new_shard_update(
 impl ShardUpdateOp {
     pub(crate) fn is_owned_by(&self, shard: ShardId) -> bool {
         match self {
-            Self::InstallDirectRtp { shard: owner, .. } => *owner == shard,
             Self::RemoveParticipant { address, .. } => address.shard() == shard,
         }
     }

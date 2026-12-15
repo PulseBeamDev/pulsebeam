@@ -3,14 +3,12 @@ use pulsebeam_queue as mailbox;
 use crate::shard_update::ShardUpdate;
 
 use super::core::ShardExecution;
-use super::worker::INTEREST_BUDGET;
 
 pub(crate) struct ShardUpdateApplication {
     shard_id: crate::id::ShardId,
     generation: u64,
     update_rx: mailbox::Receiver<Box<ShardUpdate>>,
     pending_update: Option<Box<ShardUpdate>>,
-    next_interest: usize,
 }
 
 impl ShardUpdateApplication {
@@ -23,7 +21,6 @@ impl ShardUpdateApplication {
             generation: 0,
             update_rx,
             pending_update: None,
-            next_interest: 0,
         }
     }
 
@@ -49,25 +46,13 @@ impl ShardUpdateApplication {
                 debug_assert!(false, "a readable view delta must be retained");
                 break;
             };
-            let operations = delta.revocations.len();
-            let end = self
-                .next_interest
-                .saturating_add(INTEREST_BUDGET)
-                .min(operations);
-            for (grant, cutoff) in delta
-                .revocations
-                .get(self.next_interest..end)
-                .unwrap_or_default()
-            {
-                execution.revoke(grant, *cutoff);
+            for _ in 0..super::worker::SHARD_UPDATE_OP_BUDGET {
+                let Some((key, receipt)) = delta.receipts.pop_front() else {
+                    break;
+                };
+                execution.await_writer(key, receipt);
             }
-            #[cfg(feature = "sim")]
-            crate::sim_metrics::record_routing_work(
-                "grant_revocations",
-                end.saturating_sub(self.next_interest),
-            );
-            self.next_interest = end;
-            if end < operations {
+            if !delta.receipts.is_empty() {
                 self.pending_update = Some(delta);
                 break;
             }
@@ -85,7 +70,6 @@ impl ShardUpdateApplication {
             for ack in delta.cutoff_acks.drain(..) {
                 let _ = ack.send(());
             }
-            self.next_interest = 0;
             applied = applied.saturating_add(1);
         }
         applied

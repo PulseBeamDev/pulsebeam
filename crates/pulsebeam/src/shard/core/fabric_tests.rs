@@ -6,7 +6,6 @@ use crate::{
     entity::{ConnectionId, TrackKind},
     id::ShardId,
     route::TransportRoute,
-    shard_update::ShardUpdateOp,
 };
 
 #[test]
@@ -334,16 +333,16 @@ impl DirectRtpFixture {
             .collect();
         let change = self.grants.replace(self.publication, &targets);
         for grant in change.closed {
-            self.execution.revoke(&grant, None);
+            self.execution
+                .fence_writer(grant.connection(), WriterFence::Revoke(grant, None));
         }
         for grant in change.opened {
-            self.execution
-                .apply_lifecycle_op(ShardUpdateOp::InstallDirectRtp {
-                    shard: self.execution.shard_id,
-                    selected_encoding: grant.target().receiver.and(self.selected_encoding),
-                    grant,
-                    source: self.source.clone(),
-                });
+            let selected_encoding = grant.target().receiver.and(self.selected_encoding);
+            self.execution.registry.change(
+                connection,
+                EndpointChange::install(grant, self.source.clone(), selected_encoding),
+                &mut self.execution.events,
+            );
         }
     }
 
@@ -408,7 +407,8 @@ impl DirectRtpFixture {
         let change = self.grants.replace(self.publication, &Default::default());
         self.assert_udp_refused(handoff);
         for grant in change.closed {
-            self.execution.revoke(&grant, None);
+            self.execution
+                .fence_writer(grant.connection(), WriterFence::Revoke(grant, None));
         }
     }
 
@@ -472,7 +472,8 @@ impl DirectRtpFixture {
         let (mut updates, rx) = new_shard_update(shard);
         let mut application = crate::shard::updates::ShardUpdateApplication::new(shard, rx);
         for grant in revoked.closed {
-            updates.stage_revoke(1, grant, mark_revocation);
+            let receipt = mark_revocation.map(|key| updates.stage_receipt(1, key));
+            execution.fence_writer(connection, WriterFence::Revoke(grant, receipt));
         }
         let mut applied = updates.stage_cutoff(1);
         let mut retired = updates.stage_packet_cutoff(1, key);
@@ -493,7 +494,9 @@ impl DirectRtpFixture {
         self.drive_fabric();
         let exact_successor = self.receiver().settle_direct_installs().next().unwrap();
         assert!(exact_successor.is_live());
-        updates.stage_revoke(2, exact, mark_revocation);
+        let receipt = mark_revocation.map(|key| updates.stage_receipt(2, key));
+        self.execution
+            .fence_writer(connection, WriterFence::Revoke(exact, receipt));
         let mut repeated = updates.stage_packet_cutoff(2, key);
         let mut unrelated = updates.stage_packet_cutoff(
             2,
@@ -647,13 +650,11 @@ impl FabricRtpFixture {
     ) {
         use crate::route::fabric::subscriber::Subscriber as Grant;
         let receiver = self.receiver().connection_id;
-        self.execution
-            .apply_lifecycle_op(ShardUpdateOp::InstallDirectRtp {
-                shard: self.execution.shard_id,
-                selected_encoding: None,
-                grant: Grant::new(receiver, publication),
-                source,
-            });
+        self.execution.registry.change(
+            receiver,
+            EndpointChange::install(Grant::new(receiver, publication), source, None),
+            &mut self.execution.events,
+        );
         assert!(self.receiver().has_direct_whep_rtp(publication));
     }
 

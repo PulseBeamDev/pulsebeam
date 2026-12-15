@@ -38,7 +38,7 @@ use crate::{
     shard::{
         ShardContext,
         endpoint::Control as EndpointControl,
-        participants::EndpointChange,
+        participants::{EndpointChange, WriterFence},
         worker::{ShardCommand, ShardEvent, ShardEventMessage},
     },
 };
@@ -2846,57 +2846,50 @@ impl ControllerActor {
         op: TrackLifecycleOperation,
         cutoff: Option<crate::shard_update::PacketCutoff>,
     ) {
-        let (grant, install) =
+        let connection = op.connection();
+        let Some(control) = self.core.registry.control(connection) else {
+            return;
+        };
+        let change =
             match op {
                 TrackLifecycleOperation::ParticipantEffect {
-                    connection,
-                    effect,
-                    lifetime,
-                    ..
-                } => {
-                    if let Some(control) = self.core.registry.control(connection) {
-                        control.offer(EndpointChange::Effect(effect, lifetime));
-                    }
-                    return;
-                }
+                    effect, lifetime, ..
+                } => EndpointChange::Effect(effect, lifetime),
                 TrackLifecycleOperation::MatchImport(grant) => {
                     let Some(source) = self.links.as_ref().and_then(|links| {
                         links.imported_source(grant.publication(), Instant::now())
                     }) else {
                         return;
                     };
-                    (grant, Some((source, None)))
+                    EndpointChange::install(grant, source, None)
                 }
                 TrackLifecycleOperation::Install {
                     grant,
                     source,
                     selected_encoding,
-                } => (grant, Some((source, selected_encoding))),
-                TrackLifecycleOperation::Revoke(grant) => (grant, None),
+                } => EndpointChange::install(grant, source, selected_encoding),
+                TrackLifecycleOperation::Revoke(grant) => {
+                    debug_assert!(!grant.is_live());
+                    if let Some(cutoff) = cutoff {
+                        let Some((_, owner)) = self.core.registry.get_connection(connection) else {
+                            return;
+                        };
+                        let shard = owner.transport.shard();
+                        let Some(writer) = self.updates.get_mut(shard.index()) else {
+                            pulsebeam_runtime::fatal!("installed endpoint has no writer");
+                        };
+                        let receipt = writer.stage_receipt(generation, cutoff);
+                        control.offer(EndpointChange::Fence(WriterFence::Revoke(
+                            grant,
+                            Some(receipt),
+                        )));
+                        self.mark_update_touched(shard);
+                        return;
+                    }
+                    EndpointChange::Fence(WriterFence::Revoke(grant, None))
+                }
             };
-        let connection = grant.connection();
-        let Some((_, owner)) = self.core.registry.get_connection(connection) else {
-            return;
-        };
-        let shard = owner.transport.shard();
-        let Some(writer) = self.updates.get_mut(shard.index()) else {
-            debug_assert!(false, "endpoint has no socket owner");
-            return;
-        };
-        if let Some((source, selected_encoding)) = install {
-            writer.stage(
-                generation,
-                crate::shard_update::ShardUpdateOp::InstallDirectRtp {
-                    shard,
-                    grant,
-                    source,
-                    selected_encoding,
-                },
-            );
-        } else {
-            writer.stage_revoke(generation, grant, cutoff);
-        }
-        self.mark_update_touched(shard);
+        control.offer(change);
     }
 
     fn publish_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
@@ -2920,20 +2913,11 @@ impl ControllerActor {
         if scope.is_some()
             && let Some(source) = links.imported_source(publication, now)
         {
-            let generation = self.lifecycle.next_generation();
-            let grants: Vec<_> = self.lifecycle.viewers(publication).cloned().collect();
-            for grant in grants {
-                self.stage_operation(
-                    generation,
-                    TrackLifecycleOperation::Install {
-                        grant,
-                        source: source.clone(),
-                        selected_encoding: None,
-                    },
-                    None,
-                );
+            for grant in self.lifecycle.viewers(publication) {
+                if let Some(control) = self.core.registry.control(grant.connection()) {
+                    control.offer(EndpointChange::install(grant.clone(), source.clone(), None));
+                }
             }
-            self.publish_staged();
         }
         Some(ack)
     }
@@ -6607,6 +6591,7 @@ mod replacement_tests {
                 crate::track::DataLane::Ordered,
             )
         };
+        let mut subscriber_input = actor.core.registry.capture(connection_id(3));
         let first = make_track(1);
         actor.handle_shard_event((
             connection_id(3),
@@ -6648,14 +6633,25 @@ mod replacement_tests {
         }
         assert!(destination.cutoff_acks.is_empty());
         let (packet, drained) = destination.packet_cutoffs.pop().unwrap();
-        assert!(
-            destination
-                .revocations
-                .iter()
-                .any(|(grant, cutoff)| *cutoff == Some(packet)
-                    && grant.connection() == connection_id(3)
-                    && !grant.is_live())
-        );
+        let (key, mut receipt) = destination.receipts.pop_front().unwrap();
+        assert_eq!(key, packet);
+        let (grant, done) = subscriber_input
+            .changes()
+            .find_map(|change| match change {
+                EndpointChange::Fence(WriterFence::Revoke(grant, Some(done))) => {
+                    Some((grant, done))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(grant.connection(), connection_id(3));
+        assert!(!grant.is_live());
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        done.send(()).unwrap();
+        receipt.try_recv().unwrap();
         actor.handle_shard_event((
             connection_id(1),
             ShardEvent::OwnedTrackUnpublished {
@@ -7647,10 +7643,18 @@ mod replacement_tests {
             .await
             .unwrap();
         assert!(left.read().await.unwrap().is_empty());
-        let withdrawn=receiver_effects.effects().any(|(effect,held)|held==lifetime && matches!(effect,ParticipantEffect::TrackUnsubscribed{publication_id} if publication_id==low_publication));
-        while let Ok(update) = receiver_updates.try_recv() {
-            assert!(update.revocations.iter().all(|(grant, _)| !grant.is_live()));
+        let mut withdrawn = false;
+        for change in receiver_effects.changes() {
+            match change {
+                EndpointChange::Effect(
+                    ParticipantEffect::TrackUnsubscribed { publication_id },
+                    held,
+                ) if held == lifetime && publication_id == low_publication => withdrawn = true,
+                EndpointChange::Fence(WriterFence::Revoke(grant, _)) => assert!(!grant.is_live()),
+                _ => {}
+            }
         }
+        assert!(receiver_updates.try_recv().is_err());
         assert!(withdrawn, "local binding survived defeat");
         let removed_track=left_effects.effects().any(|(effect,_)|matches!(effect,ParticipantEffect::TrackUnpublished{publication_id} if publication_id==low_publication));
         let mut retired_transport = false;
