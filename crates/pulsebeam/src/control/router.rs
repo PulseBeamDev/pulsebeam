@@ -1,5 +1,5 @@
 use crate::shard::metrics::MetricsSnapshot;
-use crate::{id::ShardId, shard::ShardContext, shard::worker::ShardCommand};
+use crate::{SocketId, shard::ShardContext, shard::worker::ShardCommand};
 use pulsebeam_queue as mailbox;
 
 pub struct ShardRouter {
@@ -58,13 +58,12 @@ impl ShardRouter {
         metrics::gauge!("shard_load_peak_to_mean").set(peak_to_mean);
     }
 
-    pub fn update_load(&mut self, shard_id: impl Into<ShardId>, load: f64) -> f64 {
-        let shard_id = shard_id.into();
+    fn update_load(&mut self, shard_idx: usize, load: f64) -> f64 {
         debug_assert!(load >= 0.0);
         debug_assert!(load <= 1.0);
 
         let new_sample = load.clamp(0.0, 1.0);
-        if let Some(current_load) = self.shard_loads.get_mut(shard_id.index()) {
+        if let Some(current_load) = self.shard_loads.get_mut(shard_idx) {
             let old_load = *current_load;
 
             let alpha = if new_sample > old_load { 0.8 } else { 0.1 };
@@ -81,7 +80,7 @@ impl ShardRouter {
         self.shard_loads.len()
     }
 
-    pub fn is_closed(&self, owner: ShardId) -> bool {
+    pub fn is_closed(&self, owner: SocketId) -> bool {
         self.shard_contexts
             .get(owner.index())
             .is_none_or(|ctx| ctx.command_tx.is_closed())
@@ -89,7 +88,7 @@ impl ShardRouter {
 
     pub fn try_send(
         &mut self,
-        shard_id: ShardId,
+        shard_id: SocketId,
         cmd: ShardCommand,
     ) -> Result<(), Box<mailbox::TrySendError<ShardCommand>>> {
         // A shard that has gone away cannot be told anything; the controller
@@ -97,7 +96,7 @@ impl ShardRouter {
         self.get_mut(shard_id).try_send(cmd).map_err(Box::new)
     }
 
-    fn get_mut(&mut self, shard_id: ShardId) -> &mut mailbox::Sender<ShardCommand> {
+    fn get_mut(&mut self, shard_id: SocketId) -> &mut mailbox::Sender<ShardCommand> {
         let Some(ctx) = self.shard_contexts.get_mut(shard_id.index()) else {
             pulsebeam_runtime::fatal!(
                 "shard {} is not in this node's shard table",
@@ -119,9 +118,9 @@ mod tests {
             shard_loads: vec![0.0],
             shard_occupancy_snapshots: vec![],
         };
-        assert_eq!(router.update_load(ShardId::new(0), 1.0), 0.8);
-        let decayed = router.update_load(ShardId::new(0), 0.0);
+        assert_eq!(router.update_load(0, 1.0), 0.8);
+        let decayed = router.update_load(0, 0.0);
         assert!((decayed - 0.72).abs() < f64::EPSILON);
-        assert_eq!(router.update_load(ShardId::new(1), 0.5), 0.0);
+        assert_eq!(router.update_load(1, 0.5), 0.0);
     }
 }

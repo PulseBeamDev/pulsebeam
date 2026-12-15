@@ -1,12 +1,12 @@
 use std::collections::VecDeque;
 
 use super::router::ShardRouter;
-use crate::{id::ShardId, shard::worker::ShardCommand};
+use crate::{SocketId, shard::worker::ShardCommand};
 use pulsebeam_queue as mailbox;
 
 pub(super) struct CommandBacklog {
     queues: Vec<VecDeque<ShardCommand>>,
-    pending: VecDeque<ShardId>,
+    pending: VecDeque<SocketId>,
 }
 
 impl CommandBacklog {
@@ -17,7 +17,7 @@ impl CommandBacklog {
         }
     }
 
-    pub(super) fn push_back(&mut self, (shard, command): (ShardId, ShardCommand)) {
+    pub(super) fn push_back(&mut self, (shard, command): (SocketId, ShardCommand)) {
         let Some(queue) = self.queues.get_mut(shard.index()) else {
             pulsebeam_runtime::fatal!("command must target a configured shard");
         };
@@ -69,7 +69,7 @@ impl CommandBacklog {
     }
 
     #[cfg(test)]
-    pub(super) fn pop_front(&mut self) -> Option<(ShardId, ShardCommand)> {
+    pub(super) fn pop_front(&mut self) -> Option<(SocketId, ShardCommand)> {
         let shard = self.pending.pop_front()?;
         let queue = self.queues.get_mut(shard.index())?;
         let command = queue.pop_front()?;

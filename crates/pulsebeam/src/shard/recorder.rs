@@ -24,7 +24,7 @@ use metrics::{
     SharedString, Unit,
 };
 
-use crate::id::ShardId;
+use crate::SocketId;
 
 /// Slots per arena chunk. One chunk is 512 bytes — eight cache lines — so a
 /// full sweep of 64 counters touches eight lines rather than 64 allocations.
@@ -299,7 +299,7 @@ impl Default for HistSnapshot {
 /// freely. A lost report costs staleness until the next one, and nothing else.
 #[derive(Debug, Clone)]
 pub struct ShardStatsReport {
-    pub shard: ShardId,
+    pub shard: SocketId,
     pub schema_epoch: u64,
     pub schema: Option<Schema>,
     pub counters: Vec<u64>,
@@ -343,7 +343,7 @@ impl ShardRecorder {
     ///
     /// A linear scan of the arenas, not a walk of the lookup maps. The maps
     /// exist only for registration, which happens once per call site.
-    pub(crate) fn snapshot(&self, shard: ShardId) -> ShardStatsReport {
+    pub(crate) fn snapshot(&self, shard: SocketId) -> ShardStatsReport {
         let mut reg = self.registry.lock();
 
         let mut counters = Vec::new();
@@ -488,7 +488,7 @@ mod tests {
     use super::*;
     use metrics::{counter, gauge, histogram, with_local_recorder};
 
-    const SHARD: ShardId = ShardId::new(0);
+    const SHARD: SocketId = SocketId::new(0);
 
     fn find(keys: &[MetricSeries], name: &str) -> Option<usize> {
         // A plain loop, not `.position`: the architecture guard scans this
@@ -526,7 +526,7 @@ mod tests {
         with_local_recorder(&a, || counter!("packets").increment(10));
         with_local_recorder(&b, || counter!("packets").increment(1));
 
-        let (ra, rb) = (a.snapshot(ShardId::new(0)), b.snapshot(ShardId::new(1)));
+        let (ra, rb) = (a.snapshot(SocketId::new(0)), b.snapshot(SocketId::new(1)));
         assert_eq!(ra.counters, vec![10]);
         assert_eq!(rb.counters, vec![1]);
     }

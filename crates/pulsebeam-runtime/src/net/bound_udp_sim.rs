@@ -272,8 +272,9 @@ pub fn install_steering_flow(source: SocketAddr, destination: SocketAddr, shard:
 fn route_owner(payload: &[u8], shard_count: u16) -> Option<u16> {
     let token = pulsebeam_steer::stun::server_ufrag(payload)?;
     let shard = pulsebeam_steer::IceUfrag::decode_ascii(token)?
-        .transport()
-        .shard();
+        .binding()
+        .socket
+        .get();
     (shard < shard_count).then_some(shard)
 }
 
@@ -524,14 +525,12 @@ mod tests {
         "192.168.1.99:3478".parse().unwrap()
     }
 
-    /// A STUN binding request whose USERNAME names `shard`'s route, which is
-    /// the only kind of datagram a shard can classify without prior state.
-    fn bootstrap_for(shard: u16, slot: u32) -> Vec<u8> {
-        let ufrag = pulsebeam_steer::ufrag::IceUfrag::new(
+    fn bootstrap_for(socket: u16, serial: u64) -> Vec<u8> {
+        let ufrag = pulsebeam_steer::IceUfrag::new(
             0,
             0,
-            pulsebeam_steer::TransportRoute::try_new(shard, slot).unwrap(),
-            0,
+            pulsebeam_steer::SocketBinding::new(pulsebeam_steer::SocketId::new(socket), serial),
+            [1, 2, 3, 4, 5],
         );
         let mut username = ufrag.encode_ascii().to_vec();
         username.extend_from_slice(b":client");
@@ -576,14 +575,13 @@ mod tests {
                 pulsebeam_steer::NodeScope {
                     cluster_id: 0,
                     node_id: 0,
-                    shard_count: 4,
+                    socket_count: 4,
                 }
             ),
-            pulsebeam_steer::Bootstrap::Route {
-                shard: 3,
-                slot: 12345,
-                epoch: 0
-            },
+            pulsebeam_steer::Bootstrap::Candidate(pulsebeam_steer::SocketBinding::new(
+                pulsebeam_steer::SocketId::new(3),
+                12345
+            )),
         );
         let tuple = flow_key(addr(1024), dst_addr());
         assert_eq!(

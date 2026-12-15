@@ -1,20 +1,9 @@
-//! The ICE ufrag wire format: 10 raw bytes, Crockford base32-encoded to a
-//! fixed 16 ASCII characters.
-//!
-//! ```text
-//! ver(4) | cluster_id(12) | node_id(16) | transport_route(32) | epoch(16)
-//! ```
-//!
-//! Shared with the SFU's typed ICE credential adapter. The
-//! Crockford base32 codec here is a fixed-size, allocation-free
-//! reimplementation of the `base32` crate's `Alphabet::Crockford` — see
-//! `differential` tests for the equivalence proof.
-
-use crate::TransportRoute;
+//! Allocation-free encoding of a node-scoped socket binding in an ICE username.
+use crate::{SocketBinding, SocketId};
 
 pub const VERSION: u8 = 0;
-pub const RAW_LEN: usize = 10;
-pub const ENCODED_LEN: usize = 16;
+pub const RAW_LEN: usize = 20;
+pub const ENCODED_LEN: usize = 32;
 
 const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -22,8 +11,8 @@ const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 pub struct IceUfrag {
     cluster_id: u16,
     node_id: u16,
-    transport: TransportRoute,
-    epoch: u16,
+    binding: SocketBinding,
+    nonce: [u8; 5],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,34 +27,30 @@ impl IceUfrag {
     ///
     /// # Panics
     /// Panics if the cluster id exceeds 12 bits.
-    pub const fn new(cluster_id: u16, node_id: u16, transport: TransportRoute, epoch: u16) -> Self {
-        assert!(
-            cluster_id <= 0x0FFF,
-            "cluster_id must fit in 12 bits (max 4095)"
-        );
+    pub const fn new(
+        cluster_id: u16,
+        node_id: u16,
+        binding: SocketBinding,
+        nonce: [u8; 5],
+    ) -> Self {
+        assert!(cluster_id <= 0xfff, "cluster_id must fit in 12 bits");
         Self {
             cluster_id,
             node_id,
-            transport,
-            epoch,
+            binding,
+            nonce,
         }
     }
-
     pub const fn try_new(
         cluster_id: u16,
         node_id: u16,
-        transport: TransportRoute,
-        epoch: u16,
+        binding: SocketBinding,
+        nonce: [u8; 5],
     ) -> Result<Self, UfragError> {
-        if cluster_id > 0x0FFF {
+        if cluster_id > 0xfff {
             return Err(UfragError::InvalidCluster);
         }
-        Ok(Self {
-            cluster_id,
-            node_id,
-            transport,
-            epoch,
-        })
+        Ok(Self::new(cluster_id, node_id, binding, nonce))
     }
 
     pub const fn cluster_id(self) -> u16 {
@@ -74,29 +59,18 @@ impl IceUfrag {
     pub const fn node_id(self) -> u16 {
         self.node_id
     }
-    pub const fn transport(self) -> TransportRoute {
-        self.transport
-    }
-    pub const fn epoch(self) -> u16 {
-        self.epoch
+    pub const fn binding(self) -> SocketBinding {
+        self.binding
     }
 
     pub fn encode_raw(&self) -> [u8; RAW_LEN] {
-        let cluster_bytes = self.cluster_id.to_be_bytes();
-        let node_bytes = self.node_id.to_be_bytes();
-        let route_bytes = self.transport.get().to_be_bytes();
-        let epoch_bytes = self.epoch.to_be_bytes();
+        let [c0, c1] = self.cluster_id.to_be_bytes();
+        let [n0, n1] = self.node_id.to_be_bytes();
+        let [s0, s1] = self.binding.socket.get().to_be_bytes();
+        let [a, b, c, d, e, f, g, h] = self.binding.serial.to_be_bytes();
+        let [i, j, k, l, m] = self.nonce;
         [
-            (VERSION << 4) | (cluster_bytes[0] & 0x0F),
-            cluster_bytes[1],
-            node_bytes[0],
-            node_bytes[1],
-            route_bytes[0],
-            route_bytes[1],
-            route_bytes[2],
-            route_bytes[3],
-            epoch_bytes[0],
-            epoch_bytes[1],
+            VERSION, c0, c1, n0, n1, s0, s1, a, b, c, d, e, f, g, h, i, j, k, l, m,
         ]
     }
 
@@ -115,71 +89,71 @@ impl IceUfrag {
 }
 
 pub(crate) fn decode_ascii_detailed(s: &[u8]) -> Result<IceUfrag, UfragError> {
-    let arr: [u8; ENCODED_LEN] = s.try_into().map_err(|_| UfragError::BadEncoding)?;
-    let [
-        c0,
-        c1,
-        c2,
-        c3,
-        c4,
-        c5,
-        c6,
-        c7,
-        c8,
-        c9,
-        c10,
-        c11,
-        c12,
-        c13,
-        c14,
-        c15,
-    ] = arr;
-    let v0 = crockford_value(c0).ok_or(UfragError::BadEncoding)?;
-    let v1 = crockford_value(c1).ok_or(UfragError::BadEncoding)?;
-    let v2 = crockford_value(c2).ok_or(UfragError::BadEncoding)?;
-    let v3 = crockford_value(c3).ok_or(UfragError::BadEncoding)?;
-    let v4 = crockford_value(c4).ok_or(UfragError::BadEncoding)?;
-    let v5 = crockford_value(c5).ok_or(UfragError::BadEncoding)?;
-    let v6 = crockford_value(c6).ok_or(UfragError::BadEncoding)?;
-    let v7 = crockford_value(c7).ok_or(UfragError::BadEncoding)?;
-    let v8 = crockford_value(c8).ok_or(UfragError::BadEncoding)?;
-    let v9 = crockford_value(c9).ok_or(UfragError::BadEncoding)?;
-    let v10 = crockford_value(c10).ok_or(UfragError::BadEncoding)?;
-    let v11 = crockford_value(c11).ok_or(UfragError::BadEncoding)?;
-    let v12 = crockford_value(c12).ok_or(UfragError::BadEncoding)?;
-    let v13 = crockford_value(c13).ok_or(UfragError::BadEncoding)?;
-    let v14 = crockford_value(c14).ok_or(UfragError::BadEncoding)?;
-    let v15 = crockford_value(c15).ok_or(UfragError::BadEncoding)?;
-
-    let [b0, b1, b2, b3, b4] = decode_chunk([v0, v1, v2, v3, v4, v5, v6, v7]);
-    let [b5, b6, b7, b8, b9] = decode_chunk([v8, v9, v10, v11, v12, v13, v14, v15]);
-    decode_raw_detailed(&[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9])
+    let ascii: &[u8; ENCODED_LEN] = s.try_into().map_err(|_| UfragError::BadEncoding)?;
+    let mut raw = [0; RAW_LEN];
+    for (src, dst) in ascii
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(raw.as_chunks_mut::<5>().0)
+    {
+        let mut values = [0; 8];
+        for (value, &byte) in values.iter_mut().zip(src) {
+            *value = crockford_value(byte).ok_or(UfragError::BadEncoding)?;
+        }
+        *dst = decode_chunk(values);
+    }
+    decode_raw_detailed(&raw)
 }
 
 pub(crate) fn encode_ascii_raw_bytes(raw: &[u8; RAW_LEN]) -> [u8; ENCODED_LEN] {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9] = *raw;
-    let [a0, a1, a2, a3, a4, a5, a6, a7] = encode_chunk(b0, b1, b2, b3, b4);
-    let [a8, a9, a10, a11, a12, a13, a14, a15] = encode_chunk(b5, b6, b7, b8, b9);
-    [
-        a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15,
-    ]
+    let mut ascii = [0; ENCODED_LEN];
+    for (&[a, b, c, d, e], dst) in raw
+        .as_chunks::<5>()
+        .0
+        .iter()
+        .zip(ascii.as_chunks_mut::<8>().0)
+    {
+        *dst = encode_chunk(a, b, c, d, e);
+    }
+    ascii
 }
 
 fn decode_raw_detailed(raw: &[u8; RAW_LEN]) -> Result<IceUfrag, UfragError> {
-    let [c_hi, c_lo, n0, n1, r0, r1, r2, r3, e0, e1] = *raw;
-    if c_hi >> 4 != VERSION {
+    let [
+        version,
+        c0,
+        c1,
+        n0,
+        n1,
+        s0,
+        s1,
+        a,
+        b,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        i,
+        j,
+        k,
+        l,
+        m,
+    ] = *raw;
+    if version != VERSION {
         return Err(UfragError::BadVersion);
     }
-    let cluster_id = (u16::from(c_hi & 0x0F) << 8) | u16::from(c_lo);
-    let node_id = u16::from_be_bytes([n0, n1]);
-    let transport = TransportRoute::from_raw(u32::from_be_bytes([r0, r1, r2, r3]));
-    let epoch = u16::from_be_bytes([e0, e1]);
-    Ok(IceUfrag {
-        cluster_id,
-        node_id,
-        transport,
-        epoch,
-    })
+    IceUfrag::try_new(
+        u16::from_be_bytes([c0, c1]),
+        u16::from_be_bytes([n0, n1]),
+        SocketBinding::new(
+            SocketId(u16::from_be_bytes([s0, s1])),
+            u64::from_be_bytes([a, b, c, d, e, f, g, h]),
+        ),
+        [i, j, k, l, m],
+    )
 }
 
 #[allow(
@@ -258,8 +232,8 @@ mod tests {
     use std::string::String;
     use std::vec::Vec;
 
-    fn transport(shard: u16, slot: u32) -> TransportRoute {
-        TransportRoute::try_new(shard, slot).unwrap()
+    fn binding(socket: u16, serial: u64) -> SocketBinding {
+        SocketBinding::new(SocketId(socket), serial)
     }
 
     fn ascii_to_string(bytes: [u8; ENCODED_LEN]) -> String {
@@ -268,17 +242,17 @@ mod tests {
 
     #[test]
     fn checked_constructor_rejects_cluster_overflow_without_truncation() {
-        let route = transport(0, 0);
+        let route = binding(0, 0);
         assert_eq!(
-            IceUfrag::try_new(0x1000, 0, route, 0),
+            IceUfrag::try_new(0x1000, 0, route, [0; 5]),
             Err(UfragError::InvalidCluster)
         );
         assert_eq!(
-            IceUfrag::try_new(u16::MAX, 0, route, 0),
+            IceUfrag::try_new(u16::MAX, 0, route, [0; 5]),
             Err(UfragError::InvalidCluster)
         );
         assert_eq!(
-            IceUfrag::try_new(0xFFF, u16::MAX, route, u16::MAX)
+            IceUfrag::try_new(0xFFF, u16::MAX, route, [0; 5])
                 .unwrap()
                 .cluster_id(),
             0xFFF
@@ -286,26 +260,16 @@ mod tests {
     }
 
     #[test]
-    fn encode_ascii_is_16_chars() {
-        let u = IceUfrag::new(0, 0, transport(0, 0), 0);
-        assert_eq!(u.encode_ascii().len(), ENCODED_LEN);
-    }
-
-    #[test]
     fn round_trips_min_and_max_values() {
         for u in [
-            IceUfrag::new(0, 0, transport(0, 0), 0),
+            IceUfrag::new(0, 0, binding(0, 0), [1, 2, 3, 4, 5]),
             IceUfrag::new(
-                0x0FFF,
+                0xFFF,
                 u16::MAX,
-                TransportRoute::try_new(
-                    u16::try_from(TransportRoute::MAX_SHARD).unwrap(),
-                    TransportRoute::MAX_SLOT,
-                )
-                .unwrap(),
-                u16::MAX,
+                binding(u16::MAX, u64::MAX),
+                [1, 2, 3, 4, 5],
             ),
-            IceUfrag::new(0xabc, 0x1234, transport(7, 12345), 42),
+            IceUfrag::new(0xabc, 0x1234, binding(7, 12345), [1, 2, 3, 4, 5]),
         ] {
             let ascii = u.encode_ascii();
             assert_eq!(IceUfrag::decode_ascii(&ascii), Some(u));
@@ -317,12 +281,14 @@ mod tests {
 
     #[test]
     fn v0_wire_value_is_stable() {
-        let u = IceUfrag::new(0x0ABC, 0x1234, transport(7, 12_345), 42);
+        let u = IceUfrag::new(0xabc, 0x1234, binding(7, 12345), [1, 2, 3, 4, 5]);
         assert_eq!(
             u.encode_raw(),
-            [0x0A, 0xBC, 0x12, 0x34, 0x00, 0x70, 0x30, 0x39, 0x00, 0x2A]
+            [
+                0, 0x0a, 0xbc, 0x12, 0x34, 0, 7, 0, 0, 0, 0, 0, 0, 0x30, 0x39, 1, 2, 3, 4, 5
+            ]
         );
-        assert_eq!(&u.encode_ascii(), b"1AY14D00E0R3J01A");
+        assert_eq!(&u.encode_ascii(), b"005BR4HM003G000000000C1S04106105");
     }
 
     #[test]
@@ -340,7 +306,7 @@ mod tests {
 
     #[test]
     fn decode_ascii_rejects_invalid_chars() {
-        let u = IceUfrag::new(0, 0, transport(0, 0), 0);
+        let u = IceUfrag::new(0, 0, binding(0, 0), [1, 2, 3, 4, 5]);
         let mut ascii = u.encode_ascii();
         ascii[0] = b'U'; // 'U' is deliberately excluded from Crockford
         assert!(IceUfrag::decode_ascii(&ascii).is_none());
@@ -350,9 +316,9 @@ mod tests {
 
     #[test]
     fn decode_rejects_unknown_version() {
-        let u = IceUfrag::new(0, 0, transport(0, 0), 0);
+        let u = IceUfrag::new(0, 0, binding(0, 0), [1, 2, 3, 4, 5]);
         let mut raw = u.encode_raw();
-        raw[0] = 0x10; // version = 1
+        raw[0] = 1; // version = 1
         assert!(IceUfrag::decode_raw(&raw).is_none());
 
         let ascii = encode_ascii_raw_bytes(&raw);
@@ -370,7 +336,8 @@ mod tests {
                     .wrapping_add(1442695040888963407);
                 *byte = (state >> 33) as u8;
             }
-            raw[0] &= 0x0F; // keep version nibble at 0 so decode also round-trips
+            raw[0] = 0;
+            raw[1] &= 0x0f;
 
             let ours = encode_ascii_raw_bytes(&raw);
             let theirs = base32::encode(base32::Alphabet::Crockford, &raw);
@@ -379,15 +346,5 @@ mod tests {
             let decoded_theirs = base32::decode(base32::Alphabet::Crockford, &theirs).unwrap();
             assert_eq!(decoded_theirs.as_slice(), &raw);
         }
-    }
-
-    #[test]
-    fn ufrag_symmetry_survives_full_round_trip_through_the_ascii_wire() {
-        let u = IceUfrag::new(0x0AB, 0x00CD, transport(9, 1), 3);
-        let ascii = u.encode_ascii();
-        let s = ascii_to_string(ascii);
-        let decoded = IceUfrag::decode_ascii(s.as_bytes()).unwrap();
-        assert_eq!(decoded, u);
-        assert_eq!(decoded.transport.shard(), 9);
     }
 }

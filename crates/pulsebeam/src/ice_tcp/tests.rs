@@ -1,14 +1,14 @@
 use super::*;
-use crate::{id::ShardId, route::TransportRoute};
+use crate::SocketId;
 #[cfg(feature = "sim")]
 use pulsebeam_runtime::io::AsyncWriteExt;
 
-fn address(epoch: u16) -> NodeTransportAddress {
-    NodeTransportAddress::new(TransportRoute::new(ShardId::new(0), 7), epoch)
+fn address(epoch: u16) -> SocketBinding {
+    SocketBinding::new(SocketId::new(0), u64::from(epoch))
 }
 
-fn stun(address: NodeTransportAddress) -> Vec<u8> {
-    let server = IceUfrag::new(0, 0, address.route, address.epoch).encode();
+fn stun(address: SocketBinding) -> Vec<u8> {
+    let server = crate::control::ufrag::credentials(0, 0, address).ufrag;
     let value = format!("{server}:client");
     let padded = (value.len() + 3) & !3;
     let mut packet = Vec::new();

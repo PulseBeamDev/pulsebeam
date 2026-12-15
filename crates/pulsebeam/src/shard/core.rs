@@ -10,10 +10,10 @@ use pulsebeam_runtime::time::Instant;
 use std::collections::HashMap;
 use std::task::Context;
 
+use crate::SocketBinding;
 use crate::clock::WallAnchor;
 #[cfg(test)]
 use crate::fabric::Emission;
-use crate::route::NodeTransportAddress;
 use crate::{
     participant::{ConnectionConfig, batcher::UdpWork},
     shard::participants::{Closing, ParticipantRegistry},
@@ -29,7 +29,7 @@ pub(crate) struct ShardCore {
 }
 
 pub(crate) struct ShardExecution {
-    pub(crate) shard_id: crate::id::ShardId,
+    pub(crate) shard_id: crate::SocketId,
     socket: Demuxer,
     registry: ParticipantRegistry,
     retiring: HashMap<ConnectionId, Closing>,
@@ -42,7 +42,7 @@ pub(crate) struct ShardExecution {
 
 impl ShardCore {
     pub(crate) fn new(
-        shard_id: impl Into<crate::id::ShardId>,
+        shard_id: impl Into<crate::SocketId>,
         shard_count: usize,
         wall: WallAnchor,
     ) -> Self {
@@ -119,7 +119,7 @@ impl ShardCore {
 
     pub(crate) fn adopt_tcp(&mut self, adoption: crate::ice_tcp::Adoption) {
         let route = adoption.flow.route;
-        if route.address.shard() == self.execution.shard_id
+        if route.address.socket == self.execution.shard_id
             && let Some(port) = self.execution.socket.delivery(route.address)
         {
             port.offer(pulsebeam_runtime::rt::EndpointInput::Tcp(
@@ -143,12 +143,8 @@ impl ShardCore {
 }
 
 impl ShardExecution {
-    fn new(shard_id: crate::id::ShardId, shard_count: usize, wall: WallAnchor) -> Self {
+    fn new(shard_id: crate::SocketId, shard_count: usize, wall: WallAnchor) -> Self {
         debug_assert!(shard_count > 0);
-        // A node cannot bind more sockets than `TransportRoute` can address, and
-        // the route's shard field is 12 bits — so this cannot overflow. Clamp
-        // rather than panic: a shard that mis-sizes its own steering table
-        // should drop packets it cannot own, not take the process down.
         let shard_count = u16::try_from(shard_count).unwrap_or(u16::MAX);
         debug_assert!(shard_count > 0, "a node always has at least one shard");
         let (udp_tx, udp_rx) = pulsebeam_queue::bounded(
@@ -223,7 +219,7 @@ impl ShardExecution {
             address,
             source_shard,
         } = frame;
-        if address.shard() != self.shard_id {
+        if address.socket != self.shard_id {
             return;
         }
         let Some(input) = self.socket.delivery(address) else {
@@ -253,7 +249,7 @@ impl ShardExecution {
                 inbox,
                 ack,
             } => {
-                if transport.shard() != self.shard_id {
+                if transport.socket != self.shard_id {
                     return;
                 }
                 #[cfg(feature = "sim")]
@@ -288,7 +284,7 @@ impl ShardExecution {
                 connection,
                 address,
             } => {
-                if address.shard() == self.shard_id
+                if address.socket == self.shard_id
                     && let Some(removed) = self.registry.remove(connection, address)
                 {
                     self.socket.retire_transport(address);
@@ -296,7 +292,7 @@ impl ShardExecution {
                 }
             }
             ShardCommand::FenceSocket { address, ack } => {
-                if address.shard() == self.shard_id && self.socket.delivery(address).is_none() {
+                if address.socket == self.shard_id && self.socket.delivery(address).is_none() {
                     let _ = ack.send(());
                 }
             }
@@ -318,11 +314,11 @@ impl ShardExecution {
 
     fn add_participant(
         &mut self,
-        transport: NodeTransportAddress,
+        transport: SocketBinding,
         cfg: ConnectionConfig,
         inbox: super::endpoint::Inbox,
     ) -> bool {
-        debug_assert_eq!(transport.shard(), self.shard_id);
+        debug_assert_eq!(transport.socket, self.shard_id);
         if self.retiring.contains_key(&cfg.connection_id)
             || self.socket.delivery(transport).is_some()
         {
@@ -360,9 +356,7 @@ mod wrong_owner_tests {
     // Convenience only: a test is not a shard, so nothing here is
     // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::*;
-    use crate::control::ufrag::IceUfrag;
-    use crate::id::ShardId;
-    use crate::route::TransportRoute;
+    use crate::SocketId;
     use pulsebeam_runtime::net::{RecvPacketBatch, Transport, UdpMode};
 
     const MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
@@ -396,7 +390,7 @@ mod wrong_owner_tests {
             #[cfg(not(feature = "sim"))]
             pulsebeam_runtime::time::pause();
 
-            let owner = ShardId::new(2);
+            let owner = SocketId::new(2);
             let mut core = ShardCore::new(
                 owner,
                 1,
@@ -405,7 +399,7 @@ mod wrong_owner_tests {
             let participant_id = crate::entity::fixture_participant_id();
             let connection_id = crate::entity::ConnectionId::new();
             let room_id = crate::entity::RoomId::new("connected-flow").unwrap();
-            let address = NodeTransportAddress::new(TransportRoute::new(owner, 51), 7);
+            let address = SocketBinding::new(owner, 51);
             let handoffs = std::cell::RefCell::new(Vec::new());
             let materialize = |core: &mut ShardCore| {
                 let mut resources = crate::control::NegotiatedResources::empty_for_test();
@@ -448,7 +442,7 @@ mod wrong_owner_tests {
             assert!(core.execution.socket.delivery(address).is_some());
             let source = "203.0.113.7:40000".parse().unwrap();
             let destination = "198.51.100.1:3478".parse().unwrap();
-            let ingress = ShardId::new(0);
+            let ingress = SocketId::new(0);
             let flow = crate::shard::demux::UdpFlow {
                 source,
                 destination,
@@ -459,7 +453,7 @@ mod wrong_owner_tests {
                 WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
             );
             let data =
-                stun_binding_request(&IceUfrag::new(0, 0, address.route, address.epoch).encode());
+                stun_binding_request(&crate::control::ufrag::credentials(0, 0, address).ufrag);
             let packet = RecvPacketBatch {
                 src: source,
                 dst: destination,
@@ -477,7 +471,7 @@ mod wrong_owner_tests {
             assert_eq!(frame.source_shard, ingress);
             assert_eq!(sibling.execution.socket.stun_parses(), 1);
             let mut stale = frame.clone();
-            stale.address.epoch += 1;
+            stale.address.serial += 1;
             core.deliver_udp(stale);
             assert!(!core.execution.registry.wake_for(handle).take());
             core.deliver_udp(frame);
@@ -504,7 +498,7 @@ mod wrong_owner_tests {
 
     #[test]
     fn prepared_transport_is_independent_of_the_retiring_writer() {
-        use crate::route::NodeTransportAddress;
+        use crate::SocketBinding;
         use std::io::{Read, Seek};
         use std::time::Duration;
         use tracing_subscriber::fmt::format::FmtSpan;
@@ -517,15 +511,15 @@ mod wrong_owner_tests {
             #[cfg(not(feature = "sim"))]
             pulsebeam_runtime::time::pause();
 
-            let shard = ShardId::new(0);
+            let shard = SocketId::new(0);
             let mut core = ShardCore::new(
                 shard,
                 1,
                 WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
             );
             let participant = crate::entity::ParticipantId::new(PARTICIPANT).unwrap();
-            let old_address = NodeTransportAddress::new(TransportRoute::new(shard, 51), 1);
-            let new_address = NodeTransportAddress::new(TransportRoute::new(shard, 52), 1);
+            let old_address = SocketBinding::new(shard, 51);
+            let new_address = SocketBinding::new(shard, 52);
             let handoffs = std::cell::RefCell::new(Vec::new());
             let config = || {
                 let connection_id = crate::entity::ConnectionId::new();
@@ -617,7 +611,7 @@ mod wrong_owner_tests {
                     )
             );
             // A rejected candidate and its successor arrive before retirement.
-            let rejected_address = NodeTransportAddress::new(TransportRoute::new(shard, 53), 1);
+            let rejected_address = SocketBinding::new(shard, 53);
             let rejected = config();
             let rejected_id = rejected.connection_id;
             let rejected_install = materialize(&mut core, rejected_address, rejected);
@@ -727,7 +721,7 @@ mod wrong_owner_tests {
             let mut other = config();
             other.scope.project = crate::entity::ProjectId::new();
             let other_connection = other.connection_id;
-            let other_address = NodeTransportAddress::new(TransportRoute::new(shard, 54), 1);
+            let other_address = SocketBinding::new(shard, 54);
             assert_eq!(
                 materialize(&mut core, other_address, other)
                     .await

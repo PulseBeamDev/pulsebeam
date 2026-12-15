@@ -75,8 +75,8 @@ connection's canonical text form is `conn_0...`.
 Address scope is explicit:
 
 ```text
-NodeTransportAddress   = shard + private slot + epoch
-TransportAddress       = cluster + node + NodeTransportAddress
+SocketBinding = socket group index + non-reused serial
+IceUfrag      = version + cluster + node + SocketBinding
 ```
 
 Use private lookup and non-identity nouns for their actual roles:
@@ -84,7 +84,7 @@ Use private lookup and non-identity nouns for their actual roles:
 ```text
 SubscriptionKey       UpstreamSlotKey       DownstreamSlotKey
 FlowKey               MetricSeries
-ControllerSender      TcpAcceptor           TransportAddressAllocator
+ControllerSender      TcpAcceptor
 ```
 
 Room membership describes authority and discovery. It does not determine a

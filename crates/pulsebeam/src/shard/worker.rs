@@ -21,8 +21,8 @@ use pulsebeam_runtime::net::{self, RecvPacketBatch};
 use pulsebeam_runtime::time::Instant;
 
 use crate::{
+    SocketId,
     entity::ParticipantId,
-    id::ShardId,
     participant::ConnectionConfig,
     shard::metrics::ShardMetrics,
     shard::recorder::{ShardRecorder, ShardStatsReport},
@@ -140,7 +140,7 @@ pub(crate) enum ShardError {
 #[derive(Debug)]
 pub(crate) enum ShardCommand {
     MaterializeParticipant {
-        transport: crate::route::NodeTransportAddress,
+        transport: crate::SocketBinding,
         config: Box<ConnectionConfig>,
         inbox: super::endpoint::Inbox,
         ack: pulsebeam_runtime::sync::oneshot::Sender<
@@ -149,10 +149,10 @@ pub(crate) enum ShardCommand {
     },
     Retire {
         connection: crate::entity::ConnectionId,
-        address: crate::route::NodeTransportAddress,
+        address: crate::SocketBinding,
     },
     FenceSocket {
-        address: crate::route::NodeTransportAddress,
+        address: crate::SocketBinding,
         ack: pulsebeam_runtime::sync::oneshot::Sender<()>,
     },
     FenceEndpoint {
@@ -161,7 +161,7 @@ pub(crate) enum ShardCommand {
     },
     AuthenticateTransport {
         flow: super::demux::UdpFlow,
-        address: crate::route::NodeTransportAddress,
+        address: crate::SocketBinding,
     },
 }
 
@@ -169,8 +169,8 @@ pub(crate) enum ShardCommand {
 #[derive(Clone, Debug)]
 pub(crate) struct ShardFrame {
     pub batch: RecvPacketBatch,
-    pub address: crate::route::NodeTransportAddress,
-    pub source_shard: ShardId,
+    pub address: crate::SocketBinding,
+    pub source_shard: SocketId,
 }
 
 pub(crate) type ShardEventMessage = (crate::entity::ConnectionId, ShardEvent);
@@ -185,7 +185,7 @@ pub(crate) enum ShardEvent {
     },
     TransportAuthenticated {
         flow: super::demux::UdpFlow,
-        source_shard: ShardId,
+        source_shard: SocketId,
     },
     ParticipantClosed {
         participant: ParticipantId,
@@ -259,7 +259,7 @@ impl Redirects {
     }
 
     fn offer(&self, frame: ShardFrame) {
-        if let Some(socket) = self.destinations.get(frame.address.shard().index())
+        if let Some(socket) = self.destinations.get(frame.address.socket.index())
             && socket.try_send(frame).is_ok()
         {
             metrics::counter!("shard_wrong_owner_forward").increment(1);
@@ -278,7 +278,7 @@ pub(crate) struct ShardWorker {
     tcp_inbox: Option<crate::ice_tcp::Inbox>,
     loop_start: Instant,
     command_rx: mailbox::Receiver<ShardCommand>,
-    shard_id: ShardId,
+    shard_id: SocketId,
     redirects: Redirects,
     #[allow(
         clippy::disallowed_types,
@@ -380,7 +380,7 @@ impl ShardWorker {
         reason = "Arc<ShardMetrics>, one per shard, see module note"
     )]
     pub(crate) fn new(
-        shard_id: ShardId,
+        shard_id: SocketId,
         max_gso_segments: usize,
         tcp_inbox: Option<crate::ice_tcp::Inbox>,
         command_rx: mailbox::Receiver<ShardCommand>,
@@ -525,7 +525,7 @@ impl ShardWorker {
             let Some(frame) = self.core.classify_udp(batch) else {
                 continue;
             };
-            if frame.address.shard() == self.shard_id {
+            if frame.address.socket == self.shard_id {
                 self.core.deliver_udp(frame);
             } else {
                 self.redirects.offer(frame);
@@ -714,7 +714,7 @@ mod tests {
         health.observe(4, 100, 200, Duration::from_micros(50));
         health.observe(7, 300, 400, LONG_TICK);
 
-        let report = recorder.snapshot(ShardId::new(0));
+        let report = recorder.snapshot(SocketId::new(0));
         let schema = report.schema.expect("first report carries schema");
         let participants = find(&schema.gauges, "participants_live");
         let busy = find(&schema.counters, "busy_us");

@@ -89,7 +89,7 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
         &mut self,
         source: std::net::SocketAddr,
         destination: std::net::SocketAddr,
-        source_shard: crate::id::ShardId,
+        source_shard: crate::SocketId,
     ) {
         self.events.push_back(ShardEvent::TransportAuthenticated {
             flow: super::demux::UdpFlow {

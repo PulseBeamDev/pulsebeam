@@ -426,17 +426,11 @@ impl Entry {
                 Err(oneshot::error::TryRecvError::Empty) => (),
                 Ok(true) if tx.is_live() => {
                     #[cfg(feature = "sim")]
-                    if self.route.ack.window.profile() == pulsebeam_core::fabric::Profile::Opaque {
-                        use crate::sim_metrics::{WanDataWriter, record_wan_data_send};
-                        record_wan_data_send(
-                            self.route.ack.publication.to_string(),
-                            match self.route.parent {
-                                Parent::Publisher { .. } => WanDataWriter::Publisher,
-                                Parent::Transit { .. } => WanDataWriter::Relay,
-                            },
-                            tx.cutoff(),
-                        );
-                    }
+                    crate::sim_metrics::record_wan_send(
+                        self.route.ack.publication.to_string(),
+                        matches!(self.route.parent, Parent::Publisher { .. }),
+                        tx.cutoff(),
+                    );
                     self.phase = Phase::Installed(tx.clone());
                 }
                 _ => return false,

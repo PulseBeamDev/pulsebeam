@@ -32,7 +32,7 @@ fn pressure_and_terminal_failure_are_counted_once_with_bounded_labels() {
         assert!(!endpoint.fact(activity(2)));
         assert!(!endpoint.fact(activity(3)));
     });
-    let report = recorder.snapshot(crate::id::ShardId::new(0));
+    let report = recorder.snapshot(crate::SocketId::new(0));
     let schema = report.schema.unwrap();
     let value = |name: &str, lane: &str| {
         schema

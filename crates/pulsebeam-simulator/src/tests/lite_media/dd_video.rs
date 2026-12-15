@@ -712,10 +712,19 @@ pub(in crate::tests) async fn replay(
             "unexpected VP9 capture length"
         );
         picture_offset += CAPTURE_PICTURES;
-        next_cycle = encoder
+        next_cycle = if let Some(at) = encoder
             .as_deref_mut()
             .and_then(|encoder| encoder.resume.take())
-            .unwrap_or(cycle_start + Duration::from_millis(1200));
+        {
+            refresh_pending |= pace_until(publisher, source.scope, at).await?;
+            ensure!(
+                pulsebeam::sim_metrics::wan_sends_ready(&source.id, 2),
+                "regional comparison requires both live relays"
+            );
+            at
+        } else {
+            cycle_start + Duration::from_millis(1200)
+        };
     }
 }
 

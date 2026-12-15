@@ -69,7 +69,7 @@ impl ControllerActor {
             let Some((ticket, incarnation)) = self.ownership.next_retirement() else {
                 break;
             };
-            let shard = incarnation.transport.shard();
+            let shard = incarnation.transport.socket;
             let bytes = std::mem::size_of::<[ShardCommand; 2]>()
                 .saturating_add(std::mem::size_of::<[Receipt; 2]>())
                 .saturating_add(std::mem::size_of::<NativeDeletionCompletion>().saturating_mul(2))

@@ -37,7 +37,7 @@ pub mod control;
 pub mod entity;
 mod fabric;
 mod ice_tcp;
-pub mod id;
+use pulsebeam_steer::{SocketBinding, SocketId};
 pub(crate) mod keys;
 pub mod link;
 pub(crate) mod log;
@@ -45,7 +45,6 @@ pub mod media;
 pub mod message;
 pub mod node;
 pub mod participant;
-pub mod route;
 pub mod rtp;
 pub mod shard;
 #[cfg(feature = "sim")]

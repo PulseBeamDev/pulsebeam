@@ -3,9 +3,8 @@ use pulsebeam_core::fabric::{ExtensionKind, FabricPacket, Header, Profile};
 use super::*;
 use crate::entity::PublicationKey;
 use crate::{
+    SocketId,
     entity::{ConnectionId, TrackKind},
-    id::ShardId,
-    route::TransportRoute,
 };
 
 #[test]
@@ -178,11 +177,11 @@ pub(crate) struct DirectRtpOrigin {
 
 impl DirectRtpOrigin {
     pub(crate) fn new(sender: ConnectionConfig) -> Self {
-        let shard = ShardId::new(1);
+        let shard = SocketId::new(1);
         let anchor = WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now());
         let mut execution = ShardExecution::new(shard, 2, anchor);
         let id = sender.connection_id;
-        let address = NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
+        let address = SocketBinding::new(shard, 1);
         assert!(execution.add_participant(
             address,
             sender,
@@ -242,10 +241,10 @@ impl DirectRtpFixture {
     ) -> Self {
         let now = Instant::now();
         let anchor = WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now);
-        let mut execution = ShardExecution::new(ShardId::new(0), 2, anchor);
+        let mut execution = ShardExecution::new(SocketId::new(0), 2, anchor);
         let receiver_id = receiver.connection_id;
         receiver.resources.bind_fixture_receiver(publication);
-        let address = NodeTransportAddress::new(TransportRoute::new(execution.shard_id, 1), 1);
+        let address = SocketBinding::new(execution.shard_id, 1);
         assert!(execution.add_participant(
             address,
             receiver,
@@ -430,7 +429,7 @@ impl DirectRtpFixture {
             .unwrap();
         let execution = &mut self.execution;
         let shard = execution.shard_id;
-        let address = NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
+        let address = SocketBinding::new(shard, 1);
         let local = "127.0.0.1:6000".parse().unwrap();
         let remote = "127.0.0.1:5000".parse().unwrap();
         let (flow, _outbound, drained) = crate::ice_tcp::fixture_with_drain(address, local, remote);
@@ -551,8 +550,8 @@ impl FabricRtpFixture {
         now: Instant,
         split: bool,
     ) -> Self {
-        let origin_id = ShardId::new(1);
-        let receiver_shard = ShardId::new(0);
+        let origin_id = SocketId::new(1);
+        let receiver_shard = SocketId::new(0);
         let anchor = WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now);
         let mut origin = ShardExecution::new(origin_id, 2, anchor);
         let mut execution = ShardExecution::new(receiver_shard, 2, anchor);
@@ -560,12 +559,12 @@ impl FabricRtpFixture {
         let receiver_id = receiver.connection_id;
         let sender = if split { &mut origin } else { &mut execution };
         assert!(sender.add_participant(
-            NodeTransportAddress::new(TransportRoute::new(sender.shard_id, 2), 1),
+            SocketBinding::new(sender.shard_id, 2),
             publisher,
             crate::shard::endpoint::Control::pair().1,
         ));
         assert!(execution.add_participant(
-            NodeTransportAddress::new(TransportRoute::new(receiver_shard, 1), 1),
+            SocketBinding::new(receiver_shard, 1),
             receiver,
             crate::shard::endpoint::Control::pair().1,
         ));
@@ -711,7 +710,7 @@ impl FabricRtpFixture {
     }
 
     #[cfg(feature = "transport-conformance")]
-    pub(crate) fn publisher_shard(&mut self) -> ShardId {
+    pub(crate) fn publisher_shard(&mut self) -> SocketId {
         self.publisher_execution().shard_id
     }
 

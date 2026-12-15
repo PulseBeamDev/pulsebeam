@@ -5,9 +5,9 @@ use crate::entity::RoomId;
 use std::ops::Bound::{Excluded, Unbounded};
 
 use crate::{
+    SocketBinding,
     control::controller::{SignalingProtocol, ownership::ClaimRank},
     entity::{ConnectionId, ConnectionScope, EndpointKey, ParticipantId, ProjectRoomKey},
-    route::NodeTransportAddress,
     shard::endpoint::Control,
 };
 
@@ -16,7 +16,7 @@ use crate::{
 pub struct ParticipantMeta {
     participant_id: ParticipantId,
     pub scope: ConnectionScope,
-    pub transport: NodeTransportAddress,
+    pub transport: SocketBinding,
     pub connection_id: ConnectionId,
     pub profile: SignalingProtocol,
     pub(super) native_rtc: bool,
@@ -66,7 +66,7 @@ impl RoomRegistry {
         &mut self,
         participant_id: ParticipantId,
         room_id: RoomId,
-        transport: NodeTransportAddress,
+        transport: SocketBinding,
     ) {
         let room = ProjectRoomKey::fixture(room_id);
         if let Some(meta) = self.get_endpoint(EndpointKey {
@@ -215,7 +215,7 @@ impl RoomRegistry {
         &mut self,
         participant_id: ParticipantId,
         room_id: ProjectRoomKey,
-        transport: NodeTransportAddress,
+        transport: SocketBinding,
         connection_id: ConnectionId,
         profile: SignalingProtocol,
     ) -> Result<Option<ParticipantMeta>, CommitCandidateError> {
@@ -234,7 +234,7 @@ impl RoomRegistry {
         &mut self,
         participant_id: ParticipantId,
         room_id: ProjectRoomKey,
-        (transport, control): (NodeTransportAddress, Control),
+        (transport, control): (SocketBinding, Control),
         claim: ClaimRank,
         profile: SignalingProtocol,
     ) -> Result<Option<ParticipantMeta>, CommitCandidateError> {
@@ -277,7 +277,7 @@ impl RoomRegistry {
         &mut self,
         project: crate::entity::ProjectId,
         participant_id: ParticipantId,
-        (transport, control): (NodeTransportAddress, Control),
+        (transport, control): (SocketBinding, Control),
         connection_id: ConnectionId,
         profile: SignalingProtocol,
     ) -> Result<(), CommitCandidateError> {
@@ -326,10 +326,7 @@ impl RoomRegistry {
     }
 
     #[cfg(test)]
-    pub fn remove_participant(
-        &mut self,
-        participant_id: &ParticipantId,
-    ) -> Option<NodeTransportAddress> {
+    pub fn remove_participant(&mut self, participant_id: &ParticipantId) -> Option<SocketBinding> {
         let endpoint = self.fixture_endpoint(participant_id)?;
         let connection = self.get_endpoint(endpoint)?.connection_id;
         self.remove_incarnation(participant_id, connection)
@@ -375,7 +372,7 @@ pub enum CommitCandidateError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{entity::RoomId, id::ShardId, route::TransportRoute};
+    use crate::{SocketId, entity::RoomId};
 
     #[test]
     fn unjoined_commit_and_remove_leave_the_joined_catalog_unchanged() {
@@ -383,7 +380,7 @@ mod tests {
         let participant = crate::entity::fixture_participant_id();
         let room = room_id("stage");
         let joined = ProjectRoomKey::fixture(room);
-        let shard = ShardId::new(0);
+        let shard = SocketId::new(0);
         registry.add_participant(participant, room, transport(0, 0));
         let version = registry.catalog_version();
         let endpoint = EndpointKey {
@@ -392,7 +389,7 @@ mod tests {
         };
         let joined_connection = registry.get_endpoint(endpoint).unwrap().connection_id;
         let connection = ConnectionId::new();
-        let address = NodeTransportAddress::new(crate::route::TransportRoute::new(shard, 1), 1);
+        let address = SocketBinding::new(shard, 1);
 
         registry
             .commit_unjoined(
@@ -449,8 +446,8 @@ mod tests {
         ConnectionId::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, sequence])
     }
 
-    fn transport(shard: usize, slot: u32) -> NodeTransportAddress {
-        NodeTransportAddress::new(TransportRoute::new(ShardId::new(shard), slot), 1)
+    fn transport(shard: usize, slot: u32) -> SocketBinding {
+        SocketBinding::new(SocketId::try_from(shard).unwrap(), u64::from(slot))
     }
 
     #[test]

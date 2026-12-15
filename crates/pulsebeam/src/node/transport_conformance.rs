@@ -1,6 +1,6 @@
 //! Real dual-stack UDP and isolated ICE-TCP SDK/application witnesses.
 use super::*;
-use crate::route::NodeTransportAddress;
+use crate::SocketBinding;
 use anyhow::{anyhow, bail, ensure};
 use pulsebeam_agent_native::agent_core::{
     AgentConfig, ConnectionState, DataDelivery, DataEvent, DataUpdate, Generation,
@@ -105,7 +105,7 @@ impl Family {
 #[derive(Clone, Debug)]
 struct AnswerEvidence {
     candidates: Vec<SocketAddr>,
-    route: Option<NodeTransportAddress>,
+    route: Option<SocketBinding>,
 }
 
 fn constrain_answer(
@@ -162,8 +162,8 @@ fn constrain_answer(
     let route = answer
         .lines()
         .filter_map(|line| line.strip_prefix("a=ice-ufrag:"))
-        .find_map(crate::control::ufrag::IceUfrag::decode)
-        .map(|ufrag| ufrag.node_address());
+        .find_map(|raw| pulsebeam_steer::IceUfrag::decode_ascii(raw.as_bytes()))
+        .map(pulsebeam_steer::IceUfrag::binding);
     Ok((filtered.join("\r\n"), AnswerEvidence { candidates, route }))
 }
 
@@ -848,7 +848,7 @@ async fn spawn_peers(
 fn answer_routes(
     answers: &[watch::Receiver<Option<AnswerEvidence>>],
     port: u16,
-) -> Result<[NodeTransportAddress; 2]> {
+) -> Result<[SocketBinding; 2]> {
     let [a, b] = answers else {
         bail!("expected both actual Native HTTP answers");
     };
@@ -981,7 +981,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
         }
         let original = answer_routes(&answers, port)?;
         if !candidate.needs_migration() {
-            let [a, b] = original.map(NodeTransportAddress::shard);
+            let [a, b] = original.map(|address|address.socket);
             ensure!(
                 (a != b) == candidate.crosses_shards(),
                 "unexpected DATA placement: {a:?}, {b:?}"

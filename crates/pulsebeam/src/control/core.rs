@@ -1,65 +1,55 @@
-use pulsebeam_runtime::time::Instant;
+use ahash::HashSet;
 
 use crate::{
     control::{
         controller::ParticipantState, negotiator::NegotiatedResources, registry::RoomRegistry,
     },
     entity::ParticipantId,
-    id::ShardId,
     participant::{ConnectionConfig, EndpointRtc},
-    route::{NodeTransportAddress, SlotAllocator, TransportRoute},
 };
 
 pub struct ControllerCore {
     pub(crate) registry: RoomRegistry,
-    sockets: Vec<SlotAllocator>,
+    sockets: Vec<HashSet<u64>>,
+    last_binding: u64,
 }
 
 impl ControllerCore {
     pub fn with_shards(shard_count: usize) -> Self {
         Self {
             registry: RoomRegistry::new(),
-            sockets: (0..shard_count)
-                .map(|index| {
-                    SlotAllocator::with_max_slots(
-                        ShardId::new(index),
-                        TransportRoute::MAX_SLOT.saturating_add(1),
-                    )
-                })
-                .collect(),
+            sockets: (0..shard_count).map(|_| HashSet::default()).collect(),
+            last_binding: 0,
         }
     }
     pub(super) fn socket_load(&self) -> Vec<usize> {
-        self.sockets.iter().map(SlotAllocator::live).collect()
+        self.sockets.iter().map(HashSet::len).collect()
     }
 
-    pub(super) fn reserved(&self, address: NodeTransportAddress) -> bool {
+    pub(super) fn reserved(&self, binding: crate::SocketBinding) -> bool {
         self.sockets
-            .get(address.shard().index())
-            .is_some_and(|socket| socket.owns(address))
-    }
-    #[allow(
-        clippy::expect_used,
-        reason = "a transport allocation for an unconfigured shard is a controller invariant violation"
-    )]
-    pub fn reserve_transport(&mut self, shard: ShardId, now: Instant) -> NodeTransportAddress {
-        let allocator = self
-            .sockets
-            .get_mut(shard.index())
-            .expect("transport allocation must target a configured shard");
-        let (slot, epoch) = allocator.allocate(now);
-        NodeTransportAddress::new(TransportRoute::new(shard, slot), epoch)
+            .get(binding.socket.index())
+            .is_some_and(|socket| socket.contains(&binding.serial))
     }
 
-    pub fn release_transport(&mut self, address: NodeTransportAddress, now: Instant) {
-        let Some(allocator) = self.sockets.get_mut(address.shard().index()) else {
-            debug_assert!(false, "transport retirement targeted an unknown shard");
-            return;
+    pub fn reserve_transport(&mut self, socket: crate::SocketId) -> crate::SocketBinding {
+        let Some(live) = self.sockets.get_mut(socket.index()) else {
+            pulsebeam_runtime::fatal!("socket not configured");
         };
-        if allocator.owns(address) {
-            allocator.retire(address.route.slot(), now);
+        let Some(serial) = self.last_binding.checked_add(1) else {
+            pulsebeam_runtime::fatal!("socket identity exhausted");
+        };
+        self.last_binding = serial;
+        live.insert(serial);
+        crate::SocketBinding::new(socket, serial)
+    }
+
+    pub fn release_transport(&mut self, binding: crate::SocketBinding) {
+        if let Some(live) = self.sockets.get_mut(binding.socket.index()) {
+            live.remove(&binding.serial);
         }
     }
+
     pub fn prepare_participant(
         rtc: EndpointRtc,
         resources: NegotiatedResources,

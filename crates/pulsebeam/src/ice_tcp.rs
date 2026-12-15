@@ -3,10 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::{
-    control::ufrag::IceUfrag, participant::transport::Ingress, route::NodeTransportAddress,
-    shard::demux::extract_stun_server_ufrag,
-};
+use crate::{SocketBinding, participant::transport::Ingress};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{
     net::{
@@ -146,7 +143,7 @@ fn canonical(address: SocketAddr) -> SocketAddr {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FlowRoute {
-    pub address: NodeTransportAddress,
+    pub address: SocketBinding,
     pub id: TcpFlowId,
     pub local: SocketAddr,
     pub remote: SocketAddr,
@@ -234,7 +231,7 @@ impl Drop for TcpFlow {
 
 #[cfg(test)]
 pub(crate) fn fixture(
-    address: NodeTransportAddress,
+    address: SocketBinding,
     local: SocketAddr,
     remote: SocketAddr,
     capacity: usize,
@@ -259,7 +256,7 @@ pub(crate) fn fixture(
 
 #[cfg(test)]
 pub(crate) fn fixture_with_drain(
-    address: NodeTransportAddress,
+    address: SocketBinding,
     local: SocketAddr,
     remote: SocketAddr,
 ) -> (TcpFlow, mpsc::Receiver<TcpWrite>, oneshot::Sender<()>) {
@@ -365,14 +362,16 @@ pub(crate) struct Routing {
 }
 
 impl Routing {
-    fn hint(&self, packet: &[u8]) -> Option<NodeTransportAddress> {
-        let raw = extract_stun_server_ufrag(packet)?;
-        let hint = IceUfrag::decode(&raw)?;
-        let address = hint.node_address();
-        (hint.cluster_id == self.cluster_id
-            && hint.node_id == self.node_id
-            && address.shard().index() < self.shard_count)
-            .then_some(address)
+    fn hint(&self, packet: &[u8]) -> Option<SocketBinding> {
+        let scope = pulsebeam_steer::NodeScope {
+            cluster_id: self.cluster_id,
+            node_id: self.node_id,
+            socket_count: u16::try_from(self.shard_count).ok()?,
+        };
+        match pulsebeam_steer::classify_bootstrap(packet, scope) {
+            pulsebeam_steer::Bootstrap::Candidate(binding) => Some(binding),
+            _ => None,
+        }
     }
 }
 
@@ -556,7 +555,7 @@ async fn flow(
         );
         drop(pending);
         let sender = inboxes
-            .get(address.shard().index())
+            .get(address.socket.index())
             .ok_or(io::ErrorKind::InvalidInput)?
             .clone();
         let route = FlowRoute {

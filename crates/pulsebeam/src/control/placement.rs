@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::core::ControllerCore;
-use crate::id::ShardId;
+use crate::SocketId;
 
 pub(super) const MAX_OBSERVATION_AGE: Duration = Duration::from_secs(1);
 const WINDOW: Duration = Duration::from_secs(2);
@@ -23,7 +23,7 @@ const RELATIVE_GAIN: f64 = 0.20;
 const MOVE_RESERVE: f64 = 0.05;
 const ADMISSION_BAND: f64 = 0.05;
 
-pub(crate) fn initial_worker(shard: ShardId, workers: usize) -> Option<usize> {
+pub(crate) fn initial_worker(shard: SocketId, workers: usize) -> Option<usize> {
     shard.index().checked_rem(workers)
 }
 
@@ -129,7 +129,7 @@ impl Placement {
         core: &ControllerCore,
         execution: Option<&ExecutionSnapshot>,
         now: Instant,
-    ) -> Option<ShardId> {
+    ) -> Option<SocketId> {
         let counts = core.socket_load();
         let shards = counts.len();
         let execution = execution.filter(|snapshot| observed(now, snapshot, shards).is_some());
@@ -181,7 +181,7 @@ impl Placement {
                 .then(a.3.cmp(&b.3))
                 .then(a.4.cmp(&b.4))
         })?;
-        Some(ShardId::new(owner))
+        SocketId::try_from(owner).ok()
     }
 
     pub fn rebalance(

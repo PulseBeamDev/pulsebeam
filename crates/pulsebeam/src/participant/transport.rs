@@ -82,7 +82,7 @@ pub(crate) enum IngressResult {
     Empty,
     Received,
 }
-type Datagram = (RecvPacketBatch, crate::id::ShardId);
+type Datagram = (RecvPacketBatch, crate::SocketId);
 pub(crate) type Ingress = EndpointPort<Datagram, TcpInput>;
 pub(crate) type Inbox = EndpointInbox<Datagram, TcpInput>;
 pub(crate) type Writes = pulsebeam_runtime::rt::EndpointWrites<super::batcher::TcpFrame, TcpFlowId>;
@@ -102,7 +102,7 @@ struct ScopedMedia {
 
 struct InputObservation {
     path: AuthenticatedPath,
-    source_shard: crate::id::ShardId,
+    source_shard: crate::SocketId,
     tcp_flow: Option<TcpFlowId>,
 }
 struct Encoding {
@@ -236,7 +236,7 @@ impl RtcDriver {
     }
 
     #[cfg(test)]
-    pub(crate) fn enqueue_ingress(&self, batch: RecvPacketBatch, source_shard: crate::id::ShardId) {
+    pub(crate) fn enqueue_ingress(&self, batch: RecvPacketBatch, source_shard: crate::SocketId) {
         assert!(self.input.offer(EndpointInput::Udp((batch, source_shard))));
     }
     pub(super) fn staged_handoff(&self) -> Option<Handoff> {
@@ -653,7 +653,7 @@ impl RtcDriver {
     pub(crate) fn authenticated_source(
         &mut self,
         path: AuthenticatedPath,
-    ) -> Option<crate::id::ShardId> {
+    ) -> Option<crate::SocketId> {
         self.input_observation
             .as_ref()
             .filter(|observation| observation.path == path)
@@ -1018,7 +1018,7 @@ impl RtcDriver {
                         remote,
                         packet.received_at,
                         Some(id),
-                        address.shard(),
+                        address.socket,
                         NetworkInput::IceTcp {
                             local,
                             remote,
@@ -1076,10 +1076,7 @@ mod tests {
                 crate::control::application_only_test_connection_and_binding();
             let local = "127.0.0.1:6000".parse().unwrap();
             let remote = "127.0.0.1:5000".parse().unwrap();
-            let address = crate::route::NodeTransportAddress::new(
-                crate::route::TransportRoute::new(crate::id::ShardId::new(0), 7),
-                1,
-            );
+            let address = crate::SocketBinding::new(crate::SocketId::new(0), 7);
             let (mut transport, port) = RtcDriver::new(
                 std::task::Waker::noop().clone(),
                 accepted.into(),
@@ -1124,7 +1121,7 @@ mod tests {
                     ecn: None,
                     offset: 0,
                 },
-                address.shard(),
+                address.socket,
             );
             let receive_and_drain = |transport: &mut RtcDriver, expected: NetworkProtocol| {
                 assert!(matches!(
@@ -1142,7 +1139,7 @@ mod tests {
                             if let Event::AuthenticatedPath(path) = *event {
                                 assert_eq!(
                                     transport.authenticated_source(path),
-                                    Some(crate::id::ShardId::new(0))
+                                    Some(crate::SocketId::new(0))
                                 );
                             }
                         }

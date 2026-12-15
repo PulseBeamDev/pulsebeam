@@ -27,13 +27,13 @@ use pulsebeam_runtime::task::JoinSet;
 use tower_http::compression::CompressionLayer;
 use tower_http::decompression::RequestDecompressionLayer;
 
+use crate::SocketId;
 use crate::cluster::ProvisionedPeer;
 use crate::control::api;
 use crate::control::controller::ControllerActor;
 #[cfg(feature = "sim")]
 pub use crate::control::controller::ownership::sim::SimOwnershipPeer;
 use crate::control::steering::Steering;
-use crate::id::ShardId;
 use crate::shard::ShardContext;
 use crate::shard::metrics::ShardMetrics;
 use crate::shard::worker::ShardWorker;
@@ -836,7 +836,7 @@ impl NodeBuilder {
             .zip(crate::shard::worker::Redirects::for_sockets(shard_count))
             .enumerate()
         {
-            let shard_id = ShardId::new(shard_idx);
+            let shard_id = SocketId::try_from(shard_idx)?;
             let (shard_command_tx, shard_command_rx) = mailbox::bounded(
                 const {
                     core::num::NonZeroUsize::new(crate::shard::worker::SHARD_COMMAND_CAPACITY)

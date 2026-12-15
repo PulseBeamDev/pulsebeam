@@ -70,9 +70,7 @@ fn register_viewer_at(
 ) {
     let viewer_room = RoomId::new("viewer-room").unwrap();
     let participant = ParticipantId::new("alice").unwrap();
-    let transport = actor
-        .core
-        .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+    let transport = actor.core.reserve_transport(SocketId::new(0));
     actor
         .core
         .registry
@@ -137,9 +135,7 @@ fn publish_catalog_audio_at(
 ) -> crate::track::Track {
     let ProjectRoomKey { project, room } = room_key;
     let publisher = ParticipantId::new(name).unwrap();
-    let transport = actor
-        .core
-        .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+    let transport = actor.core.reserve_transport(SocketId::new(0));
     actor
         .core
         .registry
@@ -1148,9 +1144,7 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
     for index in 1..=80u8 {
         let external = crate::entity::ParticipantId::new(&format!("presence-{index}")).unwrap();
         let participant = external;
-        let transport = actor
-            .core
-            .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+        let transport = actor.core.reserve_transport(SocketId::new(0));
         actor
             .core
             .registry

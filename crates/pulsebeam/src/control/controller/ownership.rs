@@ -22,8 +22,8 @@ pub(crate) mod wire;
 #[cfg(test)]
 use super::SignalingProtocol;
 use crate::{
+    SocketBinding,
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectId, RoomId},
-    route::NodeTransportAddress,
 };
 pub(crate) use admission_credit::MAX_RESULT_BYTES;
 use result::CachedResult;
@@ -337,7 +337,7 @@ struct RecordData {
 pub(crate) struct Incarnation {
     pub participant: ParticipantId,
     pub connection: ConnectionId,
-    pub transport: NodeTransportAddress,
+    pub transport: SocketBinding,
 }
 
 type AttemptId = (Proof, NonZeroU64);
@@ -1361,10 +1361,7 @@ mod tests {
         Incarnation {
             participant: principal.participant,
             connection,
-            transport: NodeTransportAddress::new(
-                crate::route::TransportRoute::new(crate::id::ShardId::new(0), slot),
-                1,
-            ),
+            transport: SocketBinding::new(crate::SocketId::new(0), u64::from(slot)),
         }
     }
 
@@ -1638,13 +1635,9 @@ mod tests {
         check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
         check(&authority);
         assert_eq!(start(&mut authority, &alice, proof, 2, now), next);
-        // Change only the transport epoch. Neither the ticket nor the route
-        // alone can distinguish a late cutoff from this retried binding.
+        // Retrying on the same socket must not reuse the previous binding.
         let replacement = Incarnation {
-            transport: NodeTransportAddress::new(
-                crate::route::TransportRoute::new(crate::id::ShardId::new(0), 2),
-                2,
-            ),
+            transport: SocketBinding::new(rejected.transport.socket, rejected.transport.serial + 1),
             ..rejected
         };
         authority.bind(&next, &authorization, replacement).unwrap();

@@ -10,7 +10,7 @@ use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::CancellationToken;
 use pulsebeam_runtime::sync::oneshot;
 
-use crate::id::ShardId;
+use crate::SocketId;
 use crate::shard::recorder::{
     Description, HistSnapshot, MetricSeries, Schema, ShardStatsReport, bucket_le_label,
     hist_buckets,
@@ -126,7 +126,9 @@ impl StatsAggregator {
             let Some(schema) = &entry.schema else {
                 continue;
             };
-            let shard = ShardId::new(shard_idx);
+            let Ok(shard) = SocketId::try_from(shard_idx) else {
+                continue;
+            };
 
             for (key, value) in schema.counters.iter().zip(entry.counters.iter()) {
                 merge(
@@ -228,7 +230,7 @@ fn merge(
     groups: &mut BTreeMap<String, Group>,
     schema: &Schema,
     key: &MetricSeries,
-    shard: ShardId,
+    shard: SocketId,
     kind: Kind,
     value: Agg,
 ) {
@@ -380,7 +382,7 @@ mod tests {
         counters: &[u64],
     ) -> ShardStatsReport {
         ShardStatsReport {
-            shard: ShardId::new(shard),
+            shard: SocketId::try_from(shard).unwrap(),
             schema_epoch: epoch,
             schema,
             counters: counters.to_vec(),
@@ -511,7 +513,7 @@ mod tests {
         let mut agg = StatsAggregator::new(2);
         for (shard, hist) in [(0, a), (1, b)] {
             agg.absorb(ShardStatsReport {
-                shard: ShardId::new(shard),
+                shard: SocketId::try_from(shard).unwrap(),
                 schema_epoch: 1,
                 schema: Some(schema(&[], &["delay_us"])),
                 counters: Vec::new(),
@@ -593,7 +595,7 @@ mod tests {
                 counter!("drops", "reason" => "late").increment(1);
                 histogram!("delay_us").record(3.0);
             });
-            agg.absorb(recorder.snapshot(ShardId::new(shard)));
+            agg.absorb(recorder.snapshot(SocketId::try_from(shard).unwrap()));
         }
 
         let out = agg.render();

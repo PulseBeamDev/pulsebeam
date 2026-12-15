@@ -44,46 +44,45 @@ fn admission_counts_live_transports_including_uncommitted_reservations() {
     for index in 0..7 {
         let shard = admit(&core);
         assert_eq!(shard.index(), index % 3);
-        addresses.push(core.reserve_transport(shard, now));
+        addresses.push(core.reserve_transport(shard));
     }
     let released = addresses[2];
-    core.release_transport(released, now);
+    core.release_transport(released);
     assert!(!core.reserved(released));
-    assert_eq!(admit(&core), released.shard());
-    let reused = core.reserve_transport(released.shard(), now + crate::route::ROUTE_QUARANTINE);
-    assert_eq!(released.route, reused.route);
-    assert_ne!(released.epoch, reused.epoch);
-    core.release_transport(released, now);
+    assert_eq!(admit(&core), released.socket);
+    let reused = core.reserve_transport(released.socket);
+    assert_ne!(released, reused);
+    core.release_transport(released);
     assert!(core.reserved(reused));
-    assert_eq!(admit(&core), ShardId::new(1));
-    assert_eq!(initial_worker(ShardId::new(5), 2), Some(1));
-    assert_eq!(initial_worker(ShardId::new(5), 0), None);
+    assert_eq!(admit(&core), SocketId::new(1));
+    assert_eq!(initial_worker(SocketId::new(5), 2), Some(1));
+    assert_eq!(initial_worker(SocketId::new(5), 0), None);
 }
 
 #[test]
 fn fallback_reads_actual_residency_without_keeping_a_second_map() {
     let mut core = ControllerCore::with_shards(4);
-    core.reserve_transport(ShardId::new(0), Instant::now());
+    core.reserve_transport(SocketId::new(0));
     let now = Instant::now();
     let snapshot = cohort(now, 0, &[&[(0, 0), (1, 0)], &[(2, 0), (3, 0)]]);
     assert_eq!(
         Placement::default().admit(&core, Some(&snapshot), snapshot.at),
-        Some(ShardId::new(2))
+        Some(SocketId::new(2))
     );
     let moved = cohort(now, 1, &[&[(0, 0), (2, 0)], &[(1, 0), (3, 0)]]);
     assert_eq!(
         Placement::default().admit(&core, Some(&moved), moved.at),
-        Some(ShardId::new(1))
+        Some(SocketId::new(1))
     );
 }
 
 #[test]
 fn measured_admission_prefers_a_quieter_worker_even_with_more_participants() {
     let mut core = ControllerCore::with_shards(4);
-    core.reserve_transport(ShardId::new(0), Instant::now());
+    core.reserve_transport(SocketId::new(0));
     for shard in [2, 3] {
         for _ in 0..10 {
-            core.reserve_transport(ShardId::new(shard), Instant::now());
+            core.reserve_transport(SocketId::try_from(shard).unwrap());
         }
     }
     let base = Instant::now();
@@ -96,16 +95,16 @@ fn measured_admission_prefers_a_quieter_worker_even_with_more_participants() {
     let snapshot = cohort(base, 10_000, layout);
     assert_eq!(
         Placement::default().admit(&core, Some(&snapshot), snapshot.at),
-        Some(ShardId::new(1))
+        Some(SocketId::new(1))
     );
     assert_eq!(
         policy.admit(&core, Some(&snapshot), snapshot.at),
-        Some(ShardId::new(2))
+        Some(SocketId::new(2))
     );
     let stale_at = snapshot.at + MAX_OBSERVATION_AGE + Duration::from_millis(1);
     assert_eq!(
         policy.admit(&core, Some(&snapshot), stale_at),
-        Some(ShardId::new(1))
+        Some(SocketId::new(1))
     );
 }
 

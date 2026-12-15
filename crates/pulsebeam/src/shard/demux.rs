@@ -1,15 +1,14 @@
 use pulsebeam_runtime::net;
 use slotmap::{DefaultKey as AliasKey, SlotMap};
 
-use crate::id::ShardId;
+use crate::SocketBinding;
 use crate::participant::transport::Ingress;
-use crate::route::{NodeTransportAddress, TransportRoute};
 
 use ahash::{HashMap, HashMapExt};
 use std::net::SocketAddr;
 
-const MAX_ADDRS_PER_ROUTE: usize = 16;
-const MAX_ADDR_ENTRIES: usize = MAX_ADDRS_PER_ROUTE * 4096;
+const MAX_ADDRS_PER_BINDING: usize = 16;
+const MAX_ADDR_ENTRIES: usize = MAX_ADDRS_PER_BINDING * 4096;
 
 pub(super) fn is_rtc_datagram(packet: &[u8]) -> bool {
     use pulsebeam_transport::{PacketKind, classify};
@@ -45,7 +44,7 @@ type Aliases = SlotMap<AliasKey, Alias>;
 
 struct Alias {
     flow: UdpFlow,
-    address: NodeTransportAddress,
+    address: SocketBinding,
     authenticated: bool,
     global: Links,
     local: Links,
@@ -134,17 +133,12 @@ struct DemuxWork {
     cache_entries_examined: usize,
 }
 
-struct Installation {
-    address: NodeTransportAddress,
-    input: Ingress,
-}
-
 pub struct Demuxer {
-    transports: Vec<Option<Installation>>,
+    transports: HashMap<SocketBinding, Ingress>,
     flows: HashMap<UdpFlow, AliasKey>,
     aliases: Aliases,
     global: Recency,
-    routes: HashMap<TransportRoute, Recency>,
+    bindings: HashMap<SocketBinding, Recency>,
     scope: pulsebeam_steer::NodeScope,
     #[cfg(test)]
     work: DemuxWork,
@@ -152,68 +146,47 @@ pub struct Demuxer {
 
 impl Demuxer {
     pub fn new() -> Self {
-        Self::for_node(
-            0,
-            0,
-            u16::try_from(pulsebeam_steer::steer::MAX_SHARDS).unwrap_or(u16::MAX),
-        )
+        Self::for_node(0, 0, u16::MAX)
     }
 
     pub fn for_node(cluster_id: u16, node_id: u16, shard_count: u16) -> Self {
         debug_assert!(shard_count > 0);
 
         Self {
-            transports: Vec::new(),
+            transports: HashMap::new(),
             flows: HashMap::new(),
             aliases: SlotMap::new(),
-            routes: HashMap::new(),
+            bindings: HashMap::new(),
             global: Recency::default(),
             scope: pulsebeam_steer::NodeScope {
                 cluster_id,
                 node_id,
-                shard_count,
+                socket_count: shard_count,
             },
             #[cfg(test)]
             work: DemuxWork::default(),
         }
     }
 
-    pub(super) fn delivery(&self, address: NodeTransportAddress) -> Option<&Ingress> {
-        let installed = self.transports.get(address.route.index())?.as_ref()?;
-        (installed.address == address).then_some(&installed.input)
+    pub(super) fn delivery(&self, address: SocketBinding) -> Option<&Ingress> {
+        self.transports.get(&address)
     }
 
-    pub(super) fn install_transport(&mut self, address: NodeTransportAddress, input: Ingress) {
-        let index = address.route.index();
-        if index >= self.transports.len() {
-            self.transports
-                .resize_with(index.saturating_add(1), || None);
-        }
-        let Some(slot) = self.transports.get_mut(index) else {
-            debug_assert!(false, "transport slot must exist after resize");
-            return;
-        };
-        *slot = Some(Installation { address, input });
+    pub(super) fn install_transport(&mut self, address: SocketBinding, input: Ingress) {
+        let previous = self.transports.insert(address, input);
+        debug_assert!(previous.is_none());
     }
 
-    pub(super) fn retire_transport(&mut self, address: NodeTransportAddress) {
+    pub(super) fn retire_transport(&mut self, address: SocketBinding) {
         self.unregister(address);
-        let Some(slot) = self.transports.get_mut(address.route.index()) else {
-            return;
-        };
-        if slot
-            .as_ref()
-            .is_some_and(|installed| installed.address == address)
-        {
-            *slot = None;
-        }
+        self.transports.remove(&address);
     }
 
     fn touch(&mut self, key: AliasKey, authenticate: bool) {
         let Some(entry) = self.aliases.get(key) else {
             return;
         };
-        let Some(route) = self.routes.get_mut(&entry.address.route) else {
+        let Some(route) = self.bindings.get_mut(&entry.address) else {
             return;
         };
         let old = entry.authenticated;
@@ -242,42 +215,31 @@ impl Demuxer {
         let Some(entry) = self.aliases.get(key) else {
             return;
         };
-        let route = entry.address.route;
+        let route = entry.address;
         let authenticated = entry.authenticated;
         self.flows.remove(&entry.flow);
         self.global
             .list(authenticated)
             .unlink(&mut self.aliases, key, |a| &mut a.global);
-        if let Some(lists) = self.routes.get_mut(&route) {
+        if let Some(lists) = self.bindings.get_mut(&route) {
             lists
                 .list(authenticated)
                 .unlink(&mut self.aliases, key, |a| &mut a.local);
             lists.len = lists.len.saturating_sub(1);
             if lists.len == 0 {
-                self.routes.remove(&route);
+                self.bindings.remove(&route);
             }
         }
         self.aliases.remove(key);
     }
 
-    fn unregister(&mut self, address: NodeTransportAddress) {
-        let Some(lists) = self.routes.get(&address.route) else {
-            return;
-        };
-        for mut cursor in [lists.provisional.head, lists.authenticated.head] {
-            while let Some(key) = cursor {
-                let Some(alias) = self.aliases.get(key) else {
-                    break;
-                };
-                cursor = alias.local.next;
-                if alias.address == address {
-                    self.remove(key);
-                }
-            }
+    fn unregister(&mut self, address: SocketBinding) {
+        while let Some(key) = self.bindings.get(&address).and_then(Recency::victim) {
+            self.remove(key);
         }
     }
 
-    pub fn demux(&mut self, batch: &net::RecvPacketBatch) -> Option<NodeTransportAddress> {
+    pub fn demux(&mut self, batch: &net::RecvPacketBatch) -> Option<SocketBinding> {
         let flow = UdpFlow::from(batch);
         #[cfg(test)]
         {
@@ -296,11 +258,7 @@ impl Demuxer {
         #[cfg(feature = "sim")]
         crate::sim_metrics::record_routing_work("stun_parses", 1);
         match pulsebeam_steer::classify_bootstrap(batch.data(), self.scope) {
-            pulsebeam_steer::Bootstrap::Route { shard, slot, epoch } => {
-                let address = NodeTransportAddress::new(
-                    TransportRoute::new(ShardId::new(usize::from(shard)), slot),
-                    epoch,
-                );
+            pulsebeam_steer::Bootstrap::Candidate(address) => {
                 self.learn(flow, address);
                 Some(address)
             }
@@ -315,14 +273,14 @@ impl Demuxer {
         self.work.stun_parses
     }
 
-    pub(super) fn cached(&mut self, flow: UdpFlow) -> Option<NodeTransportAddress> {
+    pub(super) fn cached(&mut self, flow: UdpFlow) -> Option<SocketBinding> {
         let key = *self.flows.get(&flow)?;
         let address = self.aliases.get(key)?.address;
         self.touch(key, false);
         Some(address)
     }
 
-    pub fn learn(&mut self, flow: UdpFlow, address: NodeTransportAddress) {
+    pub fn learn(&mut self, flow: UdpFlow, address: SocketBinding) {
         if let Some(&key) = self.flows.get(&flow) {
             if self
                 .aliases
@@ -335,9 +293,9 @@ impl Demuxer {
             self.remove(key);
         }
         let local = self
-            .routes
-            .get(&address.route)
-            .filter(|r| r.len >= MAX_ADDRS_PER_ROUTE);
+            .bindings
+            .get(&address)
+            .filter(|r| r.len >= MAX_ADDRS_PER_BINDING);
         let victim = if let Some(route) = local {
             route.victim()
         } else if self.flows.len() >= MAX_ADDR_ENTRIES {
@@ -360,7 +318,7 @@ impl Demuxer {
             }
             self.remove(key);
         }
-        let route = self.routes.entry(address.route).or_default();
+        let route = self.bindings.entry(address).or_default();
         let key = self.aliases.insert(Alias {
             flow,
             address,
@@ -378,7 +336,7 @@ impl Demuxer {
             .prepend(&mut self.aliases, key, |a| &mut a.local);
     }
 
-    pub fn authenticate(&mut self, flow: UdpFlow, address: NodeTransportAddress) {
+    pub fn authenticate(&mut self, flow: UdpFlow, address: SocketBinding) {
         if let Some(&key) = self.flows.get(&flow)
             && pulsebeam_steer::ownership::owns(self.aliases.get(key).map(|a| &a.address), &address)
         {
@@ -396,25 +354,18 @@ impl Default for Demuxer {
     }
 }
 
-pub(crate) fn extract_stun_server_ufrag(data: &[u8]) -> Option<String> {
-    pulsebeam_steer::stun::server_ufrag(data)
-        .and_then(|raw| std::str::from_utf8(raw).ok())
-        .map(str::to_owned)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{control::ufrag::IceUfrag, id::ShardId};
+    use crate::SocketId;
     use pulsebeam_runtime::net::{RecvPacketBatch, Transport};
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
     fn stale_retirement_cannot_detach_the_replacement_inbox() {
-        let shard = ShardId::new(0);
-        let route = crate::route::TransportRoute::new(shard, 7);
-        let old_address = NodeTransportAddress::new(route, 1);
-        let replacement_address = NodeTransportAddress::new(route, 2);
+        let shard = SocketId::new(0);
+        let old_address = SocketBinding::new(shard, 1);
+        let replacement_address = SocketBinding::new(shard, 2);
         let mut index = Demuxer::new();
 
         let (old, old_inbox) =
@@ -426,6 +377,7 @@ mod tests {
         let (next, mut inbox) =
             crate::participant::transport::ingress(std::task::Waker::noop().clone());
         let stale = index.delivery(old_address).unwrap().clone();
+        index.retire_transport(old_address);
         drop(old_inbox);
         index.install_transport(replacement_address, next);
         let mut packet = batch(src(5000), vec![1]);
@@ -489,19 +441,18 @@ mod tests {
         }
     }
 
-    fn address(slot: u32) -> (IceUfrag, NodeTransportAddress) {
-        let route = TransportRoute::new(ShardId::new(3), slot);
-        let epoch = 7;
+    fn address(serial: u32) -> (String, SocketBinding) {
+        let address = SocketBinding::new(SocketId::new(3), u64::from(serial));
         (
-            IceUfrag::new(0, 0, route, epoch),
-            NodeTransportAddress::new(route, epoch),
+            crate::control::ufrag::credentials(0, 0, address).ufrag,
+            address,
         )
     }
 
     #[test]
     fn shared_raw_fixture_preserves_bootstrap_scope_and_cached_fallback() {
-        let packet = stun_with_ufrag("1AY14D00E0R3J01A");
-        let expected = NodeTransportAddress::new(TransportRoute::new(ShardId::new(7), 12345), 42);
+        let packet = stun_with_ufrag("005BR4HM003G000000000C1S04106105");
+        let expected = SocketBinding::new(SocketId::new(7), 12345);
         for (cluster, node, shards, accepted) in [
             (0xABC, 0x1234, 8, true),
             (1, 0x1234, 8, false),
@@ -516,11 +467,11 @@ mod tests {
                 pulsebeam_steer::NodeScope {
                     cluster_id: cluster,
                     node_id: node,
-                    shard_count: shards,
+                    socket_count: shards,
                 },
             );
             assert_eq!(
-                matches!(shared, pulsebeam_steer::Bootstrap::Route { .. }),
+                matches!(shared, pulsebeam_steer::Bootstrap::Candidate(_)),
                 accepted
             );
             // A rejected bootstrap is still allowed to use previously learned affinity.
@@ -538,7 +489,7 @@ mod tests {
         let (ufrag, expected) = address(1);
         let client = src(1234);
         assert_eq!(
-            demux.demux(&batch(client, stun_with_ufrag(&ufrag.encode()))),
+            demux.demux(&batch(client, stun_with_ufrag(&ufrag))),
             Some(expected)
         );
         let other = UdpFlow {
@@ -548,7 +499,7 @@ mod tests {
         assert_eq!(demux.demux(&batch(other, vec![0x80, 0x60, 0, 1])), None);
         let (second, owner) = address(2);
         assert_eq!(
-            demux.demux(&batch(other, stun_with_ufrag(&second.encode()))),
+            demux.demux(&batch(other, stun_with_ufrag(&second))),
             Some(owner)
         );
         let parses = demux.work.stun_parses;
@@ -564,10 +515,10 @@ mod tests {
     fn rebind_only_authenticates_the_current_incarnation() {
         let mut demux = Demuxer::new();
         let (_, first) = address(1);
-        let next_epoch = NodeTransportAddress::new(first.route, first.epoch + 1);
-        let (_, next_route) = address(2);
+        let (_, second) = address(2);
+        let other_socket = SocketBinding::new(SocketId::new(4), second.serial);
         let client = src(1234);
-        for (previous, current) in [(first, next_epoch), (next_epoch, next_route)] {
+        for (previous, current) in [(first, second), (second, other_socket)] {
             demux.learn(client, previous);
             demux.authenticate(client, previous);
             assert!(demux.aliases[demux.flows[&client]].authenticated);
@@ -595,14 +546,14 @@ mod tests {
             ..src(0)
         };
         for index in 0..MAX_ADDR_ENTRIES {
-            let (_, owner) = address(u32::try_from(index / MAX_ADDRS_PER_ROUTE).unwrap());
+            let (_, owner) = address(u32::try_from(index / MAX_ADDRS_PER_BINDING).unwrap());
             demux.learn(client(index), owner);
         }
         let (_, first) = address(0);
         demux.authenticate(client(0), first);
         assert_eq!(demux.flows.len(), MAX_ADDR_ENTRIES);
         let before = demux.work.cache_entries_examined;
-        let (_, next) = address(u32::try_from(MAX_ADDR_ENTRIES / MAX_ADDRS_PER_ROUTE).unwrap());
+        let (_, next) = address(u32::try_from(MAX_ADDR_ENTRIES / MAX_ADDRS_PER_BINDING).unwrap());
         demux.learn(client(MAX_ADDR_ENTRIES), next);
         assert_eq!(demux.flows.len(), MAX_ADDR_ENTRIES);
         assert_eq!(demux.cached(client(MAX_ADDR_ENTRIES)), Some(next));
@@ -617,7 +568,7 @@ mod tests {
         let (_, owner) = address(1);
         let (_, other) = address(2);
         let first = 1000;
-        let next = first + u16::try_from(MAX_ADDRS_PER_ROUTE).unwrap();
+        let next = first + u16::try_from(MAX_ADDRS_PER_BINDING).unwrap();
         for port in first..next {
             demux.learn(src(port), owner);
         }
@@ -627,10 +578,10 @@ mod tests {
         assert_eq!(demux.cached(src(first)), Some(owner));
         assert_eq!(demux.cached(src(first + 1)), None);
         assert_eq!(demux.cached(src(next)), Some(owner));
-        assert_eq!(demux.flows.len(), MAX_ADDRS_PER_ROUTE + 1);
+        assert_eq!(demux.flows.len(), MAX_ADDRS_PER_BINDING + 1);
         demux.unregister(owner);
         assert_eq!(demux.flows.len(), 1);
-        assert_eq!(demux.routes.len(), 1);
+        assert_eq!(demux.bindings.len(), 1);
         assert_eq!(demux.cached(src(next + 1)), Some(other));
     }
 }

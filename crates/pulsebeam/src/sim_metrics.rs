@@ -57,7 +57,7 @@ struct Samples {
     wan_opus_wire_peak: usize,
     wan_live_data: HashMap<(IpAddr, IpAddr), (u64, u64, u32)>,
     wan_loss: Option<WanLoss>,
-    wan_data_sends: HashMap<String, [Option<pulsebeam_link::BindingCutoff>; 2]>,
+    wan_sends: HashMap<String, Vec<(bool, pulsebeam_link::BindingCutoff)>>,
     /// Direction of each origin's last forwarded-layer change: `true` for an upgrade.
     last_quality_direction: HashMap<ParticipantId, bool>,
     /// Every downstream estimate as `(elapsed, estimate_bps, desired_bps)`, keyed by the
@@ -196,29 +196,32 @@ struct WanLoss {
     report: WanLossReport,
 }
 
-#[derive(Clone, Copy)]
-pub enum WanDataWriter {
-    Publisher,
-    Relay,
-}
-
-pub(crate) fn record_wan_data_send(
+pub(crate) fn record_wan_send(
     publication: String,
-    writer: WanDataWriter,
+    publisher: bool,
     cutoff: pulsebeam_link::BindingCutoff,
 ) {
     SAMPLES.with_borrow_mut(|samples| {
-        samples.wan_data_sends.entry(publication).or_default()[writer as usize] = Some(cutoff);
+        let outputs = samples.wan_sends.entry(publication).or_default();
+        outputs.retain(|(_, previous)| previous.is_live());
+        outputs.push((publisher, cutoff));
     });
 }
 
-pub fn wan_data_send_ready(publication: &str, writer: WanDataWriter) -> bool {
+pub fn wan_sends_ready(publication: &str, relays: usize) -> bool {
     SAMPLES.with_borrow(|samples| {
-        samples
-            .wan_data_sends
-            .get(publication)
-            .and_then(|writers| writers[writer as usize].as_ref())
-            .is_some_and(pulsebeam_link::BindingCutoff::is_live)
+        let mut origin = false;
+        let mut transit = 0;
+        for (publisher, cutoff) in samples.wan_sends.get(publication).into_iter().flatten() {
+            if cutoff.is_live() {
+                if *publisher {
+                    origin = true;
+                } else {
+                    transit += 1;
+                }
+            }
+        }
+        origin && transit >= relays
     })
 }
 

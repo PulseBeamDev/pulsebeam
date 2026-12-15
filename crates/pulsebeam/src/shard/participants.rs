@@ -7,10 +7,9 @@ use super::{events::PipelineSinkRef, worker::ShardEvent};
 use crate::fabric::subscriber::Subscriber;
 
 use crate::{
+    SocketBinding, SocketId,
     entity::ConnectionId,
-    id::ShardId,
     participant::{Connection, ConnectionConfig},
-    route::NodeTransportAddress,
 };
 
 pub(crate) enum EndpointChange {
@@ -157,7 +156,7 @@ impl Closing {
 }
 
 struct ParticipantMeta {
-    ingress: NodeTransportAddress,
+    ingress: SocketBinding,
     owner: Owner,
 }
 
@@ -168,7 +167,7 @@ enum Owner {
 }
 
 pub(crate) struct ParticipantRegistry {
-    shard_id: ShardId,
+    shard_id: SocketId,
     participants: HashMap<ConnectionId, ParticipantMeta>,
     pub(super) host: Option<Host>,
     pub(super) clock: Option<crate::clock::reference::ClockFeed>,
@@ -180,7 +179,7 @@ impl ParticipantRegistry {
         self.participants.len()
     }
 
-    pub fn new(shard_id: ShardId) -> Self {
+    pub fn new(shard_id: SocketId) -> Self {
         Self {
             shard_id,
             participants: HashMap::new(),
@@ -193,10 +192,10 @@ impl ParticipantRegistry {
     pub fn insert(
         &mut self,
         cfg: ConnectionConfig,
-        ingress: NodeTransportAddress,
+        ingress: SocketBinding,
         inbox: super::endpoint::Inbox,
     ) -> Option<crate::participant::transport::Ingress> {
-        debug_assert_eq!(ingress.shard(), self.shard_id);
+        debug_assert_eq!(ingress.socket, self.shard_id);
         let connection_id = cfg.connection_id;
         if self.contains(connection_id) {
             return None;
@@ -250,7 +249,7 @@ impl ParticipantRegistry {
     pub(super) fn remove(
         &mut self,
         connection: ConnectionId,
-        address: NodeTransportAddress,
+        address: SocketBinding,
     ) -> Option<Closing> {
         let entry = match self.participants.entry(connection) {
             std::collections::hash_map::Entry::Occupied(entry)
@@ -296,15 +295,14 @@ mod tests {
     fn retirement_requires_the_exact_connection_and_transport() {
         use crate::control::{NegotiatedResources, controller::SignalingProtocol};
         use crate::entity::{ConnectionScope, ProjectRoomKey, RoomId};
-        use crate::route::TransportRoute;
 
-        let shard = ShardId::new(0);
+        let shard = SocketId::new(0);
         let room = ProjectRoomKey::fixture(RoomId::new("stage").unwrap());
         let participant = crate::entity::fixture_participant_id();
         let mut registry = ParticipantRegistry::new(shard);
         let mut install = |scope, index| {
             let connection_id = ConnectionId::new();
-            let transport = NodeTransportAddress::new(TransportRoute::new(shard, index), 1);
+            let transport = SocketBinding::new(shard, index);
             registry
                 .insert(
                     ConnectionConfig {

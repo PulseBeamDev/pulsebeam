@@ -26,14 +26,13 @@ use crate::control::steering::Steering;
 #[cfg(test)]
 use crate::track::{SelectionPolicy, TrackSelector};
 use crate::{
+    SocketId,
     control::{
         core::ControllerCore,
         lifecycle::{TrackLifecycle, TrackLifecycleOperation, TrackLifecycleOutcome},
         negotiator::{Negotiator, NegotiatorError},
-        ufrag::IceUfrag,
     },
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, RoomId},
-    id::ShardId,
     log::{self, ConnectionEnd},
     shard::{
         ShardContext,
@@ -488,7 +487,7 @@ struct PendingMaterialization {
     claim: ownership::ClaimRank,
     authorization: Option<AuthorizationLease>,
     profile: SignalingProtocol,
-    transport: crate::route::NodeTransportAddress,
+    transport: crate::SocketBinding,
     scope: crate::entity::ConnectionScope,
     answer: StagedAnswer,
     whep_bindings: super::sdp::MediaTracks<(ProjectRoomKey, crate::entity::PublicationKey)>,
@@ -1552,7 +1551,7 @@ impl ControllerActor {
         if pending.endpoint().is_some() {
             tracing::trace!(target: log::ADMISSION_REFINEMENT,
                 event = "reserved", project = %pending.scope.project,
-                candidate = %pending.connection_id(), shard = pending.transport.shard().index(),
+                candidate = %pending.connection_id(), shard = pending.transport.socket.index(),
                 transport = %pending.transport, sequence = ticket.sequence().get(),
                 predecessor = live.as_ref().map(|prior| tracing::field::display(prior.connection)));
         }
@@ -1833,8 +1832,7 @@ impl ControllerActor {
                 pulsebeam_runtime::time::Instant::now(),
             );
         }
-        self.core
-            .release_transport(pending.transport, pulsebeam_runtime::time::Instant::now());
+        self.core.release_transport(pending.transport);
         for cutoff in cutoffs {
             let _ = cutoff.send(());
         }
@@ -1846,10 +1844,10 @@ impl ControllerActor {
         };
         tracing::trace!(target: log::ADMISSION_REFINEMENT,
             event = "submitted", candidate = %pending.connection_id(),
-            shard = pending.transport.shard().index(), transport = %pending.transport,
+            shard = pending.transport.socket.index(), transport = %pending.transport,
             sequence = pending.owned.as_ref().map(|owned| owned.ticket.sequence().get()));
         self.command_backlog
-            .push_back((pending.transport.shard(), command));
+            .push_back((pending.transport.socket, command));
     }
 
     fn start_materialization(&mut self, action: RequiredAction) {
@@ -1857,7 +1855,7 @@ impl ControllerActor {
         if pending.owned.is_none() && pending.endpoint().is_some() {
             tracing::trace!(target: log::ADMISSION_REFINEMENT,
                 event = "reserved", project = %pending.scope.project,
-                candidate = %pending.connection_id(), shard = pending.transport.shard().index(),
+                candidate = %pending.connection_id(), shard = pending.transport.socket.index(),
                 transport = %pending.transport);
         }
         let submitted = match self.submit_materialization(&pending) {
@@ -2011,7 +2009,7 @@ impl ControllerActor {
             pulsebeam_runtime::fatal!("installation must resolve before commitment");
         };
         let transport = pending.transport;
-        let shard = transport.shard();
+        let shard = transport.socket;
         let scope = pending.scope;
         let owned = pending.owned.take();
         let wall_now = SystemTime::now();
@@ -2096,8 +2094,7 @@ impl ControllerActor {
             {
                 self.retire_transport(incarnation, cutoffs);
             } else {
-                self.core
-                    .release_transport(transport, pulsebeam_runtime::time::Instant::now());
+                self.core.release_transport(transport);
             }
         }
         Self::reply_materialization(reply, result);
@@ -2109,7 +2106,7 @@ impl ControllerActor {
             transport,
             ..
         } = incarnation;
-        let shard = transport.shard();
+        let shard = transport.socket;
         self.command_backlog.push_back((
             shard,
             ShardCommand::Retire {
@@ -2121,8 +2118,7 @@ impl ControllerActor {
             self.command_backlog
                 .push_back((shard, ShardCommand::FenceEndpoint { connection, ack }));
         }
-        self.core
-            .release_transport(transport, pulsebeam_runtime::time::Instant::now());
+        self.core.release_transport(transport);
         self.ownership.queue_retirement(incarnation);
     }
 
@@ -2331,7 +2327,7 @@ impl ControllerActor {
                     return;
                 };
                 let address = endpoint.transport;
-                let owner_shard = address.shard();
+                let owner_shard = address.socket;
                 let Some(owner) = u16::try_from(owner_shard.index()).ok() else {
                     debug_assert!(false, "shard index must fit in u16");
                     return;
@@ -2608,7 +2604,7 @@ impl ControllerActor {
                 .ok_or(ControllerError::GrantGone)?;
             (meta.transport, None)
         };
-        let shard = transport.shard();
+        let shard = transport.socket;
         if self.router.is_closed(shard) {
             return Err(ControllerError::ServiceUnavailable);
         }
@@ -3035,7 +3031,7 @@ impl ControllerActor {
         Ok(())
     }
 
-    fn select_socket(&self) -> Result<ShardId, ControllerError> {
+    fn select_socket(&self) -> Result<SocketId, ControllerError> {
         let choose = |snapshot: Option<&pulsebeam_runtime::rt::ExecutionSnapshot>| {
             self.placement.admit(
                 &self.core,
@@ -3266,15 +3262,13 @@ impl ControllerActor {
         let at = self
             .clock
             .observe_execution(pulsebeam_runtime::net::ReceiveTime::now());
-        let now = at.monotonic;
-        let address = self.core.reserve_transport(shard, now);
-        let creds = IceUfrag::new(self.cluster_id, self.node_id, address.route, address.epoch)
-            .into_ice_creds();
+        let address = self.core.reserve_transport(shard);
+        let creds = crate::control::ufrag::credentials(self.cluster_id, self.node_id, address);
         let (rtc, answer, mut resources) = match bootstrap(self, &state, &whep_bindings, creds, at)
         {
             Ok(value) => value,
             Err(error) => {
-                self.core.release_transport(address, now);
+                self.core.release_transport(address);
                 return Err(error);
             }
         };
@@ -3285,7 +3279,7 @@ impl ControllerActor {
                 AuthorizationLease::permissions,
             ),
         ) {
-            self.core.release_transport(address, now);
+            self.core.release_transport(address);
             return Err(ControllerError::AuthorizationRejected);
         }
         let connection_id = state.connection_id;
@@ -3302,7 +3296,7 @@ impl ControllerActor {
                 control,
             );
             let Ok(compiler) = rtc.connection.rtp_binding_compiler() else {
-                self.core.release_transport(address, now);
+                self.core.release_transport(address);
                 return Err(ControllerError::ServiceUnavailable);
             };
             native.attach_rtp_compiler(compiler);
@@ -3315,7 +3309,7 @@ impl ControllerActor {
                 _ => false,
             };
             if invalid_resource_bootstrap {
-                self.core.release_transport(address, now);
+                self.core.release_transport(address);
                 return Err(ControllerError::ServiceUnavailable);
             }
             if let Some(lease) = authorization.as_ref() {
@@ -3326,7 +3320,7 @@ impl ControllerActor {
                         .ok()
                 });
                 if initialized.is_none() {
-                    self.core.release_transport(address, now);
+                    self.core.release_transport(address);
                     return Err(ControllerError::AuthorizationRejected);
                 }
             }
@@ -3495,7 +3489,7 @@ impl ControllerActor {
         &mut self,
         participant_id: ParticipantId,
         room: ProjectRoomKey,
-        binding: (crate::route::NodeTransportAddress, EndpointControl),
+        binding: (crate::SocketBinding, EndpointControl),
         claim: ownership::ClaimRank,
         authorization: Option<AuthorizationLease>,
         profile: SignalingProtocol,
@@ -3923,7 +3917,7 @@ mod replacement_tests {
             &mut self,
             participant_id: ParticipantId,
             room_id: RoomId,
-            transport: crate::route::NodeTransportAddress,
+            transport: crate::SocketBinding,
             connection_id: ConnectionId,
             authorization: Option<AuthorizationLease>,
             profile: SignalingProtocol,
@@ -3969,8 +3963,8 @@ mod replacement_tests {
         let scope = ProjectRoomKey::fixture(room);
         let participant = ParticipantId::new("publisher").unwrap();
         let connection = connection_id(1);
-        let shard = ShardId::new(0);
-        let transport = actor.core.reserve_transport(shard, now);
+        let shard = SocketId::new(0);
+        let transport = actor.core.reserve_transport(shard);
         actor
             .commit_reserved_candidate(
                 participant,
@@ -4281,10 +4275,9 @@ mod replacement_tests {
                 (publisher, connection_id(1), 0, source_room),
                 (subscriber, connection_id(3), 1, room),
             ] {
-                let address = actor.core.reserve_transport(
-                    ShardId::new(shard),
-                    pulsebeam_runtime::time::Instant::now(),
-                );
+                let address = actor
+                    .core
+                    .reserve_transport(SocketId::try_from(shard).unwrap());
                 actor
                     .core
                     .registry
@@ -4514,10 +4507,8 @@ mod replacement_tests {
         let participant = crate::entity::fixture_participant_id();
         let connection = connection_id(1);
         let room = RoomId::new("native-overflow").unwrap();
-        let shard = ShardId::new(0);
-        let transport = actor
-            .core
-            .reserve_transport(shard, pulsebeam_runtime::time::Instant::now());
+        let shard = SocketId::new(0);
+        let transport = actor.core.reserve_transport(shard);
         actor
             .commit_reserved_candidate(
                 participant,
@@ -4570,12 +4561,10 @@ mod replacement_tests {
                 room,
                 participant,
             );
-            let shard = ShardId::new(0);
+            let shard = SocketId::new(0);
             let old = connection_id(1);
             let winner = connection_id(2);
-            let transport = actor
-                .core
-                .reserve_transport(shard, pulsebeam_runtime::time::Instant::now());
+            let transport = actor.core.reserve_transport(shard);
             actor
                 .commit_reserved_candidate(
                     participant,
@@ -4715,7 +4704,7 @@ mod replacement_tests {
                 assert!(endpoint.grant_update().is_none());
                 CloseReason::AuthorizationRevoked
             } else {
-                let replacement = actor.core.reserve_transport(shard, now);
+                let replacement = actor.core.reserve_transport(shard);
                 let previous = actor
                     .commit_reserved_candidate(
                         participant,
@@ -4819,17 +4808,14 @@ mod replacement_tests {
     #[test]
     fn command_egress_services_ready_destinations_without_reordering_a_blocked_one() {
         let (mut actor, mut receivers) = actor_with_receivers(2);
-        let blocked = ShardId::new(0);
-        let ready = ShardId::new(1);
+        let blocked = SocketId::new(0);
+        let ready = SocketId::new(1);
         let command = |epoch| ShardCommand::AuthenticateTransport {
             flow: crate::shard::demux::UdpFlow {
                 source: "127.0.0.1:5000".parse().unwrap(),
                 destination: "127.0.0.1:6000".parse().unwrap(),
             },
-            address: crate::route::NodeTransportAddress::new(
-                crate::route::TransportRoute::new(ready, 1),
-                epoch,
-            ),
+            address: crate::SocketBinding::new(ready, epoch),
         };
         for reference in 1..=4 {
             actor.router.try_send(blocked, command(reference)).unwrap();
@@ -4840,7 +4826,7 @@ mod replacement_tests {
         assert!(actor.flush_command_backlog());
         for expected in [7, 8] {
             assert!(
-                matches!(receivers[1].try_recv(), Ok(ShardCommand::AuthenticateTransport { address, .. }) if address.epoch == expected)
+                matches!(receivers[1].try_recv(), Ok(ShardCommand::AuthenticateTransport { address, .. }) if address.serial == expected)
             );
         }
         assert!(receivers[1].try_recv().is_err());
@@ -4851,13 +4837,13 @@ mod replacement_tests {
         );
         for expected in 1..=4 {
             assert!(
-                matches!(receivers[0].try_recv(), Ok(ShardCommand::AuthenticateTransport { address, .. }) if address.epoch == expected)
+                matches!(receivers[0].try_recv(), Ok(ShardCommand::AuthenticateTransport { address, .. }) if address.serial == expected)
             );
         }
         assert!(actor.flush_command_backlog());
         for expected in [5, 6] {
             assert!(
-                matches!(receivers[0].try_recv(), Ok(ShardCommand::AuthenticateTransport { address, .. }) if address.epoch == expected)
+                matches!(receivers[0].try_recv(), Ok(ShardCommand::AuthenticateTransport { address, .. }) if address.serial == expected)
             );
         }
         assert!(actor.command_backlog.is_empty());
@@ -4875,10 +4861,8 @@ mod replacement_tests {
         let mut acknowledgements = VecDeque::new();
         let mut replies = Vec::new();
         for (index, participant) in participants.into_iter().enumerate() {
-            let shard = ShardId::new(index);
-            let transport = actor
-                .core
-                .reserve_transport(shard, pulsebeam_runtime::time::Instant::now());
+            let shard = SocketId::try_from(index).unwrap();
+            let transport = actor.core.reserve_transport(shard);
             let (ack, receiver) = oneshot::channel();
             let (reply, response) = oneshot::channel();
             acknowledgements.push_back(ack);
@@ -4997,12 +4981,9 @@ mod replacement_tests {
         let destination = "198.51.100.1:3478".parse().unwrap();
         for (owner, ingress) in [(0, 0), (0, 1), (1, 0)] {
             let mut actor = actor_with_shards(2);
-            let owner_shard = ShardId::new(owner);
-            let source_shard = ShardId::new(ingress);
-            let address = crate::route::NodeTransportAddress::new(
-                crate::route::TransportRoute::new(owner_shard, 51),
-                7,
-            );
+            let owner_shard = SocketId::try_from(owner).unwrap();
+            let source_shard = SocketId::try_from(ingress).unwrap();
+            let address = crate::SocketBinding::new(owner_shard, 51);
             let participant = crate::entity::fixture_participant_id();
             let room = RoomId::new("steering").unwrap();
             actor
@@ -5093,7 +5074,7 @@ mod replacement_tests {
         let room_id = RoomId::new("delete").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
         let now = Instant::now();
-        let old_address = actor.core.reserve_transport(ShardId::new(1), now);
+        let old_address = actor.core.reserve_transport(SocketId::new(1));
         actor
             .commit_reserved_candidate(
                 participant_id,
@@ -5122,9 +5103,7 @@ mod replacement_tests {
                 deadline: None,
             },
         );
-        let transport = actor
-            .core
-            .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+        let transport = actor.core.reserve_transport(SocketId::new(0));
         let previous = actor
             .commit_reserved_candidate(
                 participant_id,
@@ -5256,7 +5235,7 @@ mod replacement_tests {
         )]);
         let mut shards = Vec::new();
         for index in 0..2 {
-            let shard = ShardId::new(index);
+            let shard = SocketId::try_from(index).unwrap();
             shards.push(crate::shard::core::ShardCore::new(
                 shard,
                 2,
@@ -5341,7 +5320,7 @@ mod replacement_tests {
             ownership::PrincipalKey::from_verified(&authorization)
         );
         let original = proofs[0];
-        let transport = actor.core.reserve_transport(ShardId::new(0), now);
+        let transport = actor.core.reserve_transport(SocketId::new(0));
         let binding = ownership::RequestBinding::for_request(
             SignalingProtocol::State,
             authorization.room_id.as_ref().unwrap(),
@@ -5425,11 +5404,11 @@ mod replacement_tests {
             reply: MaterializationReply::Create(reply),
         });
         let (owner, old_command) = actor.command_backlog.pop_front().unwrap();
-        assert_eq!(owner, ShardId::new(0));
+        assert_eq!(owner, SocketId::new(0));
 
         let other = crate::entity::fixture_participant_id();
         let other_room = RoomId::new("unblocked").unwrap();
-        let other_transport = actor.core.reserve_transport(ShardId::new(1), now);
+        let other_transport = actor.core.reserve_transport(SocketId::new(1));
         let (other_config, _other_handoff, _) = config(other, connection_id(10), other_room);
         let (ack, other_ready) = oneshot::channel();
         shards[1].on_command(ShardCommand::MaterializeParticipant {
@@ -5603,7 +5582,7 @@ mod replacement_tests {
             .ticket
             .clone();
         let unsent_transport = actor.materializations.back().unwrap().pending.transport;
-        assert_eq!(unsent_transport.shard(), ShardId::new(0));
+        assert_eq!(unsent_transport.socket, SocketId::new(0));
         assert!(
             actor.command_backlog.is_empty(),
             "old physical work blocks new shard commands"
@@ -5642,7 +5621,7 @@ mod replacement_tests {
         );
         let next = &actor.materializations.back().unwrap().pending;
         let next_transport = next.transport;
-        assert_eq!(next_transport.shard(), ShardId::new(1));
+        assert_eq!(next_transport.socket, SocketId::new(1));
         assert!(!actor.core.reserved(unsent_transport));
         assert!(actor.core.reserved(next_transport));
         let expected_image = next.owned.as_ref().unwrap().image.clone();
@@ -5818,7 +5797,7 @@ mod replacement_tests {
             .finish_retirement(&old_ticket, incarnation, true, now);
         actor.advance_materializations();
         let (destination, next_command) = actor.command_backlog.pop_front().unwrap();
-        assert_eq!(destination, next_transport.shard());
+        assert_eq!(destination, next_transport.socket);
         assert_eq!(shards[0].participant_count(), 0);
         assert!(matches!(
             next_response.try_recv(),
@@ -6286,7 +6265,7 @@ mod replacement_tests {
                 .unwrap()
                 .1
                 .transport
-                .shard()
+                .socket
                 .index();
             let mut deleting =
                 Box::pin(app.oneshot(mutation("DELETE", &claim_token, http_connection, None)));
@@ -6374,7 +6353,7 @@ mod replacement_tests {
             };
             let address = actor
                 .core
-                .reserve_transport(ShardId::new(shard), pulsebeam_runtime::time::Instant::now());
+                .reserve_transport(SocketId::try_from(shard).unwrap());
             actor
                 .core
                 .registry
@@ -6589,9 +6568,7 @@ mod replacement_tests {
                 reference: 5,
             },
         ));
-        let address = actor
-            .core
-            .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+        let address = actor.core.reserve_transport(SocketId::new(0));
         actor
             .core
             .registry
@@ -6663,7 +6640,7 @@ mod replacement_tests {
         let room_id = RoomId::new("expired-prepare").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
         let runtime_now = pulsebeam_runtime::time::Instant::now();
-        let transport = actor.core.reserve_transport(ShardId::new(0), runtime_now);
+        let transport = actor.core.reserve_transport(SocketId::new(0));
         let lease = authorization_lease(
             10,
             UNIX_EPOCH,
@@ -6700,7 +6677,7 @@ mod replacement_tests {
         let room_id = RoomId::new("expiry").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
         let runtime_now = pulsebeam_runtime::time::Instant::now();
-        let transport = actor.core.reserve_transport(ShardId::new(0), runtime_now);
+        let transport = actor.core.reserve_transport(SocketId::new(0));
         let lease = authorization_lease(
             10,
             UNIX_EPOCH,
@@ -6784,8 +6761,8 @@ mod replacement_tests {
                 let runtime_now = pulsebeam_runtime::time::Instant::now();
                 let lease =
                     AuthorizationLease::from_verified(authorized, now, runtime_now).unwrap();
-                let shard = ShardId::new(0);
-                let transport = actor.core.reserve_transport(shard, runtime_now);
+                let shard = SocketId::new(0);
+                let transport = actor.core.reserve_transport(shard);
                 actor
                     .commit_reserved_candidate(
                         participant,
@@ -6885,9 +6862,7 @@ mod replacement_tests {
             room_id,
             participant_id,
         );
-        let transport = actor
-            .core
-            .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+        let transport = actor.core.reserve_transport(SocketId::new(0));
         actor
             .commit_reserved_candidate(
                 participant_id,
@@ -7125,8 +7100,8 @@ mod replacement_tests {
         let successor = actor
             .successor_rank(&first.proof, Some(endpoint), connection_id(2), wall)
             .unwrap();
-        let shard = ShardId::new(0);
-        let transport = actor.core.reserve_transport(shard, now);
+        let shard = SocketId::new(0);
+        let transport = actor.core.reserve_transport(shard);
         actor
             .commit_candidate(
                 participant,
@@ -7261,8 +7236,8 @@ mod replacement_tests {
                 room,
                 participant,
             );
-            let shard = ShardId::new(0);
-            let address = actor.core.reserve_transport(shard, now);
+            let shard = SocketId::new(0);
+            let address = actor.core.reserve_transport(shard);
             actor
                 .commit_reserved_candidate(
                     participant,
@@ -7286,8 +7261,8 @@ mod replacement_tests {
         admit(&mut right, connection_id(2));
         let subscriber = ParticipantId::new("receiver").unwrap();
         let subscriber_connection = connection_id(3);
-        let subscriber_shard = ShardId::new(1);
-        let address = left.core.reserve_transport(subscriber_shard, now);
+        let subscriber_shard = SocketId::new(1);
+        let address = left.core.reserve_transport(subscriber_shard);
         left.commit_reserved_candidate(
             subscriber,
             room,
@@ -7488,7 +7463,7 @@ mod replacement_tests {
             room_id,
             participant_id,
         );
-        let old_transport = actor.core.reserve_transport(ShardId::new(0), runtime_now);
+        let old_transport = actor.core.reserve_transport(SocketId::new(0));
         actor
             .commit_reserved_candidate(
                 participant_id,
@@ -7509,7 +7484,7 @@ mod replacement_tests {
             room_id,
             participant_id,
         );
-        let current_transport = actor.core.reserve_transport(ShardId::new(0), runtime_now);
+        let current_transport = actor.core.reserve_transport(SocketId::new(0));
         let previous = actor
             .commit_reserved_candidate(
                 participant_id,
@@ -7555,7 +7530,7 @@ mod replacement_tests {
         let runtime_now = pulsebeam_runtime::time::Instant::now();
 
         for sequence in 1..=100 {
-            let transport = actor.core.reserve_transport(ShardId::new(0), runtime_now);
+            let transport = actor.core.reserve_transport(SocketId::new(0));
             let lease = authorization_lease(
                 i64::MAX.unsigned_abs(),
                 UNIX_EPOCH,
@@ -7654,7 +7629,7 @@ mod replacement_tests {
             ),
             Err(ControllerError::AuthorizationRejected)
         ));
-        let transport = actor.core.reserve_transport(ShardId::new(0), runtime_now);
+        let transport = actor.core.reserve_transport(SocketId::new(0));
         assert!(matches!(
             actor.commit_reserved_candidate(
                 participant_id,
@@ -7667,7 +7642,7 @@ mod replacement_tests {
             ),
             Err(ControllerError::AuthorizationRejected)
         ));
-        actor.core.release_transport(transport, runtime_now);
+        actor.core.release_transport(transport);
         let current = actor
             .core
             .registry
@@ -7685,12 +7660,8 @@ mod replacement_tests {
         let participant_id = crate::entity::fixture_participant_id();
         let old = connection_id(1);
         let current = connection_id(3);
-        let old_transport = actor
-            .core
-            .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
-        let current_transport = actor
-            .core
-            .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+        let old_transport = actor.core.reserve_transport(SocketId::new(0));
+        let current_transport = actor.core.reserve_transport(SocketId::new(0));
         actor
             .core
             .registry
@@ -7718,9 +7689,7 @@ mod replacement_tests {
             whep_bindings: Default::default(),
             owned: None,
         };
-        let pending_transport = actor
-            .core
-            .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+        let pending_transport = actor.core.reserve_transport(SocketId::new(0));
         let (ack, receiver) = oneshot::channel();
         let (reply, mut response) = oneshot::channel();
         actor.materializations.push_back(MaterializationWork {
@@ -7950,9 +7919,9 @@ mod replacement_tests {
             room,
         };
         let endpoint = EndpointKey { room, participant };
-        let shard = ShardId::new(0);
+        let shard = SocketId::new(0);
         let connection = connection_id(7);
-        let transport = actor.core.reserve_transport(shard, now);
+        let transport = actor.core.reserve_transport(shard);
         let incarnation = Incarnation {
             participant,
             connection,
@@ -9200,9 +9169,7 @@ mod replacement_tests {
         let stale = connection_id(1);
         let current = connection_id(2);
         for connection_id in [stale, current] {
-            let address = actor
-                .core
-                .reserve_transport(ShardId::new(0), pulsebeam_runtime::time::Instant::now());
+            let address = actor.core.reserve_transport(SocketId::new(0));
             actor
                 .core
                 .registry

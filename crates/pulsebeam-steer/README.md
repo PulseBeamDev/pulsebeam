@@ -1,27 +1,27 @@
 # `pulsebeam-steer`
 
-Allocation-free, `no_std` client-ingress steering shared by SFU userspace and
-the deterministic UDP steering adapter. No production dependencies are needed.
+Use `classify_bootstrap` to identify a candidate socket binding from a STUN
+USERNAME. UDP and ICE-TCP check the same cluster, node and socket group.
+A candidate does not establish a live binding or authenticate a flow.
 
-- `classify_bootstrap` extracts the STUN USERNAME's server ufrag and checks
-  cluster, node and shard scope. A route is a candidate, not authorization.
-- `steer_flow` selects an existing affinity mapping. Misses and invalid or
-  stale mappings pass to userspace; classification never creates a flow.
-- `TransportRoute::try_new` and `IceUfrag::try_new` reject fields outside their
-  wire widths. `IceUfrag::new` is for trusted fields and panics on an invalid
-  cluster id.
+`steer_flow` looks up existing UDP affinity. Missing or out-of-range mappings
+pass to userspace. Classification never creates a flow. Callers own socket
+lifetimes, binding validation, ICE authentication, admission and eviction.
 
-The v0 ufrag is 10 big-endian bytes encoded as 16 Crockford base32 characters:
-`version(4) | cluster(12) | node(16) | shard(12) | slot(20) | epoch(16)`.
-`FlowKey` retains its 40-byte C layout and native-endian map encoding.
-STUN extraction is bounded by the declared 16-bit message length, accepts a
-trailing packet suffix and uses the first USERNAME token before `:`.
+## Wire format
 
-Callers own sockets, flow storage and eviction, live route/epoch validation,
-ICE authentication, admission and shard execution. Link framing is owned by
-`pulsebeam::route`, not this crate. Encrypted link headers cannot be inspected
-by a pre-decryption classifier. There is no production eBPF consumer or verifier
-qualification.
+The v0 ICE username fragment encodes 20 big-endian bytes as 32 Crockford
+base32 characters:
 
-Run `./bazel test //crates/pulsebeam-steer:unit_tests //crates/pulsebeam-steer:format //crates/pulsebeam-steer:clippy`
-for codec compatibility, malformed packet boundaries and affinity fallback.
+```text
+version (8) | cluster (16) | node (16) | socket (16) | binding serial (64) | nonce (40)
+```
+
+Cluster IDs must fit in 12 bits. Use `IceUfrag::try_new` for untrusted
+values. The serial identifies a reservation, not a participant or worker.
+STUN extraction uses the token before the first `:` and stays within the
+declared message length. `FlowKey` has a 40-byte C layout and native-endian
+map encoding.
+
+Run `./bazel test //crates/pulsebeam-steer:{unit_tests,format,clippy}` to
+check the allocation-free `no_std` implementation.

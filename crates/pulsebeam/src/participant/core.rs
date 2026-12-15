@@ -14,10 +14,10 @@ use pulsebeam_runtime::net;
 use pulsebeam_runtime::time::Instant;
 use std::time::Duration;
 
+#[cfg(test)]
+use crate::SocketId;
 use crate::control::{NegotiatedResources, controller::SignalingProtocol};
 use crate::entity::{self, PublicationKey, TrackKind};
-#[cfg(test)]
-use crate::id::ShardId;
 use crate::keys::PublicationLifetime;
 use crate::log::{LogCtx, plog_info};
 use crate::participant::downstream::{SlotConfig, VideoOutput};
@@ -2424,10 +2424,10 @@ mod rtc_clock_tests {
                     ))
                 };
                 for _ in 1..super::super::transport::MAX_PENDING_INGRESS {
-                    assert!(ingress.offer(input(&invalid, ShardId::new(1))));
+                    assert!(ingress.offer(input(&invalid, SocketId::new(1))));
                 }
-                assert!(ingress.offer(input(&valid, ShardId::new(2))));
-                assert!(!ingress.offer(input(&valid, ShardId::new(3))));
+                assert!(ingress.offer(input(&valid, SocketId::new(2))));
+                assert!(!ingress.offer(input(&valid, SocketId::new(3))));
                 let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
                 assert!(ready.take());
                 assert!(!ready.take());
@@ -2443,7 +2443,10 @@ mod rtc_clock_tests {
                     }
                     assert!(deadline.is_none());
                 }
-                assert_eq!(sink.connected_calls, vec![(remote, local, ShardId::new(2))]);
+                assert_eq!(
+                    sink.connected_calls,
+                    vec![(remote, local, SocketId::new(2))]
+                );
                 assert_eq!(sink.exit_count, 0);
             },
         );

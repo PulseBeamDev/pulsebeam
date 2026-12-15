@@ -2077,12 +2077,9 @@ async fn prove_payload(
             Some(DataRepair::Eviction { relay }) => relay,
             _ => publisher_ip,
         };
-        use pulsebeam::sim_metrics::{WanDataWriter, wan_data_send_ready};
+        let relays = usize::from(matches!(data_repair, Some(DataRepair::Eviction { .. })));
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !wan_data_send_ready(&pub_id, WanDataWriter::Publisher)
-                || matches!(data_repair, Some(DataRepair::Eviction { .. }))
-                    && !wan_data_send_ready(&pub_id, WanDataWriter::Relay)
-            {
+            while !pulsebeam::sim_metrics::wan_sends_ready(&pub_id, relays) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

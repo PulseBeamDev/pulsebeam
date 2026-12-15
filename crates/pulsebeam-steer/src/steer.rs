@@ -1,8 +1,6 @@
 //! Pure affinity decisions over caller-owned flow mappings.
 
-use crate::{DropReason, ROUTE_SHARD_BITS};
-
-pub const MAX_SHARDS: u32 = 1 << ROUTE_SHARD_BITS;
+use crate::DropReason;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -58,9 +56,7 @@ pub trait FlowLookup {
 /// Missing, out-of-range and stale affinity all fall back to userspace.
 pub fn steer_flow(lookup: &impl FlowLookup, key: &FlowKey, shard_count: u16) -> Verdict {
     match lookup.get(key) {
-        Some(shard) if shard < shard_count && u32::from(shard) < MAX_SHARDS => {
-            Verdict::Select { shard }
-        }
+        Some(shard) if shard < shard_count => Verdict::Select { shard },
         _ => Verdict::Pass,
     }
 }
@@ -97,7 +93,6 @@ mod tests {
             (None, 4),
             (Some(4), 4),
             (Some(0), 0),
-            (Some(4096), u16::MAX),
             (Some(u16::MAX), u16::MAX),
         ] {
             assert_eq!(steer_flow(&Lookup(value), &key(), count), Verdict::Pass);

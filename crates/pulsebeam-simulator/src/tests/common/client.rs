@@ -5538,10 +5538,7 @@ struct AdmissionRecords {
 
 struct PassiveTcpRoute {
     listener: SocketAddr,
-    answer: Option<(
-        pulsebeam::entity::ConnectionId,
-        pulsebeam::control::ufrag::IceUfrag,
-    )>,
+    answer: Option<(pulsebeam::entity::ConnectionId, String)>,
 }
 
 impl PassiveTcpRoute {
@@ -5550,21 +5547,22 @@ impl PassiveTcpRoute {
         body: &[u8],
         connection: pulsebeam::entity::ConnectionId,
     ) -> anyhow::Result<()> {
-        use pulsebeam::control::ufrag::IceUfrag;
         let body: serde_json::Value = serde_json::from_slice(body)?;
         let answer = body["answer"]
             .as_str()
             .context("missing native SDP answer")?;
-        let mut routes = answer
+        let mut fragments = answer
             .lines()
-            .filter_map(|line| line.trim().strip_prefix("a=ice-ufrag:"))
-            .map(|fragment| IceUfrag::decode(fragment).context("invalid ICE answer route"));
-        let route = routes.next().context("answer has no ICE route")??;
-        for other in routes {
-            anyhow::ensure!(other? == route, "ambiguous ICE answer route");
-        }
+            .filter_map(|line| line.trim().strip_prefix("a=ice-ufrag:"));
+        let fragment = fragments
+            .next()
+            .context("answer has no ICE username fragment")?;
+        anyhow::ensure!(
+            !fragment.is_empty() && fragments.all(|other| other == fragment),
+            "invalid or ambiguous ICE username fragment"
+        );
         anyhow::ensure!(self.answer.is_none(), "fresh ICE-TCP admission rerolled");
-        self.answer = Some((connection, route));
+        self.answer = Some((connection, fragment.to_owned()));
         Ok(())
     }
 
@@ -5573,10 +5571,12 @@ impl PassiveTcpRoute {
         entries: &[&serde_json::Value],
         connection: pulsebeam::entity::ConnectionId,
     ) -> anyhow::Result<bool> {
-        use pulsebeam::control::ufrag::IceUfrag;
-        let (admission, route) = self.answer.context("missing ICE-TCP answer evidence")?;
+        let (admission, fragment) = self
+            .answer
+            .as_ref()
+            .context("missing ICE-TCP answer evidence")?;
         anyhow::ensure!(
-            admission == connection,
+            *admission == connection,
             "ICE-TCP answer is not the active admission"
         );
         let mut selected = entries
@@ -5613,14 +5613,11 @@ impl PassiveTcpRoute {
             "SDK did not select the expected passive ICE-TCP listener {}",
             self.listener
         );
-        let selected_route = remote["usernameFragment"]
-            .as_str()
-            .and_then(IceUfrag::decode);
         anyhow::ensure!(
-            selected_route == Some(route),
-            "selected ICE-TCP route does not match the current answer"
+            remote["usernameFragment"].as_str() == Some(fragment.as_str()),
+            "selected ICE-TCP username fragment does not match the current answer"
         );
-        tracing::info!(%connection, listener = %self.listener, route = ?route.node_address(), "fresh SDK selected its advertised passive ICE-TCP route");
+        tracing::info!(%connection,listener=%self.listener,"fresh SDK selected its advertised passive ICE-TCP socket");
         Ok(true)
     }
 }

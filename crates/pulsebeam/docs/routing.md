@@ -45,12 +45,13 @@ current occupant of a reused binding.
 An endpoint or publication can move between workers. Its inbox, pending work
 and deadlines move with the service. Socket affinity does not move with it.
 
-## Addresses and stale-route safety
+## Socket binding lifetime
 
-The ICE username fragment identifies the socket owner and a private transport
-slot with an epoch. This is a transport coordinate, not a publication identity.
-The demultiplexer checks the installed epoch. The allocator quarantines retired
-slots before reuse.
+The controller assigns a fresh 64-bit serial for every reservation, even on
+a failed installation. The serial and pinned socket index form a binding.
+UDP and ICE-TCP read the same binding from the ICE username fragment. Only
+the socket's live binding can select an endpoint inbox. Retiring an old
+binding cannot remove a replacement, even if both used the same flow.
 
 UDP affinity includes both the source and destination address. A batch that
 lands on another socket owner can be forwarded to the owning inbox.
@@ -58,7 +59,7 @@ Authentication of a flow must still refer to the installed connection.
 ICE-TCP hands off the accepted stream once. The socket owner retains the
 framing cursor across partial writes.
 
-See [route.rs](../src/route.rs) and [shard/demux.rs](../src/shard/demux.rs).
+See [reservation](../src/control/core.rs) and [demultiplexing](../src/shard/demux.rs).
 
 ## Peer boundaries
 

@@ -221,7 +221,7 @@ impl Pair {
                     ecn: None,
                     offset: 0,
                 },
-                ShardId::new(0),
+                SocketId::new(0),
             );
         });
     }
@@ -2275,7 +2275,7 @@ struct NativePublisherUdp {
     local: pulsebeam_udp::UdpSocket,
     remote: pulsebeam_udp::UdpSocket,
     native: crate::stock_rtc::NativeMediaEndpoint,
-    ingress_shard: ShardId,
+    ingress_shard: SocketId,
     feedback_sent: usize,
     feedback_peak: usize,
 }
@@ -2327,7 +2327,7 @@ impl NativePublisherUdp {
                 local,
                 remote,
                 native,
-                ingress_shard: ShardId::new(0),
+                ingress_shard: SocketId::new(0),
                 feedback_sent: 0,
                 feedback_peak: 0,
             },
@@ -2646,7 +2646,7 @@ impl NativeParticipantUdp {
                     ecn: None,
                     offset: 0,
                 },
-                ShardId::new(0),
+                SocketId::new(0),
             );
         });
         let _ = receiver.transport.receive_pending();

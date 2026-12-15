@@ -1680,7 +1680,7 @@ impl TrackLifecycle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::id::ShardId;
+    use crate::SocketId;
     use crate::{
         entity::{RoomId, TrackKind},
         track::{DataLane, SelectionPolicy, Topic, TrackMeta},
@@ -1719,10 +1719,8 @@ mod tests {
 
     fn register(registry: &mut RoomRegistry, seed: u8, room_id: ProjectRoomKey, shard: usize) {
         let participant = participant(seed);
-        let transport = crate::route::NodeTransportAddress::new(
-            crate::route::TransportRoute::new(ShardId::new(shard), u32::from(seed)),
-            1,
-        );
+        let transport =
+            crate::SocketBinding::new(SocketId::try_from(shard).unwrap(), u64::from(seed));
         registry.add_participant(participant, room_id.room, transport);
     }
 
@@ -2122,15 +2120,12 @@ mod tests {
         let mut lifecycle = TrackLifecycle::new();
         let mut join = |id, shard, profile| {
             let connection = ConnectionId::new();
-            let shard = ShardId::new(shard);
+            let shard = SocketId::try_from(shard).unwrap();
             registry
                 .commit_candidate(
                     participant(id),
                     room(1),
-                    crate::route::NodeTransportAddress::new(
-                        crate::route::TransportRoute::new(shard, 1),
-                        1,
-                    ),
+                    crate::SocketBinding::new(shard, 1),
                     connection,
                     profile,
                 )
@@ -3048,9 +3043,9 @@ mod tests {
     #[test]
     fn indexed_exact_source_lookup_fences_self_stale_and_ambiguous_publications() {
         use crate::{
+            SocketBinding,
             control::controller::SignalingProtocol,
             entity::{ConnectionId, ParticipantId},
-            route::{NodeTransportAddress, TransportRoute},
         };
         use std::num::NonZeroU64;
 
@@ -3065,7 +3060,7 @@ mod tests {
             .commit_candidate(
                 publisher,
                 room_id,
-                NodeTransportAddress::new(TransportRoute::new(ShardId::new(0), 7), 1),
+                SocketBinding::new(SocketId::new(0), 7),
                 connection,
                 SignalingProtocol::State,
             )
@@ -3098,7 +3093,7 @@ mod tests {
                 .commit_candidate(
                     other,
                     room_id,
-                    NodeTransportAddress::new(TransportRoute::new(ShardId::new(0), index + 9), 1),
+                    SocketBinding::new(SocketId::new(0), u64::from(index) + 9),
                     connection,
                     SignalingProtocol::State,
                 )
@@ -3194,7 +3189,7 @@ mod tests {
             .commit_candidate(
                 publisher,
                 room_id,
-                NodeTransportAddress::new(TransportRoute::new(ShardId::new(0), 8), 1),
+                SocketBinding::new(SocketId::new(0), 8),
                 replacement,
                 SignalingProtocol::State,
             )

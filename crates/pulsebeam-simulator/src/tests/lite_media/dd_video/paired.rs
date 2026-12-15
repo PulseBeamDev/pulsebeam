@@ -29,7 +29,13 @@ pub(in crate::tests) fn compare(stock: Trace, custom: Trace) {
         for (i, (left, right)) in a.writes.iter().zip(&b.writes).enumerate() {
             assert_eq!(left, right, "hop {hop}, protected write {i}");
         }
-        assert_eq!(a.writes.len(), b.writes.len());
+        assert_eq!(
+            a.writes.len(),
+            b.writes.len(),
+            "hop {hop} tails: {:?} vs {:?}",
+            a.writes.last(),
+            b.writes.last()
+        );
     }
     assert_eq!(stock.feedback, custom.feedback);
     assert_eq!(stock.arrivals, custom.arrivals);
@@ -354,9 +360,9 @@ pub(in crate::tests) async fn exchange(
     let edge = egress.edge;
     let regional = !path.peers.is_empty();
     let publish_at = Instant::now() + Duration::from_millis(if regional { 2250 } else { 650 });
-    // Advertise a measured GOP, then start the comparison on a fresh
-    // attachment after the three independent routing leases converge.
-    let resume = regional.then(|| publish_at + Duration::from_millis(1800));
+    // Advertise one 1.2 s capture. Allow one 600 ms demand lease per
+    // hop for installation and startup refreshes before the shared entry.
+    let resume = regional.then(|| publish_at + Duration::from_secs(3));
     let start = resume.map_or(publish_at, |at| at + Duration::from_millis(2400));
     let (mut tx, source, primary, mut reading, subscription) =
         publish(&path, publisher, custom, None).await?;
@@ -629,9 +635,11 @@ pub(in crate::tests) async fn exchange(
         }
         anyhow::Ok(())
     };
+    // A packet due exactly at the comparison cutoff belongs to the next interval.
     pulsebeam_runtime::select! {
+        biased;
+        result = receive => result?,
         result = &mut send => result?,
-        result = receive=>result?,
     }
     drop(send);
     drop(guard);

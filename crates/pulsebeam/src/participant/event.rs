@@ -7,7 +7,7 @@ pub(crate) trait ParticipantSink {
         &mut self,
         source: std::net::SocketAddr,
         destination: std::net::SocketAddr,
-        source_shard: crate::id::ShardId,
+        source_shard: crate::SocketId,
     );
     fn activate_track(&mut self, track: TrackMeta);
     fn deactivate_track(&mut self, track: TrackMeta);
@@ -41,11 +41,7 @@ pub mod test_utils {
 
     #[derive(Debug, Default)]
     pub struct MockParticipantSink {
-        pub connected_calls: Vec<(
-            std::net::SocketAddr,
-            std::net::SocketAddr,
-            crate::id::ShardId,
-        )>,
+        pub connected_calls: Vec<(std::net::SocketAddr, std::net::SocketAddr, crate::SocketId)>,
         pub activate_track_calls: Vec<TrackMeta>,
         pub deactivate_track_calls: Vec<TrackMeta>,
         pub publish_track_calls: Vec<PublicationKey>,
@@ -67,7 +63,7 @@ pub mod test_utils {
             &mut self,
             source: std::net::SocketAddr,
             destination: std::net::SocketAddr,
-            source_shard: crate::id::ShardId,
+            source_shard: crate::SocketId,
         ) {
             self.connected_calls
                 .push((source, destination, source_shard));

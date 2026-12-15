@@ -47,7 +47,7 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
     let wall = SystemTime::now();
     let previous = authorization_lease(i64::MAX as u64, wall, now, "sdp-scope", room, participant);
     assert!(previous.allows_current_room());
-    let transport = actor.core.reserve_transport(ShardId::new(0), now);
+    let transport = actor.core.reserve_transport(SocketId::new(0));
     actor
         .commit_reserved_candidate(
             participant,
@@ -103,7 +103,7 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
             ),
             Err(ControllerError::AuthorizationRejected)
         ));
-        let candidate_transport = actor.core.reserve_transport(ShardId::new(0), now);
+        let candidate_transport = actor.core.reserve_transport(SocketId::new(0));
         assert!(matches!(
             actor.commit_reserved_candidate(
                 participant,
@@ -116,7 +116,7 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
             ),
             Err(ControllerError::AuthorizationRejected)
         ));
-        actor.core.release_transport(candidate_transport, now);
+        actor.core.release_transport(candidate_transport);
         let current = actor.core.registry.get_participant(&participant).unwrap();
         assert_eq!(current.connection_id, connection_id(1));
         assert_eq!(current.authorization.as_ref(), Some(&previous));
@@ -248,14 +248,14 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
             Some("mic" | "camera")
         ));
     }
-    actor.core.release_transport(pending.transport, now);
+    actor.core.release_transport(pending.transport);
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_publications() {
     use crate::control::sdp::{self, Selection};
     let mut actor = actor();
-    let shard = ShardId::new(0);
+    let shard = SocketId::new(0);
     actor.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
         "127.0.0.1:6000".parse().unwrap(),
     )]);
@@ -268,17 +268,17 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
     let now = pulsebeam_runtime::time::Instant::now();
     let wall = SystemTime::now();
     let offer = sdp_offer(str0m::media::Direction::RecvOnly);
-    let codec_probe = actor.core.reserve_transport(shard, now);
+    let codec_probe = actor.core.reserve_transport(shard);
     let (rtc, _, _) = actor
         .negotiator
         .create_answer(
             offer.clone(),
-            IceUfrag::new(0, 0, codec_probe.route, codec_probe.epoch).into_ice_creds(),
+            crate::control::ufrag::credentials(0, 0, codec_probe),
             pulsebeam_runtime::net::ReceiveTime::now(),
             None,
         )
         .unwrap();
-    actor.core.release_transport(codec_probe, now);
+    actor.core.release_transport(codec_probe);
 
     let mut publications = Vec::new();
     for (index, room, owner, kind, labels) in [
@@ -297,7 +297,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
             ["backdrop", "camera"],
         ),
     ] {
-        let address = actor.core.reserve_transport(shard, now);
+        let address = actor.core.reserve_transport(shard);
         let connection = connection_id(index);
         let expiry = wall.duration_since(UNIX_EPOCH).unwrap().as_secs() + 60;
         let publisher = authorization_lease(expiry, wall, now, room.as_str(), room, owner);
@@ -486,8 +486,8 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
         .into_iter()
         .enumerate()
     {
-        let shard = ShardId::new(shard);
-        let transport = actor.core.reserve_transport(shard, now);
+        let shard = SocketId::try_from(shard).unwrap();
+        let transport = actor.core.reserve_transport(shard);
         actor
             .commit_reserved_candidate(
                 participant,
