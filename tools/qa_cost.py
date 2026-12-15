@@ -186,8 +186,12 @@ def starlark_options(events, spec, phase):
                    if section["sectionLabel"] == "command options"], "canonical command options")
     starlark = unique_object((option["optionName"], option["optionValue"])
                              for option in options if option["optionName"].startswith("@@"))
-    expected = f"[{spec['invalidation_crate']}@{RUST_EDIT_FLAG}]" if phase == "invalidation" else None
-    require(starlark.pop(RUST_EDIT_OPTION, None) == expected, "missing or unexpected Rust configuration edit")
+    # Bazel reports the workspace warning policy and the edit as one ordered flag list.
+    flags = ["//@-Dwarnings"]
+    if phase == "invalidation":
+        flags.append(f"{spec['invalidation_crate']}@{RUST_EDIT_FLAG}")
+    require(starlark.pop(RUST_EDIT_OPTION, None) == f"[{', '.join(flags)}]",
+            "missing or unexpected Rust configuration edit")
     return tuple(sorted(starlark.items()))
 
 

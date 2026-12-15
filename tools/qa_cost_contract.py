@@ -108,7 +108,8 @@ class CostContract(unittest.TestCase):
             output_paths[ZIP_OUTPUT] = "test.outputs/outputs.zip"
         targets = [spec["selection"][0]] if spec["suite"] else spec["selection"]
         expansion = {"testSuiteExpansions": [{"suiteLabel": targets[0], "testLabels": [label]}]} if spec["suite"] else {}
-        starlark = [{"optionName": RUST_EDIT_OPTION, "optionValue": f"[{spec['invalidation_crate']}@{RUST_EDIT_FLAG}]"}] if phase == "invalidation" else []
+        edit = f", {spec['invalidation_crate']}@{RUST_EDIT_FLAG}" if phase == "invalidation" else ""
+        starlark = [{"optionName": RUST_EDIT_OPTION, "optionValue": f"[//@-Dwarnings{edit}]"}]
         events = [
             event("started", {"uuid": invocation, "command": "test", "buildToolVersion": "9.3.0",
                               "workspaceDirectory": workspace, "workingDirectory": workspace, "startTimeMillis": start}),
@@ -371,11 +372,18 @@ class CostContract(unittest.TestCase):
 
     def test_configuration_edit_must_match_pin_and_phase(self):
         self.update_event(self.sample(phase="invalidation"), "structuredCommandLine",
-                          lambda item: item["structuredCommandLine"]["sections"][0]["optionList"]["option"].clear())
+                          lambda item: item["structuredCommandLine"]["sections"][0]["optionList"]["option"][0].update(
+                              optionValue="[//@-Dwarnings]"))
         with self.assertRaisesRegex(ReceiptError, "missing or unexpected Rust configuration edit"):
             self.run_fixture()
         self.scope["workloads"]["edit_to_fast"]["candidate"]["invalidation_crate"] = "//pkg:other"
         with self.assertRaisesRegex(ReceiptError, "must use the same Rust configuration edit"):
+            self.run_fixture()
+
+    def test_warm_run_requires_the_workspace_warning_policy(self):
+        self.update_event(self.sample(), "structuredCommandLine",
+                          lambda item: item["structuredCommandLine"]["sections"][0]["optionList"]["option"].clear())
+        with self.assertRaisesRegex(ReceiptError, "missing or unexpected Rust configuration edit"):
             self.run_fixture()
 
     def test_invalidation_requires_an_executed_rustc_not_just_a_disk_cache_transfer(self):
