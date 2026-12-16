@@ -6,7 +6,7 @@ use pulsebeam_proto::{
     state::{self, ResourceRequest, control_intent::Action, datagram::Request},
 };
 
-pub(super) struct Media {
+pub(crate) struct Media {
     pub control: Control,
     pub publication: ResourceRequest,
     pub receivers: Vec<(ResourceRequest, state::Track)>,

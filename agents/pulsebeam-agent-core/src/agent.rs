@@ -3425,33 +3425,12 @@ impl Agent {
         if !self.selectors.contains_match(owner, source, &active.state) {
             return None;
         }
-        if source.kind == SelectorTrackKind::Audio {
-            let address = source.address();
-            let selector = crate::TrackSelector {
-                room: address.room,
-                participant_id: address.participant_id,
-                track_id: address.track_id,
-            };
-            return self.audio_observation_target(&selector);
+        let address = source.address();
+        match source.kind {
+            SelectorTrackKind::Audio => self.audio_observation_target(&address),
+            SelectorTrackKind::Video => self.named_video_observation_target(&address),
+            SelectorTrackKind::Data => None,
         }
-        let kind = match source.kind {
-            SelectorTrackKind::Audio => pulsebeam_proto::state::TrackKind::Audio,
-            SelectorTrackKind::Video => pulsebeam_proto::state::TrackKind::Video,
-            SelectorTrackKind::Data => return None,
-        };
-        let crate::native_state::Resource::LogicalReception(slot) =
-            native::logical_resource(active, &source.address(), kind)?
-        else {
-            return None;
-        };
-        let (track, _) = native::receiver_track(active, slot)?;
-        if track.room_id != source.room
-            || track.participant_id != source.participant_id
-            || track.track_id != source.track_id
-        {
-            return None;
-        }
-        self.media_observation_target(slot)
     }
 
     pub fn close_subscription_selector(&mut self, owner: crate::TrackOwner) -> bool {

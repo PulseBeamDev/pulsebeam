@@ -3191,7 +3191,7 @@ fn late_sender_observations_complete_only_matching_pending_publications() {
     );
 }
 
-fn exact_subscriptions() -> (Agent, native_media::Media, u64, u64, u64) {
+pub(crate) fn exact_subscriptions() -> (Agent, native_media::Media, u64, u64, u64) {
     let mut agent = Agent::new(config()).unwrap();
     agent
         .resource(ResourceCommand::claim_publication(TrackSpec::Video {

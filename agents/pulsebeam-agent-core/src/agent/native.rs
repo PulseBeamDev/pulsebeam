@@ -1434,7 +1434,7 @@ impl ReceiverRoute {
     }
 }
 
-pub(super) fn receiver_track<'a>(
+fn receiver_track<'a>(
     session: &'a WebRtcSession,
     slot: &MediaSlot,
 ) -> Option<(&'a state::Track, bool)> {
@@ -1444,6 +1444,21 @@ pub(super) fn receiver_track<'a>(
         return None;
     }
     let source = lease.source.as_ref()?;
+    if matches!(slot, MediaSlot::RemoteVideo(_)) {
+        let logical = Resource::LogicalReception(slot.clone());
+        if session.state.target_spec(&logical).is_some()
+            && session
+                .state
+                .logical_offer(&logical)?
+                .1
+                .source
+                .as_ref()?
+                .publication_id
+                != *source
+        {
+            return None;
+        }
+    }
     let binding = session.state.receiver_binding(&lease.resource)?;
     let track = binding.track.as_ref()?;
     (&track.publication_id == source).then_some((

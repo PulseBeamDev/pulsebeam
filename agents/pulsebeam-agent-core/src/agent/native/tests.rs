@@ -8,6 +8,77 @@ use crate::tests::{
 };
 
 #[test]
+fn lookup_replacement_immediately_fences_exact_and_collection_playback() {
+    let (mut agent, media, video, _, _) = crate::tests::exact_subscriptions();
+    media.install(&mut agent);
+    let control = &media.control;
+    let owner = agent
+        .open_media_collection(
+            "room".into(),
+            crate::SelectorTrackKind::Video,
+            crate::TrackFilter {
+                participant_id: None,
+                track_id: None,
+            },
+        )
+        .unwrap();
+    let Request::Resource(request) = control.next(&mut agent) else {
+        panic!("declaration")
+    };
+    control.observe(
+        &mut agent,
+        &request,
+        1,
+        state::control_result::Outcome::Selector(Default::default()),
+    );
+    let Request::Selector(page) = control.next(&mut agent) else {
+        panic!("page")
+    };
+    let mut track = media.receiver("rv0").1.clone();
+    let address = state::LogicalSourceAddress {
+        room: track.room_id.clone(),
+        participant_id: track.participant_id.clone(),
+        kind: state::TrackKind::Video as i32,
+        track_id: track.track_id.clone(),
+    };
+    control.selector_page(&mut agent, page, 1, vec![address.clone()]);
+    assert_only_data_timers(&mut agent);
+    let previous = agent
+        .admitted_media_snapshot(owner)
+        .unwrap()
+        .tracks
+        .pop()
+        .unwrap();
+    assert!(agent.admitted_media_current(&previous));
+    assert!(agent.exact_subscription_receiver(video).is_some());
+    let (timer, _) = agent.data_expiry.unwrap();
+    agent
+        .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
+        .unwrap();
+    loop {
+        match control.next(&mut agent) {
+            Request::SourceLookup(query) if query.source.as_ref() == Some(&address) => {
+                track.publication_id = "replacement".into();
+                control.lookup(&mut agent, query, Outcome::Track(track));
+                break;
+            }
+            Request::SourceLookup(_) | Request::Selector(_) => continue,
+            _ => panic!("expected discovery"),
+        }
+    }
+    assert!(agent.exact_subscription_receiver(video).is_none());
+    assert!(agent.snapshot().video_mapping.is_empty());
+    assert!(!agent.admitted_media_current(&previous));
+    assert!(
+        agent
+            .admitted_media_snapshot(owner)
+            .unwrap()
+            .tracks
+            .is_empty()
+    );
+}
+
+#[test]
 fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
     use crate::client_sdp::{Allocation, ApplyOutcome, Bindings};
     for slot in [
