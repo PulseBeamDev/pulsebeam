@@ -502,7 +502,9 @@ impl WirePeer {
         native.frames(5)?;
         self.session.close_media_sink(sink)?;
         self.session.attach_pcm(sink)?;
+        pulsebeam::sim_metrics::watch_direct(&id.publication_id, "rtp-listener");
         prove_source_pcm(&mut self.session, source, sink).await?;
+        pulsebeam::sim_metrics::finish_direct(cross_worker, MIN_MATCHING_PCM_BLOCKS);
         media_claims::emit(MediaClaim {
             predicate: "source-pcm-identified",
             source_endpoint: "rtc-wire",

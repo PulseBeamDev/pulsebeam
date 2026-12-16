@@ -212,6 +212,11 @@ impl Control {
         }
     }
 
+    #[cfg(feature = "sim")]
+    pub(crate) fn worker(&self) -> usize {
+        self.preferred
+    }
+
     pub(crate) fn placed(&mut self, id: usize, worker: usize) {
         self.preferred = worker;
         self.affinity = Some(id);
@@ -1253,6 +1258,8 @@ impl Match {
     reason = "fanout shares immutable packet bytes and DD evidence"
 )]
 pub(crate) struct Delivery {
+    #[cfg(feature = "sim")]
+    pub publication_worker: Option<usize>,
     pub authority: Match,
     pub packet: SharedPacket,
     pub projected: u64,
@@ -1271,6 +1278,8 @@ impl ViewerRepair {
     pub(crate) fn submit(&self, packet: &SharedPacket) {
         if self.miss.scope().source_position() == Some(packet.position) {
             let _ = self.sink.out.try_send(Delivery {
+                #[cfg(feature = "sim")]
+                publication_worker: None,
                 authority: self.authority.clone(),
                 packet: packet.clone(),
                 projected: packet.position,
@@ -1640,7 +1649,12 @@ struct Fanout {
 }
 
 impl Fanout {
-    fn advance(&mut self, publication: &mut Publication, budget: &mut usize) -> bool {
+    fn advance(
+        &mut self,
+        publication: &mut Publication,
+        budget: &mut usize,
+        #[cfg(feature = "sim")] worker: usize,
+    ) -> bool {
         for (&ordinal, route) in publication
             .matches
             .range_mut((Excluded(self.through), Included(self.frontier)))
@@ -1674,6 +1688,8 @@ impl Fanout {
                 self.gap = false;
             }
             let _queued = out.try_send(Delivery {
+                #[cfg(feature = "sim")]
+                publication_worker: Some(worker),
                 authority: authority.clone(),
                 packet: self.packet.clone(),
                 projected: self.projected,
@@ -2081,7 +2097,12 @@ impl Driver {
             .is_some_and(|publication| {
                 publication.source.is_live()
                     && fanout.packet.live(Instant::now())
-                    && !fanout.advance(publication, budget)
+                    && !fanout.advance(
+                        publication,
+                        budget,
+                        #[cfg(feature = "sim")]
+                        self.worker,
+                    )
             })
         {
             return false;

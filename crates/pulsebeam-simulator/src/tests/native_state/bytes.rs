@@ -191,6 +191,7 @@ async fn receiver(
     server: IpAddr,
     steps: mpsc::Sender<Step>,
     mut done: mpsc::Receiver<()>,
+    split: bool,
 ) -> anyhow::Result<()> {
     let agent = join(ip, server, "receiver").await?;
     let generation = agent.snapshot()?.generation;
@@ -210,8 +211,10 @@ async fn receiver(
     let first = source(&original, true)
         .await?
         .context("first publication")?;
+    pulsebeam::sim_metrics::watch_direct(&first, "receiver");
     step(Step::Send(vec![43])).await?;
     record(&original, &first, &[43]).await?;
+    pulsebeam::sim_metrics::finish_direct(split, 1);
     original.close().await?;
     anyhow::ensure!(original.next().await?.is_none());
 
@@ -223,8 +226,10 @@ async fn receiver(
             .as_deref()
             == Some(first.as_str())
     );
+    pulsebeam::sim_metrics::watch_direct(&first, "receiver");
     step(Step::Send(vec![44])).await?;
     record(&replacement, &first, &[44]).await?;
+    pulsebeam::sim_metrics::finish_direct(split, 1);
     anyhow::ensure!(original.next().await?.is_none());
     step(Step::Retire).await?;
     source(&replacement, false).await?;
@@ -234,6 +239,7 @@ async fn receiver(
         .await?
         .context("replacement publication")?;
     anyhow::ensure!(first != second);
+    pulsebeam::sim_metrics::watch_direct(&second, "receiver");
     step(Step::Send(vec![46])).await?;
     let event = tokio::time::timeout(Duration::from_secs(3), replacement.next())
         .await
@@ -242,6 +248,7 @@ async fn receiver(
         participant_id, previous_publication_id, publication_id
     }) if participant_id == PUBLISHER && previous_publication_id == first && publication_id == second));
     record(&replacement, &second, &[46]).await?;
+    pulsebeam::sim_metrics::finish_direct(split, 1);
 
     let payload: Vec<u8> = (0..=u16::MAX)
         .map(|index| {
@@ -319,9 +326,12 @@ fn prove(workers: usize) {
     })
     .expect("register simulation host");
     sim.start(receiver_ip, async move {
-        tokio::time::timeout(DEADLINE, receiver(receiver_ip, server, steps, outcomes))
-            .await
-            .context("byte receiver deadline")??;
+        tokio::time::timeout(
+            DEADLINE,
+            receiver(receiver_ip, server, steps, outcomes, workers > 1),
+        )
+        .await
+        .context("byte receiver deadline")??;
         Ok(())
     })
     .expect("register simulation host");

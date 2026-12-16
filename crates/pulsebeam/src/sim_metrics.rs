@@ -29,6 +29,58 @@ use std::time::Duration;
 
 use crate::entity::ParticipantId;
 
+#[derive(Debug, Clone)]
+struct DirectWindow {
+    publication: crate::entity::PublicationId,
+    receiver: ParticipantId,
+    admissions: HashMap<(u64, usize, usize), usize>,
+}
+
+pub fn watch_direct(publication: &str, receiver: &str) {
+    SAMPLES.with_borrow_mut(|s| {
+        assert!(s.direct.is_none());
+        s.direct = Some(DirectWindow {
+            publication: publication.parse().unwrap(),
+            receiver: ParticipantId::new(receiver).unwrap(),
+            admissions: HashMap::new(),
+        });
+    });
+}
+
+pub(crate) fn direct_admission(
+    delivery: &crate::fabric::Delivery,
+    participant: ParticipantId,
+    receiver_worker: usize,
+) {
+    SAMPLES.with_borrow_mut(|s| {
+        if let Some(window) = &mut s.direct
+            && window.receiver == participant
+            && let Some(worker) = delivery.publication_worker
+            && delivery.authority.grant().publication().publication_id() == window.publication
+        {
+            let key = (delivery.authority.id().get(), worker, receiver_worker);
+            *window.admissions.entry(key).or_default() += 1;
+        }
+    });
+}
+
+pub fn finish_direct(split: bool, minimum: usize) {
+    SAMPLES.with_borrow_mut(|s| {
+        let window = s.direct.take().unwrap();
+        assert_eq!(
+            window.admissions.len(),
+            1,
+            "expected one direct lifetime: {window:?}"
+        );
+        let (&(_, publisher, receiver), &count) = window.admissions.iter().next().unwrap();
+        assert_eq!(publisher != receiver, split, "wrong placement: {window:?}");
+        assert!(
+            count >= minimum,
+            "insufficient direct admissions: {window:?}"
+        );
+    });
+}
+
 /// Downstream bandwidth estimate observations, since the last [`reset`].
 #[derive(Debug, Default, Clone)]
 struct Samples {
@@ -53,6 +105,7 @@ struct Samples {
     /// suspension and resumption can legitimately reverse an optional stream's direction.
     quality_reversals: HashMap<ParticipantId, u64>,
     routing_counters: HashMap<String, u64>,
+    direct: Option<DirectWindow>,
     fabric_udp_submission_peak: usize,
     wan_opus_wire_peak: usize,
     wan_live_data: HashMap<(IpAddr, IpAddr), (u64, u64, u32)>,

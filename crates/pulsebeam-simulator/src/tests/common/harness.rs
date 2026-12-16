@@ -875,6 +875,14 @@ pub enum Step {
         min_frames: u64,
         min_resolution: (usize, usize),
     },
+    MeasurePlacedVideo {
+        description: &'static str,
+        participant: &'static str,
+        publisher: &'static str,
+        min_frames: u64,
+        duration: Duration,
+        split: bool,
+    },
     CheckVideoDecodedPublication {
         description: &'static str,
         participant: &'static str,
@@ -1903,6 +1911,7 @@ fn step_name(step: &Step) -> &'static str {
         Step::CheckVideoReceivedFrom { .. } => "CheckVideoReceivedFrom",
         Step::CheckVideoDecodedFrom { .. } => "CheckVideoDecodedFrom",
         Step::CheckVideoDecodedPublication { .. } => "CheckVideoDecodedPublication",
+        Step::MeasurePlacedVideo { .. } => "MeasurePlacedVideo",
         Step::CheckVideoDecodedFromInterval { .. } => "CheckVideoDecodedFromInterval",
         Step::CheckVideoNotRenderedFrom { .. } => "CheckVideoNotRenderedFrom",
         Step::CheckKeyframeRequests { .. } => "CheckKeyframeRequests",
@@ -4013,7 +4022,14 @@ async fn execute_plan(
                 }
             }
 
-            Step::CheckVideoDecodedPublication {
+            Step::MeasurePlacedVideo {
+                description,
+                participant,
+                publisher,
+                min_frames,
+                ..
+            }
+            | Step::CheckVideoDecodedPublication {
                 description,
                 participant,
                 publisher,
@@ -4096,32 +4112,51 @@ async fn execute_plan(
                     "v0",
                 )
                 .context("publication has no constructed fixture source")?;
+
+                let current_frames = |received: &VideoReceiveLog| {
+                    received
+                        .by_receiver
+                        .iter()
+                        .filter(|(stream, timeline)| {
+                            stream.generation == generation
+                                && baseline.is_none_or(|baseline| {
+                                    !baseline
+                                        .receivers
+                                        .contains(&(stream.generation, stream.receiver))
+                                })
+                                && timeline
+                                    .track
+                                    .as_ref()
+                                    .is_some_and(|track| track.media_index == media_index)
+                        })
+                        .map(|(_, timeline)| {
+                            timeline
+                                .decoded_by_incarnation
+                                .get(&origin)
+                                .copied()
+                                .unwrap_or(0)
+                        })
+                        .sum::<u64>()
+                };
+                let before = if let Step::MeasurePlacedVideo {
+                    duration, split, ..
+                } = step
+                {
+                    let before = current_frames(&receiver.video_rx());
+                    let viewer = receiver
+                        .participant_id()
+                        .context("receiver has no identity")?;
+                    pulsebeam::sim_metrics::watch_direct(&publication_id, &viewer);
+                    tokio::time::sleep(*duration).await;
+                    pulsebeam::sim_metrics::finish_direct(*split, usize::try_from(*min_frames)?);
+                    before
+                } else {
+                    0
+                };
                 let received = receiver.video_rx();
                 received.require_decoded_from_incarnation(&origin, 0, *min_frames)
                     .with_context(|| format!("{description}: publication {publication_id} ({label}) has no current-source decode"))?;
-                let frames = received
-                    .by_receiver
-                    .iter()
-                    .filter(|(stream, timeline)| {
-                        stream.generation == generation
-                            && baseline.is_none_or(|baseline| {
-                                !baseline
-                                    .receivers
-                                    .contains(&(stream.generation, stream.receiver))
-                            })
-                            && timeline
-                                .track
-                                .as_ref()
-                                .is_some_and(|track| track.media_index == media_index)
-                    })
-                    .map(|(_, timeline)| {
-                        timeline
-                            .decoded_by_incarnation
-                            .get(&origin)
-                            .copied()
-                            .unwrap_or(0)
-                    })
-                    .sum::<u64>();
+                let frames = current_frames(&received).saturating_sub(before);
                 anyhow::ensure!(
                     frames >= *min_frames,
                     "{description}: publication {publication_id} has {frames} authenticated decodes on current fresh receivers, expected {min_frames}"
@@ -6409,29 +6444,30 @@ impl LocalNodeSim {
             .media_receipt
             .then(|| std::env::var_os("PULSEBEAM_SIM_MEDIA_CLAIMS"))
             .flatten();
-        let sim_duration =
-            plan.iter()
-                .filter_map(|s| match s {
-                    Step::Run { duration, .. }
-                    | Step::WaitSinceBootstrapRelease { duration, .. } => Some(*duration),
-                    Step::ReleaseHeldReconnect { held_for, .. } => Some(*held_for),
-                    Step::MeasureSourceWindow { duration, .. } => {
-                        Some(*duration + Duration::from_secs(5))
-                    }
-                    Step::WaitForSourceVideo { timeout, .. }
-                    | Step::MeasureJoinToDecode { timeout, .. } => {
-                        Some(*timeout + Duration::from_secs(2))
-                    }
-                    Step::BeginHeldReconnect { timeout, .. }
-                    | Step::WaitForConvergence { timeout, .. }
-                    | Step::WaitForPublication { timeout, .. }
-                    | Step::WaitForVideo { timeout, .. }
-                    | Step::WaitForVideoAtResolution { timeout, .. }
-                    | Step::MoveRoom { timeout, .. } => Some(*timeout),
-                    _ => None,
-                })
-                .sum::<Duration>()
-                + Duration::from_secs(60);
+        let sim_duration = plan
+            .iter()
+            .filter_map(|s| match s {
+                Step::Run { duration, .. }
+                | Step::MeasurePlacedVideo { duration, .. }
+                | Step::WaitSinceBootstrapRelease { duration, .. } => Some(*duration),
+                Step::ReleaseHeldReconnect { held_for, .. } => Some(*held_for),
+                Step::MeasureSourceWindow { duration, .. } => {
+                    Some(*duration + Duration::from_secs(5))
+                }
+                Step::WaitForSourceVideo { timeout, .. }
+                | Step::MeasureJoinToDecode { timeout, .. } => {
+                    Some(*timeout + Duration::from_secs(2))
+                }
+                Step::BeginHeldReconnect { timeout, .. }
+                | Step::WaitForConvergence { timeout, .. }
+                | Step::WaitForPublication { timeout, .. }
+                | Step::WaitForVideo { timeout, .. }
+                | Step::WaitForVideoAtResolution { timeout, .. }
+                | Step::MoveRoom { timeout, .. } => Some(*timeout),
+                _ => None,
+            })
+            .sum::<Duration>()
+            + Duration::from_secs(60);
 
         let subnet = self.subnet.unwrap_or_else(reserve_subnet);
         let server_ip = if self.ipv6 {

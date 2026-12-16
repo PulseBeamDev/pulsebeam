@@ -66,12 +66,15 @@ fn placement_differential_preserves_the_media_contract() {
             .run(vec![
                 Step::Run {
                     description: "establish the same media contract",
-                    duration: Duration::from_secs(8),
+                    duration: Duration::from_secs(4),
                 },
-                Step::CheckRxBytes {
-                    description: "the subscriber is served at every worker count",
+                Step::MeasurePlacedVideo {
+                    description: "fresh decoded source on the observed worker pair",
                     participant: "subscriber",
-                    min_bytes: 1,
+                    publisher: "publisher",
+                    duration: Duration::from_secs(4),
+                    split: workers > 1,
+                    min_frames: 20,
                 },
             ]);
     }

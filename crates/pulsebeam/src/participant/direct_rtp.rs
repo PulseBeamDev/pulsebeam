@@ -553,6 +553,16 @@ impl Inbox {
             let result = binding
                 .output
                 .admit(owner, &delivery, output, now, unix_now);
+            #[cfg(feature = "sim")]
+            if result.is_ok()
+                && let Some(fabric) = &owner.fabric
+            {
+                crate::sim_metrics::direct_admission(
+                    &delivery,
+                    owner.participant_id,
+                    fabric.worker(),
+                );
+            }
             if result.is_ok() && binding.admitted_entry(&delivery) {
                 let output = binding.output.key();
                 let publication = binding.authority.grant().publication();
