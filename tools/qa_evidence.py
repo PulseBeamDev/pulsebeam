@@ -53,7 +53,7 @@ def verus(source, property_name, *, fragments=()):
 
 def tlc(sources, config, properties, *, check_deadlock=True, archived_sources=()):
     return Proof("tlc", sources, ("bfs", "workers=1", "fp=0", f"check_deadlock={check_deadlock}"),
-                 {"tlc": "2.19 (5a47802)"}, properties, config, archived_sources)
+                 {"tlc": "2026.12.16.022133 (rev: 7c00e6c)"}, properties, config, archived_sources)
 
 
 def rtp_packet(harness, unwind, claims):

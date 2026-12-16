@@ -26,7 +26,8 @@ CONSTANTS
 SAFETY = ("TypeOK", "ReservationMatchesSelected", "CommittedWithReservation", "ExclusivePhysicalOwner",
           "ObservedCutoffMatchesAttempt")
 
-# TLC 2.19, tlc2.output.EC and MP (revision 5a47802).
+TLC_VERSION = "2026.12.16.022133 (rev: 7c00e6c)"
+# TLC tool protocol: tlc2.output.EC and MP.
 VERSION, BFS, INIT, FINISHED = 2262, 2187, 2189, 2186
 INIT_DONE = (2190, 2191)
 SUCCESS, STATS = 2193, 2199
@@ -143,7 +144,7 @@ def accept(run, check, model_sha256, dependencies=()):
                 for path in (run.source, *(path for path, _ in run.dependencies))),
             "TLC did not parse the staged model and its declared imports")
     require(events and events[0].code == VERSION
-            and re.fullmatch(r"TLC2 Version 2\.19 .+\(rev: 5a47802\)", events[0].payload),
+            and events[0].payload == f"TLC2 Version {TLC_VERSION}",
             "wrong TLC version")
     codes = [event.code for event in events]
     require(codes.count(BFS) == codes.count(INIT) == codes.count(FINISHED) == 1
@@ -164,7 +165,7 @@ def accept(run, check, model_sha256, dependencies=()):
     if check.temporal_violation:
         require(check.property and run.exit_code == 13 and SUCCESS not in codes
                 and [(event.code, event.payload.strip()) for event in errors if event.code != COUNTER_EXAMPLE]
-                == [(TEMPORAL_VIOLATED, "Temporal properties were violated.")],
+                == [(TEMPORAL_VIOLATED, f"Temporal property {check.property} was violated.")],
                 "TLC did not refute the configured temporal property")
         trace = [event for event in events if event.severity == 4]
         return {"violated_property": check.property, "recurring_states": recurring_states(trace)}
@@ -180,7 +181,7 @@ def accept(run, check, model_sha256, dependencies=()):
         require(len(temporal) >= 2 and temporal[-1].code == TEMPORAL_END
                 and temporal[-2].code == TEMPORAL_START, "temporal checking did not finish")
         complete = COMPLETE_TEMPORAL.fullmatch(temporal[-2].payload)
-        # TLC 2.19 LiveCheck sums graph sizes over all branches. The supported
+        # LiveCheck sums graph sizes over all branches. The supported
         # checks here expect one full reachable graph per branch.
         require(complete and int(complete[1] or 1) == check.temporal_branches
                 and int(complete[2].replace(",", "")) == distinct * check.temporal_branches
@@ -241,7 +242,7 @@ def publish(output, owner, check, result, *, assumptions=()):
                  **{path.name: digest for path, digest in observed.dependencies},
                  "Model.cfg": hashlib.sha256(observed.config.encode()).hexdigest()},
         features=("bfs", "workers=1", "fp=0", f"check_deadlock={check.check_deadlock}"),
-        tools={"tlc": "2.19 (5a47802)"},
+        tools={"tlc": TLC_VERSION},
         properties=check.invariants + ((check.property,) if check.property else ()),
     )
     write_receipt(output, identity,
@@ -267,6 +268,8 @@ def result_contract(tlc, model, output):
     model_sha256 = hashlib.sha256(model.read_bytes()).hexdigest()
     result = run(tlc, model, output, expected)
     complete = result[0]
+    reject("wrong TLC build", replace(complete, log=complete.log.replace(TLC_VERSION, "unknown", 1)),
+           expected, model_sha256, "wrong TLC version")
     reject("truncated TLC output", replace(complete, log=complete.log.rsplit("\n", 2)[0]), expected,
            model_sha256, "truncated TLC message")
     missing, _, _ = run(tlc, model, output, replace(expected, name="no-invariant", invariants=()))

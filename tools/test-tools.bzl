@@ -56,7 +56,7 @@ def _test_tools_impl(ctx):
     )
     locked_nix_package(
         name = "admission_model_tools",
-        attribute_path = "tlaplus",
+        nix_file = Label("//tools/host:tlc.nix"),
         build_file_content = 'package(default_visibility = ["//visibility:public"])\nexports_files(["bin/tlc", "share/java/tla2tools.jar"])\n',
     )
     http_archive(

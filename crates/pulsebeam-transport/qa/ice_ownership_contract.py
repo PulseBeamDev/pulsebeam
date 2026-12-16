@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from admission_model_contract import Check, require, run
+from admission_model_contract import TLC_VERSION, Check, require, run
 from proof_receipt import proof_identity, write_receipt
 from proof_resources import measure
 
@@ -45,7 +45,7 @@ def main():
     identity = proof_identity(
         owner="//crates/pulsebeam-transport:ice_demux_proof", engine="tlc", sources=sources,
         features=("bfs", "workers=1", "fp=0", "check_deadlock=False"),
-        tools={"tlc": "2.19 (5a47802)"}, properties=INVARIANTS + ("overlap_reachable",),
+        tools={"tlc": TLC_VERSION}, properties=INVARIANTS + ("overlap_reachable",),
     )
     write_receipt(output, identity,
                   domain="Two independent binding slots, three generations per slot, one held command per slot",

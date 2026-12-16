@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 from time import monotonic
 
+from admission_model_contract import TLC_VERSION
 from catalog_owner_contract import WATCH, exact_test
 from catalog_watch_recovery_contract import action_alphabet, export_trace, recovery_witness
 from proof_receipt import proof_identity, require, write_receipt
@@ -79,7 +80,7 @@ def main():
             "server-unit-tests": sha256(args.server), "agent-core-unit-tests": sha256(args.agent),
         },
         features=("shared-catalog-datagrams", "paused-controller-clock"),
-        tools={"tlc": "2.19 (5a47802)", "runner": "Rust libtest exact witnesses"},
+        tools={"tlc": TLC_VERSION, "runner": "Rust libtest exact witnesses"},
         properties=("MissedWakeCurrentPublication", "CoherentRevision", "ClosePreservesReceiver",
                     "ExcessQueryRefused", "ExactCutAndWrongGenerationFence", "RevokedWatchFence"),
     )
