@@ -30,7 +30,7 @@ alias(
     name = "smoke_root",
     actual = select({
         ":alternate": "@crates//:anyhow",
-        "//conditions:default": "@crates//:arrayvec",
+        "//conditions:default": "@crates//:serde",
     }),
 )
 
