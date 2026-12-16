@@ -54,10 +54,21 @@ def carrier_trace(witness, carrier):
     joined = {e["candidate"] for e in records if e["event"] == "reserved"}
     candidates = [e["candidate"] for e in records if e["event"] == "socket_install"
                   and e["candidate"] in joined and e["carrier"] == carrier and e["accepted"] is True]
-    require(len(set(candidates)) == (2 if carrier == "lite" else 1), f"unexpected joined {carrier} installs")
+    require(len(candidates) == len(joined) == (3 if carrier == "lite" else 1)
+            and set(candidates) == joined, f"unexpected joined {carrier} installs")
     chains = [install_chain(records, candidate, carrier) for candidate in candidates]
     if carrier == "lite":
-        (_, first), (second, _) = chains
+        (_, first), (_, viewer), (second, replacement) = chains
+        answers = [e for e in records if e["event"] == "publisher_bootstrap"]
+        require(len(answers) == 2 and answers[0]["successor"] is False and answers[1]["successor"] is True
+                and answers[0]["candidate"] == first["candidate"]
+                and answers[1]["candidate"] == replacement["candidate"]
+                and records.index(first) < records.index(answers[0]) < records.index(viewer)
+                and records.index(replacement) < records.index(answers[1]),
+                "Lite installs did not match the publisher's bootstrap responses")
+        require(len({e["transport"] for e in (first, viewer, replacement)}) == 3
+                and first["project"] == viewer["project"] == replacement["project"],
+                "Lite viewer did not join on an independent transport in the same project")
         # The edge expires the failed path before the client times out. The
         # successor presents its receipt but has no live predecessor to fence.
         prior = [e for e in records if e.get("predecessor") == first["candidate"]]
@@ -66,9 +77,8 @@ def carrier_trace(witness, carrier):
         require(len(cutoffs) == 2 and {e["part"] for e in cutoffs} == {"Socket", "Endpoint"}
                 and all(e["accepted"] is True and e["generation"] == retired["generation"]
                         and e["transport"] == first["transport"]
-                        and records.index(first) < records.index(e) < records.index(retired) for e in cutoffs)
-                and records.index(retired) < records.index(second)
-                and first["project"] == second["project"] and first["transport"] != second["transport"],
+                        and records.index(viewer) < records.index(e) < records.index(retired) for e in cutoffs)
+                and records.index(retired) < records.index(second),
                 "Lite replacement did not follow the failed transport's cutoff")
     return candidates
 
@@ -331,18 +341,21 @@ def main():
         (out / f"{carrier}-install-witness.json").write_text(json.dumps(witness, indent=2) + "\n")
         candidates = carrier_trace(witness, carrier)
         print(f"{carrier}: checked {len(candidates)} live joined install chains")
-        candidate = candidates[0]
         records = witness["events"]
-        index = next(i for i, e in enumerate(records)
-                     if e["event"] == "socket_install" and e["candidate"] == candidate)
-        field, wrong = "transport", "different-incarnation"
-        changed = {**records[index], field: wrong}
-        try:
-            carrier_trace({**witness, "events": records[:index] + [changed] + records[index + 1:]}, carrier)
-        except TraceError:
-            print(f"{carrier}: wrong {field} rejected")
-        else:
-            raise TraceError(f"{carrier}: wrong {field} was accepted")
+        for event in records:
+            if event["event"] == "socket_install" and event["candidate"] in candidates:
+                field, wrong = "transport", "different-incarnation"
+            elif event["event"] == "publisher_bootstrap":
+                field, wrong = "candidate", candidates[1]
+            else:
+                continue
+            changed = [{**e, field: wrong} if e is event else e for e in records]
+            try:
+                carrier_trace({**witness, "events": changed}, carrier)
+            except TraceError:
+                print(f"{carrier}: wrong {event['event']} {field} rejected")
+            else:
+                raise TraceError(f"{carrier}: wrong {event['event']} {field} was accepted")
 
 
 if __name__ == "__main__":

@@ -17,8 +17,14 @@ impl Signaling for Routes {
             let attempt = self.accepted.get();
             ensure!(attempt < 2 && create.successor_receipt.is_some() == (attempt == 1));
             self.accepted.set(attempt + 1);
+            let mut answer: Bootstrap = serde_json::from_slice(&response.body)?;
+            tracing::info!(
+                target: "pulsebeam::admission_refinement",
+                event = "publisher_bootstrap",
+                candidate = %answer.connection_id,
+                successor = create.successor_receipt.is_some(),
+            );
             if attempt == 0 {
-                let mut answer: Bootstrap = serde_json::from_slice(&response.body)?;
                 let (ufrag, password, fingerprint, _) = answer.association.into_parameters();
                 answer.association = UdpAssociation::new(
                     AssociationRole::Edge,
