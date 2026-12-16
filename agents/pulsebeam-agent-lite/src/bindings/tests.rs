@@ -615,16 +615,18 @@ fn resource_gone_fences_pending_input_and_partial_assembly() {
             &primary.packet.payload,
         )
         .unwrap();
-    let report = pump::Event {
+    let header = primary.packet.header;
+    let sender_report = |arrival| pump::Event {
         generation: GEN,
         inner: Event::SenderReport(SenderReport {
-            arrival: at,
-            ssrc: primary.packet.header.ssrc,
+            arrival,
+            ssrc: header.ssrc,
             ntp_seconds: 1,
             ntp_fraction: 0,
-            rtp_timestamp: primary.packet.header.timestamp,
+            rtp_timestamp: header.timestamp,
         }),
     };
+    let report = sender_report(at);
     assert!(
         matches!(bindings.feedback(&report), Some(Feedback::Sender(scope, _)) if scope == primary.scope)
     );
@@ -653,6 +655,11 @@ fn resource_gone_fences_pending_input_and_partial_assembly() {
     assert!(!observe(&mut bindings, &mut control, &waiting(3), at));
     assert!(bindings.primary(&event).is_none());
     assert_eq!(bindings.live(resource).unwrap().scope, scope);
+    assert!(bindings.feedback(&report).is_none());
+    let report = sender_report(at);
+    assert!(
+        matches!(bindings.feedback(&report), Some(Feedback::Sender(current, _)) if current == scope)
+    );
     let denied = wire::Failure {
         code: wire::FailureCode::PermissionDenied.into(),
         ..Default::default()
