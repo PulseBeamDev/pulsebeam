@@ -577,6 +577,7 @@ py_test(
 test_suite(
     name = "media_qualification_stage",
     tests = [
+        ":endpoint_media_opus_lifetime_same_worker",
         ":media_fast",
         ":media_qualification",
         ":protected_picture_contract",
