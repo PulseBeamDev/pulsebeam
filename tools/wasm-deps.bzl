@@ -6,7 +6,6 @@ WASM_DEPS = {
         "@wasm_crates//:futures-channel",
         "@wasm_crates//:js-sys",
         "@wasm_crates//:log",
-        "@wasm_crates//:spin",
         "@wasm_crates//:serde",
         "@wasm_crates//:thiserror",
         "@wasm_crates//:uniffi",

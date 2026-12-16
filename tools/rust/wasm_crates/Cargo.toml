@@ -10,7 +10,6 @@ path = "../empty.rs"
 futures-channel = { version = "0.3.33", default-features = true, features = [] }
 js-sys = { version = "0.3.104", default-features = true, features = [] }
 log = { version = "0.4", default-features = true, features = [] }
-spin = { version = "0.10.0", default-features = true, features = [] }
 serde = { version = "1", default-features = true, features = ["derive"] }
 thiserror = { version = "2.0", default-features = true, features = [] }
 uniffi = { version = "=0.31.0", default-features = false, features = ["wasm-unstable-single-threaded"] }
