@@ -536,7 +536,7 @@ async fn exact_subscriptions_revoke_only_denied_grants_and_never_reopen_them() {
         .lifecycle
         .reconcile(TrackAncestry::from_track(&sources[1]), &actor.core.registry);
     assert!(
-        matches!(removed.operations.as_slice(),[TrackLifecycleOperation::Revoke(grant)] if grant.same_grant(&second))
+        matches!(removed.operations.as_slice(),[TrackLifecycleOperation::Revoke(grant, _)] if grant.same_grant(&second))
     );
     assert!(!second.is_live());
     let preserved = actor

@@ -430,6 +430,9 @@ const API_COMMAND_BUDGET: usize = 16;
 const MAX_PENDING_MATERIALIZATIONS: usize = API_COMMAND_BUDGET;
 const SOCKET_COMMAND_EGRESS_BUDGET: usize = 64;
 const PENDING_NATIVE_DELETE_BYTES: usize = 64 * 1024;
+const CUTOFF_WRITER_BYTES: usize =
+    std::mem::size_of::<(oneshot::Sender<()>, oneshot::Receiver<()>)>();
+pub(super) const MAX_CUTOFF_WRITERS: usize = PENDING_NATIVE_DELETE_BYTES / CUTOFF_WRITER_BYTES;
 const NATIVE_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 type DeleteWaiters = arrayvec::ArrayVec<oneshot::Sender<()>, 4>;
 
@@ -2040,29 +2043,22 @@ impl ControllerActor {
                 &self.core.registry,
             )
         };
-        let writers = if receiver_cutoff {
-            1
-        } else {
-            outcome
-                .iter()
-                .flat_map(|outcome| &outcome.operations)
-                .filter(|op| matches!(op, TrackLifecycleOperation::Revoke(_)))
-                .count()
-        };
-        let bytes = writers
-            .saturating_mul(std::mem::size_of::<(
-                oneshot::Sender<()>,
-                oneshot::Receiver<()>,
-            )>())
+        let mut writers = Default::default();
+        if let Some(mut outcome) = outcome {
+            writers = std::mem::take(&mut outcome.writers);
+            self.publish_track_lifecycle(outcome);
+        }
+        let mut acks = writers.pending;
+        let bytes = acks
+            .len()
+            .saturating_add(usize::from(receiver_cutoff))
+            .saturating_mul(CUTOFF_WRITER_BYTES)
             .saturating_add(std::mem::size_of::<NativeDeletionCompletion>().saturating_mul(2))
             .saturating_add(std::mem::size_of::<NativeDeleteReply>());
-        let mut acks = Vec::new();
         let admitted = reference != 0
+            && !writers.failed
             && self.deletion_bytes.saturating_add(bytes) <= PENDING_NATIVE_DELETE_BYTES
-            && acks.try_reserve_exact(writers).is_ok();
-        if let Some(outcome) = outcome {
-            self.stage_lifecycle(outcome, (admitted && !receiver_cutoff).then_some(&mut acks));
-        }
+            && (!receiver_cutoff || acks.try_reserve_exact(1).is_ok());
         if !admitted {
             self.release_deletion(NativeDeletionCompletion {
                 bytes: 0,
@@ -2315,26 +2311,18 @@ impl ControllerActor {
 }
 
 impl ControllerActor {
-    fn stage_lifecycle(
-        &mut self,
-        outcome: TrackLifecycleOutcome,
-        mut receipts: Option<&mut Vec<oneshot::Receiver<()>>>,
-    ) {
+    fn publish_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
         if let Some(scope) = outcome.withdraw_import
             && let Some(links) = &mut self.links
         {
             links.withdraw_import(scope);
         }
         for operation in outcome.operations {
-            self.stage_operation(operation, receipts.as_deref_mut());
+            self.stage_operation(operation);
         }
     }
 
-    fn stage_operation(
-        &mut self,
-        op: TrackLifecycleOperation,
-        receipts: Option<&mut Vec<oneshot::Receiver<()>>>,
-    ) {
+    fn stage_operation(&mut self, op: TrackLifecycleOperation) {
         let connection = op.connection();
         let Some(control) = self.core.registry.control(connection) else {
             return;
@@ -2357,21 +2345,12 @@ impl ControllerActor {
                     source,
                     selected_encoding,
                 } => EndpointChange::install(grant, source, selected_encoding),
-                TrackLifecycleOperation::Revoke(grant) => {
+                TrackLifecycleOperation::Revoke(grant, done) => {
                     debug_assert!(!grant.is_live());
-                    let done = receipts.map(|receipts| {
-                        let (tx, rx) = oneshot::channel();
-                        receipts.push(rx);
-                        tx
-                    });
                     EndpointChange::Fence(WriterFence::Revoke(grant, done))
                 }
             };
         control.offer(change);
-    }
-
-    fn publish_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
-        self.stage_lifecycle(outcome, None);
     }
 
     fn stage_peer_wan_live_receive(
@@ -5958,19 +5937,33 @@ mod replacement_tests {
             connection_id(1),
             EndpointEvent::TrackPublished(first.clone()),
         ));
-        actor.handle_endpoint_event((
-            connection_id(3),
-            EndpointEvent::OwnedSubscriptionSet {
-                request: super::super::topology::OwnedSubscription {
-                    source_room: ProjectRoomKey::fixture(room_id),
-                    subscriber,
-                    reference: 1,
-                    track: first.id(),
-                    lifetime: actor.lifecycle.lifetime(first.id()),
-                    enabled: true,
+        let mut set = |enabled| {
+            actor.handle_endpoint_event((
+                connection_id(3),
+                EndpointEvent::OwnedSubscriptionSet {
+                    request: super::super::topology::OwnedSubscription {
+                        source_room: ProjectRoomKey::fixture(room_id),
+                        subscriber,
+                        reference: 1,
+                        track: first.id(),
+                        lifetime: actor.lifecycle.lifetime(first.id()),
+                        enabled,
+                    },
                 },
-            },
-        ));
+            ));
+        };
+        set(true);
+        set(false);
+        set(true);
+        let (previous, draining) = subscriber_input
+            .changes()
+            .find_map(|change| match change {
+                EndpointChange::Fence(WriterFence::Revoke(grant, Some(done))) => {
+                    Some((grant, done))
+                }
+                _ => None,
+            })
+            .unwrap();
         let control = actor.native_connections.remove(&connection_id(1)).unwrap();
         actor.handle_endpoint_event((
             connection_id(1),
@@ -6001,6 +5994,8 @@ mod replacement_tests {
             .unwrap();
         assert_eq!(grant.connection(), connection_id(3));
         assert!(!grant.is_live());
+        assert!(!previous.same_grant(&grant));
+        assert_eq!(previous.target(), grant.target());
         actor.handle_endpoint_event((
             connection_id(1),
             EndpointEvent::OwnedTrackUnpublished {
@@ -6018,6 +6013,9 @@ mod replacement_tests {
         assert!(actor.deletion_rx.try_recv().is_err());
 
         done.send(()).unwrap();
+        pulsebeam_runtime::task::yield_now().await;
+        assert!(actor.deletion_rx.try_recv().is_err());
+        draining.send(()).unwrap();
         for _ in 0..2 {
             let completed = actor.deletion_rx.recv().await.unwrap();
             actor.release_deletion(completed);

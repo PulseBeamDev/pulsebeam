@@ -480,6 +480,11 @@ impl DirectRtpFixture {
 
         let revoked = self.grants.replace(self.publication, &Default::default());
         assert!(revoked.closed[0].same_grant(&exact));
+        let (withdraw, mut predecessor) = oneshot::channel();
+        execution.fence_writer(
+            connection,
+            WriterFence::Revoke(exact.clone(), Some(withdraw)),
+        );
         let (done, mut retired) = oneshot::channel();
         let revoke = |execution: &mut Bindings, grant, done| {
             if let Some(reference) = receiver {
@@ -516,6 +521,7 @@ impl DirectRtpFixture {
         assert!(execution.udp_rx.try_recv().is_err());
         assert!(matches!(retired.try_recv(), Err(Empty)));
         assert!(matches!(repeated.try_recv(), Err(Empty)));
+        assert!(matches!(predecessor.try_recv(), Err(Empty)));
         assert!(unrelated.try_recv().is_ok());
         assert!(stop.is_cancelled());
         let now = Instant::now();
@@ -525,6 +531,7 @@ impl DirectRtpFixture {
         execution.poll_rtc(self.receiver, now);
         assert!(retired.try_recv().is_ok());
         assert!(repeated.try_recv().is_ok());
+        assert!(predecessor.try_recv().is_ok());
         assert!(!other_stop.is_cancelled());
         assert!(exact_successor.is_live());
     }

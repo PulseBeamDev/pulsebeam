@@ -3,6 +3,7 @@ use std::{
     num::NonZeroUsize,
 };
 
+use pulsebeam_runtime::sync::oneshot;
 use vstd::prelude::*;
 
 use crate::{
@@ -49,7 +50,7 @@ pub(super) enum TrackLifecycleOperation {
         selected_encoding: Option<RtpSourceEncoding>,
     },
     MatchImport(Grant),
-    Revoke(Grant),
+    Revoke(Grant, Option<oneshot::Sender<()>>),
     ParticipantEffect {
         connection: ConnectionId,
         effect: ParticipantEffect,
@@ -60,7 +61,7 @@ pub(super) enum TrackLifecycleOperation {
 impl TrackLifecycleOperation {
     pub(super) fn connection(&self) -> ConnectionId {
         match self {
-            Self::Install { grant, .. } | Self::MatchImport(grant) | Self::Revoke(grant) => {
+            Self::Install { grant, .. } | Self::MatchImport(grant) | Self::Revoke(grant, _) => {
                 grant.connection()
             }
             Self::ParticipantEffect { connection, .. } => *connection,
@@ -68,13 +69,53 @@ impl TrackLifecycleOperation {
     }
 }
 
+// A grant leaves Interests before its last TCP frame necessarily settles.
+// Only the owning publication can collect these withdrawals at unpublish.
+#[derive(Default)]
+pub(super) struct WriterReceipts {
+    pub(super) pending: Vec<oneshot::Receiver<()>>,
+    pub(super) failed: bool,
+}
+
+impl WriterReceipts {
+    fn reserve(&mut self, additional: usize) -> bool {
+        use oneshot::error::TryRecvError;
+        self.pending.retain_mut(|receipt| match receipt.try_recv() {
+            Ok(()) => false,
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Closed) => {
+                self.failed = true;
+                false
+            }
+        });
+        self.failed |= self.pending.len().saturating_add(additional)
+            > super::controller::MAX_CUTOFF_WRITERS
+            || self.pending.try_reserve_exact(additional).is_err();
+        !self.failed
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TrackLifecycleOutcome {
+    pub(super) writers: WriterReceipts,
     pub(super) withdraw_import: Option<super::link::wan::ImportScope>,
     pub(super) operations: Vec<TrackLifecycleOperation>,
 }
 
 impl TrackLifecycleOutcome {
+    fn revoke(&mut self, grants: Vec<Grant>, receipts: Option<&mut WriterReceipts>) {
+        let mut receipts = receipts.and_then(|group| group.reserve(grants.len()).then_some(group));
+        for grant in grants {
+            let done = receipts.as_deref_mut().map(|group| {
+                let (tx, rx) = oneshot::channel();
+                group.pending.push(rx);
+                tx
+            });
+            self.operations
+                .push(TrackLifecycleOperation::Revoke(grant, done));
+        }
+    }
+
     fn participant(
         &mut self,
         topology: &TrackTopology,
@@ -121,6 +162,7 @@ pub(crate) struct TrackLifecycle {
         arrayvec::ArrayVec<LocalRtpSource, { crate::track::MAX_SIMULCAST_LAYERS }>,
     >,
     fabric_subscribers: crate::fabric::subscriber::Interests,
+    draining: HashMap<PublicationKey, WriterReceipts>,
     generation: u64,
 }
 
@@ -133,6 +175,7 @@ impl TrackLifecycle {
             routed_ingress: HashMap::new(),
             local_rtp_sources: HashMap::new(),
             fabric_subscribers: Default::default(),
+            draining: HashMap::new(),
             generation: 0,
         }
     }
@@ -1027,12 +1070,9 @@ impl TrackLifecycle {
         }
         let had_viewers = self.fabric_subscribers.has_viewers(publication_id);
         let change = self.fabric_subscribers.replace(publication_id, &targets);
-        stager.operations.extend(
-            change
-                .closed
-                .into_iter()
-                .map(TrackLifecycleOperation::Revoke),
-        );
+        let receipts = (!change.closed.is_empty() && origin.is_some_and(|meta| meta.native_rtc))
+            .then(|| self.draining.entry(publication_id).or_default());
+        stager.revoke(change.closed, receipts);
         if imported {
             stager.operations.extend(
                 change
@@ -1105,12 +1145,17 @@ impl TrackLifecycle {
         let change = self
             .fabric_subscribers
             .replace(publication_id, &Default::default());
-        stager.operations.extend(
-            change
-                .closed
-                .into_iter()
-                .map(TrackLifecycleOperation::Revoke),
-        );
+        let mut writers = self.draining.remove(&publication_id).unwrap_or_default();
+        let owned = !self.ingress.contains_key(&identity)
+            && self
+                .topology
+                .track(identity)
+                .and_then(|track| {
+                    registry.get_incarnation(identity.publisher, track.meta().connection_id)
+                })
+                .is_some_and(|meta| meta.native_rtc);
+        stager.revoke(change.closed, owned.then_some(&mut writers));
+        stager.writers = writers;
         for (connection, reference, _) in self.topology.receivers(identity.room_id, publication_id)
         {
             let Some((_, meta)) = registry.get_connection(connection) else {
@@ -2275,7 +2320,7 @@ mod tests {
             let mut ended = std::collections::BTreeSet::new();
             for operation in end.operations {
                 match operation {
-                    TrackLifecycleOperation::Revoke(grant) => {
+                    TrackLifecycleOperation::Revoke(grant, _) => {
                         assert_eq!(grant.publication(), publication);
                         assert_eq!(grant.connection(), receivers[1]);
                         assert!(!grant.is_live());
