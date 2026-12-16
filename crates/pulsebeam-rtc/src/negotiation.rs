@@ -2055,7 +2055,7 @@ impl DeterministicP256Key {
             .map_err(|_| NegotiationError(AcceptError::CryptographicFailure))?;
         let public_key = signing_key
             .verifying_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .into();
         Ok(Self {

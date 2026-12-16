@@ -59,9 +59,9 @@ opus = "=0.4.0"
 rand = "0.10.1"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11.3"
-str0m = { git = "https://github.com/algesten/str0m.git", rev = "aacd6082b6311643337d7ce4d92fd052bc3ee64b", default-features = false, features = ["aws-lc-rs"] }
-is = { git = "https://github.com/algesten/str0m.git", rev = "aacd6082b6311643337d7ce4d92fd052bc3ee64b", default-features = false, features = ["sha1"] }
-str0m-proto = { git = "https://github.com/algesten/str0m.git", rev = "aacd6082b6311643337d7ce4d92fd052bc3ee64b", default-features = false }
+str0m = { git = "https://github.com/algesten/str0m.git", rev = "ad51d55da3497b179d89d308fd29343eb84d2e00", default-features = false, features = ["aws-lc-rs"] }
+is = { git = "https://github.com/algesten/str0m.git", rev = "ad51d55da3497b179d89d308fd29343eb84d2e00", default-features = false, features = ["sha1"] }
+str0m-proto = { git = "https://github.com/algesten/str0m.git", rev = "ad51d55da3497b179d89d308fd29343eb84d2e00", default-features = false }
 thiserror = "2.0"
 tokio = { version = "1.53.3", features = ["full", "test-util", "tracing"] }
 tokio-util = "0.7.18"
@@ -73,7 +73,7 @@ pulsebeam-proto = { package = "pulsebeam-proto", version = "0.3.2", path = "crat
 
 [patch.crates-io]
 # Share SRTP profile selection with str0m through one upstream source.
-dimpl = { git = "https://github.com/algesten/dimpl.git", rev = "2123bfa6de582d7612471633aff530ffc1f17c51" }
+dimpl = { git = "https://github.com/algesten/dimpl.git", rev = "98002f31ce630a18d8334de657703ef600bcd3f7" }
 # The published derive crate pins an indexmap older than the workspace supports.
 bolero-generator-derive = { git = "https://github.com/camshaft/bolero.git", rev = "968b6b3510acbc22123e035278b1665e671a4c21" }
 

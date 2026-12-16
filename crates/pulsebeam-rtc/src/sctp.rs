@@ -78,7 +78,7 @@ pub(crate) const fn receive_message_bytes(limits: ConnectionLimits) -> usize {
 }
 
 pub(crate) const fn buffer_limits(limits: ConnectionLimits) -> Option<BufferLimits> {
-    // dcSCTP 0.1.14 stops accepting DATA at 90% of this window, even for
+    // dcSCTP 0.1.17 stops accepting DATA at 90% of this window, even for
     // the final fragment. Leave margin above 10/9 for its f32 conversion.
     let message = receive_message_bytes(limits);
     let Some(window) = message.checked_add(message.div_ceil(8)) else {
@@ -149,7 +149,7 @@ pub(crate) struct Association {
     native_drain_exhausted: bool,
 }
 
-// SAFETY: dcsctp 0.1.14 uses Rc/RefCell only to share bookkeeping inside one
+// SAFETY: dcsctp 0.1.17 uses Rc/RefCell only to share bookkeeping inside one
 // Socket. Association uniquely owns that socket, never exposes a dcsctp handle,
 // and all access requires &mut self, so moving the complete ownership graph to
 // another thread cannot create concurrent access or a cross-thread drop race.
