@@ -1520,13 +1520,6 @@ impl ParticipantHandle {
                 .is_some_and(|deadline| Instant::now() < deadline)
     }
 
-    /// Media payload the SFU forwarded *to this participant* in the current window.
-    fn forwarded_media(&self) -> u64 {
-        self.participant_id()
-            .map(|id| pulsebeam::sim_metrics::forwarded_media_bytes(&id))
-            .unwrap_or(0)
-    }
-
     fn snapshot_interval(&mut self) {
         self.shared.interval_audio_sources.lock().unwrap().clear();
         self.native_origin_interval = Instant::now();
@@ -5703,7 +5696,6 @@ pub struct LinkReport {
     /// Actual native interval bytes, unavailable without two fresh reports in
     /// the same generation. Diagnostics do not invent an initial zero sample.
     pub received_bytes: Option<u64>,
-    pub forwarded_media_bytes: u64,
     pub decoded_video: BTreeMap<&'static str, u64>,
     /// Allocation passes recorded. Zero means the plan never exercised this participant, which a
     /// caller must not confuse with healthy behaviour.
@@ -5782,16 +5774,6 @@ impl LinkReport {
         pct(self.congestion_drops as f64, offered as f64)
     }
 
-    /// SFU forwarded-byte / received-transport-byte ratio, for diagnostics only.
-    /// This is not receiver efficiency and can exceed 100% under loss.
-    #[allow(dead_code)] // Report accessor, kept alongside the rest of the surface.
-    pub fn media_percent(&self) -> Option<f64> {
-        Some(pct(
-            self.forwarded_media_bytes as f64,
-            self.received_bytes? as f64,
-        ))
-    }
-
     /// What the controller ought to have found: the lesser of what was asked for and what the
     /// link could give. The reference that stays meaningful in both regimes.
     pub fn need_bps(&self) -> u64 {
@@ -5862,7 +5844,6 @@ fn measure(handle: &ParticipantHandle, ip: IpAddr, window: Duration) -> LinkRepo
         capacity_fixed: pulsebeam_runtime::net::shaper::capacity_is_fixed(ip),
         window,
         received_bytes: handle.interval_delta(|stats| stats.bytes_received).ok(),
-        forwarded_media_bytes: handle.forwarded_media(),
         decoded_video: BTreeMap::new(),
         samples: series.len(),
         estimate_last_bps: series.last().map(|s| s.1).unwrap_or(0),
@@ -5892,8 +5873,6 @@ fn report_metrics(handle: &ParticipantHandle, ip: IpAddr, window: Duration) -> S
     let now = tokio::time::Instant::now();
     let stats = pulsebeam_runtime::net::shaper::stats(ip);
     let capacity = pulsebeam_runtime::net::shaper::capacity_at(ip, now);
-    let received = handle.interval_delta(|stats| stats.bytes_received);
-    let forwarded = handle.forwarded_media();
 
     let series = handle
         .shared
@@ -5906,6 +5885,7 @@ fn report_metrics(handle: &ParticipantHandle, ip: IpAddr, window: Duration) -> S
 
     let mut out = String::new();
     let fixed = pulsebeam_runtime::net::shaper::capacity_is_fixed(ip);
+    let received = handle.interval_delta(|stats| stats.bytes_received);
     match (capacity, received.as_ref()) {
         (capacity, Err(reason)) => out.push_str(&format!(
             "capacity {capacity:?} bps | received unavailable ({reason})"
@@ -5967,7 +5947,7 @@ fn report_metrics(handle: &ParticipantHandle, ip: IpAddr, window: Duration) -> S
 
     let offered = stats.delivered + stats.dropped_overflow;
     out.push_str(&format!(
-        " | qoe {} fps={:.1} key={} undecodable={} torn={} ttff={:?} freeze={:?}/{:.0}% | queue standing {:?} max {:?} | congestion loss {:.2}% ({}/{offered}) | link loss {} | forwarded/rx {}",
+        " | qoe {} fps={:.1} key={} undecodable={} torn={} ttff={:?} freeze={:?}/{:.0}% | queue standing {:?} max {:?} | congestion loss {:.2}% ({}/{offered}) | link loss {}",
         qoe_now.frames,
         qoe_now.mean_fps,
         qoe_now.keyframes,
@@ -5981,10 +5961,6 @@ fn report_metrics(handle: &ParticipantHandle, ip: IpAddr, window: Duration) -> S
         pct(stats.dropped_overflow as f64, offered as f64),
         stats.dropped_overflow,
         stats.dropped_loss,
-        match received {
-            Ok(bytes) => format!("{:.1}%", pct(forwarded as f64, bytes as f64)),
-            Err(reason) => format!("unavailable ({reason})"),
-        },
     ));
     out
 }

@@ -241,7 +241,7 @@ impl Pair {
                 let output = if let Some(observer) = observer.as_deref_mut() {
                     connection.transport.poll_output(Some(observer))
                 } else {
-                    connection.poll_transport()
+                    connection.poll_transport().0
                 };
                 match output {
                     TransportPollOutput::Event(event) => {
@@ -2393,7 +2393,7 @@ impl NativePublisherUdp {
                 let output = if let Some(observer) = observer.as_deref_mut() {
                     publisher.transport.poll_output(Some(observer))
                 } else {
-                    publisher.poll_transport()
+                    publisher.poll_transport().0
                 };
                 match output {
                     TransportPollOutput::Event(event) => publisher.handle_event(now, *event, sink),
@@ -2659,7 +2659,7 @@ impl NativeParticipantUdp {
         });
         let _ = receiver.transport.receive_pending();
         for _ in 0..64 {
-            match receiver.poll_transport() {
+            match receiver.poll_transport().0 {
                 TransportPollOutput::Event(e) => receiver.handle_event(self.now, *e, &mut sink),
                 TransportPollOutput::Closed(reason) => panic!("Native receiver closed: {reason:?}"),
                 TransportPollOutput::Transmit
@@ -4048,6 +4048,35 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
     assert_eq!(rx.received.len(), 4);
     for (sample, packet) in [3, 4, 5, 7].into_iter().zip(rx.received) {
         assert_eq!(packet.payload.as_ref(), [sample; 800]);
+    }
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn authenticated_burst_yields_after_four_primaries_and_parks_after_drain() {
+    let DirectVideo {
+        mut tx,
+        tx_mid,
+        tx_pt,
+        mut path,
+        ..
+    } = direct_whip_video(pulsebeam_core::fabric::Profile::H264);
+    path.install();
+    path.drive_fabric();
+    let capacity = path.available_ingress();
+    let (mut ready, wake) = pulsebeam_runtime::rt::EndpointWake::pair();
+    let (sender, _) = path.origin.with_sink();
+    for sequence in 97..106 {
+        write_direct_video(&mut tx, tx_mid, tx_pt, sequence, None);
+        tx.clock.monotonic += Duration::from_millis(1);
+        tx.enqueue_peer(sender);
+    }
+    sender.wake = wake;
+    for admitted in [4, 8, 9] {
+        let (sender, mut sink) = path.origin.with_sink();
+        let turn = sender.turn(tx.clock.monotonic, &mut sink);
+        assert!(turn.deadline.is_none_or(|at| at > tx.clock.monotonic));
+        assert_eq!(capacity - path.available_ingress(), admitted);
+        assert_eq!(ready.take(), admitted < 9);
     }
 }
 

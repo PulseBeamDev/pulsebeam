@@ -84,8 +84,6 @@ pub fn finish_direct(split: bool, minimum: usize) {
 /// Downstream bandwidth estimate observations, since the last [`reset`].
 #[derive(Debug, Default, Clone)]
 struct Samples {
-    /// SFU media payload bytes per subscriber, excluding transport-generated overhead.
-    forwarded_media_bytes: HashMap<ParticipantId, u64>,
     /// Last forwarding rank per publisher, aggregated across subscribers for diagnostics.
     /// Zero is paused; other ranks use [`pulsebeam_core::simulcast::LayerQuality`].
     forwarded_height: HashMap<ParticipantId, u32>,
@@ -494,30 +492,6 @@ pub fn routing_counter(name: &'static str) -> u64 {
 /// Start a new diagnostic measurement window.
 pub fn reset() {
     SAMPLES.with_borrow_mut(|s| *s = Samples::default());
-}
-
-/// Record diagnostic media payload bytes handed to str0m for forwarding.
-pub fn record_forwarded_media_for(subscriber: ParticipantId, bytes: u64) {
-    SAMPLES.with_borrow_mut(|s| {
-        *s.forwarded_media_bytes.entry(subscriber).or_default() += bytes;
-    });
-}
-
-/// Media payload forwarded since [`reset`].
-pub fn forwarded_media_bytes(subscriber: &str) -> u64 {
-    let Ok(subscriber) = subscriber.parse() else {
-        return 0;
-    };
-    forwarded_media_bytes_for(subscriber)
-}
-
-pub fn forwarded_media_bytes_for(subscriber: ParticipantId) -> u64 {
-    SAMPLES.with_borrow(|s| {
-        s.forwarded_media_bytes
-            .get(&subscriber)
-            .copied()
-            .unwrap_or(0)
-    })
 }
 
 /// Record the selected encoding's measured height in pixels for `origin`'s track.

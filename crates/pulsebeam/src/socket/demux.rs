@@ -249,8 +249,6 @@ impl Demuxer {
         {
             self.work.stun_sniffs = self.work.stun_sniffs.saturating_add(1);
         }
-        #[cfg(feature = "sim")]
-        crate::sim_metrics::record_routing_work("stun_sniffs", 1);
         if !pulsebeam_steer::stun::is_stun(batch.data()) {
             return self.cached(flow);
         }
@@ -259,8 +257,6 @@ impl Demuxer {
         {
             self.work.stun_parses = self.work.stun_parses.saturating_add(1);
         }
-        #[cfg(feature = "sim")]
-        crate::sim_metrics::record_routing_work("stun_parses", 1);
         match pulsebeam_steer::classify_bootstrap(batch.data(), self.scope) {
             pulsebeam_steer::Bootstrap::Candidate(address) => {
                 self.learn(flow, address);
@@ -313,8 +309,6 @@ impl Demuxer {
                 self.work.cache_entries_examined =
                     self.work.cache_entries_examined.saturating_add(1);
             }
-            #[cfg(feature = "sim")]
-            crate::sim_metrics::record_routing_work("cache_entries_examined", 1);
             if local.is_some() {
                 self.binding_evicted.increment(1);
             } else {
@@ -345,9 +339,6 @@ impl Demuxer {
             && pulsebeam_steer::ownership::owns(self.aliases.get(key).map(|a| &a.address), &address)
         {
             self.touch(key, true);
-        } else {
-            #[cfg(feature = "sim")]
-            crate::sim_metrics::record_routing_counter("demux_authentication_stale");
         }
     }
 }
@@ -511,6 +502,7 @@ mod tests {
             demux.demux(&batch(client, vec![0x80, 0x60, 0, 1])),
             Some(expected)
         );
+        assert_eq!(demux.work.stun_sniffs, 4);
         assert_eq!(demux.work.stun_parses, parses);
         assert_eq!(demux.work.cache_entries_examined, 0);
     }

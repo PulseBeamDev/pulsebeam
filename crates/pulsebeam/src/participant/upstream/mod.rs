@@ -96,7 +96,6 @@ pub struct Upstream {
     next_managed: usize,
     managed_slots: BTreeMap<(u8, [u8; 16]), UpstreamSlotKey>,
 }
-pub type UpstreamAllocator = Upstream;
 
 impl Upstream {
     pub(crate) fn new(ctx: LogCtx) -> Self {

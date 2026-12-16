@@ -93,8 +93,6 @@ pub struct Downstream {
     last_desired: Bitrate,
 }
 
-pub type DownstreamAllocator = Downstream;
-
 impl Downstream {
     pub(crate) fn new(ctx: LogCtx) -> Self {
         Self {

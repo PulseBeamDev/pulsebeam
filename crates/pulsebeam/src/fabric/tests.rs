@@ -202,8 +202,14 @@ fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
     assert!(slow.try_receive().is_none());
     assert!(fast.try_receive().is_none());
     assert!(late.try_receive().is_none());
+    drop(fast);
+    assert!(!fast_sink.is_live());
     publisher.publish(packet(last + 1, None));
     turn(&mut service);
+    assert_eq!(
+        slow.try_receive().unwrap().packet.position,
+        u64::from(last + 1)
+    );
     assert_eq!(
         late.try_receive().unwrap().packet.position,
         u64::from(last + 1)

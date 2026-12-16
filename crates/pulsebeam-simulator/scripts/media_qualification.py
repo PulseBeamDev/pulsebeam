@@ -13,7 +13,7 @@ ENDPOINTS = {"native-rtc", "native-rtc-encoded-h264", "web-rtc", "lite", "rtc-wi
 VIDEO = {"AV1", "H264", "VP8", "VP9"}
 CORPUS_SELECTORS = {"other-corpus", "other-corpus+DD"}
 QUALIFIED = {"qualified-encoded", "qualified-decoded", "qualified-displayed"}
-STATUSES = {"-", "observed", "encoded", "warm", "partial", "gap", "blocked", "candidate", "rejected", "legacy"} | QUALIFIED
+STATUSES = {"-", "observed", "encoded", "warm", "partial", "gap", "blocked", "candidate", "rejected"} | QUALIFIED
 WITNESS_FIELDS = (
     "predicate", "source_endpoint", "receiver_endpoint", "direction", "path", "grade",
     "codec", "structure", "admission", "startup", "protection", "fault",

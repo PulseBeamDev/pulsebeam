@@ -127,7 +127,7 @@ impl NativeRtp {
         !self.active.is_empty()
     }
 
-    pub(super) fn poll_stats(&self, upstream: &mut UpstreamAllocator, now: Instant) {
+    pub(super) fn poll_stats(&self, upstream: &mut Upstream, now: Instant) {
         for reference in &self.active {
             if let Some(source) = self.publications.get(reference)
                 && let Some(track) = source.slot.and_then(|slot| upstream.track_mut(slot))

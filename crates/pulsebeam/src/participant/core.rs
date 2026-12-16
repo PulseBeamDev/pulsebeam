@@ -26,9 +26,9 @@ use crate::socket::events::PipelineSinkRef;
 
 use crate::participant::{
     batcher::UdpWork,
-    downstream::DownstreamAllocator,
+    downstream::Downstream,
     transport::{RtcDriver, TransportPollOutput},
-    upstream::{UpstreamAllocator, UpstreamSlotKey},
+    upstream::{MAX_UPSTREAM_SLOT_PER_TYPE, Upstream, UpstreamSlotKey},
 };
 use crate::rtp::fabric_egress::{AdmissionError, CandidatePacket, SenderLeg, SourceMetadata};
 use crate::rtp::fabric_ingress::RtpIngress;
@@ -36,9 +36,8 @@ use crate::track::{self, Track};
 
 const SLOW_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const POLL_WORK_BUDGET: usize = 256;
-// The socket worker drives endpoints twice per tick. A burst of primary
-// packets on either carrier must yield to publication work between batches.
-const PACKET_WORK: usize = POLL_WORK_BUDGET / (crate::fabric::INGRESS_BATCH / 2);
+const PACKETS_PER_TURN: usize = 4;
+const PACKET_WORK: usize = POLL_WORK_BUDGET.div_ceil(PACKETS_PER_TURN);
 const NATIVE_PREPARATION_BUDGET: usize = 32;
 
 #[derive(thiserror::Error, Debug)]
@@ -53,7 +52,7 @@ pub enum DisconnectReason {
     SignalingClosed,
     #[error("Unsupported media direction (must be SendOnly or RecvOnly)")]
     InvalidMediaDirection,
-    #[error("Exceeded maximum upstream tracks: only 2 video and 2 audio allowed")]
+    #[error("Exceeded upstream SDP track limit ({MAX_UPSTREAM_SLOT_PER_TYPE} per media kind)")]
     TooManyUpstreamTracks,
 }
 
@@ -304,9 +303,9 @@ pub struct Connection {
         crate::fabric::PublisherPort,
         pulsebeam_queue::Receiver<crate::fabric::PublisherRequest>,
     )>,
-    downstream: DownstreamAllocator,
+    downstream: Downstream,
     // Warm: touched per poll cycle
-    upstream: UpstreamAllocator,
+    upstream: Upstream,
     sdp_senders: HashMap<Mid, PendingSdpSender>,
     negotiated: NegotiatedResources,
     signaling_profile: SignalingProtocol,
@@ -376,14 +375,14 @@ impl Connection {
             publisher_requests: None,
             participant_id: cfg.participant_id,
             connection_id: cfg.connection_id,
-            upstream: UpstreamAllocator::new(ctx),
+            upstream: Upstream::new(ctx),
             sdp_senders: HashMap::new(),
             negotiated: cfg.resources,
             signaling_profile: cfg.profile,
             media_ingress: HashMap::new(),
             media_egress: Default::default(),
             direct_rtp: None,
-            downstream: DownstreamAllocator::new(ctx),
+            downstream: Downstream::new(ctx),
             disconnect_reason: None,
             native_handoff,
             native_terminal: false,
@@ -688,7 +687,7 @@ impl Connection {
         // before quiescence. Admit one datagram before giving egress its turn.
         self.transport.service_ingress_before_drain();
         let mut work_budget = POLL_WORK_BUDGET;
-        loop {
+        'turn: loop {
             if work_budget == 0 {
                 metrics::counter!("participant_poll_budget_hit").increment(1);
                 self.wake.wake_by_ref();
@@ -699,11 +698,19 @@ impl Connection {
             self.poll_resource_datagram();
             while self.transport.ready() {
                 if work_budget == 0 {
-                    self.wake.wake_by_ref();
-                    return None;
+                    continue 'turn;
                 }
                 work_budget = work_budget.saturating_sub(1);
-                match self.poll_transport() {
+                let (output, observed_rtp) = self.poll_transport();
+                // The wire observer runs before RTC deduplication and queue limits.
+                // Charge even padding or a refused attempt, once per poll.
+                if observed_rtp
+                    || matches!(&output, TransportPollOutput::Event(event)
+                    if matches!(**event, Event::Rtp { .. } | Event::DataChannel(DataChannelEvent::Message { .. })))
+                {
+                    work_budget = work_budget.saturating_sub(PACKET_WORK - 1);
+                }
+                match output {
                     TransportPollOutput::Pending => {
                         if self.transport.staged_handoff().is_none() {
                             self.wake.wake_by_ref();
@@ -712,13 +719,6 @@ impl Connection {
                     }
                     TransportPollOutput::Idle | TransportPollOutput::Transmit => {}
                     TransportPollOutput::Event(event) => {
-                        if matches!(
-                            *event,
-                            Event::Rtp { .. }
-                                | Event::DataChannel(DataChannelEvent::Message { .. })
-                        ) {
-                            work_budget = work_budget.saturating_sub(PACKET_WORK - 1);
-                        }
                         self.handle_event(self.transport.clock(), *event, events);
                     }
                     TransportPollOutput::Closed(reason) => {
@@ -1707,7 +1707,7 @@ impl Connection {
                 .is_expired_at(native_data::unix_now())
     }
 
-    fn poll_transport(&mut self) -> TransportPollOutput {
+    fn poll_transport(&mut self) -> (TransportPollOutput, bool) {
         // A socket can enqueue after the turn starts. Use the same clock as
         // RTC so the processed packet is not a future arrival at admission.
         let now = self.transport.clock();
@@ -1715,12 +1715,14 @@ impl Connection {
             self.transport.set_sender_report_time(clock);
         }
         if self.media_ingress.is_empty() || !self.fabric_io_authorized() {
-            return self.transport.poll_output(None);
+            return (self.transport.poll_output(None), false);
         }
         let whip = self.signaling_profile == SignalingProtocol::Whip;
         let native_rtp = &self.native_rtp;
         let ingress = &mut self.media_ingress;
+        let mut observed = false;
         let mut observer = |rtp: pulsebeam_rtc::AuthenticatedRtp<'_>| {
+            observed = true;
             let Some(binding) = ingress.get_mut(&rtp.primary_ssrc) else {
                 return;
             };
@@ -1731,7 +1733,7 @@ impl Connection {
                 binding.publisher.fence();
             }
         };
-        self.transport.poll_output(Some(&mut observer))
+        (self.transport.poll_output(Some(&mut observer)), observed)
     }
 
     fn handle_event(&mut self, now: Instant, e: Event, events: &mut PipelineSinkRef<'_>) {
