@@ -120,8 +120,9 @@ impl Bound {
         };
         Ok(Socket {
             local_addr: self.local_addr,
-            socket: tokio::io::unix::AsyncFd::try_new(self.socket)
-                .map_err(|error| error.into_parts().1)?,
+            // SAFETY: the owned socket stays open with the same descriptor
+            // until deregistration. I/O only borrows it through AsyncFd.
+            socket: unsafe { tokio::io::unix::AsyncFd::register(self.socket)? },
             recv_cmsg: cmsg_space!(i32, libc::in_pktinfo, libc::in6_pktinfo, u8, i32),
             send_headers: SendHeaders(MultiHeaders::preallocate(BATCH_SIZE, None)),
             gso_headers: SendHeaders(MultiHeaders::preallocate(

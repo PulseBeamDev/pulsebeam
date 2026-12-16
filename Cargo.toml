@@ -60,7 +60,7 @@ str0m = { git = "https://github.com/algesten/str0m.git", rev = "aacd6082b6311643
 is = { git = "https://github.com/algesten/str0m.git", rev = "aacd6082b6311643337d7ce4d92fd052bc3ee64b", default-features = false, features = ["sha1"] }
 str0m-proto = { git = "https://github.com/algesten/str0m.git", rev = "aacd6082b6311643337d7ce4d92fd052bc3ee64b", default-features = false }
 thiserror = "2.0"
-tokio = { version = "1", features = ["full", "test-util", "tracing"] }
+tokio = { version = "1.53.3", features = ["full", "test-util", "tracing"] }
 tokio-util = "0.7.18"
 tracing = { version = "0.1", features = ["release_max_level_debug"] }
 zstd = "0.13"

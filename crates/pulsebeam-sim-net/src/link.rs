@@ -14,6 +14,25 @@ use super::Config;
 type Edge = (IpAddr, IpAddr);
 type Deadline = (Duration, u64);
 
+// Replay consumes one word per jitter sample. The high 52 bits form the
+// fraction of a value in [1, 2), independent of the RNG's float sampler.
+fn jitter_sample(rng: &mut fastrand::Rng) -> f64 {
+    f64::from_bits(1.0_f64.to_bits() | (rng.u64(..) >> 12)) - 1.0
+}
+
+#[test]
+fn seeded_jitter_stream() {
+    let mut rng = fastrand::Rng::with_seed(5033);
+    assert_eq!(
+        jitter_sample(&mut rng).to_bits(),
+        0.00010499030173538593_f64.to_bits()
+    );
+    assert_eq!(
+        jitter_sample(&mut rng).to_bits(),
+        0.4724312482026609_f64.to_bits()
+    );
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Path {
     #[default]
@@ -199,7 +218,7 @@ impl Links {
         let delay = if span.is_zero() {
             *range.start()
         } else {
-            let fraction = (-(-self.rng.f64()).ln_1p() / 5.0).min(1.0);
+            let fraction = (-(-jitter_sample(&mut self.rng)).ln_1p() / 5.0).min(1.0);
             // Sample jitter in scheduler quanta. Sub-tick noise must not
             // randomly permute a burst delivered in the same network turn.
             let jitter = span.mul_f64(fraction).min(span);
