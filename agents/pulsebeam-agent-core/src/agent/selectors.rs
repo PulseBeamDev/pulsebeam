@@ -7,8 +7,8 @@ use alloc::{
 use pulsebeam_proto::state::{self as wire, validation};
 
 use crate::{
-    DataDelivery, DesiredState, MediaSlot, SignalingError, TopicSubscriber, TrackOwner,
-    TrackSelector, VideoSubscription,
+    DesiredState, MediaSlot, SignalingError, TopicSubscriber, TrackOwner, TrackSelector,
+    VideoSubscription,
     ffi::{ErrorCode, ErrorInfo},
     native_state::{NativeState, Resource},
 };
@@ -342,16 +342,37 @@ impl Selectors {
                 .is_some_and(|snapshot| snapshot.matches.iter().any(predicate))
     }
 
+    fn matches<'a>(
+        &'a self,
+        native: &'a NativeState,
+    ) -> impl Iterator<Item = &'a wire::LogicalSourceAddress> {
+        self.declarations
+            .keys()
+            .filter_map(|owner| native.selector_snapshot(owner.id()))
+            .flat_map(|snapshot| &snapshot.matches)
+    }
+
+    pub(super) fn inherited_data<'a>(
+        &'a self,
+        native: &'a NativeState,
+    ) -> impl Iterator<Item = TrackSelector> + 'a {
+        self.matches(native)
+            .filter(|source| source.kind() == wire::TrackKind::Data)
+            .map(|source| TrackSelector {
+                room: source.room.clone(),
+                participant_id: source.participant_id.clone(),
+                track_id: source.track_id.clone(),
+            })
+    }
+
     pub(super) fn receiver_demand<'a>(
         &self,
         native: &NativeState,
         explicit: &'a DesiredState,
     ) -> Cow<'a, DesiredState> {
         let mut matches = self
-            .declarations
-            .keys()
-            .filter_map(|owner| native.selector_snapshot(owner.id()))
-            .flat_map(|snapshot| &snapshot.matches)
+            .matches(native)
+            .filter(|source| source.kind() != wire::TrackKind::Data)
             .filter_map(SelectorMatch::from_wire)
             .peekable();
         let previous_video_slots = || {
@@ -422,7 +443,6 @@ fn project_receivers(
         .filter_map(|video| Some((video.selector.clone()?, (Some(video.slot), video.clone()))))
         .collect();
     let mut audio: BTreeSet<_> = explicit.audio.selected.iter().cloned().collect();
-    let mut data: BTreeSet<_> = explicit.topics.subscribers.iter().cloned().collect();
     for source in matches {
         let address = source.address();
         match source.kind {
@@ -446,22 +466,7 @@ fn project_receivers(
             SelectorTrackKind::Audio => {
                 audio.insert(address);
             }
-            SelectorTrackKind::Data => {
-                // Offer delivery is immutable for a source lifetime. Exact data
-                // reconciliation selects only the registration matching that offer.
-                for mode in [
-                    DataDelivery::Latest,
-                    DataDelivery::Unreliable,
-                    DataDelivery::Reliable,
-                ] {
-                    data.insert(TopicSubscriber {
-                        room: address.room.clone(),
-                        participant_id: address.participant_id.clone(),
-                        topic: address.track_id.clone(),
-                        mode,
-                    });
-                }
-            }
+            SelectorTrackKind::Data => continue,
         }
     }
     // A slot is assigned to the logical source, not to the owner that first
@@ -495,7 +500,6 @@ fn project_receivers(
         .video
         .sort_by_key(|subscription| subscription.slot);
     projected.audio.selected = audio.into_iter().collect();
-    projected.topics.subscribers = data.into_iter().collect();
     projected
 }
 
@@ -540,11 +544,7 @@ mod tests {
             0
         );
         assert_eq!(demand.audio.selected, [audio.address()]);
-        assert_eq!(
-            demand.topics.subscribers.len(),
-            3,
-            "three mode candidates for one data receiver"
-        );
+        assert!(demand.topics.subscribers.is_empty());
         let old = || {
             demand
                 .video

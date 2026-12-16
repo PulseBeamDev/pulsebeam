@@ -798,6 +798,7 @@ pub(super) fn reconcile(
     logs: &mut crate::logging::LogBuffer,
     desired: &DesiredState,
     resources: &crate::track::TrackResources,
+    selectors: &super::selectors::Selectors,
     ids: &mut IdGenerator,
     effects: &mut VecDeque<Effect>,
 ) -> Result<(), SignalingError> {
@@ -986,7 +987,9 @@ pub(super) fn reconcile(
         );
     }
     let mut preparing_web_bytes = BTreeSet::new();
-    for (selector, demand) in desired.source_demand(resources) {
+    for (selector, demand) in
+        desired.source_demand(resources, selectors.inherited_data(&session.state))
+    {
         let resource = Resource::LogicalData(selector.clone());
         wanted.insert(
             resource.clone(),

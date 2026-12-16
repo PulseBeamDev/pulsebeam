@@ -132,80 +132,137 @@ fn rejected_exact_source_fails_only_its_cohort_with_a_durable_typed_cause() {
     }
 }
 
+fn open_set(
+    agent: &mut Agent,
+    control: &Control,
+    participant_id: Option<&str>,
+) -> (u64, state::ResourceRequest) {
+    let ResourceResult::Owned { owner } = agent
+        .resource(ResourceCommand::OpenDataSet {
+            room: "room".into(),
+            filter: crate::TrackFilter {
+                participant_id: participant_id.map(str::to_owned),
+                track_id: Some("events".into()),
+            },
+        })
+        .unwrap()
+    else {
+        panic!("data set owner")
+    };
+
+    let Request::Resource(request) = control.next(agent) else {
+        panic!("selector declaration")
+    };
+    let intent = request.intent.as_ref().unwrap();
+    let Some(state::control_intent::Action::Selector(selector)) = &intent.action else {
+        panic!("selector")
+    };
+    assert_eq!(
+        selector.spec.as_ref().unwrap().participant_id.as_deref(),
+        participant_id
+    );
+    (owner, request)
+}
+fn report_set(
+    control: &Control,
+    agent: &mut Agent,
+    request: &state::ResourceRequest,
+    cut: u64,
+    member: bool,
+) {
+    let resource = request.intent.as_ref().unwrap().resource;
+    if cut == 1 {
+        control.observe(
+            agent,
+            request,
+            1,
+            state::control_result::Outcome::Selector(state::control_result::SelectorAccepted {}),
+        );
+    }
+    let page = loop {
+        match control.next(agent) {
+            Request::Selector(page) if page.resource == resource => break page,
+            Request::SourceLookup(lookup) => {
+                control.lookup(
+                    agent,
+                    lookup,
+                    source("publication", state::DataDelivery::Ordered),
+                );
+            }
+            Request::Selector(_) => continue,
+            _ => panic!("expected selector page"),
+        }
+    };
+    let address = state::LogicalSourceAddress {
+        room: "room".into(),
+        participant_id: "alice".into(),
+        kind: state::TrackKind::Data as i32,
+        track_id: "events".into(),
+    };
+
+    control.selector_page(
+        agent,
+        page,
+        cut,
+        member.then_some(address).into_iter().collect(),
+    );
+}
+#[test]
+fn data_set_inherits_only_offered_delivery_and_shares_explicit_demand() {
+    for hinted in [true, false] {
+        let (mut agent, control) = connected();
+        let (owner, request) = open_set(&mut agent, &control, None);
+        report_set(&control, &mut agent, &request, 1, true);
+        let lookup = take_lookup(&mut agent, &control);
+        let Outcome::Track(mut track) = source("pub", state::DataDelivery::Latest) else {
+            panic!("expected track")
+        };
+        if !hinted && let Some(state::track::Kind::Data(data)) = &mut track.kind {
+            data.topic_delivery = None;
+        }
+        control.lookup(&mut agent, lookup, Outcome::Track(track.clone()));
+        if !hinted {
+            crate::tests::assert_only_data_timers(&mut agent);
+            receive(&mut agent, "room", "alice", DataDelivery::Reliable);
+        }
+        let request = control.prepare_data(&mut agent);
+        control.install(&mut agent, &request, 1, track);
+        let mode = |agent: &Agent| {
+            agent
+                .active
+                .webrtc_fixture()
+                .payloads
+                .values()
+                .find_map(|p| p.subscriber())
+                .unwrap()
+                .mode
+        };
+        assert_eq!(
+            agent.data_subscription_state(owner).unwrap().execution
+                == crate::ffi::PublicationExecution::Installed,
+            hinted
+        );
+        if hinted {
+            assert_eq!(mode(&agent), DataDelivery::Latest);
+            let reliable = receive(&mut agent, "room", "alice", DataDelivery::Reliable);
+            crate::tests::assert_only_data_timers(&mut agent);
+            assert_eq!(mode(&agent), DataDelivery::Reliable);
+            agent
+                .resource(ResourceCommand::Release { owner: reliable })
+                .unwrap();
+            crate::tests::assert_only_data_timers(&mut agent);
+            assert_eq!(mode(&agent), DataDelivery::Latest);
+        }
+    }
+}
+
 #[test]
 fn data_set_dispatch_checks_each_owner_and_stops_at_withdrawn_membership() {
     let (mut agent, control) = connected();
 
-    let mut open = |participant_id: Option<&str>| {
-        let ResourceResult::Owned { owner } = agent
-            .resource(ResourceCommand::OpenDataSet {
-                room: "room".into(),
-                filter: crate::TrackFilter {
-                    participant_id: participant_id.map(str::to_owned),
-                    track_id: Some("events".into()),
-                },
-            })
-            .unwrap()
-        else {
-            panic!("data set owner")
-        };
-
-        let Request::Resource(request) = control.next(&mut agent) else {
-            panic!("selector declaration")
-        };
-        let intent = request.intent.as_ref().unwrap();
-        let Some(state::control_intent::Action::Selector(selector)) = &intent.action else {
-            panic!("selector")
-        };
-        assert_eq!(
-            selector.spec.as_ref().unwrap().participant_id.as_deref(),
-            participant_id
-        );
-        (owner, request)
-    };
-    let (broad, broad_request) = open(None);
-    let (exact, exact_request) = open(Some("alice"));
+    let (broad, broad_request) = open_set(&mut agent, &control, None);
+    let (exact, exact_request) = open_set(&mut agent, &control, Some("alice"));
     assert_ne!(broad, exact);
-    let report = |agent: &mut Agent, request: &state::ResourceRequest, cut: u64, member: bool| {
-        let resource = request.intent.as_ref().unwrap().resource;
-        if cut == 1 {
-            control.observe(
-                agent,
-                request,
-                1,
-                state::control_result::Outcome::Selector(
-                    state::control_result::SelectorAccepted {},
-                ),
-            );
-        }
-        let page = loop {
-            match control.next(agent) {
-                Request::Selector(page) if page.resource == resource => break page,
-                Request::SourceLookup(lookup) => {
-                    control.lookup(
-                        agent,
-                        lookup,
-                        source("publication", state::DataDelivery::Ordered),
-                    );
-                }
-                Request::Selector(_) => continue,
-                _ => panic!("expected selector page"),
-            }
-        };
-        let address = state::LogicalSourceAddress {
-            room: "room".into(),
-            participant_id: "alice".into(),
-            kind: state::TrackKind::Data as i32,
-            track_id: "events".into(),
-        };
-
-        control.selector_page(
-            agent,
-            page,
-            cut,
-            member.then_some(address).into_iter().collect(),
-        );
-    };
     let deliver = |agent: &mut Agent, participant: &str, sequence| {
         let subscriber = crate::TopicSubscriber {
             room: "room".into(),
@@ -237,20 +294,20 @@ fn data_set_dispatch_checks_each_owner_and_stops_at_withdrawn_membership() {
     assert_waiting(&mut agent, broad);
     assert_waiting(&mut agent, exact);
 
-    report(&mut agent, &broad_request, 1, true);
+    report_set(&control, &mut agent, &broad_request, 1, true);
     deliver(&mut agent, "bob", 1);
     assert_waiting(&mut agent, broad);
     deliver(&mut agent, "alice", 2);
     message(&mut agent, broad, 2);
     assert_waiting(&mut agent, exact);
 
-    report(&mut agent, &exact_request, 1, true);
+    report_set(&control, &mut agent, &exact_request, 1, true);
     deliver(&mut agent, "alice", 3);
     message(&mut agent, broad, 3);
     message(&mut agent, exact, 3);
 
     recheck(&mut agent);
-    report(&mut agent, &broad_request, 2, false);
+    report_set(&control, &mut agent, &broad_request, 2, false);
     deliver(&mut agent, "alice", 4);
     message(&mut agent, exact, 4);
     assert!(matches!(read(&mut agent, broad), ResourceResult::Event {

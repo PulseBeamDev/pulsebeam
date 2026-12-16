@@ -196,6 +196,7 @@ impl crate::DesiredState {
     pub(crate) fn source_demand(
         &self,
         resources: &TrackResources,
+        matched: impl Iterator<Item = TrackSelector>,
     ) -> BTreeMap<TrackSelector, SourceDemand> {
         let mut demand = BTreeMap::<_, SourceDemand>::new();
         for subscriber in &self.topics.subscribers {
@@ -209,8 +210,8 @@ impl crate::DesiredState {
                 .explicit
                 .insert(subscriber.mode);
         }
-        for selector in resources.inherited_data_demand() {
-            demand.entry(selector.clone()).or_default().inherit = true;
+        for selector in resources.inherited_data_demand().cloned().chain(matched) {
+            demand.entry(selector).or_default().inherit = true;
         }
         for sub in &self.opaque_subscriptions {
             let reader = demand.entry(sub.source.clone()).or_default();

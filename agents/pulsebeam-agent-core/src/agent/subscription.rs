@@ -123,10 +123,13 @@ impl Agent {
         let installed = status.as_ref().is_some_and(|state| {
             self.authorized_session().is_some_and(|active| {
                 state.matches.iter().any(|source| {
-                    super::native::logical_payload_ready(
-                        active,
-                        &Resource::LogicalData(source.address()),
-                    )
+                    let resource = Resource::LogicalData(source.address());
+                    active
+                        .state
+                        .evaluation(&resource)
+                        .and_then(data_delivery)
+                        .is_some()
+                        && super::native::logical_payload_ready(active, &resource)
                 })
             })
         });

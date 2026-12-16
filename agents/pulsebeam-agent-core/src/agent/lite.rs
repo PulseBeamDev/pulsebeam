@@ -227,7 +227,11 @@ impl Agent {
         {
             names.insert((selector.clone(), wire::TrackKind::Video));
         }
-        for selector in self.desired.source_demand(&self.resources).into_keys() {
+        for selector in self
+            .desired
+            .source_demand(&self.resources, core::iter::empty())
+            .into_keys()
+        {
             names.insert((selector, wire::TrackKind::Data));
         }
         names
@@ -441,7 +445,10 @@ impl Agent {
                 ));
             }
         }
-        for (selector, demand) in self.desired.source_demand(&self.resources) {
+        for (selector, demand) in self
+            .desired
+            .source_demand(&self.resources, core::iter::empty())
+        {
             let Some(track) = control
                 .sources
                 .resolved(&selector.address(wire::TrackKind::Data))

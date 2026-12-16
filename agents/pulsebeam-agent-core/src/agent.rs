@@ -3505,6 +3505,7 @@ impl Agent {
                 &mut self.logs,
                 &demand,
                 &self.resources,
+                &self.selectors,
                 &mut self.ids,
                 &mut self.effects,
             ) {
