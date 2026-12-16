@@ -74,40 +74,35 @@ pub(in crate::tests) async fn exchange(
         .await
         .context("SCTP subscription did not install")??;
         let mut sender = message::Sender::default();
-        let payload = format!("Lite to SCTP: {name}").into_bytes();
-        send_message(&mut client, scope, &mut sender, payload.clone()).await?;
-        let receive = async {
-            let first = receiver.next().await?;
+        // The prompt reader proves each record reached Core while the second
+        // reader is stalled. Only Latest may collapse these pending records.
+        let slow = alice.data(name.into())?.subscribe()?;
+        let payload = |sequence| format!("Lite to SCTP: {name}/{sequence}").into_bytes();
+        let check = |event: Option<DataEvent>, expected: u64| {
             ensure!(
-                matches!(&first, Some(DataEvent::Message { participant_id, publication_id, sequence: 0, data, delivery, .. })
-                if participant_id == "alice" && publication_id == &id && data == &payload && *delivery == mode),
-                "{first:?}"
+                matches!(&event, Some(DataEvent::Message { participant_id, track_id, publication_id, sequence, data, delivery })
+                if participant_id == "alice" && track_id == name && publication_id == &id
+                    && *sequence == expected && data == &payload(expected) && *delivery == mode),
+                "{name}/{expected}: {event:?}"
             );
             anyhow::Ok(())
         };
-        pulsebeam_runtime::select! {
-            result = receive => result?,
-            result = drive(&mut client) => return result,
+        for sequence in 0..3 {
+            send_message(&mut client, scope, &mut sender, payload(sequence)).await?;
+            pulsebeam_runtime::select! {
+                result = receiver.next() => check(result?, sequence)?,
+                result = drive(&mut client) => return result,
+            }
         }
+        let first = if mode == DataDelivery::Latest { 2 } else { 0 };
+        for expected in first..3 {
+            check(slow.next().await?, expected)?;
+        }
+        slow.close().await?;
 
         // Cancel after the first fragment. Later RTP positions remain contiguous,
         // so only message framing can prove the loss of the short tail.
-        let now = Instant::now();
-        let elapsed = client.control_time(now);
-        sender
-            .enqueue(vec![0x73; 1100], elapsed, elapsed + Duration::from_secs(1))
-            .map_err(|e| anyhow::anyhow!("partial message admission: {e:?}"))?;
-        ensure!(
-            sender.enqueue(vec![], elapsed, elapsed + Duration::from_secs(1))
-                == Err(message::SendRefused::Busy)
-        );
-        ensure!(matches!(
-            client
-                .bindings_mut()?
-                .sender(scope)
-                .submit_message(now.into(), elapsed, &mut sender),
-            Ok(message::SendStep::Admitted { marker: false })
-        ));
+        start_fragmented(&mut client, scope, &mut sender, vec![0x73; 1100])?;
         sender.discard();
         send_message(&mut client, scope, &mut sender, vec![]).await?;
         let continuity = async {
@@ -121,7 +116,7 @@ pub(in crate::tests) async fn exchange(
                     let event = event?;
                     let next = if mode == DataDelivery::Unreliable {
                         ensure!(
-                            matches!(&event, Some(DataEvent::Gap { from: 1, to: 2, publication_id, .. }) if publication_id == &id),
+                            matches!(&event, Some(DataEvent::Gap { from: 3, to: 4, publication_id, participant_id }) if publication_id == &id && participant_id == "alice"),
                             "{event:?}"
                         );
                         receiver.next().await?
@@ -129,7 +124,7 @@ pub(in crate::tests) async fn exchange(
                         event
                     };
                     ensure!(
-                        matches!(&next, Some(DataEvent::Message { sequence: 2, data, publication_id, .. }) if data.is_empty() && publication_id == &id),
+                        matches!(&next, Some(DataEvent::Message { sequence: 4, data, publication_id, participant_id, track_id, delivery }) if data.is_empty() && publication_id == &id && participant_id == "alice" && track_id == name && *delivery == mode),
                         "{next:?}"
                     );
                 }
@@ -140,6 +135,7 @@ pub(in crate::tests) async fn exchange(
             result = continuity => result?,
             result = drive(&mut client) => return result,
         }
+        ensure!(slow.next().await?.is_none());
         let mut payload = vec![0xf5; 1100];
         payload.extend_from_slice(name.as_bytes());
         publisher.send(payload.clone()).await?;

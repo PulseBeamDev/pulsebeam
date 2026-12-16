@@ -259,6 +259,7 @@ async fn receiver(
     step(Step::Send(payload.clone())).await?;
     step(Step::ProbeAfterBurst).await?;
     tokio::time::timeout(Duration::from_secs(3), async {
+        let mut accounted = false;
         loop {
             match replacement.next().await? {
                 Some(DataEvent::Message {
@@ -266,21 +267,33 @@ async fn receiver(
                     track_id,
                     publication_id,
                     data,
-                    ..
+                    sequence,
+                    delivery: ffi::DataDelivery::Unreliable,
                 }) if participant_id == PUBLISHER
                     && track_id == TRACK
                     && publication_id == second =>
                 {
                     if data == [47] {
+                        anyhow::ensure!(
+                            accounted && sequence == 2,
+                            "probe skipped an unaccounted record: {sequence}"
+                        );
                         return Ok(());
                     }
-                    anyhow::ensure!(data == payload, "partial record was exposed");
+                    anyhow::ensure!(
+                        !accounted && sequence == 1 && data == payload,
+                        "duplicate, partial or stale record"
+                    );
+                    accounted = true;
                 }
                 Some(DataEvent::Gap {
                     participant_id,
                     publication_id,
-                    ..
-                }) if participant_id == PUBLISHER && publication_id == second => {}
+                    from: 1,
+                    to: 2,
+                }) if participant_id == PUBLISHER && publication_id == second && !accounted => {
+                    accounted = true;
+                }
                 event => anyhow::bail!("unexpected event after a lossy burst: {event:?}"),
             }
         }

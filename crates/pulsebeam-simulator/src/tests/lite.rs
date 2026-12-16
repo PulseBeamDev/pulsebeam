@@ -319,6 +319,37 @@ async fn send_message(
             sampled.saturating_add(Duration::from_secs(2)),
         )
         .map_err(|error| anyhow::anyhow!("message admission: {error:?}"))?;
+    finish_message(client, scope, sender).await
+}
+
+fn start_fragmented(
+    client: &mut Client,
+    scope: MediaScope,
+    sender: &mut message::Sender,
+    payload: Vec<u8>,
+) -> Result<()> {
+    let now = Instant::now();
+    let elapsed = client.control_time(now);
+    let deadline = elapsed + Duration::from_secs(1);
+    sender
+        .enqueue(payload, elapsed, deadline)
+        .map_err(|error| anyhow::anyhow!("fragmented message admission: {error:?}"))?;
+    ensure!(matches!(
+        client
+            .bindings_mut()?
+            .sender(scope)
+            .submit_message(now.into(), elapsed, sender),
+        Ok(message::SendStep::Admitted { marker: false })
+    ));
+    ensure!(sender.enqueue(vec![], elapsed, deadline) == Err(message::SendRefused::Busy));
+    Ok(())
+}
+
+async fn finish_message(
+    client: &mut Client,
+    scope: MediaScope,
+    sender: &mut message::Sender,
+) -> Result<()> {
     loop {
         let now = Instant::now();
         let elapsed = client.control_time(now);
@@ -417,11 +448,23 @@ pub(super) async fn mixed_opus_exchange(
         })
         .await
         .context("bulk subscription did not install")??;
-        Some(scope)
+        Some((scope, id))
     } else {
         None
     };
+    pulsebeam::sim_metrics::watch_direct(&publication, "bob");
     let send = async {
+        let mut sender = message::Sender::default();
+        if let Some((scope, _)) = &bulk {
+            start_fragmented(
+                &mut client,
+                *scope,
+                &mut sender,
+                vec![0xa5; message::MAX_BYTES],
+            )?;
+            intent.publications.push(audio("control"));
+            replace(&mut client, &mut intent).await?;
+        }
         client.bindings_mut()?.sender(voice).submit(
             Instant::now().into(),
             RtpPayload {
@@ -431,16 +474,9 @@ pub(super) async fn mixed_opus_exchange(
                 extensions: vec![],
             },
         )?;
-        if let Some(scope) = bulk {
-            intent.publications.push(audio("control"));
-            replace(&mut client, &mut intent).await?;
-            send_message(
-                &mut client,
-                scope,
-                &mut message::Sender::default(),
-                vec![0xa5; message::MAX_BYTES],
-            )
-            .await?;
+        if let Some((scope, _)) = &bulk {
+            finish_message(&mut client, *scope, &mut sender).await?;
+            send_message(&mut client, *scope, &mut sender, vec![0xa6]).await?;
         }
         drive(&mut client).await
     };
@@ -456,10 +492,7 @@ pub(super) async fn mixed_opus_exchange(
                     ensure!(
                         matches!(frame.frame, OutputFrame::Opus { payload, .. } if payload == opus.payload)
                     );
-                    ensure!(
-                        pulsebeam::sim_metrics::routing_counter("direct_match_split_owners") > 0,
-                        "mixed Opus must cross worker owners"
-                    );
+                    pulsebeam::sim_metrics::finish_direct(true, 1);
                     return Ok(());
                 }
                 update => anyhow::bail!("unexpected WebRTC Opus observation: {update:?}"),
@@ -472,14 +505,21 @@ pub(super) async fn mixed_opus_exchange(
             .await
             .context("WebRTC encoded receiver did not observe Lite Opus")??;
         if let Some(receiver) = bulk_receiver {
-            let received = timeout(Duration::from_secs(2), receiver.next())
-                .await
-                .context("bulk DATA starved by control and media")??;
-            ensure!(
-                matches!(received, Some(DataEvent::Message {participant_id, data, ..})
-                if participant_id == "alice" && data == vec![0xa5; message::MAX_BYTES]),
-                "missing maximum topic message"
-            );
+            let (_, id) = bulk.as_ref().context("missing bulk source")?;
+            timeout(Duration::from_secs(2), async {
+                for (expected, payload) in [(0, vec![0xa5; message::MAX_BYTES]), (1, vec![0xa6])] {
+                    let event = receiver.next().await?;
+                    ensure!(
+                        matches!(event, Some(DataEvent::Message {
+                            participant_id, track_id, publication_id, sequence, data,
+                            delivery: DataDelivery::Reliable,
+                        }) if participant_id == "alice" && track_id == "bulk" && publication_id == *id
+                            && sequence == expected && data == payload),
+                        "missing or reordered bulk record {expected}"
+                    );
+                }
+                anyhow::Ok(())
+            }).await.context("bulk DATA starved by control and media")??;
         }
         anyhow::Ok(())
     };
