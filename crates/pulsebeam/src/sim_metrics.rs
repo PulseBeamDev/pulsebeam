@@ -261,6 +261,14 @@ pub(crate) fn record_wan_send(
     });
 }
 
+pub fn wan_sends_retired(publication: &str) -> bool {
+    SAMPLES.with_borrow(|samples| {
+        samples.wan_sends.get(publication).is_some_and(|outputs| {
+            !outputs.is_empty() && outputs.iter().all(|(_, cutoff)| !cutoff.is_live())
+        })
+    })
+}
+
 pub fn wan_sends_ready(publication: &str, relays: usize) -> bool {
     SAMPLES.with_borrow(|samples| {
         let mut origin = false;

@@ -355,7 +355,7 @@ class RegionalEvidenceContract(EvidenceFixture):
         checked = {item["label"]: item for item in report["tests"]}
         self.assertEqual(set(checked), {CATALOG_OWNER, *[REGIONAL_PACKAGE + name for name in (
             "branch_lifetime_replay", "weighted_fanout_replay", "production_soak", "regional_discovery_reconnect",
-            "routed_media_recovery", "regional_replay_contract", "mixed_topics",
+            "routed_media_recovery", "regional_replay_contract", "regional_latest", "regional_reliable", "regional_unreliable",
         )]})
         self.assertTrue(all(item["mode"] == "executed" for item in checked.values()))
         self.assertEqual(checked[CATALOG_OWNER]["evidence"]["projection"]["publication_id"], "first-publication")
@@ -373,10 +373,13 @@ class RegionalEvidenceContract(EvidenceFixture):
     def test_missing_and_extra_owners(self):
         pattern = self.find("pattern")
         labels = pattern["expanded"]["testSuiteExpansions"][0]["testLabels"]
-        topics = REGIONAL_PACKAGE + "mixed_topics"
+        topics = REGIONAL_PACKAGE + "regional_latest"
+        self.manifests[topics]["cases"][0]["case"] = "tests::lite::topics::mixed_topic_lifetimes"
+        self.save_manifest(topics)
+        self.reject("expected regional case .*fabric_wan_diamond_converges")
         labels.remove(topics)
         pattern["children"].remove({"targetConfigured": {"label": topics}})
-        self.reject("regional_contract_histories evidence owners: missing.*mixed_topics")
+        self.reject("regional_contract_histories evidence owners: missing.*regional_latest")
         labels.extend([topics, ORDINARY])
         pattern["children"].extend({"targetConfigured": {"label": label}} for label in (topics, ORDINARY))
         self.reject("regional_contract_histories evidence owners: missing \\[\\]; excluded/unexpected.*ordinary")

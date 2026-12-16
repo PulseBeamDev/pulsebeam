@@ -145,6 +145,12 @@ test_suite(
 WORKSPACE_STATUS = "//tools:simulation-status.sh"
 WORKSPACE_STATUS_ARGS = ["--workspace-status", "$(rootpath %s)" % WORKSPACE_STATUS]
 
+REGIONAL_TOPIC_CASES = {
+    "regional_latest": "tests::native_runtime::provisioned::fabric_wan_diamond_converges",
+    "regional_reliable": "tests::native_runtime::provisioned::provisioned_wan_ordered_repairs_after_relay_eviction",
+    "regional_unreliable": "tests::native_runtime::provisioned::provisioned_wan_delivers_lossy_sdk_fragments",
+}
+
 MIXED_TOPIC_CASE = "tests::lite::topics::mixed_topic_lifetimes"
 
 rust_test(
@@ -191,7 +197,7 @@ py_test(
         "--exclude-prefix", REGIONAL_WEIGHTED_CASE,
         "--exclude-prefix", ROUTED_RECOVERY_CASE,
         "--skip", MIXED_TOPIC_CASE,
-    ] + [arg for case in ENDPOINT_MEDIA_CASES.values() + PUBLIC_RTC_CASES.values() for arg in ["--skip", case]] + INCIDENT_ARGS,
+    ] + [arg for case in ENDPOINT_MEDIA_CASES.values() + PUBLIC_RTC_CASES.values() + REGIONAL_TOPIC_CASES.values() for arg in ["--skip", case]] + INCIDENT_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,
     size = "large",
     tags = ["cpu:%s" % SIMULATION_JOBS],
@@ -379,9 +385,18 @@ py_test(
     size = "small",
 )
 
+[py_test(
+    name = name,
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = ["$(rootpath :sim_binary)", "--filter", case, "--exact"] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
+    size = "small",
+) for name, case in REGIONAL_TOPIC_CASES.items()]
+
 test_suite(
     name = "regional_receipt_history",
-    tests = [":routed_media_recovery", ":mixed_topics"],
+    tests = [":routed_media_recovery"] + [":" + name for name in REGIONAL_TOPIC_CASES],
 )
 
 test_suite(
@@ -601,7 +616,7 @@ test_suite(
     name = "fast",
     tests = [
         ":admission_refinement", ":endpoint_media_contract", ":media_fast", ":tcp_transport", ":media_qualification", ":membership_fast", ":provenance_contract",
-        ":public_rtc_contract", ":regional_discovery_reconnect", ":regional_path_histories", ":regional_receipt_history", ":regional_room_scale",
+        ":mixed_topics", ":public_rtc_contract", ":regional_discovery_reconnect", ":regional_path_histories", ":regional_receipt_history", ":regional_room_scale",
     ],
 )
 rustfmt_test(name = "format", targets = [":test_binary", ":membership_binary"])

@@ -1995,10 +1995,10 @@ async fn prove_payload(
                     },
                     state = feed.next() => {
                         match state? {
-                            Some(DataEvent::Message { publication_id, participant_id, data, .. }) => {
+                            Some(DataEvent::Message { publication_id, participant_id, track_id, delivery, data, .. }) => {
+                                anyhow::ensure!(publication_id == pub_id && participant_id == PUBLISHER && track_id == TRACK && delivery == mode);
                                 anyhow::ensure!(forbidden != Some(data.as_slice()), "partitioned payload escaped its retired transit path");
                                 if data == expected {
-                                    anyhow::ensure!(publication_id == pub_id && participant_id == PUBLISHER);
                                     return anyhow::Ok(());
                                 }
                             }
@@ -2187,6 +2187,7 @@ async fn prove_payload(
         );
         outcome.with_context(|| format!("repaired WAN DATA record did not assemble: {loss:?}"))?;
         if let DataRepair::Eviction { .. } = data_repair {
+            println!("\n[simulation-premise] regional-path reliable-transit-repair");
             println!("[ordered-relay-eviction] position={position} {loss:?}");
             viewer.close().await?;
             origin.close().await?;
@@ -2219,6 +2220,10 @@ async fn prove_payload(
                 feed.state()
             )
         })??;
+    if mode == core_ffi::DataDelivery::Unreliable {
+        anyhow::ensure!(pulsebeam::sim_metrics::wan_live_data(publisher_ip, viewer_ip).0 >= 2);
+        println!("\n[simulation-premise] regional-path unreliable-wan-fragments");
+    }
     if let Some(relays) = relays {
         let branch_receipts =
             || relays.map(|relay| pulsebeam::sim_metrics::wan_live_data(relay, viewer_ip));
@@ -2305,25 +2310,39 @@ async fn prove_payload(
         for relay in relays {
             pulsebeam_sim_net::set_pair(relay, viewer_ip, pulsebeam_sim_net::Path::Partitioned)?;
         }
-        if let Ok(result) = wait_payload(
-            DURING_PARTITION,
-            Some(DURING_PARTITION),
-            Duration::from_secs(7),
-        )
-        .await
-        {
-            result?;
+        anyhow::ensure!(pulsebeam::sim_metrics::wan_sends_ready(&pub_id, 2));
+        publication.send(DURING_PARTITION.to_vec()).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
+        while let Ok(event) = tokio::time::timeout_at(deadline, feed.next()).await {
+            match event? {
+                Some(DataEvent::Message { data, .. }) => {
+                    anyhow::ensure!(data != DURING_PARTITION, "partitioned payload escaped");
+                }
+                None => anyhow::bail!("reader closed during partition"),
+                _ => {}
+            }
         }
+        let partitioned = upstream_receipts();
+        anyhow::ensure!(
+            partitioned
+                .iter()
+                .zip(upstream_after)
+                .all(|(after, before)| after.0 == before.0 + 1)
+                && branch_receipts() == after,
+            "probe did not reach both isolated relays: {upstream_after:?} -> {partitioned:?}"
+        );
         for relay in relays.into_iter().rev() {
             pulsebeam_sim_net::set_pair(relay, viewer_ip, pulsebeam_sim_net::Path::Open)?;
         }
         let before_recovery = branch_receipts();
         let before_upstream = upstream_receipts();
-        wait_payload(
-            AFTER_REPAIR,
-            Some(DURING_PARTITION),
-            Duration::from_secs(12),
-        )
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while !pulsebeam::sim_metrics::wan_sends_ready(&pub_id, 1) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            wait_payload(AFTER_REPAIR, Some(DURING_PARTITION), Duration::from_secs(12))
+                .await?
+        })
         .await
         .map_err(|_| {
             anyhow::anyhow!(
@@ -2351,6 +2370,36 @@ async fn prove_payload(
     let renewed = token(VIEWER, &["subscribe"], 7200_u64)?;
     renew(&viewer, renewed.token).await?;
     anyhow::ensure!(viewer.support_report() == support);
+    if relays.is_some() {
+        anyhow::ensure!(pulsebeam::sim_metrics::wan_sends_ready(&pub_id, 1));
+        publication.close().await?;
+        anyhow::ensure!(
+            publication
+                .send(b"after withdrawal".to_vec())
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let state = feed.state();
+                if pulsebeam::sim_metrics::wan_sends_retired(&pub_id)
+                    && state.source_status == core_ffi::SubscriptionSourceStatus::Unavailable
+                    && state.source_track_id.is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "publication withdrawal retained WAN sends or source: {:?}",
+                feed.state()
+            )
+        })?;
+        println!("\n[simulation-premise] regional-path latest-diamond-recover-withdraw");
+    }
     if exercise_media_repair {
         let (listener, _) = agent_for(
             publisher_ip,

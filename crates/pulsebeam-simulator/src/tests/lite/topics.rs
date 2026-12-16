@@ -260,7 +260,6 @@ pub(in crate::tests) async fn exchange(
                 result = drive(&mut client) => return result,
             }
         }
-        println!("[simulation-premise] regional-path mixed-topic-{name}");
     }
     ensure!(pulsebeam::sim_metrics::routing_counter("direct_match_split_owners") > 0);
     rtc.close().await?;

@@ -47,7 +47,7 @@ PROOFS = {
     "mixed-h264": f"{SIM} filters=lite_h264,lite_descriptor_h264",
     "h264-whole": f"{SIM} filters=provisioned_wan_h264_whole_preserves_encoded_units,lite_h264,lite_descriptor_h264",
     "opus": f"{SIM} filters=lite_opus,lite_mixed,provisioned_wan_opus_repairs_exact_position; browser native_platform_smoke",
-    "data": f"//crates/pulsebeam-simulator:mixed_topics; {SIM} filters=local_ordered_,provisioned_wan_,sibling_regions_share_a_wan_branch; browser native_platform_smoke",
+    "data": f"//crates/pulsebeam-simulator:mixed_topics, :regional_receipt_history; {SIM} filters=local_ordered_,provisioned_wan_,sibling_regions_share_a_wan_branch; browser native_platform_smoke",
     "rtc-admission": "//crates/pulsebeam:unit_tests control::rtp::policy (applied binding and publication check)",
     "rtc-deferred-modes": "//crates/pulsebeam:unit_tests native_publication_rejects_deferred_modes_without_redefining_negotiation (publication binding only)",
     "native-admission": "//agents/pulsebeam-agent-native:unit_tests native_source (source shape and codec validation)",

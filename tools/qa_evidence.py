@@ -421,9 +421,15 @@ class RegionalSimulation:
 
 
 REGIONAL_SIMULATIONS = {
-    REGIONAL_PACKAGE + "mixed_topics": RegionalSimulation(
-        "tests::lite::topics::mixed_topic_lifetimes",
-        ("mixed-topic-ordered", "mixed-topic-lossy", "mixed-topic-latest")),
+    REGIONAL_PACKAGE + "regional_latest": RegionalSimulation(
+        "tests::native_runtime::provisioned::fabric_wan_diamond_converges",
+        ("latest-diamond-recover-withdraw",)),
+    REGIONAL_PACKAGE + "regional_reliable": RegionalSimulation(
+        "tests::native_runtime::provisioned::provisioned_wan_ordered_repairs_after_relay_eviction",
+        ("reliable-transit-repair",)),
+    REGIONAL_PACKAGE + "regional_unreliable": RegionalSimulation(
+        "tests::native_runtime::provisioned::provisioned_wan_delivers_lossy_sdk_fragments",
+        ("unreliable-wan-fragments",)),
     REGIONAL_PACKAGE + "branch_lifetime_replay": RegionalSimulation(
         REGIONAL_CASE + "sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source",
         ("cost-flip-gateway-loss-withdraw",)),
