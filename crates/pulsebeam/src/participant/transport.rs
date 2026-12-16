@@ -266,7 +266,7 @@ impl RtcDriver {
         let scoped = self
             .scoped_media
             .take_if(|media| media.id == handoff.id && media.scope == handoff.scope)?;
-        let Some(permit) = permit.filter(|_| self.rtc.handoff_pending(handoff.id)) else {
+        let Some(permit) = permit.filter(|_| self.rtc.submit_handoff(handoff.id)) else {
             self.resolve_handoff(handoff.id, false);
             return None;
         };

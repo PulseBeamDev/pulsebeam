@@ -409,7 +409,7 @@ impl DirectRtpFixture {
         let owner = execution.registry.resolve_mut(self.receiver).unwrap();
         assert!(
             owner.handoff_pending(handoff.id),
-            "the carrier has not observed the revoke yet"
+            "the submitted handoff must wait for its writer receipt"
         );
         assert!(!owner.poll_udp_receipt());
         let accepted = self
@@ -423,11 +423,11 @@ impl DirectRtpFixture {
     pub(crate) fn revoke_before_udp_submission(&mut self, handoff: Handoff) {
         self.stage_udp(handoff);
         let change = self.grants.replace(self.publication, &Default::default());
-        self.assert_udp_refused(handoff);
         for grant in change.closed {
             self.execution
                 .fence_writer(grant.connection(), WriterFence::Revoke(grant, None));
         }
+        self.assert_udp_refused(handoff);
     }
 
     pub(crate) fn prove_scoped_tcp_cutoff(&mut self, handoff: Handoff, receiver: Option<u64>) {

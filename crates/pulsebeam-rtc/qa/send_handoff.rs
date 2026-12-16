@@ -10,6 +10,10 @@ const SECOND: u64 = FIRST + 1;
 const PAYLOAD_BYTES: usize = 64;
 
 pub(super) fn local_send_owner() -> (Instant, RtcConnection) {
+    send_owner(PAYLOAD_BYTES)
+}
+
+fn send_owner(max_queued_media_bytes: usize) -> (Instant, RtcConnection) {
     let now = Instant::now();
     let local = "192.0.2.2:41000".parse().unwrap();
     let remote = "192.0.2.1:50000".parse().unwrap();
@@ -23,7 +27,7 @@ pub(super) fn local_send_owner() -> (Instant, RtcConnection) {
         ConnectionConfig {
             local_candidates: vec![crate::LocalCandidate::Udp(local)],
             limits: crate::ConnectionLimits {
-                max_queued_media_bytes: PAYLOAD_BYTES,
+                max_queued_media_bytes,
                 ..crate::ConnectionLimits::default()
             },
             ..ConnectionConfig::default()
@@ -303,6 +307,53 @@ fn declined_or_cancelled_protection_gets_no_send_credit() {
         );
         assert!(repair_retained(&rtc, SECOND));
         assert!(!repair_retained(&rtc, FIRST));
+    }
+}
+
+#[test]
+fn submitted_primary_keeps_its_disposition_through_scope_retirement() {
+    let scope = crate::MediaScope::new(NonZeroU128::MIN);
+    for written in [false, true] {
+        let (now, mut rtc) = send_owner(2 * PAYLOAD_BYTES);
+        let before = accounting(&rtc);
+        for sequence in [FIRST, SECOND] {
+            rtc.write_rtp_bounded(
+                now,
+                MID,
+                None,
+                packet(sequence),
+                crate::BoundedRtp {
+                    max_wire_bytes: usize::MAX,
+                    max_primary_wire_bytes: None,
+                    clock: None,
+                    replace_queued: false,
+                    scope: Some(scope),
+                },
+            )
+            .unwrap();
+        }
+        let Output::Handoff { id, transmit, .. } = next_output(&mut rtc, now, false) else {
+            panic!("expected primary handoff")
+        };
+        assert!(rtc.submit_handoff(id));
+        assert!(!rtc.submit_handoff(id));
+        rtc.discard_pending_rtp_scope(scope).unwrap();
+        rtc.retire_rtp_scope(scope).unwrap();
+        assert_eq!(sender(&rtc).queued_packets, 1);
+        assert_eq!(accounting(&rtc), before);
+        assert!(rtc.resolve_handoff(id, written));
+        assert!(!rtc.resolve_handoff(id, !written));
+        assert_eq!(sender(&rtc).queued_packets, 0);
+        assert_eq!(repair_retained(&rtc, FIRST), written);
+        if written {
+            assert_eq!(
+                accounting(&rtc),
+                accepted(before, FIRST, transmit.payload.len())
+            );
+            assert_committed_history_identity(&rtc, now, FIRST, transmit.payload.len());
+        } else {
+            assert_eq!(accounting(&rtc), before);
+        }
     }
 }
 

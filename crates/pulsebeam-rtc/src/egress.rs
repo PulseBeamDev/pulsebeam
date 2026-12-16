@@ -833,14 +833,14 @@ impl MediaEgress {
     }
 
     pub(crate) fn discard_pending_scope(&mut self, scope: crate::MediaScope) {
-        debug_assert!(
-            self.pending_primary_scope()
-                .is_none_or(|pending| !scope.includes(pending))
-        );
         for (&index, state) in &mut self.senders {
             let before = state.queue.len();
+            // An issued primary still owns its queue head until writer settlement.
+            let mut issued = matches!(&self.pending, Some(PendingTransmit::Original { sender, .. }) if *sender == index);
             state.queue.retain(|queued| {
-                if queued.scope.is_none_or(|queued| !scope.includes(queued)) {
+                if std::mem::take(&mut issued)
+                    || queued.scope.is_none_or(|queued| !scope.includes(queued))
+                {
                     return true;
                 }
                 Self::debit_queue(

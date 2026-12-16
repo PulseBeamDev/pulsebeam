@@ -74,8 +74,15 @@ pub(crate) struct TransmitCommitContext {
     pub(crate) rtp: Option<PreparedRtpIdentity>,
 }
 
+enum HandoffState {
+    Offered,
+    Submitted,
+    Retired,
+}
+
 struct MediaHandoff {
     id: u64,
+    state: HandoffState,
     at: Instant,
     prepared: PreparedTransmit,
 }
@@ -881,10 +888,7 @@ impl RtcConnection {
             .pending_primary_scope()
             .is_some_and(|pending| scope.includes(pending))
         {
-            let id = self.handoff.as_ref().ok_or(WriteError::InvalidState)?.id;
-            if !self.resolve_handoff(id, false) {
-                return Err(WriteError::InvalidState);
-            }
+            self.withdraw_handoff(false)?;
         }
         self.egress.discard_pending_scope(scope);
         Ok(())
@@ -899,10 +903,7 @@ impl RtcConnection {
             .pending_scope()
             .is_some_and(|pending| scope.includes(pending))
         {
-            let id = self.handoff.as_ref().ok_or(WriteError::InvalidState)?.id;
-            if !self.resolve_handoff(id, false) {
-                return Err(WriteError::InvalidState);
-            }
+            self.withdraw_handoff(true)?;
         }
         self.egress.retire_scope(scope);
         Ok(())
@@ -1149,6 +1150,32 @@ impl RtcConnection {
         })
     }
 
+    /// Transfer disposition to an asynchronous writer. After this point
+    /// scope withdrawal cannot decide whether the write reached the socket.
+    /// The adapter must resolve even a refused enqueue.
+    pub fn submit_handoff(&mut self, id: u64) -> bool {
+        let Some(handoff) = self.handoff.as_mut().filter(|handoff| {
+            handoff.id == id
+                && matches!(handoff.state, HandoffState::Offered)
+                && self.transport.prepared_path_is_current(&handoff.prepared)
+        }) else {
+            return false;
+        };
+        handoff.state = HandoffState::Submitted;
+        true
+    }
+
+    fn withdraw_handoff(&mut self, retire: bool) -> Result<(), WriteError> {
+        let handoff = self.handoff.as_mut().ok_or(WriteError::InvalidState)?;
+        if matches!(handoff.state, HandoffState::Offered) {
+            let id = handoff.id;
+            self.resolve_handoff(id, false);
+        } else if retire {
+            handoff.state = HandoffState::Retired;
+        }
+        Ok(())
+    }
+
     /// Resolve one protected send from the final adapter acceptance result.
     /// An unknown or already resolved ID does not mutate send state. A pending
     /// datagram from a retired path is discarded without committing it.
@@ -1156,6 +1183,9 @@ impl RtcConnection {
         let Some(handoff) = self.handoff.take_if(|handoff| handoff.id == id) else {
             return false;
         };
+        let retired = matches!(handoff.state, HandoffState::Retired)
+            .then(|| self.egress.pending_primary_scope())
+            .flatten();
         if !accepted || !self.transport.prepared_path_is_current(&handoff.prepared) {
             self.egress.reject_protected(handoff.at);
         } else if self
@@ -1165,6 +1195,9 @@ impl RtcConnection {
         {
             self.abort();
             return false;
+        } else if let Some(scope) = retired {
+            // Committing a first primary normally activates periodic reports.
+            self.egress.retire_scope(scope);
         }
         true
     }
@@ -1390,7 +1423,12 @@ impl RtcConnection {
                         };
                         self.next_handoff_id = id;
                         let transmit = take_transmit(&mut prepared);
-                        self.handoff = Some(MediaHandoff { id, at, prepared });
+                        self.handoff = Some(MediaHandoff {
+                            id,
+                            at,
+                            prepared,
+                            state: HandoffState::Offered,
+                        });
                         return Output::Handoff {
                             id,
                             scope,
