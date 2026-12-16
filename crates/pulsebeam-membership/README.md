@@ -1,6 +1,7 @@
 # `pulsebeam-membership`
 
-Experimental, control-side gossip membership built on unmodified Chitchat 0.13.0.
+Experimental control-side gossip membership uses Chitchat and accepts only
+the configured cluster ID.
 For clustered server startup, use the [server configuration guide](../pulsebeam/README.md#experimental-cluster-membership).
 This crate does not coordinate rooms, choose placement, authenticate peers, or grant authority.
 

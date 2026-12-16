@@ -122,6 +122,7 @@ impl Membership {
         let chitchat_config = ChitchatConfig {
             chitchat_id: id,
             cluster_id: config.cluster_id,
+            extra_cluster_ids: Default::default(),
             gossip_interval: GOSSIP_INTERVAL,
             listen_addr: config.listen_addr,
             seed_nodes: config

@@ -314,6 +314,7 @@ mod fixtures {
                 id.gossip_advertise_addr,
             ),
             cluster_id: "gc-proof".into(),
+            extra_cluster_ids: Default::default(),
             gossip_interval: Duration::from_secs(1),
             listen_addr: id.gossip_advertise_addr,
             seed_nodes: Vec::new(),
