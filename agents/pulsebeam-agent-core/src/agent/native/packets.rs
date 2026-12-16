@@ -92,6 +92,7 @@ struct Port {
     direction: RtpDirection,
     high: Option<u64>,
     pending: Option<Write>,
+    ready: Option<u16>,
     events: VecDeque<PacketEvent>,
 }
 
@@ -174,36 +175,58 @@ impl PacketHandle {
             self.port = None;
             return false;
         };
-        let publication = publication.to_owned();
-        let ready = PacketEvent::Ready {
-            publication_id: publication.clone(),
-            clock_rate: facts.clock_rate,
-            packet_bytes: bytes,
-            require_descriptor: facts.require_descriptor,
-            require_capture_time: facts.require_capture_time,
-            refreshable: facts.refreshable,
-        };
         self.port = Some(Port {
             channel,
             facts,
-            publication,
+            publication: publication.to_owned(),
             direction: match self.intent {
                 PacketIntent::Publish(_) => RtpDirection::Send,
                 PacketIntent::Subscribe(_) => RtpDirection::Receive,
             },
             high: None,
             pending: None,
-            events: VecDeque::from([ready]),
+            ready: Some(bytes),
+            events: VecDeque::new(),
         });
         true
     }
 }
 
 impl Port {
+    fn read(&mut self) -> Option<PacketEvent> {
+        if let Some(packet_bytes) = self.ready.take() {
+            return Some(PacketEvent::Ready {
+                publication_id: self.publication.clone(),
+                clock_rate: self.facts.clock_rate,
+                packet_bytes,
+                require_descriptor: self.facts.require_descriptor,
+                require_capture_time: self.facts.require_capture_time,
+                refreshable: self.facts.refreshable,
+            });
+        }
+        self.events.pop_front()
+    }
+
+    fn replaceable(&self) -> Option<usize> {
+        self.events
+            .iter()
+            .position(|event| !matches!(event, PacketEvent::Write { .. }))
+    }
+
+    fn busy(&self) -> bool {
+        self.pending.is_some()
+            || (self.events.len() == crate::track::DATA_RECEIVE_CAPACITY
+                && self.replaceable().is_none())
+    }
+
     fn deliver(&mut self, event: PacketEvent) {
-        // This is the async reader's only storage. Never delay a different channel.
+        // The single pending write owns a slot ahead of lossy receive events.
         if self.events.len() == crate::track::DATA_RECEIVE_CAPACITY {
-            self.events.pop_front();
+            let Some(index) = self.replaceable() else {
+                debug_assert!(!matches!(event, PacketEvent::Write { .. }));
+                return;
+            };
+            self.events.remove(index);
         }
         self.events.push_back(event);
     }
@@ -212,7 +235,7 @@ impl Port {
         if self.direction != RtpDirection::Send {
             return Err(ErrorCode::InvalidArgument);
         }
-        if self.pending.is_some() {
+        if self.busy() {
             return Err(ErrorCode::CapacityExceeded);
         }
         let data = ChannelPacket {
@@ -376,10 +399,7 @@ impl Agent {
             .get_mut(&TrackOwner(owner))
             .ok_or(TrackResourceError::Released)?;
         Ok(ResourceResult::Packet(
-            handle
-                .port
-                .as_mut()
-                .and_then(|port| port.events.pop_front()),
+            handle.port.as_mut().and_then(Port::read),
         ))
     }
 
@@ -425,7 +445,7 @@ impl Agent {
         if port.direction != RtpDirection::Receive || !port.facts.refreshable {
             return Err(TrackResourceError::WrongKind.into());
         }
-        if port.pending.is_some() {
+        if port.busy() {
             return Err(AgentError::OperationFailed(ErrorInfo::new(
                 ErrorCode::CapacityExceeded,
                 "Channel busy",

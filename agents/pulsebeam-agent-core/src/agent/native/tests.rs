@@ -818,13 +818,6 @@ fn opaque_installations_need_no_topic_hint_or_message_receiver() {
     assert!(payload_ready(active, channel));
     assert!(channel.rtp_receiver.as_ref().unwrap().messages.is_none());
     assert_eq!(active.payloads.len(), 1);
-    assert!(matches!(
-        read(&mut other, rx),
-        Some(PacketEvent::Ready {
-            refreshable: true,
-            ..
-        })
-    ));
     let packet = PacketPayload {
         timestamp: 1234,
         marker: true,
@@ -908,13 +901,34 @@ fn opaque_installations_need_no_topic_hint_or_message_receiver() {
         .unwrap();
     };
     transfer(&mut agent, &mut other, RtpDirection::Send);
-    assert_eq!(
-        read(&mut agent, tx),
-        Some(PacketEvent::Write { accepted: true })
-    );
+    for _ in 1..crate::track::DATA_RECEIVE_CAPACITY {
+        assert_eq!(send(&mut agent, packet.clone()), Result::Updated);
+        transfer(&mut agent, &mut other, RtpDirection::Send);
+    }
+    assert!(matches!(
+        read(&mut other, rx),
+        Some(PacketEvent::Ready {
+            refreshable: true,
+            ..
+        })
+    ));
+
+    assert!(matches!(
+        send(&mut agent, packet.clone()),
+        Result::PacketRejected {
+            reason: crate::ffi::ErrorCode::CapacityExceeded,
+            ..
+        }
+    ));
     assert!(
-        matches!(read(&mut other, rx), Some(PacketEvent::Primary {position: 0, packet: received, ..}) if received == packet)
+        matches!(read(&mut other,rx),Some(PacketEvent::Primary{position:0,packet:received,..}) if received==packet)
     );
+    for _ in 0..crate::track::DATA_RECEIVE_CAPACITY {
+        assert_eq!(
+            read(&mut agent, tx),
+            Some(PacketEvent::Write { accepted: true })
+        );
+    }
     other
         .resource(Command::RequestRefresh { owner: rx })
         .unwrap();
