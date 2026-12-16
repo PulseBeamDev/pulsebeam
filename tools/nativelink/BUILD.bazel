@@ -67,6 +67,7 @@ py_test(
         "@host_runtime//:runtime-root",
         "@host_runtime//:tools",
         "@nativelink//:bin",
+        "//:.bazelversion",
         "@reapi_test_bazel_linux_x86_64//file",
         "@webrtc_host//:host-bin",
         "@webrtc_host//:tools",

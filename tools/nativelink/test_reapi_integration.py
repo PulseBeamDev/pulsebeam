@@ -321,8 +321,9 @@ def check_bazel(args, root, host, runtime, reapi_port, tls_dir, analyze):
     env = {"PATH": str(host), "HOME": str(root), "TMPDIR": str(root), "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
     version = subprocess.check_output([str(args.bazel), "--version"], cwd=workspace, env=env,
                                       timeout=BAZEL_TIMEOUT, text=True).strip()
-    if version != "bazel 9.3.0":
-        raise AssertionError(f"expected pinned Bazel 9.3.0, got {version!r}")
+    pinned = (Path(__file__).absolute().parents[2] / ".bazelversion").read_text().strip()
+    if version != f"bazel {pinned}":
+        raise AssertionError(f"expected pinned Bazel {pinned}, got {version!r}")
     endpoint = f"grpcs://127.0.0.1:{reapi_port}"
     remote = [f"--remote_executor={endpoint}", f"--remote_cache={endpoint}", "--noremote_local_fallback",
               "--remote_download_outputs=toplevel", "--remote_download_regex=bazel-out/.*/testlogs/.*",
@@ -375,7 +376,7 @@ def check_bazel(args, root, host, runtime, reapi_port, tls_dir, analyze):
             raise AssertionError(f"Bazel {mode} artifact/XML differ from local results")
         check_executions(analyze, (root / "server.log").read_text(), starts)
     digest_ref = f"{remote_digest['hash']}/{remote_digest['sizeBytes']}"
-    print(f"PASS: Bazel 9.3.0 mTLS test executed once at {digest_ref}, then hit the backend cache; artifact/XML match local")
+    print(f"PASS: Bazel {pinned} mTLS test executed once at {digest_ref}, then hit the backend cache; artifact/XML match local")
 
 
 def run(args, root, credentials):

@@ -5,6 +5,7 @@ load("@bazel_skylib//rules:build_test.bzl", "build_test")
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["bazel", "Cargo.toml", "Cargo.lock", "clippy.toml", "rust-toolchain.toml", "LICENSE", "README.md", "scripts/bwe-scoreboard.py", ".github/workflows/ci.yml"])
+exports_files([".bazelversion"], visibility = ["//tools/nativelink:__pkg__"])
 exports_files(["MODULE.bazel", "MODULE.bazel.lock"], visibility = ["//tools:__pkg__"])
 
 filegroup(

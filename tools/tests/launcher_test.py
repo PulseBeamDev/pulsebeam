@@ -18,7 +18,7 @@ class LauncherContractTest(unittest.TestCase):
         self.root.mkdir()
         arch = "amd64" if os.uname().machine == "x86_64" else "arm64"
         source = Path(options.launcher).read_text()
-        cache_name = re.search(r"/pulsebeam/(bazelisk-[0-9.]+-)", source).group(1) + arch
+        self.cache_prefix = re.search(r"/pulsebeam/(bazelisk-[0-9.]+-)", source).group(1)
         probe = b"#!/usr/bin/env bash\nprintf '%s\\0' \"$BAZELISK_SKIP_WRAPPER\" \"$@\"\nexit \"${PROBE_EXIT:-0}\"\n"
         digest = hashlib.sha256(probe).hexdigest()
         self.launcher = self.root / "bazel"
@@ -26,7 +26,7 @@ class LauncherContractTest(unittest.TestCase):
         self.launcher.chmod(0o755)
         (self.root / ".bazelrc").touch()
         cache = self.root / "cache"
-        self.binary = cache / "pulsebeam" / cache_name / "bazelisk"
+        self.binary = cache / "pulsebeam" / (self.cache_prefix + arch) / "bazelisk"
         self.binary.parent.mkdir(parents=True)
         self.binary.write_bytes(probe)
         self.binary.chmod(0o755)
@@ -93,6 +93,8 @@ class LauncherContractTest(unittest.TestCase):
     def test_symlinked_launcher_uses_real_checkout(self):
         link = self.root.parent / "bazel-link"
         link.symlink_to(self.launcher)
+        self.assertEqual(self.forwarded_arguments(self.run_launcher("--version", launcher=link)),
+                         ["1", "--version"])
         result = self.run_launcher("version", launcher=link)
         self.assertEqual(self.forwarded_arguments(result),
                          ["1", self.output_base, "version"])
@@ -133,7 +135,7 @@ class LauncherContractTest(unittest.TestCase):
         uname.write_text('#!/usr/bin/env bash\nif [[ "$1" == -m ]]; then echo aarch64; else echo Linux; fi\n')
         uname.chmod(0o755)
         self.env["PATH"] = str(commands) + os.pathsep + self.env["PATH"]
-        arm_binary = self.binary.parent.parent / "bazelisk-1.27.0-arm64" / "bazelisk"
+        arm_binary = self.binary.parent.parent / (self.cache_prefix + "arm64") / "bazelisk"
         arm_binary.parent.mkdir(exist_ok=True)
         arm_binary.write_bytes(self.binary.read_bytes())
         arm_binary.chmod(0o755)
