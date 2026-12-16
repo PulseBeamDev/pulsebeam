@@ -100,7 +100,11 @@ fn register_viewer_at(
         .core
         .registry
         .update_authorization(&participant, connection, lease.clone());
-    let (controller, endpoint) = handoff::pair(connection, actor.native_ready_tx.clone());
+    let (controller, endpoint) = handoff::pair(
+        connection,
+        actor.native_ready_tx.clone(),
+        crate::entity::fixture_authorization_expiry(),
+    );
     let mut native = StateProtocolHandler::new(
         participant,
         Some(viewer_room),

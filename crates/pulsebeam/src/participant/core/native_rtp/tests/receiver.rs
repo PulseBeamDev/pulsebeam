@@ -21,7 +21,7 @@ impl Routes {
         let actor = fabric.publication_actor(id, None).unwrap();
         Self {
             publisher: actor
-                .publisher(fabric::Emission::new(profile, &[]).unwrap(), None, None)
+                .publisher(fabric::Emission::new(profile, &[]).unwrap(), None)
                 .unwrap(),
             driver: launched.try_recv().unwrap(),
             interests: Interests::default(),

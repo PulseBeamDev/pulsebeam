@@ -2736,7 +2736,7 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
     let dd = filtered.then_some(ExtensionKind::DependencyDescriptor);
     let emission = crate::fabric::Emission::new(Profile::H264, dd.as_slice()).unwrap();
     let (control, actor, driver) = crate::fabric::Control::fixture(publication);
-    let publisher = actor.publisher(emission, None, None).unwrap();
+    let publisher = actor.publisher(emission, None).unwrap();
     endpoint.fixture.set_fabric(control);
     endpoint
         .fixture

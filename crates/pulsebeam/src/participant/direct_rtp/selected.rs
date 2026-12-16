@@ -522,7 +522,7 @@ async fn one_publication_projects_independent_targets_across_wrap() {
             crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Video, "targets");
         let (control, actor, driver) = fabric::Control::fixture(publication);
         let mut service = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
-        let publisher = actor.publisher(emission, None, None).unwrap();
+        let publisher = actor.publisher(emission, None).unwrap();
         let [mut whole, mut low, mut high] = [(); 3].map(|()| {
             let receiver = ConnectionId::new();
             let (sink, sub) = control.subscriber(receiver, None).unwrap();
@@ -657,7 +657,7 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
     let mut service = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
     let kind = ExtensionKind::DependencyDescriptor;
     let publisher = actor
-        .publisher(Emission::new(Profile::Vp9, &[kind]).unwrap(), None, None)
+        .publisher(Emission::new(Profile::Vp9, &[kind]).unwrap(), None)
         .unwrap();
     let receiver = ConnectionId::new();
     let (sink, mut sub) = control.subscriber(receiver, None).unwrap();

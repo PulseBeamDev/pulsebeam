@@ -654,7 +654,6 @@ impl Connection {
                 None,
                 Some(pulsebeam_proto::data_endpoint::SCTP_PUBLISH_INITIAL_SEQUENCE),
                 binding.packet_budget(),
-                Some(self.authorization_expiry),
                 signal,
             )
         }) else {

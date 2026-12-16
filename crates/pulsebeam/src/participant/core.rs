@@ -475,7 +475,7 @@ impl Connection {
             .direct_rtp
             .as_ref()
             .filter(|_| self.authorizes(handoff))
-            .and_then(|inbox| inbox.permit(handoff.scope, self.authorization_expiry));
+            .and_then(|inbox| inbox.permit(handoff.scope));
         if let Some(submission) = self.transport.dispatch_handoff(handoff, permit)
             && !self.transport.writes.track_flow_frame(
                 submission.flow,
@@ -520,10 +520,10 @@ impl Connection {
     fn endpoint_owner(&self) -> crate::fabric::EndpointOwner {
         crate::fabric::EndpointOwner {
             wake: self.wake.clone(),
-            execution: self
-                .native_handoff
-                .as_ref()
-                .map(EndpointHandoff::execution_guard),
+            grant: match &self.native_handoff {
+                Some(handoff) => crate::fabric::EndpointGrant::Renewable(handoff.execution_guard()),
+                None => crate::fabric::EndpointGrant::Fixed(self.authorization_expiry),
+            },
         }
     }
 
@@ -1425,7 +1425,7 @@ impl Connection {
                         )
                     })
                     .unzip();
-            let publisher = actor.publisher(emission, Some(self.authorization_expiry), signal)?;
+            let publisher = actor.publisher(emission, signal)?;
             staged
                 .try_push((
                     encoding,
@@ -2342,7 +2342,11 @@ mod rtc_clock_tests {
         let (sender, mut ready) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
         let unrelated = entity::ConnectionId::new();
         sender.try_send(unrelated).unwrap();
-        let (controller, endpoint) = crate::control::native::handoff::pair(connection_id, sender);
+        let (controller, endpoint) = crate::control::native::handoff::pair(
+            connection_id,
+            sender,
+            crate::entity::fixture_authorization_expiry(),
+        );
         resources.native_handoff = Some(endpoint);
         let (mut participant, _) = Connection::new(
             ConnectionConfig {

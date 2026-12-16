@@ -12,7 +12,11 @@ fn pressure_and_terminal_failure_are_counted_once_with_bounded_labels() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     metrics::with_local_recorder(&recorder, || {
         let (sender, _ready) = mailbox::bounded(NonZeroUsize::MIN);
-        let (controller, endpoint) = pair(ConnectionId::new(), sender);
+        let (controller, endpoint) = pair(
+            ConnectionId::new(),
+            sender,
+            crate::entity::fixture_authorization_expiry(),
+        );
         let mut model = super::super::NativeSession::new(
             std::num::NonZeroU64::MIN,
             std::num::NonZeroUsize::MIN,
@@ -55,7 +59,11 @@ fn pressure_and_terminal_failure_are_counted_once_with_bounded_labels() {
 fn datagram_pressure_preserves_independent_execution_and_connection_local_failure() {
     let (ready, mut notices) = mailbox::bounded(const { NonZeroUsize::new(2).unwrap() });
     let connection = ConnectionId::new();
-    let (mut controller, mut endpoint) = pair(connection, ready.clone());
+    let (mut controller, mut endpoint) = pair(
+        connection,
+        ready.clone(),
+        crate::entity::fixture_authorization_expiry(),
+    );
     let (mut wakes, wake) = pulsebeam_runtime::rt::EndpointWake::pair();
     endpoint.bind_wake(&wake);
     let packet =
@@ -128,7 +136,7 @@ fn datagram_pressure_preserves_independent_execution_and_connection_local_failur
     assert!(!endpoint.fact(activity(u64::MAX)));
     assert!(controller.failed() && endpoint.failed());
     let other = ConnectionId::new();
-    let (mut independent, peer) = pair(other, ready);
+    let (mut independent, peer) = pair(other, ready, crate::entity::fixture_authorization_expiry());
     assert!(peer.input_datagram(&[42]));
     assert!(!independent.failed());
     assert_eq!(notices.try_recv().unwrap(), connection);

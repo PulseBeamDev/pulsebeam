@@ -202,7 +202,7 @@ fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fra
     );
     let (fabric, actor, driver) = fabric::Control::fixture(publication);
     let emission = Emission::opaque(facts).unwrap();
-    let publisher = actor.publisher(emission, None, None).unwrap();
+    let publisher = actor.publisher(emission, None).unwrap();
     let mut service = ManagedService::without_socket(driver);
     let mut turn = || {
         assert!(
@@ -357,7 +357,6 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
             None,
             None,
             incoming.packet_budget(),
-            None,
             None,
         )
         .unwrap();

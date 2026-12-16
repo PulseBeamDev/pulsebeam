@@ -1475,7 +1475,7 @@ mod tests {
             emission = emission.with_required_av1_dd().unwrap();
         }
         let _higher = (selected && !native).then(|| {
-            let high = actor.publisher(emission, None, None).unwrap();
+            let high = actor.publisher(emission, None).unwrap();
             let staged = lifecycle
                 .set_local_rtp_source_ready(
                     &meta,
@@ -1495,7 +1495,7 @@ mod tests {
             );
             high
         });
-        let publisher = actor.publisher(emission, None, None).unwrap();
+        let publisher = actor.publisher(emission, None).unwrap();
         let changes = lifecycle
             .set_local_rtp_source_ready(&meta, encoding, publisher.source(), &registry)
             .unwrap();
@@ -1576,7 +1576,7 @@ mod tests {
         };
         let publisher = |profile| {
             actor
-                .publisher(Emission::new(profile, &[]).unwrap(), None, None)
+                .publisher(Emission::new(profile, &[]).unwrap(), None)
                 .unwrap()
         };
         let wrong = publisher(Profile::H264);

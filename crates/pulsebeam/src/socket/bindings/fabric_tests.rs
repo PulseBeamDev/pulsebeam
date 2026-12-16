@@ -854,7 +854,7 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     let (_control, actor, driver) = crate::fabric::Control::fixture(publication);
     let (signal, mut inbox) =
         crate::fabric::RefreshInbox::channel(std::task::Waker::noop().clone(), true, false, false);
-    let publisher = actor.publisher(emission, None, Some(signal)).unwrap();
+    let publisher = actor.publisher(emission, Some(signal)).unwrap();
     let mut driver = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
     let (reply, mut receipt) = pulsebeam_runtime::sync::oneshot::channel();
     let origin = publisher.source();

@@ -370,7 +370,6 @@ struct Origin {
     upstream: Option<NonZeroU64>,
     initial_sequence: Option<u16>,
     packet_budget: usize,
-    expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     refresh: Option<RefreshSignal>,
     gate: Gate,
     #[allow(
@@ -447,11 +446,15 @@ impl Source {
     }
 
     pub(crate) fn authorized(&self) -> bool {
-        self.is_live()
-            && !self
-                .0
-                .expiry
-                .is_some_and(|expiry| expiry.is_expired_at(crate::clock::unix_now()))
+        self.is_live() && self.grant_current(crate::clock::unix_now())
+    }
+
+    fn grant_current(&self, unix_now: u64) -> bool {
+        self.0
+            .scope
+            .publisher
+            .as_ref()
+            .is_none_or(|port| port.owner.grant.current(unix_now))
     }
 
     pub(crate) fn request_sweep(&self) {
@@ -579,7 +582,6 @@ impl PublicationActor {
             emission
                 .portable_bytes
                 .map_or(pulsebeam_core::fabric::MAX_GCM_RTP_BYTES, usize::from),
-            None,
             emission
                 .peer_refresh
                 .then(|| RefreshSignal::Link(Default::default())),
@@ -589,7 +591,6 @@ impl PublicationActor {
     pub(crate) fn publisher(
         &self,
         emission: Emission,
-        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         refresh: Option<RefreshSignal>,
     ) -> Option<Publisher> {
         self.create_publisher(
@@ -597,7 +598,6 @@ impl PublicationActor {
             None,
             None,
             pulsebeam_core::fabric::MAX_GCM_RTP_BYTES,
-            expiry,
             refresh,
         )
     }
@@ -612,7 +612,6 @@ impl PublicationActor {
         upstream: Option<NonZeroU64>,
         initial_sequence: Option<u16>,
         packet_budget: usize,
-        expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
         refresh: Option<RefreshSignal>,
     ) -> Option<Publisher> {
         let scope = &self.lifecycle.scope;
@@ -632,7 +631,6 @@ impl PublicationActor {
                 upstream,
                 initial_sequence,
                 packet_budget,
-                expiry,
                 refresh,
                 gate: Gate::new(scope.gate.fabric.clone()),
                 scope: scope.clone(),
@@ -674,9 +672,7 @@ impl Publisher {
 
     #[cfg(test)]
     pub(crate) fn successor(&self) -> Self {
-        self.actor
-            .publisher(self.source.emission(), None, None)
-            .unwrap()
+        self.actor.publisher(self.source.emission(), None).unwrap()
     }
 
     pub(crate) fn fence(&self) {
@@ -1064,13 +1060,32 @@ struct Authority {
 #[derive(Clone)]
 pub(crate) struct EndpointOwner {
     pub wake: Waker,
-    pub execution: Option<ExecutionGuard>,
+    pub grant: EndpointGrant,
+}
+
+#[derive(Clone)]
+pub(crate) enum EndpointGrant {
+    Fixed(pulsebeam_core::auth::AuthorizationExpiry),
+    Renewable(ExecutionGuard),
+}
+
+impl EndpointGrant {
+    fn stopped(&self) -> bool {
+        matches!(self, Self::Renewable(guard) if guard.stopped())
+    }
+
+    fn current(&self, unix_now: u64) -> bool {
+        let expiry = match self {
+            Self::Fixed(expiry) => *expiry,
+            Self::Renewable(guard) => guard.expiry(),
+        };
+        !expiry.is_expired_at(unix_now)
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct WritePermit {
     pub authority: Match,
-    pub receiver_expiry: pulsebeam_core::auth::AuthorizationExpiry,
     pub parent: Option<pulsebeam_link::BindingCutoff>,
     pub expires: Option<std::time::Instant>,
 }
@@ -1078,14 +1093,6 @@ pub(crate) struct WritePermit {
 impl WritePermit {
     pub(crate) fn is_live(&self) -> bool {
         self.authority.is_live()
-            && !self
-                .authority
-                .0
-                .sink
-                .endpoint
-                .as_ref()
-                .and_then(|endpoint| endpoint.execution.as_ref())
-                .is_some_and(ExecutionGuard::stopped)
             && self.grants_current()
             && self
                 .parent
@@ -1100,11 +1107,16 @@ impl WritePermit {
         let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
             return false;
         };
-        !self.receiver_expiry.is_expired_at(now.as_secs())
+        self.authority.source().grant_current(now.as_secs())
             && self
                 .authority
-                .expiry()
-                .is_none_or(|expiry| !expiry.is_expired_at(now.as_secs()))
+                .0
+                .sink
+                .endpoint
+                .as_ref()
+                .is_none_or(|endpoint| {
+                    !endpoint.grant.stopped() && endpoint.grant.current(now.as_secs())
+                })
     }
 }
 
@@ -1149,14 +1161,7 @@ impl Match {
     }
 
     pub(crate) fn is_live_at(&self, unix_now: u64) -> bool {
-        self.is_live()
-            && !self
-                .expiry()
-                .is_some_and(|expiry| expiry.is_expired_at(unix_now))
-    }
-
-    pub(crate) fn expiry(&self) -> Option<pulsebeam_core::auth::AuthorizationExpiry> {
-        self.0.source.0.expiry
+        self.is_live() && self.source().grant_current(unix_now)
     }
 
     pub(crate) fn covers(&self, source: &Source, grant: &Grant) -> bool {
@@ -1369,8 +1374,7 @@ impl PublicationScope {
             && !self
                 .publisher
                 .as_ref()
-                .and_then(|port| port.owner.execution.as_ref())
-                .is_some_and(ExecutionGuard::stopped)
+                .is_some_and(|port| port.owner.grant.stopped())
     }
 }
 

@@ -2857,8 +2857,11 @@ impl ControllerActor {
                 self.core.release_transport(address);
                 return Err(ControllerError::ServiceUnavailable);
             };
-            let (control, endpoint) =
-                super::native::handoff::pair(connection_id, self.native_ready_tx.clone());
+            let (control, endpoint) = super::native::handoff::pair(
+                connection_id,
+                self.native_ready_tx.clone(),
+                state.authorization.expiry(),
+            );
             resources.native_handoff = Some(endpoint);
             let mut native = StateProtocolHandler::new(
                 participant_id,
@@ -3529,7 +3532,6 @@ mod replacement_tests {
             .publisher(
                 Emission::new(pulsebeam_core::fabric::Profile::Opus, &[]).unwrap(),
                 None,
-                None,
             )
             .unwrap();
         assert!(
@@ -3860,8 +3862,11 @@ mod replacement_tests {
                     EndpointEvent::TrackPublished(track.clone()),
                 ));
             }
-            let (controller, mut endpoint) =
-                handoff::pair(connection_id(3), actor.native_ready_tx.clone());
+            let (controller, mut endpoint) = handoff::pair(
+                connection_id(3),
+                actor.native_ready_tx.clone(),
+                crate::entity::fixture_authorization_expiry(),
+            );
             let mut native = StateProtocolHandler::new(
                 subscriber,
                 Some(room),
@@ -3985,7 +3990,11 @@ mod replacement_tests {
 
         let connection = connection_id(37);
         let (ready_tx, mut ready_rx) = mailbox::bounded(std::num::NonZeroUsize::new(4).unwrap());
-        let (handoff, mut endpoint) = handoff::pair(connection, ready_tx);
+        let (handoff, mut endpoint) = handoff::pair(
+            connection,
+            ready_tx,
+            crate::entity::fixture_authorization_expiry(),
+        );
         let participant = crate::entity::fixture_participant_id();
         let room = RoomId::new("handler-room").unwrap();
         let mut handler = StateProtocolHandler::new(
@@ -4080,8 +4089,11 @@ mod replacement_tests {
                 SystemTime::now(),
             )
             .unwrap();
-        let (handoff, endpoint) =
-            super::super::native::handoff::pair(connection, actor.native_ready_tx.clone());
+        let (handoff, endpoint) = super::super::native::handoff::pair(
+            connection,
+            actor.native_ready_tx.clone(),
+            crate::entity::fixture_authorization_expiry(),
+        );
         let native = StateProtocolHandler::new(
             participant,
             Some(room),
@@ -4142,8 +4154,11 @@ mod replacement_tests {
                     wall,
                 )
                 .unwrap();
-            let (handoff, mut endpoint) =
-                super::super::native::handoff::pair(old, actor.native_ready_tx.clone());
+            let (handoff, mut endpoint) = super::super::native::handoff::pair(
+                old,
+                actor.native_ready_tx.clone(),
+                crate::entity::fixture_authorization_expiry(),
+            );
             let mut native = StateProtocolHandler::new(
                 participant,
                 Some(room),
@@ -4715,8 +4730,11 @@ mod replacement_tests {
                 UNIX_EPOCH,
             )
             .unwrap();
-        let (handoff, _old) =
-            super::super::native::handoff::pair(connection_id(1), actor.native_ready_tx.clone());
+        let (handoff, _old) = super::super::native::handoff::pair(
+            connection_id(1),
+            actor.native_ready_tx.clone(),
+            crate::entity::fixture_authorization_expiry(),
+        );
         let handler = StateProtocolHandler::new(
             participant_id,
             Some(room_id),
@@ -5895,8 +5913,11 @@ mod replacement_tests {
                     SignalingProtocol::State,
                 )
                 .unwrap();
-            let (handoff, endpoint) =
-                super::super::native::handoff::pair(connection, actor.native_ready_tx.clone());
+            let (handoff, endpoint) = super::super::native::handoff::pair(
+                connection,
+                actor.native_ready_tx.clone(),
+                crate::entity::fixture_authorization_expiry(),
+            );
             let handler = StateProtocolHandler::new(
                 participant,
                 Some(room_id),
@@ -6415,8 +6436,11 @@ mod replacement_tests {
                 now,
             )
             .unwrap();
-        let (handoff, mut endpoint) =
-            super::super::native::handoff::pair(connection, actor.native_ready_tx.clone());
+        let (handoff, mut endpoint) = super::super::native::handoff::pair(
+            connection,
+            actor.native_ready_tx.clone(),
+            crate::entity::fixture_authorization_expiry(),
+        );
         actor.native_connections.insert(
             connection,
             NativeService {
@@ -6807,6 +6831,7 @@ mod replacement_tests {
         let (handoff, _receiver_endpoint) = super::super::native::handoff::pair(
             subscriber_connection,
             left.native_ready_tx.clone(),
+            crate::entity::fixture_authorization_expiry(),
         );
         let handler = StateProtocolHandler::new(
             subscriber,
@@ -7499,8 +7524,11 @@ mod replacement_tests {
         successor
             .set_publisher_handoff_store(Store::open(successor_dir.path()).unwrap())
             .unwrap();
-        let (handoff, _owner_endpoint) =
-            super::super::native::handoff::pair(connection, actor.native_ready_tx.clone());
+        let (handoff, _owner_endpoint) = super::super::native::handoff::pair(
+            connection,
+            actor.native_ready_tx.clone(),
+            crate::entity::fixture_authorization_expiry(),
+        );
         actor.native_connections.insert(
             connection,
             NativeService {

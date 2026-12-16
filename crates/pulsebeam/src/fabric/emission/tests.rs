@@ -138,7 +138,7 @@ fn protection_requires_qualified_h264_base_packets() {
     let mut service = ManagedService::without_socket(driver);
     let dd = ExtensionKind::DependencyDescriptor;
     let emission = Emission::new(Profile::H264, &[dd]).unwrap();
-    let publisher = actor.publisher(emission, None, None).unwrap();
+    let publisher = actor.publisher(emission, None).unwrap();
     let now = Instant::now();
     let fixture = |ssrc| {
         let window = Window::new(Profile::H264, 0, 1, ssrc, dd.bit()).unwrap();
@@ -214,7 +214,6 @@ fn spatial_dd_reports_height_and_cumulative_target_bytes_before_subscribers_exis
     let publisher = actor
         .publisher(
             Emission::new(Profile::Vp9, &[ExtensionKind::DependencyDescriptor]).unwrap(),
-            None,
             Some(signal),
         )
         .unwrap();

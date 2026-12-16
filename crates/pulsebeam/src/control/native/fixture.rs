@@ -94,7 +94,11 @@ pub(crate) fn execution_handoff(
     pulsebeam_queue::Receiver<ConnectionId>,
 ) {
     let (sender, receiver) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
-    let (controller, endpoint) = handoff::pair(connection, sender);
+    let (controller, endpoint) = handoff::pair(
+        connection,
+        sender,
+        crate::entity::fixture_authorization_expiry(),
+    );
     resources.native_handoff = Some(endpoint);
     (controller, receiver)
 }
@@ -128,7 +132,11 @@ impl NativeControl {
         expiry: u64,
     ) -> (Self, EndpointHandoff) {
         let (sender, ready) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
-        let (controller, endpoint) = handoff::pair(connection, sender);
+        let (controller, endpoint) = handoff::pair(
+            connection,
+            sender,
+            pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(expiry),
+        );
         let mut handler = StateProtocolHandler::new(
             participant,
             Some(room),

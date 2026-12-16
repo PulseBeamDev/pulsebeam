@@ -41,13 +41,14 @@ pub(crate) enum Fact {
     Resource(ResourceObservation),
 }
 
-// Control owns the wake and cutoff bits. Socket writers only observe the terminal bits.
+// Writers observe the terminal bits and grant expiry independently of endpoint progress.
 #[expect(
     clippy::disallowed_types,
-    reason = "Independent per-connection native control readiness state, not packet state or a multi-atomic snapshot"
+    reason = "Independent per-connection readiness bits and wall cutoff, never a multi-atomic snapshot"
 )]
 struct Readiness {
     state: std::sync::atomic::AtomicU8,
+    expiry: std::sync::atomic::AtomicU64,
     connection: ConnectionId,
     sender: mailbox::Sender<ConnectionId>,
     endpoint: std::sync::OnceLock<std::task::Waker>,
@@ -63,6 +64,10 @@ type Signal = std::sync::Arc<Readiness>;
 pub(crate) struct ExecutionGuard(Signal);
 
 impl ExecutionGuard {
+    pub(crate) fn expiry(&self) -> AuthorizationExpiry {
+        AuthorizationExpiry::from_unix_seconds(self.0.expiry.load(Ordering::Acquire))
+    }
+
     pub(crate) fn stopped(&self) -> bool {
         self.0.execution_stopped()
     }
@@ -127,7 +132,7 @@ struct DatagramOutput {
 type Grant = (u64, AuthorizationExpiry);
 
 pub(crate) struct ControllerHandoff {
-    grant: watch::Sender<Option<Grant>>,
+    grant: watch::Sender<Grant>,
     datagrams: mailbox::Receiver<Vec<u8>>,
     facts: mailbox::Receiver<Fact>,
     commands: mailbox::Sender<ExecutionCommand>,
@@ -138,7 +143,7 @@ pub(crate) struct ControllerHandoff {
 }
 
 pub(crate) struct EndpointHandoff {
-    grant: watch::Receiver<Option<Grant>>,
+    grant: watch::Receiver<Grant>,
     datagrams: mailbox::Sender<Vec<u8>>,
     facts: mailbox::Sender<Fact>,
     commands: mailbox::Receiver<ExecutionCommand>,
@@ -150,6 +155,7 @@ pub(crate) struct EndpointHandoff {
 pub(crate) fn pair(
     connection: ConnectionId,
     readiness: mailbox::Sender<ConnectionId>,
+    expiry: AuthorizationExpiry,
 ) -> (ControllerHandoff, EndpointHandoff) {
     let capacity = const { NonZeroUsize::new(INPUT_FRAMES).unwrap() };
     let (datagram_tx, datagram_rx) = mailbox::bounded(capacity);
@@ -159,11 +165,12 @@ pub(crate) fn pair(
     let (datagram_output_tx, datagram_output_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let signal = Signal::new(Readiness {
         state: 0.into(),
+        expiry: expiry.unix_seconds().into(),
         connection,
         sender: readiness,
         endpoint: Default::default(),
     });
-    let (grant_tx, grant_rx) = watch::channel(None);
+    let (grant_tx, grant_rx) = watch::channel((1, expiry));
     let controller = ControllerHandoff {
         grant: grant_tx,
         datagrams: datagram_rx,
@@ -189,10 +196,13 @@ pub(crate) fn pair(
 impl ControllerHandoff {
     pub(crate) fn replace_grant(&self, revision: u64, expiry: AuthorizationExpiry) {
         if self.grant.send_if_modified(|current| {
-            if current.is_some_and(|(installed, _)| installed >= revision) {
+            if current.0 >= revision {
                 return false;
             }
-            *current = Some((revision, expiry));
+            self.signal
+                .expiry
+                .store(expiry.unix_seconds(), Ordering::Release);
+            *current = (revision, expiry);
             true
         }) {
             self.signal.wake_endpoint();
@@ -293,7 +303,7 @@ impl EndpointHandoff {
         if !self.grant.has_changed().unwrap_or(false) || self.execution_stopped() {
             return None;
         }
-        *self.grant.borrow_and_update()
+        Some(*self.grant.borrow_and_update())
     }
 
     // The first turn drains anything queued before the endpoint was installed.

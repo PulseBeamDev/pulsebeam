@@ -206,6 +206,11 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
         let mut cx = Context::from_waker(Waker::noop());
         let old_frame = b"\0\x03abc";
         let (permit, _, _owners) = crate::fabric::WritePermit::fixture();
+        let (expired_permit, controller, _expired_owners) = crate::fabric::WritePermit::fixture();
+        controller.replace_grant(
+            2,
+            pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0),
+        );
         for cut in 0..=old_frame.len() {
             for ending in [Ending::Resume, Ending::Close, Ending::Revoke, Ending::Fail] {
                 if cut == old_frame.len() && matches!(ending, Ending::Revoke | Ending::Fail) {
@@ -232,14 +237,7 @@ fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
                     Duration::from_secs(2),
                 ));
                 let mut expired = old
-                    .try_send_tracked(
-                        b"expired".to_vec(),
-                        crate::fabric::WritePermit {
-                            receiver_expiry:
-                                pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0),
-                            ..permit.clone()
-                        },
-                    )
+                    .try_send_tracked(b"expired".to_vec(), expired_permit.clone())
                     .unwrap();
                 let mut old_receipt = old
                     .try_send_tracked(b"abc".to_vec(), permit.clone())

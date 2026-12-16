@@ -35,7 +35,6 @@ impl WanSourceWindow {
             None,
             pulsebeam_core::fabric::MAX_GCM_RTP_BYTES,
             None,
-            None,
         )?;
         let mut outgoing = ManagedService::without_socket(driver);
         let (install, mut receipt) = oneshot::channel();
