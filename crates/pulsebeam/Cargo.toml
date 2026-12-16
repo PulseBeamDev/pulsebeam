@@ -95,14 +95,6 @@ pulsebeam-testdata = { path = "../pulsebeam-testdata" }
 pulsebeam-sim-net = { path = "../pulsebeam-sim-net" }
 tower = { version = "0.5.3", features = ["util"] }
 
-[target.'cfg(not(target_env = "msvc"))'.dependencies]
-# jemalloc_pprof = { version = "0.8.2", optional = true, features = ["flamegraph", "symbolize"] }
-# tikv-jemallocator = { version = "0.7.0", features = [
-#   "disable_initial_exec_tls",
-#   "profiling",
-#   "unprefixed_malloc_on_supported_platforms"
-# ] }
-
 [features]
 sim = ["pulsebeam-runtime/sim", "pulsebeam-udp/sim"]
 transport-conformance = []

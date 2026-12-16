@@ -14,7 +14,6 @@
 )]
 
 pub mod buggify;
-pub mod collections;
 pub mod fatal;
 pub mod net;
 pub mod rand;

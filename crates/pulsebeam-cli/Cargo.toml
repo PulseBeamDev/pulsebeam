@@ -33,9 +33,3 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 [dev-dependencies]
 pulsebeam = { path = "../pulsebeam" }
 pulsebeam-runtime = { path = "../pulsebeam-runtime" }
-
-[target.'cfg(not(target_env = "msvc"))'.dependencies]
-# tikv-jemallocator = { version = "0.7.0", features = [
-#   "disable_initial_exec_tls",
-#   "unprefixed_malloc_on_supported_platforms"
-# ] }
