@@ -404,19 +404,28 @@ fn padding_identity_and_current_wire_validation_precede_mutation() {
     assert!(source.ledger.is_empty());
     assert_eq!(
         source.admit(now, now, 0, Input::PrimaryPadding),
-        Ok(Admission::Padding)
+        Ok(Admission::Padding {
+            sequence: 0,
+            arrival: now,
+            first: true,
+        })
     );
     assert_eq!(
         source.admit(now, now, 0, Input::PrimaryPadding),
-        Ok(Admission::Padding)
+        Ok(Admission::Padding {
+            sequence: 0,
+            arrival: now,
+            first: false,
+        })
     );
-    assert!(source.covers_padding(0..1));
-    assert!(!source.covers_padding(0..2));
     assert_eq!(
         source.admit(now, now, 0, media(false, 500, &[])),
         Err(Rejected::Conflict)
     );
-    assert!(!source.covers_padding(0..1));
+    assert_eq!(
+        source.admit(now, now, 1, Input::PrimaryPadding),
+        Err(Rejected::Fenced)
+    );
 }
 
 #[test]
@@ -447,7 +456,14 @@ fn primary_first_across_wrap_preserves_padding_hole_and_frozen_repair() {
                         ..
                     }
                 )),
-                _ => assert_eq!(admitted, Admission::Padding),
+                _ => assert_eq!(
+                    admitted,
+                    Admission::Padding {
+                        sequence: 65535,
+                        arrival: now,
+                        first: true,
+                    }
+                ),
             }
         }
         assert_eq!(
@@ -464,9 +480,6 @@ fn primary_first_across_wrap_preserves_padding_hole_and_frozen_repair() {
             })
         );
         assert_eq!(frozen.extensions().next(), descriptor.first().copied());
-        assert!(source.covers_padding(65535..65536));
-        assert!(!source.covers_padding(65534..65536));
-        assert!(!source.covers_padding(65535..65537));
         assert_eq!(
             source.admit(now, now, u16::MAX, media(true, 501, &[])),
             Err(Rejected::Conflict)

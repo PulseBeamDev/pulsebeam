@@ -86,6 +86,23 @@ fn wire(payload: &[u8], is_repair: bool) -> Wire<'_> {
 }
 
 impl RtpIngress {
+    // The str0m test sender emits probes on RTX, not on the primary SSRC.
+    pub(crate) fn primary_padding(&self, sequence: u16, arrival: Instant) -> MediaIngress<'static> {
+        let mut padding = wire(&[], false);
+        padding.header.sequence = sequence;
+        padding.header.ssrc = self.binding.primary_ssrc;
+        padding.header.payload_type = self.binding.codec.payload_type;
+        padding.extension_profile = None;
+        padding.padding = 4;
+        let (_, media) = self.normalize_test(padding, []).unwrap().unwrap();
+        MediaIngress {
+            arrival,
+            position: Position::AuthenticatedPrimary(sequence.into()),
+            protected_bytes: None,
+            media,
+        }
+    }
+
     fn normalize_test<'a>(
         &self,
         wire: Wire<'a>,
@@ -646,7 +663,11 @@ fn endpoint_identity_uses_one_original_across_retry_wrap_and_cutoff() {
 
     assert!(matches!(
         input(retry, 3, &[], 0).admit(&mut identity, retry, no_sample),
-        Ok(Admission::Padding)
+        Ok(Admission::Padding {
+            sequence: 65539,
+            first: true,
+            ..
+        })
     ));
     assert!(matches!(
         input(retry, u16::MAX, b"original", 100).admit(&mut identity, retry, no_sample),

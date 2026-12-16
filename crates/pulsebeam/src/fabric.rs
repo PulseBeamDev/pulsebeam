@@ -95,6 +95,7 @@ pub(crate) enum Rejection {
 // keep the final ingress slot available to the packet that fills a hole.
 const PUBLICATION_RING: NonZeroUsize = ring_for(32, 1);
 pub(crate) const MAX_BRANCHES: usize = 64;
+pub(crate) const LOCAL_POSITIONS: u16 = 64;
 pub(crate) const MAX_AGE: std::time::Duration = std::time::Duration::from_millis(120);
 pub(crate) const MAX_REPAIR_LIFETIME: std::time::Duration = std::time::Duration::from_secs(2);
 pub(crate) const REORDER_WAIT: std::time::Duration = std::time::Duration::from_millis(40);
@@ -662,7 +663,22 @@ impl Publisher {
             && self.source.emission().accepts(&packet.image)
             && let Some(slot) = IngressSlot::acquire(&self.source)
         {
-            let _ = self.actor.ingress.try_send(Ingress { slot, packet });
+            let _ = self
+                .actor
+                .ingress
+                .try_send(Ingress::Media(Media { slot, packet }));
+        }
+    }
+
+    pub(crate) fn padding(&self, position: u64, arrival: Instant) {
+        if self.source.is_live()
+            && let Some(slot) = IngressSlot::acquire(&self.source)
+        {
+            let _ = self.actor.ingress.try_send(Ingress::Padding {
+                slot,
+                position,
+                arrival,
+            });
         }
     }
 
@@ -1406,7 +1422,16 @@ impl Drop for IngressSlot {
     }
 }
 
-struct Ingress {
+enum Ingress {
+    Media(Media),
+    Padding {
+        slot: IngressSlot,
+        position: u64,
+        arrival: Instant,
+    },
+}
+
+struct Media {
     slot: IngressSlot,
     packet: SharedPacket,
 }
@@ -1710,10 +1735,10 @@ impl Publication {
             .reduce(Projection::union)
     }
 
-    fn has_gap_before(&self, packet: &Packet) -> bool {
+    fn has_gap_before(&self, packet: &Packet, now: Instant) -> bool {
         self.history
-            .expected(packet, self.source.0.initial_sequence)
-            .is_some_and(|next| packet.position > next)
+            .gap_before(packet, self.source.0.initial_sequence, now)
+            .is_some()
     }
 
     fn remove(&mut self, ordinal: u64, branches: &mut usize) {
@@ -1733,7 +1758,7 @@ struct Sweep {
 }
 
 struct Held {
-    ingress: Ingress,
+    ingress: Media,
     frontier: u64,
     deadline: Instant,
 }
@@ -1905,7 +1930,7 @@ impl Driver {
             .map(|(&(key, _), held)| {
                 let blocked = held.ingress.slot.source.is_live()
                     && self.sources.get(&key.0).is_some_and(|publication| {
-                        publication.has_gap_before(&held.ingress.packet)
+                        publication.has_gap_before(&held.ingress.packet, now)
                     });
                 (if blocked { held.deadline } else { now }, key)
             })
@@ -1927,7 +1952,7 @@ impl Driver {
     )]
     fn forward(
         &mut self,
-        Ingress { slot, mut packet }: Ingress,
+        Media { slot, mut packet }: Media,
         now: Instant,
         observed: u64,
         released: bool,
@@ -1978,7 +2003,7 @@ impl Driver {
             let frontier = next.map_or(observed, |(_, held)| observed.min(held.frontier));
             // Give reordered primaries a chance before advancing DD context.
             // Only continuous whole-stream matches can fill a settled hole.
-            if publication.has_gap_before(&packet) {
+            if publication.has_gap_before(&packet, now) {
                 let Some(deadline) = packet.deadline(REORDER_WAIT) else {
                     return;
                 };
@@ -1997,7 +2022,7 @@ impl Driver {
                     self.held.insert(
                         coordinate,
                         Held {
-                            ingress: Ingress { slot, packet },
+                            ingress: Media { slot, packet },
                             frontier,
                             deadline,
                         },
@@ -2018,12 +2043,13 @@ impl Driver {
             }
         };
         // Only a timed release, not queue pressure, warrants refresh.
-        let gap = released && publication.has_gap_before(&packet);
+        let gap = released && publication.has_gap_before(&packet, now);
         let Ok((projected, dd, fills_hole)) = publication.history.observe(
             &mut packet,
             &mut frontier,
             !publication.matches.is_empty(),
             &publication.source.0,
+            now,
         ) else {
             #[cfg(feature = "sim")]
             crate::sim_metrics::wan_repair::actor_offer(&packet, 0);
@@ -2104,7 +2130,27 @@ impl Service for Driver {
             } else if let Ok(ingress) = self.packets.try_recv() {
                 // Another worker may have enqueued this packet during this turn.
                 let observed = self.prefetched.take().unwrap_or(self.frontier);
-                self.forward(ingress, Instant::now(), observed, false);
+                let now = Instant::now();
+                match ingress {
+                    Ingress::Media(media) => self.forward(media, now, observed, false),
+                    Ingress::Padding {
+                        slot,
+                        position,
+                        arrival,
+                    } => {
+                        let source = &slot.source;
+                        if source.is_live()
+                            && now >= arrival
+                            && now.saturating_duration_since(arrival) < MAX_AGE
+                        {
+                            self.sources
+                                .entry(source.0.key)
+                                .or_insert_with(|| Publication::new(source.clone()))
+                                .history
+                                .record_padding(position, arrival);
+                        }
+                    }
+                }
             } else {
                 break;
             }

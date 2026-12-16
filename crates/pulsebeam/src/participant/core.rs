@@ -219,11 +219,6 @@ impl BoundFabricIngress {
         rtp: pulsebeam_rtc::AuthenticatedRtp<'_>,
         clock: Option<&mut crate::clock::reference::MediaClock>,
     ) -> Result<(), crate::fabric::Rejection> {
-        use crate::fabric::Rejection;
-        use pulsebeam_core::fabric::{
-            WireError,
-            media_source::{Admission, Rejected},
-        };
         let primary = (!rtp.is_repair).then(|| rtp.wire_header().sequence);
         let Ok(Some(input)) = self.ingress.prepare(rtp) else {
             return Ok(());
@@ -231,9 +226,23 @@ impl BoundFabricIngress {
         if let Some(sequence) = primary {
             self.loss_measurement.observe_primary(sequence);
         }
+        self.admit(now, &input, clock)
+    }
+
+    fn admit(
+        &mut self,
+        now: Instant,
+        input: &crate::rtp::fabric_ingress::MediaIngress<'_>,
+        clock: Option<&mut crate::clock::reference::MediaClock>,
+    ) -> Result<(), crate::fabric::Rejection> {
+        use crate::fabric::Rejection;
+        use pulsebeam_core::fabric::{
+            WireError,
+            media_source::{Admission, Rejected},
+        };
         let reference = clock.and_then(|clock| clock.now(now));
         let mut timing = None;
-        let admission = self.ingress.admit(&input, now, |arrival, timestamp| {
+        let admission = self.ingress.admit(input, now, |arrival, timestamp| {
             let Some(clock) = &mut self.clock else {
                 return timestamp;
             };
@@ -243,6 +252,14 @@ impl BoundFabricIngress {
             sample.timestamp
         });
         let packet = match admission {
+            Ok(Admission::Padding {
+                sequence,
+                arrival,
+                first: true,
+            }) => {
+                self.publisher.padding(sequence, Instant::from_std(arrival));
+                return Ok(());
+            }
             Ok(Admission::Media {
                 first: true,
                 packet,

@@ -19,7 +19,10 @@ impl Driver {
 #[cfg(feature = "transport-conformance")]
 impl Driver {
     pub(crate) fn try_import(&mut self) -> Option<SharedPacket> {
-        self.packets.try_recv().ok().map(|input| input.packet)
+        let Ingress::Media(input) = self.packets.try_recv().ok()? else {
+            panic!("imported padding");
+        };
+        Some(input.packet)
     }
 
     pub(crate) async fn wait_import(&mut self) {
@@ -538,8 +541,9 @@ fn partial_fanout_keeps_its_frontier_and_pending_revoke_across_workers() {
     };
     let tx = wire.publisher(peer, &tx);
     let mut installed = install(tx.clone());
+    publisher.padding(2, Instant::now());
     publisher.publish(packet(1, None));
-    publisher.publish(packet(2, None));
+    publisher.publish(packet(3, None));
     turn(service.future_mut());
     let outbound = service
         .depart(
@@ -589,16 +593,16 @@ fn partial_fanout_keeps_its_frontier_and_pending_revoke_across_workers() {
     assert!(wire.take().is_none());
     assert!(subscriber.try_receive().is_none());
     for (_, _, visited) in visited {
-        assert_eq!(visited.try_receive().unwrap().packet.position, 2);
+        assert_eq!(visited.try_receive().unwrap().packet.position, 3);
         assert!(visited.try_receive().is_none());
     }
-    publisher.publish(packet(3, None));
+    publisher.publish(packet(4, None));
     turn(service);
     turn(service);
     let delivery = subscriber.try_receive().unwrap();
     assert_eq!(delivery.authority.id(), successor.id());
-    assert_eq!(delivery.packet.position, 3);
-    assert_eq!(wire.take(), Some(3));
+    assert_eq!(delivery.packet.position, 4);
+    assert_eq!(wire.take(), Some(4));
     assert!(wire.take().is_none());
     drop(publisher);
     assert!(!replacement.is_live());
@@ -1041,7 +1045,9 @@ fn bounded_visits_and_exact_cutoffs_survive_full_lifecycle_and_branch_capacity()
     }
     assert!(actor.lifecycle.dirty.load(Ordering::Acquire));
     publisher.publish(packet(1, None));
-    let input = driver.packets.try_recv().unwrap();
+    let Ingress::Media(input) = driver.packets.try_recv().unwrap() else {
+        panic!("expected media");
+    };
     driver.forward(input, Instant::now(), driver.frontier, false);
     for visited in (FANOUT_BATCH..=MAX_BRANCHES).step_by(FANOUT_BATCH) {
         let mut budget = FANOUT_BATCH;
@@ -1102,6 +1108,53 @@ fn one_delivery_wakes_a_parked_subscriber() {
         assert_eq!(readable.as_mut().poll(&mut cx), Poll::Ready(true));
     }
     assert_eq!(sub.try_receive().unwrap().packet.position, 1);
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn late_padding_releases_only_the_original_frontier_and_never_bridges_loss() {
+    let (control, actor, driver) = Control::fixture(publication());
+    let (signal, mut refresh) = RefreshInbox::channel(Waker::noop().clone(), true, false, false);
+    let publisher = actor.publisher(h264(), Some(signal)).unwrap();
+    let source = publisher.source();
+    let (sink, mut stable) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let _live = control
+        .try_install(&source, &sink, grant(&source, &sink))
+        .unwrap();
+    let mut service = ManagedService::without_socket(driver);
+    publisher.publish(packet(65_534, Some(&[0xc0, 0, 10, 0x80, 0, 0x3b, 0x40, 0])));
+    publisher.publish(packet(65_537, Some(&[0xc0, 0, 11])));
+    turn(&mut service);
+    assert!(stable.try_receive().unwrap().dd.is_some());
+    assert!(stable.try_receive().is_none());
+    assert!(refresh.take(0, || false));
+
+    let (other, mut late) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let _later = control
+        .try_install(&source, &other, grant(&source, &other))
+        .unwrap();
+    publisher.padding(65_536, Instant::now());
+    turn(&mut service);
+    assert!(stable.try_receive().is_none());
+    refresh.take(0, || false);
+    publisher.padding(65_535, Instant::now());
+    turn(&mut service);
+    let delivered = stable.try_receive().unwrap();
+    assert_eq!(delivered.packet.position, 65_537);
+    assert_eq!(delivered.dd.unwrap().frame, 11);
+    assert!(late.try_receive().is_none());
+    assert!(!refresh.take(0, || false));
+
+    publisher.padding(65_538, Instant::now());
+    publisher.publish(packet(65_540, Some(&[0xc0, 0, 12])));
+    turn(&mut service);
+    assert!(stable.try_receive().is_none());
+    pulsebeam_runtime::time::sleep(REORDER_WAIT).await;
+    turn(&mut service);
+    assert!(stable.try_receive().unwrap().dd.is_none());
+    publisher.padding(65_539, Instant::now());
+    publisher.publish(packet(65_541, Some(&[0xc0, 0, 13])));
+    turn(&mut service);
+    assert!(stable.try_receive().unwrap().dd.is_none());
 }
 
 #[test]

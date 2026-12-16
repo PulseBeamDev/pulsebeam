@@ -190,8 +190,8 @@ impl RtpIngress {
 
     fn local_limits() -> Option<Limits> {
         Some(Limits {
-            positions: std::num::NonZeroU16::new(64)?,
-            max_age: std::time::Duration::from_millis(120),
+            positions: std::num::NonZeroU16::new(crate::fabric::LOCAL_POSITIONS)?,
+            max_age: crate::fabric::MAX_AGE,
             max_idle: std::time::Duration::from_secs(2),
         })
     }

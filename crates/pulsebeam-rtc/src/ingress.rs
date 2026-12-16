@@ -1772,15 +1772,20 @@ mod tests {
         let now = Instant::now();
         let mut ingress = rid_ingress(now);
         ingress.media.values_mut().next().unwrap().ssrc_repairs = Box::new([(33, 11)]);
-        let mut padding = repair_packet(33, 49, 77, b'q');
-        padding[0] |= 0x20;
-        padding.truncate(20);
-        padding.extend_from_slice(&[0, 2]);
+        let padding = |mut bytes: Vec<u8>| {
+            bytes[0] |= 0x20;
+            bytes.truncate(20);
+            bytes.extend_from_slice(&[0, 2]);
+            bytes
+        };
         let mut attempts = Vec::new();
         for bytes in [
-            padding,
+            padding(repair_packet(33, 49, 77, b'q')),
             repair_packet(33, 50, 77, b'q'),
             rid_packet(11, 77, Some(b'q')),
+            rid_packet(11, 100, Some(b'q')),
+            padding(rid_packet(11, 101, Some(b'q'))),
+            rid_packet(11, 102, Some(b'q')),
         ] {
             ingress.accept_rtp_observed(
                 now,
@@ -1818,6 +1823,9 @@ mod tests {
                 (true, 33, 49, 2, vec![]),
                 (true, 33, 50, 0, vec![0, 77, 0x65]),
                 (false, 11, 77, 0, vec![0x65]),
+                (false, 11, 100, 0, vec![0x65]),
+                (false, 11, 101, 2, vec![]),
+                (false, 11, 102, 0, vec![0x65]),
             ]
         );
         let sequences: Vec<_> = std::iter::from_fn(|| ingress.poll_event())
@@ -1826,17 +1834,24 @@ mod tests {
                     assert_eq!(rid.as_deref(), Some("q"));
                     assert_eq!((packet.header.ssrc, packet.header.payload_type), (11, 96));
                     let forwarded = packet.forward_payload();
-                    assert_eq!(forwarded.payload.as_ref(), [0x65]);
                     assert!(forwarded.extensions.is_empty());
-                    Some(packet.position)
+                    Some((packet.position, forwarded.payload.to_vec()))
                 }
                 _ => None,
             })
             .collect();
-        assert_eq!(sequences, [77]);
-        ingress.accept_rtp(now, repair_packet(33, 51, 78, b'h'), None);
+        assert_eq!(
+            sequences,
+            [
+                (77, vec![0x65]),
+                (100, vec![0x65]),
+                (101, vec![]),
+                (102, vec![0x65]),
+            ]
+        );
+        ingress.accept_rtp(now, repair_packet(33, 51, 103, b'h'), None);
         assert!(received_rids(&mut ingress).is_empty());
-        ingress.accept_rtp(now, rid_packet(11, 78, None), None);
+        ingress.accept_rtp(now, rid_packet(11, 103, None), None);
         assert_eq!(received_rids(&mut ingress), [(11, Some("q".into()))]);
     }
 

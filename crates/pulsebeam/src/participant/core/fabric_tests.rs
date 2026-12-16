@@ -4025,6 +4025,73 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn inherited_descriptor_requires_proven_primary_padding() {
+    use pulsebeam_core::dd::DependencyDescriptorReader;
+
+    for padded in [false, true] {
+        let DirectVideo {
+            mut tx,
+            tx_mid,
+            tx_pt,
+            mut rx,
+            mut path,
+            ..
+        } = direct_whip_video(pulsebeam_core::fabric::Profile::H264);
+        path.install();
+        path.drive_fabric();
+        let capacity = path.available_ingress();
+        let mut reader = DependencyDescriptorReader::new();
+        let entry = [0xc0, 0, 10, 0x80, 0, 0x3b, 0x40, 0];
+        for (sequence, descriptor) in [(100, entry.as_slice()), (102, &[0xc0, 0, 11][..])] {
+            if sequence == 102 && padded {
+                let (sender, _) = path.origin.with_sink();
+                let binding = sender.media_ingress.values_mut().next().unwrap();
+                let now = Instant::now();
+                let padding = binding.ingress.primary_padding(101, now.into());
+                binding.admit(now, &padding, None).unwrap();
+            }
+            publish_direct_video(
+                &mut tx,
+                &mut path,
+                tx_mid,
+                tx_pt,
+                sequence,
+                Some(descriptor),
+            )
+            .await;
+            path.drive_fabric();
+            if sequence == 102 && !padded {
+                assert!(path.available_ingress() < capacity);
+                pulsebeam_runtime::time::sleep(crate::fabric::REORDER_WAIT).await;
+                path.drive_fabric();
+            }
+            assert_eq!(
+                path.available_ingress(),
+                capacity,
+                "unexpected hold at {sequence}"
+            );
+            rx.clock.monotonic = rx.clock.monotonic.max(Instant::now());
+            path.receiver().drain_direct_rtp(rx.clock.monotonic);
+            let handoff = (0..16)
+                .find_map(|_| {
+                    rx.step(path.receiver(), None);
+                    path.handoff()
+                })
+                .expect("media delivery");
+            submit_direct_video(&mut rx, &mut path, handoff);
+            let packet = rx.received.last().unwrap();
+            assert_eq!(packet.payload[2], sequence.to_le_bytes()[0]);
+            let dd = packet.header.ext_vals.user_values.get::<PeerDescriptor>();
+            assert_eq!(dd.is_some(), sequence == 100 || padded);
+            if let Some(raw) = dd {
+                reader.read(raw.as_bytes()).unwrap();
+            }
+        }
+        assert_eq!(rx.received.len(), 2);
+    }
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
     use crate::socket::bindings::DirectRtpFixture;
     use pulsebeam_core::fabric::Profile;

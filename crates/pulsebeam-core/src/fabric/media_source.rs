@@ -99,7 +99,11 @@ struct CopyEvidence {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Admission<T> {
-    Padding,
+    Padding {
+        sequence: u64,
+        arrival: Instant,
+        first: bool,
+    },
     Media {
         sequence: u64,
         arrival: Instant,
@@ -157,21 +161,6 @@ impl<T: Clone> MediaIdentity<T> {
 
     pub fn oldest(&self) -> u64 {
         self.window.oldest(u64::from(self.limits.positions.get()))
-    }
-
-    /// True only when every position in a nonempty range was authenticated
-    /// as primary padding for this incarnation.
-    pub fn covers_padding(&self, positions: std::ops::Range<u64>) -> bool {
-        if self.fenced || positions.is_empty() || positions.start < self.window.resume_floor {
-            return false;
-        }
-        let count = positions.end.saturating_sub(positions.start);
-        u64::try_from(
-            self.ledger
-                .range(positions)
-                .take_while(|(_, entry)| entry.media.is_none())
-                .count(),
-        ) == Ok(count)
     }
 
     /// Freeze once after validation. Only a first copy advances the source
@@ -262,7 +251,11 @@ impl<T: Clone> MediaIdentity<T> {
                 return Err(Rejected::Stale);
             }
             let accepted = match (entry.media.as_mut(), packet.as_ref()) {
-                (None, None) => Some(Admission::Padding),
+                (None, None) => Some(Admission::Padding {
+                    sequence,
+                    arrival: entry.admitted_at,
+                    first: false,
+                }),
                 (Some((evidence, original)), Some(copy)) => evidence
                     .observe(image(original), copy, primary)
                     .then(|| Admission::Media {
@@ -322,7 +315,11 @@ impl<T: Clone> MediaIdentity<T> {
                 first: true,
                 packet: packet.clone(),
             },
-            None => Admission::Padding,
+            None => Admission::Padding {
+                sequence,
+                arrival,
+                first: true,
+            },
         };
         self.ledger.insert(
             sequence,

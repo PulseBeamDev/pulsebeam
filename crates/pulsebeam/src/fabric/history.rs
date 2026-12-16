@@ -5,6 +5,9 @@ use pulsebeam_core::{
 };
 
 use super::{Dd, InputDomain, Packet, RefreshSignal};
+use pulsebeam_runtime::time::Instant;
+use std::{collections::BTreeMap, ops::Range};
+
 pub(crate) fn observe_descriptor(
     context: &mut SourceContext,
     frames: &mut Frames,
@@ -311,6 +314,7 @@ mod playout;
 #[derive(Default)]
 pub(super) struct History {
     full: Input,
+    padding: BTreeMap<u64, Instant>,
     protected: Option<Box<Input>>,
     playout: Option<Box<playout::Playout>>,
 }
@@ -322,6 +326,59 @@ impl History {
             InputDomain::Protected => self.protected.as_deref()?,
         };
         input.expected(packet, initial)
+    }
+
+    pub(super) fn record_padding(&mut self, position: u64, arrival: Instant) {
+        if self
+            .full
+            .seen
+            .highest()
+            .is_some_and(|high| position <= high)
+        {
+            return;
+        }
+        let high = self
+            .padding
+            .last_key_value()
+            .map_or(position, |(&last, _)| last.max(position));
+        let floor = high.saturating_sub(u64::from(super::LOCAL_POSITIONS - 1));
+        if position < floor {
+            return;
+        }
+        self.padding.entry(position).or_insert(arrival);
+        while self
+            .padding
+            .first_key_value()
+            .is_some_and(|(&low, _)| low < floor)
+        {
+            self.padding.pop_first();
+        }
+    }
+
+    fn covers(padding: &BTreeMap<u64, Instant>, range: Range<u64>, now: Instant) -> bool {
+        let count = range.end.saturating_sub(range.start);
+        count != 0
+            && count < u64::from(super::LOCAL_POSITIONS)
+            && padding
+                .range(range)
+                .take_while(|(_, arrival)| {
+                    now.saturating_duration_since(**arrival) < super::MAX_AGE
+                })
+                .count() as u64
+                == count
+    }
+
+    pub(super) fn gap_before(
+        &self,
+        packet: &Packet,
+        initial: Option<u16>,
+        now: Instant,
+    ) -> Option<Range<u64>> {
+        let start = self.expected(packet, initial)?;
+        let range = start..packet.position;
+        (!range.is_empty()
+            && (packet.parent().is_some() || !Self::covers(&self.padding, range.clone(), now)))
+        .then_some(range)
     }
 
     fn input(&mut self, domain: InputDomain) -> &mut Input {
@@ -342,10 +399,34 @@ impl History {
         frontier: &mut u64,
         export_proof: bool,
         origin: &super::Origin,
+        now: Instant,
     ) -> Result<(u64, Option<Dd>, bool), ()> {
+        // The first protected observation can open a cold repair range even
+        // though no protected input existed when the reorder check ran.
+        if packet.domain() == InputDomain::Protected {
+            self.protected.get_or_insert_default();
+        }
+        let missing = self.gap_before(packet, origin.initial_sequence, now);
+        if packet.parent().is_none() && !self.padding.is_empty() {
+            if missing.is_none() {
+                let padding = &self.padding;
+                self.full
+                    .context
+                    .bridge_context_neutral_before(packet.position, |range| {
+                        Self::covers(padding, range, now)
+                    });
+            }
+            while self
+                .padding
+                .first_key_value()
+                .is_some_and(|(&low, _)| low <= packet.position)
+            {
+                self.padding.pop_first();
+            }
+        }
         let (dd, fills_hole) =
             self.input(packet.domain())
-                .observe(packet, frontier, export_proof, origin)?;
+                .observe(packet, frontier, export_proof, origin, missing)?;
         let projected =
             if packet.parent().is_some() && packet.image.header().profile == Profile::H264 {
                 self.playout
@@ -409,6 +490,7 @@ impl Input {
         frontier: &mut u64,
         export_proof: bool,
         origin: &super::Origin,
+        missing: Option<Range<u64>>,
     ) -> Result<(Option<Dd>, bool), ()> {
         let position = packet.position;
         let high = self.seen.highest();
@@ -452,9 +534,8 @@ impl Input {
             *frontier = (*frontier).min(range.frontier);
             return Ok((None, true));
         }
-        if let Some(start) = self.expected(packet, origin.initial_sequence)
-            && start < position
-        {
+        if let Some(missing) = missing {
+            let start = missing.start;
             let expires = match packet.parent() {
                 Some(parent) if parent.window.contains(start) => packet.repair_deadline(),
                 None if origin.initial_sequence.is_some() => packet.live_deadline(),
@@ -465,7 +546,7 @@ impl Input {
                     self.repairs.pop_front();
                 }
                 self.repairs.push_back(RepairRange {
-                    missing: start..position,
+                    missing,
                     frontier: *frontier,
                     parent: packet.parent_window(),
                     expires,
