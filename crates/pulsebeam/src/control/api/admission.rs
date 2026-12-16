@@ -27,7 +27,7 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<VerifiedPrincip
 fn enqueue(state: &AppState, command: controller::AdmissionCommand) -> Result<(), ApiError> {
     state
         .controller
-        .try_send(command.into())
+        .try_send(controller::ControllerCommand::Admission(command))
         .map_err(|error| match error {
             TrySendError::Full(_) => ApiError::RateLimited,
             TrySendError::Closed(_) => ApiError::ServiceUnavailable,

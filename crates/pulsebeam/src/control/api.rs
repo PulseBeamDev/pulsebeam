@@ -653,17 +653,14 @@ async fn patch_native(
     let (send, receive) = pulsebeam_runtime::sync::oneshot::channel();
     state
         .controller
-        .try_send(
-            (
-                controller::NativeResourceRequest {
-                    principal,
-                    connection_id,
-                },
-                expected_revision,
-                send,
-            )
-                .into(),
-        )
+        .try_send(controller::ControllerCommand::ReplaceAuthorization(
+            controller::NativeResourceRequest {
+                principal,
+                connection_id,
+            },
+            expected_revision,
+            send,
+        ))
         .map_err(|error| match error {
             TrySendError::Full(_) => ApiError::RateLimited,
             TrySendError::Closed(_) => ApiError::ServiceUnavailable,
@@ -710,16 +707,13 @@ async fn delete_native(
     let (send, receive) = pulsebeam_runtime::sync::oneshot::channel();
     state
         .controller
-        .try_send(
-            (
-                controller::NativeResourceRequest {
-                    principal,
-                    connection_id,
-                },
-                send,
-            )
-                .into(),
-        )
+        .try_send(controller::ControllerCommand::DeleteNative(
+            controller::NativeResourceRequest {
+                principal,
+                connection_id,
+            },
+            send,
+        ))
         .map_err(|error| match error {
             TrySendError::Full(_) => ApiError::RateLimited,
             TrySendError::Closed(_) => ApiError::ServiceUnavailable,
@@ -778,20 +772,17 @@ async fn create_sdp_profile(
     let (reply_tx, reply_rx) = pulsebeam_runtime::sync::oneshot::channel();
     state
         .controller
-        .try_send(
-            (
-                Box::new(controller::CreateParticipant {
-                    state: ParticipantState {
-                        connection_id,
-                        authorization: lease,
-                    },
-                    selection,
-                    offer,
-                }),
-                reply_tx,
-            )
-                .into(),
-        )
+        .try_send(controller::ControllerCommand::CreateParticipant(
+            Box::new(controller::CreateParticipant {
+                state: ParticipantState {
+                    connection_id,
+                    authorization: lease,
+                },
+                selection,
+                offer,
+            }),
+            reply_tx,
+        ))
         .map_err(|error| match error {
             TrySendError::Full(_) => ApiError::RateLimited,
             TrySendError::Closed(_) => ApiError::ServiceUnavailable,
@@ -993,14 +984,13 @@ async fn delete_sdp_profile(
     let connection_id = connection_id.parse().map_err(|_| ApiError::NotFound)?;
     state
         .controller
-        .try_send(
+        .try_send(controller::ControllerCommand::DeleteSdpResource(
             controller::DeleteSdpResource {
                 principal,
                 connection_id,
                 profile,
-            }
-            .into(),
-        )
+            },
+        ))
         .map_err(|error| match error {
             TrySendError::Full(_) => ApiError::RateLimited,
             TrySendError::Closed(_) => ApiError::ServiceUnavailable,

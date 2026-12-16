@@ -16,7 +16,7 @@ workspace = true
 [lib]
 
 [dependencies]
-axum = { version = "0.8.9", features = ["macros"] }
+axum = "0.8.9"
 core_affinity = "0.8.3"
 rustix = { version = "1.1.4", features = ["param", "process", "thread", "time"] }
 socket2 = "0.6.4"

@@ -264,7 +264,7 @@ struct AuthorizationExpiryWork {
     connection_id: ConnectionId,
 }
 
-#[derive(Debug, derive_more::From)]
+#[derive(Debug)]
 pub enum ControllerCommand {
     InspectMediaProtection {
         room: ProjectRoomKey,
@@ -4571,14 +4571,11 @@ mod replacement_tests {
         );
         for profile in [SignalingProtocol::Whep, SignalingProtocol::Whip] {
             command_tx
-                .try_send(
-                    DeleteSdpResource {
-                        principal: principals[1].clone(),
-                        connection_id: installed.connection,
-                        profile,
-                    }
-                    .into(),
-                )
+                .try_send(ControllerCommand::DeleteSdpResource(DeleteSdpResource {
+                    principal: principals[1].clone(),
+                    connection_id: installed.connection,
+                    profile,
+                }))
                 .unwrap();
             actor.tick(&mut commands, &mut events, false);
             assert_eq!(

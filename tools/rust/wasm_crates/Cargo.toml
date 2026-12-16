@@ -21,7 +21,6 @@ getrandom = { version = "0.4.2", default-features = true, features = ["wasm_js"]
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 url = { version = "2.5.8", default-features = false, features = [] }
 prost = { version = "0.14.3", default-features = true, features = [] }
-prost-types = { version = "0.14.3", default-features = true, features = [] }
 pbjson = { version = "=0.9.0", default-features = true, features = [] }
 arrayvec = { version = "0.7.6", default-features = true, features = [] }
 bytes = { version = "1.11.1", default-features = true, features = [] }

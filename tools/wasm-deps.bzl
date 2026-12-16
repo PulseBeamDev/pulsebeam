@@ -25,7 +25,6 @@ WASM_DEPS = {
     ],
     "crates/pulsebeam-proto": [
         "@wasm_crates//:prost",
-        "@wasm_crates//:prost-types",
         "@wasm_crates//:pbjson",
         "@wasm_crates//:serde"
     ],
