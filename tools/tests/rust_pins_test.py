@@ -120,11 +120,11 @@ class UpstreamInputsTests(unittest.TestCase):
         provider, = [p for p in packages if p["name"] == "str0m-aws-lc-rs"]
         self.assertEqual(provider["source"], rtc["str0m"]["source"])
         self.assertCountEqual(repositories, [
-            (f"crates__{p['name']}-{p['version']}", "https://github.com/algesten/str0m.git", revision)
+            (f"pulsebeam_crates__{p['name']}-{p['version']}", "https://github.com/algesten/str0m.git", revision)
             for p in [*rtc.values(), provider]
-        ] + [(f"crates__dimpl-{dimpl['version']}", "https://github.com/algesten/dimpl.git",
+        ] + [(f"pulsebeam_crates__dimpl-{dimpl['version']}", "https://github.com/algesten/dimpl.git",
               workspace["patch"]["crates-io"]["dimpl"]["rev"])])
-        expected = {f"crates__str0m-{version}": ({"patches": [f"@@//tools:patches/{diff.name}"]}, ["-p1"])}
+        expected = {f"pulsebeam_crates__str0m-{version}": ({"patches": [f"@@//tools:patches/{diff.name}"]}, ["-p1"])}
         self.assertEqual(applied, expected if diff.exists() else {})
 
 
@@ -135,7 +135,7 @@ class RtcPatchAnnotationTests(unittest.TestCase):
             pins.rtc_patch_annotation("9.8.7", True),
             'crate.annotation(crate = "str0m", version = "=9.8.7", '
             'patches = ["//tools:patches/str0m-rtc-visibility.patch"], patch_args = ["-p1"], '
-            'repositories = ["crates"])\n',
+            'repositories = ["pulsebeam_crates"])\n',
         )
 
 

@@ -13,11 +13,11 @@ alias(
 """,
     label_injections = {"//:BUILD.bazel": "@pulsebeam"},
     rustc_flags = ["--cfg=built_with_cargo"],
-    repositories = ["crates"],
+    repositories = ["pulsebeam_crates"],
 )
 crate.annotation(
     crate = "link-cplusplus",
     gen_build_script = "off",
     crate_features = ["nothing"],
-    repositories = ["crates"],
+    repositories = ["pulsebeam_crates"],
 )

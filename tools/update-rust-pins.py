@@ -156,7 +156,7 @@ def rtc_patch_annotation(version, has_visibility_patch):
         return ""
     return (f'crate.annotation(crate = "str0m", version = "={version}", '
             'patches = ["//tools:patches/str0m-rtc-visibility.patch"], patch_args = ["-p1"], '
-            'repositories = ["crates"])\n')
+            'repositories = ["pulsebeam_crates"])\n')
 
 
 def main():

@@ -10,7 +10,7 @@ native_license_inventory(
     name = "rust_licenses",
     roots = [":my_rust_target"],
     # Optional, reviewed text for a particular external crate repository:
-    # supplemental = {"//legal:license": "rules_rust++crate+crates__name-version|name|version"},
+    # supplemental = {"//legal:license": "rules_rust++crate+pulsebeam_crates__name-version|name|version"},
 )
 ```
 

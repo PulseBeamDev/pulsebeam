@@ -3,14 +3,14 @@ module(name = "pulsebeam", version = "0.3.2")
 bazel_dep(name = "rules_rust", version = "0.74.0")
 bazel_dep(name = "rules_rust_wasm_bindgen", version = "0.74.0")
 register_toolchains("//tools:wasm_bindgen_toolchain")
-bazel_dep(name = "rules_cc", version = "0.2.18")
+bazel_dep(name = "rules_cc", version = "0.2.31")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "toolchains_llvm", version = "1.10.0")
 bazel_dep(name = "rules_nixpkgs_core", version = "0.13.0")
 bazel_dep(name = "rules_foreign_cc", version = "0.16.0")
 bazel_dep(name = "nasm", version = "3.02")
-bazel_dep(name = "protobuf", version = "33.4")
-bazel_dep(name = "rules_python", version = "1.9.0")
+bazel_dep(name = "protobuf", version = "37.0")
+bazel_dep(name = "rules_python", version = "2.5.2")
 bazel_dep(name = "aspect_rules_js", version = "3.6.1")
 bazel_dep(name = "bazel_lib", version = "3.9.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
@@ -32,6 +32,9 @@ go_sdk.from_file(
     },
 )
 use_repo(go_sdk, go_default_sdk = "pulsebeam_go_sdk")
+
+python_config = use_extension("@rules_python//python/extensions:config.bzl", "config")
+python_config.explicit_init_py(default = True)
 
 python = use_extension("@rules_python//python/extensions:python.bzl", "python")
 python.toolchain(python_version = "3.12.11")
@@ -188,7 +191,7 @@ use_repo(oci, "distroless", "distroless_linux_amd64")
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
 DARWIN_TRIPLES = ["x86_64-apple-darwin", "aarch64-apple-darwin"]
 crate.from_cargo(
-    name = "crates",
+    name = "pulsebeam_crates",
     cargo_lockfile = "//:Cargo.lock",
     manifests = ["//:Cargo.toml"],
     supported_platform_triples = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] + DARWIN_TRIPLES,
@@ -207,7 +210,7 @@ CMAKE_INJECTIONS = {"//tools:cmake.sh": "@pulsebeam"}
 LLVM_AR = "@llvm_toolchain_llvm//:bin/llvm-ar"
 LLVM_AR_ENV = {"AR": "$(execpath " + LLVM_AR + ")"}
 LLVM_AR_INJECTIONS = {LLVM_AR: "@llvm_toolchain_llvm"}
-crate.annotation(crate = "aws-lc-sys", build_script_tools = CMAKE_TOOLS, build_script_toolchains = CMAKE_TOOLCHAINS, build_script_env = CMAKE_ENV, label_injections = CMAKE_INJECTIONS | LLVM_AR_INJECTIONS, repositories = ["crates"])
+crate.annotation(crate = "aws-lc-sys", build_script_tools = CMAKE_TOOLS, build_script_toolchains = CMAKE_TOOLCHAINS, build_script_env = CMAKE_ENV, label_injections = CMAKE_INJECTIONS | LLVM_AR_INJECTIONS, repositories = ["pulsebeam_crates"])
 # The Darwin C++ toolchain archives with libtool. rules_rust drops it for
 # Cargo build scripts, which would otherwise find an undeclared ar on PATH.
 crate.annotation_select(
@@ -215,20 +218,20 @@ crate.annotation_select(
     triples = DARWIN_TRIPLES,
     build_script_tools = [LLVM_AR],
     build_script_env = LLVM_AR_ENV | {"AWS_LC_SYS_USE_SYSTEM": "0"},
-    repositories = ["crates"],
+    repositories = ["pulsebeam_crates"],
 )
-crate.annotation(crate = "libmimalloc-sys", label_injections = LLVM_AR_INJECTIONS, repositories = ["crates"])
+crate.annotation(crate = "libmimalloc-sys", label_injections = LLVM_AR_INJECTIONS, repositories = ["pulsebeam_crates"])
 crate.annotation_select(
     crate = "libmimalloc-sys",
     triples = DARWIN_TRIPLES,
     build_script_tools = [LLVM_AR],
     build_script_env = LLVM_AR_ENV,
-    repositories = ["crates"],
+    repositories = ["pulsebeam_crates"],
 )
-crate.annotation(crate = "opusic-sys", build_script_tools = CMAKE_TOOLS, build_script_toolchains = CMAKE_TOOLCHAINS, build_script_env = CMAKE_ENV, label_injections = CMAKE_INJECTIONS, repositories = ["crates"])
+crate.annotation(crate = "opusic-sys", build_script_tools = CMAKE_TOOLS, build_script_toolchains = CMAKE_TOOLCHAINS, build_script_env = CMAKE_ENV, label_injections = CMAKE_INJECTIONS, repositories = ["pulsebeam_crates"])
 crate.annotation(
     crate = "openh264-sys2",
-    repositories = ["crates"],
+    repositories = ["pulsebeam_crates"],
     label_injections = {"@nasm//:nasm": "@nasm"},
     build_script_tools = ["@nasm//:nasm"],
     build_script_env = {"NASM": "$(execpath @nasm//:nasm)"},
@@ -237,13 +240,13 @@ crate.annotation(
 crate.annotation(
     crate = "bolero-libfuzzer",
     version = "=0.13.2",
-    repositories = ["crates"],
+    repositories = ["pulsebeam_crates"],
     build_script_data_glob = ["libfuzzer/**", "src/FuzzerAPI.cpp"],
     build_script_env = {"CARGO_CFG_FUZZING_LIBFUZZER": "1"},
     rustc_flags = ["--cfg=fuzzing_libfuzzer"],
 )
 # Cargo's custom tokio_unstable cfg is applied by .bazelrc, but crate-universe
 # does not include cfg-gated edges in its generated platform selects.
-crate.annotation(crate = "tokio", deps = ["@crates//tracing"], repositories = ["crates"])
-use_repo(crate, "crates")
+crate.annotation(crate = "tokio", deps = ["@pulsebeam_crates//tracing"], repositories = ["pulsebeam_crates"])
+use_repo(crate, crates = "pulsebeam_crates")
 

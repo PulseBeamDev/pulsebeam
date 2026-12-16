@@ -76,4 +76,4 @@ crate.from_cargo(
     host_tools = "@pulsebeam_rust_host_tools//:BUILD.bazel",
 )
 use_repo(crate, "wasm_crates")
-crate.annotation(crate = "str0m", version = "=0.26.0", patches = ["//tools:patches/str0m-rtc-visibility.patch"], patch_args = ["-p1"], repositories = ["crates"])
+crate.annotation(crate = "str0m", version = "=0.26.0", patches = ["//tools:patches/str0m-rtc-visibility.patch"], patch_args = ["-p1"], repositories = ["pulsebeam_crates"])
