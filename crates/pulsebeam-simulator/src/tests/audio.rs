@@ -606,7 +606,8 @@ fn an_audio_wildcard_does_not_subscribe_to_data_test() {
     LocalNodeSim::new()
         .with_room(
             Room::new("audio-does-not-imply-data")
-                .with_participant(Participant::data_participant("publisher"))
+                .with_participant(Participant::data_participant("publisher").speaking_at(-30))
+                .with_participant(Participant::data_participant("data_listener"))
                 .with_participant(Participant::subscriber("audio_listener").hearing(1)),
         )
         .run(vec![
@@ -615,6 +616,12 @@ fn an_audio_wildcard_does_not_subscribe_to_data_test() {
                 description: "Publisher declares a data topic",
                 participant: "publisher",
                 topic: "events",
+            },
+            Step::DeclareSubscribeTopic {
+                description: "Only the data listener requests events",
+                participant: "data_listener",
+                topic: "events",
+                mode: DataDelivery::Latest,
             },
             Step::Run {
                 description: "Install the audio wildcard and publish the data track",
@@ -630,6 +637,24 @@ fn an_audio_wildcard_does_not_subscribe_to_data_test() {
             Step::Run {
                 description: "Allow the data publication to reconcile",
                 duration: Duration::from_secs(2),
+            },
+            Step::CheckAudioCatalogFrom {
+                description: "The publisher is selected for audio",
+                participant: "audio_listener",
+                expected: &["publisher"],
+            },
+            Step::CheckNativeAudioDecoded {
+                description: "The audio-only listener is playing the speaker",
+                participant: "audio_listener",
+                min_samples: 4_800,
+                min_receivers: 1,
+                max_silence: None,
+            },
+            Step::CheckDataSequence {
+                description: "The data listener receives the probe",
+                participant: "data_listener",
+                topic: "events",
+                expected: &[b"must-stay-data-only"],
             },
             Step::CheckDataCount {
                 description: "Audio-only listener receives no data payload",

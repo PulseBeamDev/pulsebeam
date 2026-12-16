@@ -932,7 +932,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
             .await;
         }
         if let Scenario::FailedPath = scenario {
-            return super::lite::mobility::exchange(address, edge, &credential).await;
+            return super::lite::mobility::exchange(address, edge, &credential, &subscriber_token).await;
         }
         super::lite::opus_exchange(address, &credential, &subscriber_token,matches!(scenario,Scenario::PairedAudio),edge).await
     }

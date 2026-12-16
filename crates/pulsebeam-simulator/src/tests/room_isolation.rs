@@ -136,16 +136,22 @@ fn video_does_not_cross_rooms_test() {
         ]);
 }
 
-/// A topic name is scoped to its room, on the realtime lane.
-///
-/// Both rooms publish and subscribe the same topic string. An unscoped subscription - one that
-/// names a topic and no publisher, so it takes every publisher on that topic - is the widest
-/// selector the data plane offers and therefore the one most likely to reach past the room.
-///
-/// The positive and negative claims are both required. Delivery alone would pass if the boundary
-/// were absent, and non-delivery alone would pass if the topic were broken.
 #[test]
 fn unreliable_data_does_not_cross_rooms_test() {
+    check_topic_isolation(DataDelivery::Unreliable);
+}
+
+#[test]
+fn latest_data_does_not_cross_rooms_test() {
+    check_topic_isolation(DataDelivery::Latest);
+}
+
+#[test]
+fn reliable_data_does_not_cross_rooms_test() {
+    check_topic_isolation(DataDelivery::Reliable);
+}
+
+fn check_topic_isolation(mode: DataDelivery) {
     LocalNodeSim::new()
         .with_room(
             Room::new("room-alpha")
@@ -159,26 +165,26 @@ fn unreliable_data_does_not_cross_rooms_test() {
         )
         .run(vec![
             Step::DeclarePublishTopic {
-                mode: DataDelivery::Latest,
+                mode,
                 description: "Alpha publishes the topic",
                 participant: "alpha_pub",
                 topic: "shared_name",
             },
             Step::DeclarePublishTopic {
-                mode: DataDelivery::Latest,
+                mode,
                 description: "Beta publishes a topic of the same name",
                 participant: "beta_pub",
                 topic: "shared_name",
             },
             Step::DeclareSubscribeTopic {
-                mode: DataDelivery::Latest,
-                description: "Alpha subscribes unscoped - every publisher on the topic",
+                mode,
+                description: "Alpha selects its own room publisher",
                 participant: "alpha_sub",
                 topic: "shared_name",
             },
             Step::DeclareSubscribeTopic {
-                mode: DataDelivery::Latest,
-                description: "Beta subscribes unscoped too",
+                mode,
+                description: "Beta selects its own room publisher",
                 participant: "beta_sub",
                 topic: "shared_name",
             },
@@ -187,14 +193,14 @@ fn unreliable_data_does_not_cross_rooms_test() {
                 duration: Duration::from_millis(500),
             },
             Step::PublishData {
-                mode: DataDelivery::Latest,
+                mode,
                 description: "Alpha sends something only alpha should see",
                 participant: "alpha_pub",
                 topic: "shared_name",
                 data: b"alpha-secret",
             },
             Step::PublishData {
-                mode: DataDelivery::Latest,
+                mode,
                 description: "Beta sends something only beta should see",
                 participant: "beta_pub",
                 topic: "shared_name",
@@ -204,112 +210,31 @@ fn unreliable_data_does_not_cross_rooms_test() {
                 description: "Deliver both",
                 duration: Duration::from_millis(500),
             },
-            Step::CheckDataReceived {
-                description: "Alpha received its own room's payload",
+            Step::CheckTopicIdentity {
+                description: "Alpha receives the admitted source in the requested mode",
                 participant: "alpha_sub",
                 topic: "shared_name",
-                expected: b"alpha-secret",
-            },
-            Step::CheckDataNotReceived {
-                description: "Alpha never saw beta's",
-                participant: "alpha_sub",
-                topic: "shared_name",
-                excluded: b"beta-secret",
-            },
-            Step::CheckDataReceived {
-                description: "Beta received its own room's payload",
-                participant: "beta_sub",
-                topic: "shared_name",
-                expected: b"beta-secret",
-            },
-            Step::CheckDataNotReceived {
-                description: "Beta never saw alpha's",
-                participant: "beta_sub",
-                topic: "shared_name",
-                excluded: b"alpha-secret",
-            },
-        ]);
-}
-
-/// A topic name is scoped to its room, on the reliable lane.
-///
-/// The reliable lane resolves through a different arena and carries a reverse route the realtime
-/// lane does not, so its room scoping is a separate claim rather than a corollary of the plan
-/// above.
-///
-/// `CheckDataSequence` asserts the exact delivered sequence, so a leak from the other room shows
-/// up as an extra element rather than having to be excluded by name.
-#[test]
-fn latest_data_does_not_cross_rooms_test() {
-    LocalNodeSim::new()
-        .with_room(
-            Room::new("room-alpha")
-                .with_participant(Participant::data_participant("alpha_pub"))
-                .with_participant(Participant::data_participant("alpha_sub")),
-        )
-        .with_room(
-            Room::new("room-beta")
-                .with_participant(Participant::data_participant("beta_pub"))
-                .with_participant(Participant::data_participant("beta_sub")),
-        )
-        .run(vec![
-            Step::DeclarePublishTopic {
-                mode: DataDelivery::Latest,
-                description: "Alpha declares the latest topic",
-                participant: "alpha_pub",
-                topic: "shared_name",
-            },
-            Step::DeclarePublishTopic {
-                mode: DataDelivery::Latest,
-                description: "Beta declares an latest topic of the same name",
-                participant: "beta_pub",
-                topic: "shared_name",
-            },
-            Step::DeclareSubscribeTopic {
-                mode: DataDelivery::Latest,
-                description: "Alpha subscribes",
-                participant: "alpha_sub",
-                topic: "shared_name",
-            },
-            Step::DeclareSubscribeTopic {
-                mode: DataDelivery::Latest,
-                description: "Beta subscribes",
-                participant: "beta_sub",
-                topic: "shared_name",
-            },
-            Step::Run {
-                description: "Open the latest channels",
-                duration: Duration::from_millis(500),
-            },
-            Step::PublishData {
-                mode: DataDelivery::Latest,
-                description: "Alpha sends",
-                participant: "alpha_pub",
-                topic: "shared_name",
-                data: b"alpha-1",
-            },
-            Step::PublishData {
-                mode: DataDelivery::Latest,
-                description: "Beta sends",
-                participant: "beta_pub",
-                topic: "shared_name",
-                data: b"beta-1",
-            },
-            Step::Run {
-                description: "Deliver both",
-                duration: Duration::from_millis(500),
+                mode,
+                publishers: &["alpha_pub"],
             },
             Step::CheckDataSequence {
-                description: "Alpha's sequence contains its own room's message and nothing else",
+                description: "Alpha receives only its own record",
                 participant: "alpha_sub",
                 topic: "shared_name",
-                expected: &[b"alpha-1"],
+                expected: &[b"alpha-secret"],
             },
-            Step::CheckDataSequence {
-                description: "Beta's sequence contains its own room's message and nothing else",
+            Step::CheckTopicIdentity {
+                description: "Beta receives the admitted source in the requested mode",
                 participant: "beta_sub",
                 topic: "shared_name",
-                expected: &[b"beta-1"],
+                mode,
+                publishers: &["beta_pub"],
+            },
+            Step::CheckDataSequence {
+                description: "Beta receives only its own record",
+                participant: "beta_sub",
+                topic: "shared_name",
+                expected: &[b"beta-secret"],
             },
         ]);
 }
