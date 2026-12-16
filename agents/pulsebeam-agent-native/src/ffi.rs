@@ -646,8 +646,17 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn invalid_join_does_not_consume_a_revision_and_close_finishes_updates() {
+    #[test]
+    fn invalid_join_does_not_consume_a_revision_and_close_finishes_updates() {
+        let _guard = crate::native_media::NATIVE_TEST_SERIAL.lock().unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(check_join_and_close());
+    }
+
+    async fn check_join_and_close() {
         let agent = Agent::new(config().session).unwrap();
         let updates = agent.updates().unwrap();
         let initial = updates.next().await.unwrap().unwrap();
