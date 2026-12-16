@@ -85,14 +85,17 @@ class UpstreamInputsTests(unittest.TestCase):
             self.assertEqual([p.get("source") for p in packages if p["name"] == name],
                              ["git+{git}?rev={rev}#{rev}".format(**spec)])
 
-    def test_only_generated_str0m_visibility_is_applied(self):
+    def test_rtc_repositories_match_cargo_and_only_apply_generated_visibility(self):
         directory = self.root / "tools/patches"
         diff = directory / "str0m-rtc-visibility.patch"
         self.assertEqual([p for p in directory.rglob("*") if p.is_file()], [diff] if diff.exists() else [])
         self.assertNotRegex((self.root / "MODULE.bazel").read_text(),
                             r"\b(?:\w+_override|override_repo)\s*\(|\b(?:patches|patch_cmds\w*|patch_tool|remote_patches)\s*=")
         packages = tomllib.loads((self.root / "Cargo.lock").read_text())["package"]
-        version, = [p["version"] for p in packages if p["name"] == "str0m"]
+        workspace = tomllib.loads((self.root / "Cargo.toml").read_text())
+        rtc = pins.rtc_packages(packages, workspace["workspace"]["dependencies"])
+        version = rtc["str0m"]["version"]
+        self.assertNotIn("fastrand", {dep.split()[0] for dep in rtc["str0m"]["dependencies"]})
         generated = (self.root / "tools/rust-pins.MODULE.bazel").read_text()
         annotation = pins.rtc_patch_annotation(version, diff.exists())
         self.assertEqual("".join(line for line in generated.splitlines(True) if "patch" in line), annotation)
@@ -100,15 +103,27 @@ class UpstreamInputsTests(unittest.TestCase):
         # Check effective repository attributes, including the build-tool and Wasm universes.
         extensions = json.loads((self.root / "MODULE.bazel.lock").read_text())["moduleExtensions"]
         applied = {}
+        repositories = []
         for variants in extensions.values():
             for variant in variants.values():
                 for name, repo in variant.get("generatedRepoSpecs", {}).items():
                     attrs = repo["attributes"]
+                    if re.search(r"__(?:str0m(?:-proto|-aws-lc-rs)?|is|dimpl)-[0-9]", name):
+                        repositories.append((name, attrs.get("remote"), attrs.get("commit")))
                     changes = {k: attrs[k] for k in ("patches", "patch_cmds", "patch_cmds_win", "patch_tool", "remote_patches")
                                if attrs.get(k)}
                     if changes:
                         self.assertNotIn(name, applied)
                         applied[name] = changes, attrs.get("patch_args")
+        revision = workspace["workspace"]["dependencies"]["str0m"]["rev"]
+        dimpl, = [p for p in packages if p["name"] == "dimpl"]
+        provider, = [p for p in packages if p["name"] == "str0m-aws-lc-rs"]
+        self.assertEqual(provider["source"], rtc["str0m"]["source"])
+        self.assertCountEqual(repositories, [
+            (f"crates__{p['name']}-{p['version']}", "https://github.com/algesten/str0m.git", revision)
+            for p in [*rtc.values(), provider]
+        ] + [(f"crates__dimpl-{dimpl['version']}", "https://github.com/algesten/dimpl.git",
+              workspace["patch"]["crates-io"]["dimpl"]["rev"])])
         expected = {f"crates__str0m-{version}": ({"patches": [f"@@//tools:patches/{diff.name}"]}, ["-p1"])}
         self.assertEqual(applied, expected if diff.exists() else {})
 
@@ -171,11 +186,19 @@ impl Sdp {
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-        self.spec = {"git": "https://github.com/algesten/str0m.git", "rev": "abc123"}
-        self.source_id = "git+https://github.com/algesten/str0m.git?rev=abc123#abc123"
+        revision = "a" * 40
+        self.deps = {
+            name: {"git": "https://github.com/algesten/str0m.git", "rev": revision,
+                   "default-features": False, "features": features}
+            for name, features in [("str0m", ["aws-lc-rs"]), ("is", ["sha1"]), ("str0m-proto", [])]
+        }
+        self.source_id = f"git+https://github.com/algesten/str0m.git?rev={revision}#{revision}"
         self.lock = [{"name": name, "version": version, "source": self.source_id}
                      for name, version in [("str0m", "9.8.7"), ("is", "1.2.3"), ("str0m-proto", "1.2.0")]]
-        self.metadata = {"packages": [self.lock[0] | {"manifest_path": str(self.source / "Cargo.toml")} ]}
+        self.metadata = {
+            "packages": [p | {"id": p["name"], "manifest_path": str(self.source / "Cargo.toml")} for p in self.lock],
+            "resolve": {"nodes": [{"id": name, "features": spec["features"]} for name, spec in self.deps.items()]},
+        }
 
     def apply_patch(self, patch):
         # A strict fixture-only unified-diff reader checks every consumed source line.
@@ -249,9 +272,7 @@ impl Sdp {
                 path.write_bytes(original)
 
     def test_resolved_identity_selects_source_and_removes_empty_patch(self):
-        deps = {p["name"]: self.spec for p in self.lock}
-        decoy = self.lock[0] | {"source": "git+https://example.test/other#abc123", "manifest_path": "/not/the/rtc/source"}
-        self.metadata["packages"].insert(0, decoy)
+        deps = self.deps
         selected, changed = pins.rtc_visibility(self.root, self.lock, deps, self.metadata)
         output = self.root / "tools/patches/str0m-rtc-visibility.patch"
         first = output.read_bytes()
@@ -265,18 +286,34 @@ impl Sdp {
         self.assertFalse(output.exists())
 
     def test_one_matching_upstream_identity_per_package(self):
-        deps = {p["name"]: self.spec for p in self.lock}
-        for packages in ([], self.metadata["packages"] * 2):
-            with self.assertRaisesRegex(ValueError, "expected one resolved RTC str0m manifest"):
-                pins.rtc_visibility(self.root, self.lock, deps, {"packages": packages})
+        deps = self.deps
         for package in self.lock:
+            name = package["name"]
+            for change in ({"git": "https://example.test/other"}, {"rev": "b" * 40},
+                           {"rev": "abc123"}, {"default-features": True}, {"features": ["fastrand"]}):
+                with self.subTest(name=name, change=change), self.assertRaises(ValueError):
+                    pins.rtc_packages(self.lock, deps | {name: deps[name] | change})
+            packages = self.metadata["packages"]
+            decoy = package | {"source": "git+https://example.test/other"}
+            other = [p for p in packages if p["name"] != name]
+            for resolved in (other, other + [decoy], packages + [decoy]):
+                with self.assertRaisesRegex(ValueError, f"expected one resolved RTC {name} manifest"):
+                    pins.rtc_visibility(self.root, self.lock, deps, self.metadata | {"packages": resolved})
             rest = [p for p in self.lock if p != package]
             for lock in (rest, self.lock + [package]):
                 with self.assertRaisesRegex(ValueError, "expected one locked"):
                     pins.rtc_visibility(self.root, lock, deps, self.metadata)
-            for source in (self.source_id.replace("#abc123", "#different"), self.source_id.replace("algesten", "fork")):
+            for source in (self.source_id.split("#")[0] + "#different", self.source_id.replace("algesten", "fork")):
                 with self.assertRaisesRegex(ValueError, "must resolve from the same Git source"):
                     pins.rtc_visibility(self.root, rest + [package | {"source": source}], deps, self.metadata)
+
+    def test_transitive_features_are_checked_before_writing(self):
+        for node in self.metadata["resolve"]["nodes"]:
+            node["features"] = node["features"] + ["fastrand"]
+            with self.assertRaisesRegex(ValueError, f"unexpected resolved {node['id']} features"):
+                pins.rtc_visibility(self.root, self.lock, self.deps, self.metadata)
+            node["features"] = node["features"][:-1]
+        self.assertFalse((self.root / "tools/patches/str0m-rtc-visibility.patch").exists())
 
 
 DEPENDENCY_TABLES = {"dependencies", "dev-dependencies", "build-dependencies"}

@@ -107,31 +107,48 @@ def str0m_visibility_patch(source):
     return b"".join(result)
 
 
-def rtc_visibility(root, lock, deps, metadata):
+STR0M_URL = "https://github.com/algesten/str0m.git"
+STR0M_FEATURES = {"str0m": ["aws-lc-rs"], "is": ["sha1"], "str0m-proto": []}
+
+
+def rtc_packages(lock, deps):
     revision = deps["str0m"]["rev"]
-    source = f"git+https://github.com/algesten/str0m.git?rev={revision}#{revision}"
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("str0m requires a full upstream commit")
+    source = f"git+{STR0M_URL}?rev={revision}#{revision}"
     packages = {}
-    for name in ("str0m", "is", "str0m-proto"):
+    for name, features in STR0M_FEATURES.items():
         entries = [p for p in lock if p["name"] == name]
         if len(entries) != 1:
             raise ValueError(f"expected one locked {name}, found {len(entries)}")
         spec = deps[name]
-        if (entries[0].get("source") != source or spec.get("rev") != revision
-                or spec.get("git") != "https://github.com/algesten/str0m.git"):
+        if entries[0].get("source") != source or spec.get("rev") != revision or spec.get("git") != STR0M_URL:
             raise ValueError(f"{name} must resolve from the same Git source and revision as str0m")
+        if spec.get("default-features") is not False or spec.get("features", []) != features:
+            raise ValueError(f"{name} requires defaults off and features {features}")
         packages[name] = entries[0]
-    selected = packages["str0m"]
-    matches = [p for p in metadata["packages"]
-               if (p["name"], p["version"], p.get("source")) == (selected["name"], selected["version"], selected["source"])]
-    if len(matches) != 1:
-        raise ValueError(f"expected one resolved RTC str0m manifest for {selected}, found {len(matches)}")
-    patch = str0m_visibility_patch(Path(matches[0]["manifest_path"]).parent)
+    return packages
+
+
+def rtc_visibility(root, lock, deps, metadata):
+    packages = rtc_packages(lock, deps)
+    features = {node["id"]: node["features"] for node in metadata["resolve"]["nodes"]}
+    manifests = {}
+    for name, selected in packages.items():
+        matches = [p for p in metadata["packages"] if p["name"] == name]
+        if len(matches) != 1 or any(matches[0].get(k) != selected[k] for k in ("version", "source")):
+            raise ValueError(f"expected one resolved RTC {name} manifest for {selected}")
+        manifests[name] = Path(matches[0]["manifest_path"])
+        actual = features[matches[0]["id"]]
+        if "default" in actual or "fastrand" in actual or not set(STR0M_FEATURES[name]).issubset(actual):
+            raise ValueError(f"unexpected resolved {name} features: {actual}")
+    patch = str0m_visibility_patch(manifests["str0m"].parent)
     output = root / "tools/patches/str0m-rtc-visibility.patch"
     if patch:
         output.write_bytes(patch)
     else:
         output.unlink(missing_ok=True)
-    return selected, bool(patch)
+    return packages["str0m"], bool(patch)
 
 
 def rtc_patch_annotation(version, has_visibility_patch):
