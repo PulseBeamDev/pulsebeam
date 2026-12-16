@@ -1157,6 +1157,49 @@ async fn late_padding_releases_only_the_original_frontier_and_never_bridges_loss
     assert!(stable.try_receive().unwrap().dd.is_none());
 }
 
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn expired_or_refused_padding_cannot_close_a_gap() {
+    for saturated in [false, true] {
+        let (control, actor, driver) = Control::fixture(publication());
+        let publisher = actor.publisher(h264(), None).unwrap();
+        let source = publisher.source();
+        let (sink, mut viewer) = control.subscriber(ConnectionId::new(), None).unwrap();
+        let _live = control
+            .try_install(&source, &sink, grant(&source, &sink))
+            .unwrap();
+        let mut service = ManagedService::without_socket(driver);
+        publisher.publish(packet(100, Some(&[0xc0, 0, 10, 0x80, 0, 0x3b, 0x40, 0])));
+        turn(&mut service);
+        assert!(viewer.try_receive().unwrap().dd.is_some());
+        let capacity = source.available_ingress();
+        if saturated {
+            for position in 103..103 + u64::try_from(capacity).unwrap() {
+                publisher.padding(position, Instant::now());
+            }
+            assert_eq!(source.available_ingress(), 0);
+        }
+        publisher.padding(101, Instant::now());
+        turn(&mut service);
+        if saturated {
+            assert_eq!(source.available_ingress(), INGRESS_BATCH);
+            for _ in 1..capacity.div_ceil(INGRESS_BATCH) {
+                turn(&mut service);
+            }
+        } else {
+            pulsebeam_runtime::time::sleep(MAX_AGE).await;
+        }
+        assert_eq!(source.available_ingress(), capacity);
+        publisher.publish(packet(102, Some(&[0xc0, 0, 11])));
+        turn(&mut service);
+        assert!(viewer.try_receive().is_none());
+        pulsebeam_runtime::time::sleep(REORDER_WAIT).await;
+        turn(&mut service);
+        let delivery = viewer.try_receive().unwrap();
+        assert_eq!(delivery.packet.position, 102);
+        assert!(delivery.dd.is_none());
+    }
+}
+
 #[test]
 fn credible_late_dd_invalidates_held_evidence_without_rewinding() {
     let (control, actor, driver) = Control::fixture(publication());

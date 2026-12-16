@@ -2746,6 +2746,7 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
     ));
     let mut sequence = 0_u32;
     let mut first_frame = None;
+    let mut entry = None;
     let lost = (1..packets.len() - 1)
         .find(|&index| filtered || packets[index].0.len() == PAYLOAD_CAP)
         .expect("an interior H.264 fragment to repair");
@@ -2798,8 +2799,13 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
             native.deliver(bytes);
         });
     };
-    let frames = if filtered { 2 } else { 1 };
-    for (input_frame, timestamp) in [(0, 90_000), (1, 99_000)].into_iter().take(frames) {
+    let frames = if filtered { 3 } else { 1 };
+    let mut writer = DependencyDescriptorWriter::new();
+    let mut media_count = 0;
+    for (input_frame, timestamp) in [(0, 90_000), (1, 99_000), (2, 108_000)]
+        .into_iter()
+        .take(frames)
+    {
         let mut descriptor = DependencyDescriptorReader::new()
             .read(&[0xc0, 0, 0, 0x80, 0, 0x3b, 0x40, 0])
             .unwrap();
@@ -2811,8 +2817,11 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
                 width: 1_280,
                 height: 720,
             });
+        } else if input_frame == 2 {
+            publisher.padding(sequence.into(), endpoint.now);
+            sequence += 1;
+            descriptor.attached_structure = None;
         }
-        let mut writer = DependencyDescriptorWriter::new();
         let mut encoded = [0; dd::MAX_DD_LEN];
         for (index, (payload, marker)) in packets.iter().enumerate() {
             let dd = if filtered {
@@ -2843,16 +2852,14 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
             );
             drive_publication_at(endpoint.driver.as_mut().unwrap(), endpoint.now).await;
             sequence += 1;
+            media_count += 1;
             for _ in 0..200 {
                 step(&mut endpoint);
-                if endpoint.udp.received_primary >= usize::try_from(sequence).unwrap() {
+                if endpoint.udp.received_primary >= media_count {
                     break;
                 }
             }
-            assert_eq!(
-                endpoint.udp.received_primary,
-                usize::try_from(sequence).unwrap()
-            );
+            assert_eq!(endpoint.udp.received_primary, media_count);
         }
         let frame = (0..1_000)
             .find_map(|_| {
@@ -2864,7 +2871,14 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
             let id = frame.frame_id.expect("Native parsed the projected DD");
             if let Some(first) = first_frame {
                 assert_ne!(id, first);
-                crate::stock_rtc::assert_decoded_stock_keyframe(&frame);
+                if input_frame == 1 {
+                    entry = Some(frame);
+                } else {
+                    let entry = entry.as_ref().unwrap();
+                    assert_ne!(entry.frame_id, frame.frame_id);
+                    assert_eq!(frame.rtp_timestamp.wrapping_sub(entry.rtp_timestamp), 9_000);
+                    crate::stock_rtc::assert_decoded_stock_sequence(&[entry, &frame], "H264");
+                }
             } else {
                 first_frame = Some(id);
             }
@@ -3612,6 +3626,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
         // Warm the real allocator over its measured DD window before accepting a picture.
         let fragments = if temporal { 2 } else { 3 };
         let mut last_sequence: Option<u16> = None;
+        let mut descriptors = DependencyDescriptorReader::new();
         for picture in 0..23_u32 {
             let refused = picture < 19;
             let cutoff = picture == 22;
@@ -3619,7 +3634,20 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
             if temporal && picture == 21 {
                 structure.resolutions[0].width = 288;
             }
-            let first = 100 + picture * fragments + u32::from(picture >= 21);
+            let padded = !temporal && picture == 20;
+            let first = 100
+                + picture * fragments
+                + u32::from(picture >= 21)
+                + u32::from(!temporal && picture >= 20);
+            if padded {
+                let (sender, _) = path.origin.with_sink();
+                let binding = sender.media_ingress.values_mut().next().unwrap();
+                let now = Instant::now();
+                let padding = binding
+                    .ingress
+                    .primary_padding(u16::try_from(first - 1).unwrap(), now.into());
+                binding.admit(now, &padding, None).unwrap();
+            }
             tx.clock.monotonic += Duration::from_millis(90);
             path.receiver()
                 .media_egress
@@ -3646,7 +3674,7 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                     end_of_frame: end,
                     template_id: u8::from(index == 2),
                     frame_number: u16::try_from(first).unwrap() + u16::from(index == 2),
-                    attached_structure: (index == 0 && !after_pli)
+                    attached_structure: (index == 0 && !after_pli && !padded)
                         .then(|| Box::new(structure.clone())),
                     frame_dependencies: template,
                     ..Default::default()
@@ -3727,7 +3755,6 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                 }
                 continue;
             }
-            let mut descriptors = DependencyDescriptorReader::new();
             for fragment in 0..2 {
                 let handoff = (0..24)
                     .find_map(|_| {
@@ -3747,9 +3774,9 @@ async fn native_video_uses_exact_matches_and_selected_entry_is_atomic() {
                 );
                 assert_eq!(packet.header.marker, fragment == 1);
                 if let Some(previous) = last_sequence.replace(packet.header.sequence_number) {
-                    // Both the temporal refresh pause and the unselected
-                    // spatial layer omit observed packets. Only one never arrived.
-                    let missing = u16::from(picture == 21 && fragment == 0);
+                    // Target omissions compact. Primary padding and true loss
+                    // both preserve the original sequence space.
+                    let missing = u16::from((padded || picture == 21) && fragment == 0);
                     assert_eq!(
                         packet.header.sequence_number.wrapping_sub(previous),
                         1 + missing,

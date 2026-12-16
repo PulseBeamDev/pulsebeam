@@ -2952,33 +2952,35 @@ pub fn answer_fid(answer: &str, mid: &str) -> [u32; 2] {
 }
 
 pub fn assert_decoded_stock_keyframe(frame: &EncodedReceivedVideoFrame) {
-    assert_decoded_keyframe(frame, "H264");
+    assert_decoded_stock_sequence(&[frame], "H264");
 }
 
 pub fn assert_decoded_stock_av1_keyframe(frame: &EncodedReceivedVideoFrame) {
-    assert_decoded_keyframe(frame, "AV1");
+    assert_decoded_stock_sequence(&[frame], "AV1");
 }
 
-fn assert_decoded_keyframe(frame: &EncodedReceivedVideoFrame, name: &str) {
-    assert!(
-        frame.key_frame
-            && frame
-                .mime_type
-                .eq_ignore_ascii_case(&format!("video/{name}"))
-    );
+pub fn assert_decoded_stock_sequence(frames: &[&EncodedReceivedVideoFrame], name: &str) {
+    assert!(frames[0].key_frame);
     let environment = Environment::builder().build().expect("decoder environment");
     let factory = VideoDecoderFactoryHandle::builtin().expect("stock decoder factory");
     let mut decoder = factory
         .create_decoder(&environment, &VideoCodecFormat::new(name))
         .expect("create fresh stock decoder");
-    let (picture, status) = decoder
-        .decode(&frame.data, frame.rtp_timestamp, true)
-        .expect("fresh stock decoder must output a picture");
-    assert!(status >= 0);
-    assert_eq!([picture.width, picture.height], [1280, 720]);
-    assert_eq!(picture.rtp_timestamp, frame.rtp_timestamp);
-    let luma = &picture.buffer.as_bytes()[..1280 * 720];
-    assert!(luma.windows(2).any(|pair| pair[0] != pair[1]));
+    for frame in frames {
+        assert!(
+            frame
+                .mime_type
+                .eq_ignore_ascii_case(&format!("video/{name}"))
+        );
+        let (picture, status) = decoder
+            .decode(&frame.data, frame.rtp_timestamp, frame.key_frame)
+            .expect("fresh stock decoder must output a picture");
+        assert!(status >= 0);
+        assert_eq!([picture.width, picture.height], [1280, 720]);
+        assert_eq!(picture.rtp_timestamp, frame.rtp_timestamp);
+        let luma = &picture.buffer.as_bytes()[..1280 * 720];
+        assert!(luma.windows(2).any(|pair| pair[0] != pair[1]));
+    }
     assert_eq!(decoder.release(), 0);
 }
 
