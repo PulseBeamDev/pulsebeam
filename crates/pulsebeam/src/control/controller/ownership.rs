@@ -11,8 +11,6 @@ pub(crate) mod observations;
 mod physical_index;
 pub(super) mod receipt;
 mod result;
-#[cfg(feature = "sim")]
-pub(crate) mod sim;
 pub(crate) mod ticket_ledger;
 use ticket_ledger::retirement;
 pub(crate) mod wire;

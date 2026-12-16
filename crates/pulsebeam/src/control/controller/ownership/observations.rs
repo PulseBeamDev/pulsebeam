@@ -430,7 +430,7 @@ impl Observations {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "sim"))]
+    #[cfg(test)]
     pub(crate) fn reject_oversized(
         &mut self,
         session: Session,

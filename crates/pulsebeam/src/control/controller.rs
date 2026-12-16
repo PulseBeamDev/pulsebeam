@@ -278,6 +278,7 @@ pub enum ControllerCommand {
         reply: oneshot::Sender<bool>,
     },
     Admission(AdmissionCommand),
+    #[cfg(test)]
     PeerOwnership(peer_ownership::Command),
     PublisherHandoff(PublisherHandoffCommand),
     StandbyControl(StandbyControlCommand),
@@ -747,11 +748,6 @@ impl ControllerActor {
         }
     }
 
-    #[cfg(feature = "sim")]
-    pub(crate) fn set_sim_ownership_peer(&mut self, peer: ownership::sim::SimOwnershipPeer) {
-        self.receipt_trust = Some(ownership::receipt::Authority::Local(peer.trust()));
-    }
-
     pub(crate) fn set_publisher_handoff_store(
         &mut self,
         store: crate::cluster::handoff::Store,
@@ -985,6 +981,7 @@ impl ControllerActor {
                 self.process_admission(command, SystemTime::now());
                 None
             }
+            #[cfg(test)]
             ControllerCommand::PeerOwnership(command) => {
                 self.process_peer_ownership(command);
                 None

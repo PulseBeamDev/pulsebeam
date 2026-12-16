@@ -23,7 +23,7 @@ use crate::cluster::ProvisionedPeer;
 use crate::control::api;
 use crate::control::controller::ControllerActor;
 #[cfg(feature = "sim")]
-pub use crate::control::controller::{SimStandbyControl, ownership::sim::SimOwnershipPeer};
+pub use crate::control::controller::SimStandbyControl;
 use crate::socket::driver::SocketService;
 
 /// Defines how a service listener is acquired.
@@ -69,8 +69,6 @@ pub struct NodeBuilder {
         Option<pulsebeam_runtime::sync::oneshot::Sender<pulsebeam_runtime::rt::MigrationHandle>>,
     #[cfg(feature = "sim")]
     sim_startup_notification: Option<pulsebeam_runtime::sync::mpsc::Sender<()>>,
-    #[cfg(feature = "sim")]
-    sim_ownership_peer: Option<SimOwnershipPeer>,
     #[cfg(feature = "sim")]
     sim_regional_ports: BTreeMap<pulsebeam_core::identity::NodeId, crate::cluster::mesh::Port>,
     #[cfg(feature = "sim")]
@@ -133,8 +131,6 @@ impl NodeBuilder {
             #[cfg(feature = "sim")]
             sim_startup_notification: None,
             #[cfg(feature = "sim")]
-            sim_ownership_peer: None,
-            #[cfg(feature = "sim")]
             sim_regional_ports: BTreeMap::new(),
             #[cfg(feature = "sim")]
             sim_enrolled_ports: BTreeMap::new(),
@@ -191,13 +187,6 @@ impl NodeBuilder {
         notification: pulsebeam_runtime::sync::mpsc::Sender<()>,
     ) -> Self {
         self.sim_startup_notification = Some(notification);
-        self
-    }
-
-    /// Attach a scripted peer identity and receipt-fact input in simulation.
-    #[cfg(feature = "sim")]
-    pub fn with_sim_ownership_peer(mut self, peer: SimOwnershipPeer) -> Self {
-        self.sim_ownership_peer = Some(peer);
         self
     }
 
@@ -747,10 +736,6 @@ impl NodeBuilder {
         if let Some(store) = self.publisher_handoff_store {
             controller.set_publisher_handoff_store(store)?;
         }
-        #[cfg(feature = "sim")]
-        if let Some(peer) = self.sim_ownership_peer.as_ref() {
-            controller.set_sim_ownership_peer(peer.clone());
-        }
         controller.set_links(links, clock_origin);
         if let Some(node) = relay_node {
             controller.set_link_node(node);
@@ -897,10 +882,6 @@ impl NodeBuilder {
         controller.set_execution(executor.migration_handle());
         if let Some(ready) = self.link_control {
             let _ = ready.send(crate::link::Control::new(controller_command_tx.clone()));
-        }
-        #[cfg(feature = "sim")]
-        if let Some(peer) = self.sim_ownership_peer {
-            peer.attach(crate::control::controller::peer_ownership::Control::new(controller_command_tx.clone()));
         }
         #[cfg(feature = "sim")]
         if let Some(control) = self.sim_standby_control {
