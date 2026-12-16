@@ -8,14 +8,14 @@ edition = "2024"
 path = "../empty.rs"
 [dependencies]
 futures-channel = { version = "0.3.33", default-features = true, features = [] }
-js-sys = { version = "0.3.104", default-features = true, features = [] }
+js-sys = { version = "0.3.107", default-features = true, features = [] }
 log = { version = "0.4", default-features = true, features = [] }
 serde = { version = "1", default-features = true, features = ["derive"] }
 thiserror = { version = "2.0", default-features = true, features = [] }
-uniffi = { version = "=0.31.0", default-features = false, features = ["wasm-unstable-single-threaded"] }
-wasm-bindgen = { version = "0.2.127", default-features = true, features = [] }
-wasm-bindgen-futures = { version = "0.4.77", default-features = true, features = [] }
-web-sys = { version = "0.3.104", default-features = true, features = ["AbortController", "AbortSignal", "BinaryType", "Event", "Headers", "MediaStream", "MediaStreamTrack", "MessageEvent", "Request", "RequestInit", "RequestRedirect", "Response", "RtcBundlePolicy", "RtcConfiguration", "RtcDataChannel", "RtcDataChannelInit", "RtcDataChannelState", "RtcDataChannelType", "RtcPeerConnection", "RtcPeerConnectionState", "RtcRtpParameters", "RtcRtpReceiver", "RtcRtpSender", "RtcRtpTransceiver", "RtcRtpTransceiverDirection", "RtcRtpTransceiverInit", "RtcSdpType", "RtcSessionDescription", "RtcSessionDescriptionInit", "RtcTrackEvent", "Window", "console"] }
+uniffi = { version = "=0.31.2", default-features = false, features = ["wasm-unstable-single-threaded"] }
+wasm-bindgen = { version = "0.2.130", default-features = true, features = [] }
+wasm-bindgen-futures = { version = "0.4.80", default-features = true, features = [] }
+web-sys = { version = "0.3.107", default-features = true, features = ["AbortController", "AbortSignal", "BinaryType", "Event", "Headers", "MediaStream", "MediaStreamTrack", "MessageEvent", "Request", "RequestInit", "RequestRedirect", "Response", "RtcBundlePolicy", "RtcConfiguration", "RtcDataChannel", "RtcDataChannelInit", "RtcDataChannelState", "RtcDataChannelType", "RtcPeerConnection", "RtcPeerConnectionState", "RtcRtpParameters", "RtcRtpReceiver", "RtcRtpSender", "RtcRtpTransceiver", "RtcRtpTransceiverDirection", "RtcRtpTransceiverInit", "RtcSdpType", "RtcSessionDescription", "RtcSessionDescriptionInit", "RtcTrackEvent", "Window", "console"] }
 getrandom = { version = "0.4.2", default-features = true, features = ["wasm_js"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 url = { version = "2.5.8", default-features = false, features = [] }
@@ -23,4 +23,4 @@ prost = { version = "0.14.3", default-features = true, features = [] }
 pbjson = { version = "=0.9.0", default-features = true, features = [] }
 arrayvec = { version = "0.7.6", default-features = true, features = [] }
 bytes = { version = "1.11.1", default-features = true, features = [] }
-uniffi-runtime-javascript = { version = "=0.31.0-5", default-features = true, features = ["wasm32"] }
+uniffi-runtime-javascript = { version = "=0.31.0-6", default-features = true, features = ["wasm32"] }

@@ -20,7 +20,7 @@ thiserror = { version = "2.0.20", default-features = false }
 url = { version = "2.5.8", default-features = false }
 pulsebeam-core = { path = "../../crates/pulsebeam-core" }
 pulsebeam-proto = { workspace = true, features = ["json"] }
-uniffi = { version = "=0.31.0", default-features = false }
+uniffi = { version = "=0.31.2", default-features = false }
 
 [lints]
 workspace = true

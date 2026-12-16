@@ -35,7 +35,7 @@
     "test": "../../bazel test //agents/pulsebeam-agent-web:unit_tests //agents/pulsebeam-agent-web:browser"
   },
   "dependencies": {
-    "@ubjs/core": "0.31.0-5"
+    "@ubjs/core": "0.31.0-6"
   },
   "devDependencies": {
     "prettier": "3.6.2",

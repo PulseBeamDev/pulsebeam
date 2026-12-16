@@ -1,8 +1,8 @@
 """Pinned source inputs for the separately distributed Node N-API runtime."""
 
-ADDON_LOCK_SHA256 = "dcf5d2ef5ccb916a75471225926fbab493828b4ea6fb07f1f707edd2690692f2"
-_SOURCE_REVISION = "0f7fc67e8dd98ad43af3787d45c3c570d469a145"
-_SOURCE_SHA256 = "8211d3faea7cba97ce9a46bf1ef119121700fb98e2d926e1a3ee49629479901b"
+ADDON_LOCK_SHA256 = "efe96188f85c3b3a6e9e2a4bc29685a6f807547252325bb3266a89744490111b"
+_SOURCE_REVISION = "3dd1cd1353750dc3bfbbf4bb4d4ccde26b0fbd2e"
+_SOURCE_SHA256 = "42cc128bad64420ff47514442568c0b5971b34f2ff1d634adbb9b145453670a7"
 
 # These crates omit their project-root license from the published crate archive.
 # The texts are pinned to each crate's recorded .cargo_vcs_info.json revision.
@@ -79,13 +79,13 @@ def _addon_sources_impl(ctx):
     if extract.return_code:
         fail("cannot extract upstream Rust standard-library notices: " + extract.stderr)
     ctx.delete("rustc.tar.xz")
-    ctx.file("NODE_ADDON_SOURCE_PROVENANCE.txt", """The @ubjs/node-linux-x64-gnu 0.31.0-5 binary has SHA-256
-7cef651b6ab0b45ca7992bfb1a236d956f053d9f95a186f04ec763769c22a0c4.
+    ctx.file("NODE_ADDON_SOURCE_PROVENANCE.txt", """The @ubjs/node-linux-x64-gnu 0.31.0-6 binary has SHA-256
+f40dce6deaf3e94329db46528c59fb9c7f8fc8e7aefbe16d14d63d1694e69dcb.
 It was independently compared byte-for-byte with GitHub Actions artifact
-9449636375, whose GitHub-reported archive SHA-256 is
-d34a133b75099a46872b99602256708da89104a7f6a0e5be38ce7226363b2fd2.
-GitHub associates that artifact with workflow run 32490613485 and source
-revision 0f7fc67e8dd98ad43af3787d45c3c570d469a145. The source workflow
+10881863711, whose GitHub-reported archive SHA-256 is
+5e81c3d234cbda666d0d98515b68126ec6bf8218ab1a4ec3d73722d26d56be59.
+GitHub associates that artifact with workflow run 36176330402 and source
+revision 3dd1cd1353750dc3bfbbf4bb4d4ccde26b0fbd2e. The source workflow
 specifies Rust 1.97.1. The @ubjs/node root package has a provenance statement
 identifying the same run and revision; its signature was not verified here.
 The platform package has no standalone signed build attestation. The Cargo

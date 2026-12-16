@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@ubjs/core':
-        specifier: 0.31.0-5
-        version: 0.31.0-5
+        specifier: 0.31.0-6
+        version: 0.31.0-6
     devDependencies:
       prettier:
         specifier: 3.6.2
@@ -24,8 +24,8 @@ importers:
 
 packages:
 
-  '@ubjs/core@0.31.0-5':
-    resolution: {integrity: sha512-oRBRtyYOhaodiOY3rLMZFgAHGFMmD44XefMpsAx4Ja0/rO+45kVdQB1VZsblQMLYxP965i3IHm56eymgo3I5eQ==}
+  '@ubjs/core@0.31.0-6':
+    resolution: {integrity: sha512-pscv6Zj8mVmd5+ikb1Zr6XZ0yqYwKGeIV8HU8rf9sTvs7GW34OARAp03xFJ7rE9XE4R6LgwQhzYW9knAuz5yxA==}
 
   prettier@3.6.2:
     resolution: {integrity: sha512-I7AIg5boAr5R0FFtJ6rCfD+LFsWHp81dolrFD8S79U9tb8Az2nGrJncnMSnys+bpQJfRUzqs9hnA81OAA3hCuQ==}
@@ -58,7 +58,7 @@ packages:
 
 snapshots:
 
-  '@ubjs/core@0.31.0-5': {}
+  '@ubjs/core@0.31.0-6': {}
 
   prettier@3.6.2: {}
 

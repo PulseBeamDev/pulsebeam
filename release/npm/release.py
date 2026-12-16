@@ -65,7 +65,7 @@ def validate_agent(manifest, files):
             raise ValueError(f"agent has invalid {field}")
     dependencies = manifest.get("dependencies", {})
     if not isinstance(dependencies, dict) or any(
-        dependencies.get(name) != "0.31.0-5" for name in ("@ubjs/core", "@ubjs/node")
+        dependencies.get(name) != "0.31.0-6" for name in ("@ubjs/core", "@ubjs/node")
     ):
         raise ValueError("agent requires pinned @ubjs dependencies")
     for group in ("dependencies", "peerDependencies", "optionalDependencies", "devDependencies"):

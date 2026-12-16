@@ -11,7 +11,7 @@ web:
   features:
     - uniffi
   workspace: false
-  runtimeVersion: =0.31.0-5
+  runtimeVersion: =0.31.0-6
   target: web
   entrypoint: generated/index.web.ts
   tsBindings: generated/bindings

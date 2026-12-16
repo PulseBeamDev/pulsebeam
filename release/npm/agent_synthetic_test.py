@@ -20,7 +20,7 @@ MANIFEST = {
     "libc": ["glibc"],
     "engines": {"node": ">=22 <23"},
     "publishConfig": {"access": "public"},
-    "dependencies": {"@ubjs/core": "0.31.0-5", "@ubjs/node": "0.31.0-5"},
+    "dependencies": {"@ubjs/core": "0.31.0-6", "@ubjs/node": "0.31.0-6"},
     "exports": {".": {"types": "./dist/index.d.ts", "import": "./dist/index.js"}},
 }
 DOCUMENTS = (
@@ -84,12 +84,12 @@ class AgentSyntheticTest(unittest.TestCase):
         cases = [
             ("type", "commonjs"), ("os", ["linux", "darwin"]), ("cpu", ["arm64"]),
             ("libc", ["musl"]), ("engines", {"node": ">=22"}),
-            ("dependencies", {"@ubjs/core": "0.31.0-5", "@ubjs/node": "^0.31.0-5"}),
+            ("dependencies", {"@ubjs/core": "0.31.0-6", "@ubjs/node": "^0.31.0-6"}),
             ("version", "1.2.3-rc.01"), ("private", True),
             ("optionalDependencies", {"local": "file:../local"}),
             ("devDependencies", {"local": "workspace:*"}),
             ("peerDependencies", {"local": "link:../local"}),
-            ("dependencies", {"@ubjs/core": "0.31.0-5", "@ubjs/node": "0.31.0-5", "local": "../local"}),
+            ("dependencies", {"@ubjs/core": "0.31.0-6", "@ubjs/node": "0.31.0-6", "local": "../local"}),
         ]
         for field, value in cases:
             manifest = copy.deepcopy(MANIFEST)

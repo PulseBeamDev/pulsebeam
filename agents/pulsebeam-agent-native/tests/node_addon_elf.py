@@ -15,14 +15,14 @@ node_runtime = (modules / "node").resolve(strict=True)
 node_package = json.loads((node_runtime / "package.json").read_text())
 addon_name = "@ubjs/node-linux-x64-gnu"
 version = node_package["optionalDependencies"][addon_name]
-assert version == node_package["version"] == "0.31.0-5", "Node addon differs from the inventoried runtime version"
+assert version == node_package["version"] == "0.31.0-6", "Node addon differs from the inventoried runtime version"
 addon = node_runtime.parent / "node-linux-x64-gnu"
 addon_package = json.loads((addon / "package.json").read_text())
 assert addon_package["name"] == addon_name and addon_package["version"] == version
 binaries = list(addon.glob("*.node"))
 assert len(binaries) == 1, f"expected exactly one pinned Node addon: {binaries}"
 assert hashlib.sha256(binaries[0].read_bytes()).hexdigest() == (
-    "7cef651b6ab0b45ca7992bfb1a236d956f053d9f95a186f04ec763769c22a0c4"
+    "f40dce6deaf3e94329db46528c59fb9c7f8fc8e7aefbe16d14d63d1694e69dcb"
 ), "Node addon differs from the independently compared upstream CI artifact"
 
 with binaries[0].open("rb") as source:

@@ -8,5 +8,5 @@ path = "../empty.rs"
 [dependencies]
 pulsebeam-agent-web = { path = "../../../agents/pulsebeam-agent-web", features = ["uniffi"] }
 pulsebeam-agent-core = { path = "../../../agents/pulsebeam-agent-core" }
-uniffi-runtime-javascript = { version = "=0.31.0-5", features = ["wasm32"] }
-wasm-bindgen = "=0.2.127"
+uniffi-runtime-javascript = { version = "=0.31.0-6", features = ["wasm32"] }
+wasm-bindgen = "=0.2.130"

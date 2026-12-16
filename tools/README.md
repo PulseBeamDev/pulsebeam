@@ -34,6 +34,12 @@ caches stay outside the checkout. See [cache ownership and legacy output cleanup
 | Runtime image | Immutable cc-debian13 manifest digest in `MODULE.bazel` | rules_oci image |
 | Release identity/version/layout | Server Cargo manifest and `release/distribution.toml` | Archives, installer, plans and publication |
 
+When changing the Web runtime in `ubrn.config.yaml` or the exact wasm-bindgen
+pin in `ubrn.wasm.toml`, first run
+`./bazel run --lockfile_mode=update //tools:update-rust-pins -- --proof-manifest-only`.
+This updates the workspace proof manifest so its old pins cannot block Cargo
+resolution. Refresh `Cargo.lock` with Cargo before the full projection.
+
 After editing authoritative Rust/generator inputs, explicitly run
 `./bazel run --lockfile_mode=update //tools:update-rust-pins`, then
 `./bazel mod deps --lockfile_mode=update`, and review derived files. Never edit
@@ -54,6 +60,10 @@ CARGO_BAZEL_REPIN=1 CARGO_BAZEL_REPIN_ONLY=build_tools \
   ./bazel mod deps --lockfile_mode=update
 ```
 
+`CARGO_BAZEL_REPIN=1` preserves compatible transitive pins. When refreshing
+build-tool dependencies, use `CARGO_BAZEL_REPIN=full` with the same
+`CARGO_BAZEL_REPIN_ONLY=build_tools` if the minimal update retains yanked
+versions or selects different `toml::Value` types for UBRN and UniFFI.
 Review both build-tool locks and the module lock. Ordinary RTC-only patch changes
 do not require upgrading unrelated generator dependencies.
 

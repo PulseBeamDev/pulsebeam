@@ -48,13 +48,13 @@ use_repo(rust, "rust_toolchains")
 register_toolchains("@rust_toolchains//:all")
 
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
-crate.spec(package = "uniffi", version = "=0.31.0", default_features = False, features = ["cli", "cargo-metadata"], repositories = ["build_tools"])
-crate.spec(package = "wasm-bindgen-cli", version = "=0.2.127", repositories = ["build_tools"])
+crate.spec(package = "uniffi", version = "=0.31.2", default_features = False, features = ["cli", "cargo-metadata"], repositories = ["build_tools"])
+crate.spec(package = "wasm-bindgen-cli", version = "=0.2.130", default_features = False, repositories = ["build_tools"])
 crate.annotation(crate = "wasm-bindgen-cli", gen_binaries = ["wasm-bindgen"], repositories = ["build_tools"])
 crate.spec(
     package = "uniffi-bindgen-react-native",
     git = "https://github.com/jhugman/uniffi-bindgen-react-native.git",
-    rev = "f5865e794e4507809f2b2bfea1d9fc00f4882322",
+    rev = "3dd1cd1353750dc3bfbbf4bb4d4ccde26b0fbd2e",
     repositories = ["build_tools"],
 )
 crate.annotation(crate = "uniffi-bindgen-react-native", gen_binaries = ["uniffi-bindgen-react-native"], repositories = ["build_tools"])

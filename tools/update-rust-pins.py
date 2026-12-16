@@ -163,17 +163,19 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cargo", required=True)
     parser.add_argument("--rustc", required=True)
+    parser.add_argument("--proof-manifest-only", action="store_true",
+                        help="project UBRN inputs before resolving a new Cargo.lock")
     args = parser.parse_args()
     root = Path(os.environ.get("BUILD_WORKSPACE_DIRECTORY", Path(__file__).resolve().parents[1]))
     rust = tomllib.loads((root / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
-    lock = tomllib.loads((root / "Cargo.lock").read_text())["package"]
-    wasm = next(p["version"] for p in lock if p["name"] == "wasm-bindgen")
+    web = root / "agents/pulsebeam-agent-web"
+    wasm_pin = tomllib.loads((web / "ubrn.wasm.toml").read_text())["dependencies"]["wasm-bindgen"]
     ubrn = tomllib.loads((root / "tools/generators.toml").read_text())["ubrn"]
     workspace = tomllib.loads((root / "Cargo.toml").read_text())
     native = tomllib.loads((root / "agents/pulsebeam-agent-native/Cargo.toml").read_text())
     uniffi = native["dependencies"]["uniffi"]["version"]
     members = workspace["workspace"]["members"]
-    web_config = (root / "agents/pulsebeam-agent-web/ubrn.config.yaml").read_text()
+    web_config = (web / "ubrn.config.yaml").read_text()
     runtime = re.search(r"^\s+runtimeVersion:\s*(\S+)\s*$", web_config, re.MULTILINE)
     if runtime is None:
         raise ValueError("ubrn.config.yaml must pin web.runtimeVersion")
@@ -186,8 +188,14 @@ def main():
         'pulsebeam-agent-web = { path = "../../../agents/pulsebeam-agent-web", features = ["uniffi"] }\n'
         'pulsebeam-agent-core = { path = "../../../agents/pulsebeam-agent-core" }\n'
         f'uniffi-runtime-javascript = {{ version = "{runtime[1]}", features = ["wasm32"] }}\n'
-        f'wasm-bindgen = "={wasm}"\n'
+        f'wasm-bindgen = "{wasm_pin}"\n'
     )
+    if args.proof_manifest_only:
+        return
+    lock = tomllib.loads((root / "Cargo.lock").read_text())["package"]
+    wasm, = [p["version"] for p in lock if p["name"] == "wasm-bindgen"]
+    if wasm_pin != f"={wasm}":
+        raise ValueError("ubrn.wasm.toml must pin the locked wasm-bindgen version")
     wasm_members = [
         "agents/pulsebeam-agent-web", "agents/pulsebeam-agent-core", "crates/pulsebeam-proto",
         "crates/pulsebeam-core",
@@ -280,7 +288,7 @@ register_toolchains("@rust_toolchains//:all")
 
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
 crate.spec(package = "uniffi", version = "{uniffi}", default_features = False, features = ["cli", "cargo-metadata"], repositories = ["build_tools"])
-crate.spec(package = "wasm-bindgen-cli", version = "={wasm}", repositories = ["build_tools"])
+crate.spec(package = "wasm-bindgen-cli", version = "={wasm}", default_features = False, repositories = ["build_tools"])
 crate.annotation(crate = "wasm-bindgen-cli", gen_binaries = ["wasm-bindgen"], repositories = ["build_tools"])
 crate.spec(
     package = "uniffi-bindgen-react-native",

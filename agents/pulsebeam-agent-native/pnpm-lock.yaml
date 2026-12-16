@@ -9,11 +9,11 @@ importers:
   .:
     dependencies:
       '@ubjs/core':
-        specifier: 0.31.0-5
-        version: 0.31.0-5
+        specifier: 0.31.0-6
+        version: 0.31.0-6
       '@ubjs/node':
-        specifier: 0.31.0-5
-        version: 0.31.0-5
+        specifier: 0.31.0-6
+        version: 0.31.0-6
     devDependencies:
       rollup:
         specifier: 4.53.3
@@ -151,51 +151,51 @@ packages:
   '@types/estree@1.0.8':
     resolution: {integrity: sha512-dWHzHa2WqEXI/O1E9OjrocMTKJl2mSrEolh1Iomrv6U+JuNwaHXsXx9bLu5gG7BUWFIN0skIQJQ/L1rIex4X6w==}
 
-  '@ubjs/core@0.31.0-5':
-    resolution: {integrity: sha512-oRBRtyYOhaodiOY3rLMZFgAHGFMmD44XefMpsAx4Ja0/rO+45kVdQB1VZsblQMLYxP965i3IHm56eymgo3I5eQ==}
+  '@ubjs/core@0.31.0-6':
+    resolution: {integrity: sha512-pscv6Zj8mVmd5+ikb1Zr6XZ0yqYwKGeIV8HU8rf9sTvs7GW34OARAp03xFJ7rE9XE4R6LgwQhzYW9knAuz5yxA==}
 
-  '@ubjs/node-darwin-arm64@0.31.0-5':
-    resolution: {integrity: sha512-ZefUcOgW0UkPZe9aav021m1hBfBzzhj75gOS/gc85g2PkmWDctz+D+tKQYs/gwM44vu1We2WTGcitf8yrZJGyA==}
+  '@ubjs/node-darwin-arm64@0.31.0-6':
+    resolution: {integrity: sha512-3nbV0hfuBYQZ8/iQr7YgYHFV1+LUL61satrHl6H5l0Cdw8SlxXmfX8y1GsfWlJoWrru2Fwzo9ehv9jMMxK8RKw==}
     cpu: [arm64]
     os: [darwin]
 
-  '@ubjs/node-darwin-x64@0.31.0-5':
-    resolution: {integrity: sha512-K4A5k8hsLeOtgG4tT73u/XKfxUUOjWxwjRf3e4v3sggG6b7q3yoSFUwPjf12la6VSgD/E9sRjrTAT7MNdENaww==}
+  '@ubjs/node-darwin-x64@0.31.0-6':
+    resolution: {integrity: sha512-IjwuLowq00bOau61LeZEOQ+DPuyHPR0WvrzsEt8X0A7nwuxxdhteMMwW5nTaJtxyc2D0wvomCJ12zhAUO9x9gA==}
     cpu: [x64]
     os: [darwin]
 
-  '@ubjs/node-linux-arm64-gnu@0.31.0-5':
-    resolution: {integrity: sha512-m4S96owMdh53G6w6hALi7nfsUhB+Y6bAcjVJnRdzVe5WJ+o2dMTbj9u/IxtcJaENtLLEMDPHhLAZmxQS9Licew==}
+  '@ubjs/node-linux-arm64-gnu@0.31.0-6':
+    resolution: {integrity: sha512-8BsOLAm0/+eWDN0dwqAgAmdy3SVkgMOcGaad3TPLG81FtztFOr7XyPvg7coYIvzraMyqOn1NNTwxFPZTgEaDug==}
     cpu: [arm64]
     os: [linux]
 
-  '@ubjs/node-linux-arm64-musl@0.31.0-5':
-    resolution: {integrity: sha512-VVkXe8We9ka8FZqJfsbl4DEkbn4nt4htSCd2Vr39L9kOrBtNZ8SR0s+BiMQ8xBQnP6u+O95TrhOviROCDj2VSw==}
+  '@ubjs/node-linux-arm64-musl@0.31.0-6':
+    resolution: {integrity: sha512-0b3u/T2LBNr/rNURF2B5tTDtlg+vVbm47dnErjUr6yhL53jbM19jVZSceZhFiQDy7awnFZK9hKO/CA37ghm6Jw==}
     cpu: [arm64]
     os: [linux]
 
-  '@ubjs/node-linux-x64-gnu@0.31.0-5':
-    resolution: {integrity: sha512-xFvl3iGWBVqghmz9lC4qij+ezLHV5V11O/6G+0rM7a/nAQdweCSCeZ65QsiVoqC/bYJ7fKIyKCXFMy5ldhSQvw==}
+  '@ubjs/node-linux-x64-gnu@0.31.0-6':
+    resolution: {integrity: sha512-dVaIJNpEksmZpPjL80+VdzFF2AT/6JVg7iVM4P2toxYfMLwZKSVLFhkJo5Oi9VxwBY4Ghop3UHEDFTDxRrmzAA==}
     cpu: [x64]
     os: [linux]
 
-  '@ubjs/node-linux-x64-musl@0.31.0-5':
-    resolution: {integrity: sha512-R3HzFVI+v9G5CVOFOSxhF9SYX1o/6llA9mQbaANYMANuybE6LNJ8fgj51CTRrhobjWmgA24swq24DqbVsqypZg==}
+  '@ubjs/node-linux-x64-musl@0.31.0-6':
+    resolution: {integrity: sha512-t56uHQJ6MVXeJbb9tbI6csA5SxILHMuUx163b5hZUVI6UuUtbW9VF0bTHnIviqinlo7g0TZyX4V3m2zAR3yTAw==}
     cpu: [x64]
     os: [linux]
 
-  '@ubjs/node-win32-arm64-msvc@0.31.0-5':
-    resolution: {integrity: sha512-A7Z6lYqY0QQF4j3ce/3k1iIjgJIMWje3wTU9RfOTDSl0hcKKHDezvwvLiLBbVjagwJQOKWO5zwWLBAw6KTUDHQ==}
+  '@ubjs/node-win32-arm64-msvc@0.31.0-6':
+    resolution: {integrity: sha512-NO7OCBT0IYSkTVu99qXT66dv5Lsu02h1qH34Aj71qxapawRoxiSXkXe95SdPf3PYhxa4xCfIWyTGN3aQgVcgWw==}
     cpu: [arm64]
     os: [win32]
 
-  '@ubjs/node-win32-x64-msvc@0.31.0-5':
-    resolution: {integrity: sha512-rqaH2YZBjUphSV8nFseeTG5vJMToDt8QhoY4wKULGZr2OF/HM52Ggt/9yb+gsuJ1l4ekz2biJrlN/HlhyV3CZw==}
+  '@ubjs/node-win32-x64-msvc@0.31.0-6':
+    resolution: {integrity: sha512-rZLZ+fF6igA2ZvDVmwEFELwoumpnFVmaUHOqwswTzs/n45koFlmL9lb1DhRBSTC2A6lnFQkZO8tivGP4AvxNrA==}
     cpu: [x64]
     os: [win32]
 
-  '@ubjs/node@0.31.0-5':
-    resolution: {integrity: sha512-w1gyA/1H7TiJIQfHD6Zjr673IDfG+1a4hpM0f0krxJr9jlTkrwouFCoNTwpLmSxSWJXtUxkB19Bk0ekxAepOHQ==}
+  '@ubjs/node@0.31.0-6':
+    resolution: {integrity: sha512-VrLj3vnh2TPLb8PItmrK5JJe277rdpTrqiptmb8zySdJ+sGl9Kj1imAE6XSK9zCokPl8lSpgotEQZYCVGZ7egg==}
 
   fsevents@2.3.3:
     resolution: {integrity: sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw==}
@@ -310,42 +310,42 @@ snapshots:
 
   '@types/estree@1.0.8': {}
 
-  '@ubjs/core@0.31.0-5': {}
+  '@ubjs/core@0.31.0-6': {}
 
-  '@ubjs/node-darwin-arm64@0.31.0-5':
+  '@ubjs/node-darwin-arm64@0.31.0-6':
     optional: true
 
-  '@ubjs/node-darwin-x64@0.31.0-5':
+  '@ubjs/node-darwin-x64@0.31.0-6':
     optional: true
 
-  '@ubjs/node-linux-arm64-gnu@0.31.0-5':
+  '@ubjs/node-linux-arm64-gnu@0.31.0-6':
     optional: true
 
-  '@ubjs/node-linux-arm64-musl@0.31.0-5':
+  '@ubjs/node-linux-arm64-musl@0.31.0-6':
     optional: true
 
-  '@ubjs/node-linux-x64-gnu@0.31.0-5':
+  '@ubjs/node-linux-x64-gnu@0.31.0-6':
     optional: true
 
-  '@ubjs/node-linux-x64-musl@0.31.0-5':
+  '@ubjs/node-linux-x64-musl@0.31.0-6':
     optional: true
 
-  '@ubjs/node-win32-arm64-msvc@0.31.0-5':
+  '@ubjs/node-win32-arm64-msvc@0.31.0-6':
     optional: true
 
-  '@ubjs/node-win32-x64-msvc@0.31.0-5':
+  '@ubjs/node-win32-x64-msvc@0.31.0-6':
     optional: true
 
-  '@ubjs/node@0.31.0-5':
+  '@ubjs/node@0.31.0-6':
     optionalDependencies:
-      '@ubjs/node-darwin-arm64': 0.31.0-5
-      '@ubjs/node-darwin-x64': 0.31.0-5
-      '@ubjs/node-linux-arm64-gnu': 0.31.0-5
-      '@ubjs/node-linux-arm64-musl': 0.31.0-5
-      '@ubjs/node-linux-x64-gnu': 0.31.0-5
-      '@ubjs/node-linux-x64-musl': 0.31.0-5
-      '@ubjs/node-win32-arm64-msvc': 0.31.0-5
-      '@ubjs/node-win32-x64-msvc': 0.31.0-5
+      '@ubjs/node-darwin-arm64': 0.31.0-6
+      '@ubjs/node-darwin-x64': 0.31.0-6
+      '@ubjs/node-linux-arm64-gnu': 0.31.0-6
+      '@ubjs/node-linux-arm64-musl': 0.31.0-6
+      '@ubjs/node-linux-x64-gnu': 0.31.0-6
+      '@ubjs/node-linux-x64-musl': 0.31.0-6
+      '@ubjs/node-win32-arm64-msvc': 0.31.0-6
+      '@ubjs/node-win32-x64-msvc': 0.31.0-6
 
   fsevents@2.3.3:
     optional: true
