@@ -36,16 +36,7 @@ impl core::fmt::Debug for HttpHeader {
         formatter
             .debug_struct("HttpHeader")
             .field("name", &self.name)
-            .field(
-                "value",
-                &if self.name.eq_ignore_ascii_case("authorization")
-                    || self.name.eq_ignore_ascii_case("pulsebeam-owner")
-                {
-                    "[REDACTED]"
-                } else {
-                    &self.value
-                },
-            )
+            .field("value", &"[REDACTED]")
             .finish()
     }
 }

@@ -71,12 +71,14 @@ pub(super) fn subscription_changed(
     }
     match phase {
         Phase::Bound(publication) => {
-            let event = if matches!(previous, Some(Phase::Bound(_))) {
-                "subscription_replaced"
-            } else {
-                "subscription_bound"
-            };
-            subscription_event(context, owned, kind, event, Some(publication), None);
+            subscription_event(
+                context,
+                owned,
+                kind,
+                "subscription_bound",
+                Some(publication),
+                None,
+            );
         }
         Phase::Waiting(reason) => {
             subscription_event(

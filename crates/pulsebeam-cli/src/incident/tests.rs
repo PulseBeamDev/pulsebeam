@@ -165,6 +165,47 @@ fn clips_attachment_and_waiting_intervals_for_exact_publication() {
 }
 
 #[test]
+fn replacement_requires_two_lifetimes_and_an_observed_cutoff() {
+    let project = ProjectId::new();
+    let conn = ConnectionId::new();
+    let first = PublicationId::mint().to_string();
+    let next = PublicationId::mint().to_string();
+    let subscription = |minute, owned, event, publication: Option<&str>| {
+        log(
+            minute,
+            project,
+            event,
+            json!({"conn": conn.to_string(), "owned": owned, "kind": "video", "pub": publication}),
+        )
+    };
+    let records = [
+        subscription(25, 1, "subscription_admitted", None),
+        subscription(25, 1, "subscription_bound", Some(&first)),
+        subscription(26, 1, "subscription_replaced", Some(&next)),
+        subscription(27, 1, "subscription_retired", None),
+        subscription(27, 2, "subscription_admitted", None),
+        subscription(27, 2, "subscription_bound", Some(&next)),
+    ];
+    let report = report(
+        IncidentArgs {
+            conn: Some(conn),
+            ..config()
+        },
+        &records,
+    );
+    assert_eq!(report["skipped_records"], 1);
+    let intervals = report["intervals"].as_array().unwrap();
+    assert_eq!(intervals.len(), 2);
+    assert_eq!(intervals[0]["start_evidence"]["pub"], first);
+    assert_eq!(
+        intervals[0]["end_evidence"]["event"],
+        "subscription_retired"
+    );
+    assert_eq!(intervals[1]["start_evidence"]["pub"], next);
+    assert!(intervals[1]["end_evidence"].is_null());
+}
+
+#[test]
 fn missing_lookback_is_partial_and_unknown_publication_is_missing() {
     let conn = ConnectionId::new();
     let partial = report(

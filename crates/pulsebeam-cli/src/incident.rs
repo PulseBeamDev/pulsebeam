@@ -126,7 +126,6 @@ struct Event {
 struct RelayObservation {
     peer: Option<NodeId>,
     destinations: u64,
-    direction: &'static str,
 }
 
 fn id<T: FromStr>(value: &Value) -> Option<T> {
@@ -154,24 +153,20 @@ impl Event {
             "subscription_admitted" => ("subscription_admitted", Effect::Begin),
             "subscription_waiting" => ("subscription_waiting", Effect::Change),
             "subscription_bound" => ("subscription_bound", Effect::Change),
-            "subscription_replaced" => ("subscription_replaced", Effect::Change),
             "subscription_retired" => ("subscription_retired", Effect::End),
             "relay_installed" => ("relay_installed", Effect::Begin),
-            "relay_changed" => ("relay_changed", Effect::Change),
             "relay_removed" => ("relay_removed", Effect::End),
             _ => return None,
         };
         let key = if name.starts_with("relay_") {
             publication = Some(id(&f["pub"])?);
             kind = Some(Kind::parse(&f["kind"])?);
+            if f["direction"] != "forward" {
+                return None;
+            }
             relay = Some(RelayObservation {
                 peer: id(&f["peer"]),
                 destinations: f["destinations"].as_u64()?,
-                direction: match f["direction"].as_str()? {
-                    "forward" => "forward",
-                    "reverse" => "reverse",
-                    _ => return None,
-                },
             });
             Key::Relay(Relay {
                 node: id(&f["node"])?,
@@ -183,7 +178,7 @@ impl Event {
             let conn = id(&f["conn"])?;
             if name.starts_with("subscription_") {
                 kind = Some(Kind::parse(&f["kind"])?);
-                if matches!(name, "subscription_bound" | "subscription_replaced") {
+                if name == "subscription_bound" {
                     publication = Some(id(&f["pub"])?);
                 }
                 Key::Subscription(conn, nonzero(&f["owned"])?)
@@ -210,8 +205,6 @@ impl Event {
             Some("unpublished") => Some("unpublished"),
             Some("connection_ended") => Some("connection_ended"),
             Some("source_unavailable") => Some("source_unavailable"),
-            Some("execution_failed") => Some("execution_failed"),
-            Some("preparing") => Some("preparing"),
             Some("disabled") => Some("disabled"),
             Some("removed") => Some("removed"),
             Some("source_ended") => Some("source_ended"),
@@ -260,7 +253,7 @@ impl Event {
                 field("peer", json!(peer.to_string()));
             }
             field("destinations", json!(relay.destinations));
-            field("direction", json!(relay.direction));
+            field("direction", json!("forward"));
         }
         if let Some(publication) = self.publication {
             field("pub", json!(publication.to_string()));

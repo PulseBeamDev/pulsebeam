@@ -141,12 +141,8 @@ fn configuration_and_http_debug_keep_credentials_and_proofs_private() {
             value: "Bearer private-token".into(),
         },
         HttpHeader {
-            name: "pUlSeBeAm-OwNeR".into(),
-            value: "opaque-owner-secret".into(),
-        },
-        HttpHeader {
-            name: "PulseBeam-Attempt".into(),
-            value: "7".into(),
+            name: "Set-Cookie".into(),
+            value: "opaque-cookie-secret".into(),
         },
     ];
     let body = br#"{"owner":"opaque-owner-secret","poison":"private-token"}"#.to_vec();
@@ -164,7 +160,8 @@ fn configuration_and_http_debug_keep_credentials_and_proofs_private() {
     };
     for debug in [format!("{request:?}"), format!("{response:?}")] {
         assert!(debug.contains("[REDACTED]"));
-        assert!(debug.contains("PulseBeam-Attempt"));
+        assert!(debug.contains("Set-Cookie"));
+        assert!(!debug.contains("opaque-cookie-secret"));
         assert!(!debug.contains("private-token"));
         assert!(!debug.contains("opaque-owner-secret"));
         assert!(!debug.contains(&format!("{body:?}")));
