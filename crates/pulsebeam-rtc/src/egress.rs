@@ -155,7 +155,7 @@ impl Sender {
 
 #[derive(Clone, Copy)]
 enum RefreshScope {
-    Legacy,
+    Ssrc,
     Scoped(crate::MediaScope),
 }
 
@@ -1378,7 +1378,7 @@ impl MediaEgress {
                 self.runtime_bytes = total;
             }
         }
-        sender.keyframe_scope = Some(sender.media_scope.map_or(RefreshScope::Legacy, |scope| {
+        sender.keyframe_scope = Some(sender.media_scope.map_or(RefreshScope::Ssrc, |scope| {
             RefreshScope::Scoped(scope.installation())
         }));
         self.keyframe_ready.insert(key);
@@ -1519,7 +1519,7 @@ impl MediaEgress {
         if let Some(key) = self.keyframe_ready.pop_first() {
             let sender = self.senders.get_mut(&key)?;
             return match sender.keyframe_scope.take()? {
-                RefreshScope::Legacy => Some(Event::KeyframeRequested { ssrc: sender.ssrc }),
+                RefreshScope::Ssrc => Some(Event::KeyframeRequested { ssrc: sender.ssrc }),
                 RefreshScope::Scoped(scope) => Some(Event::ScopedKeyframeRequested { scope }),
             };
         }

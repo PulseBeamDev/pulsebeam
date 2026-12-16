@@ -298,7 +298,7 @@ impl Adjacency {
             Ok(Self::Dial(Box::new(NeighborDialer::new(
                 endpoint,
                 config.peer_name,
-                DialTrust::Legacy(ca),
+                DialTrust::Provisioned(ca),
                 identity,
                 Handshake::Exact(binding),
             )?)))
@@ -496,7 +496,7 @@ impl NeighborListener {
 }
 
 enum DialTrust {
-    Legacy(transport::Certificate),
+    Provisioned(transport::Certificate),
     Pinned {
         ca_pem: Vec<u8>,
         server_leaf: Box<[u8]>,
@@ -525,7 +525,7 @@ impl NeighborDialer {
             .identity(identity)
             .timeout(HANDSHAKE_TIMEOUT);
         let endpoint = match trust {
-            DialTrust::Legacy(ca) => {
+            DialTrust::Provisioned(ca) => {
                 anyhow::ensure!(
                     matches!(handshake, Handshake::Exact(_)),
                     "boot negotiation requires an exact TLS leaf pin"
@@ -987,7 +987,7 @@ mod tests {
                 NeighborDialer::new(
                     "[::ffff:127.0.0.1]:1".parse().unwrap(),
                     "neighbor.test".to_owned(),
-                    DialTrust::Legacy(ca.clone()),
+                    DialTrust::Provisioned(ca.clone()),
                     client_identity.clone(),
                     Handshake::Exact(client_binding.clone()),
                 )

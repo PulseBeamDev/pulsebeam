@@ -1,6 +1,6 @@
 #[allow(
     clippy::disallowed_types,
-    reason = "test-only UDP observations are shared with owned HTTP handlers, never with production shards"
+    reason = "the UDP relay task shares peak observations and failures with test HTTP handlers"
 )]
 mod rtp_relay;
 
@@ -217,10 +217,6 @@ fn remote_value(value: &serde_json::Value) -> serde_json::Value {
         _ => inner.clone(),
     }
 }
-#[allow(
-    clippy::disallowed_types,
-    reason = "borrows the fixture's independent WASM request counter"
-)]
 async fn serve(mut stream: TcpStream, root: &Path, relays: &Mutex<Relays>) -> io::Result<()> {
     let mut request = [0_u8; 16 * 1024];
     let length = stream.read(&mut request).await?;

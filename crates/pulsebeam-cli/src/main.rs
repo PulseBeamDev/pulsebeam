@@ -1,12 +1,4 @@
-//! Shared-state exception, crate-wide: A command-line tool. Not a shard.
-//! The thread-per-core restriction in `crates/pulsebeam/docs/thread-per-core.md` applies to the
-//! `pulsebeam` SFU crate.
-#![allow(
-    clippy::disallowed_types,
-    clippy::disallowed_methods,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
+#![allow(clippy::print_stdout, clippy::print_stderr)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::panic, clippy::unwrap_used))]
 
 mod incident;
@@ -30,7 +22,6 @@ use pulsebeam_core::identity::{ApiKeyId, ParticipantId, ProjectId, RoomId};
 use std::{
     collections::BTreeSet,
     io::Read,
-    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tachyonix as mpsc;
@@ -48,7 +39,11 @@ const REMOTE_VIDEO_SLOTS: u8 = 7;
 
 #[derive(Clone)]
 struct VideoAsset {
-    frames: Arc<[Arc<[u8]>]>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "benchmark peers share one immutable index of embedded video frames"
+    )]
+    corpus: std::sync::Arc<pulsebeam_testdata::QualityCorpusVideo>,
     first_keyframe: usize,
     width: u16,
     height: u16,
@@ -60,21 +55,19 @@ impl VideoAsset {
             pulsebeam_testdata::QualityVideoSource::Zero,
             layer,
         );
-        let frames: Arc<[Arc<[u8]>]> = (0..corpus.len())
-            .filter_map(|index| corpus.frame(index).map(|frame| Arc::from(frame.encoded)))
-            .collect::<Vec<_>>()
-            .into();
-        anyhow::ensure!(
-            frames.len() == corpus.len() && !frames.is_empty(),
-            "incomplete encoded video fixture"
-        );
-        let first_keyframe = frames
-            .iter()
-            .position(|frame| annex_b_has_nal(frame, 5))
-            .context("video fixture has no keyframe")?;
+        let mut first_keyframe = None;
+        for index in 0..corpus.len() {
+            let frame = corpus
+                .frame(index)
+                .context("incomplete encoded video fixture")?;
+            if first_keyframe.is_none() && annex_b_has_nal(frame.encoded, 5) {
+                first_keyframe = Some(index);
+            }
+        }
+        let first_keyframe = first_keyframe.context("video fixture has no keyframe")?;
         let (width, height) = layer.dimensions();
         Ok(Self {
-            frames,
+            corpus: corpus.into(),
             first_keyframe,
             width: width.try_into()?,
             height: height.try_into()?,
@@ -82,7 +75,7 @@ impl VideoAsset {
     }
 
     fn frame(&self, index: usize, timestamp_us: i64) -> Option<H264Frame> {
-        let payload = self.frames.get(index)?.to_vec();
+        let payload = self.corpus.frame(index)?.encoded.to_vec();
         Some(H264Frame {
             timestamp_us,
             width: self.width,
@@ -155,7 +148,7 @@ impl VideoSource {
                         tracing::warn!(%error, "bench native input admission refused");
                     }
                     self.index = self.index.saturating_add(1);
-                    if self.index >= self.asset.frames.len() { self.index = 0; }
+                    if self.index >= self.asset.corpus.len() { self.index = 0; }
                 }
             }
         }
@@ -929,10 +922,12 @@ mod tests {
     fn native_fixture_starts_on_a_genuine_360p_keyframe() {
         let asset = VideoAsset::new(pulsebeam_testdata::QualityVideoLayer::P360).unwrap();
         assert_eq!(
-            asset.frames.len(),
+            asset.corpus.len(),
             pulsebeam_testdata::QUALITY_CORPUS_VIDEO_FRAME_COUNT
         );
-        let frame = asset.frame(asset.first_keyframe, 42).unwrap();
+        let peer = asset.clone();
+        assert!(std::ptr::eq(&*asset.corpus, &*peer.corpus));
+        let frame = peer.frame(asset.first_keyframe, 42).unwrap();
         assert_eq!((frame.width, frame.height), (640, 360));
         assert!(frame.keyframe && frame.timestamp_us == 42);
         let profile = benchmark_video_profile();

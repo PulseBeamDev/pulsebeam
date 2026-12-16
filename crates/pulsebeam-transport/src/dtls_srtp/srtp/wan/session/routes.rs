@@ -62,7 +62,7 @@ impl WindowSpec {
 
 #[allow(
     clippy::disallowed_types,
-    reason = "live authority deadline published across controller, WAN socket and shard owners; the packet path only reads it"
+    reason = "control renews one shared expiry; installed route windows read it without a control round trip"
 )]
 mod live_deadline;
 pub use live_deadline::LiveDeadline;

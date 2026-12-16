@@ -6,14 +6,17 @@ use async_trait::async_trait;
 use chitchat::ChitchatEnvelope;
 use chitchat::transport::{RecvOutcome, SendOutcome, Socket, Transport};
 
-// Shared-state exception: Chitchat opens through &self once. This control-side
-// adapter transfers sole socket ownership; it is never accessed by shards.
-#[allow(clippy::disallowed_types)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "Chitchat opens via &self; the first open takes sole ownership of the provisioned socket"
+)]
 pub struct BoundTransport(std::sync::Mutex<Option<Box<dyn Socket>>>);
 
 impl BoundTransport {
-    // The mutex only transfers the host-provisioned control-service socket.
-    #[allow(clippy::disallowed_types)]
+    #[allow(
+        clippy::disallowed_types,
+        reason = "initialize the one-shot control socket handoff"
+    )]
     pub fn new(socket: Box<dyn Socket>) -> Self {
         Self(std::sync::Mutex::new(Some(socket)))
     }

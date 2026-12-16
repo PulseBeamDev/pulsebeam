@@ -1,7 +1,7 @@
 //! Low-level Rust integration with PulseBeam's local, pinned libwebrtc build.
 #![allow(
     clippy::disallowed_types,
-    reason = "Native callback ownership and threaded WebRTC runtimes require synchronization; this is not shard-owned SFU state."
+    reason = "WebRTC invokes callbacks on native threads; Rust owners synchronize delivery and retirement across that boundary"
 )]
 
 mod audio;
