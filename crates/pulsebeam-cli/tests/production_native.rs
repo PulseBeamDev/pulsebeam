@@ -229,13 +229,6 @@ async fn foreign_witness(
 
 async fn exchange_packets(agent: &Agent, endpoint: &placement::LiteEndpoint) -> Result<()> {
     use pulsebeam_agent_native::agent_core::{PacketEvent, ffi::PacketPublishOptions};
-    let tx = agent
-        .data("radar".into(), DataDelivery::Reliable)?
-        .publish_packets(PacketPublishOptions {
-            require_capture_time: true,
-            refreshable: true,
-            ..Default::default()
-        })?;
     let rx = agent
         .room(ROOM.into())?
         .participant("linux-lite".into())?
@@ -254,9 +247,19 @@ async fn exchange_packets(agent: &Agent, endpoint: &placement::LiteEndpoint) -> 
                 })
             )
         };
-        ensure!(ready(tx.next().await?));
         ensure!(ready(rx.next().await?));
         rx.request_refresh()?;
+        // Fabric may refresh Lite as soon as the route installs, before
+        // the Native receive port is ready. Lite waits for its return
+        // subscription, so publish that leg only after opening the port.
+        let tx = agent
+            .data("radar".into(), DataDelivery::Reliable)?
+            .publish_packets(PacketPublishOptions {
+                require_capture_time: true,
+                refreshable: true,
+                ..Default::default()
+            })?;
+        ensure!(ready(tx.next().await?));
         while !matches!(
             tx.next().await?.context("publisher closed")?,
             PacketEvent::Refresh

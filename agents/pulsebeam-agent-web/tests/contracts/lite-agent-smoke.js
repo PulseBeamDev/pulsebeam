@@ -103,10 +103,6 @@
       throw new Error(
         `expected one connected WebRTC session before allocation: peers=${peers.size} HTTP=${requests}`,
       );
-    const tx = agent.data("radar").publishPackets({
-      refreshable: true,
-      requireCaptureTime: true,
-    });
     const rx = native.data("Radar").subscribePackets();
     const next = async (handle, type) => {
       for (;;) {
@@ -115,7 +111,7 @@
         if (type.instanceOf(event)) return event.inner;
       }
     };
-    for (const handle of [tx, rx]) {
+    const checkReady = async (handle) => {
       const ready = await next(handle, PacketEvent.Ready);
       if (
         ready.clockRate !== 90000 ||
@@ -123,8 +119,15 @@
         !ready.requireCaptureTime
       )
         throw new Error("wrong opaque profile");
-    }
+    };
+    // Lite may send its first packet as soon as it sees the return track.
+    await checkReady(rx);
     rx.requestRefresh();
+    const tx = agent.data("radar").publishPackets({
+      refreshable: true,
+      requireCaptureTime: true,
+    });
+    await checkReady(tx);
     await next(tx, PacketEvent.Refresh);
     let origin;
     for (let index = 0; index < 3; index++) {
