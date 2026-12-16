@@ -231,6 +231,10 @@ impl ControllerHandoff {
             .or_else(|| self.datagrams.try_recv().ok())
     }
 
+    pub(super) fn datagram_pending(&self) -> bool {
+        self.next_datagram.is_some()
+    }
+
     pub(crate) fn fact(&mut self) -> Option<Fact> {
         self.next_fact.take().or_else(|| self.facts.try_recv().ok())
     }

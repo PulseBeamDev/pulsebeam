@@ -571,15 +571,15 @@ impl StateProtocolHandler {
                 self.output_resource(work.reference, unix_now, previous);
             }
         }
-        self.flush_commands(unix_now)?;
-        if !self
-            .handoff
-            .rearm_for(self.commands.len() < PREPARATION_BUDGET)
-        {
+        // A pop before rearm frees a slot for this flush. A pop after
+        // rearm signals capacity even if the last send just saw Full.
+        if !self.handoff.rearm_for(false) {
             return Err(OutputError::Capacity.into());
         }
+        self.flush_commands(unix_now)?;
         if self.commands.len() < PREPARATION_BUDGET
-            && (self.model.revocation_pending()
+            && (self.handoff.datagram_pending()
+                || self.model.revocation_pending()
                 || self.model.preparation_pending(unix_now)
                 || self.model.selector_scan_pending(unix_now))
             && !self.handoff.schedule()

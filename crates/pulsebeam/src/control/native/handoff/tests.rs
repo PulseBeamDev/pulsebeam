@@ -11,9 +11,10 @@ fn activity(binding: u64) -> Fact {
 fn pressure_and_terminal_failure_are_counted_once_with_bounded_labels() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     metrics::with_local_recorder(&recorder, || {
-        let (sender, _ready) = mailbox::bounded(NonZeroUsize::MIN);
-        let (controller, endpoint) = pair(
-            ConnectionId::new(),
+        let (sender, mut ready) = mailbox::bounded(NonZeroUsize::MIN);
+        let connection = ConnectionId::new();
+        let (mut controller, mut endpoint) = pair(
+            connection,
             sender,
             crate::entity::fixture_authorization_expiry(),
         );
@@ -29,11 +30,21 @@ fn pressure_and_terminal_failure_are_counted_once_with_bounded_labels() {
                     .is_ok()
             );
         }
-        assert!(
-            controller
-                .command(model.retirement_command(1).unwrap())
-                .is_err()
-        );
+        assert!(controller.schedule());
+        assert_eq!(ready.try_recv().unwrap(), connection);
+        let retained = controller
+            .command(model.retirement_command(1).unwrap())
+            .unwrap_err();
+        // Capacity became available while the current wake was coalesced.
+        assert!(endpoint.command().is_some());
+        assert!(controller.rearm_for(false));
+        assert!(controller.command(retained).is_ok());
+        assert!(matches!(
+            ready.try_recv(),
+            Err(mailbox::TryRecvError::Empty)
+        ));
+        assert!(endpoint.command().is_some());
+        assert_eq!(ready.try_recv().unwrap(), connection);
         for _ in 0..FACTS {
             assert!(endpoint.fact(activity(1)));
         }
