@@ -68,6 +68,13 @@ class RustArchivePinsTests(unittest.TestCase):
 class UpstreamInputsTests(unittest.TestCase):
     root = Path(__file__).parents[2]
 
+    def test_module_lock_does_not_watch_worktree_output(self):
+        extensions = json.loads((self.root / "MODULE.bazel.lock").read_text())["moduleExtensions"]
+        for name, variants in extensions.items():
+            for variant in variants.values():
+                for entry in variant.get("recordedInputs", []):
+                    self.assertNotIn("@@//.bazel/", entry, f"{name} tracks disposable output: {entry}")
+
     def test_cargo_source_resolutions_are_unmodified_upstreams(self):
         workspace = tomllib.loads((self.root / "Cargo.toml").read_text())
         self.assertNotIn("replace", workspace)

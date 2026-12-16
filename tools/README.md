@@ -55,6 +55,22 @@ CARGO_BAZEL_REPIN=1 CARGO_BAZEL_REPIN_ONLY=build_tools \
 Review both build-tool locks and the module lock. Ordinary RTC-only patch changes
 do not require upgrading unrelated generator dependencies.
 
+After changing module inputs, run `./bazel test //tools:rust_pins_contract`.
+If Bazel records protobuf's Rust lockfiles under `@@//.bazel/output`, a clean
+checkout cannot use that module lock. Resolve it with a temporary output base
+outside the checkout so Bazel hashes the files in the protobuf repository:
+
+```sh
+(
+  set -e
+  base=$(mktemp -d)
+  trap 'rm -rf "$base"' EXIT
+  ./bazel --batch --output_base="$base" mod deps --lockfile_mode=update
+)
+./bazel mod deps --lockfile_mode=error
+./bazel test //tools:rust_pins_contract
+```
+
 ### Build the local WebRTC bindings
 
 Native SDK and controlled RTC builds consume
