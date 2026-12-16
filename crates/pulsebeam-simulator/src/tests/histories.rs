@@ -5,7 +5,6 @@ use super::workload::{
 };
 use bolero_generator::driver::Driver;
 use rand_chacha::ChaCha20Rng;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -829,9 +828,9 @@ fn required_intent_histories() {
                 panic!("direct history replay failed: {error}; witnesses={witness:?}")
             }
             Ok(witness) => println!(
-                "[history-replay] seed={seed} claim={} input_sha256={:x} applied={} reached={}",
+                "[history-replay] seed={seed} claim={} input_sha256={} applied={} reached={}",
                 history.claim.name(),
-                Sha256::digest(history.encode_input(seed)),
+                pulsebeam_testdata::corpus_sha256(history.encode_input(seed)),
                 witness.applied,
                 serde_json::to_string(&witness.reached).expect("history claim names")
             ),

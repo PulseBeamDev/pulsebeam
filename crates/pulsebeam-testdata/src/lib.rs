@@ -523,11 +523,16 @@ fn ogg_opus_packets(data: &'static [u8]) -> Option<Vec<&'static [u8]>> {
     (!packets.is_empty()).then_some(packets)
 }
 
+pub fn corpus_sha256(input: impl AsRef<[u8]>) -> String {
+    use sha2::{Digest, Sha256};
+
+    data_encoding::HEXLOWER.encode(&Sha256::digest(input))
+}
+
 pub fn validate_quality_corpus_manifest(
     manifest: &str,
     files: &[(&str, &[u8])],
 ) -> Result<(), String> {
-    use sha2::{Digest, Sha256};
     use std::collections::HashSet;
 
     let available: HashSet<&str> = files.iter().map(|(name, _)| *name).collect();
@@ -567,8 +572,7 @@ pub fn validate_quality_corpus_manifest(
         if bytes.len() != expected_len {
             return Err(format!("length mismatch for {name}"));
         }
-        let actual_hash = format!("{:x}", Sha256::digest(bytes));
-        if actual_hash != expected_hash {
+        if corpus_sha256(bytes) != expected_hash {
             return Err(format!("digest mismatch for {name}"));
         }
     }

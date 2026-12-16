@@ -17,5 +17,5 @@ thiserror = "2.0"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 data-encoding = "2.11.1"
 data-encoding-macro = "0.1.21"
-ed25519-dalek = { version = "2.2.0", features = ["pkcs8"] }
+ed25519-dalek = { version = "3.0.0", features = ["alloc", "pkcs8"] }
 uuid = "1.23.2"

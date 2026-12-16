@@ -13,5 +13,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+data-encoding = "2.11.1"
 sha2.workspace = true
 zstd.workspace = true

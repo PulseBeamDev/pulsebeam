@@ -1,8 +1,8 @@
 use super::common::sim_seed;
 use super::histories::History;
 use super::properties::Scenario;
+use pulsebeam_testdata::corpus_sha256;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -52,10 +52,6 @@ pub(super) struct Program {
     sha256: String,
 }
 
-fn sha256(input: impl AsRef<[u8]>) -> String {
-    format!("{:x}", Sha256::digest(input.as_ref()))
-}
-
 fn validate(corpus: &Corpus) -> Result<(), String> {
     if corpus.version != 2 || corpus.sim_seed != SIM_SEED || corpus.legacy_proptest != "1.11.0" {
         return Err("unsupported locked input envelope".into());
@@ -71,7 +67,7 @@ fn validate(corpus: &Corpus) -> Result<(), String> {
         .collect();
     let mut origins = states.join("\n");
     origins.push('\n');
-    if states.len() != RETAINED_COUNT || sha256(origins) != RETAINED_ORIGINS {
+    if states.len() != RETAINED_COUNT || corpus_sha256(origins) != RETAINED_ORIGINS {
         return Err("missing or reordered retained origin IDs".into());
     }
     if corpus.property_families.len() != 6 {
@@ -90,7 +86,9 @@ fn validate(corpus: &Corpus) -> Result<(), String> {
             let mut value = serde_json::to_value(&row.scenario).map_err(|err| err.to_string())?;
             value.sort_all_objects();
             let bytes = serde_json::to_vec(&value).map_err(|err| err.to_string())?;
-            if sha256(bytes) != row.sha256 || row.premise.accepted == row.premise.reason.is_some() {
+            if corpus_sha256(bytes) != row.sha256
+                || row.premise.accepted == row.premise.reason.is_some()
+            {
                 return Err(format!(
                     "{family}: invalid typed payload or premise for {}",
                     row.cc
@@ -111,7 +109,7 @@ fn validate(corpus: &Corpus) -> Result<(), String> {
         if row.lane != lane
             || row.cc.as_deref() != state
             || seed != SIM_SEED
-            || sha256(row.history.as_bytes()) != row.sha256
+            || corpus_sha256(row.history.as_bytes()) != row.sha256
             || row.applied == 0
             || row.reached.is_empty()
         {

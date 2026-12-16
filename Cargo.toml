@@ -56,7 +56,7 @@ openh264 = "=0.9.8"
 opus = "=0.4.0"
 rand = "0.10.1"
 serde = { version = "1", features = ["derive"] }
-sha2 = "0.10"
+sha2 = "0.11.3"
 str0m = { git = "https://github.com/algesten/str0m.git", rev = "aacd6082b6311643337d7ce4d92fd052bc3ee64b", default-features = false, features = ["aws-lc-rs"] }
 is = { git = "https://github.com/algesten/str0m.git", rev = "aacd6082b6311643337d7ce4d92fd052bc3ee64b", default-features = false, features = ["sha1"] }
 str0m-proto = { git = "https://github.com/algesten/str0m.git", rev = "aacd6082b6311643337d7ce4d92fd052bc3ee64b", default-features = false }
