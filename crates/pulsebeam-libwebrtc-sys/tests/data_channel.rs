@@ -188,7 +188,7 @@ fn remote_and_negotiated_channels_exchange_owned_bytes_deterministically() {
         let bob = pair.wait_for_remote_channel(bob_events);
         assert_eq!(pair.b.channel_label(bob).unwrap(), b"announced");
         let remote_configuration = pair.b.channel_configuration(bob).unwrap();
-        assert!(remote_configuration.ordered);
+        assert!(remote_configuration.ordered && remote_configuration.reliable);
         assert!(!remote_configuration.negotiated);
         assert!(remote_configuration.id.is_some());
         pair.wait_for_open(alice, bob);
@@ -734,7 +734,6 @@ fn native_defaults_signed_reliability_and_byte_metadata_are_not_normalized_in_ru
                 peer,
                 b"signed\xff\0",
                 Some(DataChannelConfiguration {
-                    reliable: true,
                     negotiated: true,
                     id: Some(100 + index as i32),
                     max_retransmit_time_ms: time,
@@ -803,7 +802,6 @@ fn native_channel_metadata_and_stats_retain_bytes_across_actual_exchange() {
             pair.alice,
             label,
             Some(DataChannelConfiguration {
-                reliable: true,
                 max_retransmit_time_ms: Some(-1),
                 max_retransmits: Some(i32::MAX),
                 protocol: protocol.to_vec(),
@@ -896,11 +894,20 @@ fn invalid_data_channel_configuration_is_explicit() {
             priority: Some(pulsebeam_webrtc_sys::DataChannelPriority::Custom(priority)),
             ..Default::default()
         };
-        let channel = session
-            .create_channel(peer, "custom", config.clone())
-            .unwrap();
-        assert_eq!(session.channel_configuration(channel).unwrap(), config);
-        assert!(!session.channel_configuration(channel).unwrap().reliable);
+        let channel = session.create_channel(peer, "custom", config).unwrap();
+        assert_eq!(
+            session.channel_configuration(channel).unwrap(),
+            DataChannelSnapshot {
+                reliable: false,
+                ordered: false,
+                max_retransmit_time_ms: Some(0),
+                max_retransmits: None,
+                protocol: b"opaque/application-protocol".to_vec(),
+                negotiated: true,
+                id: Some(id),
+                priority: DataChannelPriority::Custom(priority),
+            }
+        );
     }
 }
 

@@ -96,7 +96,7 @@ pub use data_channel::{
     DataChannelConfiguration, DataChannelCounters, DataChannelError, DataChannelErrorDetail,
     DataChannelEvent, DataChannelMessage, DataChannelMessageKind, DataChannelPriority,
     DataChannelReceiveQueueLimits, DataChannelSendCompletion, DataChannelSendError,
-    DataChannelSendId, DataChannelSendResult, DataChannelState,
+    DataChannelSendId, DataChannelSendResult, DataChannelSnapshot, DataChannelState,
 };
 pub use encoded_video::{EncodedVideoAccessUnit, EncodedVideoProfile};
 use encoded_video::{EncodedVideoInput, EncodedVideoSource};

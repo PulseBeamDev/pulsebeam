@@ -312,7 +312,6 @@ std::unique_ptr<NativeDataChannel> create_data_channel(
     std::uint8_t& error_type,
     rust::Vec<std::uint8_t>& error) noexcept {
   webrtc::DataChannelInit configuration;
-  configuration.reliable = fields.reliable;
   configuration.ordered = fields.ordered;
   // The pinned SDK normalizes signed reliability inputs before its mutual-
   // exclusion validation. Do not pre-filter or clamp them in the adapter.

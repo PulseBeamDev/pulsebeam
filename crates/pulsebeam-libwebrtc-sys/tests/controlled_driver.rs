@@ -103,7 +103,7 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
         )
         .unwrap();
     let config = session.channel_configuration(channel).unwrap();
-    assert_eq!(config.priority, Some(DataChannelPriority::Custom(67)));
+    assert_eq!(config.priority, DataChannelPriority::Custom(67));
     assert!(!config.reliable);
     assert!(!world.pump(1024).blocked);
     let mut admitted = BTreeSet::new();

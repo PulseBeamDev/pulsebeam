@@ -129,7 +129,6 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
             peers[0],
             &label,
             Some(DataChannelConfiguration {
-                reliable: true,
                 max_retransmit_time_ms: Some(-99),
                 max_retransmits: Some(i32::MAX),
                 protocol: protocol.clone(),

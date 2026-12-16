@@ -825,7 +825,7 @@ impl<R: SessionRuntime> Session<R> {
     pub fn channel_configuration(
         &mut self,
         channel: SessionChannelId,
-    ) -> Result<DataChannelConfiguration, PeerError> {
+    ) -> Result<crate::DataChannelSnapshot, PeerError> {
         Ok(self.channel(channel)?.configuration())
     }
 

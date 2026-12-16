@@ -26,9 +26,6 @@ impl DataChannelPriority {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DataChannelConfiguration {
-    /// Deprecated native initialization flag, ignored by the pinned engine.
-    /// Configuration snapshots instead expose the actual `reliable()` property.
-    pub reliable: bool,
     pub ordered: bool,
     /// Native signed input: negative values disable the setting, and values
     /// above 65535 are clamped by the engine before mutual-exclusion validation.
@@ -43,10 +40,22 @@ pub struct DataChannelConfiguration {
     pub priority: Option<DataChannelPriority>,
 }
 
+/// Effective properties sampled from the native channel after creation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DataChannelSnapshot {
+    pub reliable: bool,
+    pub ordered: bool,
+    pub max_retransmit_time_ms: Option<i32>,
+    pub max_retransmits: Option<i32>,
+    pub protocol: Vec<u8>,
+    pub negotiated: bool,
+    pub id: Option<i32>,
+    pub priority: DataChannelPriority,
+}
+
 impl Default for DataChannelConfiguration {
     fn default() -> Self {
         Self {
-            reliable: false,
             ordered: true,
             max_retransmit_time_ms: None,
             max_retransmits: None,
@@ -245,7 +254,6 @@ impl PeerConnection {
         let configuration = configuration.unwrap_or_default();
         let fields = ffi::FfiDataChannelInit {
             has_configuration,
-            reliable: configuration.reliable,
             ordered: configuration.ordered,
             has_max_retransmit_time_ms: configuration.max_retransmit_time_ms.is_some(),
             max_retransmit_time_ms: configuration.max_retransmit_time_ms.unwrap_or(0),
@@ -305,8 +313,8 @@ impl DataChannel {
     /// Actual native getter values, not an echo of the initialization request.
     /// In particular, reliability is effective, and an in-band id is assigned
     /// by the engine rather than copied from the request.
-    pub fn configuration(&self) -> DataChannelConfiguration {
-        DataChannelConfiguration {
+    pub fn configuration(&self) -> DataChannelSnapshot {
+        DataChannelSnapshot {
             reliable: ffi::data_channel_reliable(self.native()),
             ordered: ffi::data_channel_ordered(self.native()),
             max_retransmit_time_ms: optional_i32(ffi::data_channel_max_retransmit_time_ms(
@@ -316,7 +324,7 @@ impl DataChannel {
             protocol: ffi::data_channel_protocol(self.native()),
             negotiated: ffi::data_channel_negotiated(self.native()),
             id: optional_i32(ffi::data_channel_id(self.native())),
-            priority: Some(priority(ffi::data_channel_priority(self.native()))),
+            priority: priority(ffi::data_channel_priority(self.native())),
         }
     }
 

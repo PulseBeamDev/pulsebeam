@@ -363,7 +363,6 @@ pub(super) mod ffi {
 
     struct FfiDataChannelInit {
         has_configuration: bool,
-        reliable: bool,
         ordered: bool,
         has_max_retransmit_time_ms: bool,
         max_retransmit_time_ms: i32,
