@@ -25,7 +25,7 @@ const FU_START_MASK: u8 = 0x80;
 const FU_END_MASK: u8 = 0x40;
 const FU_RESERVED_MASK: u8 = 0x20;
 const ANNEX_B_START_CODE: [u8; 4] = [0, 0, 0, 1];
-pub const MAX_ACCESS_UNIT_SIZE: usize = crate::framing::MAX_FRAME_SIZE;
+pub const MAX_ACCESS_UNIT_SIZE: usize = 16 * 1024 * 1024;
 
 const FLAG_SPS: u8 = 1 << 0;
 const FLAG_PPS: u8 = 1 << 1;
@@ -806,6 +806,7 @@ mod tests {
 
     #[test]
     fn access_unit_limit_resets_fragment_state() {
+        assert_eq!(Depacketizer::new().max_access_unit_size, 16_777_216);
         let mut depacketizer = Depacketizer::with_max_access_unit_size(7);
         assert_eq!(
             depacketizer.push(

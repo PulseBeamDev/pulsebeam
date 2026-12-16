@@ -3,7 +3,7 @@
 Portable protocol and media helpers shared by the PulseBeam server, clients,
 and simulator. It contains Dependency Descriptor and Video Layers Allocation
 decoding, H.264 and simulcast helpers, canonical server identity and authentication
-types, the public single-project key registry, and framing.
+types, and the public single-project key registry.
 [Runtime](../pulsebeam-runtime/README.md) owns TCP listeners and HTTP serving.
 Shared ID/key codecs come from
 [`pulsebeam-auth`](../pulsebeam-auth/README.md), with existing core type paths

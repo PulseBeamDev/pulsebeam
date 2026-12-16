@@ -17,7 +17,6 @@ pub mod auth;
 pub mod dd;
 pub use pulsebeam_auth::{disclosure, grants};
 pub mod fabric;
-pub mod framing;
 pub mod h264;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod identity;

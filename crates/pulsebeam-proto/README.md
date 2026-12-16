@@ -1,7 +1,9 @@
 # `pulsebeam-proto`
 
-Protobuf wire definitions and generated Rust types for PulseBeam signaling.
-The crate also owns reserved RTP extension identifiers and signaling topic names.
+Protobuf wire definitions and generated Rust types for PulseBeam resource
+control and discovery. Use the negotiated RTP extension map for each direction.
+For WebRTC resource control, use the channel ID and label defined in
+[`pulsebeam_core::rtp_wire::resource`](../pulsebeam-core/src/rtp_wire/resource.rs).
 
 Edit the files in `proto/`, not generated output in `OUT_DIR`. Wire changes
 must account for every producer and consumer before switching endpoints.

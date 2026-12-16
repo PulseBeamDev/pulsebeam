@@ -152,12 +152,6 @@ macro_rules! media_number {
 media_number!(Ssrc, u32);
 media_number!(Pt, u8);
 
-impl Pt {
-    pub const fn new_with_value(value: u8) -> Self {
-        Self(value)
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct KeyframeRequest {
     pub mid: Mid,

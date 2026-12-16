@@ -79,8 +79,7 @@ packet interoperation without a full decoder claim. `partial` covers specific
 regression cases, not every listed permutation. `gap` is an obligation without
 that proof, `blocked` names an obligation the current forwarding path cannot
 carry, and `candidate` identifies a structure to assess, not a public promise.
-`rejected` identifies negative admission, `legacy` a superseded raw-wire path,
-and a dash is not applicable. The codec fixture catalog is separate evidence:
+`rejected` identifies negative admission. A dash means not applicable. The codec fixture catalog is separate evidence:
 replay and recorded observations do not qualify a deployed endpoint or route.
 
 Lite replays encoded captures through the public packet client. Native RTC

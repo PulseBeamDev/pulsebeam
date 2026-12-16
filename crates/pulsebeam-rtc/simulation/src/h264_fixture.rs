@@ -1,6 +1,6 @@
 #![allow(
     clippy::disallowed_types,
-    reason = "bounded fixture-only capture shared with native encoder callbacks, never SFU shard state"
+    reason = "bounded fixture capture shared between the test and native encoder callbacks"
 )]
 
 use crate::SimulationWorld;
@@ -32,7 +32,7 @@ pub struct NativeH264FixtureEncoding {
     pub bitrate_kbps: u32,
 }
 
-const LEGACY_ENCODING: NativeH264FixtureEncoding = NativeH264FixtureEncoding {
+const H264_180P_500_KBPS: NativeH264FixtureEncoding = NativeH264FixtureEncoding {
     width: 320,
     height: 180,
     bitrate_kbps: 500,
@@ -63,7 +63,7 @@ pub fn stock_h264_fixture(
         temporal_layers,
         frames,
         false,
-        LEGACY_ENCODING,
+        H264_180P_500_KBPS,
         1_000,
     )
 }
@@ -90,7 +90,7 @@ pub fn stock_h264_fixture_for_encoding(
 pub fn stock_h264_solid_fixture(
     world: &SimulationWorld,
 ) -> FixtureResult<Vec<NativeH264AccessUnit>> {
-    encode_fixture(world, 1, 2, true, LEGACY_ENCODING, 1_000)
+    encode_fixture(world, 1, 2, true, H264_180P_500_KBPS, 1_000)
 }
 
 fn encode_fixture(

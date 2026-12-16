@@ -271,11 +271,7 @@ impl OwnedPacket {
 
 pub type BorrowedPacket<'a> = FabricPacket<&'a [u8], &'a [u8]>;
 
-impl<'a> BorrowedPacket<'a> {
-    pub const fn into_payload(self) -> &'a [u8] {
-        self.payload
-    }
-
+impl BorrowedPacket<'_> {
     /// Move a validated borrowed image into owner-local immutable storage.
     pub fn into_owned(self) -> OwnedPacket {
         FabricPacket {
@@ -334,20 +330,6 @@ impl<P: AsRef<[u8]>, E: AsRef<[u8]>> FabricPacket<P, E> {
     #[must_use]
     pub fn with_admitted_media_timestamp(mut self, timestamp: u32) -> Self {
         self.header.timestamp = timestamp;
-        self
-    }
-
-    /// Project a media packet into a receiver-local timeline and picture boundary.
-    #[must_use]
-    pub fn with_receiver_media_position(
-        mut self,
-        sequence: u32,
-        timestamp: u32,
-        marker: bool,
-    ) -> Self {
-        self.header.sequence = sequence;
-        self.header.timestamp = timestamp;
-        self.header.marker = marker;
         self
     }
 
