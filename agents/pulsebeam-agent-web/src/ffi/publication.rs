@@ -66,7 +66,7 @@ macro_rules! media_publication {
             #[cfg(target_arch = "wasm32")]
             pub(super) owner: u64,
             #[cfg(target_arch = "wasm32")]
-            observer: std::rc::Rc<agent_core::observer::PublicationStateObserver>,
+            observer: agent_core::observer::PublicationStateObserver,
         }
 
         #[uniffi::export]
@@ -124,13 +124,7 @@ fn claim(
     agent: &Agent,
     spec: TrackSpec,
     options: agent_core::MediaPublishOptions,
-) -> Result<
-    (
-        u64,
-        std::rc::Rc<agent_core::observer::PublicationStateObserver>,
-    ),
-    WebAgentError,
-> {
+) -> Result<(u64, agent_core::observer::PublicationStateObserver), WebAgentError> {
     let runtime = &agent.runtime;
     let agent_core::ResourceResult::Publication { owner, .. } =
         runtime.claim_media_publication(spec, options)?

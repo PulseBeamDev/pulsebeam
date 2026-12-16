@@ -23,11 +23,7 @@ pub(super) struct PublicationControl {
     core: std::sync::Weak<std::sync::Mutex<agent_core::Agent>>,
     changed: Arc<Notify>,
     pipe_observers: PipeObservers,
-    publication_observers: Arc<
-        std::sync::Mutex<
-            BTreeMap<u64, std::sync::Weak<agent_core::observer::PublicationStateObserver>>,
-        >,
-    >,
+    resource_observers: Arc<std::sync::Mutex<agent_core::observer::ResourceObservers>>,
     agent_observer: Arc<agent_core::observer::AgentStateObserver>,
 }
 
@@ -106,23 +102,17 @@ impl PublicationControl {
         let core = core
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let publication = self
-            .publication_observers
+        let publications = self
+            .resource_observers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&owner)
-            .and_then(std::sync::Weak::upgrade)
-            .and_then(|observer| {
-                core.publication_state(owner)
-                    .ok()
-                    .and_then(|state| observer.prepare(state, false).ok())
-            });
+            .prepare_owner(&core, owner);
         let snapshot = core.snapshot();
         let version = snapshot.version;
         let agent_state = snapshot.into();
         drop(core);
-        if let Some(notification) = publication {
-            let _ = notification.notify();
+        for notification in publications {
+            notification();
         }
         let _ = self.agent_observer.publish_from(version, agent_state);
         self.changed.notify_one();
@@ -154,18 +144,11 @@ impl PublicationControl {
         let notification = observer
             .prepare(final_state, true)
             .map_err(|_| Error::Backpressure)?;
-        let owner = operation.owner();
-        let publication = self
-            .publication_observers
+        let publications = self
+            .resource_observers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&owner)
-            .and_then(std::sync::Weak::upgrade)
-            .and_then(|observer| {
-                core.publication_state(owner)
-                    .ok()
-                    .and_then(|state| observer.prepare(state, false).ok())
-            });
+            .prepare_owner(&core, operation.owner());
         let snapshot = core.snapshot();
         let version = snapshot.version;
         let agent_state = snapshot.into();
@@ -175,8 +158,8 @@ impl PublicationControl {
             .retain(|(id, _)| *id != input);
         drop(core);
         let _ = notification.notify();
-        if let Some(notification) = publication {
-            let _ = notification.notify();
+        for notification in publications {
+            notification();
         }
         let _ = self.agent_observer.publish_from(version, agent_state);
         self.changed.notify_one();
@@ -232,11 +215,6 @@ pub(super) struct Control {
     core: Arc<std::sync::Mutex<agent_core::Agent>>,
     pub(super) changed: Arc<Notify>,
     observer: Arc<agent_core::observer::AgentStateObserver>,
-    publication_observers: Arc<
-        std::sync::Mutex<
-            BTreeMap<u64, std::sync::Weak<agent_core::observer::PublicationStateObserver>>,
-        >,
-    >,
     pipe_observers: PipeObservers,
     resource_observers: Arc<std::sync::Mutex<agent_core::observer::ResourceObservers>>,
     watch_observers: catalog::WatchObservers,
@@ -253,7 +231,6 @@ impl Control {
             observer,
             core: Arc::new(std::sync::Mutex::new(core)),
             changed: Arc::new(Notify::new()),
-            publication_observers: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             pipe_observers: Arc::new(std::sync::Mutex::new(Vec::new())),
             resource_observers: Arc::default(),
             watch_observers: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -265,7 +242,7 @@ impl Control {
         &self,
         spec: agent_core::TrackSpec,
         options: agent_core::MediaPublishOptions,
-    ) -> Result<(u64, Arc<agent_core::observer::PublicationStateObserver>), Error> {
+    ) -> Result<(u64, agent_core::observer::PublicationStateObserver), Error> {
         let owner = self.update(|core| {
             let agent_core::ResourceResult::Publication { owner, .. } =
                 core.resource(agent_core::ResourceCommand::ClaimPublication { spec, options })?
@@ -280,7 +257,7 @@ impl Control {
             Ok(observer) => Ok((owner, observer)),
             Err(error) => {
                 let _ = self.resource(agent_core::ResourceCommand::Release { owner });
-                Err(error.into())
+                Err(error)
             }
         }
     }
@@ -335,16 +312,9 @@ impl Control {
             core: Arc::downgrade(&self.core),
             changed: self.changed.clone(),
             pipe_observers: self.pipe_observers.clone(),
-            publication_observers: self.publication_observers.clone(),
+            resource_observers: self.resource_observers.clone(),
             agent_observer: self.observer.clone(),
         }
-    }
-
-    fn publication_projection(
-        &self,
-        owner: u64,
-    ) -> Result<agent_core::ffi::PublicationState, agent_core::AgentError> {
-        self.with(|core| core.publication_state(owner))
     }
 
     #[cfg(test)]
@@ -371,29 +341,8 @@ impl Control {
     pub(super) fn publication_observer(
         &self,
         owner: u64,
-    ) -> Result<Arc<agent_core::observer::PublicationStateObserver>, agent_core::AgentError> {
-        if let Some(observer) = self
-            .publication_observers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&owner)
-            .and_then(std::sync::Weak::upgrade)
-        {
-            return Ok(observer);
-        }
-        let initial = self.publication_projection(owner)?;
-        let mut observers = self
-            .publication_observers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(observer) = observers.get(&owner).and_then(std::sync::Weak::upgrade) {
-            return Ok(observer);
-        }
-        let observer = Arc::new(agent_core::observer::PublicationStateObserver::new(initial));
-        observers.insert(owner, Arc::downgrade(&observer));
-        drop(observers);
-        self.update(|_| ());
-        Ok(observer)
+    ) -> Result<agent_core::observer::PublicationStateObserver, Error> {
+        self.observe_resource(owner, agent_core::observer::ResourceObservers::publication)
     }
 
     fn with<T>(&self, operation: impl FnOnce(&mut agent_core::Agent) -> T) -> T {
@@ -413,20 +362,6 @@ impl Control {
         let snapshot = core.snapshot();
         let state = snapshot.into();
         let version = snapshot.version;
-        let mut registry = self
-            .publication_observers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        registry.retain(|_, observer| observer.strong_count() > 0);
-        let notifications = registry
-            .iter()
-            .filter_map(|(&owner, weak)| {
-                let observer = weak.upgrade()?;
-                let state = core.publication_state(owner).ok()?;
-                observer.prepare(state, false).ok()
-            })
-            .collect::<Vec<_>>();
-        drop(registry);
         let mut pipes = self
             .pipe_observers
             .lock()
@@ -449,9 +384,6 @@ impl Control {
         let _ = self.observer.publish_from(version, state);
         for notification in resource_notifications {
             notification();
-        }
-        for notification in notifications {
-            let _ = notification.notify();
         }
         for notification in pipe_notifications {
             let _ = notification.notify();
@@ -478,21 +410,6 @@ impl Control {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut state: agent_core::ffi::AgentState = core.snapshot().into();
         state.room = None;
-        let publications = {
-            let mut registry = self
-                .publication_observers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            registry.retain(|_, observer| observer.strong_count() > 0);
-            registry
-                .iter()
-                .filter_map(|(&owner, weak)| {
-                    let observer = weak.upgrade()?;
-                    let state = core.publication_state(owner).ok()?;
-                    observer.prepare(state, true).ok()
-                })
-                .collect::<Vec<_>>()
-        };
         let pipe_notifications = {
             let mut registry = self
                 .pipe_observers
@@ -513,9 +430,6 @@ impl Control {
         let _ = self.observer.close(state);
         for notification in resource_notifications {
             notification();
-        }
-        for notification in publications {
-            let _ = notification.notify();
         }
         for notification in pipe_notifications {
             let _ = notification.notify();
@@ -620,7 +534,6 @@ impl Control {
             .core
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let final_state = core.publication_state(owner).ok();
         let final_pipes = {
             let pipes = self
                 .pipe_observers
@@ -647,30 +560,6 @@ impl Control {
         let snapshot = core.snapshot();
         let snapshot_state = snapshot.into();
         let snapshot_version = snapshot.version;
-        let mut registry = self
-            .publication_observers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        registry.retain(|_, observer| observer.strong_count() > 0);
-        let mut publications = Vec::new();
-        let mut released_notification = None;
-        for (&observed_owner, weak) in registry.iter() {
-            let Some(observer) = weak.upgrade() else {
-                continue;
-            };
-            if observed_owner == owner {
-                if result.is_ok()
-                    && let Some(state) = final_state.clone()
-                {
-                    released_notification = observer.prepare(state, true).ok();
-                }
-            } else if let Ok(state) = core.publication_state(observed_owner)
-                && let Ok(notification) = observer.prepare(state, false)
-            {
-                publications.push(notification);
-            }
-        }
-        drop(registry);
         let pipe_notifications = if result.is_ok() {
             self.pipe_observers
                 .lock()
@@ -692,12 +581,6 @@ impl Control {
         let _ = self.observer.publish_from(snapshot_version, snapshot_state);
         for notification in resource_notifications {
             notification();
-        }
-        if let Some(notification) = released_notification {
-            let _ = notification.notify();
-        }
-        for notification in publications {
-            let _ = notification.notify();
         }
         for notification in pipe_notifications {
             let _ = notification.notify();
@@ -732,21 +615,7 @@ impl Control {
         let snapshot = core.snapshot();
         let version = snapshot.version;
         let snapshot_state = snapshot.into();
-        let publications = {
-            let mut registry = self
-                .publication_observers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            registry.retain(|_, weak| weak.strong_count() > 0);
-            registry
-                .iter()
-                .filter_map(|(&owner, weak)| {
-                    let observer = weak.upgrade()?;
-                    let state = core.publication_state(owner).ok()?;
-                    observer.prepare(state, false).ok()
-                })
-                .collect::<Vec<_>>()
-        };
+        let resources = self.resource_notifications(&core, false);
         let pipe_notification = match (&result, pipe_final) {
             (agent_core::ResourceResult::PublicationInput { .. }, Some((observer, state))) => {
                 observer.prepare(state, true).ok()
@@ -758,8 +627,8 @@ impl Control {
         if let Some(notification) = pipe_notification {
             let _ = notification.notify();
         }
-        for notification in publications {
-            let _ = notification.notify();
+        for notification in resources {
+            notification();
         }
         self.changed.notify_one();
         Ok(result)
@@ -993,12 +862,13 @@ mod tests {
         assert!(!final_state.configuration.enabled);
         assert_eq!(first.next().unwrap().await, None);
         assert_eq!(observer.state(), final_state);
+        assert!(control.publication_observer(owner).is_err());
     }
 
     struct ReenterPublication {
         control: Control,
         owner: u64,
-        observer: Arc<agent_core::observer::PublicationStateObserver>,
+        observer: agent_core::observer::PublicationStateObserver,
     }
 
     impl std::task::Wake for ReenterPublication {

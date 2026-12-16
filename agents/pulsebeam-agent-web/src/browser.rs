@@ -35,7 +35,6 @@ pub(crate) mod media_observation;
 mod preparation;
 pub(crate) mod publication;
 mod receiver;
-#[cfg(feature = "uniffi")]
 use agent_core::observer::ResourceObservers;
 use publication::BrowserPipe;
 
@@ -292,17 +291,10 @@ impl Host for BrowserHost {
         inner.shutdown();
     }
 
-    fn prepare_publication_state(
-        &self,
-        owner: u64,
-        state: &agent_core::ffi::PublicationState,
-        closing: bool,
-    ) -> Option<agent_core::observer::PublicationNotification> {
-        let inner = self.inner.upgrade()?;
-        if closing {
+    fn prepare_pipe_close(&self, owner: u64) {
+        if let Some(inner) = self.inner.upgrade() {
             inner.prepare_pipe_close(owner);
         }
-        inner.prepare_publication(owner, state, closing)
     }
 
     fn publication_claimed(
@@ -378,8 +370,6 @@ struct RuntimeInner {
     worker: RefCell<Option<ActorWorker<BrowserHost>>>,
     launched: Cell<bool>,
     agent_state: Rc<agent_core::observer::AgentStateObserver>,
-    publication_observers:
-        RefCell<BTreeMap<u64, Rc<agent_core::observer::PublicationStateObserver>>>,
     catalog_observers: RefCell<BTreeMap<u64, Rc<catalog::CatalogObserver>>>,
     pipe_observers: RefCell<
         Vec<(
@@ -431,7 +421,6 @@ impl BrowserRuntime {
             agent_state: Rc::new(agent_core::observer::AgentStateObserver::new(
                 (&agent_core::Snapshot::default()).into(),
             )),
-            publication_observers: RefCell::new(BTreeMap::new()),
             catalog_observers: RefCell::new(BTreeMap::new()),
             pipe_observers: RefCell::new(Vec::new()),
             pending_pipe_notifications: RefCell::new(Vec::new()),
@@ -760,33 +749,14 @@ impl BrowserRuntime {
             agent_core::ResourceCommand::Release { owner } => Some(*owner),
             _ => None,
         };
-        let final_state = release.and_then(|owner| actor.publication_state(owner));
         let mut resources = release
             .map(|owner| actor.prepare_release(owner))
             .unwrap_or_default();
         let result = actor.resource_now(command);
-        let mut publications = Vec::new();
-        if let Some(owner) = release {
-            self.inner.release_resource(owner);
-            if let Some(mut state) = final_state {
-                state.closed = true;
-                publications.extend(self.inner.prepare_publication(owner, &state, true));
-            }
-        }
-        // Preparing a publication mutably borrows these observers again.
-        let owners = self
-            .inner
-            .publication_observers
-            .borrow()
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
-        for owner in owners {
-            publications.extend(self.inner.prepare_current_publication(owner));
-        }
         resources.extend(actor.prepare_resources(false));
-        for notification in publications {
-            notification.notify();
+        if let Some(owner) = release {
+            self.inner.prepare_pipe_close(owner);
+            self.inner.release_resource(owner);
         }
         for notification in resources {
             notification();
@@ -833,8 +803,8 @@ impl BrowserRuntime {
             inner: Rc::downgrade(&self.inner),
             closing: RefCell::new(None),
         };
-        if let Some(notification) = self.inner.prepare_current_publication(owner) {
-            notification.notify();
+        for notification in pipe.actor.prepare_owner(owner) {
+            notification();
         }
         Ok(pipe)
     }
@@ -854,8 +824,8 @@ impl BrowserRuntime {
         if let agent_core::ResourceResult::PublicationInputState(state) = result {
             host.publication_input_state(&state);
         }
-        if let Some(notification) = self.inner.prepare_current_publication(owner) {
-            notification.notify();
+        for notification in actor.prepare_owner(owner) {
+            notification();
         }
         host.notify_prepared_pipe_states();
         Ok(())
@@ -888,26 +858,16 @@ impl BrowserRuntime {
         };
         self.inner
             .register_publication(*owner, slot, kind, *after_generation);
-        if let Some(notification) = self.inner.prepare_current_publication(*owner) {
-            notification.notify();
-        }
         Ok(result)
     }
 
     pub(crate) fn publication_state_observer(
         &self,
         owner: u64,
-    ) -> Result<Rc<agent_core::observer::PublicationStateObserver>, agent_core::ffi::ErrorInfo>
-    {
-        use agent_core::ffi;
+    ) -> Result<agent_core::observer::PublicationStateObserver, agent_core::ffi::ErrorInfo> {
         self.inner
-            .publication_observers
-            .borrow()
-            .get(&owner)
-            .cloned()
-            .ok_or_else(|| {
-                ffi::ErrorInfo::new(ffi::ErrorCode::Closed, "Publication owner is not active")
-            })
+            .intent_actor()?
+            .observe_resource(owner, ResourceObservers::publication)
     }
 }
 
@@ -1015,35 +975,7 @@ impl RuntimeInner {
             .as_ref()
             .map_or_else(|| self.agent_state.state(), |actor| actor.agent_state().1);
         agent_state.room = None;
-        let publications = std::mem::take(&mut *self.publication_observers.borrow_mut());
-        let current = {
-            let actor = self.actor.borrow();
-            publications
-                .keys()
-                .map(|owner| {
-                    (
-                        *owner,
-                        actor
-                            .as_ref()
-                            .and_then(|actor| actor.publication_state(*owner)),
-                    )
-                })
-                .collect::<BTreeMap<_, _>>()
-        };
-        let notifications = publications
-            .into_iter()
-            .filter_map(|(owner, observer)| {
-                let state = current
-                    .get(&owner)
-                    .and_then(Clone::clone)
-                    .unwrap_or_else(|| observer.state());
-                observer.prepare(state, true).ok()
-            })
-            .collect::<Vec<_>>();
         let _ = self.agent_state.close(agent_state);
-        for notification in notifications {
-            notification.notify();
-        }
         for notification in resources {
             notification();
         }
@@ -1092,41 +1024,21 @@ impl RuntimeInner {
     }
 
     fn prepare_pipe_close(&self, owner: u64) {
-        let observers = self
-            .pipe_observers
-            .borrow()
-            .iter()
-            .filter(|(registered_owner, _, _)| *registered_owner == owner)
-            .filter_map(|(_, _, observer)| observer.upgrade())
-            .collect::<Vec<_>>();
         let mut notifications = self.pending_pipe_notifications.borrow_mut();
-        for observer in observers {
-            if let Ok(notification) = observer.prepare(observer.state(), true) {
-                notifications.push(notification);
-            }
-        }
-    }
-
-    fn close_pipe_observers_for(&self, owner: u64) {
-        let mut registry = self.pipe_observers.borrow_mut();
-        let mut retained = Vec::with_capacity(registry.len());
-        let mut closing = Vec::new();
-        for (registered_owner, input, observer) in registry.drain(..) {
-            if registered_owner == owner {
-                if let Some(observer) = observer.upgrade() {
-                    closing.push((input, observer));
+        self.pipe_observers
+            .borrow_mut()
+            .retain(|(registered_owner, _, weak)| {
+                let Some(observer) = weak.upgrade() else {
+                    return false;
+                };
+                if *registered_owner != owner {
+                    return true;
                 }
-            } else if observer.strong_count() > 0 {
-                retained.push((registered_owner, input, observer));
-            }
-        }
-        *registry = retained;
-        drop(registry);
-        for (_, observer) in closing {
-            if let Ok(notification) = observer.prepare(observer.state(), true) {
-                notification.notify();
-            }
-        }
+                if let Ok(notification) = observer.prepare(observer.state(), true) {
+                    notifications.push(notification);
+                }
+                false
+            });
     }
 
     fn prepare_pipe_shutdown(&self) {
@@ -1422,50 +1334,10 @@ impl RuntimeInner {
                 wake.wake();
             }
         }
-        self.close_pipe_observers_for(owner);
         let binding = self.publication_slots.borrow_mut().remove(&owner);
         if let Some(binding) = binding {
             self.invalidate_local_slot(binding);
         }
-    }
-
-    fn prepare_current_publication(
-        &self,
-        owner: u64,
-    ) -> Option<agent_core::observer::PublicationNotification> {
-        let state = self
-            .actor
-            .borrow()
-            .as_ref()
-            .and_then(|actor| actor.publication_state(owner))?;
-        self.prepare_publication(owner, &state, false)
-    }
-
-    fn prepare_publication(
-        &self,
-        owner: u64,
-        state: &agent_core::ffi::PublicationState,
-        closing: bool,
-    ) -> Option<agent_core::observer::PublicationNotification> {
-        if self.is_closed() && !closing {
-            return None;
-        }
-        let observer = {
-            let mut observers = self.publication_observers.borrow_mut();
-            observers
-                .entry(owner)
-                .or_insert_with(|| {
-                    Rc::new(agent_core::observer::PublicationStateObserver::new(
-                        state.clone(),
-                    ))
-                })
-                .clone()
-        };
-        let notification = observer.prepare(state.clone(), closing).ok();
-        if closing {
-            self.publication_observers.borrow_mut().remove(&owner);
-        }
-        notification
     }
 
     #[cfg(feature = "uniffi")]

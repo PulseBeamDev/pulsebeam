@@ -584,6 +584,7 @@ macro_rules! resource_observations {
 }
 
 resource_observations! {
+    Publication => (PublicationStateObserver, publication_state, publication),
     Video => (VideoSubscriptionStateObserver, video_subscription_state, video),
     Audio => (AudioSubscriptionStateObserver, audio_subscription_state, audio),
     DataPublication => (DataPublicationStateObserver, data_publication_state, data_publication),
@@ -592,6 +593,17 @@ resource_observations! {
 }
 
 impl ResourceObservers {
+    /// Project a single owner after synchronous host input changes.
+    pub fn prepare_owner(&mut self, agent: &crate::Agent, owner: u64) -> Vec<ResourceNotification> {
+        let mut notifications = Vec::new();
+        if let Some(observer) = self.owners.get(&owner)
+            && !observer.prepare(agent, owner, false, &mut notifications)
+        {
+            self.owners.remove(&owner);
+        }
+        notifications
+    }
+
     /// Capture the final projection before Core drops the exact owner's state.
     pub fn prepare_release(
         &mut self,

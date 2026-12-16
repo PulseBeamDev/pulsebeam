@@ -14,7 +14,7 @@ pub(super) struct PublicationLease {
     pub(super) commands: mpsc::Sender<Command>,
     changed: Arc<Notify>,
     pub(super) control: PublicationControl,
-    observer: Arc<agent_core::observer::PublicationStateObserver>,
+    observer: agent_core::observer::PublicationStateObserver,
     pub(super) pipe: Arc<std::sync::Mutex<Option<Weak<PipeLease>>>>,
     pub(super) pipe_serial: std::sync::Mutex<()>,
 }
@@ -28,7 +28,6 @@ impl Drop for PublicationLease {
 
 pub struct PublicationUpdates {
     updates: agent_core::observer::PublicationUpdates,
-    _observer: Arc<agent_core::observer::PublicationStateObserver>,
 }
 
 impl PublicationUpdates {
@@ -56,7 +55,7 @@ impl PublicationLease {
         commands: mpsc::Sender<Command>,
         changed: Arc<Notify>,
         control: PublicationControl,
-        observer: Arc<agent_core::observer::PublicationStateObserver>,
+        observer: agent_core::observer::PublicationStateObserver,
     ) -> Arc<Self> {
         Arc::new(Self {
             owner,
@@ -140,10 +139,7 @@ impl Publication {
     pub fn updates(&self) -> Result<PublicationUpdates, agent_core::observer::ObserverLimit> {
         let _ = self.state();
         let updates = self.inner.observer.updates()?;
-        Ok(PublicationUpdates {
-            updates,
-            _observer: self.inner.observer.clone(),
-        })
+        Ok(PublicationUpdates { updates })
     }
 
     pub async fn close(&self) -> Result<(), Error> {
@@ -589,7 +585,7 @@ where
         else {
             return Err(Error::Rtc("Core did not claim a publication".into()));
         };
-        let observer = self.core.publication_observer(owner).map_err(Error::from)?;
+        let observer = self.core.publication_observer(owner)?;
         let inner = PublicationLease::new(
             owner,
             spec,

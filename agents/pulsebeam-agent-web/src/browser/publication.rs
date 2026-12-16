@@ -92,11 +92,7 @@ impl BrowserPipe {
         if let Some(inner) = self.inner.upgrade() {
             inner.fence_pipe_input(self.input, &self.slot);
         }
-        let publication = self.inner.upgrade().and_then(|inner| {
-            self.actor
-                .publication_state(self.owner)
-                .and_then(|state| inner.prepare_publication(self.owner, &state, false))
-        });
+        let resources = self.actor.prepare_owner(self.owner);
         let pipe = self.observer.prepare(state, true).ok();
         let inner = self.inner.clone();
         let input = self.input;
@@ -119,8 +115,8 @@ impl BrowserPipe {
             Ok(JsValue::UNDEFINED)
         });
         *self.closing.borrow_mut() = Some(cleanup.clone());
-        if let Some(notification) = publication {
-            notification.notify();
+        for notification in resources {
+            notification();
         }
         if let Some(notification) = pipe {
             notification.notify();

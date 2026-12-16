@@ -38,7 +38,6 @@ pub(crate) struct Turn {
     pub(crate) effects: Vec<Effect>,
     pub(crate) notifications: Vec<Notification>,
     agent_state: Option<(u64, agent_core::ffi::AgentState)>,
-    pub(crate) publications: Vec<(u64, agent_core::ffi::PublicationState, bool)>,
     resources: Vec<agent_core::observer::ResourceNotification>,
     pub(crate) watches: Vec<catalog::WatchProjection>,
     pub(crate) error: Option<AgentError>,
@@ -50,30 +49,8 @@ struct Control {
     accepting: Cell<bool>,
     aborted: Cell<bool>,
     wake_pending: Cell<bool>,
-    publication_owners: RefCell<BTreeMap<u64, ()>>,
     resource_observers: RefCell<ResourceObservers>,
     watch_owners: catalog::WatchOwners,
-}
-
-impl Control {
-    fn resource(
-        &self,
-        command: agent_core::ResourceCommand,
-    ) -> Result<agent_core::ResourceResult, AgentError> {
-        let release = match &command {
-            agent_core::ResourceCommand::Release { owner } => Some(*owner),
-            _ => None,
-        };
-        let result = self.agent.borrow_mut().resource(command);
-        let mut owners = self.publication_owners.borrow_mut();
-        if let Ok(agent_core::ResourceResult::Publication { owner, .. }) = &result {
-            owners.insert(*owner, ());
-        }
-        if let Some(owner) = release {
-            owners.remove(&owner);
-        }
-        result
-    }
 }
 
 pub(crate) struct Driver {
@@ -91,7 +68,6 @@ impl Driver {
                 accepting: Cell::new(true),
                 aborted: Cell::new(false),
                 wake_pending: Cell::new(false),
-                publication_owners: RefCell::new(BTreeMap::new()),
                 resource_observers: RefCell::default(),
                 watch_owners: RefCell::new(BTreeMap::new()),
             }),
@@ -133,22 +109,16 @@ impl Driver {
             agent_core::ResourceCommand::Release { owner } => Some(*owner),
             _ => None,
         };
-        let final_state =
-            releasing.and_then(|owner| self.control.agent.borrow().publication_state(owner).ok());
         let released = releasing.map(|owner| {
             self.control
                 .resource_observers
                 .borrow_mut()
                 .prepare_release(&self.control.agent.borrow(), owner)
         });
-        let result = self.control.resource(command);
+        let result = self.control.agent.borrow_mut().resource(command);
         let mut turn = self.finish_turn(None);
         if let Some(released) = released {
             turn.resources.extend(released);
-        }
-        if let (Some(owner), Some(mut state)) = (releasing, final_state) {
-            state.closed = true;
-            turn.publications.push((owner, state, true));
         }
         (result, turn)
     }
@@ -165,19 +135,6 @@ impl Driver {
         while let Some(notification) = agent.next_notification() {
             notifications.push(notification);
         }
-
-        let publications = self
-            .control
-            .publication_owners
-            .borrow()
-            .keys()
-            .filter_map(|owner| {
-                agent
-                    .publication_state(*owner)
-                    .ok()
-                    .map(|state| (*owner, state, false))
-            })
-            .collect();
 
         let resources = self
             .control
@@ -196,7 +153,6 @@ impl Driver {
             effects,
             notifications,
             agent_state,
-            publications,
             resources,
             watches,
             error,
@@ -220,14 +176,7 @@ pub(crate) trait Host {
     ) {
     }
     fn resource_released(&self, _owner: u64) {}
-    fn prepare_publication_state(
-        &self,
-        _owner: u64,
-        _state: &agent_core::ffi::PublicationState,
-        _closing: bool,
-    ) -> Option<agent_core::observer::PublicationNotification> {
-        None
-    }
+    fn prepare_pipe_close(&self, _owner: u64) {}
     fn prepare_catalog_state(
         &self,
         _owner: u64,
@@ -329,14 +278,7 @@ impl ActorHandle {
         (snapshot.version, snapshot.into())
     }
 
-    pub(crate) fn publication_state(
-        &self,
-        owner: u64,
-    ) -> Option<agent_core::ffi::PublicationState> {
-        self.control.agent.borrow().publication_state(owner).ok()
-    }
-
-    #[cfg(any(test, all(target_arch = "wasm32", feature = "uniffi")))]
+    #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn observe_resource<T>(
         &self,
         owner: u64,
@@ -391,6 +333,17 @@ impl ActorHandle {
     }
 
     #[cfg(target_arch = "wasm32")]
+    pub(crate) fn prepare_owner(
+        &self,
+        owner: u64,
+    ) -> Vec<agent_core::observer::ResourceNotification> {
+        self.control
+            .resource_observers
+            .borrow_mut()
+            .prepare_owner(&self.control.agent.borrow(), owner)
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn prepare_release(
         &self,
         owner: u64,
@@ -415,6 +368,8 @@ impl ActorHandle {
         }
         let result = self
             .control
+            .agent
+            .borrow_mut()
             .resource(command)
             .map_err(|error| agent_core::ffi::ErrorInfo::from(&error))?;
         self.schedule_core_change()?;
@@ -428,6 +383,8 @@ impl ActorHandle {
     ) -> Result<Option<agent_core::PacketEvent>, agent_core::ffi::ErrorInfo> {
         match self
             .control
+            .agent
+            .borrow_mut()
             .resource(agent_core::ResourceCommand::ReadPacket { owner })
             .map_err(|error| agent_core::ffi::ErrorInfo::from(&error))?
         {
@@ -446,6 +403,8 @@ impl ActorHandle {
     ) -> Result<Option<agent_core::DataEvent>, agent_core::ffi::ErrorInfo> {
         match self
             .control
+            .agent
+            .borrow_mut()
             .resource(agent_core::ResourceCommand::ReadData { owner })
             .map_err(|error| agent_core::ffi::ErrorInfo::from(&error))?
         {
@@ -600,13 +559,6 @@ impl<H: Host> Actor<H> {
             return;
         }
         // Commit the entire turn before any foreign wake can reenter and change Core.
-        let publications = turn
-            .publications
-            .iter()
-            .filter_map(|(owner, state, closing)| {
-                self.host.prepare_publication_state(*owner, state, *closing)
-            })
-            .collect::<Vec<_>>();
         let watches = turn
             .watches
             .iter()
@@ -616,9 +568,6 @@ impl<H: Host> Actor<H> {
             .collect::<Vec<_>>();
         if let Some((version, state)) = turn.agent_state.take() {
             self.host.publish_agent_state(version, state);
-        }
-        for publication in publications {
-            publication.notify();
         }
         for notification in watches {
             notification();
@@ -742,6 +691,9 @@ impl<H: Host> Actor<H> {
                     _ => None,
                 };
                 let (result, turn) = self.driver.resource(command);
+                if let Some(owner) = release {
+                    self.host.prepare_pipe_close(owner);
+                }
                 if let (
                     Some(kind),
                     Ok(agent_core::ResourceResult::Publication {
@@ -1153,7 +1105,10 @@ mod tests {
                 .code,
             ErrorCode::Conflict
         );
-        assert!(handle.publication_state(owner).is_some());
+        let observer = handle
+            .observe_resource(owner, agent_core::observer::ResourceObservers::publication)
+            .unwrap();
+        assert!(!observer.state().closed);
         assert!(receiver.try_recv().is_none());
         let release = handle
             .send_resource(ResourceCommand::Release { owner })
@@ -1161,7 +1116,12 @@ mod tests {
             .unwrap();
         actor.process(receiver.try_recv().unwrap());
         release.await.unwrap().unwrap();
-        assert!(handle.publication_state(owner).is_none());
+        assert!(observer.state().closed);
+        assert!(
+            handle
+                .observe_resource(owner, agent_core::observer::ResourceObservers::publication)
+                .is_err()
+        );
     }
 
     #[test]
