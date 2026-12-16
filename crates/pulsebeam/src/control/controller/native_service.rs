@@ -300,6 +300,10 @@ impl SourceLookupIndex {
         }
     }
 
+    pub(super) fn has_wakes(&self) -> bool {
+        !self.wake_queue.is_empty()
+    }
+
     fn queue_wake(&mut self, key: InterestKey) {
         if !self.by_source.contains_key(&key) {
             return;
@@ -614,6 +618,23 @@ impl ControllerActor {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn wake_lookup_cohort(&mut self, connections: impl Iterator<Item = ConnectionId>) {
+        let room = ProjectRoomKey::fixture(crate::entity::RoomId::new("native-overflow").unwrap());
+        let publication =
+            crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Data, "topic");
+        let key = InterestKey::Waiting(room, publication);
+        for connection in connections.take(LOOKUP_WAKE_BUDGET.saturating_add(1)) {
+            self.source_lookup_index.set_interest(
+                connection,
+                InterestOwner::Preparation(1),
+                Some(key),
+            );
+        }
+        self.source_lookup_index.queue_wake(key);
+        self.service_lookup_wakes();
+    }
+
     fn service_lookup_wakes(&mut self) {
         for _ in 0..LOOKUP_WAKE_BUDGET {
             let Some(key) = self.source_lookup_index.wake_queue.pop_front() else {
@@ -653,17 +674,13 @@ impl ControllerActor {
                 continue;
             };
             match key {
-                InterestKey::Exact(_) | InterestKey::Read { .. } | InterestKey::Waiting(..) => {
-                    service.handler.model.source_wait_changed();
-                }
+                InterestKey::Waiting(..) => service.handler.model.wake_source_wait(reference),
+                InterestKey::Exact(_) | InterestKey::Read { .. } => {}
                 InterestKey::Selector(..) => {
                     service.handler.model.selector_source_changed(reference);
                 }
             }
-            if !service.handler.handoff.schedule() {
-                self.source_lookup_index.wake_queue.push_back(key);
-                continue;
-            }
+            self.finish_native_observation(connection, Ok(()));
             self.source_lookup_index.wake_cursor.insert(key, owner);
             let more = self
                 .source_lookup_index

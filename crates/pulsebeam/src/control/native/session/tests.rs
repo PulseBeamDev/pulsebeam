@@ -634,6 +634,19 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
         ));
         match outcome {
             Outcome::Expire => {
+                let last = u64::try_from(count).unwrap();
+                model.wake_source_wait(last);
+                model.wake_source_wait(last);
+                let checked = std::cell::Cell::new(0_usize);
+                model
+                    .service_source_waits(100, Instant::now(), |_| {
+                        checked.set(checked.get().saturating_add(1));
+                        false
+                    })
+                    .unwrap();
+                assert_eq!(checked.get(), 1);
+                assert!(!model.preparation_pending(100));
+                assert_eq!(model.source_waits[&1].deadline, wait.deadline);
                 let at = model.source_deadlines.last().unwrap().0;
                 while !model.source_waits.is_empty() {
                     let remaining = model.source_waits.len();

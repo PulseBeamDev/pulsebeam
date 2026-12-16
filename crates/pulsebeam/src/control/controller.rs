@@ -2503,7 +2503,9 @@ impl ControllerActor {
     }
 
     fn has_ready_egress(&self) -> bool {
-        self.catalog.has_work() || self.egress_ready && !self.command_backlog.is_empty()
+        self.source_lookup_index.has_wakes()
+            || self.catalog.has_work()
+            || self.egress_ready && !self.command_backlog.is_empty()
     }
 
     fn record_budget_hit(&self, phase: &'static str, used: usize, budget: usize) {
@@ -4128,7 +4130,8 @@ mod replacement_tests {
         );
         actor.native_deadlines.insert((previous, connection));
 
-        actor.finish_native_observation(connection, Ok(()));
+        actor.wake_lookup_cohort((1..=u8::MAX).map(connection_id));
+        assert!(actor.has_ready_egress());
         assert!(endpoint.failed());
         assert_eq!(actor.native_deadlines.len(), 1);
         assert!(!actor.native_deadlines.contains(&(previous, connection)));
@@ -4136,6 +4139,7 @@ mod replacement_tests {
         assert!(!actor.native_connections.contains_key(&connection));
         assert!(actor.core.registry.get_participant(&participant).is_none());
         assert!(actor.native_deadlines.is_empty());
+        assert!(!actor.has_ready_egress());
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]

@@ -52,9 +52,7 @@ impl NativeSession {
             if self.apply_change(operation, spec)? {
                 command = Some(self.retirement_command(resource)?);
             }
-            if self.source_waits.contains_key(&resource) {
-                self.source_wait_changed();
-            }
+            self.wake_source_wait(resource);
             self.collect(&key)?;
         }
         Ok((command, self.control_result(resource, unix_now)))

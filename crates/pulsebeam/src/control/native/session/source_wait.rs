@@ -11,7 +11,13 @@ pub(super) struct SourceWait {
 }
 
 impl NativeSession {
-    pub(in crate::control) fn source_wait_changed(&mut self) {
+    pub(in crate::control) fn wake_source_wait(&mut self, reference: u64) {
+        if self.source_waits.contains_key(&reference) {
+            self.source_ready.insert(reference);
+        }
+    }
+
+    pub(super) fn source_wait_changed(&mut self) {
         if self.source_waits.is_empty() {
             return;
         }
@@ -57,6 +63,7 @@ impl NativeSession {
             .source_waits
             .remove(&reference)
             .ok_or(OutputError::InvalidObservation)?;
+        self.source_ready.remove(&reference);
         self.source_deadlines.remove(&(wait.deadline, reference));
         Ok(wait)
     }
@@ -93,24 +100,32 @@ impl NativeSession {
             )?;
         }
         for _ in 0..SELECT_WORK {
-            if !self.source_scan {
-                break;
-            }
-            let next = self
-                .source_waits
-                .range((self.source_cursor.map_or(Unbounded, Excluded), Unbounded))
-                .next()
-                .map(|(&reference, wait)| (reference, wait.clone()));
-            let Some((reference, wait)) = next else {
-                self.source_scan = self.source_rescan;
-                self.source_rescan = false;
-                self.source_cursor = None;
+            let reference = if self.source_scan {
+                let Some((&reference, _)) = self
+                    .source_waits
+                    .range((self.source_cursor.map_or(Unbounded, Excluded), Unbounded))
+                    .next()
+                else {
+                    self.source_scan = self.source_rescan;
+                    self.source_rescan = false;
+                    self.source_cursor = None;
+                    continue;
+                };
+                self.source_cursor = Some(reference);
+                self.source_ready.remove(&reference);
+                reference
+            } else if let Some(reference) = self.source_ready.pop_first() {
+                reference
+            } else {
                 break;
             };
-            self.source_cursor = Some(reference);
+            let wait = self
+                .source_waits
+                .get(&reference)
+                .ok_or(OutputError::InvalidObservation)?;
             let stale = self.preparation_spec(&wait.work).is_none();
             if stale || available(wait.source_room.as_str(), wait.source) {
-                self.remove_source_wait(reference)?;
+                let wait = self.remove_source_wait(reference)?;
                 self.observe_deferral(super::super::ExecutionDeferral {
                     work: wait.work,
                     retained_sequence: None,

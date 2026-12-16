@@ -196,6 +196,7 @@ pub(crate) struct NativeSession {
     preparations: VecDeque<u64>,
     source_waits: BTreeMap<u64, SourceWait>,
     source_deadlines: BTreeSet<(pulsebeam_runtime::time::Instant, u64)>,
+    source_ready: BTreeSet<u64>,
     source_scan: bool,
     source_rescan: bool,
     source_cursor: Option<u64>,
@@ -228,6 +229,7 @@ impl NativeSession {
             preparations: VecDeque::new(),
             source_waits: BTreeMap::new(),
             source_deadlines: BTreeSet::new(),
+            source_ready: BTreeSet::new(),
             source_scan: false,
             source_rescan: false,
             source_cursor: None,
@@ -811,7 +813,9 @@ impl NativeSession {
     }
 
     pub(crate) fn preparation_pending(&self, unix_now: u64) -> bool {
-        self.source_scan || (!self.preparations.is_empty() && self.authorization_current(unix_now))
+        self.source_scan
+            || !self.source_ready.is_empty()
+            || (!self.preparations.is_empty() && self.authorization_current(unix_now))
     }
 
     pub(crate) fn take_preparation(&mut self) -> Result<Option<Preparation>, OutputError> {
