@@ -480,7 +480,7 @@ fn enforce_received_counts_before_any_deduplication_and_use_utf8_bytes() {
             Grant::new(vec![invalid.clone()], vec![Action::Join], None, None, None),
             Err(GrantError::InvalidRoomPattern)
         );
-        for (participant, label) in [(Some(invalid.clone()), None), (None, Some(invalid.clone()))] {
+        for (participant, label) in [(Some(invalid.clone()), None), (None, Some(invalid))] {
             assert_eq!(
                 Grant::new(
                     vec!["main".into()],

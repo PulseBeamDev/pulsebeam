@@ -1993,7 +1993,7 @@ mod assignment_tests {
         for i in 0..count {
             let mid = Mid::from(&format!("v{i}")[..]);
             let (tx, track, states) = video_track_with_states(pid, mid, vec![]);
-            let meta = tx.meta.clone();
+            let meta = tx.meta;
 
             ids.push(meta.id);
             allocator.seed_layer_states(&states);

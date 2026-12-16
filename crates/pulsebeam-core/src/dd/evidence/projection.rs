@@ -11,7 +11,7 @@ pub struct TargetSet(NonZeroU32);
 impl TargetSet {
     pub fn new(mask: u32) -> Option<Self> {
         let mask = NonZeroU32::new(mask)?;
-        let top = usize::try_from(mask.get().ilog2()).ok()?;
+        let top = usize::try_from(mask.ilog2()).ok()?;
         (top < MAX_DECODE_TARGETS).then_some(Self(mask))
     }
 

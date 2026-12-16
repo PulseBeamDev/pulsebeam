@@ -1344,14 +1344,10 @@ impl Transport {
                 .selected
                 .as_ref()
                 .is_some_and(|selected| selected.envelope == path.envelope);
-        if !selected_after_validated_dtls
-            && !self
+        selected_after_validated_dtls
+            || self
                 .ice
                 .accepts_tuple(path.source(), path.destination(), path.protocol())
-        {
-            return false;
-        }
-        true
     }
 
     fn select_path(&mut self, mut path: SelectedPath) -> Result<(), TransportError> {
