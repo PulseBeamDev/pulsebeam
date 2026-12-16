@@ -488,6 +488,27 @@ fn latest_browser_receiver_accepts_only_the_installed_rtp_scope() {
     assert_only_data_timers(&mut agent);
 }
 
+pub(super) fn relay_primary(
+    sink: &mut Agent,
+    generation: Generation,
+    channel: ChannelId,
+    mut payload: Vec<u8>,
+    now: Duration,
+) {
+    // Simulate only the relay's per-leg SSRC projection.
+    payload[8..12].copy_from_slice(&browser_scope(channel).0.to_be_bytes());
+    sink.handle_at(
+        HostEvent::DataChannel(DataChannelEvent::Message {
+            generation,
+            channel,
+            binary: true,
+            payload,
+        }),
+        now,
+    )
+    .unwrap();
+}
+
 #[test]
 fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
     let publisher = TopicPublisher {
@@ -587,22 +608,8 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
     }
     assert_only_data_timers(&mut agent);
     incoming.swap(1, 2);
-    let receive = |sink: &mut Agent, mut payload: Vec<u8>| {
-        // Simulate only the relay's per-leg SSRC projection.
-        payload
-            .get_mut(8..12)
-            .unwrap()
-            .copy_from_slice(&browser_scope(receiving).0.to_be_bytes());
-        sink.handle_at(
-            HostEvent::DataChannel(DataChannelEvent::Message {
-                generation: sink_control.generation,
-                channel: receiving,
-                binary: true,
-                payload,
-            }),
-            now,
-        )
-        .unwrap();
+    let receive = |sink: &mut Agent, payload| {
+        relay_primary(sink, sink_control.generation, receiving, payload, now);
     };
     for packet in incoming {
         receive(&mut sink, packet);

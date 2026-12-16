@@ -1,5 +1,5 @@
 use super::*;
-use pulsebeam_agent_core::{DataEvent, TopicSubscriber, ffi::PublicationExecution};
+use pulsebeam_agent_core::{DataEvent, PacketEvent, TopicSubscriber, ffi::PublicationExecution};
 
 #[test]
 fn mixed_topic_lifetimes() {
@@ -77,6 +77,10 @@ pub(in crate::tests) async fn exchange(
         // The prompt reader proves each record reached Core while the second
         // reader is stalled. Only Latest may collapse these pending records.
         let slow = alice.data(name.into())?.subscribe()?;
+        let packets = alice.data(name.into())?.subscribe_packets(None)?;
+        ensure!(matches!(packets.next().await?, Some(PacketEvent::Ready {
+            publication_id, ..
+        }) if publication_id == id));
         let payload = |sequence| format!("Lite to SCTP: {name}/{sequence}").into_bytes();
         let check = |event: Option<DataEvent>, expected: u64| {
             ensure!(
@@ -99,6 +103,15 @@ pub(in crate::tests) async fn exchange(
             check(slow.next().await?, expected)?;
         }
         slow.close().await?;
+        for sequence in 0..3 {
+            let event = packets.next().await?;
+            ensure!(
+                matches!(&event, Some(PacketEvent::Primary { packet, .. })
+                if packet.marker && packet.payload.ends_with(&payload(sequence))),
+                "missing packet alongside {name}/{sequence}: {event:?}"
+            );
+        }
+        packets.close().await?;
 
         // Cancel after the first fragment. Later RTP positions remain contiguous,
         // so only message framing can prove the loss of the short tail.
@@ -135,7 +148,7 @@ pub(in crate::tests) async fn exchange(
             result = continuity => result?,
             result = drive(&mut client) => return result,
         }
-        ensure!(slow.next().await?.is_none());
+        ensure!(slow.next().await?.is_none() && packets.next().await?.is_none());
         let mut payload = vec![0xf5; 1100];
         payload.extend_from_slice(name.as_bytes());
         publisher.send(payload.clone()).await?;

@@ -465,9 +465,37 @@ fn send_queued_during_join_enters_only_the_verified_binding() {
             effect => panic!("expected admission deadline cancellation before send: {effect:?}"),
         }
     }
-    let (_, channel, bytes) = next_data_record(&mut agent);
+    let (operation, channel, bytes) = next_data_record(&mut agent);
     assert_eq!(channel, control::data_channel(&publication));
     assert_eq!(decode_data_payload(&bytes).3, [0, 255]);
+    let (mut sink, remote) = control::connected();
+    let subscription = subscriber("state", DataDelivery::Unreliable);
+    let owner = receive_data_owner(&mut sink, &subscription);
+    let target = remote.subscribe(&mut sink, &subscription, native_connection::SOURCE);
+    let read = |sink: &mut Agent| sink.resource(ResourceCommand::ReadData { owner }).unwrap();
+    acknowledge_send(&mut agent, control.generation, channel, operation);
+    assert_eq!(read(&mut sink), ResourceResult::Event { event: None });
+    native_connection::relay_primary(
+        &mut sink,
+        remote.generation,
+        control::data_channel(&target),
+        bytes,
+        Duration::ZERO,
+    );
+    assert_eq!(
+        read(&mut sink),
+        ResourceResult::Event {
+            event: Some(DataEvent::Message {
+                participant_id: subscription.participant_id,
+                track_id: subscription.topic,
+                publication_id: native_connection::SOURCE.into(),
+                delivery: subscription.mode,
+                sequence: 0,
+                data: vec![0, 255],
+            })
+        }
+    );
+    assert_eq!(read(&mut sink), ResourceResult::Event { event: None });
 }
 
 #[test]
