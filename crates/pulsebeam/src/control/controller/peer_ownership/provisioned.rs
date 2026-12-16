@@ -42,7 +42,7 @@ use crate::{
         },
         link::wan::Carriage,
     },
-    entity::ProjectRoomKey,
+    entity::{EndpointKey, ProjectRoomKey, PublicationKey},
     fabric::PublisherAnchor,
 };
 
@@ -187,7 +187,7 @@ struct Association {
     transit_advertisements: Vec<wan_transit::Advertisement>,
     exports: Vec<wan_transit::Export>,
     remote_wan: Option<(Instant, wire::WanOwnership)>,
-    interest_after: Option<relay::Key>,
+    interest_after: Option<(EndpointKey, Option<PublicationKey>)>,
     wan_refresh: WanRefresh,
     refresh: Instant,
     live_until: Instant,
@@ -778,33 +778,55 @@ impl Association {
         let Some(session) = self.session else {
             return false;
         };
+        use std::ops::Bound::{Excluded, Included, Unbounded};
         const FRAMES: usize = 4;
+        // Charge every publisher and publication, including misses. At the
+        // origin limits the sparse part of a sweep takes at most four turns.
+        const INSPECTIONS: usize =
+            (super::MAX_CLAIMS_PER_ORIGIN + super::MAX_PUBLICATIONS_PER_ORIGIN).div_ceil(4);
         let after = self.interest_after;
-        let mut page = std::collections::BTreeMap::new();
-        // The authenticated ownership image can return before the media
-        // window. Discover demand without requiring an installed relay route.
-        for endpoint in actor.peer_ownership.endpoints_for_session(session) {
-            for (track, network) in actor.lifecycle.ingress_sources(endpoint) {
-                let key = relay::Key::new(endpoint.room, track.id());
-                if network != self.network || after.is_some_and(|after| key <= after) {
-                    continue;
-                }
-                let Some(assertion) = interest::Assertion::for_track(actor, track, wall, limit_ms)
-                else {
-                    continue;
-                };
-                page.insert(key, assertion);
-                if page.len() > FRAMES * interest::BATCH {
-                    page.pop_last();
-                }
-            }
-        }
+        let start = match after {
+            Some((endpoint, None)) => Excluded(endpoint),
+            Some((endpoint, Some(_))) => Included(endpoint),
+            None => Unbounded,
+        };
+        // Ownership can precede a media window. Walk the current source
+        // index, not just installed relay routes. None ends a publisher.
+        let mut candidates = actor
+            .peer_ownership
+            .session_endpoints_from(session, start)
+            .flat_map(|endpoint| {
+                let cursor = after
+                    .filter(|&(owner, _)| owner == endpoint)
+                    .and_then(|(_, id)| id);
+                actor
+                    .lifecycle
+                    .ingress_candidates(endpoint, cursor)
+                    .map(Some)
+                    .chain(std::iter::once(None))
+                    .map(move |source| (endpoint, source))
+            });
         let want_probe = !self.reader.pending(now) && now >= self.wan_refresh.pull_after;
         let mut probe = false;
         let mut batch = Vec::new();
         let mut frames = 0_usize;
-        for (key, assertion) in page {
-            self.interest_after = Some(key);
+        for _ in 0..INSPECTIONS {
+            let Some((endpoint, candidate)) = candidates.next() else {
+                self.interest_after = None;
+                break;
+            };
+            self.interest_after = Some((endpoint, candidate.map(|(track, _)| track.id())));
+            let Some((track, Some(network))) = candidate else {
+                continue;
+            };
+            if network != self.network {
+                continue;
+            }
+            let Some(assertion) = interest::Assertion::for_track(actor, track, wall, limit_ms)
+            else {
+                continue;
+            };
+            let key = relay::Key::new(endpoint.room, track.id());
             // An active receiver needs the first measured ladder sooner than
             // the normal ownership refresh, but uses the same bounded pull.
             probe |= want_probe
@@ -836,7 +858,6 @@ impl Association {
         if let Some(bytes) = interest::encode(&batch) {
             let _ = self.lane.try_send(bytes, expires_at);
         }
-        self.interest_after = None;
         probe
     }
 

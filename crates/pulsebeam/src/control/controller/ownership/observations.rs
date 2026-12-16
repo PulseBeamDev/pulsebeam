@@ -486,11 +486,24 @@ impl Observations {
         &self,
         session: Session,
     ) -> impl Iterator<Item = EndpointKey> + '_ {
+        self.session_endpoints_from(session, std::ops::Bound::Unbounded)
+    }
+
+    pub(in crate::control::controller) fn session_endpoints_from(
+        &self,
+        session: Session,
+        start: std::ops::Bound<EndpointKey>,
+    ) -> impl Iterator<Item = EndpointKey> + '_ {
         self.origins
             .get(&session.node)
             .filter(move |origin| origin.session == Some(session.serial))
             .into_iter()
-            .flat_map(|origin| origin.endpoints.keys().copied())
+            .flat_map(move |origin| {
+                origin
+                    .endpoints
+                    .range((start, std::ops::Bound::Unbounded))
+                    .map(|(&key, _)| key)
+            })
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {

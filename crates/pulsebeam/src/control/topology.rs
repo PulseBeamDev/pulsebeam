@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::{
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, TrackKind},
@@ -50,8 +50,8 @@ struct Publication {
 struct RoomTrackTopology {
     catalog_version: u64,
     tracks: HashMap<PublicationKey, Publication>,
-    by_publisher: HashMap<ParticipantId, HashSet<PublicationKey>>,
-    by_incarnation: HashMap<(ParticipantId, ConnectionId), HashSet<PublicationKey>>,
+    by_publisher: HashMap<ParticipantId, BTreeSet<PublicationKey>>,
+    by_incarnation: HashMap<(ParticipantId, ConnectionId), BTreeSet<PublicationKey>>,
     references: usize,
 }
 
@@ -206,7 +206,9 @@ impl TrackTopology {
     pub(super) fn sources_by_publisher(
         &self,
         endpoint: EndpointKey,
+        after: Option<PublicationKey>,
     ) -> impl Iterator<Item = &Track> {
+        use std::ops::Bound::{Excluded, Unbounded};
         self.rooms
             .get(&endpoint.room)
             .into_iter()
@@ -214,7 +216,7 @@ impl TrackTopology {
                 room.by_publisher
                     .get(&endpoint.participant)
                     .into_iter()
-                    .flatten()
+                    .flat_map(move |ids| ids.range((after.map_or(Unbounded, Excluded), Unbounded)))
                     .filter_map(|id| room.tracks.get(id).map(|publication| &publication.track))
             })
     }
@@ -327,7 +329,7 @@ impl TrackTopology {
     #[cfg(test)]
     fn remove_participant(&mut self, endpoint: EndpointKey) {
         let published: Vec<_> = self
-            .sources_by_publisher(endpoint)
+            .sources_by_publisher(endpoint, None)
             .map(TrackAncestry::from_track)
             .collect();
         for identity in published {
@@ -378,10 +380,10 @@ impl RoomTrackTopology {
     }
 }
 
-fn remove_indexed<K: Eq + std::hash::Hash, V: Eq + std::hash::Hash + Copy>(
-    index: &mut HashMap<K, HashSet<V>>,
+fn remove_indexed<K: Eq + std::hash::Hash>(
+    index: &mut HashMap<K, BTreeSet<PublicationKey>>,
     key: K,
-    value: V,
+    value: PublicationKey,
 ) -> bool {
     let Some(values) = index.get_mut(&key) else {
         return false;
@@ -555,7 +557,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![current_identity.publication_id]
         );
+        let endpoint = EndpointKey {
+            room: room(1),
+            participant: participant(1),
+        };
+        let ordered = topology
+            .sources_by_publisher(endpoint, None)
+            .map(Track::id)
+            .collect::<Vec<_>>();
+        assert_eq!(ordered.len(), 2);
+        assert!(
+            topology
+                .sources_by_publisher(endpoint, Some(ordered[0]))
+                .map(Track::id)
+                .eq([ordered[1]])
+        );
         topology.unpublish(old_identity).unwrap();
+        assert!(
+            topology
+                .sources_by_publisher(endpoint, Some(old_identity.publication_id))
+                .map(Track::id)
+                .eq(ordered
+                    .into_iter()
+                    .filter(|&id| id > old_identity.publication_id))
+        );
         assert!(
             topology
                 .publisher_sources(room(1), participant(1), old_connection)

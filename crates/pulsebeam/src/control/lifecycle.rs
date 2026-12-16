@@ -479,18 +479,26 @@ impl TrackLifecycle {
         &self,
         endpoint: EndpointKey,
     ) -> impl Iterator<Item = (&Track, pulsebeam_link::NetworkId)> {
+        self.ingress_candidates(endpoint, None)
+            .filter_map(|(track, network)| Some((track, network?)))
+    }
+
+    pub(super) fn ingress_candidates(
+        &self,
+        endpoint: EndpointKey,
+        after: Option<PublicationKey>,
+    ) -> impl Iterator<Item = (&Track, Option<pulsebeam_link::NetworkId>)> {
         self.topology
-            .sources_by_publisher(endpoint)
-            .filter_map(move |track| {
+            .sources_by_publisher(endpoint, after)
+            .map(move |track| {
                 let identity = TrackAncestry::from_track(track);
-                if self
-                    .routed_ingress
-                    .get(&identity)
-                    .is_some_and(|routed| routed.receivers.is_some())
-                {
-                    return None;
-                }
-                Some((track, *self.ingress.get(&identity)?))
+                let network = self.ingress.get(&identity).copied().filter(|_| {
+                    !self
+                        .routed_ingress
+                        .get(&identity)
+                        .is_some_and(|routed| routed.receivers.is_some())
+                });
+                (track, network)
             })
     }
 

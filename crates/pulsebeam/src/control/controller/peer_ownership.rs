@@ -481,6 +481,9 @@ impl ControllerActor {
         affected: BTreeSet<EndpointKey>,
         now: Instant,
     ) {
+        if affected.is_empty() {
+            return;
+        }
         let dependents: BTreeSet<_> = self
             .peer_selections
             .affected(|entry| {
