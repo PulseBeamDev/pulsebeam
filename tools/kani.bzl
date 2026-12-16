@@ -5,7 +5,7 @@ load("@rules_python//python:defs.bzl", "py_test")
 _TOOLS = {
     "driver": "@kani_linux//:bin/kani-driver",
     "rustc": "@kani_sysroot//:bin/rustc",
-    "clang": "@llvm_toolchain_llvm//:bin/clang-20",
+    "clang": "@llvm_toolchain_llvm//:bin/clang",
     "loader": "@nix_sdk//:lib/ld-linux-x86-64.so.2",
     "patchelf": "@native_agent_patchelf//:patchelf-0.17.2.4.data/scripts/patchelf",
 }

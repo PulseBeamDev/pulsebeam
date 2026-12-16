@@ -266,7 +266,7 @@ def stage_toolchain(args, root, receipts):
     bundle.mkdir()
     env = {"HOME": str(root), "LANG": "C"}
     bin_dir = install(args, bundle, env)
-    clang_headers = args.clang.parent.parent / "lib" / "clang" / "20" / "include"
+    clang_headers, = args.clang.parent.parent.glob("lib/clang/*/include")
     env |= {
         "PATH": str(bin_dir),
         "LD_LIBRARY_PATH": f"{sysroot / 'lib'}:{sdk / 'lib'}",

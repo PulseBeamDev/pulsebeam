@@ -20,13 +20,10 @@ change process libraries, or establish a runtime identity/daemon protocol.
 
 `rules_nixpkgs_core` imports OS packages from `tools/host/flake.lock`.
 `tools/host/sdk.nix` supplies concrete glibc startup objects, C/system headers,
-zlib, GCC runtime libraries/private archives, and unwrapped mold. GCC executables
-are not exposed. The small SDK projection uses Nixpkgs' `buildEnv` and LLVM's
-supported sysroot interface. C++ headers and static libc++ remain supplied by
-Bazel's LLVM 20.1.8 distribution. Compile/link actions declare the SDK files;
-mold is a declared linker input selected by its immutable store path. The bounded
-`native.bzl` bridge exists because toolchains_llvm 1.10.0 accepts a linker path,
-not an artifact label. There is no ambient compiler or linker fallback.
+zlib and GCC runtime libraries and private archives. It exposes no GCC executables.
+Bazel selects LLVM and mold for the build host and the SDK for the target.
+LLVM supplies C++ headers and static libc++. The Linux link action uses the
+mold binary provisioned by `toolchains_llvm`, not a linker from the host PATH.
 
 The SDK browser tests use Chromium and its matching ChromeDriver from
 `tools/host/flake.lock`. Bazel declares both as runfiles; Nixpkgs supplies their

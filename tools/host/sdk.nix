@@ -2,7 +2,7 @@
 if pkgs.stdenv.hostPlatform.isDarwin && targetSystem == pkgs.stdenv.hostPlatform.system then
   pkgs.runCommand "pulsebeam-macos-sdk" {} ''
     mkdir -p "$out"
-    ln -s ${pkgs.apple-sdk_15.sdkroot}/* "$out/"
+    ln -s ${(if pkgs.stdenv.hostPlatform.isx86_64 then pkgs.apple-sdk_26 else pkgs.apple-sdk_27).sdkroot}/* "$out/"
   ''
 else
 let
@@ -33,10 +33,8 @@ in pkgs.buildEnv {
       ${pkgs.gnused}/bin/sed -E 's|/nix/store/[^/]+/lib/|=/lib/|g' "$source" > "$out/lib/$name"
     done
     # LLVM's Linux sysroot search follows the conventional usr/include layout.
-    mkdir -p "$out/usr" "$out/bin"
+    mkdir -p "$out/usr"
     ln -s ../include "$out/usr/include"
     ln -s ../lib "$out/usr/lib"
-    ln -s ${pkgs.mold-unwrapped}/bin/mold "$out/bin/mold"
-    echo '${pkgs.mold-unwrapped}/bin/mold' > "$out/mold-path"
   '';
 }

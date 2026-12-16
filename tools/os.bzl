@@ -13,8 +13,7 @@ filegroup(
     srcs = glob(["include/**", "lib/**", "usr/include/**", "usr/lib/**"]),
 )
 
-filegroup(name = "linker", srcs = ["bin/mold", "mold-path"])
-exports_files(["mold-path", "lib/ld-linux-x86-64.so.2"])
+exports_files(["lib/ld-linux-x86-64.so.2"])
 filegroup(
     name = "proof_runtime",
     srcs = [
@@ -56,29 +55,58 @@ cc_feature(
 SDK_EXEC_PATH = Label("@nix_sdk//:sysroot").workspace_root
 
 
-def _os_impl(ctx):
+_FLAKE_LOCK = Label("//tools/host:flake.lock")
+
+
+def locked_nix_package(nix_file_deps = [], repository = Label("@nixpkgs//:nixpkgs"), **kwargs):
+    # rules_nixpkgs tracks dependency paths, not their contents, on repin.
+    # Make the lock a direct input of each package.
+    nixpkgs_package(
+        repository = repository,
+        nix_file_deps = [str(_FLAKE_LOCK)] + nix_file_deps,
+        **kwargs
+    )
+
+
+def _package_set(name, node):
     nixpkgs_local_repository(
-        name = "nixpkgs",
-        nix_flake_lock_file = Label("//tools/host:flake.lock"),
+        name = name,
+        nix_file_deps = [_FLAKE_LOCK],
+        nix_file_content = """
+let
+  lock = builtins.fromJSON (builtins.readFile ./tools/host/flake.lock);
+  src = lock.nodes.%s.locked;
+in import (fetchTarball {
+  url = "https://github.com/${src.owner}/${src.repo}/archive/${src.rev}.tar.gz";
+  sha256 = src.narHash;
+})
+""" % node,
     )
-    nixpkgs_package(
+
+
+def _os_impl(ctx):
+    mac = ctx.os.name == "mac os x"
+    intel_mac = mac and ctx.os.arch in ("x86_64", "amd64")
+    _package_set("nixpkgs", "deployment" if intel_mac else "nixpkgs")
+    _package_set("deployment_sdk", "deployment")
+    deployment = Label("@deployment_sdk//:deployment_sdk")
+    locked_nix_package(
         name = "nix_sdk",
+        repository = Label("@nixpkgs//:nixpkgs") if mac else deployment,
         nix_file = Label("//tools/host:sdk.nix"),
-        repository = "@nixpkgs",
-        build_file_content = _DARWIN_SDK_BUILD % SDK_EXEC_PATH if ctx.os.name == "mac os x" else _LINUX_SDK_BUILD,
+        build_file_content = _DARWIN_SDK_BUILD % SDK_EXEC_PATH if mac else _LINUX_SDK_BUILD,
     )
-    nixpkgs_package(
+    locked_nix_package(
         name = "nix_arm64_sdk",
+        repository = deployment,
         nix_file = Label("//tools/host:sdk.nix"),
         nixopts = ["--argstr", "targetSystem", "aarch64-linux"],
-        repository = "@nixpkgs",
         build_file_content = _LINUX_SDK_BUILD,
     )
-    nixpkgs_package(
+    locked_nix_package(
         name = "host_runtime",
         nix_file = Label("//tools/host:runtime.nix"),
         nix_file_deps = [str(Label("//tools/nativelink:server.py"))],
-        repository = "@nixpkgs",
         build_file_content = 'package(default_visibility = ["//visibility:public"])\nfilegroup(name = "tools", srcs = glob(["bin/**", "etc/**"]) + ["runtime-root", "sandbox-policy.sha256"])\nexports_files(["runtime-root", "sandbox-policy.sha256"])\n',
     )
     return ctx.extension_metadata(reproducible = True)

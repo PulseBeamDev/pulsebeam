@@ -25,8 +25,8 @@ caches stay outside the checkout. See [cache ownership and legacy output cleanup
 | WASM glue/runtime and UniFFI | Cargo lock/manifests | Build-tool universe, generated bindings and proof runtime |
 | UBRN generator | `tools/generators.toml` | Derived generator repository |
 | JS dependencies | Each owner package manifest and frozen pnpm lock | rules_js npm repositories and editor installs |
-| Node, pnpm, Python, LLVM, CMake/Ninja and upstream rules | `MODULE.bazel` | All configured actions and CI |
-| Linux OS inputs and mold | `tools/host/flake.nix`, `tools/host/flake.lock` | Declared native SDK/mold and patched browser runtime inputs; no application graph |
+| Node, pnpm, Python, LLVM, mold, CMake/Ninja and upstream rules | `MODULE.bazel` | All configured actions and CI |
+| OS inputs | `tools/host/flake.nix`, `tools/host/flake.lock` | Declared native SDK and patched browser runtime inputs; no application graph |
 | Go server SDK | `server/go/go.mod`, standard library only | Go compilation toolchain and consumer-owned verification share the derived SDK |
 | Python server SDK dependencies | `server/python/pyproject.toml` (public requirements), `requirements.in`/hashed `requirements.lock` (repository tools and concrete test resolution) | rules_python pip hub |
 | Browser binaries and drivers | `tools/host/flake.lock` (Chromium and ChromeDriver), `tools/browser-matrix.json` (Firefox and GeckoDriver) | Browser extension and consumer-owned Web/React coverage |
@@ -150,8 +150,7 @@ approval before implementation.
 - `rules_rust_wasm_bindgen`: matching glue generation and WASM toolchain use.
 - `toolchains_llvm`, `rules_cc`, `rules_foreign_cc`, `nasm`: native compiler,
   CMake/Ninja and codec assembler inputs. The LLVM integration consumes the
-  declared Nix SDK and unwrapped mold executable; its current linker API accepts
-  a path, not a provisioned-artifact label.
+  target SDK and provisions the pinned Linux mold executable.
 - `rules_nixpkgs_core`: imports concrete OS packages from the existing flake lock.
   Nixpkgs `buildEnv` owns SDK projection and `autoPatchelfHook` owns browser ELF
   interpreter/runtime-library integration on the normal host.
@@ -165,12 +164,12 @@ approval before implementation.
 
 ## Concrete repository-owned gaps
 
-- `os.bzl` connects the existing flake lock to upstream Nix repository rules:
-  their module-extension tags do not expose the lock-file import API.
-  `native.bzl` translates the imported mold path to upstream LLVM's path-only
-  linker API and declares the artifact. SDK headers/libraries use its native
-  sysroot label interface. These adapters do not install tools, resolve versions,
-  or orchestrate application builds.
+- `os.bzl` tracks the flake lock directly for every package. Intel Macs use
+  the last Nixpkgs branch supporting that host. Linux target SDKs use the
+  same branch to keep libm symbol versions within the release ELF limits.
+  `native.bzl` selects host
+  LLVM and CMake archives and maps target SDKs to LLVM sysroot labels.
+  Cargo CMake actions need the matching modules as well as the executable.
 - `update-rust-pins.py` projects existing workspace/manifests into the external
   crate-universe first-party override boundaries and tool-only universes. A
   browser-only universe is derived from the Web/Core/protobuf normal dependencies,

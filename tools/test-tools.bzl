@@ -1,7 +1,7 @@
 """Pinned executable inputs for repository tool contracts."""
 
 load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
-load("@rules_nixpkgs_core//:nixpkgs.bzl", "nixpkgs_package")
+load("//tools:os.bzl", "locked_nix_package")
 
 
 _PROOF_HOST = "x86_64-unknown-linux-gnu"
@@ -44,22 +44,19 @@ _proof_sysroot = repository_rule(
 
 
 def _test_tools_impl(ctx):
-    nixpkgs_package(
+    locked_nix_package(
         name = "contract_test_tools",
         nix_file = Label("//tools/host:test-tools.nix"),
-        repository = "@nixpkgs",
         build_file_content = 'package(default_visibility = ["//visibility:public"])\nexports_files(["bin/git", "bin/bash", "bin/readlink", "bin/stat", "bin/sha256sum", "bin/uname", "bin/mkdir", "bin/dirname", "bin/flock", "bin/openssl"])\n',
     )
-    nixpkgs_package(
+    locked_nix_package(
         name = "codec_authoring_tools",
         nix_file = Label("//crates/pulsebeam-testdata:scripts/codec-tools.nix"),
-        repository = "@nixpkgs",
         build_file_content = 'package(default_visibility = ["//visibility:public"])\nexports_files(["bin/python3", "bin/zstd"])\n',
     )
-    nixpkgs_package(
+    locked_nix_package(
         name = "admission_model_tools",
         attribute_path = "tlaplus",
-        repository = "@nixpkgs",
         build_file_content = 'package(default_visibility = ["//visibility:public"])\nexports_files(["bin/tlc", "share/java/tla2tools.jar"])\n',
     )
     http_archive(

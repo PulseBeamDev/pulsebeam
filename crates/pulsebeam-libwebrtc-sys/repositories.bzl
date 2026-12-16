@@ -1,6 +1,6 @@
 """Pinned WebRTC acquisition. GN generation and compilation are build actions."""
 
-load("@rules_nixpkgs_core//:nixpkgs.bzl", "nixpkgs_package")
+load("//tools:os.bzl", "locked_nix_package")
 load(":runtime_deps.bzl", "DESKTOP_RUNTIME_SHA256")
 
 _WEBRTC = "7cfcf6dc8e6573d09d967d1641fc7bbcf65bd499"
@@ -196,16 +196,14 @@ _upstream = repository_rule(
 
 def _webrtc_impl(ctx):
     _upstream(name = "webrtc_upstream")
-    nixpkgs_package(
+    locked_nix_package(
         name = "webrtc_host",
         nix_file = Label("//crates/pulsebeam-libwebrtc-sys:gn/host.nix"),
-        repository = "@nixpkgs",
         build_file_content = 'package(default_visibility = ["//visibility:public"])\nfilegroup(name = "tools", srcs = glob(["bin/**"]) + ["host-bin"])\nexports_files(["bin/python3", "host-bin"])\n',
     )
-    nixpkgs_package(
+    locked_nix_package(
         name = "webrtc_test_tools",
         nix_file = Label("//crates/pulsebeam-libwebrtc-sys:gn/test-tools.nix"),
-        repository = "@nixpkgs",
         build_file_content = 'package(default_visibility = ["//visibility:public"])\nfilegroup(name = "tools", srcs = glob(["bin/**"]))\nexports_files(["bin/openssl"])\n',
     )
     return ctx.extension_metadata(reproducible = True)

@@ -78,19 +78,36 @@ browsers = use_extension("//tools:browsers.bzl", "browsers")
 use_repo(browsers, "browser_chromedriver", "browser_chromium", "browser_firefox", "browser_geckodriver")
 
 os_inputs = use_extension("//tools:os.bzl", "os_inputs")
-use_repo(os_inputs, "nixpkgs", "nix_sdk", "nix_arm64_sdk", "host_runtime")
+use_repo(os_inputs, "deployment_sdk", "nixpkgs", "nix_sdk", "nix_arm64_sdk", "host_runtime")
 
 test_tools = use_extension("//tools:test-tools.bzl", "test_tools")
 use_repo(test_tools, "admission_model_tools", "codec_authoring_tools", "contract_test_tools", "kani_linux", "kani_sysroot", "verus_linux", "verus_sysroot")
 
 native = use_extension("//tools:native.bzl", "native")
-# 20.1.7 has upstream macOS LLVM binaries for both architectures.
-native.toolchain(llvm_version = "20.1.8", darwin_llvm_version = "20.1.7")
-use_repo(native, "llvm_toolchain", "llvm_toolchain_llvm")
+native.toolchain(
+    llvm_versions = {
+        "": "23.1.8",
+        # Last official archives for each Mac architecture.
+        "darwin-aarch64": "23.1.5",
+        "darwin-x86_64": "20.1.7",
+    },
+    extra_llvm_distributions = {
+        "LLVM-23.1.8-Linux-ARM64.tar.zst": "788ba56506544d98bb5a29e59ac1c80055d879faeb5b1c6c74c199a39ad68f38",
+        "LLVM-23.1.8-Linux-X64.tar.zst": "d14d3b1a4aa77813d489e79ea27c9dd8f9d560f6be416ece307dffaf8e3a4c0b",
+    },
+    mold_version = "3.0.0",
+    cmake_version = "4.5.1",
+    cmake_sha256 = {
+        "linux-aarch64": "3bec208f11ed96c173032eeaf97937c54dd246acefee22acd7794a6b4e70d536",
+        "linux-x86_64": "83b71181fb62b4fe8f26067a9321448572e7a43bd04ff6c7f54a24c33698f16d",
+        "macos-universal": "e1fb288543e4eb2a410e385ecebc64323bda51f0205782f2b094ccd5d572ca2d",
+    },
+)
+use_repo(native, "cmake", "llvm_toolchain", "llvm_toolchain_llvm")
 register_toolchains("@llvm_toolchain//:all")
 
 tools = use_extension("@rules_foreign_cc//foreign_cc:extensions.bzl", "tools")
-tools.cmake(version = "3.31.12", mode = "binary")
+tools.cmake(mode = "custom", target = "@cmake//:bin/cmake")
 tools.ninja(version = "1.13.2", mode = "binary")
 use_repo(tools, "rules_foreign_cc_toolchains")
 
@@ -199,14 +216,14 @@ crate.from_cargo(
     host_tools = "@pulsebeam_rust_host_tools//:BUILD.bazel",
 )
 CMAKE_TOOLCHAINS = ["@rules_foreign_cc//toolchains:current_cmake_toolchain", "@rules_foreign_cc//toolchains:current_ninja_toolchain"]
-CMAKE_TOOLS = ["@pulsebeam//tools:cmake.sh"]
+CMAKE_TOOLS = ["@pulsebeam//tools:cmake.sh", "@cmake//:modules"]
 CMAKE_ENV = {
     "CMAKE": "$(execpath @pulsebeam//tools:cmake.sh)",
     "CMAKE_GENERATOR": "Ninja",
     "PULSEBEAM_CMAKE": "$${pwd}/$(CMAKE)",
     "PULSEBEAM_NINJA": "$${pwd}/$(REAL_NINJA)",
 }
-CMAKE_INJECTIONS = {"//tools:cmake.sh": "@pulsebeam"}
+CMAKE_INJECTIONS = {"//tools:cmake.sh": "@pulsebeam", "@cmake//:modules": "@cmake"}
 LLVM_AR = "@llvm_toolchain_llvm//:bin/llvm-ar"
 LLVM_AR_ENV = {"AR": "$(execpath " + LLVM_AR + ")"}
 LLVM_AR_INJECTIONS = {LLVM_AR: "@llvm_toolchain_llvm"}
