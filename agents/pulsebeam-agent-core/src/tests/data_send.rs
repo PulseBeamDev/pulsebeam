@@ -37,6 +37,40 @@ fn claim(agent: &mut Agent, mode: DataDelivery) -> u64 {
 }
 
 #[test]
+fn rejected_topic_claims_do_not_outlive_the_conflict() {
+    for retained in [false, true] {
+        let mut agent = Agent::new(config()).unwrap();
+        let mut desired = DesiredState {
+            revision: 1,
+            connected: true,
+            ..Default::default()
+        };
+        desired.opaque_publications.push(crate::OpaquePublication {
+            label: "state".into(),
+            clock: pulsebeam_proto::native_lite::OpaqueClock::Khz48,
+            requirements: Default::default(),
+        });
+        agent
+            .command(AgentCommand::ReplaceDesired(desired.clone()))
+            .unwrap();
+        let spec = spec(DataDelivery::Latest);
+        let claim_topic = if retained {
+            ResourceCommand::RetainProducer { spec }
+        } else {
+            ResourceCommand::DeclareDataPublication { spec }
+        };
+        assert!(agent.resource(claim_topic).is_err());
+        desired.revision += 1;
+        desired.opaque_publications.clear();
+        agent
+            .command(AgentCommand::ReplaceDesired(desired))
+            .unwrap();
+        assert!(agent.snapshot().topics.publishers.is_empty());
+        claim(&mut agent, DataDelivery::Reliable);
+    }
+}
+
+#[test]
 fn only_current_owned_send_timeout_is_projected() {
     let mut agent = Agent::new(config()).unwrap();
     let owner = claim(&mut agent, DataDelivery::Unreliable);

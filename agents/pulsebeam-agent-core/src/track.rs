@@ -1741,11 +1741,6 @@ impl TrackResources {
         {
             return Err(TrackResourceError::AlreadyOwned);
         }
-        let mut registrations = self.registrations();
-        registrations.publishers.push(publisher.clone());
-        registrations.normalize();
-        registrations.publishers.dedup();
-        registrations.validate()?;
         self.producers.insert(publisher);
         Ok(())
     }
@@ -1760,11 +1755,6 @@ impl TrackResources {
         if self.receivers.contains_key(&owner) {
             return Err(TrackResourceError::OwnerInUse);
         }
-        let mut registrations = self.registrations();
-        registrations.subscribers.push(subscriber.clone());
-        registrations.normalize();
-        registrations.subscribers.dedup();
-        registrations.validate()?;
         self.insert_data_receiver(owner, DataReceiveIntent::Explicit(subscriber))
     }
 

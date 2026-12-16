@@ -728,6 +728,7 @@ impl Agent {
     ) -> Result<crate::ResourceResult, AgentError> {
         use crate::{ResourceCommand, ResourceResult, TrackOwner, TrackResourceError};
         let releasing = matches!(&command, ResourceCommand::Release { .. });
+        let mut prepared = None;
         let result = match command {
             ResourceCommand::ClaimPublication { spec, options } => {
                 spec.validate()?;
@@ -778,7 +779,7 @@ impl Agent {
                 self.resources.validate_data_publication_claim(&spec)?;
                 let mut owned = self.resources.registrations();
                 owned.publishers.push(spec.publisher()?);
-                self.merged_topics(owned)?;
+                prepared = Some(self.effective_desired(self.declared.clone(), owned)?);
                 let owner = self.resources.new_owner()?;
                 self.resources.declare_data_publication(owner, &spec)?;
                 ResourceResult::Owned { owner: owner.id() }
@@ -989,14 +990,14 @@ impl Agent {
                 }
                 let mut owned = self.resources.registrations();
                 owned.publishers.push(spec.publisher()?);
-                self.merged_topics(owned)?;
+                prepared = Some(self.effective_desired(self.declared.clone(), owned)?);
                 self.resources.retain_producer(&spec)?;
                 ResourceResult::Updated
             }
             ResourceCommand::ReceiveData { spec, source } => {
                 let mut owned = self.resources.registrations();
                 owned.subscribers.push(spec.subscriber(&source)?);
-                self.merged_topics(owned)?;
+                prepared = Some(self.effective_desired(self.declared.clone(), owned)?);
                 let owner = self.resources.new_owner()?;
                 self.resources.receive(owner, &spec, source)?;
                 ResourceResult::Owned { owner: owner.id() }
@@ -1044,7 +1045,11 @@ impl Agent {
                 ResourceResult::Updated
             }
         };
-        self.refresh_resources()?;
+        if let Some(desired) = prepared {
+            self.apply_desired(desired)?;
+        } else {
+            self.refresh_resources()?;
+        }
         if releasing
             && let Some(active) = self
                 .active
@@ -1540,7 +1545,7 @@ impl Agent {
         {
             return Err(crate::TrackResourceError::AlreadyOwned.into());
         }
-        let effective = self.effective_desired(&desired)?;
+        let effective = self.effective_desired(desired.clone(), self.resources.registrations())?;
         self.local_bindings.clear();
         for publication in &desired.publications {
             self.local_bindings
@@ -1550,30 +1555,15 @@ impl Agent {
         self.apply_desired(effective)
     }
 
-    fn merged_topics(
-        &self,
-        mut owned: crate::TopicRegistrations,
-    ) -> Result<crate::TopicRegistrations, AgentError> {
-        owned
-            .publishers
-            .extend(self.declared.topics.publishers.iter().cloned());
-        owned
-            .subscribers
-            .extend(self.declared.topics.subscribers.iter().cloned());
-        owned.normalize();
-        owned.publishers.dedup();
-        owned.subscribers.dedup();
-        owned.validate()?;
-        Ok(owned)
-    }
-
-    fn effective_desired(&mut self, declared: &DesiredState) -> Result<DesiredState, AgentError> {
-        let mut desired = declared.clone();
+    fn effective_desired(
+        &mut self,
+        mut desired: DesiredState,
+        owned: crate::TopicRegistrations,
+    ) -> Result<DesiredState, AgentError> {
         desired.publications.extend(self.resources.publications());
         for handle in self.resources.packets.values() {
             handle.intent.apply(&mut desired);
         }
-        let owned = self.resources.registrations();
         desired.topics.publishers.extend(owned.publishers);
         desired.topics.subscribers.extend(owned.subscribers);
         desired.normalize();
@@ -1593,7 +1583,8 @@ impl Agent {
         if self.resources.is_empty() && self.desired == self.declared {
             return Ok(());
         }
-        let effective = self.effective_desired(&self.declared.clone())?;
+        let effective =
+            self.effective_desired(self.declared.clone(), self.resources.registrations())?;
         self.apply_desired(effective)
     }
 
