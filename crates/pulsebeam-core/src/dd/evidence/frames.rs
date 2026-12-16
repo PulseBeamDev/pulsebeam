@@ -124,12 +124,6 @@ impl Frames {
                 .clone(),
         )
     }
-
-    pub fn is_consistent(&self, number: u64) -> bool {
-        self.frames
-            .get(&number)
-            .is_some_and(|frame| !frame.contradictory)
-    }
 }
 
 impl Frame {

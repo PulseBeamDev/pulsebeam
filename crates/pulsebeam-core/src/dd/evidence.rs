@@ -69,24 +69,6 @@ pub struct SourceContext {
 }
 
 impl SourceContext {
-    /// Demand may reference a recent authenticated attachment even while
-    /// local decode is suspended. The sender still has to prove that its
-    /// current packet matches that attachment's structure and active targets.
-    /// This does not restore any local descriptor or frame ancestry.
-    pub fn projection_demand_context(&self) -> Option<ProjectionContext> {
-        let (structure, reader) = match self.structure {
-            Some(structure) => (structure, &self.reader),
-            None => {
-                let interval = self.history.back()?;
-                (interval.structure, &interval.reader)
-            }
-        };
-        Some(ProjectionContext {
-            attachment: structure.attachment,
-            active_targets: reader.active_decode_targets(),
-        })
-    }
-
     /// Advance over a range proven not to change descriptor context, such as
     /// source padding or authenticated hop omissions. Uncovered loss cannot bridge it.
     pub fn bridge_context_neutral_before(

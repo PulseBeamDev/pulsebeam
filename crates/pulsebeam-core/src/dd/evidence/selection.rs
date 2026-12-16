@@ -87,13 +87,6 @@ impl FilteredBranch {
         self.target
     }
 
-    pub fn requested_targets(&self) -> super::TargetSet {
-        let current = super::TargetSet::single(self.target);
-        self.pending.map_or(current, |pending| {
-            current.union(super::TargetSet::single(pending))
-        })
-    }
-
     /// Request an explicit label. Allocation metadata can inform the caller's
     /// request but cannot replace qualified DD or forwarding evidence.
     pub fn select(&mut self, target: DecodeTarget) {

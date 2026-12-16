@@ -144,12 +144,12 @@ test_suite(
 rust_test(
     name = "dd_projection_wire_owner",
     crate_root = "qa/dd_projection_proof.rs",
-    srcs = ["qa/dd_projection_proof.rs"],
+    srcs = ["qa/dd_projection_proof.rs", "qa/temporal.rs"],
     size = "small",
     edition = crate_edition(),
     lint_config = ":lints",
     tags = ["block-network"],
-    deps = [":pulsebeam-core"],
+    deps = [":pulsebeam-core", "@crates//:arrayvec"],
 )
 
 test_suite(

@@ -7,11 +7,12 @@ use pulsebeam_core::dd::evidence::{
     ProjectionEvidence, Qualified, SourceContext, TargetSet,
 };
 use pulsebeam_core::dd::output::{Evidence, Mode, OutputMapper, Packet, Rejected, Retention};
-use pulsebeam_core::dd::temporal::TemporalDdSource;
+mod temporal;
 use pulsebeam_core::dd::{
     DecodeTargetIndication as Dti, DependencyDescriptorReader, DependencyDescriptorWriter,
-    MAX_DD_LEN, RawDependencyDescriptor,
+    MAX_DD_LEN,
 };
+use temporal::TemporalDdSource;
 
 // Wire literals, not generated with the production reader/writer. The prior L1T1
 // lease occupies ID 0. L1T3 maps source IDs 0..=2 to output IDs 1..=3, with
@@ -39,8 +40,8 @@ struct Ingress {
 }
 
 impl Ingress {
-    fn observe(&mut self, seq: u64, raw: &RawDependencyDescriptor) -> Option<Observation> {
-        let qualified = self.context.observe(seq, Some(&raw.0)).unwrap()?;
+    fn observe(&mut self, seq: u64, raw: &[u8]) -> Option<Observation> {
+        let qualified = self.context.observe(seq, Some(raw)).unwrap()?;
         let frame = self.frames.observe(seq, &qualified);
         Some(Observation(qualified, frame))
     }
@@ -83,15 +84,12 @@ fn packet(
     }
 }
 
-fn project(observed: &Observation, receiver: &Ingress, targets: TargetSet) -> bool {
-    let context = receiver.context.projection_demand_context().unwrap();
-    assert_eq!(
-        context,
-        ProjectionContext {
-            attachment: 100,
-            active_targets: 0b111,
-        },
-    );
+fn project(observed: &Observation, mask: u32) -> bool {
+    let targets = TargetSet::new(mask).unwrap();
+    let context = ProjectionContext {
+        attachment: 100,
+        active_targets: 0b111,
+    };
     ProjectionEvidence::new(&observed.0, observed.1)
         .is_some_and(|proof| proof.excludes(context, targets))
 }
@@ -142,6 +140,8 @@ fn run(history: History) {
         sender.observe(seq, raw).unwrap();
         let received = receiver.observe(seq, raw).unwrap();
         assert_eq!(received.1, FrameStatus::Resolved(0));
+        assert_eq!(received.0.structure_sequence, 100);
+        assert_eq!(received.0.active_targets, 0b111);
         assert_eq!(
             branch.offer(seq, received.1, Some(&received.0), |stage| {
                 assert_eq!(stage, enqueue);
@@ -159,15 +159,14 @@ fn run(history: History) {
 
     let top = temporal.next(false).unwrap();
     let top = sender.observe(102, &top).unwrap();
-    assert!(project(&top, &receiver, branch.requested_targets()));
+    assert!(project(&top, 0b001));
     // The omitted top layer consumes no sequence on the projected hop.
 
     let middle_target = DecodeTarget::new(1).unwrap();
     branch.select(middle_target);
-    assert_eq!(branch.requested_targets().mask(), 0b011);
     let middle = temporal.next(false).unwrap();
     let sent = sender.observe(103, &middle).unwrap();
-    assert!(!project(&sent, &receiver, branch.requested_targets()));
+    assert!(!project(&sent, 0b011));
     if history != History::Loss {
         let received = receiver.observe(102, &middle).unwrap();
         assert_eq!(received.1, FrameStatus::Resolved(2));
@@ -186,7 +185,6 @@ fn run(history: History) {
                 Decision::Entered,
             );
             assert_eq!(branch.selected_target(), middle_target);
-            assert_eq!(branch.requested_targets().mask(), 0b010);
             assert!(branch.confirm_forwarded(102));
         } else {
             assert_eq!(
@@ -200,11 +198,16 @@ fn run(history: History) {
     }
     let top = temporal.next(false).unwrap();
     let top = sender.observe(104, &top).unwrap();
-    assert!(project(&top, &receiver, branch.requested_targets()));
+    let demand = if history == History::Forwarded {
+        0b010
+    } else {
+        0b011
+    };
+    assert!(project(&top, demand));
 
     let base = temporal.next(false).unwrap();
     let sent = sender.observe(105, &base).unwrap();
-    assert!(!project(&sent, &receiver, branch.requested_targets()));
+    assert!(!project(&sent, demand));
     let received = receiver.observe(103, &base);
     if history == History::Loss {
         // Loss of projected position 102 remains visible after both exclusions.
@@ -265,10 +268,10 @@ fn run(history: History) {
 
     let top = temporal.next(false).unwrap();
     let top = sender.observe(106, &top).unwrap();
-    assert!(project(&top, &receiver, branch.requested_targets()));
+    assert!(project(&top, 0b010));
     let middle = temporal.next(false).unwrap();
     let sent = sender.observe(107, &middle).unwrap();
-    assert!(!project(&sent, &receiver, branch.requested_targets()));
+    assert!(!project(&sent, 0b010));
     let received = receiver.observe(104, &middle).unwrap();
     assert_eq!(received.1, FrameStatus::Resolved(6));
     assert_eq!(

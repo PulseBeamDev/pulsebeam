@@ -1,17 +1,6 @@
-//! Building Dependency Descriptors for a temporally scalable stream.
-//!
-//! A single spatial layer with `N` temporal layers ("L1T{N}") lets a forwarder
-//! shed frames to reach a lower frame rate: dropping the top temporal layer
-//! roughly halves the frame rate, and so on. This module builds the per-frame
-//! descriptors a sender attaches so the SFU knows which frames each decode target
-//! needs. It is codec-agnostic — a caller supplies each frame's temporal id and
-//! whether it is a keyframe; the codec bytes are separate.
-//!
-//! The structures mirror WebRTC's `ScalabilityStructureL1Tx`: decode target `k`
-//! contains temporal layers `0..=k`, so target 0 is the base layer alone and the
-//! top target is full frame rate.
+//! L1T1 through L1T3 inputs for the projection wire proof.
 
-use crate::dd::model::{
+use pulsebeam_core::dd::{
     DdFields, DecodeTargetIndication, DependencyDescriptor, FrameDependencyTemplate,
     TemplateDependencyStructure,
 };
@@ -108,7 +97,6 @@ fn structure_for(layers: u8) -> (TemplateDependencyStructure, &'static [u8]) {
 /// keyframes, advances the frame number, and cycles the temporal pattern.
 #[derive(Debug, Clone)]
 pub struct TemporalDdGenerator {
-    layers: u8,
     structure: TemplateDependencyStructure,
     pattern: &'static [u8],
     frame_number: u16,
@@ -121,7 +109,6 @@ impl TemporalDdGenerator {
         let layers = layers.clamp(1, MAX_TEMPORAL_LAYERS);
         let (structure, pattern) = structure_for(layers);
         Self {
-            layers,
             structure,
             pattern,
             frame_number: 0,
@@ -129,16 +116,8 @@ impl TemporalDdGenerator {
         }
     }
 
-    pub fn temporal_layers(&self) -> u8 {
-        self.layers
-    }
-
     pub fn decode_target_count(&self) -> u8 {
         self.structure.decode_target_count
-    }
-
-    pub fn structure(&self) -> &TemplateDependencyStructure {
-        &self.structure
     }
 
     /// The temporal id the next frame will carry.
@@ -182,7 +161,7 @@ impl TemporalDdGenerator {
         )]
         let template_id = ((template_index
             .saturating_add(usize::from(self.structure.template_id_offset)))
-            % crate::dd::model::MAX_TEMPLATES) as u8;
+            % pulsebeam_core::dd::MAX_TEMPLATES) as u8;
 
         let dd = DependencyDescriptor {
             start_of_frame: true,
@@ -206,32 +185,19 @@ impl TemporalDdGenerator {
     }
 }
 
-/// A ready-to-attach source of encoded Dependency Descriptors for an L1T{N}
-/// stream: pairs a [`TemporalDdGenerator`] with a persistent
-/// [`DependencyDescriptorWriter`] (the writer must persist so delta frames encode
-/// against the structure the keyframe taught it). One call per encoded frame
-/// yields the wire bytes to hang on the packet as a
-/// [`RawDependencyDescriptor`](crate::dd::RawDependencyDescriptor).
+/// The writer retains the attachment across packets and frames.
 #[derive(Debug)]
 pub struct TemporalDdSource {
     generator: TemporalDdGenerator,
-    writer: crate::dd::write::DependencyDescriptorWriter,
+    writer: pulsebeam_core::dd::DependencyDescriptorWriter,
 }
 
 impl TemporalDdSource {
     pub fn new(temporal_layers: u8) -> Self {
         Self {
             generator: TemporalDdGenerator::new(temporal_layers),
-            writer: crate::dd::write::DependencyDescriptorWriter::new(),
+            writer: pulsebeam_core::dd::DependencyDescriptorWriter::new(),
         }
-    }
-
-    pub fn temporal_layers(&self) -> u8 {
-        self.generator.temporal_layers()
-    }
-
-    pub fn decode_target_count(&self) -> u8 {
-        self.generator.decode_target_count()
     }
 
     /// A template structure may appear only on a frame's first RTP packet.
@@ -239,7 +205,7 @@ impl TemporalDdSource {
         &mut self,
         is_keyframe: bool,
         packet_count: usize,
-    ) -> Result<Vec<crate::dd::RawDependencyDescriptor>, crate::dd::DdWriteError> {
+    ) -> Result<Vec<Vec<u8>>, pulsebeam_core::dd::DdWriteError> {
         debug_assert!(packet_count > 0, "an encoded frame needs an RTP packet");
         let dd = self.generator.next(is_keyframe);
         let mut packets = Vec::with_capacity(packet_count);
@@ -251,20 +217,14 @@ impl TemporalDdSource {
                 packet_dd.attached_structure = None;
             }
 
-            let mut buf = [0u8; crate::dd::model::MAX_DD_LEN];
+            let mut buf = [0u8; pulsebeam_core::dd::MAX_DD_LEN];
             let n = self.writer.write(&packet_dd, &mut buf)?;
-            packets.push(crate::dd::RawDependencyDescriptor(
-                buf.get(..n)
-                    .ok_or(crate::dd::DdWriteError::Overflow)?
-                    .iter()
-                    .copied()
-                    .collect(),
-            ));
+            packets.push(buf[..n].to_vec());
         }
         Ok(packets)
     }
 
-    pub fn next(&mut self, is_keyframe: bool) -> Option<crate::dd::RawDependencyDescriptor> {
+    pub fn next(&mut self, is_keyframe: bool) -> Option<Vec<u8>> {
         self.next_frame(is_keyframe, 1).ok()?.into_iter().next()
     }
 }
@@ -273,8 +233,8 @@ impl TemporalDdSource {
 mod test {
     // Tests assert by panicking; the process ending is the mechanism.
     use super::*;
-    use crate::dd::read::DependencyDescriptorReader;
-    use crate::dd::write::DependencyDescriptorWriter;
+    use pulsebeam_core::dd::DependencyDescriptorReader;
+    use pulsebeam_core::dd::DependencyDescriptorWriter;
 
     /// Encode a descriptor and read it back through a fresh reader, asserting the
     /// decode-target membership survives — the property the SFU forwarder relies on.
@@ -382,7 +342,7 @@ mod test {
             .map(|kf| source.next(kf).expect("encodes within the length bound"))
             .collect();
 
-        let base = reader.read(&raws[0].0).expect("keyframe decodes");
+        let base = reader.read(&raws[0]).expect("keyframe decodes");
         assert_eq!(base.temporal_id(), 0);
         for dt in 0..3 {
             assert!(
@@ -392,10 +352,10 @@ mod test {
         }
 
         // The two T2 deltas belong only to the top target; the T1 delta to dt1+.
-        let d1 = reader.read(&raws[1].0).unwrap();
+        let d1 = reader.read(&raws[1]).unwrap();
         assert_eq!(d1.temporal_id(), 2);
         assert!(!d1.is_in_decode_target(0));
-        let d2 = reader.read(&raws[2].0).unwrap();
+        let d2 = reader.read(&raws[2]).unwrap();
         assert_eq!(d2.temporal_id(), 1);
         assert!(d2.is_in_decode_target(1));
         assert!(!d2.is_in_decode_target(0));
@@ -410,7 +370,7 @@ mod test {
         let mut reader = DependencyDescriptorReader::new();
 
         for (index, raw) in raws.iter().enumerate() {
-            let dd = reader.read(&raw.0).expect("descriptor parses");
+            let dd = reader.read(raw).expect("descriptor parses");
             assert_eq!(dd.start_of_frame, index == 0);
             assert_eq!(dd.end_of_frame, index + 1 == raws.len());
             assert_eq!(dd.attached_structure.is_some(), index == 0);

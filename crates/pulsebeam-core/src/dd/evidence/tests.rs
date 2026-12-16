@@ -67,26 +67,20 @@ fn reused_templates_after_a_gap_need_new_context() {
 }
 
 #[test]
-fn projection_demand_survives_a_gap_without_restoring_decode_evidence() {
+fn late_qualification_after_a_gap_never_restores_forward_context() {
     let mut writer = DependencyDescriptorWriter::new();
     let structure = structure_minimal();
     let entry = encode(&mut writer, &keyframe(&structure));
     let delta = encode(&mut writer, &delta(&structure, 0, 1));
     let mut source = SourceContext::default();
-    assert_eq!(source.projection_demand_context(), None);
     assert!(source.observe(100, Some(&entry)).unwrap().is_some());
-    let demand = source.projection_demand_context().unwrap();
-    assert_eq!(demand.attachment, 100);
-    assert!(source.observe(102, Some(&delta)).unwrap().is_none());
-    assert_eq!(source.projection_demand_context(), Some(demand));
+    assert!(source.observe(101, Some(&delta)).unwrap().is_some());
     assert!(source.observe(103, Some(&delta)).unwrap().is_none());
-    assert!(
-        source
-            .observe(100 + SEQUENCE_HISTORY, None)
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(source.projection_demand_context(), None);
+    let late = source.observe(101, Some(&delta)).unwrap().unwrap();
+    assert_eq!(late.structure_sequence, 100);
+    assert!(source.observe(104, Some(&delta)).unwrap().is_none());
+    source.observe(101 + SEQUENCE_HISTORY, None).unwrap();
+    assert!(source.qualify(101, Some(&delta)).unwrap().is_none());
 }
 
 #[test]
@@ -198,7 +192,6 @@ fn frame_conflict_is_sticky_and_history_is_bounded_across_wrap() {
         frames.observe_late(21, &evidence),
         FrameStatus::Contradictory(65_535)
     );
-    assert!(!frames.is_consistent(65_535));
     assert!(held.is_contradicted());
     assert!(frames.proof(65_535, 0).is_none());
     evidence.descriptor.frame_number = 511;
