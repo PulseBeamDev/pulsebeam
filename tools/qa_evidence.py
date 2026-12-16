@@ -369,12 +369,14 @@ REQUIRED_CHECKS = {
     "//tools:workflow_contract",
 }
 SIM_REPLAY_TARGETS = {
+    "//crates/pulsebeam-simulator:tcp_transport": "//crates/pulsebeam-simulator:tcp_replay",
     "//crates/pulsebeam-simulator:media_fast": "//:replay",
     "//crates/pulsebeam-simulator:membership_fast": "//crates/pulsebeam-simulator:membership_replay",
     "//crates/pulsebeam-simulator:regional_replay_contract": "//:replay",
     "//crates/pulsebeam-simulator:regional_discovery_reconnect": "//:replay",
 }
 WITNESSES = {
+    "//crates/pulsebeam-simulator:tcp_transport": ("simulation", (SIM_MANIFEST,)),
     "//crates/pulsebeam:catalog_watch_contract": ("tlc/rust-owner-replay", (r"catalog_watch_replay\.json",)),
     "//crates/pulsebeam-rtc:sctp_lifetime_proof": ("finite-enumeration+rust-owner-witnesses", (
         r"proof_receipt\.json",

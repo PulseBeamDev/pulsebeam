@@ -91,6 +91,8 @@ SIMULATION_JOBS = 4
 INCIDENT_CLI = "//crates/pulsebeam-cli:pulsebeam-cli"
 INCIDENT_ARGS = ["--incident-cli", "$(rootpath %s)" % INCIDENT_CLI]
 INCIDENT_DATA = [INCIDENT_CLI]
+REPLAY_ARGS = ["$(rootpath :sim_binary)"] + INCIDENT_ARGS
+REPLAY_DATA = [":sim_binary"] + INCIDENT_DATA
 
 ENDPOINT_MEDIA_CASES = {
     "taking_turns": "tests::audio::taking_turns_keeps_native_audio_receivers_source_bound_test",
@@ -111,8 +113,8 @@ ENDPOINT_MEDIA_CASES = {
     name = "endpoint_media_" + name,
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
-    args = ["$(rootpath :sim_binary)", "--exact", "--filter", case] + INCIDENT_ARGS,
-    data = [":sim_binary"] + INCIDENT_DATA,
+    args = REPLAY_ARGS + ["--exact", "--filter", case],
+    data = REPLAY_DATA,
     size = "small",
 ) for name, case in ENDPOINT_MEDIA_CASES.items()]
 
@@ -130,8 +132,8 @@ PUBLIC_RTC_CASES = {
     name = "public_rtc_" + name,
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
-    args = ["$(rootpath :sim_binary)", "--exact", "--filter", case],
-    data = [":sim_binary"],
+    args = REPLAY_ARGS + ["--exact", "--filter", case],
+    data = REPLAY_DATA,
     size = "small",
 ) for name, case in PUBLIC_RTC_CASES.items()]
 
@@ -157,11 +159,22 @@ rust_test(
     ],
     tags = ["manual"],
 )
+TCP_ARGS = ["$(rootpath :tcp_binary)", "--replay-target", "//crates/pulsebeam-simulator:tcp_replay"]
+
+py_binary(
+    name = "tcp_replay",
+    testonly = True,
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = TCP_ARGS,
+    data = [":tcp_binary"],
+)
+
 py_test(
     name = "tcp_transport",
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
-    args = ["$(rootpath :tcp_binary)"],
+    args = TCP_ARGS,
     data = [":tcp_binary"],
 )
 py_test(
@@ -440,15 +453,13 @@ test_suite(
     tests = [":production_soak"],
 )
 
-REPLAY_ARGS = ["$(rootpath :sim_binary)"] + INCIDENT_ARGS
-
 py_binary(
     name = "replay",
     testonly = True,
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
     args = REPLAY_ARGS,
-    data = [":sim_binary"] + INCIDENT_DATA,
+    data = REPLAY_DATA,
 )
 
 py_binary(

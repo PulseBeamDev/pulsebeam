@@ -150,13 +150,14 @@ class SimulationRunnerContract(unittest.TestCase):
         self.assertEqual(executed, [])
         self.assertIn("no non-ignored cases belong to partition", output)
 
-    def test_membership_bundles_keep_their_replay_owner(self):
-        owner = "//crates/pulsebeam-simulator:membership_replay"
-        status, _, output = self.invoke("--replay-target", owner)
-        self.assertEqual(status, 0, output)
-        self.assertEqual(self.manifest["replay_target"], owner)
-        self.assertTrue(all(replay["replay_target"] == owner for replay in self.replays))
-        self.assertTrue(all(owner in case["replay"] for case in self.manifest["cases"]))
+    def test_non_media_bundles_keep_their_replay_owner(self):
+        for target in ("membership_replay", "tcp_replay"):
+            owner = f"//crates/pulsebeam-simulator:{target}"
+            status, _, output = self.invoke("--replay-target", owner)
+            self.assertEqual(status, 0, output)
+            self.assertEqual(self.manifest["replay_target"], owner)
+            self.assertTrue(all(replay["replay_target"] == owner for replay in self.replays))
+            self.assertTrue(all(owner in case["replay"] for case in self.manifest["cases"]))
 
     def test_retired_modes_fail_instead_of_silently_changing_selection(self):
         for mode in ["fast", "slow", "all"]:

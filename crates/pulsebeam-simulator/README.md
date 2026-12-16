@@ -201,8 +201,8 @@ replay. Controlled peers do not replace browser or production evidence.
 
 - `./bazel test //crates/pulsebeam-simulator:fast` runs the complete simulator gate.
   Use `:media_fast` for media and `:mixed_topics` for Lite and Native topic
-  lifetimes. Membership has its own `:membership_fast` and
-  `:membership_replay` targets without native-media dependencies.
+  lifetimes. Replay `:membership_fast` bundles with `:membership_replay`
+  and `:tcp_transport` bundles with `:tcp_replay`. Neither requires native media.
 - `./bazel run //:replay -- --seed <seed> --exact --filter <name>` reproduces one media case.
   Add `--jobs <count>` to select workers or `--show-output` for grouped full traces;
   `RUST_LOG` controls diagnostic detail. Each invocation prints an owned bundle

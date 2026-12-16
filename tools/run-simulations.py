@@ -515,7 +515,8 @@ def execute(args, bundle, assess=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
-    parser.add_argument("--replay-target", choices=["//:replay", "//crates/pulsebeam-simulator:membership_replay"],
+    parser.add_argument("--replay-target", choices=["//:replay", "//crates/pulsebeam-simulator:membership_replay",
+                                                    "//crates/pulsebeam-simulator:tcp_replay"],
                         default="//:replay", help="Bazel owner for retained replay commands")
     parser.add_argument("--incident-cli", help="declared incident-report helper for media simulation")
     parser.add_argument("--artifacts-dir", help="persistent parent for a unique owned run; Bazel test outputs take precedence")
