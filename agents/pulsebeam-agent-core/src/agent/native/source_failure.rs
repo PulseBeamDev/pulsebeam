@@ -44,7 +44,7 @@ impl Agent {
         &mut self,
         resource: &Resource,
         confirmed: &state::ConfirmedState,
-    ) -> Result<(), AgentError> {
+    ) {
         let source = match resource {
             Resource::LogicalData(source) => source,
             // A failed physical install leaves the source lookup and its readers live.
@@ -56,7 +56,7 @@ impl Agent {
             {
                 source
             }
-            _ => return Ok(()),
+            _ => return,
         };
         let replacement = match &confirmed.value {
             Some(state::confirmed_state::Value::LogicalSubscription(subscription)) => Some(
@@ -89,18 +89,13 @@ impl Agent {
             );
         }
         if let Some(error) = source_failure {
-            let failed = self.resources.fail_receivers(Some(source), &error);
-            if !failed.is_empty() {
-                self.refresh_resources()?;
-                retired.extend(failed);
-            }
+            retired.extend(self.resources.fail_receivers(Some(source), &error));
         }
         if !retired.is_empty() {
             self.notifications.push_back(Notification::DataReady {
                 owners: retired.into_iter().map(crate::TrackOwner::id).collect(),
             });
         }
-        Ok(())
     }
 }
 

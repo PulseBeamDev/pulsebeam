@@ -1266,16 +1266,16 @@ pub(super) fn logical_payload<'a>(
 }
 
 pub(super) fn logical_payload_ready(session: &WebRtcSession, resource: &Resource) -> bool {
-    logical_payload(session, resource).is_some_and(|physical| {
-        physical
-            .rtp_receiver
-            .as_ref()
-            .is_some_and(|receiver| receiver.messages.is_some())
-            && installed_data_source(&session.state, physical).is_some()
-    })
+    logical_payload(session, resource)
+        .is_some_and(|physical| message_receiver_ready(session, physical))
 }
-pub(super) fn payload_ready(session: &WebRtcSession, physical: &PayloadChannel) -> bool {
-    physical.rtp_receiver.is_some() && installed_data_source(&session.state, physical).is_some()
+
+pub(super) fn message_receiver_ready(session: &WebRtcSession, physical: &PayloadChannel) -> bool {
+    physical
+        .rtp_receiver
+        .as_ref()
+        .is_some_and(|receiver| receiver.messages.is_some())
+        && installed_data_source(&session.state, physical).is_some()
 }
 
 fn installed_data_source<'a>(
@@ -2272,7 +2272,7 @@ impl Agent {
                         Resource::LogicalData(_) | Resource::ByteReception(_)
                     ) {
                         if evaluates_current {
-                            self.apply_data_read_failure(&resource, &confirmed)?;
+                            self.apply_data_read_failure(&resource, &confirmed);
                         }
                         self.intent_dirty = true;
                     }

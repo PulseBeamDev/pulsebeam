@@ -740,6 +740,7 @@ pub(crate) struct TrackResources {
     observations: BTreeMap<MediaObservationId, observation::MediaObservation>,
     producers: BTreeSet<TopicPublisher>,
     receivers: BTreeMap<TrackOwner, DataReceiver>,
+    receiver_demand_changed: bool,
     data_sets: BTreeMap<TrackOwner, Result<data_set::DataSetQueue, crate::ffi::ErrorInfo>>,
     intent_revisions: BTreeMap<TrackOwner, u64>,
 }
@@ -1901,6 +1902,10 @@ impl TrackResources {
             .or_else(|| receiver.queue.pop()))
     }
 
+    pub(crate) fn take_receiver_demand_change(&mut self) -> bool {
+        core::mem::take(&mut self.receiver_demand_changed)
+    }
+
     pub(crate) fn fail_receivers(
         &mut self,
         source: Option<&TrackSelector>,
@@ -1918,6 +1923,7 @@ impl TrackResources {
                 continue;
             }
             receiver.fail(TrackResourceError::ReceiveFailed(error.clone()));
+            self.receiver_demand_changed = true;
             ready.push(*owner);
         }
         if source.is_none() {
@@ -1946,6 +1952,7 @@ impl TrackResources {
                 return None;
             }
             reader.lose_continuity("Reliable source was retired");
+            self.receiver_demand_changed=true;
             Some(owner)
         }).collect()
     }
@@ -2025,6 +2032,7 @@ impl TrackResources {
                     mode,
                     event.for_reader(&subscriber.topic, mode)?,
                 );
+                self.receiver_demand_changed |= receiver.failure.is_some();
                 Some(owner.id())
             })
             .collect();

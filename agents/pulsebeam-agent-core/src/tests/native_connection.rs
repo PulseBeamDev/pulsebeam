@@ -235,66 +235,113 @@ pub(crate) const REMOTE_SOURCE: &str = "opaque/server/remote/source";
 
 #[test]
 fn ordered_browser_receiver_settles_an_observed_gap() {
-    let subscriber = subscriber("cursor", DataDelivery::Reliable);
-    let (mut agent, control) = control::connected();
-    let generation = control.generation;
-    let owner = receive_data_owner(&mut agent, &subscriber);
-    let track = control.lookup_data(&mut agent, &subscriber, REMOTE_SOURCE);
-    let request = control.prepare_data(&mut agent);
-    control.install(&mut agent, &request, 1, track);
-    let channel = control::data_channel(&request);
-    let message = |channel, payload| {
-        HostEvent::DataChannel(DataChannelEvent::Message {
-            generation,
-            channel,
-            binary: true,
-            payload,
-        })
-    };
-    let read = |agent: &mut Agent| agent.resource(ResourceCommand::ReadData { owner });
-    assert_eq!(
-        read(&mut agent).unwrap(),
-        ResourceResult::Event { event: None }
-    );
-
-    let packet = |rtp, record, marker, data| {
-        message(
-            channel,
-            browser_packet(browser_scope(channel), rtp, record, 0, marker, data),
-        )
-    };
-    agent.handle(packet(20, 2, true, b"A")).unwrap();
-    assert_eq!(
-        read(&mut agent).unwrap(),
-        ResourceResult::Event {
-            event: Some(DataEvent::Message {
-                participant_id: subscriber.participant_id.clone(),
-                track_id: subscriber.topic.clone(),
-                publication_id: REMOTE_SOURCE.into(),
-                delivery: crate::ffi::DataDelivery::Reliable,
-                sequence: 2,
-                data: b"A".to_vec(),
-            }),
+    for shared in [false, true] {
+        let subscriber = subscriber("cursor", DataDelivery::Reliable);
+        let (mut agent, control) = control::connected();
+        let generation = control.generation;
+        let owner = receive_data_owner(&mut agent, &subscriber);
+        if shared {
+            receive_data_owner(
+                &mut agent,
+                &TopicSubscriber {
+                    mode: DataDelivery::Latest,
+                    ..subscriber.clone()
+                },
+            );
         }
-    );
-    agent.handle(packet(21, 3, false, b"B")).unwrap();
-    agent.handle(packet(23, 4, true, b"C")).unwrap();
-    let (timer, after) = next_data_wake(&mut agent);
-    assert_eq!(after, Duration::from_secs(2));
-    assert_eq!(
-        read(&mut agent).unwrap(),
-        ResourceResult::Event { event: None }
-    );
-    agent
-        .handle_at(HostEvent::Timer(TimerEvent::Fired { timer }), after)
-        .unwrap();
-    control.lookup_data(&mut agent, &subscriber, REMOTE_SOURCE);
-    assert!(matches!(
-        read(&mut agent),
-        Err(AgentError::InvalidResource(TrackResourceError::ReceiveFailed(error)))
-            if error.code == crate::ffi::ErrorCode::ContinuityLost,
-    ));
-    assert_only_data_timers(&mut agent);
+        let track = control.lookup_data(&mut agent, &subscriber, REMOTE_SOURCE);
+        let request = control.prepare_data(&mut agent);
+        control.install(&mut agent, &request, 1, track);
+        let channel = control::data_channel(&request);
+        assert_eq!(
+            agent.snapshot().topics.subscribers.len(),
+            if shared { 2 } else { 1 }
+        );
+        assert!(
+            agent
+                .snapshot()
+                .topics
+                .subscribers
+                .iter()
+                .all(|status| status.channel == Some(channel) && status.publishers == 1)
+        );
+        let message = |channel, payload| {
+            HostEvent::DataChannel(DataChannelEvent::Message {
+                generation,
+                channel,
+                binary: true,
+                payload,
+            })
+        };
+        let read = |agent: &mut Agent| agent.resource(ResourceCommand::ReadData { owner });
+        assert_eq!(
+            read(&mut agent).unwrap(),
+            ResourceResult::Event { event: None }
+        );
+
+        let packet = |rtp, record, marker, data| {
+            message(
+                channel,
+                browser_packet(browser_scope(channel), rtp, record, 0, marker, data),
+            )
+        };
+        agent.handle(packet(20, 2, true, b"A")).unwrap();
+        assert_eq!(
+            read(&mut agent).unwrap(),
+            ResourceResult::Event {
+                event: Some(DataEvent::Message {
+                    participant_id: subscriber.participant_id.clone(),
+                    track_id: subscriber.topic.clone(),
+                    publication_id: REMOTE_SOURCE.into(),
+                    delivery: crate::ffi::DataDelivery::Reliable,
+                    sequence: 2,
+                    data: b"A".to_vec(),
+                }),
+            }
+        );
+        agent.handle(packet(21, 3, false, b"B")).unwrap();
+        agent.handle(packet(23, 4, true, b"C")).unwrap();
+        let (timer, after) = next_data_wake(&mut agent);
+        assert_eq!(after, Duration::from_secs(2));
+        assert_eq!(
+            read(&mut agent).unwrap(),
+            ResourceResult::Event { event: None }
+        );
+        agent
+            .handle_at(HostEvent::Timer(TimerEvent::Fired { timer }), after)
+            .unwrap();
+        assert_eq!(
+            agent.snapshot().topics.subscribers.len(),
+            usize::from(shared)
+        );
+        assert!(matches!(
+            read(&mut agent),
+            Err(AgentError::InvalidResource(TrackResourceError::ReceiveFailed(error)))
+                if error.code == crate::ffi::ErrorCode::ContinuityLost,
+        ));
+        if shared {
+            control.lookup_data(&mut agent, &subscriber, REMOTE_SOURCE);
+            assert_only_data_timers(&mut agent);
+            assert_eq!(
+                agent.snapshot().topics.subscribers[0].channel,
+                Some(channel)
+            );
+        } else {
+            let retirement = control.retirement(&mut agent);
+            assert_eq!(
+                retirement.intent.as_ref().unwrap().resource,
+                request.intent.as_ref().unwrap().resource
+            );
+            control.retire(&mut agent, &retirement);
+            assert_eq!(
+                next_without_data_timer(&mut agent),
+                Effect::Rtc(RtcEffect::CloseDataChannel {
+                    generation,
+                    channel
+                })
+            );
+        }
+    }
 }
 
 #[test]

@@ -1357,9 +1357,7 @@ impl Agent {
                 let resource = crate::native_state::Resource::ByteReception(selector);
                 let channel = *session.payload_resources.get(&resource)?;
                 let physical = session.payloads.get(&channel)?;
-                (physical.subscriber() == Some(registration)
-                    && native::payload_ready(session, physical))
-                .then_some(channel)
+                native::message_receiver_ready(session, physical).then_some(channel)
             });
             if status.channel != channel {
                 status.channel = channel;
@@ -1380,8 +1378,13 @@ impl Agent {
                 self.notifications.push_back(Notification::DataReady {
                     owners: failed.into_iter().map(TrackOwner::id).collect(),
                 });
-                self.refresh_resources()?;
             }
+        }
+        if self.resources.take_receiver_demand_change() {
+            // Inherited readers contribute demand without a topic registration.
+            self.intent_dirty = true;
+            self.refresh_resources()?;
+            self.request_reconciliation();
         }
         if self.transport != Transport::Lite {
             self.project_topic_bindings();

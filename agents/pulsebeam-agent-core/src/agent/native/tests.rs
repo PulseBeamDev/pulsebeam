@@ -886,7 +886,8 @@ fn opaque_installations_need_no_topic_hint_or_message_receiver() {
     assert_only_data_timers(&mut other);
     let active = other.active.webrtc_fixture_mut();
     let channel = logical_payload(active, &Resource::LogicalData(source)).unwrap();
-    assert!(payload_ready(active, channel));
+    assert!(installed_data_source(&active.state, channel).is_some());
+    assert!(channel.rtp_receiver.is_some());
     assert!(channel.rtp_receiver.as_ref().unwrap().messages.is_none());
     assert_eq!(active.payloads.len(), 1);
     let packet = PacketPayload {
