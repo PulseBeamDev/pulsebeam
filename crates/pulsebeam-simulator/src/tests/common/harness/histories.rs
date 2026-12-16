@@ -97,20 +97,6 @@ fn fault_target(index: u8) -> &'static str {
 
 impl Transition {
     fn bind(&mut self, handles: &PlanHandles) -> Result<()> {
-        let mut media = observed_media(handles)?;
-        // Remote watches can still show a retired publication when the same
-        // participant identity is admitted on a new connection.
-        let already_bound = self
-            .bindings
-            .iter()
-            .flat_map(|binding| {
-                binding
-                    .expected
-                    .publications()
-                    .map(|publication| publication.id)
-            })
-            .collect::<BTreeSet<_>>();
-        media.retain(|publication| !already_bound.contains(&publication.id));
         for (name, handle) in handles.iter().filter(|(_, h)| h.present) {
             let Some(observed) = observation(handle) else {
                 continue;
@@ -143,7 +129,7 @@ impl Transition {
                 topics: intent.topics,
                 media: Vec::new(),
             };
-            if !expected.bind_media(&media)? {
+            if !expected.bind_media(&observed.admitted_media)? {
                 continue;
             }
             self.bindings.push(Bound {
@@ -434,7 +420,7 @@ impl Transition {
                     .iter()
                     .map(|binding| (binding.name, binding.expected.connection))
                     .collect::<Vec<_>>(),
-                observed_media(handles),
+                observation(&handles[who]).map(|o| o.admitted_media),
             )
         })??;
         self.bind(handles)

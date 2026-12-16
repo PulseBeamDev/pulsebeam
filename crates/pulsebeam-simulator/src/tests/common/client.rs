@@ -3555,6 +3555,7 @@ pub struct ClientObservation {
     pub participants: BTreeSet<String>,
     pub publications: BTreeMap<String, CatalogPublication>,
     pub catalog_complete: bool,
+    pub admitted_media: Vec<CatalogPublication>,
     pub owned_receivers: Vec<OwnedReceiverEvidence>,
     pub data_publishers:
         BTreeMap<TopicPublisher, pulsebeam_agent_native::agent_core::ffi::DataPublicationState>,
@@ -3734,8 +3735,34 @@ impl ClientContext {
                     == Some(*generation)
             })
             .map(|(_, connection)| connection);
+        let admitted_media = self
+            .video_publication
+            .iter()
+            .chain(
+                self.audio_publication
+                    .iter()
+                    .map(|(publication, _)| publication),
+            )
+            .filter_map(|publication| {
+                use pulsebeam_agent_native::agent_core::ffi::PublicationAdmissionStatus;
+                let state = publication.state();
+                if state.closed
+                    || state.admission.status != PublicationAdmissionStatus::Admitted
+                    || state.admission.connection_generation != Some(snapshot.generation?.get())
+                {
+                    return None;
+                }
+                Some(CatalogPublication {
+                    id: state.admission.publication_id?,
+                    participant_id: local?.to_owned(),
+                    kind: state.kind,
+                    track_id: state.track_id,
+                })
+            })
+            .collect();
         ClientObservation {
             admission,
+            admitted_media,
             participants,
             publications,
             catalog_complete: self.catalog_complete,
@@ -3902,9 +3929,17 @@ impl ClientContext {
         self.catalog_participants.clear();
         if let Some(page) = state.page {
             anyhow::ensure!(!page.has_more(), "simulation catalog exceeds one page");
+            let mut ids = BTreeSet::new();
             for participant in page.participants() {
-                self.catalog_participants.insert(participant.id.clone());
+                anyhow::ensure!(
+                    self.catalog_participants.insert(participant.id.clone()),
+                    "duplicate participant in catalog"
+                );
                 for entry in participant.publications {
+                    anyhow::ensure!(
+                        ids.insert(entry.id.clone()),
+                        "duplicate publication in catalog"
+                    );
                     let kind = match entry.kind {
                         CatalogPublicationKind::Audio => MediaKind::Audio,
                         CatalogPublicationKind::Video => MediaKind::Video,
@@ -3912,15 +3947,14 @@ impl ClientContext {
                             let Some(delivery) = topic_delivery else {
                                 continue;
                             };
-                            self.data_catalog.insert(
-                                (
-                                    participant.id.clone(),
-                                    TopicPublisher {
-                                        topic: entry.track_id,
-                                        mode: delivery,
-                                    },
-                                ),
-                                entry.id,
+                            let publisher = TopicPublisher {
+                                topic: entry.track_id,
+                                mode: delivery,
+                            };
+                            let key = (participant.id.clone(), publisher);
+                            anyhow::ensure!(
+                                self.data_catalog.insert(key, entry.id).is_none(),
+                                "duplicate data publisher in catalog"
                             );
                             continue;
                         }

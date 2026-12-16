@@ -5122,39 +5122,7 @@ fn get_handle<'a>(
         .ok_or_else(|| anyhow::anyhow!("step \"{step_desc}\": unknown participant \"{name}\""))
 }
 
-fn observed_media(
-    handles: &PlanHandles,
-) -> anyhow::Result<Vec<pulsebeam_agent_native::agent_core::Publication>> {
-    let mut catalog = BTreeMap::new();
-    for handle in handles.values().filter(|handle| handle.present) {
-        let observation = handle.shared.observation.lock().unwrap();
-        let Some(observation) = observation.as_ref() else {
-            continue;
-        };
-        let generation = observation
-            .snapshot
-            .generation
-            .map(pulsebeam_agent_core::Generation::get);
-        let owned = observation
-            .owned_receivers
-            .iter()
-            .filter(|evidence| Some(evidence.track.generation) == generation)
-            .map(|evidence| &evidence.publication);
-        for descriptor in observation.publications.values().chain(owned) {
-            if let Some(previous) = catalog.insert(descriptor.id.clone(), descriptor.clone()) {
-                anyhow::ensure!(
-                    previous == *descriptor,
-                    "conflicting public catalog descriptor: {}",
-                    descriptor.id
-                );
-            }
-        }
-    }
-    Ok(catalog.into_values().collect())
-}
-
 fn expected_state(handles: &PlanHandles) -> anyhow::Result<super::oracle::ApplicationStateOracle> {
-    let media = observed_media(handles)?;
     let mut participants = Vec::new();
     for (name, handle) in handles {
         if !handle.may_remain_discovered() {
@@ -5186,7 +5154,7 @@ fn expected_state(handles: &PlanHandles) -> anyhow::Result<super::oracle::Applic
             media: Vec::new(),
             topics: intent.topics,
         };
-        let bound = participant.bind_media(&media)?;
+        let bound = participant.bind_media(&observation.admitted_media)?;
         let has_observer = handles.values().any(|other| {
             other.present
                 && other.room_name == handle.room_name

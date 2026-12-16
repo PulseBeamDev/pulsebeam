@@ -6,7 +6,7 @@ use pulsebeam_agent_native::agent_core::{
 use pulsebeam_core::identity::{ConnectionId, ParticipantId, PublicationKey, TrackKind};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Admission and public catalog descriptors bind opaque identities. Kind,
+/// Publisher admission binds opaque identities independently of the receiver catalog. Kind,
 /// label, ownership and receive intent remain plan-derived; media origin is
 /// independently authenticated from actual encoded bytes.
 #[derive(Clone, Debug)]
@@ -26,7 +26,7 @@ pub struct ExpectedParticipant {
 }
 
 impl ExpectedParticipant {
-    pub fn bind_media(&mut self, catalog: &[Publication]) -> Result<bool> {
+    pub fn bind_media(&mut self, admitted: &[Publication]) -> Result<bool> {
         self.media.clear();
         for (enabled, kind, label) in [
             (self.video, MediaKind::Video, self.video_label.as_str()),
@@ -35,7 +35,7 @@ impl ExpectedParticipant {
             if !enabled {
                 continue;
             }
-            let mut descriptors = catalog.iter().filter(|publication| {
+            let mut descriptors = admitted.iter().filter(|publication| {
                 publication.participant_id == self.id.as_str()
                     && publication.kind == kind
                     && publication.track_id == label
@@ -136,6 +136,11 @@ impl ApplicationStateOracle {
         ensure!(
             snapshot.connection == ConnectionState::Connected,
             "required application client is not connected"
+        );
+        ensure!(observation.catalog_complete, "discovery is not live");
+        ensure!(
+            observation.admission.is_some() && observation.admission == observer.connection,
+            "wrong receiver admission"
         );
         ensure!(
             snapshot.participant_id.as_deref() == Some(observer.id.as_str()),

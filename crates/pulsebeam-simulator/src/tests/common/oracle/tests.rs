@@ -59,6 +59,7 @@ fn fixture() -> (ApplicationStateOracle, ClientObservation) {
         model,
         ClientObservation {
             admission: Some(receiver_connection),
+            catalog_complete: true,
             participants: BTreeSet::from([publisher.as_str().to_owned()]),
             publications: BTreeMap::from([(publication.id.clone(), publication)]),
             snapshot,
@@ -311,6 +312,17 @@ fn client_oracle_rejects_wrong_missing_duplicate_and_stale_assignments() {
         )
         .unwrap();
     let mutations: &[Mutation<ClientObservation>] = &[
+        ("retired connection", |state| {
+            state.admission = Some(ConnectionId::new());
+        }),
+        ("incomplete discovery", |state| {
+            state.catalog_complete = false;
+        }),
+        ("stale catalog and assignment", |state| {
+            let source = state.snapshot.video_mapping.get_mut(&0).unwrap();
+            source.id = pulsebeam_core::identity::PublicationId::mint().as_str();
+            state.publications = BTreeMap::from([(source.id.clone(), source.clone())]);
+        }),
         ("disconnected client", |state| {
             state.snapshot.connection = ConnectionState::Disconnected;
         }),
@@ -514,7 +526,7 @@ fn publishers_must_install_each_declared_data_track() {
 }
 
 #[test]
-fn public_catalog_binding_preserves_opaque_identity_and_declared_constraints() {
+fn publisher_admission_preserves_opaque_identity_and_declared_constraints() {
     let (model, client) = fixture();
     let mut publisher = model.participants[0].clone();
     let mut descriptors = client.publications.values().cloned().collect::<Vec<_>>();
