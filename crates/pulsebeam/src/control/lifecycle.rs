@@ -2285,14 +2285,24 @@ mod tests {
                 } else {
                     expected.remove(&target);
                 }
-                if step % 5 == 4 {
-                    lifecycle.unsubscribe_owned(room(1), connection, reference, &registry);
+                let changed = if step % 5 == 4 {
+                    lifecycle.unsubscribe_owned(room(1), connection, reference, &registry)
                 } else {
                     lifecycle.set_owned_subscription(
                         connection,
                         request(if index == 0 { 2 } else { 3 }, reference, enabled),
                         &registry,
-                    );
+                    )
+                };
+                for operation in changed.into_iter().flat_map(|outcome| outcome.operations) {
+                    if let TrackLifecycleOperation::Revoke(_, Some(done)) = operation
+                        && socket == 0
+                    {
+                        done.send(()).unwrap();
+                    }
+                }
+                if let Some(group) = lifecycle.draining.get(&publication) {
+                    assert!(group.pending.len() <= 1);
                 }
                 if let Some(grant) = previous {
                     assert_eq!(lifecycle.is_current_fabric_grant(&grant), enabled);
@@ -2308,7 +2318,13 @@ mod tests {
             }
             let grants = lifecycle.viewers(publication).cloned().collect::<Vec<_>>();
             registry.remove_participant(&participant(2)).unwrap();
-            lifecycle.remove_connection(Some(endpoint(2, 1)), receivers[0], &registry);
+            let (_, removed) =
+                lifecycle.remove_connection(Some(endpoint(2, 1)), receivers[0], &registry);
+            for operation in removed.into_iter().flat_map(|outcome| outcome.operations) {
+                if let TrackLifecycleOperation::Revoke(_, Some(done)) = operation {
+                    done.send(()).unwrap();
+                }
+            }
             for grant in &grants {
                 assert_eq!(grant.is_live(), grant.connection() == receivers[1]);
             }
@@ -2318,6 +2334,8 @@ mod tests {
             let end = lifecycle
                 .unpublish(endpoint(1, 1), publication, &registry)
                 .unwrap();
+            assert!(!lifecycle.draining.contains_key(&publication));
+            assert_eq!(end.writers.failed, socket != 0);
             let mut revoked = std::collections::BTreeSet::new();
             let mut ended = std::collections::BTreeSet::new();
             for operation in end.operations {

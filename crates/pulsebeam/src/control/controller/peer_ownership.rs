@@ -1022,7 +1022,7 @@ impl ControllerActor {
             self.terminate_incarnation(
                 endpoint.participant,
                 previous,
-                true,
+                None,
                 ConnectionEnd::Replaced(None),
             );
         }
@@ -1045,7 +1045,7 @@ impl ControllerActor {
         self.terminate_incarnation(
             endpoint.participant,
             previous,
-            true,
+            None,
             ConnectionEnd::Replaced(Some(winner.connection())),
         );
     }

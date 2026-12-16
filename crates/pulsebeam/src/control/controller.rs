@@ -1435,7 +1435,7 @@ impl ControllerActor {
                 self.terminate_incarnation(
                     incarnation.participant,
                     meta,
-                    true,
+                    None,
                     ConnectionEnd::Replaced(Some(winner.connection())),
                 );
             }
@@ -1755,7 +1755,7 @@ impl ControllerActor {
                 self.terminate_incarnation(
                     incarnation.participant,
                     meta,
-                    true,
+                    None,
                     ConnectionEnd::Closed,
                 );
             } else if prepared || !cutoffs.is_empty() || self.ownership.has_incarnation(incarnation)
@@ -2278,7 +2278,7 @@ impl ControllerActor {
             self.terminate_incarnation(
                 participant,
                 meta.clone(),
-                true,
+                None,
                 ConnectionEnd::AuthorizationRevoked,
             );
             return Err(ControllerError::AuthorizationRejected);
@@ -2312,21 +2312,36 @@ impl ControllerActor {
 
 impl ControllerActor {
     fn publish_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
+        self.stage_lifecycle(outcome, None);
+    }
+
+    fn stage_lifecycle(
+        &mut self,
+        outcome: TrackLifecycleOutcome,
+        displaced: Option<(ConnectionId, &EndpointControl)>,
+    ) {
         if let Some(scope) = outcome.withdraw_import
             && let Some(links) = &mut self.links
         {
             links.withdraw_import(scope);
         }
         for operation in outcome.operations {
-            self.stage_operation(operation);
+            let connection = operation.connection();
+            // Replacement already removed the old registry row. Its FIFO still
+            // owns any final writer disposition, never the winner's FIFO.
+            let control = match (&operation, displaced) {
+                (TrackLifecycleOperation::Revoke(..), Some((old, route))) if connection == old => {
+                    Some(route)
+                }
+                _ => self.core.registry.control(connection),
+            };
+            if let Some(control) = control {
+                self.stage_operation(operation, control);
+            }
         }
     }
 
-    fn stage_operation(&mut self, op: TrackLifecycleOperation) {
-        let connection = op.connection();
-        let Some(control) = self.core.registry.control(connection) else {
-            return;
-        };
+    fn stage_operation(&self, op: TrackLifecycleOperation, control: &EndpointControl) {
         let change =
             match op {
                 TrackLifecycleOperation::ParticipantEffect {
@@ -2949,7 +2964,7 @@ impl ControllerActor {
                 return Err(ControllerError::SourceUnavailable);
             }
         }
-        let previous = if let Some(room) = pending.scope.joined_room() {
+        if let Some(room) = pending.scope.joined_room() {
             self.commit_candidate(
                 participant_id,
                 room,
@@ -2958,7 +2973,7 @@ impl ControllerActor {
                 pending.authorization,
                 pending.profile,
                 wall_now,
-            )?
+            )?;
         } else {
             let lease = pending.authorization;
             if !lease.matches_scope(pending.scope, participant_id) {
@@ -2979,16 +2994,6 @@ impl ControllerActor {
                 )
                 .map_err(|_| ControllerError::Superseded)?;
             self.record_admitted_authorization(installed.connection);
-            None
-        };
-        if let Some(previous) = previous {
-            self.retire_defeated_lineage(&previous, pending.claim);
-            self.terminate_incarnation(
-                participant_id,
-                previous,
-                false,
-                ConnectionEnd::Replaced(Some(installed.connection)),
-            );
         }
         if let Some(mut native) = pending.native {
             self.core.registry.mark_native_rtc(installed.connection);
@@ -3052,7 +3057,7 @@ impl ControllerActor {
         authorization: AuthorizationLease,
         profile: SignalingProtocol,
         wall_now: SystemTime,
-    ) -> Result<Option<crate::control::registry::ParticipantMeta>, ControllerError> {
+    ) -> Result<(), ControllerError> {
         let connection_id = claim.connection();
         if !authorization.matches_endpoint(room, participant_id)
             || !authorization.allows_current_room()
@@ -3080,6 +3085,15 @@ impl ControllerActor {
             .commit_ranked_candidate(participant_id, room, binding, claim, profile, authorization)
             .map_err(|_| ControllerError::Superseded)?;
         self.record_admitted_authorization(connection_id);
+        if let Some(previous) = previous {
+            self.retire_defeated_lineage(&previous.meta, claim);
+            self.terminate_incarnation(
+                participant_id,
+                previous.meta,
+                Some(previous.control),
+                ConnectionEnd::Replaced(Some(connection_id)),
+            );
+        }
         // The claim occupies the endpoint even before any source is ready.
         self.announce_ownership_change();
         self.reconcile_peer_source_changes(
@@ -3093,7 +3107,7 @@ impl ControllerActor {
                 work.superseded = true;
             }
         }
-        Ok(previous)
+        Ok(())
     }
 
     fn announce_ownership_change(&mut self) {
@@ -3213,14 +3227,14 @@ impl ControllerActor {
         else {
             return;
         };
-        self.terminate_incarnation(participant, meta, true, ConnectionEnd::Closed);
+        self.terminate_incarnation(participant, meta, None, ConnectionEnd::Closed);
     }
 
     fn terminate_incarnation(
         &mut self,
         participant: ParticipantId,
         meta: crate::control::registry::ParticipantMeta,
-        remove_current: bool,
+        displaced: Option<EndpointControl>,
         end: ConnectionEnd,
     ) {
         self.ownership.withdraw_incarnation(
@@ -3247,8 +3261,12 @@ impl ControllerActor {
             self.observe_native_source(&source, false);
         }
         for outcome in outcomes {
-            self.publish_track_lifecycle(outcome);
+            self.stage_lifecycle(
+                outcome,
+                displaced.as_ref().map(|route| (meta.connection_id, route)),
+            );
         }
+        let remove_current = displaced.is_none();
         if remove_current {
             let _ = self
                 .core
@@ -3311,7 +3329,7 @@ impl ControllerActor {
                 self.terminate_incarnation(
                     work.participant_id,
                     meta,
-                    true,
+                    None,
                     ConnectionEnd::AuthorizationExpired,
                 );
             } else if let Ok(lease) = lease.refresh_at(wall_now, runtime_now) {
@@ -3424,7 +3442,7 @@ mod replacement_tests {
             authorization: AuthorizationLease,
             profile: SignalingProtocol,
             wall_now: SystemTime,
-        ) -> Result<Option<crate::control::registry::ParticipantMeta>, ControllerError> {
+        ) -> Result<(), ControllerError> {
             let room = ProjectRoomKey {
                 project: authorization.authority.project_id,
                 room: room_id,
@@ -4286,7 +4304,7 @@ mod replacement_tests {
                 CloseReason::AuthorizationRevoked
             } else {
                 let replacement = actor.core.reserve_transport(socket);
-                let previous = actor
+                actor
                     .commit_reserved_candidate(
                         participant,
                         room,
@@ -4296,14 +4314,7 @@ mod replacement_tests {
                         SignalingProtocol::State,
                         wall,
                     )
-                    .unwrap()
                     .unwrap();
-                actor.terminate_incarnation(
-                    participant,
-                    previous,
-                    false,
-                    ConnectionEnd::Replaced(None),
-                );
                 CloseReason::ParticipantReplaced
             };
             assert!(
@@ -4748,7 +4759,7 @@ mod replacement_tests {
             },
         );
         let transport = actor.core.reserve_transport(SocketId::new(0));
-        let previous = actor
+        actor
             .commit_reserved_candidate(
                 participant_id,
                 room_id,
@@ -4765,14 +4776,7 @@ mod replacement_tests {
                 SignalingProtocol::State,
                 UNIX_EPOCH,
             )
-            .unwrap()
             .unwrap();
-        actor.terminate_incarnation(
-            participant_id,
-            previous,
-            false,
-            ConnectionEnd::Replaced(None),
-        );
         assert!(actor.retiring_native.contains_key(&connection_id(1)));
         let authorization = VerifiedAuthorization {
             token_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
@@ -6105,6 +6109,71 @@ mod replacement_tests {
             EndpointEvent::TrackUnpublished(received.meta().clone()),
         ));
 
+        let displaced = make_track(4);
+        actor.handle_endpoint_event((
+            connection_id(1),
+            EndpointEvent::TrackPublished(displaced.clone()),
+        ));
+        actor.handle_endpoint_event((
+            connection_id(3),
+            EndpointEvent::OwnedSubscriptionSet {
+                request: super::super::topology::OwnedSubscription {
+                    source_room: ProjectRoomKey::fixture(room_id),
+                    subscriber,
+                    reference: 4,
+                    track: displaced.id(),
+                    lifetime: actor.lifecycle.lifetime(displaced.id()),
+                    enabled: true,
+                },
+            },
+        ));
+        let address = actor.core.reserve_transport(SocketId::new(1));
+        actor
+            .commit_reserved_candidate(
+                subscriber,
+                room_id,
+                address,
+                connection_id(4),
+                AuthorizationLease::fixture(ProjectRoomKey::fixture(room_id).into(), subscriber),
+                SignalingProtocol::Whip,
+                SystemTime::now(),
+            )
+            .unwrap();
+        actor.handle_endpoint_event((
+            connection_id(1),
+            EndpointEvent::OwnedTrackUnpublished {
+                meta: displaced.meta().clone(),
+                reference: 4,
+            },
+        ));
+        let withdraw = subscriber_input
+            .changes()
+            .find_map(|change| match change {
+                EndpointChange::Fence(WriterFence::Revoke(grant, Some(done)))
+                    if grant.publication() == displaced.id() =>
+                {
+                    Some(done)
+                }
+                _ => None,
+            })
+            .unwrap();
+        pulsebeam_runtime::task::yield_now().await;
+        assert!(actor.deletion_rx.try_recv().is_err());
+        withdraw.send(()).unwrap();
+        for _ in 0..2 {
+            let completed = actor.deletion_rx.recv().await.unwrap();
+            actor.release_deletion(completed);
+        }
+        actor.service_native_connections();
+        assert!(matches!(
+            endpoints[0].command().unwrap().into_action(),
+            crate::control::native::ExecutionAction::Cutoff {
+                reference: 4,
+                success: true
+            }
+        ));
+        assert_eq!(actor.deletion_bytes, 0);
+
         let rejected = make_track(3);
         actor.handle_endpoint_event((
             connection_id(1),
@@ -7080,7 +7149,7 @@ mod replacement_tests {
             participant_id,
         );
         let current_transport = actor.core.reserve_transport(SocketId::new(0));
-        let previous = actor
+        actor
             .commit_reserved_candidate(
                 participant_id,
                 room_id,
@@ -7090,14 +7159,7 @@ mod replacement_tests {
                 SignalingProtocol::State,
                 UNIX_EPOCH,
             )
-            .unwrap()
             .unwrap();
-        actor.terminate_incarnation(
-            participant_id,
-            previous,
-            false,
-            ConnectionEnd::Replaced(None),
-        );
 
         actor.authorization_expiries.insert(old_work);
         actor.expire_authorizations(
@@ -7134,7 +7196,7 @@ mod replacement_tests {
                 room_id,
                 participant_id,
             );
-            let previous = actor
+            actor
                 .commit_reserved_candidate(
                     participant_id,
                     room_id,
@@ -7145,14 +7207,6 @@ mod replacement_tests {
                     UNIX_EPOCH,
                 )
                 .unwrap();
-            if let Some(previous) = previous {
-                actor.terminate_incarnation(
-                    participant_id,
-                    previous,
-                    false,
-                    ConnectionEnd::Replaced(None),
-                );
-            }
         }
 
         let current = actor

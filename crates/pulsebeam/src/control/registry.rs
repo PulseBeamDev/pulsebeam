@@ -36,9 +36,9 @@ struct RoomParticipants {
     ordered: BTreeMap<String, ParticipantId>,
 }
 
-struct Registered {
-    meta: ParticipantMeta,
-    control: Control,
+pub(super) struct Registered {
+    pub(super) meta: ParticipantMeta,
+    pub(super) control: Control,
 }
 
 pub struct RoomRegistry {
@@ -227,6 +227,7 @@ impl RoomRegistry {
             profile,
             AuthorizationLease::fixture(room_id.into(), participant_id),
         )
+        .map(|previous| previous.map(|record| record.meta))
     }
 
     /// Atomically installs a prepared local joined claim, using its validated
@@ -239,7 +240,7 @@ impl RoomRegistry {
         claim: ClaimRank,
         profile: SignalingProtocol,
         authorization: AuthorizationLease,
-    ) -> Result<Option<ParticipantMeta>, CommitCandidateError> {
+    ) -> Result<Option<Registered>, CommitCandidateError> {
         let connection_id = claim.connection();
         let endpoint = EndpointKey {
             room: room_id,
@@ -319,13 +320,11 @@ impl RoomRegistry {
         endpoint: EndpointKey,
         control: Control,
         meta: ParticipantMeta,
-    ) -> Option<ParticipantMeta> {
+    ) -> Option<Registered> {
         let previous = self.endpoints.insert(endpoint, meta.connection_id);
         self.connections
             .insert(meta.connection_id, Registered { meta, control });
-        previous
-            .and_then(|connection| self.connections.remove(&connection))
-            .map(|record| record.meta)
+        previous.and_then(|connection| self.connections.remove(&connection))
     }
 
     #[cfg(test)]
@@ -860,11 +859,11 @@ mod tests {
         let successor = root.successor(connection_id(1)).unwrap();
         assert!(install(root, 1).unwrap().is_none());
         let predecessor = install(successor, 2).unwrap().unwrap();
-        assert_eq!(predecessor.connection_id, root.connection());
-        assert_eq!(
+        assert_eq!(predecessor.meta.connection_id, root.connection());
+        assert!(matches!(
             install(ClaimRank::root(connection_id(3)), 3),
             Err(CommitCandidateError::Superseded)
-        );
+        ));
         assert_eq!(
             registry.get_participant(&participant).unwrap().claim,
             Some(successor)
