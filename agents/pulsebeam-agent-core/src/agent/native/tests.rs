@@ -326,7 +326,7 @@ fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
         ..Default::default()
     };
     agent
-        .command(AgentCommand::ReplaceDesired(desired.clone()))
+        .command(AgentCommand::replace_desired(desired.clone()))
         .unwrap();
     resolve(&mut agent, "z-source");
     let Effect::Rtc(RtcEffect::AllocateMedia {
@@ -341,7 +341,7 @@ fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
     desired.revision += 1;
     desired.audio.selected.push(select("a-source"));
     agent
-        .command(AgentCommand::ReplaceDesired(desired))
+        .command(AgentCommand::replace_desired(desired))
         .unwrap();
     resolve(&mut agent, "a-source");
     assert_only_data_timers(&mut agent);
@@ -500,7 +500,7 @@ fn bootstrap_receiver_checks_the_effective_source_format_before_claiming() {
     screen.selector.as_mut().unwrap().track_id = "screen".into();
     desired.video.push(screen);
     agent
-        .command(AgentCommand::ReplaceDesired(desired))
+        .command(AgentCommand::replace_desired(desired))
         .unwrap();
     let queries = [control.next(&mut agent), control.next(&mut agent)];
     for query in queries {

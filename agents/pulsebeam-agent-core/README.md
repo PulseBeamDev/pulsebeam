@@ -177,15 +177,14 @@ chooses its own delivery policy. Readers of the same publication share packet
 assembly but retain independent delivery policies. Hosts own browser
 objects, pending reads, and physical teardown.
 
-`Agent::send_data` admits owned binary payloads and retains producer interest for
-the Agent lifetime. Binding and dispatch wait is bounded to ten seconds, with at
-most 256 pending sends per publisher and a 65,536-byte payload limit. Dispatch
-cancels the admission deadline; host acceptance or failure then settles the
-returned ticket through `Notification::DataSendFinished`. Success is not a remote
-receipt acknowledgment. Latest
-supersession, disconnect, terminal or channel failure, binding replacement,
-timeout, and host rejection settle affected tickets without retargeting bytes.
-`AgentCommand::SendTopic` reports local queue admission only.
+`Agent::send_data` accepts binary messages up to 65,536 bytes. During join,
+up to 256 sends per publisher can wait up to ten seconds for a binding.
+Disconnect, terminal failure, replacement or timeout can end that wait.
+With an active session, the publisher needs an installed binding.
+
+`Notification::DataSendFinished` reports whether the local message queue
+accepted the send. Success does not guarantee a host write or remote receipt.
+Later supersession or transport failure cannot change that result.
 
 Report host failures through `Agent::host_failed` rather than overriding a
 snapshot. Core owns failure notification, pending-send rejection, and explicit

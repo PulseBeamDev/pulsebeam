@@ -153,7 +153,7 @@ pub async fn exchange(
         ..Default::default()
     };
     let mut opaque = Exchange::install(&mut desired, room, peer);
-    lite.command(AgentCommand::ReplaceDesired(desired))?;
+    lite.command(AgentCommand::replace_desired(desired))?;
     lite.lifecycle(&http, JoinCheck::Ordinary, false).await?;
     loop {
         let now = Instant::now();

@@ -126,7 +126,7 @@ pub(super) async fn join_at(
     )
     .await?;
     client.video_forwarding = forwarding;
-    client.command(AgentCommand::ReplaceDesired(intent))?;
+    client.command(AgentCommand::replace_desired(intent))?;
     client
         .lifecycle(&Placement, JoinCheck::Ordinary, false)
         .await?;
@@ -299,7 +299,7 @@ pub(super) async fn replace(client: &mut Client, intent: &mut DesiredState) -> R
         .revision
         .checked_add(1)
         .context("intent revision exhausted")?;
-    client.command(AgentCommand::ReplaceDesired(intent.clone()))?;
+    client.command(AgentCommand::replace_desired(intent.clone()))?;
     client
         .lifecycle(&Placement, JoinCheck::Ordinary, false)
         .await

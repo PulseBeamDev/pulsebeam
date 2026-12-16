@@ -66,7 +66,7 @@ pub use model::{
 pub use signaling::SignalingError;
 pub use topic::{
     DataSendFailure, MAX_TOPIC_CHANNELS, MAX_TOPIC_PAYLOAD_BYTES, TOPIC_SEND_QUEUE_CAPACITY,
-    TopicError, TopicPublisher, TopicPublisherStatus, TopicRegistrations, TopicSend, TopicSnapshot,
+    TopicError, TopicPublisher, TopicPublisherStatus, TopicRegistrations, TopicSnapshot,
     TopicSubscriber, TopicSubscriberStatus,
 };
 pub(crate) use track::TrackResources;

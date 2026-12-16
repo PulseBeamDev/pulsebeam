@@ -155,7 +155,7 @@ fn reconcile(bindings: &Bindings, agent: &Agent, control: &mut ResourceControl) 
 
 fn replace_topics(agent: &mut Agent, revision: u64, topics: TopicRegistrations) {
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision,
             connected: true,
             topics,

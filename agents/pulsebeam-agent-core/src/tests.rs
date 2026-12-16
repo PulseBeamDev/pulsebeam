@@ -183,7 +183,7 @@ fn desired_video_intent_logs_only_accepted_semantic_changes() {
 
     let _ = take_video_intent_logs();
     agent
-        .command(AgentCommand::ReplaceDesired(initial.clone()))
+        .command(AgentCommand::replace_desired(initial.clone()))
         .unwrap();
     assert_eq!(
         take_video_intent_logs(),
@@ -194,7 +194,7 @@ fn desired_video_intent_logs_only_accepted_semantic_changes() {
     unrelated_change.revision = 2;
     unrelated_change.audio.pinned.clear();
     agent
-        .command(AgentCommand::ReplaceDesired(unrelated_change.clone()))
+        .command(AgentCommand::replace_desired(unrelated_change.clone()))
         .unwrap();
     assert!(take_video_intent_logs().is_empty());
 
@@ -203,7 +203,7 @@ fn desired_video_intent_logs_only_accepted_semantic_changes() {
     changed_video.video[0].publication_id = "replacement-video-track".to_string();
     changed_video.video[0].height = 1080;
     agent
-        .command(AgentCommand::ReplaceDesired(changed_video.clone()))
+        .command(AgentCommand::replace_desired(changed_video.clone()))
         .unwrap();
     assert_eq!(
         take_video_intent_logs(),
@@ -213,13 +213,13 @@ fn desired_video_intent_logs_only_accepted_semantic_changes() {
     let mut conflicting = changed_video.clone();
     conflicting.video[0].min_fps = 30;
     assert_eq!(
-        agent.command(AgentCommand::ReplaceDesired(conflicting)),
+        agent.command(AgentCommand::replace_desired(conflicting)),
         Err(AgentError::ConflictingDesiredRevision(3))
     );
     let mut stale = changed_video;
     stale.revision = 2;
     assert!(matches!(
-        agent.command(AgentCommand::ReplaceDesired(stale)),
+        agent.command(AgentCommand::replace_desired(stale)),
         Err(AgentError::StaleDesiredRevision { .. })
     ));
     assert!(take_video_intent_logs().is_empty());
@@ -645,7 +645,7 @@ fn begin_admission(
     state: DesiredState,
     cid: ChannelId,
 ) -> (Generation, OperationId, HttpRequest) {
-    agent.command(AgentCommand::ReplaceDesired(state)).unwrap();
+    agent.command(AgentCommand::replace_desired(state)).unwrap();
     if agent.snapshot().desired_room.is_none() {
         agent.command(AgentCommand::Join("room".into())).unwrap();
     }
@@ -784,7 +784,7 @@ fn disconnected_credential_update_is_used_for_next_http_admission() {
         );
     }
     agent
-        .command(AgentCommand::ReplaceDesired(desired(1)))
+        .command(AgentCommand::replace_desired(desired(1)))
         .unwrap();
     agent.command(AgentCommand::Join("room".into())).unwrap();
     let generation = match next_effect(&mut agent) {
@@ -832,7 +832,7 @@ fn native_resource_rejection_is_nonfatal_without_advancing_accepted_state() {
         ..Default::default()
     };
     agent
-        .command(AgentCommand::ReplaceDesired(desired.clone()))
+        .command(AgentCommand::replace_desired(desired.clone()))
         .unwrap();
     let rejected = control.prepare_data(&mut agent);
     let refuse = |agent: &mut Agent, request: &state::ResourceRequest| {
@@ -883,7 +883,7 @@ fn native_resource_rejection_is_nonfatal_without_advancing_accepted_state() {
             .all(|notification| !matches!(notification, Notification::ServerError(_)))
     );
     agent
-        .command(AgentCommand::ReplaceDesired(desired))
+        .command(AgentCommand::replace_desired(desired))
         .unwrap();
     assert_only_data_timers(&mut agent);
     agent
@@ -900,7 +900,7 @@ fn native_resource_rejection_is_nonfatal_without_advancing_accepted_state() {
     assert_eq!(decode_data_payload(&payload).3, b"still accepted");
     acknowledge_send(&mut agent, generation, output, operation);
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 3,
             connected: true,
             topics: TopicRegistrations {
@@ -987,7 +987,7 @@ fn rejected_renewal_preserves_the_committed_credential_and_expiry() {
         .command(AgentCommand::RenewAuthorization("future-admission".into()))
         .unwrap();
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 2,
             ..DesiredState::default()
         }))
@@ -1109,7 +1109,7 @@ fn accepted_renewal_commits_the_new_credential_only_on_authorization() {
         .command(AgentCommand::RenewAuthorization("future-admission".into()))
         .unwrap();
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 2,
             ..DesiredState::default()
         }))
@@ -1142,7 +1142,7 @@ fn publishing_uses_only_accepted_local_publication_intent() {
     assert!(!agent.is_publishing(&video));
     let mut state = desired(1);
     agent
-        .command(AgentCommand::ReplaceDesired(state.clone()))
+        .command(AgentCommand::replace_desired(state.clone()))
         .unwrap();
     assert!(agent.is_publishing(&video));
     assert!(!agent.is_publishing(&MediaSlot::LocalAudio("v0".into())));
@@ -1151,19 +1151,19 @@ fn publishing_uses_only_accepted_local_publication_intent() {
     state.publications[0].slot.clear();
     assert!(
         agent
-            .command(AgentCommand::ReplaceDesired(state.clone()))
+            .command(AgentCommand::replace_desired(state.clone()))
             .is_err()
     );
     assert!(agent.is_publishing(&video));
     state.publications[0].slot = "v0".into();
     state.publications[0].active = false;
     agent
-        .command(AgentCommand::ReplaceDesired(state.clone()))
+        .command(AgentCommand::replace_desired(state.clone()))
         .unwrap();
     assert!(!agent.is_publishing(&video));
     state.revision = 3;
     state.publications.clear();
-    agent.command(AgentCommand::ReplaceDesired(state)).unwrap();
+    agent.command(AgentCommand::replace_desired(state)).unwrap();
     assert!(!agent.is_publishing(&video));
 }
 
@@ -1172,20 +1172,20 @@ fn publication_labels_can_change_after_desire_is_cleared() {
     let mut agent = Agent::new(config()).unwrap();
     let original = desired(1);
     agent
-        .command(AgentCommand::ReplaceDesired(original.clone()))
+        .command(AgentCommand::replace_desired(original.clone()))
         .unwrap();
     let mut cleared = original.clone();
     cleared.revision = 2;
     cleared.publications.clear();
     agent
-        .command(AgentCommand::ReplaceDesired(cleared))
+        .command(AgentCommand::replace_desired(cleared))
         .unwrap();
 
     let mut relabelled = original.clone();
     relabelled.revision = 3;
     relabelled.publications[0].track_id = "Different_camera".into();
     agent
-        .command(AgentCommand::ReplaceDesired(relabelled))
+        .command(AgentCommand::replace_desired(relabelled))
         .unwrap();
     assert_eq!(agent.snapshot().desired_revision, 3);
     assert!(agent.is_publishing(&MediaSlot::LocalVideo("v0".into())));
@@ -1198,7 +1198,7 @@ fn publication_labels_can_change_after_desire_is_cleared() {
         track_id: "camera".into(),
         active: true,
     }];
-    agent.command(AgentCommand::ReplaceDesired(audio)).unwrap();
+    agent.command(AgentCommand::replace_desired(audio)).unwrap();
     assert!(!agent.is_publishing(&MediaSlot::LocalVideo("v0".into())));
     assert!(agent.is_publishing(&MediaSlot::LocalAudio("a0".into())));
 }
@@ -1257,7 +1257,7 @@ fn construction_and_desired_state_validate_complete_external_input() {
     injected_header.token = "redacted".to_string();
     let mut agent = Agent::new(injected_header).unwrap();
     agent
-        .command(AgentCommand::ReplaceDesired(desired(1)))
+        .command(AgentCommand::replace_desired(desired(1)))
         .unwrap();
     agent.command(AgentCommand::Join("room".into())).unwrap();
     let generation = match next_effect(&mut agent) {
@@ -1285,13 +1285,13 @@ fn construction_and_desired_state_validate_complete_external_input() {
     let mut agent = Agent::new(config()).unwrap();
     let mut valid = desired(1);
     valid.video[0].min_height = 721;
-    agent.command(AgentCommand::ReplaceDesired(valid)).unwrap();
+    agent.command(AgentCommand::replace_desired(valid)).unwrap();
     assert_eq!(agent.snapshot().desired_revision, 1);
 
     let mut invalid = desired(2);
     invalid.audio.pinned = vec!["same".into(), "same".into()];
     assert_eq!(
-        agent.command(AgentCommand::ReplaceDesired(invalid)),
+        agent.command(AgentCommand::replace_desired(invalid)),
         Err(AgentError::InvalidConfiguration(
             ValidationError::Duplicate {
                 field: "audio pin",
@@ -1305,7 +1305,7 @@ fn construction_and_desired_state_validate_complete_external_input() {
 fn rtc_host_failure_closes_the_generation_and_uses_core_retry_policy() {
     let mut agent = Agent::new(config()).unwrap();
     agent
-        .command(AgentCommand::ReplaceDesired(desired(1)))
+        .command(AgentCommand::replace_desired(desired(1)))
         .unwrap();
     agent.command(AgentCommand::Join("room".into())).unwrap();
     let generation = match next_effect(&mut agent) {
@@ -1348,7 +1348,7 @@ fn transient_retries_exhaust_configured_budget_with_a_ten_second_ceiling() {
     config.retry.maximum_delay = Duration::from_secs(30);
     let mut agent = Agent::new(config).unwrap();
     agent
-        .command(AgentCommand::ReplaceDesired(desired(1)))
+        .command(AgentCommand::replace_desired(desired(1)))
         .unwrap();
     agent.command(AgentCommand::Join("room".into())).unwrap();
     for index in 0..24 {
@@ -1394,20 +1394,20 @@ fn desired_revisions_are_idempotent_and_offer_events_are_correlated() {
     let (generation, _) = begin_connect(&mut agent, state.clone(), channel(1));
 
     agent
-        .command(AgentCommand::ReplaceDesired(state.clone()))
+        .command(AgentCommand::replace_desired(state.clone()))
         .unwrap();
     assert!(agent.next_effect_after_turn().is_none());
 
     let mut conflicting = state.clone();
     conflicting.audio.pinned.clear();
     assert_eq!(
-        agent.command(AgentCommand::ReplaceDesired(conflicting)),
+        agent.command(AgentCommand::replace_desired(conflicting)),
         Err(AgentError::ConflictingDesiredRevision(1))
     );
     let mut stale = state;
     stale.revision = 0;
     assert!(matches!(
-        agent.command(AgentCommand::ReplaceDesired(stale)),
+        agent.command(AgentCommand::replace_desired(stale)),
         Err(AgentError::StaleDesiredRevision { .. })
     ));
 
@@ -1425,7 +1425,7 @@ fn desired_revisions_are_idempotent_and_offer_events_are_correlated() {
 fn malformed_offer_resources_are_rejected_without_consuming_the_attempt() {
     let mut agent = Agent::new(config()).unwrap();
     agent
-        .command(AgentCommand::ReplaceDesired(desired(1)))
+        .command(AgentCommand::replace_desired(desired(1)))
         .unwrap();
     agent.command(AgentCommand::Join("room".into())).unwrap();
     let generation = match next_effect(&mut agent) {
@@ -1547,7 +1547,7 @@ fn malformed_negotiated_coordinates_are_rejected_transactionally() {
     for malformed in [duplicate, out_of_range, wrong_kind, wrong_direction] {
         let mut agent = Agent::new(config()).unwrap();
         agent
-            .command(AgentCommand::ReplaceDesired(desired(1)))
+            .command(AgentCommand::replace_desired(desired(1)))
             .unwrap();
         agent.command(AgentCommand::Join("room".into())).unwrap();
         let generation = match next_effect(&mut agent) {
@@ -1710,7 +1710,7 @@ fn connection_waits_for_every_host_boundary_and_closes_both_resources() {
     assert_only_data_timers(&mut agent);
 
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 2,
             ..DesiredState::default()
         }))
@@ -1814,7 +1814,7 @@ fn transient_failure_schedules_a_bounded_retry_that_disconnect_cancels() {
         ..DesiredState::default()
     };
     agent
-        .command(AgentCommand::ReplaceDesired(disconnected))
+        .command(AgentCommand::replace_desired(disconnected))
         .unwrap();
     assert_eq!(
         next_effect(&mut agent),
@@ -2430,7 +2430,7 @@ fn rejected_reconnect_is_terminal_without_a_legacy_fallback() {
     );
     let failure = agent.snapshot().terminal_failure.clone();
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 2,
             connected: true,
             topics: TopicRegistrations {
@@ -2548,7 +2548,7 @@ fn participant_superseded_notice_is_typed_and_requires_a_new_agent() {
         agent.handle(HostEvent::Rtc(event)).unwrap();
     }
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 2,
             connected: true,
             topics: TopicRegistrations {
@@ -2572,7 +2572,7 @@ fn participant_superseded_notice_is_typed_and_requires_a_new_agent() {
 
     // Explicit disconnect cleans up resources, but cannot reset ownership loss.
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 3,
             ..Default::default()
         }))
@@ -2862,7 +2862,7 @@ fn explicit_disconnect_preserves_resource_owners_and_declared_intent() {
     let owned = MediaSlot::LocalAudio(slot);
     let declared = MediaSlot::LocalVideo("camera".into());
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 1,
             publications: vec![PublicationIntent {
                 slot: "camera".into(),
@@ -2944,7 +2944,7 @@ fn admission_denial_is_latched_across_incidental_updates() {
 
     let mut retry = desired(2);
     retry.video[0].height = 360;
-    agent.command(AgentCommand::ReplaceDesired(retry)).unwrap();
+    agent.command(AgentCommand::replace_desired(retry)).unwrap();
     agent.set_log_level(LogLevel::Debug);
     agent
         .handle(HostEvent::Rtc(RtcEvent::Connected {
@@ -3061,7 +3061,7 @@ fn pending_sender_identities_preserve_the_physical_slot_until_application_withdr
         .publications
         .retain(|publication| publication.slot != "v0");
     agent
-        .command(AgentCommand::ReplaceDesired(initial))
+        .command(AgentCommand::replace_desired(initial))
         .unwrap();
     native_media::finish_retirements(&mut agent, generation, &["lv0"], &[]);
     agent
@@ -3518,7 +3518,7 @@ fn partial_native_observations_preserve_other_receivers_and_declared_desire() {
     assert!(agent.snapshot().video_mapping.is_empty());
     assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
     agent
-        .command(AgentCommand::ReplaceDesired(native_media::scoped_desired(
+        .command(AgentCommand::replace_desired(native_media::scoped_desired(
             1,
         )))
         .unwrap();
@@ -3853,7 +3853,7 @@ fn cancelled_native_replacement_cleans_orphaned_http_resources_without_activatin
     );
     assert!(agent.next_effect_after_turn().is_none());
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 2,
             ..Default::default()
         }))
@@ -3946,7 +3946,7 @@ fn native_settings_replace_per_resource_and_omitted_declarations_retire_owned_li
         changed.video[0].priority = priority;
         changed.video[0].height = height;
         agent
-            .command(AgentCommand::ReplaceDesired(changed))
+            .command(AgentCommand::replace_desired(changed))
             .unwrap();
         let update = native_media::next(&mut agent, control);
         assert!(update.attachment.is_none());
@@ -3974,7 +3974,7 @@ fn native_settings_replace_per_resource_and_omitted_declarations_retire_owned_li
     retracted.video.clear();
     retracted.audio = AudioSubscription::default();
     agent
-        .command(AgentCommand::ReplaceDesired(retracted))
+        .command(AgentCommand::replace_desired(retracted))
         .unwrap();
     let withdrawals = [
         control.retirement(&mut agent),
@@ -4007,7 +4007,7 @@ fn native_settings_replace_per_resource_and_omitted_declarations_retire_owned_li
     assert!(agent.snapshot().video_mapping.is_empty());
     assert_only_data_timers(&mut agent);
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 5,
             ..Default::default()
         }))
@@ -4092,7 +4092,7 @@ fn one_payload_stream_requires_compatible_preparation_reset_and_authoritative_cu
     prepare(&mut agent, channel, stream, false);
     let request = control.installation(&mut agent, (channel, stream));
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 2,
             connected: true,
             ..Default::default()
@@ -4106,7 +4106,7 @@ fn one_payload_stream_requires_compatible_preparation_reset_and_authoritative_cu
     control.install_publication(&mut agent, &request, "late");
     close(&mut agent, channel, true);
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 3,
             connected: true,
             topics: TopicRegistrations {
@@ -4144,7 +4144,7 @@ fn pending_control_fences_completion_before_a_replacement_lifetime() {
     control.activate(&mut agent);
     let first = control.prepare_data(&mut agent);
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 2,
             connected: true,
             ..Default::default()
@@ -4155,7 +4155,7 @@ fn pending_control_fences_completion_before_a_replacement_lifetime() {
     assert_eq!(retired.resource, first.intent.as_ref().unwrap().resource);
     assert!(retired.revision > first.intent.as_ref().unwrap().revision);
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 3,
             connected: true,
             topics: registrations,
@@ -4285,7 +4285,7 @@ fn failed_control_send_retries_independently_of_other_publications() {
     let (timer, after) = next_data_wake(&mut agent);
     assert_eq!(after, crate::resource_control::FAST_RETRY[0]);
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 2,
             connected: true,
             topics: TopicRegistrations {
@@ -4369,7 +4369,7 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
         registrations.publishers.push(publisher(track_id, mode));
         let revision = 2 + 2 * u64::try_from(index).unwrap();
         agent
-            .command(AgentCommand::ReplaceDesired(DesiredState {
+            .command(AgentCommand::replace_desired(DesiredState {
                 revision,
                 connected: true,
                 topics: registrations.clone(),
@@ -4384,7 +4384,7 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
         let remote_subscriber = pinned_subscriber(track_id, mode, remote_external);
         registrations.subscribers.push(remote_subscriber.clone());
         agent
-            .command(AgentCommand::ReplaceDesired(DesiredState {
+            .command(AgentCommand::replace_desired(DesiredState {
                 revision: revision + 1,
                 connected: true,
                 topics: registrations.clone(),
@@ -4417,7 +4417,7 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
         ..Default::default()
     };
     agent
-        .command(AgentCommand::ReplaceDesired(retained.clone()))
+        .command(AgentCommand::replace_desired(retained.clone()))
         .unwrap();
     let retirements: Vec<_> = omitted
         .iter()
@@ -4473,7 +4473,7 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
         .publishers
         .push(publisher("", DataDelivery::Latest));
     assert!(matches!(
-        agent.command(AgentCommand::ReplaceDesired(invalid)),
+        agent.command(AgentCommand::replace_desired(invalid)),
         Err(AgentError::InvalidConfiguration(
             ValidationError::Identifier { field: "track ID" }
         ))
@@ -4485,7 +4485,7 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
         .subscribers
         .push(subscriber("Chat_orders", DataDelivery::Reliable));
     assert!(matches!(
-        agent.command(AgentCommand::ReplaceDesired(duplicate)),
+        agent.command(AgentCommand::replace_desired(duplicate)),
         Err(AgentError::InvalidConfiguration(
             ValidationError::Duplicate { .. }
         ))
@@ -4497,7 +4497,7 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
         .publishers
         .push(publisher("Chat_orders", DataDelivery::Unreliable));
     assert!(matches!(
-        agent.command(AgentCommand::ReplaceDesired(conflicting_delivery)),
+        agent.command(AgentCommand::replace_desired(conflicting_delivery)),
         Err(AgentError::InvalidConfiguration(
             ValidationError::Duplicate { .. }
         ))
@@ -4931,7 +4931,7 @@ fn owned_publications_reconcile_without_legacy_lifetime_binding_or_cross_owner_c
         ..DesiredState::default()
     };
     assert_eq!(
-        agent.command(AgentCommand::ReplaceDesired(legacy)),
+        agent.command(AgentCommand::replace_desired(legacy)),
         Err(AgentError::InvalidResource(
             TrackResourceError::AlreadyOwned
         ))
@@ -5294,7 +5294,7 @@ fn owned_receive_uses_transport_deduplication_and_last_owner_registration_lifeti
         owners.push(owner);
     }
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 2,
             connected: true,
             ..Default::default()
@@ -5568,7 +5568,7 @@ fn logical_payload_replacement_preserves_receivers_and_waits_for_reset_to_reuse_
     );
     assert_only_data_timers(&mut agent);
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 3,
             ..Default::default()
         }))

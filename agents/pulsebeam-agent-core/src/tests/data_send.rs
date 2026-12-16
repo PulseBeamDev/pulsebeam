@@ -51,7 +51,7 @@ fn rejected_topic_claims_do_not_outlive_the_conflict() {
             requirements: Default::default(),
         });
         agent
-            .command(AgentCommand::ReplaceDesired(desired.clone()))
+            .command(AgentCommand::replace_desired(desired.clone()))
             .unwrap();
         let spec = spec(DataDelivery::Latest);
         let claim_topic = if retained {
@@ -63,7 +63,7 @@ fn rejected_topic_claims_do_not_outlive_the_conflict() {
         desired.revision += 1;
         desired.opaque_publications.clear();
         agent
-            .command(AgentCommand::ReplaceDesired(desired))
+            .command(AgentCommand::replace_desired(desired))
             .unwrap();
         assert!(agent.snapshot().topics.publishers.is_empty());
         claim(&mut agent, DataDelivery::Reliable);
@@ -422,7 +422,7 @@ fn owned_send_binding_wait_is_bounded_and_timeout_releases_only_its_admission() 
         .unwrap();
     deadline(&mut agent);
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: agent.snapshot().desired_revision.saturating_add(1),
             connected: false,
             ..DesiredState::default()

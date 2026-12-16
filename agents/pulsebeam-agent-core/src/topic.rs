@@ -57,12 +57,6 @@ pub struct TopicRegistrations {
     pub subscribers: Vec<TopicSubscriber>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TopicSend {
-    pub publisher: TopicPublisher,
-    pub payload: Vec<u8>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TopicSnapshot {
     pub publishers: Vec<TopicPublisherStatus>,

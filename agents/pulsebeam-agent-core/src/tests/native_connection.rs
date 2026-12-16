@@ -97,7 +97,7 @@ pub(crate) fn joining(topics: crate::TopicRegistrations) -> (Agent, Generation, 
     })
     .unwrap();
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 1,
             connected: true,
             topics,

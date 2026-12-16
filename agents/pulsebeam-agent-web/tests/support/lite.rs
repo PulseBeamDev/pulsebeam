@@ -226,7 +226,7 @@ async fn drive(
     .await?;
     let mut desired = intent();
     let mut opaque = lite_fixture::opaque::Exchange::install(&mut desired, ROOM, BROWSER);
-    client.command(AgentCommand::ReplaceDesired(desired))?;
+    client.command(AgentCommand::replace_desired(desired))?;
     client.lifecycle(&http, JoinCheck::Ordinary, false).await?;
     let video =
         pulsebeam_testdata::quality_corpus_video(QualityVideoSource::Zero, QualityVideoLayer::P180);

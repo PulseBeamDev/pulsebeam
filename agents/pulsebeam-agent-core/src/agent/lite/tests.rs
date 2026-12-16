@@ -238,7 +238,7 @@ fn unsupported_opaque_change_keeps_the_exact_binding_and_allows_a_sibling() {
     };
     let mut reconcile = |desired| {
         agent
-            .command(AgentCommand::ReplaceDesired(desired))
+            .command(AgentCommand::replace_desired(desired))
             .unwrap();
         agent
             .reconcile_lite(&mut control, 1, ROOM, "me", &profiles, NOW)
@@ -288,7 +288,7 @@ fn unsupported_opaque_change_keeps_the_exact_binding_and_allows_a_sibling() {
 fn raw_video_resolves_only_an_unambiguous_send_format() {
     let mut agent = agent();
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 2,
             connected: true,
             publications: vec![PublicationIntent {
@@ -333,7 +333,7 @@ fn settings_wait_for_exact_live_binding_and_revocation_fences_it() {
     let mut agent = agent();
     let mut control = control(1);
     let desire = |revision, active| {
-        AgentCommand::ReplaceDesired(DesiredState {
+        AgentCommand::replace_desired(DesiredState {
             revision,
             connected: true,
             publications: vec![PublicationIntent {
@@ -457,7 +457,7 @@ fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
     let mut agent = agent();
     let mut control = control(1);
     agent
-        .command(AgentCommand::ReplaceDesired(DesiredState {
+        .command(AgentCommand::replace_desired(DesiredState {
             revision: 2,
             connected: true,
             audio: AudioSubscription {

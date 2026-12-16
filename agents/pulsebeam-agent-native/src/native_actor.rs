@@ -12,7 +12,7 @@ use crate::http_client::AsyncHttpClient;
 use agent_core::{
     AgentCommand, DesiredState, Effect, HostEvent, HttpEffect, HttpEvent, HttpHeader, HttpMethod,
     MediaSlot, Notification, OperationId, RtcEffect, RtcEvent, Snapshot, SourceReadiness,
-    TimerEffect, TimerEvent, TimerId, TopicSend,
+    TimerEffect, TimerEvent, TimerId,
 };
 use pulsebeam_webrtc_sys as rtc;
 use tokio::sync::{Mutex, Notify, broadcast, mpsc, oneshot, watch};
@@ -696,13 +696,10 @@ impl Agent {
     }
 
     pub async fn replace_desired(&self, desired: DesiredState) -> Result<(), Error> {
-        self.command(AgentCommand::ReplaceDesired(desired)).await
+        self.command(AgentCommand::replace_desired(desired)).await
     }
     pub async fn renew_authorization(&self, token: String) -> Result<(), Error> {
         self.command(AgentCommand::RenewAuthorization(token)).await
-    }
-    pub async fn send_topic(&self, send: TopicSend) -> Result<(), Error> {
-        self.command(AgentCommand::SendTopic(send)).await
     }
     pub fn join(&self, room: String) -> Result<(), Error> {
         self.intent(AgentCommand::Join(room))

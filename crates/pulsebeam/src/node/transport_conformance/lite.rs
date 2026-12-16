@@ -402,7 +402,7 @@ impl Peer {
         self.desired.revision += 1;
         change(&mut self.desired);
         self.client
-            .command(AgentCommand::ReplaceDesired(self.desired.clone()))?;
+            .command(AgentCommand::replace_desired(self.desired.clone()))?;
         self.binding_changes()
     }
 

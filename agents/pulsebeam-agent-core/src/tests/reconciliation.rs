@@ -35,7 +35,7 @@ fn whole_state_churn_reduces_once_without_physical_work_or_wire_revisions() {
         .publishers
         .push(publisher("temporary-topic", DataDelivery::Reliable));
     agent
-        .command(AgentCommand::ReplaceDesired(changed.clone()))
+        .command(AgentCommand::replace_desired(changed.clone()))
         .unwrap();
     let timer = wake(&mut agent);
     changed.revision = 3;
@@ -44,10 +44,10 @@ fn whole_state_churn_reduces_once_without_physical_work_or_wire_revisions() {
     changed.publications.clear();
     changed.topics = TopicRegistrations::default();
     agent
-        .command(AgentCommand::ReplaceDesired(changed))
+        .command(AgentCommand::replace_desired(changed))
         .unwrap();
     agent
-        .command(AgentCommand::ReplaceDesired(native_media::scoped_desired(
+        .command(AgentCommand::replace_desired(native_media::scoped_desired(
             4,
         )))
         .unwrap();
@@ -71,7 +71,9 @@ fn whole_state_churn_reduces_once_without_physical_work_or_wire_revisions() {
     }
     let mut latest = native_media::scoped_desired(5);
     latest.video[0].height = 540;
-    agent.command(AgentCommand::ReplaceDesired(latest)).unwrap();
+    agent
+        .command(AgentCommand::replace_desired(latest))
+        .unwrap();
     let timer = wake(&mut agent);
     fire(&mut agent, timer);
     let update = native_media::next(&mut agent, &media.control);
@@ -232,7 +234,7 @@ fn registration_churn_does_not_reduce_admitted_units() {
         (3, vec![publisher("state", DataDelivery::Unreliable)]),
     ] {
         agent
-            .command(AgentCommand::ReplaceDesired(DesiredState {
+            .command(AgentCommand::replace_desired(DesiredState {
                 revision,
                 connected: true,
                 topics: TopicRegistrations {

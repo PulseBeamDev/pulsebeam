@@ -15,7 +15,7 @@ use crate::{
     DataChannelReliability, DataChannelSpec, DesiredState, Effect, Failure, FailureClass,
     Generation, HostEvent, HttpEffect, HttpEvent, HttpHeader, HttpMethod, HttpRequest,
     HttpResponse, MediaSlot, Notification, OfferResources, OperationId, RtcEffect, RtcEvent,
-    SlotBinding, Snapshot, TimerEffect, TimerEvent, TimerId, TopicError, TopicSend, TrackOwner,
+    SlotBinding, Snapshot, TimerEffect, TimerEvent, TimerId, TopicError, TrackOwner,
     ValidationError, id::IdGenerator, signaling::SignalingError,
 };
 
@@ -32,7 +32,8 @@ pub struct DataSendReceipt {
 }
 
 struct PendingDataSend {
-    value: TopicSend,
+    publisher: crate::TopicPublisher,
+    payload: Vec<u8>,
     join_revision: u64,
     receipt: Option<DataSendReceipt>,
     timer: TimerId,
@@ -70,14 +71,19 @@ use admission::{CreateRequest, OrphanedCreate};
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum AgentCommand {
-    ReplaceDesired(DesiredState),
+    ReplaceDesired(Box<DesiredState>),
     RenewAuthorization(String),
     Join(String),
     LeaveRoom,
     Connect,
     Disconnect,
     Reconnect,
-    SendTopic(TopicSend),
+}
+
+impl AgentCommand {
+    pub fn replace_desired(desired: DesiredState) -> Self {
+        Self::ReplaceDesired(Box::new(desired))
+    }
 }
 
 impl core::fmt::Debug for AgentCommand {
@@ -93,7 +99,6 @@ impl core::fmt::Debug for AgentCommand {
             Self::Connect => formatter.write_str("Connect"),
             Self::Disconnect => formatter.write_str("Disconnect"),
             Self::Reconnect => formatter.write_str("Reconnect"),
-            Self::SendTopic(send) => formatter.debug_tuple("SendTopic").field(send).finish(),
         }
     }
 }
@@ -505,7 +510,7 @@ impl Agent {
     pub fn command_at(&mut self, command: AgentCommand, now: Duration) -> Result<(), AgentError> {
         self.data_now = self.data_now.max(now);
         let result = match command {
-            AgentCommand::ReplaceDesired(desired) => self.replace_desired(desired),
+            AgentCommand::ReplaceDesired(desired) => self.replace_desired(*desired),
             AgentCommand::RenewAuthorization(token) => self.renew_authorization(token),
             AgentCommand::Join(room) => self.set_presence(Some(room)),
             AgentCommand::LeaveRoom => self.set_presence(None),
@@ -514,9 +519,6 @@ impl Agent {
             AgentCommand::Reconnect => {
                 self.reconnect();
                 Ok(())
-            }
-            AgentCommand::SendTopic(send) => {
-                Err(TopicError::PublisherUnavailable(send.publisher.topic).into())
             }
         };
         let flushed = self.flush_notifications();
@@ -680,7 +682,7 @@ impl Agent {
             && self
                 .pending_data_sends
                 .values()
-                .filter(|pending| pending.value.publisher == publisher)
+                .filter(|pending| pending.publisher == publisher)
                 .count()
                 >= crate::TOPIC_SEND_QUEUE_CAPACITY
         {
@@ -693,7 +695,8 @@ impl Agent {
             self.pending_data_sends.insert(
                 send,
                 PendingDataSend {
-                    value: TopicSend { publisher, payload },
+                    publisher,
+                    payload,
                     join_revision: self.snapshot.join_revision,
                     receipt,
                     timer,
@@ -1137,15 +1140,15 @@ impl Agent {
             } else if entry.join_revision != self.snapshot.join_revision
                 || entry.receipt.is_some_and(|receipt| {
                     self.resources
-                        .data_publication_owner(&entry.value.publisher.topic)
+                        .data_publication_owner(&entry.publisher.topic)
                         != Some(receipt.owner)
                 })
             {
                 Some(DataSendFailure::TransportReplaced)
             } else if self.data_now >= entry.deadline {
                 Some(DataSendFailure::TimedOut)
-            } else if self.data_sender(&entry.value.publisher).is_some() {
-                self.enqueue_data(&entry.value.publisher, entry.value.payload)
+            } else if self.data_sender(&entry.publisher).is_some() {
+                self.enqueue_data(&entry.publisher, entry.payload)
                     .err()
                     .map(|error| match error {
                         AgentError::InvalidTopic(TopicError::SendQueueFull(_)) => {
