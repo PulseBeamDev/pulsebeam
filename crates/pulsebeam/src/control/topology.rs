@@ -298,16 +298,26 @@ impl TrackTopology {
         room: ProjectRoomKey,
         publication: PublicationKey,
     ) -> impl Iterator<Item = (ConnectionId, u64, bool)> + '_ {
+        self.receivers_in(room, publication, ..)
+    }
+
+    pub(super) fn receivers_in(
+        &self,
+        room: ProjectRoomKey,
+        publication: PublicationKey,
+        range: impl std::ops::RangeBounds<(ConnectionId, u64)>,
+    ) -> impl Iterator<Item = (ConnectionId, u64, bool)> + '_ {
         self.rooms
             .get(&room)
             .and_then(|room| room.tracks.get(&publication))
-            .into_iter()
-            .flat_map(|source| {
+            .map(|source| {
                 source
                     .receivers
-                    .iter()
+                    .range(range)
                     .map(|(&(connection, reference), &enabled)| (connection, reference, enabled))
             })
+            .into_iter()
+            .flatten()
     }
 
     pub(crate) fn contains(&self, identity: TrackAncestry) -> bool {

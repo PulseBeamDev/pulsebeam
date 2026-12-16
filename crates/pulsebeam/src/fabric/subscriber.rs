@@ -127,9 +127,19 @@ impl Interests {
         publication: PublicationKey,
         authorized: &BTreeSet<Target>,
     ) -> Change {
+        self.replace_range(publication, .., authorized)
+    }
+
+    pub(crate) fn replace_range(
+        &mut self,
+        publication: PublicationKey,
+        range: impl std::ops::RangeBounds<Target>,
+        authorized: &BTreeSet<Target>,
+    ) -> Change {
+        debug_assert!(authorized.iter().all(|target| range.contains(target)));
         let previous = self.active.entry(publication).or_default();
         let closed = previous
-            .extract_if(.., |connection, _| !authorized.contains(connection))
+            .extract_if(range, |connection, _| !authorized.contains(connection))
             .map(|(_, subscriber)| {
                 subscriber.close();
                 subscriber

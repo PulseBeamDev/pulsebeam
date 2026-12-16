@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroUsize,
+    ops::Bound::{self, Included, Unbounded},
 };
 
 use pulsebeam_runtime::sync::oneshot;
@@ -961,7 +962,7 @@ impl TrackLifecycle {
                 None,
             );
         }
-        Some(self.reconcile(identity, registry))
+        Some(self.reconcile_receiver(identity, registry, connection, Some(request.reference)))
     }
 
     pub(crate) fn unsubscribe_owned(
@@ -972,7 +973,7 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
     ) -> Option<TrackLifecycleOutcome> {
         let identity = self.topology.remove_owned(room_id, connection, reference)?;
-        Some(self.reconcile(identity, registry))
+        Some(self.reconcile_receiver(identity, registry, connection, Some(reference)))
     }
 
     pub(super) fn lifetime(&self, publication: PublicationKey) -> crate::keys::PublicationLifetime {
@@ -1003,16 +1004,55 @@ impl TrackLifecycle {
         }
         for identity in affected {
             if self.topology.contains(identity) {
-                outcomes.push(self.reconcile(identity, registry));
+                outcomes.push(self.reconcile_receiver(identity, registry, connection, None));
             }
         }
         (retiring, outcomes)
+    }
+
+    fn reconcile_receiver(
+        &mut self,
+        identity: TrackAncestry,
+        registry: &RoomRegistry,
+        connection: ConnectionId,
+        reference: Option<u64>,
+    ) -> TrackLifecycleOutcome {
+        // WHEP references share one grant; native references are independent.
+        let range = if let Some(reference) = reference
+            && registry
+                .get_connection(connection)
+                .is_some_and(|(_, meta)| meta.native_rtc)
+        {
+            let target = Target {
+                connection,
+                receiver: Some(reference),
+            };
+            (Included(target), Included(target))
+        } else {
+            (
+                Included(connection.into()),
+                Included(Target {
+                    connection,
+                    receiver: Some(u64::MAX),
+                }),
+            )
+        };
+        self.reconcile_range(identity, registry, range)
     }
 
     pub(super) fn reconcile(
         &mut self,
         identity: TrackAncestry,
         registry: &RoomRegistry,
+    ) -> TrackLifecycleOutcome {
+        self.reconcile_range(identity, registry, (Unbounded, Unbounded))
+    }
+
+    fn reconcile_range(
+        &mut self,
+        identity: TrackAncestry,
+        registry: &RoomRegistry,
+        range: (Bound<Target>, Bound<Target>),
     ) -> TrackLifecycleOutcome {
         let publication_id = identity.publication_id;
         let mut stager = TrackLifecycleOutcome::default();
@@ -1026,8 +1066,15 @@ impl TrackLifecycle {
             .flatten();
         let mut targets = std::collections::BTreeSet::new();
         let now = std::time::SystemTime::now();
+        let references = (
+            range.0.map(|t| (t.connection, t.receiver.unwrap_or(0))),
+            range
+                .1
+                .map(|t| (t.connection, t.receiver.unwrap_or(u64::MAX))),
+        );
         for (connection, reference, enabled) in
-            self.topology.receivers(identity.room_id, publication_id)
+            self.topology
+                .receivers_in(identity.room_id, publication_id, references)
         {
             if !enabled
                 || self
@@ -1071,7 +1118,10 @@ impl TrackLifecycle {
             }
         }
         let had_viewers = self.fabric_subscribers.has_viewers(publication_id);
-        let change = self.fabric_subscribers.replace(publication_id, &targets);
+        let change = self
+            .fabric_subscribers
+            .replace_range(publication_id, range, &targets);
+        let active = self.fabric_subscribers.has_viewers(publication_id);
         let receipts = (!change.closed.is_empty() && origin.is_some_and(|meta| meta.native_rtc))
             .then(|| self.draining.entry(publication_id).or_default());
         stager.revoke(change.closed, receipts);
@@ -1082,7 +1132,7 @@ impl TrackLifecycle {
                     .into_iter()
                     .map(TrackLifecycleOperation::MatchImport),
             );
-            if targets.is_empty() && !self.has_transit(identity) {
+            if !active && !self.has_transit(identity) {
                 stager.withdraw_import = self.ingress_scope(identity);
             }
         } else {
@@ -1093,7 +1143,6 @@ impl TrackLifecycle {
                     }
                 }
             }
-            let active = !targets.is_empty();
             if active != had_viewers && origin.is_some_and(|meta| meta.native_rtc) {
                 stager.participant(
                     &self.topology,
