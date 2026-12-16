@@ -223,7 +223,7 @@ pub enum TrackKind {
     Data = 2,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PublicationKey {
     Audio(PublicationId),
     Video(PublicationId),

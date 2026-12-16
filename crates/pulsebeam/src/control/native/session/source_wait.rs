@@ -6,19 +6,11 @@ use std::ops::Bound::{Excluded, Unbounded};
 pub(super) struct SourceWait {
     pub(super) work: Preparation,
     pub(super) source: PublicationKey,
-    pub(super) source_room: String,
+    pub(super) source_room: crate::entity::RoomId,
     pub(super) deadline: Instant,
 }
 
 impl NativeSession {
-    pub(in crate::control) fn notify_waiting_source(&mut self, source: PublicationKey) -> bool {
-        if !self.source_waits.values().any(|wait| wait.source == source) {
-            return false;
-        }
-        self.source_wait_changed();
-        true
-    }
-
     pub(in crate::control) fn source_wait_changed(&mut self) {
         if self.source_waits.is_empty() {
             return;
@@ -35,7 +27,7 @@ impl NativeSession {
         &mut self,
         work: Preparation,
         source: PublicationKey,
-        source_room: String,
+        source_room: crate::entity::RoomId,
     ) -> Result<(), OutputError> {
         if self.source_waits.contains_key(&work.reference) {
             return Err(OutputError::InvalidObservation);
@@ -45,6 +37,7 @@ impl NativeSession {
         let deadline = now
             .checked_add(std::time::Duration::from_secs(30))
             .unwrap_or(now);
+        self.mark_lookup_change(work.reference)?;
         self.source_deadlines.insert((deadline, work.reference));
         self.source_waits.insert(
             work.reference,
@@ -58,10 +51,14 @@ impl NativeSession {
         Ok(())
     }
 
-    fn remove_source_wait(&mut self, reference: u64) -> Option<SourceWait> {
-        let wait = self.source_waits.remove(&reference)?;
+    fn remove_source_wait(&mut self, reference: u64) -> Result<SourceWait, OutputError> {
+        self.mark_lookup_change(reference)?;
+        let wait = self
+            .source_waits
+            .remove(&reference)
+            .ok_or(OutputError::InvalidObservation)?;
         self.source_deadlines.remove(&(wait.deadline, reference));
-        Some(wait)
+        Ok(wait)
     }
 
     #[cfg(test)]
@@ -87,9 +84,7 @@ impl NativeSession {
             if deadline > now {
                 break;
             }
-            let wait = self
-                .remove_source_wait(reference)
-                .ok_or(OutputError::InvalidObservation)?;
+            let wait = self.remove_source_wait(reference)?;
             self.release_preparation_storage(wait.work, true)?;
             self.complete_projected(
                 wait.work,
@@ -114,8 +109,8 @@ impl NativeSession {
             };
             self.source_cursor = Some(reference);
             let stale = self.preparation_spec(&wait.work).is_none();
-            if stale || available(&wait.source_room, wait.source) {
-                self.remove_source_wait(reference);
+            if stale || available(wait.source_room.as_str(), wait.source) {
+                self.remove_source_wait(reference)?;
                 self.observe_deferral(super::super::ExecutionDeferral {
                     work: wait.work,
                     retained_sequence: None,

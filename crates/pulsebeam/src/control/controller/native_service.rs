@@ -66,6 +66,7 @@ impl SourceLookupKey {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum InterestKey {
     Exact(SourceLookupKey),
+    Waiting(ProjectRoomKey, crate::entity::PublicationKey),
     Read {
         source: SourceLookupKey,
         grant: u64,
@@ -75,8 +76,9 @@ enum InterestKey {
 }
 
 impl InterestKey {
-    fn project_selector(self) -> (ProjectId, SubscriptionSelector) {
-        match self {
+    fn project_selector(self) -> Option<(ProjectId, SubscriptionSelector)> {
+        Some(match self {
+            Self::Waiting(..) => return None,
             Self::Exact(key) | Self::Read { source: key, .. } => (
                 key.room.project,
                 SubscriptionSelector {
@@ -88,13 +90,14 @@ impl InterestKey {
                 },
             ),
             Self::Selector(project, selector) => (project, selector),
-        }
+        })
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum InterestOwner {
     Resource(u64),
+    Preparation(u64),
     Read(u64),
 }
 
@@ -102,6 +105,7 @@ impl InterestOwner {
     fn wants_media(self, model: &crate::control::native::NativeSession) -> bool {
         match self {
             Self::Resource(reference) => model.wants_media(reference),
+            Self::Preparation(_) => false,
             // This exact Subscribe grant may wake an idle encoder for a fresh
             // anchor. Installing a receiver still needs a separate live grant.
             Self::Read(_) => true,
@@ -139,7 +143,7 @@ pub(super) struct SourceLookupIndex {
 
 impl SourceLookupIndex {
     // Literal datagrams can precede any resource. Retries share one short read
-    // lease, never a subscription. Only installed resources enter the wake index.
+    // lease, never a subscription. A pending preparation can wake but grants no media.
     fn reads(connection: ConnectionId) -> std::ops::RangeInclusive<MediaInterestId> {
         (connection, InterestOwner::Read(0))..=(connection, InterestOwner::Read(u64::MAX))
     }
@@ -209,7 +213,22 @@ impl SourceLookupIndex {
     }
 
     fn set_owner(&mut self, owner: (ConnectionId, u64), next: Option<InterestKey>) {
-        let id = (owner.0, InterestOwner::Resource(owner.1));
+        self.set_interest(owner.0, InterestOwner::Resource(owner.1), next);
+    }
+
+    fn set_interest(
+        &mut self,
+        connection: ConnectionId,
+        kind: InterestOwner,
+        next: Option<InterestKey>,
+    ) {
+        let id = (connection, kind);
+        let owner = match kind {
+            InterestOwner::Resource(reference) | InterestOwner::Preparation(reference) => {
+                (connection, reference)
+            }
+            InterestOwner::Read(_) => return,
+        };
         if self.by_owner.get(&id).copied() == next {
             return;
         }
@@ -265,7 +284,9 @@ impl SourceLookupIndex {
             .collect::<Vec<_>>();
         for owner in owners {
             match owner.1 {
-                InterestOwner::Resource(reference) => self.set_owner((connection, reference), None),
+                InterestOwner::Resource(_) | InterestOwner::Preparation(_) => {
+                    self.set_interest(connection, owner.1, None);
+                }
                 InterestOwner::Read(_) => {
                     self.by_owner.remove(&owner);
                 }
@@ -305,7 +326,7 @@ impl ControllerActor {
         wall_now: SystemTime,
     ) -> Option<(ProjectId, SubscriptionSelector, &AuthorizationLease)> {
         let key = *self.source_lookup_index.by_owner.get(&owner)?;
-        let (project, selector) = key.project_selector();
+        let (project, selector) = key.project_selector()?;
         let native = self.native_connections.get(&owner.0)?;
         let meta = self
             .core
@@ -632,7 +653,7 @@ impl ControllerActor {
                 continue;
             };
             match key {
-                InterestKey::Exact(_) | InterestKey::Read { .. } => {
+                InterestKey::Exact(_) | InterestKey::Read { .. } | InterestKey::Waiting(..) => {
                     service.handler.model.source_wait_changed();
                 }
                 InterestKey::Selector(..) => {
@@ -813,7 +834,14 @@ impl ControllerActor {
                 )
             }) {
             Ok(()) => {
-                for (reference, name) in native.model.take_lookup_changes() {
+                for (reference, name, waiting) in native.model.take_lookup_changes() {
+                    self.source_lookup_index.set_interest(
+                        connection,
+                        InterestOwner::Preparation(reference),
+                        waiting.map(|(room, publication)| {
+                            InterestKey::Waiting(ProjectRoomKey { project, room }, publication)
+                        }),
+                    );
                     let next = name.map(|name| {
                         InterestKey::Exact(SourceLookupKey {
                             room: ProjectRoomKey {
@@ -972,27 +1000,8 @@ impl ControllerActor {
     }
 
     pub(super) fn wake_exact_source_waits(&mut self, meta: &crate::track::TrackMeta) {
-        let connections: Vec<_> = self
-            .core
-            .registry
-            .ordered_participants_in_room(&meta.room, None)
-            .map(|(_, _, peer)| peer.connection_id)
-            .collect();
-        for connection in connections {
-            self.wake_exact_receiver(connection, meta);
-        }
-    }
-
-    pub(super) fn wake_exact_receiver(
-        &mut self,
-        connection: ConnectionId,
-        meta: &crate::track::TrackMeta,
-    ) {
-        if let Some(service) = self.native_connections.get_mut(&connection)
-            && service.handler.model.notify_waiting_source(meta.id)
-        {
-            self.finish_native_observation(connection, Ok(()));
-        }
+        self.source_lookup_index
+            .queue_wake(InterestKey::Waiting(meta.room, meta.id));
     }
 
     pub(super) fn notify_scoped_source_changed(&mut self, meta: &crate::track::TrackMeta) {
@@ -1145,8 +1154,9 @@ mod source_lookup_index_tests {
         assert_eq!(index.wake_queue.len(), 1);
         assert!(index.wake_again.contains(index.wake_queue.front().unwrap()));
         assert_eq!(index.by_source.values().next().unwrap().len(), 2);
-        let (project, selector) =
-            index.by_owner[&(first, InterestOwner::Resource(1))].project_selector();
+        let (project, selector) = index.by_owner[&(first, InterestOwner::Resource(1))]
+            .project_selector()
+            .unwrap();
         assert_eq!(project, room.project);
         assert_eq!(selector.room.literal(), Some(room.room));
         assert_eq!(selector.participant.literal(), Some(key.participant));
@@ -1155,6 +1165,14 @@ mod source_lookup_index_tests {
 
         index.set_owner((first, 1), None);
         assert_eq!(index.by_source.values().next().unwrap().len(), 1);
+        let publication = crate::entity::fixture_publication(first, TrackKind::Data, "topic");
+        let waiting = InterestKey::Waiting(room, publication);
+        assert!(waiting.project_selector().is_none());
+        index.set_interest(second, InterestOwner::Preparation(2), Some(waiting));
+        index.queue_wake(InterestKey::Waiting(other_project_room, publication));
+        assert_eq!(index.wake_queue.len(), 1);
+        index.queue_wake(waiting);
+        assert_eq!(index.wake_queue.len(), 2);
         index.remove_connection(second);
         assert!(index.by_source.is_empty());
         assert!(index.by_owner.is_empty());

@@ -3779,37 +3779,58 @@ mod replacement_tests {
         use crate::control::native::handoff;
         use crate::entity::{ParticipantId, TrackKind};
 
-        for (source_published, same_room) in
-            [(true, true), (true, false), (false, true), (false, false)]
-        {
+        let source_room = RoomId::new("source-authority").unwrap();
+        let elsewhere = RoomId::new("subscriber-room").unwrap();
+        for (source_published, room) in [
+            (true, Some(source_room)),
+            (true, Some(elsewhere)),
+            (false, Some(source_room)),
+            (false, Some(elsewhere)),
+            (false, None),
+        ] {
             let (mut actor, _receivers) = actor_with_receivers(2);
-            let room = RoomId::new(if same_room {
-                "source-authority"
-            } else {
-                "subscriber-room"
-            })
-            .unwrap();
-            let source_room = RoomId::new("source-authority").unwrap();
             let publisher = ParticipantId::new("server-publisher").unwrap();
             let subscriber = ParticipantId::new("subscriber").unwrap();
             for (participant, connection, socket, participant_room) in [
-                (publisher, connection_id(1), 0, source_room),
+                (publisher, connection_id(1), 0, Some(source_room)),
                 (subscriber, connection_id(3), 1, room),
             ] {
                 let address = actor
                     .core
                     .reserve_transport(SocketId::try_from(socket).unwrap());
-                actor
-                    .core
-                    .registry
-                    .commit_candidate(
-                        participant,
-                        ProjectRoomKey::fixture(participant_room),
-                        address,
-                        connection,
-                        SignalingProtocol::State,
-                    )
-                    .unwrap();
+                if let Some(joined) = participant_room {
+                    actor
+                        .core
+                        .registry
+                        .commit_candidate(
+                            participant,
+                            ProjectRoomKey::fixture(joined),
+                            address,
+                            connection,
+                            SignalingProtocol::State,
+                        )
+                        .unwrap();
+                } else {
+                    let project = ProjectRoomKey::fixture(source_room).project;
+                    actor
+                        .core
+                        .registry
+                        .commit_unjoined(
+                            project,
+                            participant,
+                            (address, crate::socket::endpoint::Control::pair().0),
+                            connection,
+                            SignalingProtocol::State,
+                            AuthorizationLease::fixture(
+                                crate::entity::ConnectionScope {
+                                    project,
+                                    room: None,
+                                },
+                                participant,
+                            ),
+                        )
+                        .unwrap();
+                }
             }
             let track = crate::control::native::fixture::audio_track(crate::track::TrackMeta {
                 room: crate::entity::ProjectRoomKey::fixture(source_room),
@@ -3848,7 +3869,7 @@ mod replacement_tests {
             );
             let mut native = StateProtocolHandler::new(
                 subscriber,
-                Some(room),
+                room,
                 Some(crate::control::rtp::capabilities()),
                 controller,
                 receiver_resources(),
@@ -3858,7 +3879,10 @@ mod replacement_tests {
                 .authorization(
                     i64::MAX,
                     1,
-                    crate::control::native::ResourcePermissions::RoomBound,
+                    crate::control::native::ResourcePermissions::Grants {
+                        joined_room: room,
+                        grants: full_grants("source-authority"),
+                    },
                 )
                 .unwrap();
             actor.native_connections.insert(
@@ -3902,7 +3926,7 @@ mod replacement_tests {
                 assert!(native.handoff.schedule());
                 request_receiver(&mut actor, &endpoint, &request);
                 finish_receiver_revocation(&mut actor, &mut endpoint, 2);
-                if same_room {
+                if room == Some(source_room) {
                     let discovery_scope = |discover| {
                         use pulsebeam_core::auth::grants::{Action, Grant, GrantSet, TrackKind};
                         let mut grants = vec![
@@ -3957,6 +3981,12 @@ mod replacement_tests {
                 }
             } else {
                 assert!(endpoint.command().is_none());
+                actor.handle_endpoint_event((
+                    connection_id(1),
+                    EndpointEvent::TrackPublished(track.clone()),
+                ));
+                actor.service_native_connections();
+                confirm_receiver(&mut actor, &mut endpoint, &track);
             }
             assert!(endpoint.output_datagram().is_none());
         }

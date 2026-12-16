@@ -115,7 +115,7 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
         .unwrap();
     assert!(discover(&model));
     assert!(!model.wants_media(1));
-    assert!(model.take_lookup_changes().eq([(1, None)]));
+    assert!(model.take_lookup_changes().eq([(1, None, None)]));
     assert!(model.control_result(1, 100).is_none());
     let commands = permissions::settle_sweep(&mut model);
     assert!(

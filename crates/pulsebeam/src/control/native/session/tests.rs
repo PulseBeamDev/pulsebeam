@@ -697,7 +697,7 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
                         .unwrap();
                     assert_eq!(model.source_waits[&1].deadline, wait.deadline);
                 }
-                assert!(model.notify_waiting_source(source));
+                model.source_wait_changed();
                 model
                     .service_source_waits(100, Instant::now(), |id| id == source)
                     .unwrap();
@@ -1708,7 +1708,7 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
     assert!(session.wants_media(1));
     assert!(session.receives_publication(1, &track.publication_id));
     assert!(
-        matches!(session.take_lookup_changes().collect::<Vec<_>>().as_slice(),[(1,Some(name))] if name.track.as_str()=="literal" && name.room.as_str()=="room" && name.participant.as_str()=="owner" && name.kind==crate::entity::TrackKind::Data)
+        matches!(session.take_lookup_changes().collect::<Vec<_>>().as_slice(),[(1,Some(name),None)] if name.track.as_str()=="literal" && name.room.as_str()=="room" && name.participant.as_str()=="owner" && name.kind==crate::entity::TrackKind::Data)
     );
     let mut disabled = spec;
     disabled.settings.as_mut().unwrap().enabled = Some(false);
@@ -1827,7 +1827,7 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
     assert_eq!(session.control_result(1, 100), Some(paused));
     assert!(!session.wants_media(1));
     assert!(!session.receives_publication(1, &source_id.as_str()));
-    assert!(session.take_lookup_changes().eq([(1, None)]));
+    assert!(session.take_lookup_changes().eq([(1, None, None)]));
     assert!(resolve(&mut session, 1, 4, disabled.clone(), 100).is_none());
     let work = session.take_preparation().unwrap().unwrap();
     assert!(matches!(

@@ -698,9 +698,23 @@ impl NativeSession {
             })
     }
 
+    fn mark_lookup_change(&mut self, reference: u64) -> Result<(), OutputError> {
+        if !self.lookup_changes.contains(&reference) {
+            self.charge(0, size_of::<u64>())?;
+            self.lookup_changes.insert(reference);
+        }
+        Ok(())
+    }
+
     pub(in crate::control) fn take_lookup_changes(
         &mut self,
-    ) -> impl Iterator<Item = (u64, Option<crate::control::topology::NamedTrack>)> + '_ {
+    ) -> impl Iterator<
+        Item = (
+            u64,
+            Option<crate::control::topology::NamedTrack>,
+            Option<(crate::entity::RoomId, PublicationKey)>,
+        ),
+    > + '_ {
         let changes = std::mem::take(&mut self.lookup_changes);
         self.retained_bytes = self
             .retained_bytes
@@ -714,7 +728,11 @@ impl NativeSession {
                     track: crate::entity::TrackId::new(&track.track_id).ok()?,
                 })
             });
-            (reference, name)
+            let waiting = self
+                .source_waits
+                .get(&reference)
+                .map(|wait| (wait.source_room, wait.source));
+            (reference, name, waiting)
         })
     }
 
@@ -932,7 +950,7 @@ impl NativeSession {
                     .preparation_spec(&work)
                     .and_then(|spec| match spec.declaration.as_ref() {
                         Some(wire::resource_spec::Declaration::Subscription(subscription)) => {
-                            Some(subscription.source_room.clone())
+                            crate::entity::RoomId::new(&subscription.source_room).ok()
                         }
                         _ => None,
                     })
