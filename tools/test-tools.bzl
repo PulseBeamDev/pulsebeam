@@ -61,8 +61,8 @@ def _test_tools_impl(ctx):
     )
     http_archive(
         name = "verus_linux",
-        urls = ["https://github.com/verus-lang/verus/releases/download/release%2F0.2026.11.22.1ce6a59/verus-0.2026.11.22.1ce6a59-x86-linux.zip"],
-        sha256 = "c955d5958877f4f907cce80aa996d4239a481984829d82e325938c7bf242b0db",
+        urls = ["https://github.com/verus-lang/verus/releases/download/release%2F0.2026.12.13.c2ee748/verus-0.2026.12.13.c2ee748-x86-linux.zip"],
+        sha256 = "89abcab3d7c28414c3f6b8a438e67a5d1f45d4432e67a6f565130be60d76e865",
         strip_prefix = "verus-x86-linux",
         build_file_content = """\
 package(default_visibility = ["//visibility:public"])
@@ -72,9 +72,9 @@ filegroup(name = "proof_libraries", srcs = ["libverus_builtin.rlib", "libverus_b
     )
     _proof_sysroot(
         name = "verus_sysroot",
-        channel = "1.100.0",
-        rustc_sha256 = "f1d0b1dec81dab6f523cd098507763487b0d4bd7fd2c87582f154128719be03b",
-        std_sha256 = "4591b6486594ded52ecd6135db95bf9355bbd3ca7a380888b141528bbcf9a5d4",
+        channel = "1.100.1",
+        rustc_sha256 = "e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e",
+        std_sha256 = "27c6ff8ce7d6a968dc98c74e0c214a92a1e7b61d7c2b027189040bc649a4bdc1",
     )
     http_archive(
         name = "kani_linux",

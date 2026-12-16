@@ -45,7 +45,9 @@ compilation; CI does not install parallel host tools.
 `tools/rust/build_tools/Cargo.lock` and `Cargo.Bazel.lock` preserve the build-tool
 universe's resolution when another universe's annotations change. They are
 maintained by crate-universe, not the Rust projection script or manual edits.
-When build-tool inputs require a repin, run:
+The build-tool checksum includes the Cargo and rustc versions. Repin after
+changing the Rust toolchain or build-tool inputs, even if a cached module
+resolution still succeeds:
 
 ```sh
 CARGO_BAZEL_REPIN=1 CARGO_BAZEL_REPIN_ONLY=build_tools \

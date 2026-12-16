@@ -26,9 +26,9 @@ INDUCTION = Claim(
         "edge_accounted", "edge_apply", "edge_clear", "edge_complete", "edge_find_slot",
         "edge_init", "edge_issue", "edge_issued", "edge_issued_key", "edge_isset",
         "edge_label", "edge_mark", "edge_next", "edge_owner_mark", "edge_revalidated", "edge_selected",
-        *(f"Edge{name}::clone" for name in (
+        *(f"Edge{name}::{method}" for name in (
             "Action", "Batch", "Installation", "Reservation", "Retirement", "Selection", "Stamp", "State",
-        )),
+        ) for method in ("clone", "eq", "assert_fields_are_eq", "fmt")),
     ),
     source_attributes=("#[trigger]", "#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]"),
     postcondition="replacement_safe(d, post),",

@@ -19,7 +19,7 @@ class ProofReceiptTest(unittest.TestCase):
         cases = (
             ("tlc", "Model.tla", "2.19", "TypeOK", {"distinct": 14}),
             ("kani", "harness.rs", "0.68.0", "wrap reached", {"properties": 21}),
-            ("verus", "verified.rs", "0.2026.11.22.1ce6a59", "bounded sum", {"smt_queries": 1}),
+            ("verus", "verified.rs", "0.2026.12.13.c2ee748", "bounded sum", {"smt_queries": 1}),
         )
         self.expected = []
         self.receipts = []

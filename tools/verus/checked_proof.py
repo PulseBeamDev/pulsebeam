@@ -14,9 +14,10 @@ from proof_receipt import proof_identity, write_receipt
 from proof_resources import measure
 
 
-VERSION = "0.2026.11.22.1ce6a59"
-COMMIT = "1ce6a59bd72713cf486a7660097fe5ac57519617"
+VERSION = "0.2026.12.13.c2ee748"
+COMMIT = "c2ee7483d80a0141c54b29955b53c1b4f8774bf6"
 TRIPLE = "x86_64-unknown-linux-gnu"
+TOOLCHAIN = f"1.100.1-{TRIPLE}"
 
 
 @dataclass(frozen=True)
@@ -90,15 +91,18 @@ def proof_errors(result):
     return errors
 
 
+def check_verifier(version, origin):
+    require(version["version"] == VERSION and version["commit"] == COMMIT
+            and version["toolchain"].split()[0] == TOOLCHAIN, f"wrong Verus {origin}")
+
+
 def check_result(result, source, log_dir, claim, *, false_line=None):
     errors = proof_errors(result)
     try:
         report = json.loads(result.stdout)
     except json.JSONDecodeError:
         raise EvidenceError("verifier did not emit a structured result") from None
-    version = report["verus"]
-    require(version["version"] == VERSION and version["commit"] == COMMIT
-            and version["toolchain"].split()[0] == f"1.100.0-{TRIPLE}", "wrong Verus proof compiler")
+    check_verifier(report["verus"], "proof compiler")
     stats = report["verification-results"]
     require(stats.get("is-verifying-entire-crate") is True and stats.get("encountered-vir-error") is False,
             "not a complete crate proof")
@@ -209,8 +213,7 @@ def run_claim(claim, *, fragments=(), compose=None):
         "VERUS_ROOT": str(args.version.parent), "VERUS_Z3_PATH": str(solver),
     }
     installed = json.loads(args.version.read_text())["verus"]
-    require(installed["version"] == VERSION and installed["commit"] == COMMIT
-            and installed["toolchain"].split()[0] == f"1.100.0-{TRIPLE}", "wrong verifier distribution")
+    check_verifier(installed, "distribution")
     tool = run([solver, "--version"], root, proof_env)
     record(receipt, "solver-version", tool)
     require(tool.returncode == 0 and "Z3 version 4.16.0" in tool.stdout, "wrong or unusable solver")
@@ -251,7 +254,7 @@ def run_claim(claim, *, fragments=(), compose=None):
         owner=claim.owner, engine="verus",
         sources={name: hashlib.sha256(raw).hexdigest() for name, raw in originals.items()},
         features=(*verification_features, TRIPLE),
-        tools={"verus": VERSION, "commit": COMMIT, "rustc": f"1.100.0-{TRIPLE}", "solver": "Z3 4.16.0"},
+        tools={"verus": VERSION, "commit": COMMIT, "rustc": TOOLCHAIN, "solver": "Z3 4.16.0"},
         properties=(f"{claim.function}: {claim.property_name}",),
     )
     write_receipt(receipt, identity, domain=claim.domain, trust=claim.trust, cost=cost["positive"])

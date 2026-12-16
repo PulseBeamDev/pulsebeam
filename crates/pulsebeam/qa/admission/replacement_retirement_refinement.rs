@@ -1,3 +1,41 @@
+// Without these specifications Verus sets the derived comparison laws to
+// false, making the retirement proof's ordering precondition impossible.
+impl<P: PartialEq, F: PartialEq> vstd::std_specs::cmp::PartialEqSpecImpl for Ticket<P, F> {
+    closed spec fn obeys_eq_spec() -> bool {
+        <(P, F) as vstd::std_specs::cmp::PartialEqSpec>::obeys_eq_spec()
+    }
+
+    closed spec fn eq_spec(&self, other: &Self) -> bool {
+        vstd::std_specs::cmp::PartialEqSpec::eq_spec(
+            &(self.principal, self.key), &(other.principal, other.key),
+        )
+    }
+}
+
+impl<P: PartialOrd, F: PartialOrd> vstd::std_specs::cmp::PartialOrdSpecImpl for Ticket<P, F> {
+    closed spec fn obeys_partial_cmp_spec() -> bool {
+        <(P, F) as vstd::std_specs::cmp::PartialOrdSpec>::obeys_partial_cmp_spec()
+    }
+
+    closed spec fn partial_cmp_spec(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        vstd::std_specs::cmp::PartialOrdSpec::partial_cmp_spec(
+            &(self.principal, self.key), &(other.principal, other.key),
+        )
+    }
+}
+
+impl<P: Ord, F: Ord> vstd::std_specs::cmp::OrdSpecImpl for Ticket<P, F> {
+    closed spec fn obeys_cmp_spec() -> bool {
+        <(P, F) as vstd::std_specs::cmp::OrdSpec>::obeys_cmp_spec()
+    }
+
+    closed spec fn cmp_spec(&self, other: &Self) -> core::cmp::Ordering {
+        vstd::std_specs::cmp::OrdSpec::cmp_spec(
+            &(self.principal, self.key), &(other.principal, other.key),
+        )
+    }
+}
+
 // Start at a typed, consumed cutoff batch, not at a second model of ACK
 // accounting. Read the same ledger and reverse index as the publication cut.
 fn replacement_retirement_refines_step<P, F, A, R, I, D>(

@@ -43,8 +43,8 @@ KANI_TARGET = (TRIPLE, "--edition=2024")
 KANI_TOOLS = {"cbmc": "6.11.0", "kani": "0.68.0", "rustc": "rustc 1.100.0-nightly (8925ea358 2026-08-20)",
               "solver": "cadical"}
 VERUS_FLAGS = ("--no-cheating", "--rlimit", "10", "--crate-type=lib", "--edition=2024", TRIPLE)
-VERUS_TOOLS = {"commit": "1ce6a59bd72713cf486a7660097fe5ac57519617", "rustc": f"1.100.0-{TRIPLE}",
-               "solver": "Z3 4.16.0", "verus": "0.2026.11.22.1ce6a59"}
+VERUS_TOOLS = {"commit": "c2ee7483d80a0141c54b29955b53c1b4f8774bf6", "rustc": f"1.100.1-{TRIPLE}",
+               "solver": "Z3 4.16.0", "verus": "0.2026.12.13.c2ee748"}
 
 
 def verus(source, property_name, *, fragments=()):
@@ -164,12 +164,12 @@ PROOFS = {
         "crates/pulsebeam-transport/src/dtls_srtp/srtp/wan/index.rs",
         "crates/pulsebeam-transport/src/dtls_srtp/srtp/wan/write.rs",
     ), (*KANI_FLAGS, "--unwind", "2", *KANI_TARGET, "wan_window: --cbmc-args --arrays-uf-always"), KANI_TOOLS, (
-        "SRTCP refuses at or above terminal without calling the writer",
-        "SRTCP increments once on successful write only",
+        "SRTCP refuses at or above terminal without taking the buffer",
+        "SRTCP increments once on successful reservation only",
         "SRTCP last permitted success requested",
         "SRTCP terminal success requested",
         "SRTCP above-terminal success requested",
-        "SRTCP permitted writer refusal requested",
+        "SRTCP unfunded reservation requested",
         "WAN requires the aligned original-index half and preserves the full index",
         "WAN spends only the unused position in the correct half",
         "WAN changes exactly the selected bitmap bit on spend",
@@ -190,8 +190,8 @@ PROOFS = {
         "WAN failure requested",
         "WAN MTU refusal requested",
         "WAN uncertain write requested",
-        "control allow-terminal fails only: SRTCP refuses at or above terminal without calling the writer",
-        "control count-refusal fails only: SRTCP increments once on successful write only",
+        "control allow-terminal fails only: SRTCP refuses at or above terminal without taking the buffer",
+        "control count-refusal fails only: SRTCP increments once on successful reservation only",
         "control ignore-window-half fails only: WAN requires the aligned original-index half and preserves the full index",
         "control do-not-spend fails only: WAN accepted originals are distinct for one transmit owner",
         "control accept-short fails only: WAN only exact success commits and only definite zero returns the same pending item",

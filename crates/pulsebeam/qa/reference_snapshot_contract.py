@@ -11,7 +11,7 @@ if __name__ == "__main__":
         source_path="crates/pulsebeam/src/clock/reference/projection.rs",
         function="project",
         spec_checks=("MAX_AGE_NS", "SLEW_DIVISOR"),
-        exec_checks=("checked_wall", "Discipline::clone"),
+        exec_checks=("checked_wall", "Discipline::clone", "Discipline::eq", "Discipline::fmt"),
         proof_checks=("monotonic", "qualified_interval"),
         source_attributes=("#[derive(Clone, Copy, Debug, PartialEq, Eq)]",),
         postcondition=FRESH,

@@ -34,7 +34,7 @@ if __name__ == "__main__":
         trust=("pinned vstd prelude and checked_sub, set and slice specifications",
                "Rust transition with Verus contract injection and strengthened debug guards"),
         spec_checks=("history",),
-        exec_checks=("ReplayWindow::accept", "apply_history"),
+        exec_checks=("ReplayWindow::accept", "ReplayWindow::fmt", "apply_history"),
         proof_checks=("shifted_mark", "single_mark", "inserted_mark", "initial_refinement", "step_refinement"),
         source_attributes=("#[derive(Debug)]", "#[trigger]"),
     ), fragments=(REFINEMENT,), compose=compose)

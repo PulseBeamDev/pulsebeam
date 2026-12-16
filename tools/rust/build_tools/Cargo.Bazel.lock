@@ -3,7 +3,7 @@
     "uniffi-bindgen-react-native 0.31.0-5",
     "wasm-bindgen-cli 0.2.127"
   ],
-  "checksum": "c70489db1e656a9f0fc49c190faf02c9c4d314a47da2fd032c73367c5ef2ab04",
+  "checksum": "bac951a59dfe199b62c78dca94abdbc547ab7434ea16f54d5a82ef76d43dc03d",
   "conditions": {
     "aarch64-pc-windows-gnullvm": [],
     "aarch64-unknown-linux-gnu": [
