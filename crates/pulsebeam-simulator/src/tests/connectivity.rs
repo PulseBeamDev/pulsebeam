@@ -226,7 +226,7 @@ fn ipv6_udp_simulation_test() {
 
 #[test]
 fn default_udp_batch_path_coalesces_and_reassembles_media() {
-    const SUBNET: u8 = 197;
+    const SUBNET: u8 = 198;
     let mut link = LinkProfile::fiber();
     link.min_latency = Duration::ZERO;
     link.max_latency = Duration::ZERO;

@@ -105,13 +105,23 @@ for every intentional bystander.
 ## Retain and replay generated failures
 
 `src/tests/locked-corpus.json` contains the required concrete property scenarios
-and intent histories. The historical RNG file identifies their original cases;
-the simulator does not interpret those RNG states.
+and intent histories. Corpus v2 records the third IPv4 octet in each scenario
+and in the v4 history header. Only novel scenarios derive it from a versioned
+encoding. Both worker counts in the placement comparison use the same network.
+
+After reviewing an intentional input change, run these commands from the
+repository root to refresh the payload hashes and check replay:
+
+```sh
+python3 crates/pulsebeam-simulator/scripts/scenario_driver_contract.py --refresh-digests crates/pulsebeam-simulator/src/tests/locked-corpus.json
+./bazel test //crates/pulsebeam-simulator:scenario_driver_contract
+```
 
 A property failure writes `property-incident.scenario.json` to its owned output
 directory. It contains both the original and reduced scenario, the exact case
-and simulation seed, and the failure signature. Reduction accepts a candidate
-only if it reproduces the same phase, reached assertions and first diagnostic.
+and simulation seed, and the failure signature. Property incidents use v2.
+Reduction preserves the recorded subnet and accepts a candidate only if it
+reproduces the same phase, reached assertions and first diagnostic.
 
 Every owner test, replay and sweep invocation prints `[simulation-artifacts]`
 with its unique owned run directory. Bazel test actions own this directory under

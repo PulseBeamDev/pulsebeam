@@ -61,6 +61,8 @@ def property_owner(data, case, seed):
     incident = json.loads(data)
     if type(incident) is not dict or incident.get("family") != case:
         raise ValueError("property incident requires its recorded exact case")
+    if type(incident.get("version")) is not int or incident["version"] != 2:
+        raise ValueError("unsupported property incident version; use its original revision")
     recorded = incident.get("seed")
     if type(recorded) is not int or not 0 <= recorded < 2**64 or (seed is not None and recorded != seed):
         raise ValueError("property incident requires its recorded simulation seed")

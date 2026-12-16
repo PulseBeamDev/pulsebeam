@@ -26,11 +26,11 @@ pub(super) enum Outcome {
 fn assess(
     scenario: Scenario,
     phase: &str,
-    test: &impl Fn(Scenario, &str, &mut Reached) -> CaseResult,
+    test: &impl Fn(Scenario, &mut Reached) -> CaseResult,
 ) -> Outcome {
     let mut reached = Reached::default();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        test(scenario, phase, &mut reached)
+        test(scenario, &mut reached)
     }));
     let (first_diagnostic, detail) = match result {
         Ok(Ok(())) => return Outcome::Accepted,
@@ -56,7 +56,7 @@ pub(super) fn check(
     namespace: &str,
     conditional_hits: Option<&Cell<u32>>,
     workload: ScenarioFamily,
-    test: impl Fn(Scenario, &str, &mut Reached) -> CaseResult,
+    test: impl Fn(Scenario, &mut Reached) -> CaseResult,
 ) {
     let thread = std::thread::current();
     let family = thread.name().expect("named property child");
@@ -128,7 +128,7 @@ pub(super) fn check(
     let mut novel = 0;
     let mut novel_rejected = 0;
     while novel < cases {
-        let scenario = workload.generate(&mut rng);
+        let scenario = workload.generate(namespace, &mut rng);
         assert!(
             workload.admits(&scenario),
             "{family}: invalid generated scenario"

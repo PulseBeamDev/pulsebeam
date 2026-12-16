@@ -151,9 +151,9 @@ const CAPACITIES_BPS: [u64; 12] = [
 /// axes here instead of one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 enum Path {
-    Fiber,
-    Wifi,
-    Cellular,
+    Fiber = 1,
+    Wifi = 2,
+    Cellular = 3,
 }
 
 impl Path {
@@ -176,13 +176,10 @@ impl Path {
     }
 }
 
-/// Serialized placement tags are also the subnet salts for locked and generated cases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 enum Placement {
-    #[serde(rename = "SingleShard")]
-    SingleWorker,
-    #[serde(rename = "MultiShard")]
-    MultiWorker,
+    SingleWorker = 1,
+    MultiWorker = 2,
 }
 
 impl Placement {
@@ -205,17 +202,17 @@ impl Placement {
 /// matters differs per disturbance anyway.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 enum Fault {
-    None,
+    None = 0,
     /// A total interruption partway through, which the connection survives. Bounded well under
     /// the point where ICE tears the session down; past that it is not an impairment but a lost
     /// session, which is a different failure with a different fix.
-    Outage,
+    Outage = 1,
     /// Another publisher dies without signalling, mid-measurement.
-    PeerCrash,
+    PeerCrash = 2,
     /// Another publisher leaves cleanly and comes back.
-    PeerRejoin,
+    PeerRejoin = 3,
     /// Several arrive and leave in quick succession.
-    PeerStorm,
+    PeerStorm = 4,
 }
 
 impl Fault {
@@ -338,11 +335,11 @@ impl Fault {
 /// unrelated stream" is the assertion, and it is worth making.
 const CHURNERS: [&str; 3] = ["churner1", "churner2", "churner3"];
 
-/// What the application asks the SFU to carry. Independent of what the link supplies.
+/// What the application asks the server to carry. Independent of what the link supplies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Demand {
-    /// Whether the camera publishes temporal layers (L1T3), so the SFU can shed *framerate*
+    /// Whether the camera publishes temporal layers (L1T3), so the server can shed *framerate*
     /// instead of dropping the stream.
     ///
     /// Restricted to the property that is about shedding rather than added to every scenario:
@@ -415,6 +412,7 @@ impl Budget {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Scenario {
+    pub(super) subnet: u8,
     demand: Demand,
     path: Path,
     placement: Placement,
@@ -497,7 +495,7 @@ fn scenarios(demand: DemandProfile, budget: Budget, faults: &'static [Fault]) ->
 }
 
 impl ScenarioFamily {
-    fn generate(self, rng: &mut ChaCha20Rng) -> Scenario {
+    fn generate(self, namespace: &str, rng: &mut ChaCha20Rng) -> Scenario {
         let choices = &mut driver(rng);
         let demand = self.demand.generate(choices);
         let path = draw(choices, PATHS);
@@ -508,17 +506,20 @@ impl ScenarioFamily {
             .filter(|&capacity| self.budget.admits(capacity, demand.bps()))
             .collect();
         assert!(!admissible.is_empty(), "no admissible generated capacity");
+        let capacity_bps = draw(choices, &admissible);
         Scenario {
+            subnet: generated_subnet(namespace, demand, path, placement, fault, capacity_bps),
             demand,
             path,
             placement,
             fault,
-            capacity_bps: draw(choices, &admissible),
+            capacity_bps,
         }
     }
 
     fn admits(self, scenario: &Scenario) -> bool {
-        self.demand.allows(scenario.demand)
+        (1..=200).contains(&scenario.subnet)
+            && self.demand.allows(scenario.demand)
             && self.faults.contains(&scenario.fault)
             && CAPACITIES_BPS.contains(&scenario.capacity_bps)
             && self
@@ -630,6 +631,34 @@ const PEER_CHURN: &[Fault] = &[
     Fault::PeerStorm,
 ];
 
+// Only novel inputs use this encoding. Locked inputs and reductions carry the
+// selected octet, even if a simpler scenario would generate another network.
+fn generated_subnet(
+    namespace: &str,
+    demand: Demand,
+    path: Path,
+    placement: Placement,
+    fault: Fault,
+    capacity_bps: u64,
+) -> u8 {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::new()
+        .chain_update(b"pulsebeam/subnet/v1\0")
+        .chain_update(namespace.as_bytes())
+        .chain_update(capacity_bps.to_be_bytes())
+        .chain_update(demand.target_height.to_be_bytes())
+        .chain_update([
+            u8::from(demand.screenshare),
+            u8::from(demand.temporal),
+            u8::from(demand.contended),
+            path as u8,
+            placement as u8,
+            fault as u8,
+        ])
+        .finalize();
+    1 + (u16::from_be_bytes([hash[0], hash[1]]) % 200) as u8
+}
+
 impl Scenario {
     /// What this scenario's publisher is sending, which decides what watchable means for it.
     fn content(&self) -> Content {
@@ -640,29 +669,7 @@ impl Scenario {
         }
     }
 
-    /// A subnet derived from the scenario, so a replayed case runs the network it originally did
-    /// rather than whichever one its position in the sample happened to give it.
-    fn subnet(&self, namespace: &str) -> u8 {
-        debug_assert!(!namespace.is_empty());
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        namespace.hash(&mut hasher);
-        self.capacity_bps.hash(&mut hasher);
-        self.demand.screenshare.hash(&mut hasher);
-        self.demand.temporal.hash(&mut hasher);
-        self.demand.target_height.hash(&mut hasher);
-        self.demand.contended.hash(&mut hasher);
-        format!("{:?}", self.path).hash(&mut hasher);
-        serde_json::to_value(self.placement)
-            .expect("placement tag")
-            .as_str()
-            .expect("string placement tag")
-            .hash(&mut hasher);
-        format!("{:?}", self.fault).hash(&mut hasher);
-        (hasher.finish() % 200) as u8
-    }
-
-    fn run(&self, namespace: &str, camera: CameraFixture) -> LinkReport {
+    fn run(&self, camera: CameraFixture) -> LinkReport {
         let publisher = if self.demand.screenshare {
             Participant::screensharer("publisher")
         } else if self.demand.temporal {
@@ -727,7 +734,7 @@ impl Scenario {
         }
         let slots = if self.demand.contended { 2 } else { 1 };
         let reports = LocalNodeSim::new()
-            .with_subnet(self.subnet(namespace))
+            .with_subnet(self.subnet)
             .with_link(self.path.profile())
             .with_bandwidth(self.capacity_bps)
             .with_workers(self.placement.workers())
@@ -744,11 +751,7 @@ impl Scenario {
     /// Two because one cannot see the failures that matter here: a fanout serving only the first
     /// subscriber on a worker looks perfect to a plan with one subscriber, and that is exactly how
     /// a data-topic drop stayed green.
-    fn run_two_viewers(
-        &self,
-        namespace: &str,
-        placement: Placement,
-    ) -> BTreeMap<String, DeliverySignature> {
+    fn run_two_viewers(&self, placement: Placement) -> BTreeMap<String, DeliverySignature> {
         let publisher = if self.demand.screenshare {
             Participant::screensharer("publisher")
         } else {
@@ -795,7 +798,7 @@ impl Scenario {
             .with_participant(Participant::manual_subscriber("viewer2", 1));
 
         LocalNodeSim::new()
-            .with_subnet(self.subnet(namespace))
+            .with_subnet(self.subnet)
             .with_link(self.path.profile())
             .with_bandwidth(self.capacity_bps)
             .with_workers(placement.workers())
@@ -905,9 +908,29 @@ fn the_seed_selects_the_generated_scenarios() {
     fn sample(seed: u64) -> Vec<Scenario> {
         let mut rng = seed_rng(seed);
         let family = scenarios(DemandProfile::Any, Budget::Ample, ANY_FAULT);
-        (0..16).map(|_| family.generate(&mut rng)).collect()
+        (0..16)
+            .map(|_| family.generate("subscribed_stream", &mut rng))
+            .collect()
     }
 
+    let demand = Demand {
+        screenshare: true,
+        temporal: false,
+        contended: true,
+        target_height: 1080,
+    };
+    assert_eq!(
+        generated_subnet(
+            "placement_equivalence",
+            demand,
+            Path::Cellular,
+            Placement::MultiWorker,
+            Fault::PeerStorm,
+            2_650_000
+        ),
+        28,
+        "subnet v1 encoding changed"
+    );
     assert_eq!(
         sample(1),
         sample(1),
@@ -953,12 +976,12 @@ mod slow {
     fn placement_does_not_change_who_is_served() {
         check(
             SPACIOUS,
-            "shard_equiv",
+            "placement_equivalence",
             None,
             scenarios(DemandProfile::Any, Budget::Ample, NO_FAULT),
-            |scenario, namespace, reached| {
-                let single = scenario.run_two_viewers(namespace, Placement::SingleWorker);
-                let multi = scenario.run_two_viewers(namespace, Placement::MultiWorker);
+            |scenario, reached| {
+                let single = scenario.run_two_viewers(Placement::SingleWorker);
+                let multi = scenario.run_two_viewers(Placement::MultiWorker);
 
                 case_check!(
                     reached,
@@ -974,7 +997,7 @@ mod slow {
                     &single,
                     &multi,
                     "spreading the node across workers changed who was served. A subscriber cannot \
-                 tell which worker owns it, so this is the SFU losing a stream to its own \
+                 tell which worker owns it, so this is the server losing a stream to its own \
                  internal placement ({:?})",
                     scenario
                 );
@@ -1000,8 +1023,8 @@ mod slow {
             "temporal_shedding",
             None,
             scenarios(DemandProfile::TemporalCamera, Budget::Tight, NO_FAULT),
-            |scenario, namespace, reached| {
-                let report = scenario.run(namespace, CameraFixture::AtRequestedHeight);
+            |scenario, reached| {
+                let report = scenario.run(CameraFixture::AtRequestedHeight);
                 case_check!(
                     reached,
                     report.samples > 0 && report.received_bytes.is_some_and(|bytes| bytes > 0),
@@ -1024,6 +1047,7 @@ mod slow {
     #[test]
     fn cellular_peer_churn_preserves_publication_discovery() {
         let scenario = Scenario {
+            subnet: 50,
             demand: Demand {
                 temporal: false,
                 screenshare: true,
@@ -1035,7 +1059,7 @@ mod slow {
             fault: Fault::PeerStorm,
             capacity_bps: 2_650_000,
         };
-        let report = scenario.run("renders_floor", CameraFixture::AtRequestedHeight);
+        let report = scenario.run(CameraFixture::AtRequestedHeight);
         assert!(report.samples > 0);
         assert_ne!(report.qoe.experience(scenario.content()), Experience::Blank);
     }
@@ -1053,8 +1077,8 @@ mod slow {
             "renders_floor",
             None,
             scenarios(DemandProfile::Any, Budget::Tight, PEER_CHURN),
-            |scenario, namespace, reached| {
-                let report = scenario.run(namespace, CameraFixture::Floor);
+            |scenario, reached| {
+                let report = scenario.run(CameraFixture::Floor);
                 case_check!(
                     reached,
                     report.samples > 0,
@@ -1083,8 +1107,8 @@ mod slow {
             "subscribed_stream",
             None,
             scenarios(DemandProfile::Any, Budget::Ample, ANY_FAULT),
-            |scenario, namespace, reached| {
-                let report = scenario.run(namespace, CameraFixture::AtRequestedHeight);
+            |scenario, reached| {
+                let report = scenario.run(CameraFixture::AtRequestedHeight);
                 case_check!(
                     reached,
                     report.samples > 0,
@@ -1222,8 +1246,8 @@ mod slow {
             "cheap_cotenant",
             Some(&exercised),
             scenarios(DemandProfile::Contended, Budget::Ample, ANY_FAULT),
-            |scenario, namespace, reached| {
-                let report = scenario.run(namespace, CameraFixture::AtRequestedHeight);
+            |scenario, reached| {
+                let report = scenario.run(CameraFixture::AtRequestedHeight);
                 case_check!(
                     reached,
                     report.samples > 0 && report.received_bytes.is_some_and(|bytes| bytes > 0),
@@ -1279,8 +1303,8 @@ mod slow {
                 Budget::Tight,
                 ANY_FAULT,
             ),
-            |scenario, namespace, reached| {
-                let report = scenario.run(namespace, CameraFixture::AtRequestedHeight);
+            |scenario, reached| {
+                let report = scenario.run(CameraFixture::AtRequestedHeight);
                 for (source, expected) in [
                     ("publisher", scenario.demand.target_height as usize),
                     ("cotenant", 180),

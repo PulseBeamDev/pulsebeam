@@ -57,7 +57,7 @@ fn sha256(input: impl AsRef<[u8]>) -> String {
 }
 
 fn validate(corpus: &Corpus) -> Result<(), String> {
-    if corpus.version != 1 || corpus.sim_seed != SIM_SEED || corpus.legacy_proptest != "1.11.0" {
+    if corpus.version != 2 || corpus.sim_seed != SIM_SEED || corpus.legacy_proptest != "1.11.0" {
         return Err("unsupported locked input envelope".into());
     }
     let programs = &corpus.required_histories;
@@ -115,7 +115,7 @@ fn validate(corpus: &Corpus) -> Result<(), String> {
             || row.applied == 0
             || row.reached.is_empty()
         {
-            return Err(format!("{lane}: invalid v3 program or premise"));
+            return Err(format!("{lane}: invalid history program or premise"));
         }
     }
     Ok(())
@@ -149,6 +149,12 @@ pub(super) fn histories() -> &'static [Program] {
 fn corpus_requires_every_family_association_even_for_equal_values() {
     let _validated = corpus();
     let mut incomplete: Corpus = serde_json::from_str(INPUT).unwrap();
+    incomplete.version = 1;
+    assert_eq!(
+        validate(&incomplete).unwrap_err(),
+        "unsupported locked input envelope"
+    );
+    incomplete.version = 2;
     let (family, rows) = incomplete
         .property_families
         .iter_mut()

@@ -14,7 +14,8 @@ use std::time::Duration;
 mod search;
 const MAX_OPS: usize = 32;
 const MAX_REDUCTIONS: usize = 8;
-const HEADER: &str = "pulsebeam-history-v3";
+const HEADER: &str = "pulsebeam-history-v4";
+const SUBNET: u8 = 72;
 
 pub const CAST: [&str; 3] = ["a", "b", "c"];
 pub const CASE: &str = "tests::histories::required_intent_histories";
@@ -356,7 +357,7 @@ impl History {
     }
     fn encode_input(&self, seed: u64) -> String {
         let mut out = format!(
-            "{HEADER}\nseed {seed}\ncase {CASE}\nclaim {}\n",
+            "{HEADER}\nseed {seed}\nsubnet {SUBNET}\ncase {CASE}\nclaim {}\n",
             self.claim.name()
         );
         for op in &self.ops {
@@ -419,6 +420,9 @@ impl History {
             .ok_or("missing seed")?
             .parse()
             .map_err(|_| "invalid seed")?;
+        if lines.next() != Some(&format!("subnet {SUBNET}")) {
+            return Err("unsupported history subnet".into());
+        }
         if lines.next() != Some(&format!("case {CASE}")) {
             return Err("unsupported replay selection".into());
         }
@@ -716,7 +720,7 @@ fn execute_local(history: &History) -> Result<Witness, (String, Witness)> {
             });
         }
         LocalNodeSim::new()
-            .with_subnet(71)
+            .with_subnet(SUBNET)
             .with_room(room)
             .with_room(
                 Room::new("bystander")
@@ -860,7 +864,7 @@ fn required_intent_histories() {
     let authored = forced();
     let frozen = super::locked_corpus::histories();
     for (index, entry) in frozen.iter().enumerate() {
-        let (_, history) = History::decode(&entry.history).expect("locked v3 input");
+        let (_, history) = History::decode(&entry.history).expect("locked history input");
         if let Some(forced) = authored.get(index) {
             assert_eq!(
                 forced.clone().with_audio_lane(),
@@ -1063,6 +1067,9 @@ fn concrete_format_and_reduction_preserve_validity() {
             }
         }
     }
+    let program = forced()[0].encode_input(17);
+    assert!(History::decode(&program.replace("subnet 72", "subnet 73")).is_err());
+    assert!(History::decode(&program.replace(HEADER, "pulsebeam-history-v3")).is_err());
     assert!(History::decode("pulsebeam-history-v2\n").is_err());
     assert!(History::decode("pulsebeam-history-v1\n").is_err());
     assert!(

@@ -29,7 +29,23 @@ def run(binary, case, env):
     return result.stdout
 
 
+def refresh_digests(corpus):
+    locked = json.loads(corpus.read_text())
+    if locked["version"] != 2:
+        raise ValueError("unsupported locked input envelope")
+    for rows in locked["property_families"].values():
+        for row in rows:
+            payload = json.dumps(row["scenario"], sort_keys=True, separators=(",", ":")).encode()
+            row["sha256"] = hashlib.sha256(payload).hexdigest()
+    for row in locked["required_histories"]:
+        row["sha256"] = hashlib.sha256(row["history"].encode()).hexdigest()
+    corpus.write_text(json.dumps(locked, indent=2, sort_keys=True) + "\n")
+
+
 def main():
+    if sys.argv[1] == "--refresh-digests":
+        refresh_digests(Path(sys.argv[2]))
+        return
     binary, corpus = map(Path, sys.argv[1:])
     locked = json.loads(corpus.read_text())
     outputs = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])

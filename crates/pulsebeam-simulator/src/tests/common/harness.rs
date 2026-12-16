@@ -6316,20 +6316,10 @@ impl LocalNodeSim {
         self
     }
 
-    /// Pin the subnet this plan runs on, rather than taking the next one available.
-    ///
-    /// Addresses are otherwise handed out by a process-wide counter, so a plan's IPs depend on
-    /// how many plans ran before it. That is harmless when every plan is its own process, and
-    /// quietly destroys reproducibility when they are not: proptest runs all of its cases in one
-    /// process, draws a different sample each run, and so the *same* scenario lands on different
-    /// addresses depending on where in the sample it fell. A case that failed then passed on
-    /// replay, which is the one thing a randomised suite may not do.
-    ///
-    /// Callers deriving this from their input get addresses fixed by the scenario itself. Only
-    /// safe because plans within a process run one at a time; two concurrent plans on one subnet
-    /// would share a network.
+    /// Pin the third IPv4 octet. Plans sharing a subnet must run sequentially.
     pub fn with_subnet(mut self, subnet: u8) -> Self {
-        self.subnet = Some(1 + (subnet % 200));
+        assert!((1..=200).contains(&subnet));
+        self.subnet = Some(subnet);
         self
     }
 

@@ -1,5 +1,6 @@
-pulsebeam-history-v3
+pulsebeam-history-v4
 seed 3735928559
+subnet 72
 case tests::histories::required_intent_histories
 claim materialization
 op declare-data lossy

@@ -558,7 +558,9 @@ class SimulationProcessesContract(unittest.TestCase):
     def test_concrete_scenario_is_selected_and_runtime_bound_on_replay(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            value = json.dumps({"family": "tests::first", "seed": 73,
+            with self.assertRaisesRegex(ValueError, "unsupported property incident version"):
+                RUNNER.property_owner(b'{"family":"tests::first","seed":73,"version":1}', "tests::first", 73)
+            value = json.dumps({"version": 2, "family": "tests::first", "seed": 73,
                                 "original": "two-viewer plan", "reduced": "one-viewer plan"})
             failure = {"FAIL_CASE": "tests::first"}
             result = self.run_fixture(root, "--exact", "--filter", "tests::first", "--seed", "73",

@@ -1580,7 +1580,7 @@ fn deterministic_probe_subprocess_test() {
 fn deterministic_probe_plan(seed: u64) -> LinkReport {
     LocalNodeSim::new()
         .with_rng_seed(seed)
-        .with_subnet(u8::try_from(seed % 200).unwrap_or(0))
+        .with_subnet(1 + u8::try_from(seed % 200).unwrap())
         .with_bandwidth(2_000_000)
         .with_room(
             Room::new("room1")

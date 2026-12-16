@@ -3,7 +3,7 @@ use crate::tests::workload::FailureKey;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_REDUCTIONS: usize = 8;
 const FILE: &str = "property-incident.scenario.json";
 const INPUT: &str = "PULSEBEAM_SIM_PROPERTY_INCIDENT";
@@ -46,6 +46,10 @@ impl Incident {
         assert_eq!(
             self.seed, seed,
             "property incident requires its recorded simulation seed"
+        );
+        assert_eq!(
+            self.original.subnet, self.reduced.subnet,
+            "reduction changed the network"
         );
         assert!(self.attempts <= MAX_REDUCTIONS);
         assert!(
@@ -174,6 +178,27 @@ fn committed_and_minimized_failures_replay_in_fresh_processes() {
         "the different-failure control was not exercised"
     );
     run("replay");
+    let mut invalid = saved;
+    let workload = super::scenarios(
+        super::DemandProfile::Any,
+        super::Budget::Ample,
+        super::ANY_FAULT,
+    );
+    let rejects = |input: &Incident| {
+        let evaluated = std::cell::Cell::new(false);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            input.replay(&input.family, input.seed, workload, |_| {
+                evaluated.set(true);
+                Outcome::Accepted
+            })
+        }));
+        assert!(result.is_err() && !evaluated.get());
+    };
+    invalid.version = VERSION - 1;
+    rejects(&invalid);
+    invalid.version = VERSION;
+    invalid.reduced.subnet = 1;
+    rejects(&invalid);
 }
 
 #[test]
@@ -189,6 +214,7 @@ fn regression_probe() {
     let seed = sim_seed();
     let workload = scenarios(DemandProfile::Any, Budget::Ample, ANY_FAULT);
     let original = Scenario {
+        subnet: 198,
         demand: Demand {
             temporal: false,
             screenshare: false,
@@ -206,6 +232,7 @@ fn regression_probe() {
         first_diagnostic: "expected source did not decode".to_owned(),
     };
     let evaluate = |scenario: &Scenario| {
+        assert_eq!(scenario.subnet, original.subnet);
         let mut outcome = key.clone();
         // Simpler fault proposals fail differently; path/placement can simplify.
         if scenario.fault != original.fault {
