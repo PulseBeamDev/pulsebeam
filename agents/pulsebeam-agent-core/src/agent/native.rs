@@ -1006,13 +1006,14 @@ pub(super) fn reconcile(
         {
             continue;
         }
-        let topic = demand.mode(format).map(|mode| crate::TopicSubscriber {
+        let mode = demand.mode(format);
+        let topic = mode.map(|mode| crate::TopicSubscriber {
             room: selector.room.clone(),
             participant_id: selector.participant_id.clone(),
             topic: selector.track_id.clone(),
             mode,
         });
-        let receive = demand.target();
+        let receive = demand.target(mode);
         if (topic.is_none() && !demand.wants_packets())
             || (receive.is_some() && !format.require_descriptor)
         {
@@ -1262,7 +1263,13 @@ pub(super) fn logical_payload<'a>(
 }
 
 pub(super) fn logical_payload_ready(session: &WebRtcSession, resource: &Resource) -> bool {
-    logical_payload(session, resource).is_some_and(|physical| payload_ready(session, physical))
+    logical_payload(session, resource).is_some_and(|physical| {
+        physical
+            .rtp_receiver
+            .as_ref()
+            .is_some_and(|receiver| receiver.messages.is_some())
+            && installed_data_source(&session.state, physical).is_some()
+    })
 }
 pub(super) fn payload_ready(session: &WebRtcSession, physical: &PayloadChannel) -> bool {
     physical.rtp_receiver.is_some() && installed_data_source(&session.state, physical).is_some()

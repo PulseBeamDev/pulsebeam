@@ -126,7 +126,15 @@ impl SourceDemand {
     pub(crate) fn wants_packets(&self) -> bool {
         self.packets
     }
-    pub(crate) fn target(&self) -> Option<pulsebeam_proto::state::resource_settings::Receive> {
+    pub(crate) fn target(
+        &self,
+        mode: Option<DataDelivery>,
+    ) -> Option<pulsebeam_proto::state::resource_settings::Receive> {
+        // Message framing excludes required descriptors. A packet reader
+        // cannot impose a decode target on a compatible message reader.
+        if mode.is_some() {
+            return None;
+        }
         use pulsebeam_proto::state as wire;
         self.target.map(|target| {
             wire::resource_settings::Receive::Video(wire::VideoReceiveOptions {

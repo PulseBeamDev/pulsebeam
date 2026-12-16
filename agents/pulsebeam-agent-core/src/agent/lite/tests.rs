@@ -465,6 +465,14 @@ fn named_byte_and_pinned_media_use_exact_source_under_catalog_scope() {
                 ..Default::default()
             },
             rtp_sources: vec![RtpSource::new("pub_voice".into(), ROOM.into(), codec())],
+            opaque_subscriptions: vec![crate::OpaqueSubscription {
+                source: crate::TrackSelector {
+                    room: ROOM.into(),
+                    participant_id: "writer".into(),
+                    track_id: "dict".into(),
+                },
+                decode_target: Some(1),
+            }],
             topics: crate::TopicRegistrations {
                 publishers: Vec::new(),
                 subscribers: vec![TopicSubscriber {

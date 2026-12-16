@@ -132,8 +132,13 @@ impl PacketHandle {
                     track,
                 )
             }
-            PacketIntent::Subscribe(_) => {
+            PacketIntent::Subscribe(subscription) => {
                 let track = installed_data_source(&session.state, physical)?;
+                if subscription.decode_target.is_some()
+                    && !matches!(&track.kind,Some(state::track::Kind::Data(data)) if data.require_descriptor)
+                {
+                    return None;
+                }
                 (
                     rtp::Channel::prepare(id, session.generation, physical.parameters, prepared)?,
                     track,

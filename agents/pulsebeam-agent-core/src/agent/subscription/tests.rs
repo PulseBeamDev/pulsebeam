@@ -157,6 +157,100 @@ fn receiver(admit: bool) -> (Agent, Control, u64, state::ResourceRequest) {
 }
 
 #[test]
+fn packet_target_and_message_hint_gate_only_their_own_reader() {
+    for hinted in [false, true] {
+        let (mut agent, control) = connected();
+        let source = TrackSelector {
+            room: "room".into(),
+            participant_id: "alice".into(),
+            track_id: "events".into(),
+        };
+        let ResourceResult::Owned { owner: reader } = agent
+            .resource(ResourceCommand::ReceiveInheritedData {
+                source: source.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("reader")
+        };
+        let ResourceResult::Owned { owner: packets } = agent
+            .resource(ResourceCommand::OpenPackets {
+                intent: crate::PacketIntent::Subscribe(crate::OpaqueSubscription {
+                    source,
+                    decode_target: hinted.then_some(1),
+                }),
+            })
+            .unwrap()
+        else {
+            panic!("packet handle")
+        };
+        let Request::SourceLookup(query) = control.next(&mut agent) else {
+            panic!("lookup")
+        };
+        let mut track = track("alice", "alice-track");
+        if !hinted && let Some(state::track::Kind::Data(data)) = &mut track.kind {
+            data.topic_delivery = None;
+        }
+        control.lookup(&mut agent, query, Lookup::Track(track.clone()));
+        let request = control.prepare_data(&mut agent);
+        control.install(&mut agent, &request, 1, track);
+        let state = agent.data_subscription_state(reader).unwrap();
+        assert_eq!(state.delivery.is_some(), hinted);
+        assert_eq!(
+            state.execution,
+            if hinted {
+                Execution::Installed
+            } else {
+                Execution::Unavailable
+            }
+        );
+        if hinted {
+            assert!(matches!(
+                agent
+                    .resource(ResourceCommand::ReadPacket { owner: packets })
+                    .unwrap(),
+                ResourceResult::Packet(None)
+            ));
+        } else {
+            let explicit = receive(&mut agent, "alice");
+            crate::tests::assert_only_data_timers(&mut agent);
+            assert_eq!(
+                agent.data_subscription_state(explicit).unwrap().execution,
+                Execution::Installed
+            );
+            assert_eq!(
+                agent.data_subscription_state(reader).unwrap().execution,
+                Execution::Unavailable
+            );
+            agent
+                .resource(ResourceCommand::Release { owner: explicit })
+                .unwrap();
+        }
+        let (release, keep) = if hinted {
+            (packets, reader)
+        } else {
+            (reader, packets)
+        };
+        agent
+            .resource(ResourceCommand::Release { owner: release })
+            .unwrap();
+        if hinted {
+            assert_eq!(
+                agent.data_subscription_state(keep).unwrap().execution,
+                Execution::Installed
+            );
+        } else {
+            assert!(matches!(
+                agent
+                    .resource(ResourceCommand::ReadPacket { owner: keep })
+                    .unwrap(),
+                ResourceResult::Packet(Some(crate::PacketEvent::Ready { .. }))
+            ));
+        }
+    }
+}
+
+#[test]
 fn rejected_first_data_subscription_is_not_an_execution_failure() {
     let (mut agent, control) = connected();
     let owner = receive(&mut agent, "alice");

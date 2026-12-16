@@ -21,47 +21,25 @@ impl Agent {
             .video_view(owner)
             .ok_or(crate::TrackResourceError::Released)?;
         let intent_revision = self.resources.intent_revision(owner).unwrap_or(0);
-        let (source_status, source_track_id, mut error) =
-            source_state(self, selector, wire::TrackKind::Video);
-        let (evaluated_revision, accepted_revision, rejected_revision) = receiver_revisions(
-            self,
-            selector,
-            wire::TrackKind::Video,
-            source_track_id.as_deref(),
-        );
-        let (admission, admission_pending, execution, execution_error) = receiver_outcome(
-            self,
-            owner,
-            selector,
-            wire::TrackKind::Video,
-            source_track_id.as_deref(),
-        );
-        if error.is_none() {
-            error = admission_error(
-                self,
-                selector,
-                wire::TrackKind::Video,
-                source_track_id.as_deref(),
-            );
-        }
+        let receiver = ReceiverState::resolve(self, owner, selector, wire::TrackKind::Video);
         Ok(VideoSubscriptionState {
             observation_revision: 0,
             intent_revision,
-            evaluated_revision,
-            accepted_revision,
-            rejected_revision,
+            evaluated_revision: receiver.evaluated_revision,
+            accepted_revision: receiver.accepted_revision,
+            rejected_revision: receiver.rejected_revision,
             selector: selector.clone(),
             configuration: configuration.clone(),
             local_enabled: configuration.visible,
             closed: false,
-            source_status,
-            source_format: source_format(self, source_track_id.as_deref()),
-            source_track_id,
-            admission,
-            admission_pending,
-            error,
-            execution,
-            execution_error,
+            source_status: receiver.source_status,
+            source_format: source_format(self, receiver.source_track_id.as_deref()),
+            source_track_id: receiver.source_track_id,
+            admission: receiver.admission,
+            admission_pending: receiver.admission_pending,
+            error: receiver.error,
+            execution: receiver.execution,
+            execution_error: receiver.execution_error,
         })
     }
 
@@ -75,46 +53,24 @@ impl Agent {
             .audio_view(owner)
             .ok_or(crate::TrackResourceError::Released)?;
         let intent_revision = self.resources.intent_revision(owner).unwrap_or(0);
-        let (source_status, source_track_id, mut error) =
-            source_state(self, selector, wire::TrackKind::Audio);
-        let (evaluated_revision, accepted_revision, rejected_revision) = receiver_revisions(
-            self,
-            selector,
-            wire::TrackKind::Audio,
-            source_track_id.as_deref(),
-        );
-        let (admission, admission_pending, execution, execution_error) = receiver_outcome(
-            self,
-            owner,
-            selector,
-            wire::TrackKind::Audio,
-            source_track_id.as_deref(),
-        );
-        if error.is_none() {
-            error = admission_error(
-                self,
-                selector,
-                wire::TrackKind::Audio,
-                source_track_id.as_deref(),
-            );
-        }
+        let receiver = ReceiverState::resolve(self, owner, selector, wire::TrackKind::Audio);
         Ok(AudioSubscriptionState {
             observation_revision: 0,
             intent_revision,
-            evaluated_revision,
-            accepted_revision,
-            rejected_revision,
+            evaluated_revision: receiver.evaluated_revision,
+            accepted_revision: receiver.accepted_revision,
+            rejected_revision: receiver.rejected_revision,
             selector: selector.clone(),
             local_enabled: true,
             closed: false,
-            source_status,
-            source_format: source_format(self, source_track_id.as_deref()),
-            source_track_id,
-            admission,
-            admission_pending,
-            error,
-            execution,
-            execution_error,
+            source_status: receiver.source_status,
+            source_format: source_format(self, receiver.source_track_id.as_deref()),
+            source_track_id: receiver.source_track_id,
+            admission: receiver.admission,
+            admission_pending: receiver.admission_pending,
+            error: receiver.error,
+            execution: receiver.execution,
+            execution_error: receiver.execution_error,
         })
     }
 
@@ -128,50 +84,32 @@ impl Agent {
             .data_receiver(owner)
             .ok_or(crate::TrackResourceError::Released)?;
         let intent_revision = self.resources.intent_revision(owner).unwrap_or(0);
-        let (mut source_status, source_track_id, mut error) =
-            source_state(self, &selector, wire::TrackKind::Data);
+        let receiver = ReceiverState::resolve(self, owner, &selector, wire::TrackKind::Data);
         let terminal_error = failure.and_then(receive_failure);
-        if source_status == SubscriptionSourceStatus::Pending && terminal_error.is_some() {
-            source_status = SubscriptionSourceStatus::Rejected;
-        }
-        let (evaluated_revision, accepted_revision, rejected_revision) = receiver_revisions(
-            self,
-            &selector,
-            wire::TrackKind::Data,
-            source_track_id.as_deref(),
-        );
-        let (admission, admission_pending, execution, execution_error) = receiver_outcome(
-            self,
-            owner,
-            &selector,
-            wire::TrackKind::Data,
-            source_track_id.as_deref(),
-        );
-        if error.is_none() {
-            error = admission_error(
-                self,
-                &selector,
-                wire::TrackKind::Data,
-                source_track_id.as_deref(),
-            );
-        }
+        let source_status = if receiver.source_status == SubscriptionSourceStatus::Pending
+            && terminal_error.is_some()
+        {
+            SubscriptionSourceStatus::Rejected
+        } else {
+            receiver.source_status
+        };
         Ok(DataSubscriptionState {
             observation_revision: 0,
             intent_revision,
-            evaluated_revision,
-            accepted_revision,
-            rejected_revision,
-            delivery: requested_delivery.or_else(|| data_delivery(self, &selector)),
+            evaluated_revision: receiver.evaluated_revision,
+            accepted_revision: receiver.accepted_revision,
+            rejected_revision: receiver.rejected_revision,
+            delivery: requested_delivery.or(receiver.hint),
             selector: Some(selector),
             local_enabled: true,
             closed: false,
             source_status,
-            source_track_id,
-            admission,
-            admission_pending,
-            error,
-            execution,
-            execution_error,
+            source_track_id: receiver.source_track_id,
+            admission: receiver.admission,
+            admission_pending: receiver.admission_pending,
+            error: receiver.error,
+            execution: receiver.execution,
+            execution_error: receiver.execution_error,
             terminal_error,
         })
     }
@@ -359,64 +297,105 @@ pub(super) fn permission_revoked(state: &wire::ConfirmedState) -> bool {
         if absent.reason() == wire::AbsenceReason::PermissionRevoked)
 }
 
-fn is_receiver_resource(
-    resource: &Resource,
-    kind: wire::TrackKind,
-    publication_id: Option<&str>,
-) -> bool {
-    match (resource, kind) {
-        (Resource::Reception(_), wire::TrackKind::Audio | wire::TrackKind::Video) => {
-            publication_id.is_some()
-        }
-        _ => false,
-    }
+struct ReceiverState {
+    evaluated_revision: u64,
+    accepted_revision: Option<u64>,
+    rejected_revision: Option<u64>,
+    source_status: SubscriptionSourceStatus,
+    source_track_id: Option<String>,
+    hint: Option<crate::DataDelivery>,
+    admission: PublicationAdmissionStatus,
+    admission_pending: bool,
+    error: Option<ErrorInfo>,
+    execution: PublicationExecution,
+    execution_error: Option<ErrorInfo>,
 }
 
-fn receiver_revisions(
-    agent: &Agent,
-    selector: &crate::TrackSelector,
-    kind: wire::TrackKind,
-    publication_id: Option<&str>,
-) -> (u64, Option<u64>, Option<u64>) {
-    let Some(active) = agent.authorized_session() else {
-        return (0, None, None);
-    };
-    if let Some(resource) = super::native::logical_resource(active, selector, kind) {
-        let evaluation = active.state.evaluation(resource);
-        let confirmed = active.state.confirmed(resource);
-        return (
-            evaluation
+impl ReceiverState {
+    fn resolve(
+        agent: &Agent,
+        owner: TrackOwner,
+        selector: &crate::TrackSelector,
+        kind: wire::TrackKind,
+    ) -> Self {
+        let active = agent.authorized_session();
+        let logical = active.and_then(|session| {
+            super::native::logical_resource(session, selector, kind).map(|key| (session, key))
+        });
+        let evaluation = logical.and_then(|(session, key)| session.state.evaluation(key));
+        let confirmed = logical.and_then(|(session, key)| session.state.confirmed(key));
+        let (source_status, source_track_id, error) = source_state(evaluation);
+        let hint = evaluation.and_then(data_delivery);
+        let rejected_revision = evaluation
+            .filter(|state| state.rejection.is_some() || permission_revoked(state))
+            .map(|state| state.evaluated_revision);
+        let mut result = Self {
+            evaluated_revision: evaluation
                 .or(confirmed)
                 .map_or(0, |state| state.evaluated_revision),
-            confirmed
-                .filter(|state| crate::native_state::logical_state(state).is_some())
-                .map(|state| state.evaluated_revision),
-            evaluation
-                .filter(|state| state.rejection.is_some() || permission_revoked(state))
-                .map(|state| state.evaluated_revision),
-        );
-    }
-    for resource in active.state.resources() {
-        if !is_receiver_resource(resource, kind, publication_id) {
-            continue;
-        }
-        let Some(spec) = active.state.target_spec(resource) else {
-            continue;
+            accepted_revision: None,
+            rejected_revision,
+            source_status,
+            source_track_id,
+            hint,
+            admission: PublicationAdmissionStatus::Pending,
+            admission_pending: true,
+            error,
+            execution: PublicationExecution::Unavailable,
+            execution_error: None,
         };
-        let Some(wire::resource_spec::Declaration::Subscription(subscription)) =
-            spec.declaration.as_ref()
-        else {
-            continue;
+        let Some((session, resource)) = logical else {
+            if active.is_none()
+                && let Some(failure) = agent.terminal_receiver_failure()
+            {
+                result.admission_pending = false;
+                result.execution = PublicationExecution::Failed;
+                result.execution_error = Some(failure);
+            }
+            return result;
         };
-        if subscription.source_room != selector.room
-            || subscription.kind != kind as i32
-            || publication_id.is_some_and(|track| subscription.publication_id != track)
+        let Some((revision, state)) = confirmed.and_then(|value| {
+            crate::native_state::logical_state(value).map(|state| (value.evaluated_revision, state))
+        }) else {
+            if rejected_revision.is_some() {
+                result.admission = PublicationAdmissionStatus::Rejected;
+                result.admission_pending = false;
+            }
+            return result;
+        };
+        result.admission = PublicationAdmissionStatus::Admitted;
+        result.accepted_revision = Some(revision);
+        result.admission_pending = evaluation.is_none();
+        result.execution_error = logical_execution_error(session, resource);
+        // Logical admission discloses a source. Only its exact receiver proves execution.
+        let installed = match resource {
+            Resource::LogicalReception(_) => agent
+                .exact_subscription_receiver(owner.0)
+                .is_some_and(|target| {
+                    Some(target.source.as_str()) == result.source_track_id.as_deref()
+                }),
+            Resource::LogicalData(_) => {
+                (hint.is_some() || !agent.resources.is_inherited_data_reader(owner))
+                    && super::native::logical_payload_ready(session, resource)
+            }
+            _ => false,
+        };
+        result.execution = if result.execution_error.is_some() {
+            PublicationExecution::Failed
+        } else if installed {
+            PublicationExecution::Installed
+        } else if state
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.settings.as_ref())
+            .is_some_and(|settings| settings.enabled == Some(false))
         {
-            continue;
-        }
-        return installed_revisions(active, resource);
+            PublicationExecution::Disabled
+        } else {
+            PublicationExecution::Unavailable
+        };
+        result
     }
-    (0, None, None)
 }
 
 fn installed_revisions(
@@ -447,13 +426,8 @@ fn source_format(agent: &Agent, publication_id: Option<&str>) -> Option<Effectiv
     EffectiveMediaFormat::from_track(track)
 }
 
-fn data_delivery(agent: &Agent, selector: &crate::TrackSelector) -> Option<crate::DataDelivery> {
-    let active = agent.authorized_session()?;
-    let value = active
-        .state
-        .evaluation(&Resource::LogicalData(selector.clone()))?
-        .value
-        .as_ref()?;
+fn data_delivery(evaluation: &wire::ConfirmedState) -> Option<crate::DataDelivery> {
+    let value = evaluation.value.as_ref()?;
     let wire::confirmed_state::Value::LogicalSubscription(logical) = value else {
         return None;
     };
@@ -465,16 +439,9 @@ fn data_delivery(agent: &Agent, selector: &crate::TrackSelector) -> Option<crate
 }
 
 fn source_state(
-    agent: &Agent,
-    selector: &crate::TrackSelector,
-    kind: wire::TrackKind,
+    evaluation: Option<&wire::ConfirmedState>,
 ) -> (SubscriptionSourceStatus, Option<String>, Option<ErrorInfo>) {
-    let Some(active) = agent.authorized_session() else {
-        return (SubscriptionSourceStatus::Pending, None, None);
-    };
-    let Some(evaluation) = super::native::logical_resource(active, selector, kind)
-        .and_then(|resource| active.state.evaluation(resource))
-    else {
+    let Some(evaluation) = evaluation else {
         return (SubscriptionSourceStatus::Pending, None, None);
     };
     if let Some(failure) = evaluation.rejection.as_ref() {
@@ -562,194 +529,6 @@ pub(super) fn collection_receiver_error(
     };
     let resource = super::native::logical_resource(active, &source.address(), kind)?;
     logical_execution_error(active, resource)
-}
-
-fn receiver_outcome(
-    agent: &Agent,
-    owner: TrackOwner,
-    selector: &crate::TrackSelector,
-    kind: wire::TrackKind,
-    publication_id: Option<&str>,
-) -> (
-    PublicationAdmissionStatus,
-    bool,
-    PublicationExecution,
-    Option<ErrorInfo>,
-) {
-    let Some(active) = agent.authorized_session() else {
-        let failure = agent.terminal_receiver_failure();
-        return (
-            PublicationAdmissionStatus::Pending,
-            failure.is_none(),
-            if failure.is_some() {
-                PublicationExecution::Failed
-            } else {
-                PublicationExecution::Unavailable
-            },
-            failure,
-        );
-    };
-    if let Some(resource) = super::native::logical_resource(active, selector, kind) {
-        let evaluation = active.state.evaluation(resource);
-        if let Some(state) = active
-            .state
-            .confirmed(resource)
-            .and_then(crate::native_state::logical_state)
-        {
-            let error = logical_execution_error(active, resource);
-            // A Web lookup discloses the source. Its separate receiver lease proves execution.
-            let installed = match resource {
-                Resource::LogicalReception(_) => agent
-                    .exact_subscription_receiver(owner.0)
-                    .is_some_and(|target| Some(target.source.as_str()) == publication_id),
-                Resource::LogicalData(_) => super::native::logical_payload_ready(active, resource),
-                _ => false,
-            };
-            let execution = if error.is_some() {
-                PublicationExecution::Failed
-            } else if installed {
-                PublicationExecution::Installed
-            } else if state
-                .spec
-                .as_ref()
-                .and_then(|spec| spec.settings.as_ref())
-                .is_some_and(|settings| settings.enabled == Some(false))
-            {
-                PublicationExecution::Disabled
-            } else {
-                PublicationExecution::Unavailable
-            };
-            return (
-                PublicationAdmissionStatus::Admitted,
-                evaluation.is_none(),
-                execution,
-                error,
-            );
-        }
-        if evaluation.is_some_and(|state| state.rejection.is_some() || permission_revoked(state)) {
-            return (
-                PublicationAdmissionStatus::Rejected,
-                false,
-                PublicationExecution::Unavailable,
-                None,
-            );
-        }
-    }
-    for resource in active.state.resources() {
-        if !is_receiver_resource(resource, kind, publication_id) {
-            continue;
-        }
-        let Some(spec) = active.state.target_spec(resource) else {
-            continue;
-        };
-        let Some(wire::resource_spec::Declaration::Subscription(subscription)) =
-            spec.declaration.as_ref()
-        else {
-            continue;
-        };
-        if subscription.source_room != selector.room
-            || subscription.kind != kind as i32
-            || publication_id.is_some_and(|track| subscription.publication_id != track)
-        {
-            continue;
-        }
-        let Some(confirmed) = active.state.confirmed(resource) else {
-            continue;
-        };
-        let Some(evaluation) = active.state.evaluation(resource) else {
-            if let Some(wire::confirmed_state::Value::Owned(live)) = confirmed.value.as_ref() {
-                return (
-                    PublicationAdmissionStatus::Admitted,
-                    true,
-                    live.execution().into(),
-                    live.execution_failure
-                        .as_ref()
-                        .map(super::publication::publication_failure),
-                );
-            }
-            continue;
-        };
-        if evaluation.rejection.is_some() {
-            if let Some(wire::confirmed_state::Value::Owned(live)) = confirmed.value.as_ref() {
-                return (
-                    PublicationAdmissionStatus::Admitted,
-                    false,
-                    live.execution().into(),
-                    live.execution_failure
-                        .as_ref()
-                        .map(super::publication::publication_failure),
-                );
-            }
-            return (
-                PublicationAdmissionStatus::Rejected,
-                false,
-                PublicationExecution::Unavailable,
-                None,
-            );
-        }
-        if let Some(wire::confirmed_state::Value::Owned(live)) = confirmed.value.as_ref() {
-            let execution = live.execution().into();
-            let error = live
-                .execution_failure
-                .as_ref()
-                .map(super::publication::publication_failure);
-            return (
-                PublicationAdmissionStatus::Admitted,
-                false,
-                execution,
-                error,
-            );
-        }
-    }
-    (
-        PublicationAdmissionStatus::Pending,
-        true,
-        PublicationExecution::Unavailable,
-        None,
-    )
-}
-
-fn admission_error(
-    agent: &Agent,
-    selector: &crate::TrackSelector,
-    kind: wire::TrackKind,
-    publication_id: Option<&str>,
-) -> Option<ErrorInfo> {
-    let active = agent.authorized_session()?;
-    if let Some(resource) = super::native::logical_resource(active, selector, kind) {
-        return active
-            .state
-            .evaluation(resource)
-            .and_then(|state| state.rejection.as_ref())
-            .map(super::publication::publication_failure);
-    }
-    for resource in active.state.resources() {
-        if !is_receiver_resource(resource, kind, publication_id) {
-            continue;
-        }
-        let Some(spec) = active.state.target_spec(resource) else {
-            continue;
-        };
-        let Some(wire::resource_spec::Declaration::Subscription(subscription)) =
-            spec.declaration.as_ref()
-        else {
-            continue;
-        };
-        if subscription.source_room != selector.room
-            || subscription.kind != kind as i32
-            || publication_id.is_some_and(|track| subscription.publication_id != track)
-        {
-            continue;
-        }
-        if let Some(error) = active
-            .state
-            .evaluation(resource)
-            .and_then(|state| state.rejection.as_ref())
-        {
-            return Some(super::publication::publication_failure(error));
-        }
-    }
-    None
 }
 
 impl From<wire::ExecutionStatus> for PublicationExecution {

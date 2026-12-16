@@ -463,7 +463,7 @@ impl Agent {
                 require_capture_time: data.require_capture_time,
                 ..Default::default()
             };
-            let receive = demand.target();
+            let receive = demand.target(mode);
             if let Ok(clock) = data.clock_rate.try_into()
                 && (receive.is_none() || data.require_descriptor)
                 && let Some(id) = opaque_profile(profiles, Direction::EdgeToClient, clock, options)
