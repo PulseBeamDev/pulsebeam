@@ -149,7 +149,7 @@ pub(crate) struct Socket {
 
 struct SendHeaders(MultiHeaders<SockaddrStorage>);
 
-// SAFETY: nix 0.31 keeps its owned header/address/cmsg arrays in stable Box
+// SAFETY: nix 0.32 keeps its owned header/address/cmsg arrays in stable Box
 // allocations. Moving these arrays does not move their pointees. Transient
 // iov/address pointers are overwritten by sendmmsg before use on every call;
 // no operation follows them between calls or through a shared reference.
@@ -215,7 +215,7 @@ impl Socket {
                 }
                 return Ok(());
             }
-            // nix 0.31 does not restore msg_controllen/msg_namelen after a
+            // nix 0.32 does not restore msg_controllen/msg_namelen after a
             // receive. Reusing MultiHeaders can truncate the next packet's
             // ancillary metadata (notably v4 followed by v6). Keep payload
             // storage reusable, but rebuild this bounded safe-API scratch.

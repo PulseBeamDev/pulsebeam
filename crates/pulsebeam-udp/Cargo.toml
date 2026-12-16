@@ -18,7 +18,7 @@ socket2 = { version = "0.6", features = ["all"] }
 pulsebeam-sim-net = { path = "../pulsebeam-sim-net", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["socket", "uio", "net"] }
+nix = { workspace = true, features = ["socket", "uio", "net"] }
 
 [features]
 sim = ["dep:pulsebeam-sim-net"]
