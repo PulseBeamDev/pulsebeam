@@ -1129,7 +1129,13 @@ impl Agent {
                 Some(DataSendFailure::TerminalFailure {
                     error: failure.into(),
                 })
-            } else if entry.join_revision != self.snapshot.join_revision {
+            } else if entry.join_revision != self.snapshot.join_revision
+                || entry.receipt.is_some_and(|receipt| {
+                    self.resources
+                        .data_publication_owner(&entry.value.publisher.topic)
+                        != Some(receipt.owner)
+                })
+            {
                 Some(DataSendFailure::TransportReplaced)
             } else if self.data_now >= entry.deadline {
                 Some(DataSendFailure::TimedOut)

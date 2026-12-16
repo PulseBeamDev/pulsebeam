@@ -108,6 +108,61 @@ fn only_current_owned_send_timeout_is_projected() {
 }
 
 #[test]
+fn replacing_an_owned_publisher_during_join_retires_only_its_pending_sends() {
+    let mut agent = Agent::new(config()).unwrap();
+    let mode = DataDelivery::Unreliable;
+    let owner = claim(&mut agent, mode);
+    agent.command(AgentCommand::Join("room".into())).unwrap();
+    assert!(matches!(
+        next_effect(&mut agent),
+        Effect::Rtc(RtcEffect::CreateOffer { .. })
+    ));
+    let receipt = agent.begin_owned_data_send(owner, 1).unwrap();
+    let old = agent
+        .send_owned_data_at(receipt, vec![1], Duration::ZERO)
+        .0
+        .unwrap();
+    let timer = deadline(&mut agent);
+    let independent = agent
+        .send_data(
+            TrackSpec::Data {
+                track_id: "other".into(),
+                delivery: mode,
+            },
+            vec![2],
+        )
+        .unwrap();
+    let other_timer = deadline(&mut agent);
+    agent.resource(ResourceCommand::Release { owner }).unwrap();
+    let successor = claim(&mut agent, mode);
+    assert_ne!(successor, owner);
+    assert_eq!(
+        finished(&mut agent),
+        [(old, Some(DataSendFailure::TransportReplaced))]
+    );
+    assert_eq!(
+        next_effect(&mut agent),
+        Effect::Timer(TimerEffect::Cancel { timer })
+    );
+    for timer in [timer, other_timer] {
+        agent
+            .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
+            .unwrap();
+    }
+    assert_eq!(
+        finished(&mut agent),
+        [(independent, Some(DataSendFailure::TimedOut))]
+    );
+    assert!(
+        agent
+            .data_publication_state(successor)
+            .unwrap()
+            .send_error
+            .is_none()
+    );
+}
+
+#[test]
 fn older_success_cannot_clear_a_newer_owned_queue_failure() {
     let (mut agent, control, _) = control::publisher(DataDelivery::Latest);
     let generation = control.generation;
