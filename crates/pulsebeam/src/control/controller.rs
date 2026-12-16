@@ -2325,7 +2325,8 @@ impl ControllerActor {
         {
             links.withdraw_import(scope);
         }
-        for operation in outcome.operations {
+        let mut operations = outcome.operations.into_iter().peekable();
+        while let Some(operation) = operations.next() {
             let connection = operation.connection();
             // Replacement already removed the old registry row. Its FIFO still
             // owns any final writer disposition, never the winner's FIFO.
@@ -2336,36 +2337,44 @@ impl ControllerActor {
                 _ => self.core.registry.control(connection),
             };
             if let Some(control) = control {
-                self.stage_operation(operation, control);
+                let adjacent = std::iter::from_fn(|| {
+                    operations.next_if(|next| {
+                        next.connection() == connection
+                            && (displaced.is_none_or(|(old, _)| old != connection)
+                                || matches!(next, TrackLifecycleOperation::Revoke(..)))
+                    })
+                });
+                control.offer_all(
+                    std::iter::once(operation)
+                        .chain(adjacent)
+                        .filter_map(|op| self.endpoint_change(op)),
+                );
             }
         }
     }
 
-    fn stage_operation(&self, op: TrackLifecycleOperation, control: &EndpointControl) {
-        let change =
-            match op {
-                TrackLifecycleOperation::ParticipantEffect {
-                    effect, lifetime, ..
-                } => EndpointChange::Effect(effect, lifetime),
-                TrackLifecycleOperation::MatchImport(grant) => {
-                    let Some(source) = self.links.as_ref().and_then(|links| {
-                        links.imported_source(grant.publication(), Instant::now())
-                    }) else {
-                        return;
-                    };
-                    EndpointChange::install(grant, source, None)
-                }
-                TrackLifecycleOperation::Install {
-                    grant,
-                    source,
-                    selected_encoding,
-                } => EndpointChange::install(grant, source, selected_encoding),
-                TrackLifecycleOperation::Revoke(grant, done) => {
-                    debug_assert!(!grant.is_live());
-                    EndpointChange::Fence(WriterFence::Revoke(grant, done))
-                }
-            };
-        control.offer(change);
+    fn endpoint_change(&self, op: TrackLifecycleOperation) -> Option<EndpointChange> {
+        Some(match op {
+            TrackLifecycleOperation::ParticipantEffect {
+                effect, lifetime, ..
+            } => EndpointChange::Effect(effect, lifetime),
+            TrackLifecycleOperation::MatchImport(grant) => {
+                let source = self
+                    .links
+                    .as_ref()?
+                    .imported_source(grant.publication(), Instant::now())?;
+                EndpointChange::install(grant, source, None)
+            }
+            TrackLifecycleOperation::Install {
+                grant,
+                source,
+                selected_encoding,
+            } => EndpointChange::install(grant, source, selected_encoding),
+            TrackLifecycleOperation::Revoke(grant, done) => {
+                debug_assert!(!grant.is_live());
+                EndpointChange::Fence(WriterFence::Revoke(grant, done))
+            }
+        })
     }
 
     fn stage_peer_wan_live_receive(
@@ -5964,14 +5973,14 @@ mod replacement_tests {
             connection_id(1),
             EndpointEvent::TrackPublished(first.clone()),
         ));
-        let mut set = |enabled| {
+        let mut set = |reference, enabled| {
             actor.handle_endpoint_event((
                 connection_id(3),
                 EndpointEvent::OwnedSubscriptionSet {
                     request: super::super::topology::OwnedSubscription {
                         source_room: ProjectRoomKey::fixture(room_id),
                         subscriber,
-                        reference: 1,
+                        reference,
                         track: first.id(),
                         lifetime: actor.lifecycle.lifetime(first.id()),
                         enabled,
@@ -5979,9 +5988,11 @@ mod replacement_tests {
                 },
             ));
         };
-        set(true);
-        set(false);
-        set(true);
+        set(1, true);
+        set(1, false);
+        for reference in 1..=65 {
+            set(reference, reference <= 64);
+        }
         let (previous, draining) = subscriber_input
             .changes()
             .find_map(|change| match change {
@@ -6010,16 +6021,32 @@ mod replacement_tests {
         ));
         assert!(actor.deletion_bytes > 0);
         let credit = actor.deletion_bytes;
-        let (grant, done) = subscriber_input
-            .changes()
-            .find_map(|change| match change {
+        let mut writers = Vec::new();
+        let mut ended = Vec::new();
+        for change in subscriber_input.changes() {
+            match change {
                 EndpointChange::Fence(WriterFence::Revoke(grant, Some(done))) => {
-                    Some((grant, done))
+                    assert_eq!(grant.connection(), connection_id(3));
+                    assert!(!grant.is_live());
+                    writers.push((grant, done));
                 }
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(grant.connection(), connection_id(3));
+                EndpointChange::Effect(
+                    crate::participant::ParticipantEffect::NativeSourceRemoved {
+                        reference, ..
+                    },
+                    _,
+                ) => ended.push(reference),
+                _ => panic!("unexpected subscriber change"),
+            }
+        }
+        assert_eq!(ended, (1..=65).collect::<Vec<_>>());
+        assert_eq!(writers.len(), 64);
+        let mut writers = writers.into_iter();
+        let (grant, done) = writers.next().unwrap();
+        for (index, (grant, done)) in writers.enumerate() {
+            assert_eq!(grant.target().receiver, Some(index as u64 + 2));
+            done.send(()).unwrap();
+        }
         assert!(!grant.is_live());
         assert!(!previous.same_grant(&grant));
         assert_eq!(previous.target(), grant.target());

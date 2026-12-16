@@ -50,7 +50,13 @@ impl Routes {
             ));
         }
         self.driver.apply_changes();
-        assert_eq!(participant.settle_direct_installs().count(), count);
+        let mut settled = participant.settle_direct_installs().count();
+        while settled < count {
+            let next = participant.settle_direct_installs().count();
+            assert!(next > 0);
+            settled += next;
+        }
+        assert_eq!(settled, count);
     }
 }
 
@@ -142,6 +148,30 @@ pub(super) fn check_prebound(source: &Track) {
     );
     participant.pump(&mut sink);
     assert_eq!(participant.local_rtp_receiver(resource(1)), Some(handle));
+
+    let references = (1..=fabric::MAX_BRANCHES as u64).collect::<Vec<_>>();
+    for &reference in &references[1..] {
+        desire(
+            &mut participant,
+            &mut sink,
+            reference,
+            reference,
+            Some(receiver_spec(
+                id,
+                source.meta().room.room.as_str(),
+                &format!("rx{reference}"),
+                321 + u32::try_from(reference).unwrap(),
+                true,
+            )),
+        );
+    }
+    routes.set(&mut participant, &references);
+    for reference in references {
+        assert_eq!(
+            participant.live(reference, reference).publication_id,
+            id.as_str()
+        );
+    }
 }
 
 pub(super) fn check(source: &Track) {

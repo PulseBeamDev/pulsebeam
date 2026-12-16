@@ -19,6 +19,20 @@ use super::{
 use crate::participant::{Connection, batcher::UdpWork};
 
 const CHANGES: usize = 64;
+const BATCH: usize = 16;
+
+// A single lifecycle turn can withdraw every branch and end each receiver.
+// Keep adjacent changes together without allocating for a lone change.
+struct Changes {
+    first: EndpointChange,
+    rest: Vec<EndpointChange>,
+}
+
+impl Changes {
+    fn unpack(self) -> impl Iterator<Item = EndpointChange> {
+        std::iter::once(self.first).chain(self.rest)
+    }
+}
 
 pub(crate) struct Host {
     pub launcher: ServiceLauncher,
@@ -29,13 +43,13 @@ pub(crate) struct Host {
 
 #[derive(Clone)]
 pub(crate) struct Control {
-    changes: Sender<EndpointChange>,
+    changes: Sender<Changes>,
     stop: Sender<()>,
 }
 
 pub(crate) struct Inbox {
     control: Control,
-    changes: Receiver<EndpointChange>,
+    changes: Receiver<Changes>,
     stop: Receiver<()>,
 }
 
@@ -60,10 +74,17 @@ impl Control {
         )
     }
     pub(crate) fn offer(&self, change: EndpointChange) {
-        // Losing a lifecycle change would leave a half-installed connection.
-        // Stop this lifetime independently of both bounded input lanes.
-        if self.changes.try_send(change).is_err() {
-            let _ = self.stop.try_send(());
+        self.offer_all(std::iter::once(change));
+    }
+
+    pub(crate) fn offer_all(&self, mut changes: impl Iterator<Item = EndpointChange>) {
+        while let Some(first) = changes.next() {
+            let rest = changes.by_ref().take(BATCH - 1).collect();
+            if self.changes.try_send(Changes { first, rest }).is_err() {
+                // Losing a lifecycle change would leave a half-installed connection.
+                let _ = self.stop.try_send(());
+                break;
+            }
         }
     }
 }
@@ -71,7 +92,7 @@ impl Control {
 #[cfg(test)]
 impl Inbox {
     pub(crate) fn changes(&mut self) -> impl Iterator<Item = EndpointChange> + '_ {
-        std::iter::from_fn(|| self.changes.try_recv().ok())
+        std::iter::from_fn(|| self.changes.try_recv().ok()).flat_map(Changes::unpack)
     }
     pub(crate) fn effects(
         &mut self,
@@ -103,7 +124,7 @@ struct Driver {
     active: Option<(Box<Connection>, oneshot::Sender<()>)>,
     retiring: Option<Box<Drain>>,
     wakes: EndpointWake,
-    changes: Receiver<EndpointChange>,
+    changes: Receiver<Changes>,
     stop: Receiver<()>,
     reports: EventPort,
     events: VecDeque<EndpointEvent>,
@@ -185,9 +206,11 @@ impl Service for Driver {
             && let Some((mut owner, result)) = self.active.take()
         {
             self.changes.close();
-            while let Ok(change) = self.changes.try_recv() {
-                if let EndpointChange::Fence(fence) = change {
-                    fence.apply(owner.writes());
+            while let Ok(batch) = self.changes.try_recv() {
+                for change in batch.unpack() {
+                    if let EndpointChange::Fence(fence) = change {
+                        fence.apply(owner.writes());
+                    }
                 }
             }
             let writes = std::mem::take(owner.writes());
@@ -220,11 +243,15 @@ impl Service for Driver {
                 Poll::Ready(Ok(()))
             };
         };
-        for _ in 0..CHANGES {
-            let Ok(change) = self.changes.try_recv() else {
+        let mut remaining = CHANGES;
+        while remaining != 0 {
+            let Ok(batch) = self.changes.try_recv() else {
                 break;
             };
-            change.apply(owner, &mut self.events);
+            remaining = remaining.saturating_sub(batch.rest.len().saturating_add(1));
+            for change in batch.unpack() {
+                change.apply(owner, &mut self.events);
+            }
         }
         self.wakes.take();
         let deadline = turn(owner, Instant::now(), &mut self.events, &self.udp);
