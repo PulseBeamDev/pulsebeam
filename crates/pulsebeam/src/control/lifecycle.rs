@@ -598,6 +598,7 @@ impl TrackLifecycle {
         self.topology.publisher_sources(room, publisher, connection)
     }
 
+    #[cfg(test)]
     pub(super) fn sources_in_room(&self, room_id: ProjectRoomKey) -> impl Iterator<Item = &Track> {
         self.topology.sources_in_room(room_id)
     }
@@ -983,18 +984,19 @@ impl TrackLifecycle {
         endpoint: Option<EndpointKey>,
         connection: ConnectionId,
         registry: &RoomRegistry,
-    ) -> Vec<TrackLifecycleOutcome> {
+    ) -> (Vec<crate::track::TrackMeta>, Vec<TrackLifecycleOutcome>) {
         let affected = self.topology.remove_connection(connection);
         let mut outcomes = Vec::new();
+        let mut retiring = Vec::new();
         if let Some(endpoint) = endpoint {
-            let retiring = self
-                .topology
-                .publisher_sources(endpoint.room, endpoint.participant, connection)
-                .filter(|track| !self.ingress.contains_key(&TrackAncestry::from_track(track)))
-                .map(Track::id)
-                .collect::<Vec<_>>();
-            for publication in retiring {
-                if let Some(outcome) = self.unpublish(endpoint, publication, registry) {
+            retiring.extend(
+                self.topology
+                    .publisher_sources(endpoint.room, endpoint.participant, connection)
+                    .filter(|track| !self.ingress.contains_key(&TrackAncestry::from_track(track)))
+                    .map(|track| track.meta().clone()),
+            );
+            for source in &retiring {
+                if let Some(outcome) = self.unpublish(endpoint, source.id, registry) {
                     outcomes.push(outcome);
                 }
             }
@@ -1004,7 +1006,7 @@ impl TrackLifecycle {
                 outcomes.push(self.reconcile(identity, registry));
             }
         }
-        outcomes
+        (retiring, outcomes)
     }
 
     pub(super) fn reconcile(

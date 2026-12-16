@@ -3238,18 +3238,7 @@ impl ControllerActor {
                 participant_id: participant,
                 connection_id: meta.connection_id,
             });
-        let sources: Vec<_> = meta
-            .scope
-            .joined_room()
-            .into_iter()
-            .flat_map(|room| self.lifecycle.sources_in_room(room))
-            .filter(|track| {
-                track.meta().origin == participant
-                    && track.meta().connection_id == meta.connection_id
-            })
-            .map(|track| track.meta().clone())
-            .collect();
-        let outcomes = self.lifecycle.remove_connection(
+        let (sources, outcomes) = self.lifecycle.remove_connection(
             meta.endpoint(),
             meta.connection_id,
             &self.core.registry,
