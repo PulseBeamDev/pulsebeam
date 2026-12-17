@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Turn a Bazel simulation run into a stable, diffable scoreboard.
 
-Reads nextest output on stdin and writes one block per plan: the plan's name, its outcome, and
+Reads simulator output on stdin and writes one block per plan: the plan's name, its outcome, and
 the measured behaviour of every participant's link.
 
 The point is the diff. A congestion-control change rarely improves everything - it trades one
@@ -52,8 +52,10 @@ def main() -> int:
             if EXPLORATORY.search(name):
                 pending = []
                 continue
-            # nextest reports each result twice: once as it happens, once in the summary.
-            blocks.setdefault(name, [f"  [{outcome}]"] + [f"  {p}" for p in pending])
+            if name in blocks:
+                print(f"duplicate simulation result: {name}", file=sys.stderr)
+                return 1
+            blocks[name] = [f"  [{outcome}]"] + [f"  {p}" for p in pending]
             pending = []
 
     if not blocks:

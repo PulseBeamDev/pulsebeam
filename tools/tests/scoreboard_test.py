@@ -58,6 +58,15 @@ class ScoreboardContract(unittest.TestCase):
         self.assertEqual(result.returncode, 7)
         self.assertIn("[FAIL]", output)
 
+    def test_duplicate_result_cannot_hide_a_failure(self):
+        result = subprocess.run(
+            [str(PARSER)], text=True, capture_output=True,
+            input="[simulation-result] PASS tests::demo\n[simulation-result] FAIL tests::demo\n",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("duplicate simulation result: tests::demo", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_missing_records_fail_without_writing_baseline(self):
         result, output, _, _ = self.invoke(records=False)
         self.assertNotEqual(result.returncode, 0)
