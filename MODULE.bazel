@@ -25,10 +25,10 @@ go_sdk.from_file(
     name = "pulsebeam_go_sdk",
     go_mod = "//server/go:go.mod",
     sdks = {
-        "darwin_amd64": ["go1.24.0.darwin-amd64.tar.gz", "7af054e5088b68c24b3d6e135e5ca8d91bbd5a05cb7f7f0187367b3e6e9e05ee"],
-        "darwin_arm64": ["go1.24.0.darwin-arm64.tar.gz", "fd9cfb5dd6c75a347cfc641a253f0db1cebaca16b0dd37965351c6184ba595e4"],
-        "linux_amd64": ["go1.24.0.linux-amd64.tar.gz", "dea9ca38a0b852a74e81c26134671af7c0fbe65d81b0dc1c5bfe22cf7d4c8858"],
-        "linux_arm64": ["go1.24.0.linux-arm64.tar.gz", "c3fa6d16ffa261091a5617145553c71d21435ce547e44cc6dfb7470865527cc7"],
+        "darwin_amd64": ["go1.27.5.darwin-amd64.tar.gz", "830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597"],
+        "darwin_arm64": ["go1.27.5.darwin-arm64.tar.gz", "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0"],
+        "linux_amd64": ["go1.27.5.linux-amd64.tar.gz", "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"],
+        "linux_arm64": ["go1.27.5.linux-arm64.tar.gz", "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"],
     },
 )
 use_repo(go_sdk, go_default_sdk = "pulsebeam_go_sdk")
