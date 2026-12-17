@@ -368,12 +368,18 @@ REQUIRED_CHECKS = {
     "//tools:qa_evidence_contract",
     "//tools:workflow_contract",
 }
+SIM_PACKAGE = "//crates/pulsebeam-simulator:"
 SIM_REPLAY_TARGETS = {
-    "//crates/pulsebeam-simulator:tcp_transport": "//crates/pulsebeam-simulator:tcp_replay",
-    "//crates/pulsebeam-simulator:media_fast": "//:replay",
-    "//crates/pulsebeam-simulator:membership_fast": "//crates/pulsebeam-simulator:membership_replay",
-    "//crates/pulsebeam-simulator:regional_replay_contract": "//:replay",
-    "//crates/pulsebeam-simulator:regional_discovery_reconnect": "//:replay",
+    SIM_PACKAGE + "tcp_transport": SIM_PACKAGE + "tcp_replay",
+    SIM_PACKAGE + "membership_fast": SIM_PACKAGE + "membership_replay",
+}
+SIM_CASES = {
+    SIM_PACKAGE + "tcp_transport": {
+        "tests::tcp_transport::pooled_http_post_survives_partition_without_duplicate_admission",
+        "tests::tcp_transport::retransmitted_fin_drains_after_receive_backpressure",
+    },
+    SIM_PACKAGE + "membership_fast": {"membership::membership_discovery_partition_restart_and_stale_replay"},
+    SIM_PACKAGE + "mixed_topics": {"tests::lite::topics::mixed_topic_lifetimes"},
 }
 WITNESSES = {
     "//crates/pulsebeam-simulator:tcp_transport": ("simulation", (SIM_MANIFEST,)),
@@ -400,15 +406,13 @@ WITNESSES = {
 
 REGIONAL_STAGE = "regional-histories"
 MEDIA_STAGE = "media-qualification"
-MEDIA_PACKAGE = "//crates/pulsebeam-simulator:"
-MEDIA_SUITE = MEDIA_PACKAGE + "media_qualification_stage"
-MEDIA_LINT = MEDIA_PACKAGE + "media_qualification"
-REGIONAL_PACKAGE = "//crates/pulsebeam-simulator:"
-REGIONAL_SUITE = REGIONAL_PACKAGE + "regional_contract_histories"
+MEDIA_SUITE = SIM_PACKAGE + "media_qualification_stage"
+MEDIA_LINT = SIM_PACKAGE + "media_qualification"
+REGIONAL_SUITE = SIM_PACKAGE + "regional_contract_histories"
 REGIONAL_CASE = "tests::native_runtime::provisioned::regional::"
 CATALOG_OWNER = "//crates/pulsebeam:catalog_watch_contract"
-DIRECTED_REPLAY_OWNER = REGIONAL_PACKAGE + "regional_replay_contract"
-MISSING_CLAIM_OWNER = REGIONAL_PACKAGE + "weighted_fanout_replay"
+DIRECTED_REPLAY_OWNER = SIM_PACKAGE + "regional_replay_contract"
+MISSING_CLAIM_OWNER = SIM_PACKAGE + "weighted_fanout_replay"
 MISSING_CLAIM_TOKEN = "control-loss-media-lease-drain"
 
 
@@ -418,33 +422,34 @@ class RegionalSimulation:
     claims: tuple[str, ...] = ()
     case_prefix: str = ""
     member: str = SIM_MANIFEST
+    seed: int | None = None
 
 
 REGIONAL_SIMULATIONS = {
-    REGIONAL_PACKAGE + "regional_latest": RegionalSimulation(
+    SIM_PACKAGE + "regional_latest": RegionalSimulation(
         "tests::native_runtime::provisioned::fabric_wan_diamond_converges",
         ("latest-diamond-recover-withdraw",)),
-    REGIONAL_PACKAGE + "regional_reliable": RegionalSimulation(
+    SIM_PACKAGE + "regional_reliable": RegionalSimulation(
         "tests::native_runtime::provisioned::provisioned_wan_ordered_repairs_after_relay_eviction",
         ("reliable-transit-repair",)),
-    REGIONAL_PACKAGE + "regional_unreliable": RegionalSimulation(
+    SIM_PACKAGE + "regional_unreliable": RegionalSimulation(
         "tests::native_runtime::provisioned::provisioned_wan_delivers_lossy_sdk_fragments",
         ("unreliable-wan-fragments",)),
-    REGIONAL_PACKAGE + "branch_lifetime_replay": RegionalSimulation(
+    SIM_PACKAGE + "branch_lifetime_replay": RegionalSimulation(
         REGIONAL_CASE + "sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source",
-        ("cost-flip-gateway-loss-withdraw",)),
+        ("cost-flip-gateway-loss-withdraw",), seed=1),
     MISSING_CLAIM_OWNER: RegionalSimulation(
         REGIONAL_CASE + "regional_weighted_routes_aggregate_child_demand",
-        ("media-blackhole-control-progress", MISSING_CLAIM_TOKEN)),
-    REGIONAL_PACKAGE + "production_soak": RegionalSimulation(
+        ("media-blackhole-control-progress", MISSING_CLAIM_TOKEN), seed=1),
+    SIM_PACKAGE + "production_soak": RegionalSimulation(
         REGIONAL_CASE + "regional_h264_protected_pair_reports_isolation_and_recovers_degraded",
         ("both-arms-lost-stable-repair",), case_prefix=REGIONAL_CASE + "regional_h264_protected_"),
-    REGIONAL_PACKAGE + "regional_discovery_reconnect": RegionalSimulation(
+    SIM_PACKAGE + "regional_discovery_reconnect": RegionalSimulation(
         REGIONAL_CASE + "regional_wan_does_not_route_foreign_project_demand_for_the_same_names",
         ("cross-tenant-reconnect",)),
-    REGIONAL_PACKAGE + "routed_media_recovery": RegionalSimulation(
+    SIM_PACKAGE + "routed_media_recovery": RegionalSimulation(
         REGIONAL_CASE + "recovery::routed_media_recovery",
-        ("live-routed-clock-loss-recovery", "stale-old-boot-reply-retired")),
+        ("live-routed-clock-loss-recovery", "stale-old-boot-reply-retired"), seed=1),
     DIRECTED_REPLAY_OWNER: RegionalSimulation(REGIONAL_CASE + "replay::directed_cut_and_repair",
                                               member=REGIONAL_MANIFEST),
 }
@@ -671,20 +676,70 @@ def read_witness(archive, pattern, label, workspace):
     witness = json.loads(raw, object_pairs_hook=unique_object)
     require(isinstance(witness, (dict, list)) and witness, f"empty witness: {name}")
     evidence = {"member": name, "sha256": hashlib.sha256(raw).hexdigest()}
-    if label in SIM_REPLAY_TARGETS:
-        evidence["runtime_sha256"] = simulation_runtime(witness, SIM_REPLAY_TARGETS[label], workspace, name)
+    if pattern in (SIM_MANIFEST, REGIONAL_MANIFEST):
+        if label in REGIONAL_SIMULATIONS:
+            evidence.update(check_regional_manifest(label, witness, workspace, name))
+        else:
+            runtime = simulation_runtime(witness, label, workspace, name)
+            if label == SIM_PACKAGE + "media_fast":
+                evidence["reached"] = media_matches(label, witness, media_requirements(workspace)[label], runtime)
+            else:
+                same_keys(SIM_CASES[label], {case["case"] for case in witness["cases"]}, f"{label} cases")
+            evidence["runtime_sha256"] = runtime
     return evidence
 
 
-def simulation_runtime(manifest, owner, workspace, name):
+def simulation_runtime(manifest, label, workspace, name):
+    owner = SIM_REPLAY_TARGETS.get(label, "//:replay")
     proof = manifest["proof"]
     inputs = proof["inputs"]
     identity = json.dumps({"owner": owner, "inputs": inputs}, sort_keys=True).encode()
-    require(manifest["status"] == "passed" and manifest["cases"] and manifest["replay_target"] == owner
+    roles = {"simulator", "runner", "python"}
+    if owner == "//:replay":
+        roles.add("incident_cli")
+    require(manifest["version"] == 7 and manifest["status"] == "passed" and manifest["replay_target"] == owner
+            and inputs.keys() == roles and all(SHA256.fullmatch(value) for value in inputs.values())
             and inputs["runner"] == sha256(workspace / "tools/run-simulations.py")
             and proof["sha256"] == hashlib.sha256(identity).hexdigest(),
             f"stale or incomplete simulation result: {name}")
+    seed = REGIONAL_SIMULATIONS[label].seed if label in REGIONAL_SIMULATIONS else None
+    selection = manifest["selection"]
+    require(selection["from_seed"] == seed and selection["seeds"] == 1 and selection["run_skipped"] is False
+            and selection["history_search"] == "off" and manifest["input"] is None and manifest["history"] is None
+            and manifest["settings"].keys() <= {"RUST_LOG"},
+            f"{label}: expected the authored nominal selection")
+    records = manifest["cases"]
+    require(isinstance(records, list) and records, f"{label}: invalid case records")
+    cases = unique_object((case["case"], case) for case in records)
+    if label == SIM_PACKAGE + "media_fast" or owner != "//:replay":
+        require(not selection["filter"] and not selection["exact"], f"{label}: unexpected simulation filter")
+    elif label in REGIONAL_SIMULATIONS and (prefix := REGIONAL_SIMULATIONS[label].case_prefix):
+        require(selection["filter"] == prefix and not selection["exact"]
+                and all(case.startswith(prefix) for case in cases), f"{label}: expected regional prefix {prefix}")
+    else:
+        require(selection["exact"] and list(cases) == [selection["filter"]], f"{label}: expected one exact case")
+    for case, record in cases.items():
+        require(case and record["status"] == "passed" and record["failure"] is None
+                and record["exit_status"] == 0 and "evidence_error" not in record
+                and record["seed"] == seed and record["seed_selection"] == ("authored-default" if seed is None else "explicit"),
+                f"{label}: {case}: expected a passing simulation case with the authored seed")
     return proof["sha256"]
+
+
+def check_retained(tests):
+    runtimes = {}
+    for test in tests:
+        evidence = test.get("evidence")
+        if not evidence:
+            continue
+        label = test["label"]
+        if "archive_digest" in test:
+            require(test["archive_digest"] == evidence["sha256"], f"{label}: archive digest disagrees with BEP")
+        for member in evidence.get("members", [evidence]):
+            if "runtime_sha256" in member:
+                owner = SIM_REPLAY_TARGETS.get(label, "//:replay")
+                digest = member["runtime_sha256"]
+                require(runtimes.setdefault(owner, digest) == digest, f"{label}: runtime mismatch for {owner}")
 
 
 def archive_path(label, outputs, workspace):
@@ -738,6 +793,7 @@ def check(path, candidate, invocation_id, workspace, *, proofs=PROOFS, witnesses
             evidence_uris.add(evidence["uri"])
             entry["evidence"] = evidence
         tests.append(entry)
+    check_retained(tests)
     return {"schema": 1, "candidate": candidate, "workspace_fingerprint": fingerprint,
             "invocation_id": invocation_id, "config": CONFIG, "tests": tests}
 
@@ -758,7 +814,11 @@ def test_runs(events, labels, start, finish, *, fresh_local=False):
         log = outputs.get("test.log")
         require(log and [entry.get("uri") for entry in summary["passed"]] == [log],
                 f"{label}: result and summary test logs do not agree")
-        yield {"label": label, "configuration": config, "mode": mode, "log_uri": log}, outputs
+        entry = {"label": label, "configuration": config, "mode": mode, "log_uri": log}
+        for output in result["testActionOutput"]:
+            if output["name"] == ZIP_OUTPUT and "digest" in output:
+                entry["archive_digest"] = output["digest"]
+        yield entry, outputs
 
 
 def catalog_projection(archive, witness):
@@ -789,19 +849,10 @@ def catalog_projection(archive, witness):
 
 def check_regional_manifest(label, manifest, workspace, name):
     contract = REGIONAL_SIMULATIONS[label]
-    runtime = simulation_runtime(manifest, "//:replay", workspace, name)
-    records = manifest["cases"]
-    require(isinstance(records, list), f"{label}: invalid case records")
-    cases = unique_object((case["case"], case) for case in records)
-    require(contract.case in cases and (all(case.startswith(contract.case_prefix) for case in cases)
-                                       if contract.case_prefix else len(cases) == 1),
+    runtime = simulation_runtime(manifest, label, workspace, name)
+    cases = {case["case"]: case for case in manifest["cases"]}
+    require(contract.case in cases,
             f"{label}: expected regional case {contract.case}")
-    for case, record in cases.items():
-        require(record["status"] == "passed" and record["failure"] is None and "evidence_error" not in record,
-                f"{label}: {case}: expected a passing simulation case")
-    if label == DIRECTED_REPLAY_OWNER:
-        require(manifest["history"] is None and manifest["input"] is None and cases[contract.case]["seed"] is None,
-                f"{label}: expected the authored nominal directed-cut replay")
     reached = cases[contract.case].get("reached", [])
     require(isinstance(reached, list) and all(isinstance(claim, str) and claim for claim in reached)
             and len(reached) == len(set(reached)), f"{label}: {contract.case}: invalid reached token array")
@@ -852,6 +903,7 @@ def check_regional(path, workspace, *, exercise_missing_claim_control=False):
         entry["evidence"] = {"uri": uri, "artifact_path": relative.as_posix(), "sha256": sha256(local),
                              "member": name, "member_sha256": hashlib.sha256(raw).hexdigest(), **detail}
         tests.append(entry)
+    check_retained(tests)
     report = {"schema": 1, "stage": REGIONAL_STAGE, "invocation_id": invocation_id, "tests": tests}
     if exercise_missing_claim_control:
         require(control is not None, "missing regional negative control")
@@ -899,11 +951,15 @@ def media_missing_claim_control(label, manifest, selectors, runtime, case, claim
     raise ReceiptError(f"missing-claim control accepted removal of {claim['predicate']}")
 
 
-def check_media(path, workspace, *, exercise_missing_claim_control=False):
+def media_requirements(workspace):
     from media_qualification import required_witnesses
 
+    return required_witnesses(workspace / "crates/pulsebeam-simulator/qualification.tsv")
+
+
+def check_media(path, workspace, *, exercise_missing_claim_control=False):
     workspace = workspace.resolve()
-    selectors = required_witnesses(workspace / "crates/pulsebeam-simulator/qualification.tsv")
+    selectors = media_requirements(workspace)
     require(selectors and any(selector["grade"] == "decoded" for specs in selectors.values()
                               for _, selector, _ in specs), "missing decoded qualification requirements")
     events = read_events(path)
@@ -920,7 +976,7 @@ def check_media(path, workspace, *, exercise_missing_claim_control=False):
                 require_archive_members(archive, label)
                 name, raw = read_member(archive, SIM_MANIFEST)
             manifest = json.loads(raw, object_pairs_hook=unique_object)
-            runtime = simulation_runtime(manifest, "//:replay", workspace, name)
+            runtime = simulation_runtime(manifest, label, workspace, name)
             matched = media_matches(label, manifest, selectors[label], runtime)
             if exercise_missing_claim_control and control is None:
                 decoded = next(((case, item) for case, item in matched if item["grade"] == "decoded"), None)
@@ -930,6 +986,7 @@ def check_media(path, workspace, *, exercise_missing_claim_control=False):
                                  "member": name, "member_sha256": hashlib.sha256(raw).hexdigest(),
                                  "runtime_sha256": runtime, "reached": matched}
         tests.append(entry)
+    check_retained(tests)
     report = {"schema": 1, "stage": MEDIA_STAGE, "invocation_id": invocation_id, "tests": tests}
     if exercise_missing_claim_control:
         require(control is not None, "missing decoded media negative control")
@@ -1000,4 +1057,6 @@ def main():
 
 
 if __name__ == "__main__":
+    # CI invokes the script directly; Bazel supplies the same module via media_qualification_lib.
+    sys.path.append(str(Path(__file__).resolve().parents[1] / "crates/pulsebeam-simulator/scripts"))
     sys.exit(main())

@@ -14,9 +14,9 @@ from zipfile import ZipFile
 
 from proof_receipt import ReceiptError, candidate_sha256, proof_identity
 from qa_evidence import (CATALOG_OWNER, CATALOG_WIRE, CONFIG, DIRECTED_REPLAY_OWNER, MISSING_CLAIM_OWNER,
-                         MISSING_CLAIM_TOKEN, PROOF_OUTPUT, REGIONAL_OWNERS,
-                         REGIONAL_PACKAGE, REGIONAL_SIMULATIONS, REGIONAL_SUITE, SIM_MANIFEST, SIM_REPLAY_TARGETS,
-                         SUITE, ZIP_OUTPUT, MissingMediaClaim, Proof, check, check_regional, main,
+                         MEDIA_LINT, MEDIA_SUITE, MISSING_CLAIM_TOKEN, PROOF_OUTPUT, REGIONAL_OWNERS,
+                         SIM_PACKAGE, REGIONAL_SIMULATIONS, REGIONAL_SUITE, SIM_MANIFEST,
+                         SUITE, ZIP_OUTPUT, MissingMediaClaim, Proof, check, check_media, check_regional, main,
                          media_matches, media_missing_claim_control, read_proof, read_witness, sha256)
 
 
@@ -34,6 +34,23 @@ WITNESSES = {WITNESS: ("simulation", (r"witness\.json",)), BROWSER: ("browser", 
 
 def event(kind, payload, *, identifier=None, field=None, children=()):
     return {"id": {kind: identifier or {}}, (field or kind): payload, "children": list(children)}
+
+
+def simulation_case(name, seed=None):
+    return {"case": name, "seed": seed, "seed_selection": "authored-default" if seed is None else "explicit",
+            "status": "passed", "failure": None, "exit_status": 0}
+
+
+def simulation_manifest(runner, cases, *, helper=True, binary="b"):
+    inputs = {"runner": sha256(runner), "simulator": binary * 64, "python": "a" * 64}
+    if helper:
+        inputs["incident_cli"] = "c" * 64
+    replay = "//:replay"
+    digest = hashlib.sha256(json.dumps({"owner": replay, "inputs": inputs}, sort_keys=True).encode()).hexdigest()
+    return {"version": 7, "status": "passed", "replay_target": replay, "proof": {"inputs": inputs, "sha256": digest},
+            "history": None, "input": None, "settings": {}, "cases": cases,
+            "selection": {"from_seed": cases[0]["seed"], "seeds": 1, "history_search": "off",
+                          "run_skipped": False, "filter": cases[0]["case"], "exact": True}}
 
 
 class EvidenceFixture(unittest.TestCase):
@@ -286,21 +303,39 @@ class EvidenceContract(EvidenceFixture):
         self.reject("archive URI does not identify its retained test output")
 
     def test_simulator_runtime_binding(self):
-        label, replay = next(iter(SIM_REPLAY_TARGETS.items()))
         runner = self.root / "tools/run-simulations.py"
         runner.parent.mkdir()
         runner.write_text("candidate runner")
-        inputs = {"runner": sha256(runner), "simulator": "b" * 64, "python": "a" * 64}
-        identity = json.dumps({"owner": replay, "inputs": inputs}, sort_keys=True).encode()
-        digest = hashlib.sha256(identity).hexdigest()
-        manifest = {"proof": {"inputs": inputs, "sha256": digest}, "status": "passed", "replay_target": replay,
-                    "cases": [{"case": "fixture", "status": "passed"}]}
-        self.archive(label, [("simulations/run-fixture/manifest.json", json.dumps(manifest))])
-        with ZipFile(self.zip_path(label)) as archive:
-            self.assertEqual(read_witness(archive, SIM_MANIFEST, label, self.root)["runtime_sha256"], digest)
-            runner.write_text("changed runner")
-            with self.assertRaisesRegex(ReceiptError, "stale or incomplete simulation result"):
-                read_witness(archive, SIM_MANIFEST, label, self.root)
+        label = SIM_PACKAGE + "mixed_topics"
+        case = simulation_case("tests::lite::topics::mixed_topic_lifetimes")
+        manifest = simulation_manifest(runner, [case])
+
+        def read(value):
+            self.archive(label, [("simulations/run-fixture/manifest.json", json.dumps(value))])
+            with ZipFile(self.zip_path(label)) as archive:
+                return read_witness(archive, SIM_MANIFEST, label, self.root)
+
+        for invalid in (
+            manifest | {"status": "failed"},
+            manifest | {"cases": [case, case]},
+            simulation_manifest(runner, [simulation_case("unrelated")]),
+            manifest | {"cases": [case | {"failure": "timeout", "exit_status": 1}]},
+            manifest | {"cases": [case | {"seed": 1, "seed_selection": "explicit"}]},
+            simulation_manifest(runner, [case], helper=False),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ReceiptError):
+                read(invalid)
+        self.assertEqual(read(manifest)["runtime_sha256"], manifest["proof"]["sha256"])
+        runner.write_text("changed runner")
+        with self.assertRaisesRegex(ReceiptError, "stale or incomplete simulation result"):
+            read(manifest)
+
+    def test_announced_digest_binds_retained_archive(self):
+        output = self.find("testResult", WITNESS)["testResult"]["testActionOutput"][1]
+        output["digest"] = sha256(self.zip_path(WITNESS))
+        self.check()
+        self.archive(WITNESS, [("witness.json", '[{"result": "another run"}]')])
+        self.reject("archive digest")
 
     def test_archive_not_announced_by_result(self):
         self.find("testResult", BROWSER)["testResult"]["testActionOutput"].pop()
@@ -314,17 +349,13 @@ class RegionalEvidenceContract(EvidenceFixture):
         runner = self.root / "tools/run-simulations.py"
         runner.parent.mkdir()
         runner.write_text("candidate runner")
-        replay = "//:replay"
-        inputs = {"runner": sha256(runner), "simulator": "b" * 64, "python": "a" * 64}
-        digest = hashlib.sha256(json.dumps({"owner": replay, "inputs": inputs}, sort_keys=True).encode()).hexdigest()
         self.manifests = {}
         for label, contract in REGIONAL_SIMULATIONS.items():
-            manifest = {"status": "passed", "replay_target": replay, "proof": {"inputs": inputs, "sha256": digest},
-                        "history": None, "input": None, "cases": [
-                            {"case": contract.case, "seed": None, "status": "passed", "failure": None,
-                             "reached": list(contract.claims)},
-                        ]}
+            explicit = {"branch_lifetime_replay", "weighted_fanout_replay", "routed_media_recovery"}
+            case = simulation_case(contract.case, 1 if label.split(":")[1] in explicit else None)
+            manifest = simulation_manifest(runner, [case | {"reached": list(contract.claims)}])
             if contract.case_prefix:
+                manifest["selection"].update(filter=contract.case_prefix, exact=False)
                 manifest["cases"].append(manifest["cases"][0] | {"case": contract.case_prefix + "another", "reached": []})
             self.manifests[label] = manifest
             self.save_manifest(label)
@@ -356,7 +387,7 @@ class RegionalEvidenceContract(EvidenceFixture):
     def test_exact_owners_and_claim_control_cli_does_not_modify_archive(self):
         report = self.check()
         checked = {item["label"]: item for item in report["tests"]}
-        self.assertEqual(set(checked), {CATALOG_OWNER, *[REGIONAL_PACKAGE + name for name in (
+        self.assertEqual(set(checked), {CATALOG_OWNER, *[SIM_PACKAGE + name for name in (
             "branch_lifetime_replay", "weighted_fanout_replay", "production_soak", "regional_discovery_reconnect",
             "routed_media_recovery", "regional_replay_contract", "regional_latest", "regional_reliable", "regional_unreliable",
         )]})
@@ -376,8 +407,9 @@ class RegionalEvidenceContract(EvidenceFixture):
     def test_missing_and_extra_owners(self):
         pattern = self.find("pattern")
         labels = pattern["expanded"]["testSuiteExpansions"][0]["testLabels"]
-        topics = REGIONAL_PACKAGE + "regional_latest"
+        topics = SIM_PACKAGE + "regional_latest"
         self.manifests[topics]["cases"][0]["case"] = "tests::lite::topics::mixed_topic_lifetimes"
+        self.manifests[topics]["selection"]["filter"] = self.manifests[topics]["cases"][0]["case"]
         self.save_manifest(topics)
         self.reject("expected regional case .*fabric_wan_diamond_converges")
         labels.remove(topics)
@@ -417,6 +449,12 @@ class RegionalEvidenceContract(EvidenceFixture):
         self.save_manifest(DIRECTED_REPLAY_OWNER, "regional-replay-fixture/original/simulations/run-fixture/manifest.json")
         self.reject("missing or duplicate archive member.*nominal")
 
+    def test_cannot_combine_passing_cases_from_different_simulators(self):
+        cases = self.manifests[DIRECTED_REPLAY_OWNER]["cases"]
+        self.manifests[DIRECTED_REPLAY_OWNER] = simulation_manifest(self.root / "tools/run-simulations.py", cases, binary="d")
+        self.save_manifest(DIRECTED_REPLAY_OWNER)
+        self.reject("runtime mismatch")
+
     def test_each_required_claim_is_case_scoped_and_exact(self):
         for label, contract in REGIONAL_SIMULATIONS.items():
             for token in contract.claims:
@@ -452,14 +490,49 @@ class RegionalEvidenceContract(EvidenceFixture):
         manifest["cases"][0]["status"] = "passed"
         manifest["history"] = {"sha256": "1" * 64}
         self.save_manifest(DIRECTED_REPLAY_OWNER)
-        self.reject("expected the authored nominal directed-cut replay")
+        self.reject("expected the authored nominal selection")
         manifest["history"] = None
         self.save_manifest(DIRECTED_REPLAY_OWNER)
         self.find("testSummary", DIRECTED_REPLAY_OWNER)["testSummary"]["overallStatus"] = "FAILED"
         self.reject("expected one passing test result and summary")
 
 
-class MediaQualificationTest(unittest.TestCase):
+class MediaQualificationTest(EvidenceFixture):
+    def test_media_requires_one_runtime_and_authored_selection(self):
+        labels = [SIM_PACKAGE + "public_rtc_" + placement for placement in ("same_worker", "cross_worker")]
+        self.invocation(MEDIA_SUITE, [MEDIA_LINT, *labels], ["--config=local", "--cache_test_results=false"])
+        self.write_bep()
+        runner = self.root / "tools/run-simulations.py"
+        runner.parent.mkdir()
+        runner.write_text("candidate runner")
+        claim = {"grade": "decoded", "predicate": "fresh-base"}
+        requirements = {label: [(label.split(":")[1], claim, 5)] for label in labels}
+
+        def retain(label, **kwargs):
+            case = simulation_case(requirements[label][0][0])
+            manifest = simulation_manifest(runner, [case], **kwargs)
+            case["media_receipt"] = {"version": 1, "runtime_sha256": manifest["proof"]["sha256"],
+                                     "claims": [claim | {"sample_min_frames": 5}]}
+            self.save(label, manifest)
+            return manifest
+
+        with patch("qa_evidence.media_requirements", return_value=requirements):
+            retain(labels[0])
+            retain(labels[1])
+            check_media(self.bep, self.root)
+            retain(labels[1], binary="d")
+            with self.assertRaisesRegex(ReceiptError, "runtime mismatch"):
+                check_media(self.bep, self.root)
+            manifest = retain(labels[1])
+            manifest["selection"]["from_seed"] = 3
+            manifest["cases"][0].update(seed=3, seed_selection="explicit")
+            self.save(labels[1], manifest)
+            with self.assertRaisesRegex(ReceiptError, "authored nominal"):
+                check_media(self.bep, self.root)
+
+    def save(self, label, manifest):
+        self.archive(label, [("simulations/run-fixture/manifest.json", json.dumps(manifest))])
+
     def test_green_case_needs_exact_decoded_witness(self):
         runtime = "b" * 64
         selected = {"predicate": "fresh-base", "grade": "decoded", "direction": "publish-to-receive",
