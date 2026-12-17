@@ -4,10 +4,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ops::Bound::{Excluded, Included};
 
-pub(super) fn confirm_concrete_replay(kind: &str) {
+pub(super) fn confirm_concrete_replay(kind: &str, digest: &str) {
     if let Some(root) = std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR") {
         let receipt = std::path::Path::new(&root).join("concrete-replay.receipt");
-        std::fs::write(receipt, format!("{kind}\n")).expect("publish concrete replay receipt");
+        std::fs::write(receipt, format!("{kind} {} {digest}\n", std::process::id()))
+            .expect("publish concrete replay receipt");
     }
 }
 

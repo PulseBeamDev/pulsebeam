@@ -62,9 +62,9 @@ pub(super) fn check(
     let family = thread.name().expect("named property child");
     let seed = sim_seed();
     let evaluate = |scenario: &Scenario| assess(scenario.clone(), namespace, &test);
-    if let Some(incident) = persistence::supplied() {
+    if let Some((incident, digest)) = persistence::supplied() {
         let detail = incident.replay(family, seed, workload, evaluate);
-        confirm_concrete_replay("property");
+        confirm_concrete_replay("property", &digest);
         panic!("{}\n{detail}", incident.key.first_diagnostic);
     }
 

@@ -153,10 +153,10 @@ def run_process(command, trace, *, timeout, env=None):
                                    start_new_session=True)
     except OSError as error:
         trace.write(f"Unable to start child: {error}\n")
-        return 127, "launch"
+        return 127, "launch", None
     try:
         status = process.wait(timeout=timeout)
-        return status, "exit" if status else None
+        return status, "exit" if status else None, process.pid
     except subprocess.TimeoutExpired:
         # Native helpers and descendants must not outlive discovery or a case.
         try:
@@ -165,7 +165,7 @@ def run_process(command, trace, *, timeout, env=None):
             pass
         process.wait()
         trace.write(f"TIMEOUT after {timeout:g} host seconds; process group terminated\n")
-        return process.returncode, "timeout"
+        return process.returncode, "timeout", process.pid
 
 
 class Bundle:
@@ -301,8 +301,8 @@ def names(binary, bundle, seed_label, timeout, *flags):
     started = time.perf_counter()
     with log.open("w") as trace:
         trace.write(f"case=discovery seed={seed_label}\n")
-        status, category = run_process(command, trace, timeout=timeout,
-                                       env=bundle.env | {"TEST_UNDECLARED_OUTPUTS_DIR": str(outputs)})
+        status, category, _ = run_process(command, trace, timeout=timeout,
+                                          env=bundle.env | {"TEST_UNDECLARED_OUTPUTS_DIR": str(outputs)})
     bundle.manifest["discovery"].append({"command": command, "status": status,
                                         "failure": category or None, "trace": log.name if category else None,
                                         "wall_seconds": time.perf_counter() - started})
@@ -387,8 +387,10 @@ def execute(args, bundle, assess=None):
         started = time.perf_counter()
         with log.open("w") as trace:
             trace.write(f"case={record['case']} seed={seed_label}\n")
-            status, category = run_process([binary, "--exact", record["case"], "--nocapture", "--test-threads=1"],
-                                            trace, env=env, timeout=args.case_timeout)
+            status, category, pid = run_process(
+                [binary, "--exact", record["case"], "--nocapture", "--test-threads=1"],
+                trace, env=env, timeout=args.case_timeout,
+            )
         record.update(status="failed" if category else "passed", exit_status=status, failure=category,
                       wall_seconds=time.perf_counter() - started)
         evidence_started = time.perf_counter()
@@ -438,7 +440,10 @@ def execute(args, bundle, assess=None):
             record.update(assess(record, outputs))
         receipt = outputs / REPLAY_RECEIPT
         if bundle.manifest["input"] or bundle.manifest["history"]:
-            expected = b"property\n" if bundle.manifest["input"] else b"history\n"
+            # Nested libtest fixtures can replay their own inputs in the same output tree.
+            kind = "property" if bundle.manifest["input"] else "history"
+            captured = bundle.manifest["input"] or bundle.manifest["history"]
+            expected = f"{kind} {pid} {captured['sha256']}\n".encode()
             try:
                 if receipt.is_symlink() or not receipt.is_file() or receipt.read_bytes() != expected:
                     raise ValueError("selected case did not confirm concrete replay")

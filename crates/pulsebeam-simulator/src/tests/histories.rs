@@ -813,16 +813,15 @@ fn run_required(history: History, label: &str, reductions: &mut usize) -> Witnes
 #[test]
 fn required_intent_histories() {
     if let Some(path) = std::env::var_os("PULSEBEAM_SIM_HISTORY") {
-        let (seed, history) =
-            History::decode(&std::fs::read_to_string(Path::new(&path)).expect("read history"))
-                .expect("supported concrete history");
+        let input = std::fs::read_to_string(Path::new(&path)).expect("read history");
+        let (seed, history) = History::decode(&input).expect("supported concrete history");
         assert_eq!(
             seed,
             sim_seed(),
             "whole-run seed differs from concrete artifact"
         );
         let result = execute_local(&history);
-        confirm_concrete_replay("history");
+        confirm_concrete_replay("history", &pulsebeam_testdata::corpus_sha256(input));
         match result {
             Err((error, witness)) => {
                 panic!("direct history replay failed: {error}; witnesses={witness:?}")

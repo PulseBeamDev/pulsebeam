@@ -45,7 +45,7 @@ class SimulationRunnerContract(unittest.TestCase):
             if "--list" in command:
                 names = [IGNORED] if "--ignored" in command else [EXCEPTION, FAST, SLOW, IGNORED]
                 trace.write("".join(f"{name}: test\n" for name in names))
-                return 0, None
+                return 0, None, 1
             name = command[2]
             self.search_modes.append(kwargs["env"].get("PULSEBEAM_HISTORY_SEARCH"))
             executed.append((name, kwargs["env"].get("PULSEBEAM_SIM_SEED"), command))
@@ -53,7 +53,7 @@ class SimulationRunnerContract(unittest.TestCase):
             trace.write("[simulation-generated] budget=20 accepted=28 rejected=0 failed=0\n")
             if claim_input is not None:
                 Path(kwargs["env"]["PULSEBEAM_SIM_MEDIA_CLAIMS"]).write_text(claim_input)
-            return int(name in failing), "exit" if name in failing else None
+            return int(name in failing), "exit" if name in failing else None, 2
 
         with tempfile.TemporaryDirectory() as temp, \
              patch.dict(os.environ, {"TEST_UNDECLARED_OUTPUTS_DIR": temp, "TEST_TMPDIR": temp}), \
@@ -261,7 +261,8 @@ class SimulationRunnerContract(unittest.TestCase):
 
 # The two cases rendezvous through a FIFO. They cannot complete in one worker,
 # and distinct PIDs prove that global clock/RNG hooks never share a process.
-LIBTEST = '''import os
+LIBTEST = '''import hashlib
+import os
 from pathlib import Path
 import sys
 import signal
@@ -309,7 +310,11 @@ assert Path(os.environ["TMPDIR"]) == Path(os.environ["TEST_TMPDIR"]) == outputs 
 if os.environ.get("EXPECT_HISTORY"):
     history = Path(os.environ["PULSEBEAM_SIM_HISTORY"]).read_text()
     assert history == os.environ["EXPECT_HISTORY"], history
-    (outputs / "concrete-replay.receipt").write_text("history\\n")
+    pid = os.getppid() if os.environ.get("WRONG_PROCESS") else os.getpid()
+    digest = hashlib.sha256(history.encode()).hexdigest()
+    if os.environ.get("WRONG_INPUT"):
+        digest = "0" * 64
+    (outputs / "concrete-replay.receipt").write_text(f"history {pid} {digest}\\n")
     print("captured history=" + history)
     if os.environ.get("EXPECT_ARTIFACTS"):
         assert os.environ["RUST_LOG"] == "off"
@@ -326,7 +331,8 @@ if os.environ.get("EMIT_HISTORY"):
 if os.environ.get("EXPECT_SCENARIO"):
     incident = Path(os.environ["PULSEBEAM_SIM_PROPERTY_INCIDENT"]).read_text()
     assert incident == os.environ["EXPECT_SCENARIO"], incident
-    (outputs / "concrete-replay.receipt").write_text("property\\n")
+    digest = hashlib.sha256(incident.encode()).hexdigest()
+    (outputs / "concrete-replay.receipt").write_text(f"property {os.getpid()} {digest}\\n")
     print("reproduced original and reduced scenario")
 if os.environ.get("EMIT_SCENARIO"):
     outputs = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
@@ -514,6 +520,17 @@ class SimulationProcessesContract(unittest.TestCase):
             self.assertIn("recorded runtime proof", result.stderr)
             rejected = next(path for path in root.glob("simulations/run-*") if path != bundle)
             self.assertEqual(json.loads((rejected / "manifest.json").read_text())["discovery"], [])
+
+    def test_concrete_receipt_belongs_to_selected_process_and_input(self):
+        for fault in ("WRONG_PROCESS", "WRONG_INPUT"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                history = root / "external.history"
+                history.write_text("captured history")
+                result = self.run_fixture(root, "--filter", "tests::first", "--exact", "--seed", "73",
+                    env={"PULSEBEAM_SIM_HISTORY": str(history), "EXPECT_HISTORY": history.read_text(), fault: "1"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("did not confirm concrete replay", result.stdout)
 
     def test_concrete_history_capture_and_emitted_reduction_replay_portably(self):
         import shutil

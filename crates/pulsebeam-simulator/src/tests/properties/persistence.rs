@@ -20,10 +20,11 @@ pub(super) struct Incident {
     pub key: FailureKey,
 }
 
-pub(super) fn supplied() -> Option<Incident> {
+pub(super) fn supplied() -> Option<(Incident, String)> {
     std::env::var_os(INPUT).map(|path| {
         let bytes = std::fs::read(path).expect("read requested concrete property incident");
-        serde_json::from_slice(&bytes).expect("unsupported concrete property incident; RNG-state bundles require their original runtime")
+        let incident = serde_json::from_slice(&bytes).expect("unsupported concrete property incident; RNG-state bundles require their original runtime");
+        (incident, pulsebeam_testdata::corpus_sha256(bytes))
     })
 }
 
@@ -245,7 +246,7 @@ fn regression_probe() {
             retain(family, seed, workload, &original, key.clone(), &evaluate);
         }
         "replay" => {
-            let incident = supplied().unwrap();
+            let (incident, _) = supplied().unwrap();
             assert_eq!(incident.original, original);
             assert_eq!(incident.reduced.fault, original.fault);
             assert_eq!(

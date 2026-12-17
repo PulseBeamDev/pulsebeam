@@ -88,9 +88,11 @@ struct Failure {
 
 #[test]
 fn directed_cut_and_repair() -> anyhow::Result<()> {
-    let supplied = std::env::var_os("PULSEBEAM_SIM_HISTORY");
+    let supplied = std::env::var_os("PULSEBEAM_SIM_HISTORY")
+        .map(std::fs::read)
+        .transpose()?;
     let mut program: Program = match &supplied {
-        Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
+        Some(input) => serde_json::from_slice(input)?,
         None => serde_json::from_str(AUTHORED)?,
     };
     program.validate()?;
@@ -109,8 +111,11 @@ fn directed_cut_and_repair() -> anyhow::Result<()> {
         )?;
     }
     let result = run_program(program);
-    if supplied.is_some() {
-        crate::tests::workload::confirm_concrete_replay("history");
+    if let Some(input) = supplied {
+        crate::tests::workload::confirm_concrete_replay(
+            "history",
+            &pulsebeam_testdata::corpus_sha256(input),
+        );
     }
     if let Some(failure) = result? {
         if let Some(dir) = artifacts {
