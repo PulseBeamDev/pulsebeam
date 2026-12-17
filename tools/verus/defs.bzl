@@ -9,7 +9,7 @@ def verus_proof_test(name, main, source, stable_erasure = None, fragments = []):
         ("z3", "@verus_linux//:z3"),
         ("rustc", "@verus_sysroot//:bin/rustc"),
         ("loader", "@nix_sdk//:lib/ld-linux-x86-64.so.2"),
-        ("patchelf", "@native_agent_patchelf//:patchelf-0.17.2.4.data/scripts/patchelf"),
+        ("patchelf", "@patchelf_linux_x86_64//:patchelf"),
         ("source", source),
     ]
     if stable_erasure:

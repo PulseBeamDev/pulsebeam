@@ -7,7 +7,7 @@ _TOOLS = {
     "rustc": "@kani_sysroot//:bin/rustc",
     "clang": "@llvm_toolchain_llvm//:bin/clang",
     "loader": "@nix_sdk//:lib/ld-linux-x86-64.so.2",
-    "patchelf": "@native_agent_patchelf//:patchelf-0.17.2.4.data/scripts/patchelf",
+    "patchelf": "@patchelf_linux_x86_64//:patchelf",
 }
 
 _RUNTIME = [

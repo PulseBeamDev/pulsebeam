@@ -271,7 +271,7 @@ run_binary(
     name = "python_wheel",
     tool = ":wheel_builder",
     srcs = ["pyproject.toml", "setup.py", "README.md", "LICENSE", "pulsebeam_agent/__init__.py", ":bindings", ":native_library", ":third_party_notices", ":rust_standard_notices"],
-    tools = ["@native_agent_patchelf//:patchelf-0.17.2.4.data/scripts/patchelf"],
+    tools = ["@patchelf_linux_x86_64//:patchelf"],
     out_dirs = ["python-wheel"],
     args = [
         "--manifest", "$(execpath :pyproject.toml)",
@@ -279,7 +279,7 @@ run_binary(
         "--library", "$(execpath :native_library)",
         "--third-party", "$(execpath :third_party_notices)",
         "--rust-std", "$(execpath :rust_standard_notices)",
-        "--patchelf", "$(execpath @native_agent_patchelf//:patchelf-0.17.2.4.data/scripts/patchelf)",
+        "--patchelf", "$(execpath @patchelf_linux_x86_64//:patchelf)",
         "--output", "$(RULEDIR)/python-wheel",
     ],
     mnemonic = "NativePythonWheel",

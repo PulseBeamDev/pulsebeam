@@ -134,8 +134,8 @@ http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "ht
 
 http_archive(
     name = "nativelink",
-    urls = ["https://github.com/TraceMachina/nativelink/releases/download/v1.9.3/nativelink-1.9.3-x86_64-unknown-linux-musl.tar.gz"],
-    sha256 = "6eae087f7462f4d798cda01ffb8c543d3a45ff6618f170099fe97df77d1a8846",
+    urls = ["https://github.com/TraceMachina/nativelink/releases/download/v1.10.0/nativelink-1.10.0-x86_64-unknown-linux-musl.tar.gz"],
+    sha256 = "9c1862a0cd23359bf1472ba4844cba5f773db704132a48cb464e8ee19d1ec9b1",
     build_file_content = """
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 
@@ -144,13 +144,14 @@ sh_binary(name = "bin", srcs = ["nativelink"], visibility = ["//visibility:publi
 """,
 )
 
-# auditwheel uses a pinned patchelf executable when validating/repairing native wheels.
+# Native wheel repair and Linux proof runtimes use the same ELF editor.
 http_archive(
-    name = "native_agent_patchelf",
-    urls = ["https://files.pythonhosted.org/packages/7e/19/f7821ef31aab01fa7dc8ebe697ece88ec4f7a0fdd3155dab2dfee4b00e5c/patchelf-0.17.2.4-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.musllinux_1_1_x86_64.whl"],
-    sha256 = "d9b35ebfada70c02679ad036407d9724ffe1255122ba4ac5e4be5868618a5689",
+    name = "patchelf_linux_x86_64",
+    urls = ["https://files.pythonhosted.org/packages/b3/d8/b261671a4064a145ae8129c5585ac79d121d852055043d03b66ee0aa4653/patchelf-0.19.3.0-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.musllinux_1_1_x86_64.whl"],
+    sha256 = "1668a30fcc414debbb1604cd0a361b2f28a33a0ff6e74a74bc71766ee746e21f",
     type = "zip",
-    build_file_content = 'exports_files(["patchelf-0.17.2.4.data/scripts/patchelf"], visibility = ["//visibility:public"])',
+    strip_prefix = "patchelf-0.19.3.0.data/scripts",
+    build_file_content = 'exports_files(["patchelf"], visibility = ["//visibility:public"])',
 )
 
 # npm >=11.5.1 supports GitHub OIDC trusted publishing. Its bundled dependencies
