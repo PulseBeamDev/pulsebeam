@@ -686,13 +686,15 @@ fn payload(
         }
         channel
     } else {
+        // Firefox can leave maxChannels null after opening the control stream.
+        // Propose a legal ID, but only bind it after this channel's own preparation.
         let capacity = session
             .data_preparations
             .get(&session.signaling_channel)?
             .as_ref()
             .ok()?
-            .association_max_channels?
-            .min(u32::from(u16::MAX));
+            .association_max_channels;
+        let available = |id: u32| id < u32::from(u16::MAX) && capacity.is_none_or(|max| id < max);
         let channel = loop {
             let candidate = ids.channel();
             if candidate != session.signaling_channel && !session.payloads.contains_key(&candidate)
@@ -707,11 +709,11 @@ fn payload(
         let stream = if session
             .reusable_streams
             .first()
-            .is_some_and(|stream| u32::from(*stream) < capacity)
+            .is_some_and(|stream| available(u32::from(*stream)))
         {
             session.reusable_streams.pop_first()?
         } else {
-            if session.next_stream >= capacity {
+            if !available(session.next_stream) {
                 return None;
             }
             let stream = u16::try_from(session.next_stream).ok()?;

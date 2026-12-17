@@ -4023,7 +4023,7 @@ fn one_payload_stream_requires_compatible_preparation_reset_and_authoritative_cu
     control.activate(&mut agent);
     let generation = control.generation;
     let stream = SCTP_RESOURCE_CHANNEL + 1;
-    let prepare = |agent: &mut Agent, channel, stream_id, ordered| {
+    let prepare = |agent: &mut Agent, channel, stream_id, ordered, association_max_channels| {
         agent
             .handle(HostEvent::DataChannel(DataChannelEvent::Prepared {
                 generation,
@@ -4037,7 +4037,7 @@ fn one_payload_stream_requires_compatible_preparation_reset_and_authoritative_cu
                     } else {
                         DataChannelReliability::MaxRetransmits(0)
                     },
-                    association_max_channels: Some(u32::from(stream) + 1),
+                    association_max_channels,
                 }),
             }))
             .unwrap();
@@ -4070,9 +4070,24 @@ fn one_payload_stream_requires_compatible_preparation_reset_and_authoritative_cu
             }))
             .unwrap();
     };
-    prepare(&mut agent, control.channel, SCTP_RESOURCE_CHANNEL, false);
+    prepare(
+        &mut agent,
+        control.channel,
+        SCTP_RESOURCE_CHANNEL,
+        false,
+        None,
+    );
     let incompatible = allocate(&mut agent);
-    prepare(&mut agent, incompatible, stream, true);
+    assert_only_data_timers(&mut agent);
+    let capacity = Some(u32::from(stream) + 1);
+    prepare(
+        &mut agent,
+        control.channel,
+        SCTP_RESOURCE_CHANNEL,
+        false,
+        capacity,
+    );
+    prepare(&mut agent, incompatible, stream, true, capacity);
     assert_only_data_timers(&mut agent);
     assert!(
         agent.snapshot().topics.publishers[0]
@@ -4083,10 +4098,10 @@ fn one_payload_stream_requires_compatible_preparation_reset_and_authoritative_cu
     let channel = allocate(&mut agent);
     assert_ne!(channel, incompatible);
     let before = agent.snapshot().clone();
-    prepare(&mut agent, incompatible, stream, false);
+    prepare(&mut agent, incompatible, stream, false, capacity);
     assert_eq!(agent.snapshot(), &before);
     assert_only_data_timers(&mut agent);
-    prepare(&mut agent, channel, stream, false);
+    prepare(&mut agent, channel, stream, false, capacity);
     let request = control.installation(&mut agent, (channel, stream));
     agent
         .command(AgentCommand::replace_desired(DesiredState {
