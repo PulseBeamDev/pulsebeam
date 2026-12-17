@@ -6,8 +6,8 @@ C++ adapters and native build integration. Use the higher-level
 Bazel is the supported build and test entry point. Cargo metadata supports
 workspace dependency maintenance and IDE discovery, not standalone compilation.
 
-The selected unmodified Google WebRTC revision
-`7cfcf6dc8e6573d09d967d1641fc7bbcf65bd499` is the Linux x86_64 baseline.
+[The repository rule](repositories.bzl) pins the unmodified Google WebRTC
+revision and checks its libvpx dependency for the Linux x86_64 build.
 The shared SDP integration retains established sender declarations through
 nonterminal direction pauses while keeping media admission direction-gated.
 The original receive-continuity witness passes in core and native flavors.

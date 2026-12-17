@@ -3,9 +3,9 @@
 load("//tools:os.bzl", "locked_nix_package")
 load(":runtime_deps.bzl", "DESKTOP_RUNTIME_SHA256")
 
-_WEBRTC = "7cfcf6dc8e6573d09d967d1641fc7bbcf65bd499"
-_DEPOT_TOOLS = "ed9c87f6f12f6b87210e7025d4a36a5a72a2ccd4"
-_LIBVPX = "fb0a26ad923b58c3663aaa9523992cf779b1563b"
+_WEBRTC = "ca288e6bd2dd482c375720735a4b79c0baa8a840"
+_DEPOT_TOOLS = "ec77017fb3e090ff02bffb9c6980ebcdd3006ddc"
+_LIBVPX = "d3335af9e8ec27395f66206be08e786e3de05e60"
 
 def _run(ctx, args, cwd = "", env = {}):
     result = ctx.execute(args, working_directory = cwd, environment = env, timeout = 3600, quiet = False)
@@ -91,12 +91,12 @@ def _upstream_impl(ctx):
     ctx.file("host.json", json.encode({"developer_dir": developer_dir, "sdk_build": sdk_version if mac else ""}))
     _run(ctx, [python, gclient, "sync", "--no-history", "--shallow", "--nohooks", "--revision", "src@" + _WEBRTC], str(ctx.path("checkout")), env)
     clang = "checkout/src/third_party/llvm-build/Release+Asserts"
-    clang_version = "llvmorg-24-init-17044-gc3223914-1"
+    clang_version = "llvmorg-24-init-17044-gc3223914-43"
     if linux:
         if x64:
             ctx.download_and_extract(
                 url = "https://commondatastorage.googleapis.com/chromium-browser-clang/Linux_x64/clang-" + clang_version + ".tar.xz",
-                sha256 = "4312432fd57f94766b62264161ec4afabeaca066fc812cf038efa88c154ef4da",
+                sha256 = "001c448009db6cb758519bc9862024cf48c648e48726774f1511c616a1630fe9",
                 output = clang,
             )
             ctx.file(clang + "/cr_build_revision", clang_version + "\n")
