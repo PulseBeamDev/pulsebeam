@@ -278,7 +278,8 @@ browser_test(
     source = "tests/browser.rs",
     features = ["browser-tests"],
     contracts = glob(["tests/contracts/*.js"]),
-    assets = ["@browser_firefox//:executable", "@browser_geckodriver//:executable", ":browser_assets", ":test_utc_policy", "//agents/react:known_native_receiver", "//agents/react:generated_native_receiver", "//crates/pulsebeam-cli:native_foreign_smoke", "//agents/pulsebeam-agent-native:python_wheel"],
+    # Firefox resolves its runtime beside the launcher in remote runfiles.
+    assets = ["@browser_firefox//:executable", "@browser_firefox//:files", "@browser_geckodriver//:executable", ":browser_assets", ":test_utc_policy", "//agents/react:known_native_receiver", "//agents/react:generated_native_receiver", "//crates/pulsebeam-cli:native_foreign_smoke", "//agents/pulsebeam-agent-native:python_wheel"],
     env = {
         "PULSEBEAM_WEB_FIXTURE_ROOT": "$(rootpath :browser_assets)",
         "PULSEBEAM_TEST_UTC_POLICY": "$(rootpath :test_utc_policy)",
