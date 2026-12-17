@@ -1472,7 +1472,12 @@ impl RtcConnection {
             next_wakeup: (!matches!(self.lifecycle, Lifecycle::Closed(_)))
                 .then(|| {
                     [
-                        (self.transport.has_pending_output()
+                        // A SACK may free a blocked picture without an application event.
+                        (self
+                            .sctp
+                            .as_mut()
+                            .is_some_and(Association::take_batch_retry)
+                            || self.transport.has_pending_output()
                             || self.ingress.has_pending_output()
                             || self.sctp.as_ref().is_some_and(|sctp| {
                                 sctp.has_pending_events()

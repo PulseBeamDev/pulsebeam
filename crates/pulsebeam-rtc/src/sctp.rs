@@ -113,6 +113,12 @@ impl BufferLimits {
     }
 }
 
+enum BatchRetry {
+    Idle,
+    Blocked,
+    Ready,
+}
+
 pub(crate) struct Association {
     context: [u8; 32],
     socket: Socket,
@@ -142,6 +148,7 @@ pub(crate) struct Association {
     reset_runtime_bytes: usize,
 
     buffered_payload_bytes: usize,
+    batch_retry: BatchRetry,
     queued_inbound_payload_bytes: usize,
     shutdown_deadline: Option<Instant>,
     stopped: bool,
@@ -258,6 +265,7 @@ impl Association {
             reset_runtime_bytes: 0,
 
             buffered_payload_bytes: 0,
+            batch_retry: BatchRetry::Idle,
             queued_inbound_payload_bytes: 0,
             shutdown_deadline: None,
             stopped: false,
@@ -534,6 +542,20 @@ impl Association {
             && count
                 .checked_mul(LIFECYCLE_BYTES)
                 .is_some_and(|extra| self.runtime_fits(extra))
+    }
+
+    pub(crate) fn await_batch_capacity(&mut self) {
+        if matches!(self.batch_retry, BatchRetry::Idle) {
+            self.batch_retry = BatchRetry::Blocked;
+        }
+    }
+
+    pub(crate) fn take_batch_retry(&mut self) -> bool {
+        if matches!(self.batch_retry, BatchRetry::Ready) {
+            self.batch_retry = BatchRetry::Idle;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn send_installed(
@@ -873,6 +895,9 @@ impl Association {
                     }
                     SocketEvent::OnLifecycleEnd(id) => {
                         if let Some(message) = self.lifecycles.remove(&id.value()) {
+                            if matches!(self.batch_retry, BatchRetry::Blocked) {
+                                self.batch_retry = BatchRetry::Ready;
+                            }
                             self.buffered_payload_bytes =
                                 self.buffered_payload_bytes.saturating_sub(message);
                         }

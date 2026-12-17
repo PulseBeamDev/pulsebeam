@@ -182,7 +182,8 @@ fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fra
     };
     let (_upstream, track) =
         crate::track::new_layered_ssrcs(meta, vec![(encoding.primary, None)], Some(facts));
-    let mut owner = Connection::new(config, std::task::Waker::noop().clone()).0;
+    let (mut ready, wake) = pulsebeam_runtime::rt::EndpointWake::pair();
+    let mut owner = Connection::new(config, wake).0;
     peer.connect(&mut owner);
     peer.send_resource(
         &mut owner,
@@ -257,8 +258,49 @@ fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fra
         publisher.publish(fabric::Packet::local(image, sequence.into(), Instant::now()).into());
         turn();
         peer.clock.monotonic = peer.clock.monotonic.max(Instant::now());
+        if marker {
+            let installation = owner
+                .native_receivers
+                .channel_installation(FIRST_RESOURCE)
+                .unwrap();
+            let scope = wire::SctpRtpInstance {
+                stream_id: sid.get().into(),
+                primary: 2,
+                rtcp_sender: 99,
+            }
+            .install(90_000, channel::SCTP_RTP_PLAINTEXT_BYTES)
+            .rtp_scope()
+            .unwrap();
+            let writer = owner.transport.bind_rtp_data(installation, scope).unwrap();
+            // Two messages elicit a SACK before the picture deadline.
+            for sequence in [1, 2] {
+                owner
+                    .transport
+                    .write_rtp_data(
+                        writer,
+                        pulsebeam_rtc::ChannelPacket {
+                            sequence,
+                            payload: &[42; 510],
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }
+        }
         let deadline = owner.drain_direct_rtp(peer.clock.monotonic);
-        if !marker {
+        if marker {
+            let expires = deadline.expect("complete batch blocked by SCTP capacity");
+            assert_eq!(owner.transport.connection_stats().buffered_data_bytes, 1044);
+            peer.step(&mut owner, None);
+            peer.enqueue_peer(&mut owner);
+            let _ = ready.take();
+            let turn = owner.turn(peer.clock.monotonic, &mut sink);
+            assert!(turn.deadline.is_none_or(|at| at > peer.clock.monotonic));
+            assert!(owner.transport.connection_stats().buffered_data_bytes <= 522);
+            assert!(ready.take(), "ACK released capacity without a retry wake");
+            assert!(peer.clock.monotonic < expires);
+            assert_eq!(owner.drain_direct_rtp(peer.clock.monotonic), None);
+        } else {
             assert!(deadline.is_some());
         }
         for _ in 0..16 {
@@ -281,6 +323,7 @@ fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fra
         .iter()
         .filter(|message| Some(message.id) == id)
         .map(|message| primary.parse(&message.data).unwrap())
+        .filter(|packet| packet.payload != [42; 510])
         .collect();
     let [first, last] = received.as_slice() else {
         panic!("complete entry: {received:?}")

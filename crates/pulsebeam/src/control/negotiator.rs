@@ -220,7 +220,7 @@ impl NegotiatedResources {
 pub struct Negotiator {
     candidates: Vec<LocalCandidate>,
     #[cfg(test)]
-    pub(crate) max_retransmission_bytes: usize,
+    pub(crate) limits: pulsebeam_rtc::ConnectionLimits,
 }
 
 impl Negotiator {
@@ -228,8 +228,7 @@ impl Negotiator {
         Self {
             candidates,
             #[cfg(test)]
-            max_retransmission_bytes:
-                pulsebeam_rtc::ConnectionLimits::DEFAULT_MAX_RETRANSMISSION_BYTES,
+            limits: Default::default(),
         }
     }
 
@@ -273,16 +272,18 @@ impl Negotiator {
             .map_err(NegotiatorError::Initialization)?;
         let mut seed = [0; 32];
         pulsebeam_runtime::rand::os_rng().fill_bytes(&mut seed);
+        #[cfg(test)]
+        let limits = self.limits;
+        #[cfg(not(test))]
+        let limits = pulsebeam_rtc::ConnectionLimits::default();
         let accepted = RtcConnection::accept_validated(
             ConnectionConfig {
                 local_candidates: self.candidates.clone(),
                 local_ice_credentials: Some(credentials),
                 limits: pulsebeam_rtc::ConnectionLimits {
-                    #[cfg(test)]
-                    max_retransmission_bytes: self.max_retransmission_bytes,
                     max_inbound_data_message_bytes:
                         pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES.into(),
-                    ..Default::default()
+                    ..limits
                 },
                 rtp_capabilities,
             },

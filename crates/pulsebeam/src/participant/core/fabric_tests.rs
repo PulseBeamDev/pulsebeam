@@ -468,7 +468,11 @@ fn endpoint_pair_at(
     let mut negotiator = crate::control::Negotiator::new(vec![LocalCandidate::Udp(local)]);
     // Exercise payload eviction on the direct VP8 receiver with two full samples.
     if video_profile == Some(Profile::Vp8) && direction == str0m::media::Direction::RecvOnly {
-        negotiator.max_retransmission_bytes = 1_232;
+        negotiator.limits.max_retransmission_bytes = 1_232;
+    }
+    if native && data_stream.is_some() {
+        negotiator.limits.max_buffered_data_bytes =
+            pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES.into();
     }
     let (mut accepted, answer, mut resources) = negotiator
         .create_answer(

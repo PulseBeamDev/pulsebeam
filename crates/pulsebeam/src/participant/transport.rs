@@ -350,7 +350,7 @@ impl RtcDriver {
         self.rtc.rtp_egress_progress(mid.as_str(), None)?.primary
     }
 
-    #[cfg(all(test, feature = "transport-conformance"))]
+    #[cfg(test)]
     pub(super) fn connection_stats(&self) -> pulsebeam_rtc::ConnectionStats {
         self.rtc.stats().connection
     }
