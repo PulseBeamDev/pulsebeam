@@ -1384,7 +1384,7 @@ impl Connection {
             let encoding = ingress.source_encoding()?;
             let emission = ingress.emission();
             if self.signaling_profile == SignalingProtocol::Whip
-                && self.upstream.slot_for_mid(ingress.mid()?)?.1 != publication
+                && self.upstream.publication_for_mid(ingress.mid()?)? != publication
             {
                 return None;
             }
@@ -1773,12 +1773,22 @@ impl Connection {
                     && self.activate_sdp_sender(mid, sender)
                 {
                     self.transport.register_encoding(info);
-                    self.handle_stream_paused(mid, false, events);
+                    self.announce_sdp_sender(mid, events);
                 }
             }
             Event::EncodingRetired { ssrc, .. } => {
                 if let Some(binding) = self.media_ingress.get(&ssrc) {
                     binding.publisher.fence();
+                }
+                if let Some(mid) = self
+                    .sdp_senders
+                    .iter()
+                    .find_map(|(mid, sender)| (sender.primary == ssrc).then_some(*mid))
+                {
+                    self.sdp_senders.remove(&mid);
+                    if let Some(meta) = self.upstream.retire_sdp(mid) {
+                        events.unpublish_track(meta);
+                    }
                 }
                 self.native_rtp_ended(ssrc);
                 self.transport.retire_encoding(ssrc);
@@ -1919,40 +1929,12 @@ impl Connection {
         }
     }
 
-    fn handle_upstream_track_state(
-        &mut self,
-        mid: Mid,
-        active: bool,
-        events: &mut PipelineSinkRef<'_>,
-    ) {
-        if active {
-            let Some((descriptor, in_topology)) = self.upstream.announce_state_mut(mid) else {
-                return;
-            };
-            if *in_topology {
-                return;
-            }
-            let track = descriptor.clone();
-            *in_topology = true;
-            events.publish_track(track);
-            return;
-        }
-
-        let Some((descriptor, in_topology)) = self.upstream.announce_state_mut(mid) else {
-            return;
-        };
-        if !*in_topology {
-            return;
-        }
-        let meta = descriptor.meta().clone();
-        *in_topology = false;
-        events.unpublish_track(meta);
-    }
-
-    fn handle_stream_paused(&mut self, mid: Mid, paused: bool, events: &mut PipelineSinkRef<'_>) {
-        // SDP-configured upstream slots publish on activity; pausing does not unpublish.
-        if !paused {
-            self.handle_upstream_track_state(mid, true, events);
+    fn announce_sdp_sender(&mut self, mid: Mid, events: &mut PipelineSinkRef<'_>) {
+        if let Some((descriptor, announced)) = self.upstream.announce_state_mut(mid)
+            && !*announced
+        {
+            *announced = true;
+            events.publish_track(descriptor.clone());
         }
     }
 
@@ -2222,17 +2204,30 @@ mod rtc_clock_tests {
                 assert!(connection.disconnect_reason.is_none());
                 for section in media {
                     if profile == SignalingProtocol::State {
-                        assert!(connection.upstream.slot_for_mid(section.mid).is_none());
+                        assert!(
+                            connection
+                                .upstream
+                                .publication_for_mid(section.mid)
+                                .is_none()
+                        );
                         assert!(!connection.downstream.video.has_slot(section.mid));
                         continue;
                     }
                     match section.direction {
                         Direction::RecvOnly => {
                             let selected = SdpSender { primary: 11, codec };
-                            assert!(connection.upstream.slot_for_mid(section.mid).is_none());
+                            assert!(
+                                connection
+                                    .upstream
+                                    .publication_for_mid(section.mid)
+                                    .is_none()
+                            );
                             assert!(connection.activate_sdp_sender(section.mid, selected));
-                            let admitted = connection.upstream.slot_for_mid(section.mid).unwrap();
-                            assert_eq!(admitted.1.kind(), TrackKind::Audio);
+                            let admitted = connection
+                                .upstream
+                                .publication_for_mid(section.mid)
+                                .unwrap();
+                            assert_eq!(admitted.kind(), TrackKind::Audio);
                             let (publication, _) =
                                 connection.upstream.announce_state_mut(section.mid).unwrap();
                             assert_eq!(
@@ -2245,9 +2240,40 @@ mod rtc_clock_tests {
                                 SdpSender { primary: 12, codec }
                             ));
                             assert_eq!(
-                                connection.upstream.slot_for_mid(section.mid),
+                                connection.upstream.publication_for_mid(section.mid),
                                 Some(admitted)
                             );
+                            use crate::socket::events::EndpointEvent;
+                            let mut reports = std::collections::VecDeque::new();
+                            let mut sink = PipelineSinkRef::new(&mut reports, &connection);
+                            connection.announce_sdp_sender(section.mid, &mut sink);
+                            let retire = || Event::EncodingRetired {
+                                ssrc: selected.primary,
+                                reason: pulsebeam_rtc::EncodingRetireReason::RemoteBye,
+                            };
+                            connection.handle_event(Instant::now(), retire(), &mut sink);
+                            assert!(
+                                connection
+                                    .upstream
+                                    .publication_for_mid(section.mid)
+                                    .is_none()
+                            );
+                            assert!(connection.activate_sdp_sender(
+                                section.mid,
+                                SdpSender { primary: 12, codec }
+                            ));
+                            connection.announce_sdp_sender(section.mid, &mut sink);
+                            connection.handle_event(Instant::now(), retire(), &mut sink);
+                            let successor = connection
+                                .upstream
+                                .publication_for_mid(section.mid)
+                                .unwrap();
+                            assert_ne!(admitted, successor);
+                            assert!(matches!(reports.make_contiguous(), [
+                                EndpointEvent::TrackPublished(old),
+                                EndpointEvent::TrackUnpublished(retired),
+                                EndpointEvent::TrackPublished(new),
+                            ] if old.id() == admitted && retired.id == admitted && new.id() == successor));
                         }
                         Direction::SendOnly => {
                             assert!(connection.transport.stream_tx_ssrc(section.mid).is_some());

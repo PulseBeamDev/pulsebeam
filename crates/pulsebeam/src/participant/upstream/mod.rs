@@ -57,11 +57,11 @@ impl UpstreamMedia {
         });
         true
     }
-    fn slot_for_mid(&self, mid: Mid) -> Option<(usize, PublicationKey)> {
+    fn publication_for_mid(&self, mid: Mid) -> Option<PublicationKey> {
         self.slots
             .iter()
-            .enumerate()
-            .find_map(|(index, slot)| (slot.mid == mid).then_some((index, slot.track.meta.id)))
+            .find(|slot| slot.mid == mid)
+            .map(|slot| slot.track.meta.id)
     }
     fn announce_state_mut(&mut self, mid: Mid) -> Option<(&crate::track::Track, &mut bool)> {
         let slot = self.slots.iter_mut().find(|slot| slot.mid == mid)?;
@@ -120,16 +120,22 @@ impl Upstream {
         }
     }
 
-    pub fn slot_for_mid(&self, mid: Mid) -> Option<(UpstreamSlotKey, PublicationKey)> {
+    pub fn publication_for_mid(&self, mid: Mid) -> Option<PublicationKey> {
         self.audio
-            .slot_for_mid(mid)
-            .map(|(index, id)| (UpstreamSlotKey::Audio(index), id))
-            .or_else(|| {
-                self.video
-                    .slot_for_mid(mid)
-                    .map(|(index, id)| (UpstreamSlotKey::Video(index), id))
-            })
+            .publication_for_mid(mid)
+            .or_else(|| self.video.publication_for_mid(mid))
     }
+
+    pub(super) fn retire_sdp(&mut self, mid: Mid) -> Option<crate::track::TrackMeta> {
+        for media in [&mut self.audio, &mut self.video] {
+            if let Some(index) = media.slots.iter().position(|slot| slot.mid == mid) {
+                let slot = media.slots.swap_remove(index);
+                return slot.in_topology.then(|| slot.descriptor.meta().clone());
+            }
+        }
+        None
+    }
+
     pub fn announce_state_mut(&mut self, mid: Mid) -> Option<(&crate::track::Track, &mut bool)> {
         self.audio
             .announce_state_mut(mid)
@@ -156,7 +162,7 @@ impl Upstream {
         let index = self.next_managed;
         self.next_managed = index.checked_add(1)?;
         let (track, descriptor) = create();
-        let slot = UpstreamSlotKey::Managed(index);
+        let slot = UpstreamSlotKey(index);
         let std::collections::btree_map::Entry::Vacant(entry) =
             self.managed_slots.entry(track_key(track.meta.id))
         else {
@@ -171,10 +177,8 @@ impl Upstream {
         key: UpstreamSlotKey,
         publication_id: PublicationKey,
     ) {
-        if let UpstreamSlotKey::Managed(index) = key
-            && self.managed_slots.get(&track_key(publication_id)) == Some(&key)
-        {
-            self.managed.remove(&index);
+        if self.managed_slots.get(&track_key(publication_id)) == Some(&key) {
+            self.managed.remove(&key.0);
             self.managed_slots.remove(&track_key(publication_id));
         }
     }
@@ -185,18 +189,9 @@ impl Upstream {
     }
 
     pub(crate) fn track_mut(&mut self, key: UpstreamSlotKey) -> Option<&mut UpstreamTrack> {
-        let slot = match key {
-            UpstreamSlotKey::Audio(index) => self.audio.slots.get_mut(index),
-            UpstreamSlotKey::Video(index) => self.video.slots.get_mut(index),
-            UpstreamSlotKey::Managed(index) => return self.managed.get_mut(&index),
-        }?;
-        Some(&mut slot.track)
+        self.managed.get_mut(&key.0)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UpstreamSlotKey {
-    Audio(usize),
-    Video(usize),
-    Managed(usize),
-}
+pub struct UpstreamSlotKey(usize);

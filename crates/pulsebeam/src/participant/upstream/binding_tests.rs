@@ -37,7 +37,7 @@ fn managed_slots_never_reuse_keys_or_consume_sdp_capacity() {
             &format!("sdp{index}"),
         );
     }
-    let first = upstream.slot_for_mid(Mid::from("sdp0")).unwrap();
+    let first = upstream.publication_for_mid(Mid::from("sdp0")).unwrap();
     let overflow_mid = Mid::from("overflow");
     assert!(
         !upstream.add_published_track(overflow_mid, TrackKind::Audio, || {
@@ -50,7 +50,7 @@ fn managed_slots_never_reuse_keys_or_consume_sdp_capacity() {
     assert!(upstream.track_mut(old).is_none());
     let (new, _) = upstream.insert_managed_track(make_managed).unwrap();
     assert_ne!(old, new);
-    assert_eq!(upstream.slot_for_mid(Mid::from("sdp0")), Some(first));
+    assert_eq!(upstream.publication_for_mid(Mid::from("sdp0")), Some(first));
     upstream.remove_managed_track(old, managed_id);
     assert!(upstream.track_mut(new).is_some());
 

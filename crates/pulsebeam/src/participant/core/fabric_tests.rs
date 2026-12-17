@@ -1224,7 +1224,7 @@ async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media()
             break;
         }
     }
-    let (_, publication_id) = connection.upstream.slot_for_mid(mid).unwrap();
+    let publication_id = connection.upstream.publication_for_mid(mid).unwrap();
     assert_eq!(sink.published(), [publication_id]);
     let lifetime = PublicationLifetime(1);
     connection.apply(
@@ -1397,7 +1397,11 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
             break;
         }
     }
-    let (_, publication) = fixture.publisher().upstream.slot_for_mid(tx_leg).unwrap();
+    let publication = fixture
+        .publisher()
+        .upstream
+        .publication_for_mid(tx_leg)
+        .unwrap();
     fixture
         .receiver()
         .negotiated
@@ -1660,11 +1664,11 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
             break;
         }
     }
-    let (_, publication) = endpoint
+    let publication = endpoint
         .fixture
         .publisher()
         .upstream
-        .slot_for_mid(mid)
+        .publication_for_mid(mid)
         .unwrap();
     let (initial, timestamp, _) = endpoint.install_stock(publication, binding.unwrap());
     let endpoint_original_ssrc = endpoint.udp.primary;
@@ -1847,11 +1851,11 @@ async fn prove_stock_video_on_capped_udp(profile: pulsebeam_core::fabric::Profil
         initialized,
         "stock source completes the binding probe frame: {probe_wire_rtp} UDP RTP, {probe_auth_rtp} authenticated"
     );
-    let (_, publication) = endpoint
+    let publication = endpoint
         .fixture
         .publisher()
         .upstream
-        .slot_for_mid(mid)
+        .publication_for_mid(mid)
         .unwrap();
     let (mut first_output, _, mut observer) = endpoint.install_stock(publication, binding.unwrap());
     let fid = [endpoint.udp.primary, endpoint.udp.repair.unwrap()];
@@ -4445,10 +4449,10 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
             break;
         }
     }
-    let (_, publication) = fixture
+    let publication = fixture
         .publisher()
         .upstream
-        .slot_for_mid(publisher_leg)
+        .publication_for_mid(publisher_leg)
         .unwrap();
     fixture
         .receiver()
