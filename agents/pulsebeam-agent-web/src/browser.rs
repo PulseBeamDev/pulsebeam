@@ -1500,6 +1500,10 @@ impl RuntimeInner {
         generation: Generation,
         specs: &[DataChannelSpec],
     ) -> Result<Peer, FailureClass> {
+        let [spec] = specs else {
+            return Err(FailureClass::Protocol);
+        };
+        let channel_id = ChannelId::new(1).ok_or(FailureClass::Protocol)?;
         let global = js_sys::global();
         let signal = Reflect::get(&global, &JsValue::from_str("AbortSignal"))
             .map_err(|_| FailureClass::Unsupported)?;
@@ -1622,25 +1626,14 @@ impl RuntimeInner {
         }) as Box<dyn FnMut(RtcTrackEvent)>);
         connection.set_ontrack(Some(track.as_ref().unchecked_ref()));
 
-        let mut channels = BTreeMap::<u64, DataChannel>::new();
-        for (index, spec) in specs.iter().enumerate() {
-            let numeric = u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1);
-            let Some(channel_id) = ChannelId::new(numeric) else {
-                return Err(FailureClass::Transient);
-            };
-            let Ok(channel) = self.create_data_channel(generation, channel_id, &connection, spec)
-            else {
-                connection.set_onconnectionstatechange(None);
-                connection.set_ontrack(None);
-                for channel in channels.into_values() {
-                    channel.close();
-                }
-                connection.close();
-                return Err(FailureClass::Transient);
-            };
-            let previous = channels.insert(channel_id.get(), channel);
-            debug_assert!(previous.is_none(), "channel IDs must be unique");
-        }
+        let Ok(control) = self.create_data_channel(generation, channel_id, &connection, spec)
+        else {
+            connection.set_onconnectionstatechange(None);
+            connection.set_ontrack(None);
+            connection.close();
+            return Err(FailureClass::Transient);
+        };
+        let channels = BTreeMap::from([(channel_id.get(), control)]);
 
         let reserved = (|| {
             let mut transceivers = Vec::new();

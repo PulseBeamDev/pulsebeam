@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::task::{Context, Poll};
 
 use agent_core::{
-    ChannelId, DataChannelBinding, DataChannelEffect, DataChannelReliability, DataChannelSpec,
-    Generation, HostEvent, MediaSlot, OfferResources, RtcEvent,
+    ChannelId, DataChannelEffect, DataChannelReliability, DataChannelSpec, Generation, HostEvent,
+    MediaSlot, OfferResources, RtcEvent,
 };
 use pulsebeam_webrtc_sys as rtc;
 
@@ -80,7 +80,6 @@ pub(crate) struct NativePeer<R: rtc::SessionRuntime> {
     channels: BTreeMap<ChannelId, NativeChannel>,
     closed_channels: BTreeSet<ChannelId>,
     signaling_channel: ChannelId,
-    channel_bindings: Vec<DataChannelBinding>,
     pending_sends: BTreeMap<(ChannelId, u64), agent_core::OperationId>,
     queued_sends: VecDeque<DataChannelEffect>,
     stats: Option<rtc::OperationId>,
@@ -194,6 +193,9 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
         bootstrap_av1_receiver: bool,
         loopback: bool,
     ) -> Result<Self, rtc::PeerError> {
+        let [control] = specs else {
+            return Err(error("offer must have exactly one control channel"));
+        };
         let mut profiles = HashMap::new();
         for profile in &config.video_publications {
             if profiles
@@ -216,31 +218,16 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
         // Fund a normal three-rung video start without imposing a bitrate
         // floor. Subsequent native congestion feedback remains authoritative.
         session.set_peer_bitrate(peer, None, Some(1_500_000), None)?;
-        let mut channels = BTreeMap::new();
-        let mut channel_bindings = Vec::new();
-        let mut signaling_channel = None;
-        for spec in specs {
-            let native = create_data_channel(&mut session, peer, spec)?;
-            let channel = ChannelId::new(native.get())
-                .ok_or_else(|| error("zero native channel identity"))?;
-            channels.insert(
-                channel,
-                NativeChannel {
-                    native,
-                    association: None,
-                },
-            );
-            if signaling_channel.is_none() {
-                signaling_channel = Some(channel);
-            } else {
-                channel_bindings.push(DataChannelBinding {
-                    label: spec.label.clone(),
-                    channel,
-                });
-            }
-        }
+        let native = create_data_channel(&mut session, peer, control)?;
         let signaling_channel =
-            signaling_channel.ok_or_else(|| error("core did not request a signaling channel"))?;
+            ChannelId::new(native.get()).ok_or_else(|| error("zero native channel identity"))?;
+        let channels = BTreeMap::from([(
+            signaling_channel,
+            NativeChannel {
+                native,
+                association: None,
+            },
+        )]);
         let mut transceivers = BTreeMap::new();
         let mut sources = BTreeMap::new();
         let configured_video = config
@@ -372,7 +359,6 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
             channels,
             closed_channels: BTreeSet::new(),
             signaling_channel,
-            channel_bindings,
             pending_sends: BTreeMap::new(),
             queued_sends: VecDeque::new(),
             stats: None,
@@ -879,7 +865,7 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
                         .collect(),
                     slots: bindings,
                     signaling_channel: self.signaling_channel,
-                    data_channels: self.channel_bindings.clone(),
+                    data_channels: Vec::new(),
                 },
             }));
             self.stage = Stage::Offered;

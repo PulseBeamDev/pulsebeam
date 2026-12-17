@@ -380,11 +380,17 @@ struct Attempt {
     candidate: Option<Candidate>,
     transport_connected: bool,
     signaling_open: bool,
-    topic_registrations: crate::TopicRegistrations,
-    open_channels: BTreeSet<ChannelId>,
     media_preparation:
         Option<Result<crate::rtc_preparation::PreparedMedia, crate::client_sdp::Error>>,
     data_preparations: BTreeMap<ChannelId, Result<crate::PreparedDataChannel, String>>,
+}
+
+impl Attempt {
+    fn has_channel(&self, channel: ChannelId) -> bool {
+        self.resources
+            .as_ref()
+            .is_some_and(|resources| resources.signaling_channel == channel)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1795,7 +1801,6 @@ impl Agent {
         }
         debug_assert!(self.attempt.is_none());
         let generation = self.ids.generation();
-        let topic_registrations = self.desired.topics.clone();
         agent_log!(
             self,
             Info,
@@ -1814,8 +1819,6 @@ impl Agent {
             candidate: None,
             transport_connected: false,
             signaling_open: false,
-            topic_registrations,
-            open_channels: BTreeSet::new(),
             media_preparation: None,
             data_preparations: BTreeMap::new(),
         });
@@ -2106,7 +2109,7 @@ impl Agent {
         if attempt.generation != generation || attempt.stage != AttemptStage::Offering {
             return Ok(());
         }
-        validate_offer(&offer, &resources, &attempt.topic_registrations)?;
+        validate_offer(&offer, &resources)?;
         let request = self.create_request(&offer)?;
         if let Some(attempt) = self.attempt.as_mut() {
             attempt.bootstrap_anchor = crate::effect::bundle_anchor(&offer).map(str::to_owned);
@@ -2674,13 +2677,8 @@ impl Agent {
                 });
                 let preparations = if let Some(attempt) = self.attempt.as_mut()
                     && attempt.generation == generation
-                    && attempt.resources.as_ref().is_some_and(|resources| {
-                        resources.signaling_channel == channel
-                            || resources
-                                .data_channels
-                                .iter()
-                                .any(|binding| binding.channel == channel)
-                    }) {
+                    && attempt.has_channel(channel)
+                {
                     Some(&mut attempt.data_preparations)
                 } else if let Some(active) = self.active.as_mut().and_then(Session::webrtc_mut)
                     && active.generation == generation
@@ -2759,27 +2757,10 @@ impl Agent {
                 if let Some(attempt) = self.attempt.as_mut()
                     && attempt.generation == generation
                 {
-                    let recognized = if attempt
-                        .resources
-                        .as_ref()
-                        .is_some_and(|resources| resources.signaling_channel == channel)
-                    {
-                        attempt.signaling_open = true;
-                        true
-                    } else if attempt.resources.as_ref().is_some_and(|resources| {
-                        resources
-                            .data_channels
-                            .iter()
-                            .any(|binding| binding.channel == channel)
-                    }) {
-                        let _ = attempt.open_channels.insert(channel);
-                        true
-                    } else {
-                        false
-                    };
-                    if !recognized {
+                    if !attempt.has_channel(channel) {
                         return Err(TopicError::UnknownChannel.into());
                     }
+                    attempt.signaling_open = true;
                     self.update_attempt_state();
                     self.try_activate()?;
                 } else if self
@@ -2864,14 +2845,7 @@ impl Agent {
                     self.fence_signaling(generation);
                 }
                 let candidate_channel = self.attempt.as_ref().is_some_and(|attempt| {
-                    attempt.generation == generation
-                        && attempt.resources.as_ref().is_some_and(|resources| {
-                            resources.signaling_channel == channel
-                                || resources
-                                    .data_channels
-                                    .iter()
-                                    .any(|binding| binding.channel == channel)
-                        })
+                    attempt.generation == generation && attempt.has_channel(channel)
                 });
                 if candidate_channel {
                     self.fail_attempt(Failure::transient("candidate data channel closed"));
@@ -2930,12 +2904,6 @@ impl Agent {
                 && attempt.media_preparation.is_some()
                 && attempt.transport_connected
                 && attempt.signaling_open
-                && attempt.resources.as_ref().is_some_and(|resources| {
-                    resources
-                        .data_channels
-                        .iter()
-                        .all(|binding| attempt.open_channels.contains(&binding.channel))
-                })
         });
         if !ready {
             return Ok(());
@@ -3770,11 +3738,7 @@ fn signal_effect(
     })
 }
 
-fn validate_offer(
-    offer: &str,
-    resources: &OfferResources,
-    _registrations: &crate::TopicRegistrations,
-) -> Result<(), AgentError> {
+fn validate_offer(offer: &str, resources: &OfferResources) -> Result<(), AgentError> {
     const MAX_SDP_BYTES: usize = 131_072;
     if offer.is_empty() || offer.len() > MAX_SDP_BYTES {
         return Err(AgentError::InvalidOffer("SDP offer is empty or too large"));
@@ -3827,25 +3791,10 @@ fn validate_offer(
             "negotiated media coordinates do not match the SDP offer",
         ));
     }
-    let mut actual_labels = BTreeSet::new();
-    let mut channels = BTreeSet::new();
-    let _ = channels.insert(resources.signaling_channel);
-    for binding in &resources.data_channels {
-        if binding.label != SCTP_RESOURCE_LABEL {
-            return Err(AgentError::InvalidOffer(
-                "unexpected bootstrap data channel",
-            ));
-        }
-        if !actual_labels.insert(binding.label.clone()) {
-            return Err(AgentError::InvalidOffer(
-                "data channel label is mapped more than once",
-            ));
-        }
-        if !channels.insert(binding.channel) {
-            return Err(AgentError::InvalidOffer(
-                "data channel is mapped more than once",
-            ));
-        }
+    if !resources.data_channels.is_empty() {
+        return Err(AgentError::InvalidOffer(
+            "unexpected bootstrap data channel",
+        ));
     }
     Ok(())
 }

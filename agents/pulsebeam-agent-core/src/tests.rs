@@ -1444,6 +1444,21 @@ fn malformed_offer_resources_are_rejected_without_consuming_the_attempt() {
             "SDP RTP media section is missing a slot binding"
         ))
     );
+    let mut extra = resources(channel(3));
+    extra.data_channels.push(DataChannelBinding {
+        label: pulsebeam_core::rtp_wire::resource::SCTP_RESOURCE_LABEL.into(),
+        channel: channel(4),
+    });
+    assert_eq!(
+        agent.handle(HostEvent::Rtc(RtcEvent::OfferCreated {
+            generation,
+            offer: offer(),
+            resources: extra,
+        })),
+        Err(AgentError::InvalidOffer(
+            "unexpected bootstrap data channel"
+        ))
+    );
     let mut partial = resources(channel(3));
     partial.slots.pop();
     assert_eq!(
