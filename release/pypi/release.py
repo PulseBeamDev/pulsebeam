@@ -2,8 +2,8 @@
 
 CLI: release.py plan --pyproject PATH --tag TAG
      release.py validate --pyproject PATH --tag TAG --wheel PATH
-Both print a JSON plan. Validation checks wheel structure and declared tags only;
-it does not inspect ELF dependencies or establish manylinux/auditwheel compliance.
+Both print a JSON plan. Validation checks wheel structure and declared compatibility.
+The native wheel builder owns ELF dependency and auditwheel checks.
 """
 
 import argparse
@@ -30,6 +30,12 @@ VERSION = re.compile(
 )
 
 
+def _python_range(value):
+    # Setuptools can reorder the project constraints in wheel metadata.
+    if not isinstance(value, str) or sorted(part.strip() for part in value.split(",")) != ["<3.13", ">=3.12"]:
+        raise ValueError("Requires-Python must select Python 3.12")
+
+
 def plan(pyproject, tag):
     """Read static project identity and require its exact canonical release tag."""
     try:
@@ -50,6 +56,7 @@ def plan(pyproject, tag):
         raise ValueError("version must be a canonical public PEP 440 version")
     if tag != f"pypi-agent-v{version}":
         raise ValueError("tag does not match project version")
+    _python_range(project.get("requires-python"))
     return {
         "name": NAME,
         "version": version,
@@ -151,6 +158,10 @@ def validate_wheel(wheel, release):
             _one(metadata, "Version", version)
             if metadata.get_all("Requires-Dist", []):
                 raise ValueError("agent wheel must not depend on external Python packages")
+            ranges = metadata.get_all("Requires-Python", [])
+            if len(ranges) != 1:
+                raise ValueError("expected one Requires-Python header")
+            _python_range(ranges[0])
             wheel_metadata = _headers(archive.read(f"{dist_info}/WHEEL"), "WHEEL")
             _one(wheel_metadata, "Wheel-Version", "1.0")
             _one(wheel_metadata, "Root-Is-Purelib", "false")

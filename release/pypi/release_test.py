@@ -26,7 +26,7 @@ def entries():
         "pulsebeam_agent/LICENSE": b"license",
         DIST_INFO + "licenses/THIRD_PARTY_NOTICES.md": b"notices",
         DIST_INFO + "licenses/RUST_STANDARD_LIBRARY_NOTICES.html": b"rust notices",
-        DIST_INFO + "METADATA": ("Metadata-Version: 2.3\nName: pulsebeam-agent\nVersion: " + VERSION + "\n\n").encode(),
+        DIST_INFO + "METADATA": ("Metadata-Version: 2.3\nName: pulsebeam-agent\nVersion: " + VERSION + "\nRequires-Python: <3.13,>=3.12\n\n").encode(),
         DIST_INFO + "WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: false\nTag: py3-none-manylinux_2_39_x86_64\n\n",
         DIST_INFO + "RECORD": b"",
     }
@@ -38,7 +38,7 @@ class ContractTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.pyproject = self.root / "pyproject.toml"
-        self.pyproject.write_text('[project]\nname = "pulsebeam-agent"\nversion = "' + VERSION + '"\n')
+        self.pyproject.write_text('[project]\nname = "pulsebeam-agent"\nversion = "' + VERSION + '"\nrequires-python = ">=3.12,<3.13"\n')
         self.plan = release.plan(self.pyproject, TAG)
 
     def wheel(self, contents=None, name=WHEEL_NAME, extras=()):
@@ -85,7 +85,11 @@ class ContractTest(unittest.TestCase):
                 self.pyproject.write_text(project)
                 with self.assertRaises(ValueError):
                     release.plan(self.pyproject, TAG)
-        self.pyproject.write_text('[project]\nname="pulsebeam-agent"\nversion="1.2.3"')
+        for constraint in ["", 'requires-python = ">=3.11"', 'requires-python = ">=3.12,<3.14"']:
+            self.pyproject.write_text('[project]\nname="pulsebeam-agent"\nversion="1.2.3"\n' + constraint)
+            with self.assertRaisesRegex(ValueError, "Requires-Python"):
+                release.plan(self.pyproject, "pypi-agent-v1.2.3")
+        self.pyproject.write_text('[project]\nname="pulsebeam-agent"\nversion="1.2.3"\nrequires-python=">=3.12,<3.13"')
         self.assertEqual(release.plan(self.pyproject, "pypi-agent-v1.2.3")["intent"], "stable")
         with self.assertRaises(ValueError):
             release.plan(self.pyproject, TAG)
@@ -123,12 +127,17 @@ class ContractTest(unittest.TestCase):
         release.validate_wheel(self.wheel(name=PREFIX + "-1-py3-none-manylinux_2_39_x86_64.whl"), self.plan)
 
     def test_metadata_identity_and_tags(self):
+        metadata = entries()[DIST_INFO + "METADATA"]
+        python = b"Requires-Python: <3.13,>=3.12\n"
         changes = [
-            ("METADATA", b"Metadata-Version: 2.3\nName: wrong\nVersion: 1.2.3rc1\n"),
-            ("METADATA", b"Metadata-Version: 2.3\nName: pulsebeam-agent\nVersion: 1.2.3\n"),
-            ("METADATA", b"Name: pulsebeam-agent\nVersion: 1.2.3rc1\n"),
-            ("METADATA", b"Metadata-Version: 2.3\nName: pulsebeam-agent\nVersion: 1.2.3rc1\nRequires-Dist: other @ file:///tmp/local\n"),
-            ("METADATA", b"Metadata-Version: 2.3\nName: pulsebeam-agent\nName: pulsebeam-agent\nVersion: 1.2.3rc1\n"),
+            ("METADATA", metadata.replace(b"pulsebeam-agent", b"wrong")),
+            ("METADATA", metadata.replace(VERSION.encode(), b"1.2.3")),
+            ("METADATA", metadata.replace(b"Metadata-Version: 2.3\n", b"")),
+            ("METADATA", metadata.replace(python, b"Requires-Dist: other @ file:///tmp/local\n" + python)),
+            ("METADATA", metadata.replace(python, b"Name: pulsebeam-agent\n" + python)),
+            ("METADATA", metadata.replace(python, b"")),
+            ("METADATA", metadata.replace(python, b"Requires-Python: >=3.13\n")),
+            ("METADATA", metadata.replace(python, python * 2)),
             ("WHEEL", b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"),
             ("WHEEL", b"Wheel-Version: 1.0\nRoot-Is-Purelib: false\nTag: py3-none-manylinux_2_39_x86_64\nTag: py3-none-any\n"),
             ("WHEEL", b"Wheel-Version: 9.0\nRoot-Is-Purelib: false\nTag: py3-none-manylinux_2_39_x86_64\n"),
