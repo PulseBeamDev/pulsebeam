@@ -190,6 +190,37 @@ pub struct Allocation {
 impl Eq for Allocation {}
 
 impl Allocation {
+    fn matches_codec(&self, codec: &CodecParameters) -> bool {
+        use pulsebeam_proto::state::{CodecFormat, CodecParameter, validation};
+        if self
+            .video_codec
+            .is_some_and(|required| !required.matches_name(&codec.name))
+        {
+            return false;
+        }
+        let Some(source) = &self.format else {
+            return true;
+        };
+        let kind = match self.slot.kind() {
+            crate::MediaKind::Audio => "audio",
+            crate::MediaKind::Video => "video",
+        };
+        let local = CodecFormat {
+            mime_type: format!("{kind}/{}", codec.name.to_ascii_lowercase()),
+            clock_rate: codec.clock_rate,
+            channels: codec.channels.map(u32::from),
+            parameters: codec
+                .fmtp
+                .iter()
+                .map(|(name, value)| CodecParameter {
+                    name: name.clone(),
+                    value: value.clone(),
+                })
+                .collect(),
+        };
+        validation::formats_equivalent(source, &local)
+    }
+
     fn owner(&self) -> MediaOwner {
         MediaOwner {
             key: crate::rtc_preparation::bootstrap_media_key(&self.slot),

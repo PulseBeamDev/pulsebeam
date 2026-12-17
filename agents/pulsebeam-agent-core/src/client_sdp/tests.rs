@@ -1342,6 +1342,59 @@ fn removed_capabilities_and_transport_changes_do_not_overwrite_accepted_state() 
 }
 
 #[test]
+fn opus_source_defaults_match_the_receiver_without_changing_its_envelope() {
+    use pulsebeam_proto::state::{CodecFormat, CodecParameter};
+    let local = format!(
+        "{}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:mic\r\na=recvonly\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\na=rtcp-fb:111 transport-cc\r\na=extmap:1 {MID}\r\n",
+        bootstrap().replace("BUNDLE data", "BUNDLE data mic")
+    );
+    let mut capabilities = caps();
+    let parameters = inspect(&local)
+        .unwrap()
+        .into_iter()
+        .find(|section| section.mid == "mic")
+        .unwrap()
+        .codecs[0]
+        .parameters
+        .clone();
+    capabilities.codecs.push(CodecCapability {
+        repair: false,
+        parameters: parameters.clone(),
+    });
+    let slot = crate::MediaSlot::RemoteAudio(0);
+    let slots = assigned_slot_bindings(&local, [(slot.clone(), "mic".into())]).unwrap();
+    for rate in ["16000", "48000"] {
+        let mut context = Context::new(
+            &bootstrap(),
+            &remote(),
+            capabilities.clone(),
+            100,
+            Limits::default(),
+        )
+        .unwrap();
+        let mut format = CodecFormat::stock_opus();
+        format.parameters.push(CodecParameter {
+            name: "maxplaybackrate".into(),
+            value: rate.into(),
+        });
+        let allocation = Allocation {
+            slot: slot.clone(),
+            video_codec: None,
+            format: Some(format),
+        };
+        let result = context.prepare_allocation(&local, &[allocation], &slots);
+        if rate == "16000" {
+            assert_eq!(result.unwrap_err(), Error::Envelope("mic".into()));
+        } else {
+            assert_eq!(
+                result.unwrap().bindings().receptions[0].codec.parameters,
+                parameters
+            );
+        }
+    }
+}
+
+#[test]
 fn bootstrap_audio_template_cannot_become_a_binding() {
     let with_template = |sdp: String| {
         format!(

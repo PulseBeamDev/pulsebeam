@@ -406,12 +406,6 @@ impl Context {
         }
         let owner = target.owner();
         let sending = target.slot.direction() == crate::MediaDirection::SendOnly;
-        let expected = target
-            .format
-            .as_ref()
-            .map(pulsebeam_proto::state::sdp::codec_parameters)
-            .transpose()
-            .map_err(|_| Error::Identifier)?;
         let expected_kind = match target.slot.kind() {
             crate::MediaKind::Audio => Kind::Audio,
             crate::MediaKind::Video => Kind::Video,
@@ -434,15 +428,7 @@ impl Context {
         let codec = &binding.codec.parameters;
         if binding.kind != expected_kind
             || !(binding.complete() || sending && binding.identities_pending())
-            || !target
-                .video_codec
-                .is_none_or(|required| required.matches_name(&codec.name))
-            || !expected.as_ref().is_none_or(|expected| {
-                codec.name.eq_ignore_ascii_case(&expected.name)
-                    && codec.clock_rate == expected.clock_rate
-                    && codec.channels == expected.channels
-                    && codec.fmtp == expected.fmtp
-            })
+            || !target.matches_codec(codec)
             || retained
                 .iter()
                 .any(|binding| binding.mid != mid && binding.key == owner.key)
@@ -578,27 +564,11 @@ impl Context {
             {
                 return Err(Error::Envelope(media.mid.clone()));
             }
-            let expected = allocation
-                .format
-                .as_ref()
-                .map(pulsebeam_proto::state::sdp::codec_parameters)
-                .transpose()
-                .map_err(|_| Error::Identifier)?;
             // Codec constraints do not prescribe the local PT or SSRCs.
             let codec = media
                 .codecs
                 .iter()
-                .filter(|codec| {
-                    allocation
-                        .video_codec
-                        .is_none_or(|required| required.matches_name(&codec.parameters.name))
-                        && expected.as_ref().is_none_or(|expected| {
-                            codec.parameters.name.eq_ignore_ascii_case(&expected.name)
-                                && codec.parameters.clock_rate == expected.clock_rate
-                                && codec.parameters.channels == expected.channels
-                                && codec.parameters.fmtp == expected.fmtp
-                        })
-                })
+                .filter(|codec| allocation.matches_codec(&codec.parameters))
                 .find_map(|codec| self.select_codec(codec).ok())
                 .ok_or_else(|| Error::Envelope(media.mid.clone()))?;
             requests.push(Preparation {
