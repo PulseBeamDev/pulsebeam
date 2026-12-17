@@ -45,6 +45,25 @@ jobs:
           name: qa-release-proof-${{ matrix.target }}
           path: ${{ runner.temp }}/release-proof
           if-no-files-found: warn
+      - name: Retain the image qualified against the installed server
+        if: runner.arch == 'X64'
+        run: |
+          ./bazel run --config=local --config=release //release:load
+          mkdir -p "$RUNNER_TEMP/pulsebeam-image"
+          cp "$RUNNER_TEMP/release-proof/receipts/oci_artifact_contract/oci-artifact-receipt.json" "$RUNNER_TEMP/pulsebeam-image/"
+          expected=$(jq -er '.config | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/pulsebeam-image/oci-artifact-receipt.json")
+          test "$(docker image inspect --format '{{.Id}}' pulsebeam:local)" = "$expected"
+          test "$(docker image inspect --format '{{.Config.User}}' pulsebeam:local)" = '65532:65532'
+          test "$(docker image inspect --format '{{.Architecture}}' pulsebeam:local)" = amd64
+          docker run --rm pulsebeam:local --help
+          docker save pulsebeam:local -o "$RUNNER_TEMP/pulsebeam-image/pulsebeam-amd64-image.tar"
+      - name: Upload validated release image
+        if: runner.arch == 'X64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pulsebeam-amd64-image
+          path: ${{ runner.temp }}/pulsebeam-image/
+          if-no-files-found: error
       - name: Validate profiling ELF
         if: runner.arch == 'X64'
         run: ./bazel test --config=local --config=profile //release:elf_contract --test_output=errors
@@ -67,17 +86,8 @@ jobs:
           name: release-global
           path: bazel-bin/release/global-artifacts/*
           if-no-files-found: error
-  validate_image:
-    needs: [plan, checks]
-    uses: ./.github/workflows/docker.yml
-    with:
-      plan: ${{ needs.plan.outputs.plan }}
-      validate_only: true
-    permissions:
-      contents: read
-      packages: write
   publish:
-    needs: [plan, binaries, global, validate_image]
+    needs: [plan, binaries, global]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -111,10 +121,9 @@ jobs:
           if [[ "$PRERELEASE" == true ]]; then args+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" artifacts/* --verify-tag --generate-notes "${args[@]}"
   docker:
-    needs: [plan, publish]
+    needs: publish
     uses: ./.github/workflows/docker.yml
     with:
-      plan: ${{ needs.plan.outputs.plan }}
       reuse_image: true
     permissions:
       contents: read
