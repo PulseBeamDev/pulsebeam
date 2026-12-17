@@ -932,6 +932,7 @@ rust_test(
     size = "medium",
     # Real ICE and picture deadlines must not compete with local Siso compiles.
     tags = ["cpu:2", "resources:webrtc_gn:1"],
+    exec_properties = {"cpu_count": "2"},
 )
 
 rust_test(

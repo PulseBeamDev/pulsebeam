@@ -972,21 +972,32 @@ async fn verify_video(
                     udp::Turn::Closed(reason) => anyhow::bail!("Lite video closed: {reason:?}"),
                 }
             }
-            let released = ordered
-                .poll(at)
-                .map_err(|_| anyhow!("jitter clock regressed"))?;
-            progressed |= released.is_some();
-            if let Some(unit) = pictures
-                .poll(at, released)
-                .map_err(|reason| anyhow!("Lite picture: {reason:?}"))?
-            {
-                ensure!(pending.is_none() && packets.next().is_none());
-                ensure!(unit.flags.sps() && unit.flags.pps() && unit.flags.idr());
-                // Compare every NAL, independent of three vs four byte Annex B delimiters.
-                let canonical = pulsebeam_agent_lite::h264::Packetizer::new(960);
-                ensure!(canonical.packetize(&unit.data) == canonical.packetize(frame.encoded));
-                return Ok(());
+            // No new input during this drain: at most one bounded jitter queue.
+            loop {
+                let released = ordered
+                    .poll(at)
+                    .map_err(|_| anyhow!("jitter clock regressed"))?;
+                let ready = released.is_some();
+                progressed |= ready;
+                if let Some(unit) = pictures
+                    .poll(at, released)
+                    .map_err(|reason| anyhow!("Lite picture: {reason:?}"))?
+                {
+                    ensure!(pending.is_none() && packets.next().is_none());
+                    ensure!(unit.flags.sps() && unit.flags.pps() && unit.flags.idr());
+                    // Compare every NAL, independent of three vs four byte Annex B delimiters.
+                    let canonical = pulsebeam_agent_lite::h264::Packetizer::new(960);
+                    ensure!(canonical.packetize(&unit.data) == canonical.packetize(frame.encoded));
+                    return Ok(());
+                }
+                if !ready {
+                    break;
+                }
             }
+            ensure!(
+                ordered.deadline().is_none_or(|due| due > at),
+                "ready picture fragment left behind"
+            );
             if progressed {
                 pulsebeam_runtime::task::yield_now().await;
                 continue;
