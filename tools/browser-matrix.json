@@ -5,23 +5,23 @@
       "artifacts": [
         {
           "name": "firefox",
-          "version": "140.15.0esr",
-          "url": "https://archive.mozilla.org/pub/firefox/releases/140.15.0esr/linux-x86_64/en-US/firefox-140.15.0esr.tar.xz",
-          "bytes": 75872668,
-          "sha256": "c93aae610f1177df7ada7823bdef433ded4ff6bfe4e6baeda6941abf4e992f3f",
+          "version": "153.9.0esr",
+          "url": "https://archive.mozilla.org/pub/firefox/releases/153.9.0esr/linux-x86_64/en-US/firefox-153.9.0esr.tar.xz",
+          "bytes": 85495448,
+          "sha256": "59d3245692ab4522bac50a8fe06d55e5783f95fe0bae9416bc93b113d3d8bc99",
           "archive": "tar.xz",
           "executable": "firefox/firefox",
-          "probe": "Mozilla Firefox 140.15.0esr"
+          "probe": "Mozilla Firefox 153.9.0esr"
         },
         {
           "name": "geckodriver",
-          "version": "0.36.0",
-          "url": "https://github.com/mozilla/geckodriver/releases/download/v0.36.0/geckodriver-v0.36.0-linux64.tar.gz",
-          "bytes": 2306404,
-          "sha256": "0bde38707eb0a686a20c6bd50f4adcc7d60d4f73c60eb83ee9e0db8f65823e04",
+          "version": "0.37.1",
+          "url": "https://github.com/mozilla/geckodriver/releases/download/v0.37.1/geckodriver-v0.37.1-linux64.tar.gz",
+          "bytes": 2348355,
+          "sha256": "e815130ea95983e162ae91843b48d3a3ce991735635fce83a647afde21e09f7e",
           "archive": "tar.gz",
           "executable": "geckodriver",
-          "probe": "geckodriver 0.36.0"
+          "probe": "geckodriver 0.37.1"
         }
       ]
     }

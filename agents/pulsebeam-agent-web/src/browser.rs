@@ -1643,7 +1643,7 @@ impl RuntimeInner {
             // Browsers may put video ahead of the data m-line. Keep a
             // receiver as a spare so the BUNDLE tag is never claimed/retired.
             for (slot, codec) in (u32::MAX - 2..=u32::MAX).zip(["h264", "h264", "av1"]) {
-                let Some(preferences) = browser_video_codec_preferences(false, codec)? else {
+                let Some(preferences) = browser_codec_preferences(false, codec)? else {
                     continue;
                 };
                 let transceiver =
@@ -1652,7 +1652,7 @@ impl RuntimeInner {
                 transceivers.push((MediaSlot::RemoteVideo(slot), transceiver));
             }
             for codec in ["h264", "av1"] {
-                let Some(preferences) = browser_video_codec_preferences(true, codec)? else {
+                let Some(preferences) = browser_codec_preferences(true, codec)? else {
                     continue;
                 };
                 let transceiver =
@@ -1664,7 +1664,11 @@ impl RuntimeInner {
                 ));
             }
             // An applied audio envelope, never a logical slot or reserve.
-            add_transceiver(&connection, "audio", RtcRtpTransceiverDirection::Inactive)?;
+            if let Some(preferences) = browser_codec_preferences(false, "opus")? {
+                let template =
+                    add_transceiver(&connection, "audio", RtcRtpTransceiverDirection::Inactive)?;
+                set_codec_preferences(&template, &preferences)?;
+            }
             Ok::<_, String>(transceivers)
         })();
         let Ok(transceivers) = reserved else {
@@ -2409,7 +2413,8 @@ async fn complete_data_send(
         })
 }
 
-fn browser_video_codec_preferences(sending: bool, codec: &str) -> Result<Option<Array>, String> {
+fn browser_codec_preferences(sending: bool, codec: &str) -> Result<Option<Array>, String> {
+    let kind = if codec == "opus" { "audio" } else { "video" };
     let class = if sending {
         "RTCRtpSender"
     } else {
@@ -2426,7 +2431,7 @@ fn browser_video_codec_preferences(sending: bool, codec: &str) -> Result<Option<
         return Ok(None);
     };
     let capabilities = method
-        .call1(&constructor, &JsValue::from_str("video"))
+        .call1(&constructor, &JsValue::from_str(kind))
         .map_err(js_message)?;
     if capabilities.is_null() || capabilities.is_undefined() {
         return Ok(None);
@@ -2439,7 +2444,7 @@ fn browser_video_codec_preferences(sending: bool, codec: &str) -> Result<Option<
             .and_then(|value| value.as_string())
     };
     let preferences = Array::new();
-    let mime = format!("video/{codec}");
+    let mime = format!("{kind}/{codec}");
     for value in codecs.iter() {
         if !field(&value, "mimeType").is_some_and(|mime_type| mime_type.eq_ignore_ascii_case(&mime))
         {
@@ -2451,6 +2456,7 @@ fn browser_video_codec_preferences(sending: bool, codec: &str) -> Result<Option<
                 .any(|field| field.trim().eq_ignore_ascii_case(parameter))
         };
         let supported = match codec {
+            "opus" => has("minptime=10") && has("useinbandfec=1"),
             "h264" => {
                 has("packetization-mode=1")
                     && has("profile-level-id=42e01f")
@@ -2465,6 +2471,9 @@ fn browser_video_codec_preferences(sending: bool, codec: &str) -> Result<Option<
     }
     if preferences.length() == 0 {
         return Ok(None);
+    }
+    if kind == "audio" {
+        return Ok(Some(preferences));
     }
     for value in codecs.iter() {
         if field(&value, "mimeType")

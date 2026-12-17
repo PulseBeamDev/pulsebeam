@@ -25,11 +25,12 @@ Bazel selects LLVM and mold for the build host and the SDK for the target.
 LLVM supplies C++ headers and static libc++. The Linux link action uses the
 mold binary provisioned by `toolchains_llvm`, not a linker from the host PATH.
 
-The SDK browser tests use Chromium and its matching ChromeDriver from
-`tools/host/flake.lock`. Bazel declares both as runfiles; Nixpkgs supplies their
-runtime libraries and browser helpers. The separate Firefox and GeckoDriver
-archives are pinned in `tools/browser-matrix.json` and patched by
-`tools/host/browser.nix` to use libraries from the same Nixpkgs lock.
+The Web SDK and Meet media tests use Chromium and its matching ChromeDriver
+from `tools/host/flake.lock`. The Web SDK also checks message delivery, server
+restart and retirement of old sessions on Firefox ESR. Bazel supplies both
+browser and driver pairs as runfiles. `tools/browser-matrix.json` pins Firefox
+and GeckoDriver, and `tools/host/browser.nix` links them to libraries from the
+same Nixpkgs lock.
 Neither path requires an outer FHS or container environment. The Bazel
 repository integration roots the Nix store outputs while in use. Provisioning
 failures do not select host substitutes or skip acceptance.

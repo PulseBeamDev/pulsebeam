@@ -122,8 +122,8 @@ http_file(
 
 http_file(
     name = "bombadil_linux_x86_64",
-    urls = ["https://github.com/antithesishq/bombadil/releases/download/v0.8.0/bombadil-x86_64-linux"],
-    sha256 = "d9d1d2832cb23c874744a4f20526d2064ce8571c31f8ecd01ddf8e1c44da4814",
+    urls = ["https://github.com/antithesishq/bombadil/releases/download/v0.8.1/bombadil-x86_64-linux"],
+    sha256 = "5a776ff47bf7408dda3878abd13b8e7757bdf05ec3a7249fcb95b9764181023f",
     downloaded_file_path = "bombadil",
     executable = True,
 )

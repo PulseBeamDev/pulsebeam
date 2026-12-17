@@ -278,10 +278,12 @@ browser_test(
     source = "tests/browser.rs",
     features = ["browser-tests"],
     contracts = glob(["tests/contracts/*.js"]),
-    assets = [":browser_assets", ":test_utc_policy", "//agents/react:known_native_receiver", "//agents/react:generated_native_receiver", "//crates/pulsebeam-cli:native_foreign_smoke", "//agents/pulsebeam-agent-native:python_wheel"],
+    assets = ["@browser_firefox//:executable", "@browser_geckodriver//:executable", ":browser_assets", ":test_utc_policy", "//agents/react:known_native_receiver", "//agents/react:generated_native_receiver", "//crates/pulsebeam-cli:native_foreign_smoke", "//agents/pulsebeam-agent-native:python_wheel"],
     env = {
         "PULSEBEAM_WEB_FIXTURE_ROOT": "$(rootpath :browser_assets)",
         "PULSEBEAM_TEST_UTC_POLICY": "$(rootpath :test_utc_policy)",
+        "PULSEBEAM_FIREFOX_BINARY": "$(rootpath @browser_firefox//:executable)",
+        "PULSEBEAM_GECKODRIVER_BINARY": "$(rootpath @browser_geckodriver//:executable)",
         "PULSEBEAM_REACT_FIXTURE_ROOT": "$(rootpath //agents/react:known_native_receiver)",
         "PULSEBEAM_GENERATED_REACT_FIXTURE_ROOT": "$(rootpath //agents/react:generated_native_receiver)",
         "PULSEBEAM_FOREIGN_SMOKE": "$(rootpath //crates/pulsebeam-cli:native_foreign_smoke)",

@@ -412,6 +412,43 @@ async fn audio_gesture(order: &str) -> TestResult<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn server_restart_fences_old_agents() -> TestResult<()> {
+    restart(managed_driver(capabilities()?)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn firefox_restart_fences_old_agents() -> TestResult<()> {
+    use thirtyfour::{
+        manager::{BrowserKind, StdioMode, WebDriverManager},
+        prelude::*,
+    };
+
+    let binary = PathBuf::from(std::env::var("PULSEBEAM_FIREFOX_BINARY")?).canonicalize()?;
+    let driver = PathBuf::from(std::env::var("PULSEBEAM_GECKODRIVER_BINARY")?).canonicalize()?;
+    let mut browser = DesiredCapabilities::firefox();
+    browser.set_firefox_binary(&binary.to_string_lossy())?;
+    // Firefox gathers only the default route without media permission.
+    // The test destination advertises loopback; never use a real microphone.
+    browser.set_browser_option(
+        "prefs",
+        serde_json::json!({
+            "media.peerconnection.ice.loopback": true,
+            "permissions.default.microphone": 1,
+            "media.navigator.streams.fake": true,
+        }),
+    )?;
+    browser.set_headless()?;
+    browser.enable_bidi()?;
+    let manager = WebDriverManager::builder()
+        .driver_binary(BrowserKind::Firefox, driver)
+        .stdio(StdioMode::Inherit)
+        .offline()
+        .build();
+    restart(manager.launch(browser)).await
+}
+
+async fn restart(
+    session: impl Future<Output = thirtyfour::error::WebDriverResult<thirtyfour::WebDriver>>,
+) -> TestResult<()> {
     let destination = DestinationServer::start().await?;
     let address = destination.address();
     let server = StaticServer::start(root()?).await?;
@@ -423,13 +460,13 @@ async fn server_restart_fences_old_agents() -> TestResult<()> {
         .replace("__DESTINATION_ENDPOINT__", &destination.endpoint())
         .replace("__SENDER_TOKEN__", &sender)
         .replace("__RECEIVER_TOKEN__", &receiver);
-    run_browser_test(managed_driver(capabilities()?), |driver| async move {
+    run_browser_test(session, |driver| async move {
         let bidi = driver.bidi().await?;
         let context = bidi.browsing_context().top_level().await?;
         navigate(&bidi, &context, server.url("tests/uniffi-fixture.html")).await?;
         let _: () = evaluate_json(&bidi, &context, LOAD).await?;
         let before: serde_json::Value = evaluate_json(&bidi, &context, &start).await?;
-        assert_eq!(before["initial"], serde_json::json!([1]));
+        assert_eq!(before.get("initial"), Some(&serde_json::json!([1])));
         drop(destination);
         let _restarted = DestinationServer::bind(address).await?;
         let fenced: bool = evaluate_json(
@@ -440,7 +477,7 @@ async fn server_restart_fences_old_agents() -> TestResult<()> {
         .await?;
         assert!(fenced);
         let fresh: serde_json::Value = evaluate_json(&bidi, &context, &start).await?;
-        assert_eq!(fresh["initial"], serde_json::json!([1]));
+        assert_eq!(fresh.get("initial"), Some(&serde_json::json!([1])));
         let closed: bool = evaluate_json(
             &bidi,
             &context,
