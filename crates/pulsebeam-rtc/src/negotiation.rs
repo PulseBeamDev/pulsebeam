@@ -1386,7 +1386,7 @@ fn parse_section(
     let (mut codecs, accepted_payloads) = if disabled || kind == SectionKind::Application {
         (Vec::new(), Vec::new())
     } else {
-        parse_codecs(line, raw, kind, capabilities)?
+        parse_codecs(line, raw, kind, capabilities, codec_filter.is_some())?
     };
     let extensions = if disabled || kind == SectionKind::Application {
         Vec::new()
@@ -1474,6 +1474,7 @@ fn parse_codecs(
     raw: &[String],
     kind: SectionKind,
     capabilities: Option<&crate::RtpCapabilities>,
+    single_codec: bool,
 ) -> Result<(Vec<crate::CodecInfo>, Vec<u8>), NegotiationError> {
     let params = line
         .rtp_params()
@@ -1530,7 +1531,14 @@ fn parse_codecs(
                     .profile()
                     .ok_or_else(NegotiationError::unsupported)?
             } else {
-                parse_codec_profile(raw, pt, kind)?
+                match parse_codec_profile(raw, pt, kind) {
+                    Err(NegotiationError(AcceptError::UnsupportedSessionProfile))
+                        if single_codec =>
+                    {
+                        continue;
+                    }
+                    profile => profile?,
+                }
             };
             payloads.push(pt);
             codecs.push(crate::CodecInfo {
@@ -1552,7 +1560,11 @@ fn parse_codecs(
         }
     }
     if codecs.is_empty() {
-        return Err(NegotiationError::conflict());
+        return Err(if single_codec {
+            NegotiationError(AcceptError::NoMatchingCodec)
+        } else {
+            NegotiationError::conflict()
+        });
     }
     // str0m rejects conflicting apt values for one RTX PT, but folds multiple
     // RTX PTs for one primary into a single resend mapping.
@@ -1656,7 +1668,8 @@ fn parse_codec_profile(
     let packetization_mode = match fmtp_parameter(raw, payload, "packetization-mode")? {
         None | Some("0") => 0,
         Some("1") => 1,
-        Some(_) => return Err(NegotiationError::unsupported()),
+        Some("2") => return Err(NegotiationError::unsupported()),
+        Some(_) => return Err(NegotiationError::invalid()),
     };
     let profile_level_id = fmtp_parameter(raw, payload, "profile-level-id")?
         .map(|value| {
@@ -2577,9 +2590,11 @@ mod tests {
             RtcConnection::accept_validated(config(), offer, at(), ConnectionEntropy::new([8; 32]))
         };
         let ordered = mixed.replace("108 109 102 121", "102 121 108 109");
+        let interleaved = mixed.replacen("packetization-mode=1", "packetization-mode=2", 1);
         let restricted = ordered.replace("a=rid:q send", "a=rid:q send pt=108,102;max-width=640");
         let feedback = mixed.replace("a=rtcp-fb:108 transport-cc\n", "");
         let m_lines = [
+            interleaved,
             ordered.clone(),
             ordered.replace("a=rid:q send", "a=rid:q send pt=108"),
             feedback,
@@ -2599,6 +2614,7 @@ mod tests {
         assert_eq!(
             m_lines,
             [
+                Ok("102 121".into()),
                 Ok("102 121".into()),
                 Ok("108 109".into()),
                 Ok("102 121".into()),
