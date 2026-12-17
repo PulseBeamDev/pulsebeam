@@ -528,13 +528,15 @@ impl From<NegotiationError> for AcceptError {
     }
 }
 
+type CodecFilter = dyn Fn(crate::CodecInfo) -> bool + Send + Sync;
+
 /// A bounded SDP parse shared by preflight, capability selection and negotiation.
 pub struct ValidatedOffer {
     offer: SdpOffer,
     parsed: Sdp,
     raw: RawSdp,
     media: Box<[OfferedMediaSection]>,
-    codec_filter: Option<fn(crate::CodecInfo) -> bool>,
+    codec_filter: Option<Box<CodecFilter>>,
 }
 
 impl ValidatedOffer {
@@ -550,9 +552,28 @@ impl ValidatedOffer {
         &self.media
     }
 
-    /// Narrow the initial answer to application-supported codecs and their RTX mappings.
-    pub fn with_codec_filter(mut self, accept: fn(crate::CodecInfo) -> bool) -> Self {
-        self.codec_filter = Some(accept);
+    /// Offered parameters for a payload, scoped to its original media section.
+    pub fn codec_fmtp(
+        &self,
+        media_index: u32,
+        payload: u8,
+    ) -> Result<BTreeMap<String, String>, AcceptError> {
+        let index = usize::try_from(media_index).map_err(|_| AcceptError::InvalidOffer)?;
+        let raw = self
+            .raw
+            .sections
+            .get(index)
+            .ok_or(AcceptError::InvalidOffer)?;
+        codec_fmtp(raw, payload).map_err(Into::into)
+    }
+
+    /// Select one primary per RTP section, in offer order, for a fixed-format
+    /// publication. Incoming RTX also requires a signaled FID pair.
+    pub fn with_single_codec(
+        mut self,
+        accept: impl Fn(crate::CodecInfo) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.codec_filter = Some(Box::new(accept));
         self
     }
 
@@ -732,7 +753,7 @@ pub(crate) fn matches_single_video_rfc8888_offer(
         offered,
         true,
         Some(capabilities),
-        offer.codec_filter,
+        offer.codec_filter.as_deref(),
     ) else {
         return false;
     };
@@ -809,7 +830,7 @@ fn negotiate_validated(
             offered,
             allow_mixed,
             config.rtp_capabilities.as_ref(),
-            offer.codec_filter,
+            offer.codec_filter.as_deref(),
         )?);
     }
     let InitialMedia {
@@ -1300,7 +1321,7 @@ fn parse_section(
     offered: &OfferedMediaSection,
     allow_mixed: bool,
     capabilities: Option<&crate::RtpCapabilities>,
-    codec_filter: Option<fn(crate::CodecInfo) -> bool>,
+    codec_filter: Option<&CodecFilter>,
 ) -> Result<SectionBuild, NegotiationError> {
     let OfferedMediaSection {
         media_index,
@@ -1324,10 +1345,10 @@ fn parse_section(
         return Err(NegotiationError::invalid());
     }
     let allow_mixed = allow_mixed || raw.iter().any(|line| line == "a=extmap-allow-mixed");
-    let (codecs, accepted_payloads) = if disabled || kind == SectionKind::Application {
+    let (mut codecs, mut accepted_payloads) = if disabled || kind == SectionKind::Application {
         (Vec::new(), Vec::new())
     } else {
-        parse_codecs(line, raw, kind, capabilities, codec_filter)?
+        parse_codecs(line, raw, kind, capabilities)?
     };
     let extensions = if disabled || kind == SectionKind::Application {
         Vec::new()
@@ -1345,6 +1366,27 @@ fn parse_section(
     let rids = parse_rids(raw, kind)?;
     validate_simulcast(raw, kind)?;
     let (ssrcs, groups) = parse_ssrcs(raw, kind)?;
+    if let Some(accept) = codec_filter
+        && !codecs.is_empty()
+    {
+        let mut selected = codecs
+            .iter()
+            .copied()
+            .find(|codec| accept(*codec))
+            .ok_or(NegotiationError(AcceptError::NoMatchingCodec))?;
+        if direction.allows_receive()
+            && !groups
+                .iter()
+                .any(|group| group.semantics.eq_ignore_ascii_case("FID"))
+        {
+            selected.retransmission_payload_type = None;
+        }
+        accepted_payloads.retain(|pt| {
+            *pt == selected.payload_type || Some(*pt) == selected.retransmission_payload_type
+        });
+        codecs.clear();
+        codecs.push(selected);
+    }
     let sctp = parse_sctp(line, raw, kind, disabled)?;
     let twcc = codecs.iter().all(|codec| codec.twcc)
         && extensions
@@ -1380,7 +1422,6 @@ fn parse_codecs(
     raw: &[String],
     kind: SectionKind,
     capabilities: Option<&crate::RtpCapabilities>,
-    codec_filter: Option<fn(crate::CodecInfo) -> bool>,
 ) -> Result<(Vec<crate::CodecInfo>, Vec<u8>), NegotiationError> {
     let params = line
         .rtp_params()
@@ -1439,7 +1480,8 @@ fn parse_codecs(
             } else {
                 parse_codec_profile(raw, pt, kind)?
             };
-            let codec = crate::CodecInfo {
+            payloads.push(pt);
+            codecs.push(crate::CodecInfo {
                 payload_type: pt,
                 profile,
                 clock_rate,
@@ -1454,11 +1496,7 @@ fn parse_codecs(
                 fir: kind == SectionKind::Video
                     && allows_feedback("ccm fir")
                     && codec_feedback(raw, pt, "ccm fir"),
-            };
-            if codec_filter.is_none_or(|accept| accept(codec)) {
-                payloads.push(pt);
-                codecs.push(codec);
-            }
+            });
         }
     }
     if codecs.is_empty() {

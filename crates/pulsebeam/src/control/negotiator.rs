@@ -55,6 +55,7 @@ impl NegotiatorError {
             AcceptError::InvalidOffer => Self::InvalidOffer(error.to_string()),
             AcceptError::UnsupportedSessionProfile
             | AcceptError::MissingPacketFeedback
+            | AcceptError::NoMatchingCodec
             | AcceptError::CapabilityConflict
             | AcceptError::SessionLimitExceeded => Self::Rtc(error),
             _ => Self::Initialization(error),
@@ -62,12 +63,13 @@ impl NegotiatorError {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NegotiatedMedia {
     pub media_index: u32,
     pub mid: Mid,
     pub kind: MediaKind,
     pub direction: Direction,
+    pub(crate) publish_audio: Option<Box<pulsebeam_proto::state::CodecFormat>>,
     pub(crate) publish_name: Option<crate::entity::TrackId>,
     pub(crate) receive_publication: Option<crate::entity::PublicationKey>,
 }
@@ -97,8 +99,8 @@ impl NegotiatedResources {
             native_handoff: None,
         }
     }
-    pub fn media(&self, mid: Mid) -> Option<NegotiatedMedia> {
-        self.media.iter().find(|media| media.mid == mid).copied()
+    pub fn media(&self, mid: Mid) -> Option<&NegotiatedMedia> {
+        self.media.iter().find(|media| media.mid == mid)
     }
     pub(crate) fn media_sections(&self) -> &[NegotiatedMedia] {
         &self.media
@@ -268,13 +270,13 @@ impl Negotiator {
         let limits = self.limits;
         #[cfg(not(test))]
         let limits = pulsebeam_rtc::ConnectionLimits::default();
-        let offer = if rtp_capabilities.is_none()
+        let publishing = rtp_capabilities.is_none()
             && offer
                 .media()
                 .iter()
-                .any(|media| Direction::from(media.direction) == Direction::RecvOnly)
-        {
-            offer.with_codec_filter(|codec| super::sdp::codec_format(codec).is_some())
+                .any(|media| Direction::from(media.direction) == Direction::RecvOnly);
+        let offer = if publishing {
+            offer.with_single_codec(|codec| super::sdp::codec_format(codec).is_some())
         } else {
             offer
         };
@@ -289,12 +291,37 @@ impl Negotiator {
                 },
                 rtp_capabilities,
             },
-            offer,
+            &offer,
             at.into(),
             ConnectionEntropy::new(seed),
         )
         .map_err(NegotiatorError::from_accept)?;
-        let resources = Self::negotiated_resources(&accepted.session)?;
+        let mut resources = Self::negotiated_resources(&accepted.session)?;
+        if publishing {
+            for media in &mut resources.media {
+                if media.kind != MediaKind::Audio || media.direction != Direction::RecvOnly {
+                    continue;
+                }
+                let inbound = accepted
+                    .session
+                    .inbound_for_sender_index(media.media_index)
+                    .ok_or(NegotiatorError::InvalidResources)?;
+                let [codec] = inbound.codecs.as_ref() else {
+                    return Err(NegotiatorError::InvalidResources);
+                };
+                let mut format =
+                    super::sdp::codec_format(*codec).ok_or(NegotiatorError::InvalidResources)?;
+                format.parameters = offer
+                    .codec_fmtp(media.media_index, codec.payload_type)
+                    .map_err(NegotiatorError::from_accept)?
+                    .into_iter()
+                    .map(|(name, value)| pulsebeam_proto::state::CodecParameter { name, value })
+                    .collect();
+                pulsebeam_proto::state::validation::validate_format(&format)
+                    .map_err(|_| NegotiatorError::InvalidResources)?;
+                media.publish_audio = Some(Box::new(format));
+            }
+        }
         let answer = accepted.answer.as_str().to_owned();
         Ok((accepted, answer, resources))
     }
@@ -462,6 +489,7 @@ impl Negotiator {
                 mid,
                 kind,
                 direction,
+                publish_audio: None,
                 publish_name: None,
                 receive_publication: None,
             });
@@ -829,7 +857,7 @@ mod tests {
             .replace("packetization-mode=1", "packetization-mode=0");
         assert!(matches!(
             negotiator().create_answer(offer, test_credentials(), Instant::now(), None),
-            Err(NegotiatorError::Rtc(AcceptError::CapabilityConflict))
+            Err(NegotiatorError::Rtc(AcceptError::NoMatchingCodec))
         ));
     }
 

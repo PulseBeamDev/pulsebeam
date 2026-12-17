@@ -1679,16 +1679,16 @@ impl RtcConnection {
 
     pub fn accept_validated(
         config: ConnectionConfig,
-        offer: crate::ValidatedOffer,
+        offer: impl std::borrow::Borrow<crate::ValidatedOffer>,
         at: Instant,
         entropy: ConnectionEntropy,
     ) -> Result<AcceptedConnection, AcceptError> {
         Self::accept_with(config, || Ok(offer), at, entropy)
     }
 
-    fn accept_with(
+    fn accept_with<O: std::borrow::Borrow<crate::ValidatedOffer>>(
         config: ConnectionConfig,
-        offer: impl FnOnce() -> Result<crate::ValidatedOffer, AcceptError>,
+        offer: impl FnOnce() -> Result<O, AcceptError>,
         at: Instant,
         entropy: ConnectionEntropy,
     ) -> Result<AcceptedConnection, AcceptError> {
@@ -1697,7 +1697,7 @@ impl RtcConnection {
             return Err(AcceptError::InvalidConfiguration);
         }
         let mut entropy = EntropyConsumer::new(entropy);
-        let negotiated = negotiation::negotiate(&config, &offer()?, at, &mut entropy)?;
+        let negotiated = negotiation::negotiate(&config, offer()?.borrow(), at, &mut entropy)?;
         let transport = crate::transport::from_session(&negotiated.facts, config.limits, at)
             .map_err(|_| AcceptError::CryptographicFailure)?;
         let connection = Self::start(

@@ -3099,11 +3099,7 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
     let publication = source.id();
     let (mut rx, mut config, _, _, _, _) =
         endpoint_pair_with_control(MediaKind::Audio, Direction::RecvOnly, true, None, true);
-    let crate::track::Track::Audio(audio) = &source else {
-        panic!("WHIP Opus source")
-    };
-    let mut capabilities = crate::control::rtp::capabilities();
-    capabilities.codecs[0].format.clone_from(&audio.format);
+    let capabilities = crate::control::rtp::capabilities();
     crate::control::rtp::initialize(&mut config.rtc.connection, &capabilities).unwrap();
     let mut control = fabric_native_control_with_capabilities(
         &mut config,
@@ -3118,7 +3114,6 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
         |(reference, mid, ssrc)| {
             let (mut rtp, settings) = audio_receiver_parameters();
             rtp.mid = mid.into();
-            rtp.codec.as_mut().unwrap().format = audio.format.clone().map(Into::into);
             rtp.encodings[0].ssrc = Some(ssrc);
             let request = rx.send_media(
                 path.receiver(),

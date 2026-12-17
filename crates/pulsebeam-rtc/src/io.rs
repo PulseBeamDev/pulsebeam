@@ -169,6 +169,8 @@ pub enum AcceptError {
     UnsupportedSessionProfile,
     #[error("session does not negotiate packet feedback")]
     MissingPacketFeedback,
+    #[error("no offered codec matches the application selection")]
+    NoMatchingCodec,
     #[error("session capabilities conflict")]
     CapabilityConflict,
     #[error("session exceeds a configured limit")]

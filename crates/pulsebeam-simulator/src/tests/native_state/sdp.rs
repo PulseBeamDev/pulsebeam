@@ -248,12 +248,12 @@ pub(in crate::tests) fn camera(
     direction: RtpTransceiverDirection,
     formats: &[(&[u8], &[u8])],
 ) -> anyhow::Result<(SessionPeerId, SessionSourceId, SessionTransceiverId)> {
+    let capabilities = session.get_rtp_sender_capabilities(MediaType::Video)?;
     let mut codecs = Vec::new();
     for &(mode, profile_level) in formats {
         codecs.push(
-            session
-                .get_rtp_sender_capabilities(MediaType::Video)?
-                .into_iter()
+            capabilities
+                .iter()
                 .find(|codec| {
                     let parameters = codec.parameters();
                     codec.name_bytes().eq_ignore_ascii_case(b"h264")
@@ -267,13 +267,19 @@ pub(in crate::tests) fn camera(
                 .context("stock H.264 packetization capability")?,
         );
     }
+    codecs.push(
+        capabilities
+            .iter()
+            .find(|codec| codec.name_bytes() == b"rtx")
+            .context("stock RTX capability")?,
+    );
     let peer = session.create_peer(PeerConfiguration {
         srtp: SrtpPreference::GcmFirst,
         ..Default::default()
     })?;
     let source = session.create_raw_video_source()?;
     let transceiver = session.publish_video(peer, source, "whip-h264", direction, &[])?;
-    session.set_rtp_codec_preferences(transceiver, &codecs)?;
+    session.set_rtp_codec_preferences(transceiver, codecs)?;
     let mut extensions = session.header_extensions_to_negotiate(transceiver)?;
     for extension in &mut extensions {
         if extension.uri() == pulsebeam_core::dd::URI {
@@ -367,7 +373,7 @@ async fn join_whip_camera(
         60,
     )
     .await?;
-    anyhow::ensure!(request.offer.contains("a=ssrc:"));
+    anyhow::ensure!(request.offer.contains("a=ssrc:") && request.offer.contains(" rtx/90000"));
     if rid {
         request.offer = request
             .offer
@@ -377,7 +383,12 @@ async fn join_whip_camera(
         request.offer.push_str("a=rid:q send\r\n");
     }
     let response = request.post().await?;
-    anyhow::ensure!(String::from_utf8_lossy(response.body()).contains("a=rid:q recv") == rid);
+    let answer = String::from_utf8_lossy(response.body());
+    anyhow::ensure!(answer.contains("a=rid:q recv") == rid);
+    anyhow::ensure!(
+        answer.contains(" rtx/90000") != rid,
+        "WHIP RTX requires FID"
+    );
     request.apply(session, peer, response).await
 }
 
@@ -385,7 +396,11 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_worker: bool) -> an
     use RtpTransceiverDirection::{ReceiveOnly, SendOnly};
 
     let (_lease, mut session) = host.media_session(None)?;
-    let (receiver, _, receive) = camera(&mut session, ReceiveOnly, &[(b"1", b"42001f")])?;
+    let (receiver, _, receive) = camera(
+        &mut session,
+        ReceiveOnly,
+        &[(b"1", b"42e01f"), (b"1", b"42001f")],
+    )?;
     let request = SdpRequest::gather(
         &mut session,
         receiver,
@@ -405,7 +420,7 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_worker: bool) -> an
     let (publisher, source, sender) = camera(
         &mut session,
         SendOnly,
-        &[(b"1", b"42001f"), (b"0", b"42001f"), (b"1", b"42e01f")],
+        &[(b"0", b"42001f"), (b"1", b"42001f"), (b"1", b"42e01f")],
     )?;
     let whip = join_whip_camera(cross_worker, &mut session, publisher, server).await?;
     require_camera_sdp(
@@ -414,7 +429,7 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_worker: bool) -> an
         sender,
         &whip,
         SendOnly,
-        &["42001f", "42e01f"],
+        &["42001f"],
     )
     .await?;
     for frame in 1..=8 {
@@ -457,6 +472,7 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_worker: bool) -> an
     )
     .await?;
 
+    anyhow::ensure!(whep.answer.contains(" rtx/90000"));
     let sink = session.receiver(receive)?;
     session.attach_raw_video(sink)?;
     let udp = host.observe_udp_rtp(server);

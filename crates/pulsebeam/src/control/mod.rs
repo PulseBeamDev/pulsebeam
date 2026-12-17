@@ -16,7 +16,7 @@ pub(crate) mod ufrag;
 
 pub(super) const MAX_NATIVE_SDP_BYTES: usize = 131_072;
 
-pub(crate) use negotiator::{NegotiatedMedia, NegotiatedResources};
+pub(crate) use negotiator::NegotiatedResources;
 #[cfg(test)]
 pub(crate) use negotiator::{
     Negotiator, application_only_test_connection, application_only_test_connection_and_binding,

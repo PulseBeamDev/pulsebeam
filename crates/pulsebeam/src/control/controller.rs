@@ -2577,37 +2577,32 @@ impl ControllerActor {
         Ok(bindings)
     }
 
-    fn validate_whep_codecs(
+    fn whep_offer(
         &self,
-        session: &pulsebeam_rtc::SessionInfo,
+        offer: pulsebeam_rtc::ValidatedOffer,
         bindings: &super::sdp::MediaTracks<super::negotiator::WhepBinding>,
-    ) -> Result<(), ControllerError> {
-        for (
-            kind,
-            &super::negotiator::WhepBinding {
-                room, publication, ..
-            },
-        ) in bindings.iter()
-        {
-            let receiver = session
-                .senders
-                .iter()
-                .find(|sender| sender.kind == kind)
-                .ok_or(NegotiatorError::InvalidResources)?;
+    ) -> Result<pulsebeam_rtc::ValidatedOffer, ControllerError> {
+        let mut formats = super::sdp::MediaTracks::default();
+        for (kind, binding) in bindings.iter() {
             let track = self
                 .lifecycle
-                .source_exact(room, publication)
+                .source_exact(binding.room, binding.publication)
                 .ok_or(ControllerError::SourceUnavailable)?;
             let format = match track {
                 crate::track::Track::Audio(audio) => audio.format.as_ref(),
                 crate::track::Track::Video(video) => video.format.as_ref(),
                 crate::track::Track::Data(_) => None,
-            };
-            if !format.is_some_and(|format| super::sdp::codec_compatible(format, receiver.codec)) {
-                return Err(ControllerError::SourceIncompatible);
             }
+            .ok_or(ControllerError::SourceIncompatible)?;
+            formats
+                .insert(kind, format.clone())
+                .map_err(|_| NegotiatorError::InvalidResources)?;
         }
-        Ok(())
+        Ok(offer.with_single_codec(move |codec| {
+            formats
+                .get(codec.profile.kind())
+                .is_some_and(|format| super::sdp::codec_compatible(format, codec))
+        }))
     }
 
     fn select_socket(&self) -> Result<SocketId, ControllerError> {
@@ -2648,8 +2643,21 @@ impl ControllerActor {
             _ => return Err(ControllerError::AuthorizationRejected),
         };
         self.stage_rtc(state, bindings, |actor, _, bindings, creds, at| {
-            let (rtc, answer, mut resources) =
-                actor.negotiator.answer_validated(offer, creds, at, None)?;
+            let whep = matches!(selection, Selection::Whep(_));
+            let offer = if whep {
+                actor.whep_offer(offer, bindings)?
+            } else {
+                offer
+            };
+            let (rtc, answer, mut resources) = match actor
+                .negotiator
+                .answer_validated(offer, creds, at, None)
+            {
+                Err(NegotiatorError::Rtc(pulsebeam_rtc::AcceptError::NoMatchingCodec)) if whep => {
+                    return Err(ControllerError::SourceIncompatible);
+                }
+                result => result?,
+            };
             let answer = match selection {
                 Selection::Whip(names) => {
                     resources.name_whip_tracks(&rtc.session, &names)?;
@@ -2657,7 +2665,6 @@ impl ControllerActor {
                 }
                 Selection::Whep(_) => {
                     resources.bind_whep(bindings)?;
-                    actor.validate_whep_codecs(&rtc.session, bindings)?;
                     if let Some(binding) = bindings.get(pulsebeam_rtc::MediaKind::Video) {
                         resources.whep_video = Some(Box::new(
                             actor

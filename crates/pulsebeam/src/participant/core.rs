@@ -50,8 +50,6 @@ pub enum DisconnectReason {
     SignalingOutput,
     #[error("Native signaling channel closed")]
     SignalingClosed,
-    #[error("Unsupported media direction (must be SendOnly or RecvOnly)")]
-    InvalidMediaDirection,
     #[error("Exceeded upstream SDP track limit ({MAX_UPSTREAM_SLOT_PER_TYPE} per media kind)")]
     TooManyUpstreamTracks,
 }
@@ -402,9 +400,7 @@ impl Connection {
         {
             participant.disconnect(DisconnectReason::SignalingOutput);
         }
-        for media in participant.negotiated.media_sections().to_vec() {
-            participant.install_sdp_media(media);
-        }
+        participant.install_sdp_media();
         (participant, ingress)
     }
 
@@ -1960,36 +1956,28 @@ impl Connection {
         }
     }
 
-    fn install_sdp_media(&mut self, media: crate::control::NegotiatedMedia) {
-        let Some(resource) = self.negotiated.media(media.mid) else {
-            self.disconnect(DisconnectReason::InvalidMediaDirection);
-            return;
-        };
-        if resource.kind != media.kind || resource.direction != media.direction {
-            self.disconnect(DisconnectReason::InvalidMediaDirection);
+    fn install_sdp_media(&mut self) {
+        if self.native_handoff.is_some() {
             return;
         }
-        match media.direction {
-            Direction::RecvOnly => {}
-            Direction::SendOnly => {
-                if self.native_handoff.is_none()
-                    && media.kind == MediaKind::Video
-                    && self.transport.stream_tx_ssrc(media.mid).is_some()
-                {
-                    self.downstream.video.add_slot(SlotConfig {
-                        media_index: resource.media_index,
-                        mid: media.mid,
-                        rid: None,
-                    });
-                    if let Some(track) = self.negotiated.whep_video.take() {
-                        let publication = track.id();
-                        self.downstream.video.add_track(*track);
-                        self.downstream.video.bind_sdp_slot(media.mid, publication);
-                    }
-                    self.downstream.dirty_allocation = true;
+        let mut video = self.negotiated.whep_video.take();
+        for media in self.negotiated.media_sections() {
+            if media.direction == Direction::SendOnly
+                && media.kind == MediaKind::Video
+                && self.transport.stream_tx_ssrc(media.mid).is_some()
+            {
+                self.downstream.video.add_slot(SlotConfig {
+                    media_index: media.media_index,
+                    mid: media.mid,
+                    rid: None,
+                });
+                if let Some(track) = video.take() {
+                    let publication = track.id();
+                    self.downstream.video.add_track(*track);
+                    self.downstream.video.bind_sdp_slot(media.mid, publication);
                 }
+                self.downstream.dirty_allocation = true;
             }
-            _ => self.disconnect(DisconnectReason::InvalidMediaDirection),
         }
     }
 
@@ -2020,7 +2008,11 @@ impl Connection {
                 connection_id: self.connection_id,
                 track_id: sender.publish_name,
             };
-            let format = crate::control::sdp::codec_format(selected.codec);
+            let format = sender
+                .publish_audio
+                .as_deref()
+                .cloned()
+                .or_else(|| crate::control::sdp::codec_format(selected.codec));
             if kind == TrackKind::Audio {
                 let mut track = track::new_audio(meta);
                 if let Track::Audio(audio) = &mut track.1 {
