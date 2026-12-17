@@ -380,11 +380,30 @@ async fn join_whip_camera(
             .split_inclusive('\n')
             .filter(|line| !line.starts_with("a=ssrc:") && !line.starts_with("a=ssrc-group:"))
             .collect();
-        request.offer.push_str("a=rid:q send\r\n");
+        let payload = client::inspect(&request.offer)?
+            .into_iter()
+            .flat_map(|section| section.codecs)
+            .find(|codec| {
+                codec
+                    .parameters
+                    .fmtp
+                    .get("profile-level-id")
+                    .is_some_and(|v| v == "42001f")
+                    && codec
+                        .parameters
+                        .fmtp
+                        .get("packetization-mode")
+                        .is_some_and(|v| v == "1")
+            })
+            .context("RID primary")?
+            .payload_type;
+        request
+            .offer
+            .push_str(&format!("a=rid:q send pt={payload}\r\n"));
     }
     let response = request.post().await?;
     let answer = String::from_utf8_lossy(response.body());
-    anyhow::ensure!(answer.contains("a=rid:q recv") == rid);
+    anyhow::ensure!(answer.contains("a=rid:q recv pt=") == rid);
     anyhow::ensure!(
         answer.contains(" rtx/90000") != rid,
         "WHIP RTX requires FID"
@@ -420,7 +439,11 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_worker: bool) -> an
     let (publisher, source, sender) = camera(
         &mut session,
         SendOnly,
-        &[(b"0", b"42001f"), (b"1", b"42001f"), (b"1", b"42e01f")],
+        if cross_worker {
+            &[(b"1", b"42e01f"), (b"1", b"42001f")]
+        } else {
+            &[(b"0", b"42001f"), (b"1", b"42001f"), (b"1", b"42e01f")]
+        },
     )?;
     let whip = join_whip_camera(cross_worker, &mut session, publisher, server).await?;
     require_camera_sdp(

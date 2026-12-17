@@ -172,11 +172,9 @@ impl NegotiatedSessionFacts {
                             }
                             Some(crate::RtpReceiveCodec {
                                 feedback: crate::RtpReceiveFeedback {
-                                    congestion: match self.inbound_feedback {
-                                        Some(PacketFeedbackKind::TransportWide) => codec.twcc,
-                                        Some(PacketFeedbackKind::Rfc8888) => codec.rfc8888,
-                                        None => false,
-                                    },
+                                    congestion: self
+                                        .inbound_feedback
+                                        .is_some_and(|mode| codec.supports_feedback(mode)),
                                     nack: codec.nack,
                                     pli: codec.pli,
                                 },
@@ -390,11 +388,52 @@ struct SectionBuild {
     facts: NegotiatedMediaSection,
     accepted_payloads: Vec<u8>,
     explicit_capabilities: bool,
-    twcc: bool,
-    rfc8888: bool,
+    single_codec: bool,
+}
+
+impl crate::CodecInfo {
+    fn supports_feedback(&self, mode: PacketFeedbackKind) -> bool {
+        match mode {
+            PacketFeedbackKind::TransportWide => self.twcc,
+            PacketFeedbackKind::Rfc8888 => self.rfc8888,
+        }
+    }
 }
 
 impl SectionBuild {
+    fn supports_feedback(&self, mode: PacketFeedbackKind, outbound: bool) -> bool {
+        let supports = |codec: &crate::CodecInfo| codec.supports_feedback(mode);
+        if self.single_codec && outbound {
+            self.facts.codecs.iter().any(supports)
+        } else {
+            self.facts.codecs.iter().all(supports)
+        }
+    }
+
+    fn commit_codec(
+        &mut self,
+        outbound: Option<PacketFeedbackKind>,
+    ) -> Result<(), NegotiationError> {
+        if !self.single_codec || self.facts.codecs.is_empty() {
+            return Ok(());
+        }
+        let selected = self
+            .facts
+            .codecs
+            .iter()
+            .copied()
+            .find(|codec| {
+                !self.facts.direction.allows_send()
+                    || outbound.is_none_or(|mode| codec.supports_feedback(mode))
+            })
+            .ok_or(NegotiationError(AcceptError::MissingPacketFeedback))?;
+        self.accepted_payloads.retain(|pt| {
+            *pt == selected.payload_type || Some(*pt) == selected.retransmission_payload_type
+        });
+        self.facts.codecs = Box::new([selected]);
+        Ok(())
+    }
+
     fn uses_feedback(
         &self,
         feedback: [Option<PacketFeedbackKind>; 2],
@@ -406,7 +445,7 @@ impl SectionBuild {
     }
 
     fn answer_ccfb(&self, feedback: [Option<PacketFeedbackKind>; 2]) -> bool {
-        self.rfc8888 && self.uses_feedback(feedback, PacketFeedbackKind::Rfc8888)
+        self.uses_feedback(feedback, PacketFeedbackKind::Rfc8888)
     }
 
     fn answer_payload_feedback(
@@ -942,7 +981,7 @@ fn inactive_audio_template(section: &SectionBuild, config: &ConnectionConfig) ->
     section.facts.kind == SectionKind::Audio
         && section.facts.direction == Direction::Inactive
         && !section.facts.disabled
-        && section.twcc
+        && section.supports_feedback(PacketFeedbackKind::TransportWide, false)
         && section
             .facts
             .extensions
@@ -1037,6 +1076,7 @@ fn lower_initial_media(
         return Err(NegotiationError(AcceptError::MissingPacketFeedback));
     }
     for section in &mut builds {
+        section.commit_codec(feedback)?;
         // An inactive template has no feedback runtime; keep its negotiated
         // mapping so libwebrtc can offer it again on a fresh audio MID.
         let template = inactive_audio_template(section, config);
@@ -1345,7 +1385,7 @@ fn parse_section(
         return Err(NegotiationError::invalid());
     }
     let allow_mixed = allow_mixed || raw.iter().any(|line| line == "a=extmap-allow-mixed");
-    let (mut codecs, mut accepted_payloads) = if disabled || kind == SectionKind::Application {
+    let (mut codecs, accepted_payloads) = if disabled || kind == SectionKind::Application {
         (Vec::new(), Vec::new())
     } else {
         parse_codecs(line, raw, kind, capabilities)?
@@ -1369,30 +1409,40 @@ fn parse_section(
     if let Some(accept) = codec_filter
         && !codecs.is_empty()
     {
-        let mut selected = codecs
-            .iter()
-            .copied()
-            .find(|codec| accept(*codec))
-            .ok_or(NegotiationError(AcceptError::NoMatchingCodec))?;
+        codecs.retain(|codec| accept(*codec));
+        for rid in raw.iter().filter_map(|line| line.strip_prefix("a=rid:")) {
+            for list in rid
+                .split_whitespace()
+                .skip(2)
+                .flat_map(|field| field.split(';'))
+                .filter_map(|param| param.strip_prefix("pt="))
+            {
+                let pts = list
+                    .split(',')
+                    .map(str::parse::<u8>)
+                    .collect::<Result<BTreeSet<_>, _>>()
+                    .map_err(|_| NegotiationError::invalid())?;
+                codecs.retain(|codec| pts.contains(&codec.payload_type));
+            }
+        }
+        if codecs.is_empty() {
+            return Err(NegotiationError(AcceptError::NoMatchingCodec));
+        }
+        codecs.sort_by_key(|codec| line.pts.iter().position(|pt| **pt == codec.payload_type));
+        if !direction.allows_send() {
+            codecs.truncate(1);
+        }
         if direction.allows_receive()
             && !groups
                 .iter()
                 .any(|group| group.semantics.eq_ignore_ascii_case("FID"))
         {
-            selected.retransmission_payload_type = None;
+            for codec in &mut codecs {
+                codec.retransmission_payload_type = None;
+            }
         }
-        accepted_payloads.retain(|pt| {
-            *pt == selected.payload_type || Some(*pt) == selected.retransmission_payload_type
-        });
-        codecs.clear();
-        codecs.push(selected);
     }
     let sctp = parse_sctp(line, raw, kind, disabled)?;
-    let twcc = codecs.iter().all(|codec| codec.twcc)
-        && extensions
-            .iter()
-            .any(|extension| TWCC_URIS.contains(&extension.uri.as_str()));
-    let rfc8888 = codecs.iter().all(|codec| codec.rfc8888);
     Ok(SectionBuild {
         facts: NegotiatedMediaSection {
             media_index,
@@ -1412,8 +1462,7 @@ fn parse_section(
         },
         accepted_payloads,
         explicit_capabilities: capabilities.is_some(),
-        twcc,
-        rfc8888,
+        single_codec: codec_filter.is_some(),
     })
 }
 
@@ -1572,7 +1621,7 @@ fn select_feedback(sections: &[&SectionBuild], outbound: bool) -> Option<PacketF
         return None;
     }
     if sections.iter().all(|section| {
-        section.twcc
+        section.supports_feedback(PacketFeedbackKind::TransportWide, outbound)
             && section.facts.extensions.iter().any(|extension| {
                 TWCC_URIS.contains(&extension.uri.as_str())
                     && if outbound {
@@ -1583,7 +1632,10 @@ fn select_feedback(sections: &[&SectionBuild], outbound: bool) -> Option<PacketF
             })
     }) {
         Some(PacketFeedbackKind::TransportWide)
-    } else if sections.iter().all(|section| section.rfc8888) {
+    } else if sections
+        .iter()
+        .all(|section| section.supports_feedback(PacketFeedbackKind::Rfc8888, outbound))
+    {
         Some(PacketFeedbackKind::Rfc8888)
     } else {
         None
@@ -2272,7 +2324,7 @@ fn format_answer_section(
                     .map(|extension| format_extension(extension, section.facts.direction))
                     .unwrap_or_else(|| line.clone())
             } else if line.starts_with("a=rid:") || line.starts_with("a=simulcast:") {
-                invert_direction(line)
+                invert_direction(line, section)
             } else {
                 line.clone()
             };
@@ -2331,12 +2383,28 @@ fn format_answer_section(
     output
 }
 
-fn invert_direction(line: &str) -> String {
+fn invert_direction(line: &str, section: &SectionBuild) -> String {
     if let Some(value) = line.strip_prefix("a=rid:") {
         let mut fields = value.split_whitespace();
         let id = fields.next().unwrap_or_default();
         let direction = invert_direction_token(fields.next().unwrap_or_default());
-        let restrictions = fields.collect::<Vec<_>>().join(" ");
+        let mut restrictions = fields.collect::<Vec<_>>().join(" ");
+        if section.single_codec
+            && let [codec] = section.facts.codecs.as_ref()
+        {
+            let selected = format!("pt={}", codec.payload_type);
+            restrictions = restrictions
+                .split(';')
+                .map(|param| {
+                    if param.trim_start().starts_with("pt=") {
+                        selected.as_str()
+                    } else {
+                        param
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(";");
+        }
         return if restrictions.is_empty() {
             format!("a=rid:{id} {direction}")
         } else {
@@ -2502,6 +2570,47 @@ mod tests {
                 "a=rtcp-fb:108 transport-cc\n",
                 "a=rtpmap:102 H264/90000",
             ));
+        let select = |sdp: &str| {
+            let offer =
+                ValidatedOffer::parse(SdpOffer::new(sdp.to_owned()))?.with_single_codec(|_| true);
+            RtcConnection::accept_validated(config(), offer, at(), ConnectionEntropy::new([8; 32]))
+        };
+        let ordered = mixed.replace("108 109 102 121", "102 121 108 109");
+        let restricted = ordered.replace("a=rid:q send", "a=rid:q send pt=108,102;max-width=640");
+        let feedback = mixed.replace("a=rtcp-fb:108 transport-cc\n", "");
+        let m_lines = [
+            ordered.clone(),
+            ordered.replace("a=rid:q send", "a=rid:q send pt=108"),
+            feedback,
+            ordered.replace("a=rid:q send", "a=rid:q send pt=120"),
+        ]
+        .map(|sdp| {
+            select(&sdp).map(|selected| {
+                selected
+                    .answer
+                    .as_str()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("m=video 9 UDP/TLS/RTP/SAVPF "))
+                    .unwrap()
+                    .to_owned()
+            })
+        });
+        assert_eq!(
+            m_lines,
+            [
+                Ok("102 121".into()),
+                Ok("108 109".into()),
+                Ok("102 121".into()),
+                Err(AcceptError::NoMatchingCodec),
+            ]
+        );
+        assert!(
+            select(&restricted)
+                .unwrap()
+                .answer
+                .as_str()
+                .contains("a=rid:q recv pt=102;max-width=640")
+        );
         let capabilities = crate::RtpCapabilities {
             codecs: vec![
                 crate::RtpCodecCapability {

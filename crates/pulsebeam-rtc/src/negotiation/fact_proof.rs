@@ -175,8 +175,7 @@ impl Section {
             forward: false,
         };
         let mut extensions = Vec::new();
-        let mut twcc_capable = false;
-        if let Shape::Rtp { twcc, modes, .. } = self.shape {
+        if let Shape::Rtp { twcc, .. } = self.shape {
             let inherited = if self.rtp_mask() == 0 {
                 Direction::Bidirectional
             } else {
@@ -184,7 +183,6 @@ impl Section {
             };
             extensions.push(extension(Self::mid_id(slot, layout), MID_URI, inherited));
             if let Some(mask) = twcc {
-                twcc_capable = modes & TWCC != 0;
                 extensions.push(extension(3, TWCC_URIS[0], direction_for_mask(mask)));
             }
             if self.kind == MediaKind::Video {
@@ -220,8 +218,7 @@ impl Section {
                 })
                 .collect(),
             explicit_capabilities: false,
-            twcc: twcc_capable,
-            rfc8888: codec.is_none_or(|codec| codec.rfc8888),
+            single_codec: false,
         }
     }
 }
