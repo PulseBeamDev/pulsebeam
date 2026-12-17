@@ -102,12 +102,26 @@ pub(crate) fn codec_format(
     Some(CodecFormat::from(codec))
 }
 
+pub(super) fn offered_format(
+    codec: pulsebeam_rtc::CodecInfo,
+    fmtp: std::collections::BTreeMap<String, String>,
+) -> Option<pulsebeam_proto::state::CodecFormat> {
+    let mut format = codec_format(codec)?;
+    format.parameters = fmtp
+        .into_iter()
+        .map(|(name, value)| pulsebeam_proto::state::CodecParameter { name, value })
+        .collect();
+    pulsebeam_proto::state::validation::validate_format(&format).ok()?;
+    format.known_codec()?;
+    Some(format)
+}
+
 pub(super) fn codec_compatible(
     source: &pulsebeam_proto::state::CodecFormat,
-    receiving: pulsebeam_rtc::CodecInfo,
+    receiving: &pulsebeam_proto::state::CodecFormat,
 ) -> bool {
     use pulsebeam_proto::state::codec_format::Codec;
-    let Some(receiving) = codec_format(receiving).and_then(|format| format.known_codec()) else {
+    let Some(receiving) = receiving.known_codec() else {
         return false;
     };
     match (source.known_codec(), receiving) {

@@ -276,7 +276,7 @@ impl Negotiator {
                 .iter()
                 .any(|media| Direction::from(media.direction) == Direction::RecvOnly);
         let offer = if publishing {
-            offer.with_single_codec(|codec| super::sdp::codec_format(codec).is_some())
+            offer.with_single_codec(|codec, fmtp| super::sdp::offered_format(codec, fmtp).is_some())
         } else {
             offer
         };
@@ -309,16 +309,11 @@ impl Negotiator {
                 let [codec] = inbound.codecs.as_ref() else {
                     return Err(NegotiatorError::InvalidResources);
                 };
-                let mut format =
-                    super::sdp::codec_format(*codec).ok_or(NegotiatorError::InvalidResources)?;
-                format.parameters = offer
+                let fmtp = offer
                     .codec_fmtp(media.media_index, codec.payload_type)
-                    .map_err(NegotiatorError::from_accept)?
-                    .into_iter()
-                    .map(|(name, value)| pulsebeam_proto::state::CodecParameter { name, value })
-                    .collect();
-                pulsebeam_proto::state::validation::validate_format(&format)
-                    .map_err(|_| NegotiatorError::InvalidResources)?;
+                    .map_err(NegotiatorError::from_accept)?;
+                let format = super::sdp::offered_format(*codec, fmtp)
+                    .ok_or(NegotiatorError::InvalidResources)?;
                 media.publish_audio = Some(Box::new(format));
             }
         }
@@ -853,12 +848,25 @@ mod tests {
 
     #[test]
     fn whip_requires_a_forwardable_codec_before_publication() {
-        let offer = chrome_like_offer(Direction::SendOnly)
-            .replace("packetization-mode=1", "packetization-mode=0");
-        assert!(matches!(
-            negotiator().create_answer(offer, test_credentials(), Instant::now(), None),
-            Err(NegotiatorError::Rtc(AcceptError::NoMatchingCodec))
-        ));
+        let offer = chrome_like_offer(Direction::SendOnly);
+        for parameters in [
+            "packetization-mode=0",
+            "packetization-mode=1;sprop-parameter-sets=Z0IAHw==,aM4G4g==",
+        ] {
+            let incompatible = offer.replace("packetization-mode=1", parameters);
+            assert!(
+                matches!(
+                    negotiator().create_answer(
+                        incompatible,
+                        test_credentials(),
+                        Instant::now(),
+                        None
+                    ),
+                    Err(NegotiatorError::Rtc(AcceptError::NoMatchingCodec))
+                ),
+                "{parameters}"
+            );
+        }
     }
 
     #[test]

@@ -566,7 +566,7 @@ impl From<NegotiationError> for AcceptError {
     }
 }
 
-type CodecFilter = dyn Fn(crate::CodecInfo) -> bool + Send + Sync;
+type CodecFilter = dyn Fn(crate::CodecInfo, BTreeMap<String, String>) -> bool + Send + Sync;
 
 /// A bounded SDP parse shared by preflight, capability selection and negotiation.
 pub struct ValidatedOffer {
@@ -609,7 +609,7 @@ impl ValidatedOffer {
     /// publication. Incoming RTX also requires a signaled FID pair.
     pub fn with_single_codec(
         mut self,
-        accept: impl Fn(crate::CodecInfo) -> bool + Send + Sync + 'static,
+        accept: impl Fn(crate::CodecInfo, BTreeMap<String, String>) -> bool + Send + Sync + 'static,
     ) -> Self {
         self.codec_filter = Some(Box::new(accept));
         self
@@ -1407,8 +1407,14 @@ fn parse_section(
     if let Some(accept) = codec_filter
         && !codecs.is_empty()
     {
-        codecs.retain(|codec| accept(*codec));
-        for rid in raw.iter().filter_map(|line| line.strip_prefix("a=rid:")) {
+        codecs.retain(|codec| {
+            codec_fmtp(raw, codec.payload_type).is_ok_and(|fmtp| accept(*codec, fmtp))
+        });
+        for rid in raw
+            .iter()
+            .filter(|_| direction.allows_receive())
+            .filter_map(|line| line.strip_prefix("a=rid:"))
+        {
             for list in rid
                 .split_whitespace()
                 .skip(2)
@@ -2301,8 +2307,8 @@ fn format_answer_section(
             || line == "a=rtcp-mux-only"
             || line == "a=extmap-allow-mixed"
             || line == "a=rtcp-rsize"
-            || line.starts_with("a=rid:")
-            || line.starts_with("a=simulcast:")
+            || ((!section.single_codec || section.facts.direction.allows_receive())
+                && (line.starts_with("a=rid:") || line.starts_with("a=simulcast:")))
             || line.starts_with("a=sctp-port:")
             || keep_payload
             || keep_extension;
@@ -2566,8 +2572,8 @@ mod tests {
                 "a=rtpmap:102 H264/90000",
             ));
         let select = |sdp: &str| {
-            let offer =
-                ValidatedOffer::parse(SdpOffer::new(sdp.to_owned()))?.with_single_codec(|_| true);
+            let offer = ValidatedOffer::parse(SdpOffer::new(sdp.to_owned()))?
+                .with_single_codec(|_, _| true);
             RtcConnection::accept_validated(config(), offer, at(), ConnectionEntropy::new([8; 32]))
         };
         let ordered = mixed.replace("108 109 102 121", "102 121 108 109");

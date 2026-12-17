@@ -374,7 +374,12 @@ async fn join_whip_camera(
     )
     .await?;
     anyhow::ensure!(request.offer.contains("a=ssrc:") && request.offer.contains(" rtx/90000"));
-    if rid {
+    if !rid {
+        request.offer = request.offer.replace(
+            "profile-level-id=42e01f",
+            "profile-level-id=42e01f;sprop-parameter-sets=Z0IAHw==,aM4G4g==",
+        );
+    } else {
         request.offer = request
             .offer
             .split_inclusive('\n')
@@ -420,7 +425,7 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_worker: bool) -> an
         ReceiveOnly,
         &[(b"1", b"42e01f"), (b"1", b"42001f")],
     )?;
-    let request = SdpRequest::gather(
+    let mut request = SdpRequest::gather(
         &mut session,
         receiver,
         server,
@@ -442,7 +447,7 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_worker: bool) -> an
         if cross_worker {
             &[(b"1", b"42e01f"), (b"1", b"42001f")]
         } else {
-            &[(b"0", b"42001f"), (b"1", b"42001f"), (b"1", b"42e01f")]
+            &[(b"0", b"42001f"), (b"1", b"42e01f"), (b"1", b"42001f")]
         },
     )?;
     let whip = join_whip_camera(cross_worker, &mut session, publisher, server).await?;
@@ -481,6 +486,11 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_worker: bool) -> an
         session.close_peer(incompatible)?;
     }
 
+    if cross_worker {
+        request
+            .offer
+            .push_str("a=rid:low recv\r\na=rid:high recv\r\na=simulcast:recv low;high\r\n");
+    }
     let before = media_claims::direct_matches(cross_worker);
     let whep = request
         .apply(&mut session, receiver, request.post().await?)
@@ -496,6 +506,7 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_worker: bool) -> an
     .await?;
 
     anyhow::ensure!(whep.answer.contains(" rtx/90000"));
+    anyhow::ensure!(!whep.answer.contains("a=rid:") && !whep.answer.contains("a=simulcast:"));
     let sink = session.receiver(receive)?;
     session.attach_raw_video(sink)?;
     let udp = host.observe_udp_rtp(server);

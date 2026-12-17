@@ -2598,10 +2598,13 @@ impl ControllerActor {
                 .insert(kind, format.clone())
                 .map_err(|_| NegotiatorError::InvalidResources)?;
         }
-        Ok(offer.with_single_codec(move |codec| {
+        Ok(offer.with_single_codec(move |codec, fmtp| {
+            let Some(receiving) = super::sdp::offered_format(codec, fmtp) else {
+                return false;
+            };
             formats
                 .get(codec.profile.kind())
-                .is_some_and(|format| super::sdp::codec_compatible(format, codec))
+                .is_some_and(|format| super::sdp::codec_compatible(format, &receiving))
         }))
     }
 
