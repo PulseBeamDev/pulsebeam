@@ -237,9 +237,9 @@ impl Bindings {
                 connection,
                 address,
             } => {
-                if address.socket == self.socket_id
-                    && let Some(removed) = self.registry.remove(connection, address)
-                {
+                if address.socket != self.socket_id {
+                    self.socket.retire_transport(address);
+                } else if let Some(removed) = self.registry.remove(connection, address) {
                     self.socket.retire_transport(address);
                     self.retiring.insert(connection, Vec::new());
                     self.drains.push(removed);
@@ -433,6 +433,19 @@ mod wrong_owner_tests {
                 }) if actual_flow == flow && source_socket == ingress
             ));
             assert!(core.events().is_empty());
+
+            sibling.on_command(SocketCommand::AuthenticateTransport { flow, address });
+            assert_eq!(sibling.socket.cached(flow), Some(address));
+            let retire = || SocketCommand::Retire {
+                connection: connection_id,
+                address,
+            };
+            sibling.on_command(retire());
+            assert_eq!(sibling.socket.cached(flow), None);
+            let replacement = SocketBinding::new(owner, 52);
+            sibling.socket.learn(flow, replacement);
+            sibling.on_command(retire());
+            assert_eq!(sibling.socket.cached(flow), Some(replacement));
         });
     }
 

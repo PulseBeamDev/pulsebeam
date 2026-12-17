@@ -1773,13 +1773,20 @@ impl ControllerActor {
             ..
         } = incarnation;
         let socket = transport.socket;
-        self.command_backlog.push_back((
-            socket,
-            SocketCommand::Retire {
-                connection,
-                address: transport,
-            },
-        ));
+        // Any ingress socket can learn a provisional alias before authentication.
+        // Only the registered owner has an endpoint to drain and fence.
+        for index in 0..self.command_backlog.socket_count() {
+            let Ok(ingress) = SocketId::try_from(index) else {
+                pulsebeam_runtime::fatal!("configured socket index exceeds SocketId");
+            };
+            self.command_backlog.push_back((
+                ingress,
+                SocketCommand::Retire {
+                    connection,
+                    address: transport,
+                },
+            ));
+        }
         for ack in cutoffs {
             self.command_backlog
                 .push_back((socket, SocketCommand::FenceEndpoint { connection, ack }));
@@ -4840,6 +4847,10 @@ mod replacement_tests {
         assert!(
             matches!(former_rx.try_recv().unwrap(),SocketCommand::Retire{connection,address} if address==old_address && connection==connection_id(1))
         );
+        assert!(
+            matches!(current_rx.try_recv(), Ok(SocketCommand::Retire { connection, address })
+            if connection == connection_id(1) && address == old_address)
+        );
         let SocketCommand::FenceEndpoint { connection, ack } = former_rx.try_recv().unwrap() else {
             panic!("missing endpoint cutoff")
         };
@@ -4898,7 +4909,12 @@ mod replacement_tests {
         );
         assert_eq!(acks.len(), 1);
         assert!(actor.flush_command_backlog());
-        assert!(current_rx.try_recv().is_ok());
+        for rx in [&mut current_rx, &mut former_rx] {
+            assert!(
+                matches!(rx.try_recv(), Ok(SocketCommand::Retire { connection, address })
+                if connection == connection_id(2) && address == transport)
+            );
+        }
         assert!(former_rx.try_recv().is_err());
     }
 
@@ -5283,7 +5299,8 @@ mod replacement_tests {
         ));
         assert!(actor.flush_command_backlog());
         assert!(actor.command_backlog.is_empty());
-        assert_eq!(apply(&mut bindings[1], &mut sockets[1]), 0);
+        assert_eq!(apply(&mut bindings[1], &mut sockets[1]), 1);
+        assert_eq!(bindings[1].participant_count(), 1);
         pulsebeam_runtime::task::yield_now().await;
         assert!(
             matches!(
@@ -5860,7 +5877,7 @@ mod replacement_tests {
                     .is_none()
             );
             assert!(actor.flush_command_backlog());
-            assert_eq!(apply(&mut bindings[1 - owner], &mut sockets[1 - owner]), 0);
+            assert_eq!(apply(&mut bindings[1 - owner], &mut sockets[1 - owner]), 1);
             pulsebeam_runtime::task::yield_now().await;
             assert!(
                 futures_lite::future::poll_once(&mut deleting)
@@ -6933,6 +6950,13 @@ mod replacement_tests {
         let link = pulsebeam_link::LinkControl::new().unwrap();
         left.links = Some(crate::control::link::Links::new(link, now));
         admit(&mut left, connection_id(1));
+        let losing_address = left
+            .core
+            .registry
+            .get_connection(connection_id(1))
+            .unwrap()
+            .1
+            .transport;
         admit(&mut right, connection_id(2));
         let subscriber = ParticipantId::new("receiver").unwrap();
         let subscriber_connection = connection_id(3);
@@ -7101,6 +7125,10 @@ mod replacement_tests {
                 _ => {}
             }
         }
+        assert!(
+            matches!(subscriber_commands.try_recv(), Ok(SocketCommand::Retire { connection, address })
+            if connection == connection_id(1) && address == losing_address)
+        );
         assert!(subscriber_commands.try_recv().is_err());
         assert!(withdrawn, "local binding survived defeat");
         let removed_track=left_effects.effects().any(|(effect,_)|matches!(effect,ParticipantEffect::TrackUnpublished{publication_id} if publication_id==low_publication));
