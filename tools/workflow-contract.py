@@ -162,6 +162,11 @@ def main():
         for match in COMMANDS.finditer(text):
             line = text.count("\n", 0, match.start()) + 1
             failures.append(f"{path}:{line}: retired build/setup command: {match.group().strip()}")
+        if ".github" in path.parts and path.suffix in {".yml", ".yaml"}:
+            for line, content in enumerate(text.splitlines(), 1):
+                step = re.match(r"""\s*(?:-\s*)?uses:\s*["']?([^\s"'#]+)""", content)
+                if step and not step[1].startswith("./") and not re.fullmatch(r"[^@]+@[0-9a-f]{40}", step[1]):
+                    failures.append(f"{path}:{line}: pin external action to a commit: {step[1]}")
         if "tool: just" in text:
             failures.append(f"{path}: retired CI tool setup")
     if failures:

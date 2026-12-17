@@ -29,7 +29,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-ci
       - name: Qualify the OCI content used for tag publication
         if: ${{ inputs.validate_only }}
@@ -42,7 +42,7 @@ jobs:
         run: ./bazel run --config=local --config=release //release:load
       - name: Restore validated release image
         if: ${{ inputs.reuse_image }}
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pulsebeam-amd64-image
           path: ${{ runner.temp }}/pulsebeam-image
@@ -64,21 +64,21 @@ jobs:
         run: docker save pulsebeam:local -o "$RUNNER_TEMP/pulsebeam-image/pulsebeam-amd64-image.tar"
       - name: Retain validated release image
         if: ${{ inputs.validate_only }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pulsebeam-amd64-image
           path: ${{ runner.temp }}/pulsebeam-image/
           if-no-files-found: error
       - name: Retain OCI qualification event stream
         if: ${{ always() && inputs.validate_only }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qa-release-oci-events
           path: ${{ runner.temp }}/release-oci.bep.jsonl
           if-no-files-found: warn
       - name: Image tags
         id: meta
-        uses: docker/metadata-action@c1e51972afc2121e065aed6d45c65596fe445f3f
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.GHCR_IMAGE }}
           tags: |
@@ -89,7 +89,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
       - name: Registry login
         if: ${{ !inputs.validate_only && github.event_name != 'pull_request' }}
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}

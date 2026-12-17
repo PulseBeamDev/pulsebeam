@@ -13,7 +13,7 @@ jobs:
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-ci
       - id: plan
         name: Validate version tag against package authority
@@ -31,7 +31,7 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.plan).targets }}
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-ci
       - name: Qualify native release assets
         env:
@@ -41,7 +41,7 @@ jobs:
             --architecture="${TARGET%%-*}" --artifacts="$RUNNER_TEMP/release-proof"
       - name: Retain release proof
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qa-release-proof-${{ matrix.target }}
           path: ${{ runner.temp }}/release-proof
@@ -51,7 +51,7 @@ jobs:
         run: ./bazel test --config=local --config=profile //release:elf_contract --test_output=errors
       - name: Materialize the distribution bundle
         run: ./bazel build --config=local --config=release //release:local
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
           path: bazel-bin/release/artifacts/*
@@ -60,10 +60,10 @@ jobs:
     needs: [plan, checks]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-ci
       - run: ./bazel build --config=local --config=release //release:global
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-global
           path: bazel-bin/release/global-artifacts/*
@@ -83,18 +83,18 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: qa-release-proof-*
           path: ${{ runner.temp }}/native-proof
       - name: Check both native qualification jobs against this checkout
         run: python3 -B tools/qa_evidence.py --stage=native-release --artifacts="$RUNNER_TEMP/native-proof"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*-unknown-linux-gnu
           path: inputs
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-global
           path: inputs/global
