@@ -16,14 +16,16 @@ CASES = (
 )
 
 
-def check_case(runner, binary, output, name, predicate, grade, fault, sample_min_frames):
+def check_case(runner, runtime, output, name, predicate, grade, fault, sample_min_frames):
     output.mkdir()
     case = f"tests::video::{name}"
-    subprocess.run([sys.executable, runner, binary, "--exact", "--filter", case, "--jobs", "1"],
+    subprocess.run([sys.executable, runner, *runtime, "--exact", "--filter", case, "--jobs", "1"],
                    env=os.environ | {"TEST_UNDECLARED_OUTPUTS_DIR": str(output)}, check=True)
     manifest_path, = output.glob("simulations/run-*/manifest.json")
     manifest = json.loads(manifest_path.read_text())
     assert manifest["status"] == "passed"
+    assert manifest["replay_target"] == "//:replay"
+    assert set(manifest["proof"]["inputs"]) == {"runner", "python", "simulator", "incident_cli"}, manifest["proof"]
     result, = manifest["cases"]
     assert result["case"] == case and result["status"] == "passed"
     receipt = result["media_receipt"]
@@ -46,10 +48,10 @@ def check_case(runner, binary, output, name, predicate, grade, fault, sample_min
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runner", type=Path)
-    parser.add_argument("binary", type=Path)
+    parser.add_argument("runtime", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     output = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
-    proofs = {check_case(args.runner, args.binary, output / case[2], *case) for case in CASES}
+    proofs = {check_case(args.runner, args.runtime, output / case[2], *case) for case in CASES}
     assert len(proofs) == 1, "the two grades did not come from the same tested runtime"
 
 

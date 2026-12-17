@@ -326,8 +326,8 @@ py_test(
     name = "media_receipt_contract",
     srcs = ["scripts/media_receipt_contract.py"],
     main = "scripts/media_receipt_contract.py",
-    args = ["$(rootpath //tools:run-simulations.py)", "$(rootpath :sim_binary)"],
-    data = ["//tools:run-simulations.py", ":sim_binary"],
+    args = ["$(rootpath //tools:run-simulations.py)"] + REPLAY_ARGS,
+    data = ["//tools:run-simulations.py"] + REPLAY_DATA,
     size = "small",
     tags = ["manual"],
 )
@@ -616,7 +616,7 @@ test_suite(
     name = "fast",
     tests = [
         ":admission_refinement", ":endpoint_media_contract", ":media_fast", ":tcp_transport", ":media_qualification", ":membership_fast", ":provenance_contract",
-        ":mixed_topics", ":public_rtc_contract", ":regional_discovery_reconnect", ":regional_path_histories", ":regional_receipt_history", ":regional_room_scale",
+        ":mixed_topics", ":public_rtc_contract", ":regional_contract_histories", ":regional_room_scale",
     ],
 )
 rustfmt_test(name = "format", targets = [":test_binary", ":membership_binary"])

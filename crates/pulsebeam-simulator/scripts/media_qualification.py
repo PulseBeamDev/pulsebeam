@@ -25,7 +25,11 @@ CROSS_WORKER_TEMPORAL = "lite_temporal_targets_change_native_decode_cadence_acro
 PROOFS = {
     "local-h264": f"{SIM} filter=whole_source_fabric_h264_reaches_",
     "native-h264-temporal": f"{SIM} filters=dependency_descriptor_stream_is_forwarded_decodably_test,dependency_descriptor_stream_is_forwarded_decodably_across_workers_test",
-    "native-h264-selectable": f"{SIM} filter=selected_fabric_temporal_dd_reaches (15 to 30 fps on the same receiver after settling)",
+    "native-h264-selectable": (
+        "//crates/pulsebeam-simulator:endpoint_media_temporal_switch and "
+        f"{SIM} filter=selected_fabric_temporal_dd_reaches_cross_worker_native_decoder "
+        "(15 to 30 fps on the same receiver after settling)"
+    ),
     "lite-vp8-temporal": f"{SIM} filters=lite_temporal_vp8_targets_change_native_decode_cadence,{CROSS_WORKER_TEMPORAL} (bounded reacquisition, not gapless)",
     "lite-h264-temporal": f"{SIM} filters=lite_temporal_h264_targets_change_native_decode_cadence,provisioned_wan_h264_temporal_targets_change_native_decode_cadence,{CROSS_WORKER_TEMPORAL} (bounded reacquisition, not gapless)",
     "native-av1": f"{SIM} filter=native_claims_h264_and_av1_senders_after_join",
