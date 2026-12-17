@@ -3023,7 +3023,6 @@ impl ControllerActor {
             self.record_admitted_authorization(installed.connection);
         }
         if let Some(mut native) = pending.native {
-            self.core.registry.mark_native_rtc(installed.connection);
             native
                 .model
                 .identify(pending.scope.project, installed.connection);
@@ -6020,7 +6019,6 @@ mod replacement_tests {
                     deadline: None,
                 },
             );
-            actor.core.registry.mark_native_rtc(connection);
             endpoints.push(endpoint);
         }
         let make_track = |reference| {
@@ -7001,7 +6999,6 @@ mod replacement_tests {
             wall_now,
         )
         .unwrap();
-        left.core.registry.mark_native_rtc(subscriber_connection);
         let (handoff, _receiver_endpoint) = super::super::native::handoff::pair(
             subscriber_connection,
             left.native_ready_tx.clone(),

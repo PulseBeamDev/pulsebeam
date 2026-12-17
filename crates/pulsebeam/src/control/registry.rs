@@ -19,12 +19,15 @@ pub struct ParticipantMeta {
     pub transport: SocketBinding,
     pub connection_id: ConnectionId,
     pub profile: SignalingProtocol,
-    pub(super) native_rtc: bool,
     pub authorization: AuthorizationLease,
     pub(super) claim: Option<ClaimRank>,
 }
 
 impl ParticipantMeta {
+    pub(super) fn is_native(&self) -> bool {
+        self.profile == SignalingProtocol::State
+    }
+
     pub(super) fn endpoint(&self) -> Option<EndpointKey> {
         self.scope.endpoint(self.participant_id)
     }
@@ -264,7 +267,6 @@ impl RoomRegistry {
                 transport,
                 connection_id,
                 profile,
-                native_rtc: false,
                 authorization,
                 claim: Some(claim),
             },
@@ -301,18 +303,11 @@ impl RoomRegistry {
                 transport,
                 connection_id,
                 profile,
-                native_rtc: false,
                 authorization,
                 claim: None,
             },
         });
         Ok(())
-    }
-
-    pub(super) fn mark_native_rtc(&mut self, connection: ConnectionId) {
-        if let Some(Registered { meta, .. }) = self.connections.get_mut(&connection) {
-            meta.native_rtc = true;
-        }
     }
 
     fn install_joined(

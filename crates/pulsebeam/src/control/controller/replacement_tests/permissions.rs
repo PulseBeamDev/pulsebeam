@@ -465,7 +465,7 @@ async fn exact_subscriptions_revoke_only_denied_grants_and_never_reopen_them() {
                 if participant == subscriber {
                     SignalingProtocol::Whep
                 } else {
-                    SignalingProtocol::State
+                    SignalingProtocol::Whip
                 },
                 wall,
             )

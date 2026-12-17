@@ -11,7 +11,7 @@ use crate::{
     control::{
         controller::SignalingProtocol,
         permissions::{ResourcePermissions, SubscriptionSelector},
-        registry::RoomRegistry,
+        registry::{ParticipantMeta, RoomRegistry},
         topology::{NamedTrack, TrackAncestry, TrackTopology},
     },
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey},
@@ -847,7 +847,7 @@ impl TrackLifecycle {
         endpoint: EndpointKey,
         kind: crate::entity::TrackKind,
         track_id: crate::entity::TrackId,
-        local: Option<&super::registry::ParticipantMeta>,
+        local: Option<&ParticipantMeta>,
         subscriber: Option<ConnectionId>,
     ) -> Option<&Track> {
         let sources = self.topology.exact_named_sources(
@@ -934,7 +934,7 @@ impl TrackLifecycle {
         // old lifetime may end, but must never subscribe to its replacement.
         let source = self.topology.source(request.source_room, request.track);
         if !self.topology.is_current(request.track, request.lifetime) {
-            return meta.native_rtc.then(|| TrackLifecycleOutcome {
+            return meta.is_native().then(|| TrackLifecycleOutcome {
                 operations: vec![TrackLifecycleOperation::ParticipantEffect {
                     connection,
                     lifetime: request.lifetime,
@@ -1029,7 +1029,7 @@ impl TrackLifecycle {
         let range = if let Some(reference) = reference
             && registry
                 .get_connection(connection)
-                .is_some_and(|(_, meta)| meta.native_rtc)
+                .is_some_and(|(_, meta)| meta.is_native())
         {
             let target = Target {
                 connection,
@@ -1116,7 +1116,7 @@ impl TrackLifecycle {
             if !allowed {
                 continue;
             }
-            if meta.native_rtc {
+            if meta.is_native() {
                 targets.insert(Target {
                     connection,
                     receiver: Some(reference),
@@ -1130,7 +1130,8 @@ impl TrackLifecycle {
             .fabric_subscribers
             .replace_range(publication_id, range, &targets);
         let active = self.fabric_subscribers.has_viewers(publication_id);
-        let receipts = (!change.closed.is_empty() && origin.is_some_and(|meta| meta.native_rtc))
+        let native_origin = origin.is_some_and(ParticipantMeta::is_native);
+        let receipts = (!change.closed.is_empty() && native_origin)
             .then(|| self.draining.entry(publication_id).or_default());
         stager.revoke(change.closed, receipts);
         if imported {
@@ -1151,7 +1152,7 @@ impl TrackLifecycle {
                     }
                 }
             }
-            if active != had_viewers && origin.is_some_and(|meta| meta.native_rtc) {
+            if active != had_viewers && native_origin {
                 stager.participant(
                     &self.topology,
                     publisher,
@@ -1212,7 +1213,7 @@ impl TrackLifecycle {
                 .and_then(|track| {
                     registry.get_incarnation(identity.publisher, track.meta().connection_id)
                 })
-                .is_some_and(|meta| meta.native_rtc);
+                .is_some_and(ParticipantMeta::is_native);
         stager.revoke(change.closed, owned.then_some(&mut writers));
         stager.writers = writers;
         for (connection, reference, _) in self.topology.receivers(identity.room_id, publication_id)
@@ -1220,7 +1221,7 @@ impl TrackLifecycle {
             let Some((_, meta)) = registry.get_connection(connection) else {
                 continue;
             };
-            if meta.native_rtc {
+            if meta.is_native() {
                 stager.participant(
                     &self.topology,
                     connection,
@@ -1452,13 +1453,7 @@ mod tests {
         };
         let publisher = join(1, 0, sender_profile);
         let receiver = join(2, 1, receiver_profile);
-        if sender_profile == SignalingProtocol::State {
-            registry.mark_native_rtc(publisher);
-        }
         let native = receiver_profile == SignalingProtocol::State;
-        if native {
-            registry.mark_native_rtc(receiver);
-        }
         let joined_room = room(1);
         registry.update_authorization(
             &participant(2), receiver,
@@ -2298,9 +2293,6 @@ mod tests {
             };
             let publisher = connection(1);
             let receivers = [connection(2), connection(3)];
-            for id in [publisher, receivers[0], receivers[1]] {
-                registry.mark_native_rtc(id);
-            }
             let mut source = track(TrackKind::Audio, 1, 1, "audio");
             source.meta_mut().connection_id = publisher;
             let publication = source.id();
