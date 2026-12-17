@@ -1629,6 +1629,9 @@ impl Agent {
             || self.desired.opaque_subscriptions != desired.opaque_subscriptions;
         let topics_changed = self.desired.topics != desired.topics;
         let previous_video_count = self.desired.video.len();
+        if self.desired.connected && !desired.connected {
+            self.resources.end_data_session();
+        }
         self.desired = desired;
         self.snapshot.desired_revision = self.desired.revision;
         self.bump_snapshot();

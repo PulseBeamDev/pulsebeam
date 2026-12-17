@@ -123,6 +123,10 @@ impl DataSetQueue {
         Ok(true)
     }
 
+    pub(super) fn end_session(&mut self) {
+        self.observed.clear();
+    }
+
     pub(super) fn retire_transport(&mut self) {
         self.messages = 0;
         self.bytes = 0;

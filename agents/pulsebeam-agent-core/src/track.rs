@@ -1972,6 +1972,16 @@ impl TrackResources {
             .or_else(|| receiver.queue.pop()))
     }
 
+    pub(crate) fn end_data_session(&mut self) {
+        for receiver in self.receivers.values_mut() {
+            receiver.source = None;
+            receiver.discontinuity = None;
+        }
+        for reader in self.data_sets.values_mut().flatten() {
+            reader.end_session();
+        }
+    }
+
     pub(crate) fn retire_data_transport(&mut self) {
         for receiver in self.receivers.values_mut() {
             if let Some(cursor) = &mut receiver.source {

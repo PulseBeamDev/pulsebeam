@@ -1727,12 +1727,16 @@ fn connection_waits_for_every_host_boundary_and_closes_both_resources() {
             ..DesiredState::default()
         }))
         .unwrap();
+    finish_disconnect(&mut agent, generation);
+}
+
+fn finish_disconnect(agent: &mut Agent, generation: Generation) {
     assert_eq!(agent.snapshot().connection, ConnectionState::Closing);
     assert_eq!(
-        next_without_data_timer(&mut agent),
+        next_without_data_timer(agent),
         Effect::Rtc(RtcEffect::Close { generation })
     );
-    let delete = match next_effect(&mut agent) {
+    let delete = match next_effect(agent) {
         Effect::Http(HttpEffect::Request {
             operation,
             generation: None,
@@ -2386,6 +2390,41 @@ fn pending_selector_during_reconnect_is_not_reliable_source_retirement() {
             event: Some(DataEvent::Message { sequence: 11, .. })
         }
     ));
+}
+
+#[test]
+fn explicit_disconnect_starts_retained_readers_live_on_next_connection() {
+    let (mut agent, old) = control::connected();
+    let source = subscriber("state", DataDelivery::Reliable);
+    let owner = receive_data_owner(&mut agent, &source);
+    let receive = |agent: &mut Agent, control: &control::Control, sequence| {
+        let channel = control::data_channel(&control.subscribe(
+            agent,
+            &source,
+            native_connection::REMOTE_SOURCE,
+        ));
+        data_record_input(agent, control.generation, channel, sequence, b"record");
+        let result = agent.resource(ResourceCommand::ReadData { owner });
+        assert!(
+            matches!(&result, Ok(ResourceResult::Event { event: Some(DataEvent::Message { sequence: actual, .. }) }) if *actual == sequence),
+            "{result:?}"
+        );
+    };
+    receive(&mut agent, &old, 10);
+    agent.command(AgentCommand::Disconnect).unwrap();
+    finish_disconnect(&mut agent, old.generation);
+    assert_only_data_timers(&mut agent);
+    agent.command(AgentCommand::Join("room".into())).unwrap();
+    let channel = channel(10);
+    let generation = offer_replacement(&mut agent, channel);
+    let (operation, _) = native_request(&mut agent, generation);
+    activate_connection(&mut agent, generation, operation, channel);
+    let fresh = control::Control {
+        generation,
+        channel,
+    };
+    fresh.authorize(&mut agent, 1);
+    receive(&mut agent, &fresh, 12);
 }
 
 #[test]
