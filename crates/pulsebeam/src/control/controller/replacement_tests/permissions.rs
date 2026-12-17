@@ -570,6 +570,103 @@ async fn replacing_whip_with_different_names_withdraws_a_completed_selector_matc
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn direct_interest_renews_while_other_publications_scan_sparse_selectors() {
+    use crate::control::controller::{
+        ownership::{
+            ClaimRank,
+            observations::{EndpointFact, PublicationFact},
+        },
+        peer_ownership::provisioned,
+    };
+    use crate::entity::{ConnectionId, EndpointKey};
+    use std::num::NonZeroU64;
+    let (mut actor, _receivers) = actor_with_receivers(1);
+    let room = RoomId::new("sdp-scope").unwrap();
+    let viewer = ParticipantId::new("listener").unwrap();
+    let _live = selector_viewer(
+        &mut actor,
+        viewer,
+        connection_id(1),
+        "writer",
+        Default::default(),
+    );
+    let _misses: Vec<_> = (1..768)
+        .map(|i| {
+            selector_viewer(
+                &mut actor,
+                ParticipantId::new(&format!("v{i}")).unwrap(),
+                ConnectionId::new(),
+                "other",
+                Default::default(),
+            )
+        })
+        .collect();
+    let network = pulsebeam_link::LinkControl::new()
+        .unwrap()
+        .reserve_network_id()
+        .unwrap();
+    let session = actor
+        .peer_ownership
+        .open(
+            pulsebeam_core::identity::NodeId::new(),
+            NonZeroU64::MIN,
+            Some(network),
+        )
+        .unwrap();
+    let mut facts = Vec::new();
+    for i in 0..=64 {
+        let name = if i == 0 {
+            "writer".to_string()
+        } else {
+            format!("z{i}")
+        };
+        let participant = ParticipantId::new(&name).unwrap();
+        let id = ConnectionId::new();
+        let track = crate::control::native::fixture::audio_track(TrackMeta {
+            room: ProjectRoomKey::fixture(room),
+            id: crate::entity::fixture_publication(id, TrackKind::Audio, "mic"),
+            origin: participant,
+            connection_id: id,
+            track_id: Some(crate::entity::TrackId::new("mic").unwrap()),
+        });
+        facts.push((
+            EndpointKey {
+                room: track.meta().room,
+                participant,
+            },
+            EndpointFact {
+                claim: ClaimRank::root(id),
+                publications: Box::new([PublicationFact::from_track(&track).unwrap()]),
+            },
+        ));
+        actor
+            .lifecycle
+            .publish_ingress(track, network, &actor.core.registry)
+            .unwrap();
+    }
+    let now = pulsebeam_runtime::time::Instant::now();
+    actor
+        .peer_ownership
+        .snapshot(
+            session,
+            NonZeroU64::MIN,
+            facts.into_boxed_slice(),
+            now,
+            now + Duration::from_secs(15),
+        )
+        .unwrap();
+    provisioned::check_direct_renewal(&mut actor, session, network, |actor| {
+        let mut revoked = AuthorizationLease::fixture(ProjectRoomKey::fixture(room).into(), viewer);
+        revoked.permissions = ResourcePermissions::Denied;
+        actor
+            .core
+            .registry
+            .update_authorization(&viewer, connection_id(1), revoked);
+    })
+    .await;
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn direct_interest_reaches_the_authorized_tail_of_a_shared_selector() {
     let (mut actor, _receivers) = actor_with_receivers(1);
     let room = RoomId::new("sdp-scope").unwrap();
@@ -643,7 +740,7 @@ async fn direct_interest_reaches_the_authorized_tail_of_a_shared_selector() {
         actor.direct_media_interest_expiry(&track, wall, limit, &mut cursor, &mut remaining),
         Some(limit)
     );
-    assert!(cursor.is_none());
+    assert!(cursor.take().is_some());
     assert_eq!(remaining, 30);
 
     // A saved position is not a grant. Recheck the last viewer after withdrawal.

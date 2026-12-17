@@ -490,16 +490,17 @@ impl TrackLifecycle {
     ) -> impl Iterator<Item = (&Track, Option<pulsebeam_link::NetworkId>)> {
         self.topology
             .sources_by_publisher(endpoint, after)
-            .map(move |track| {
-                let identity = TrackAncestry::from_track(track);
-                let network = self.ingress.get(&identity).copied().filter(|_| {
-                    !self
-                        .routed_ingress
-                        .get(&identity)
-                        .is_some_and(|routed| routed.receivers.is_some())
-                });
-                (track, network)
-            })
+            .map(move |track| (track, self.direct_ingress(track)))
+    }
+
+    pub(super) fn direct_ingress(&self, track: &Track) -> Option<pulsebeam_link::NetworkId> {
+        let identity = TrackAncestry::from_track(track);
+        self.ingress.get(&identity).copied().filter(|_| {
+            !self
+                .routed_ingress
+                .get(&identity)
+                .is_some_and(|routed| routed.receivers.is_some())
+        })
     }
 
     pub(super) fn ingress_peer(

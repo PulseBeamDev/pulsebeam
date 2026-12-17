@@ -126,7 +126,7 @@ pub(super) struct MediaInterest {
     pub(super) scope: pulsebeam_core::auth::grants::SubscribeScope,
 }
 
-/// First uninspected owner, never a cached authorization. None for the
+/// Search or renewal position, never a cached authorization. None for the
 /// installed receiver index, then the fixed exact and selector key order.
 pub(super) struct DirectInterestCursor {
     lifetime: crate::keys::PublicationLifetime,
@@ -518,13 +518,14 @@ impl ControllerActor {
 
         let mut latest = None;
         for (lookup, owner, enabled) in installed.chain(indexed) {
+            let position = DirectInterestCursor {
+                lifetime,
+                lookup,
+                owner,
+            };
             let Some(left) = remaining.checked_sub(1) else {
                 if latest.is_none() {
-                    *cursor = Some(DirectInterestCursor {
-                        lifetime,
-                        lookup,
-                        owner,
-                    });
+                    *cursor = Some(position);
                 }
                 break;
             };
@@ -553,10 +554,13 @@ impl ControllerActor {
             };
             if let Some(lease) = lease {
                 let expiry = lease.expiry().unix_seconds().saturating_mul(1_000);
-                if expiry >= limit_ms {
-                    return Some(limit_ms);
+                if latest.is_none_or(|prior| expiry > prior) {
+                    *cursor = Some(position);
+                    if expiry >= limit_ms {
+                        return Some(limit_ms);
+                    }
+                    latest = Some(expiry);
                 }
-                latest = latest.max(Some(expiry));
             }
         }
         latest
