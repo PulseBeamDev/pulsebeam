@@ -639,10 +639,10 @@ impl IngressOwner {
         let declared = facts.declared_repair_ssrc(primary);
         // A successor on the same MID does not inherit its predecessor's FID pair.
         if declared.is_none()
-            && facts
-                .ssrc_repairs
-                .iter()
-                .any(|(_, owner)| self.terminal_ssrcs.contains(owner))
+            && let [(_, owner)] = facts.ssrc_repairs.as_ref()
+            && facts.ssrcs.len() == 2
+            && facts.rids.len() <= 1
+            && self.terminal_ssrcs.contains(owner)
         {
             return (None, None);
         }
@@ -752,6 +752,16 @@ impl IngressOwner {
             self.drop();
             return;
         };
+        let (repair_payload_type, declared_repair_ssrc) = if repair.is_some() || observer.is_some()
+        {
+            self.repair_binding(facts, primary_ssrc, primary_type)
+        } else {
+            (None, None)
+        };
+        if repair.is_some() && repair_payload_type != Some(packet.payload_type()) {
+            self.drop();
+            return;
+        }
         // Typed facts bind one primary SSRC to its RID. SDP RID lists do not.
         let rid = rid.or_else(
             || match (self.strict, facts.ssrcs.as_ref(), facts.rids.as_ref()) {
@@ -807,8 +817,6 @@ impl IngressOwner {
         }
 
         if let Some(observe) = observer {
-            let (repair_payload_type, declared_repair_ssrc) =
-                self.repair_binding(facts, primary_ssrc, primary_type);
             observe(AuthenticatedRtp {
                 arrival,
                 mid: &facts.mid,
@@ -1948,6 +1956,20 @@ mod tests {
         assert_eq!(successor.primary_ssrc, 33);
         assert_eq!(observed, Some((33, None, None)));
         assert_eq!(successor.repair_payload_type, None);
+        assert_eq!(received_rids(&mut ingress), [(33, Some("q".into()))]);
+        let mut observed_repair = false;
+        ingress.accept_rtp_observed(
+            now,
+            repair_packet(44, 50, 2, b'q'),
+            None,
+            None,
+            Some(&mut |_| observed_repair = true),
+        );
+        assert!(!observed_repair);
+        assert!(ingress.encodings[&33].repair_ssrc.is_none());
+        assert!(!ingress.repair_by_ssrc.contains_key(&44));
+        assert!(received_rids(&mut ingress).is_empty());
+        ingress.accept_rtp(now, rid_packet(33, 2, Some(b'q')), None);
         assert_eq!(received_rids(&mut ingress), [(33, Some("q".into()))]);
     }
 
