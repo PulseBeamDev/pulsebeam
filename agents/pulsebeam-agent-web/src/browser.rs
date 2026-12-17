@@ -259,9 +259,13 @@ extern "C" {
     fn performance_now() -> f64;
 }
 
+fn browser_time() -> Duration {
+    Duration::try_from_secs_f64(performance_now().mul_add(0.001, 0.0)).unwrap_or_default()
+}
+
 impl Host for BrowserHost {
     fn monotonic_time(&self) -> Duration {
-        Duration::try_from_secs_f64(performance_now().mul_add(0.001, 0.0)).unwrap_or_default()
+        browser_time()
     }
 
     fn publish_agent_state(&self, version: u64, state: agent_core::ffi::AgentState) {
@@ -924,12 +928,12 @@ impl RuntimeInner {
     }
 
     fn send_event(&self, event: HostEvent) {
-        let actor = self.actor.borrow();
-        let Some(actor) = actor.as_ref() else {
+        let Some(actor) = self.actor.borrow().clone() else {
             return;
         };
-        if let Err(error) = actor.send_host_event(event) {
-            self.report_error(format!("runtime actor message failure: {error}"));
+        let now = browser_time();
+        if let Err(error) = actor.handle_host_event(event, now) {
+            self.report_error(error);
         }
     }
 

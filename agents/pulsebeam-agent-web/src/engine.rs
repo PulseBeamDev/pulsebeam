@@ -203,7 +203,6 @@ pub(crate) enum Message {
         command: agent_core::ResourceCommand,
         completion: oneshot::Sender<Result<agent_core::ResourceResult, AgentError>>,
     },
-    HostEvent(HostEvent),
 }
 
 impl Message {
@@ -491,8 +490,15 @@ impl ActorHandle {
         Ok(receiver)
     }
 
-    pub(crate) fn send_host_event(&self, event: HostEvent) -> Result<(), String> {
-        self.send(Message::HostEvent(event))
+    pub(crate) fn handle_host_event(&self, event: HostEvent, now: Duration) -> Result<(), String> {
+        if !self.control.accepting.get() || self.sender.is_closed() {
+            return Err("actor is not running".into());
+        }
+        // A completion settles already admitted work. Only the wake competes
+        // for mailbox space: every queued command also flushes Core.
+        let result = self.control.agent.borrow_mut().handle_at(event, now);
+        self.schedule_core_change().map_err(|error| error.message)?;
+        result.map_err(|error| format!("core rejected protocol input: {error}"))
     }
 
     pub(crate) fn abort(&self) {
@@ -723,7 +729,6 @@ impl<H: Host> Actor<H> {
                     let _ = completion.send(result);
                 }
             }
-            Message::HostEvent(event) => self.event(event),
         }
     }
 }
@@ -1508,10 +1513,10 @@ mod tests {
         let owner = declare_data(&handle);
         actor.process(receiver.try_recv().unwrap());
         let generation = actor.driver.snapshot().generation.unwrap();
-        actor.process(Message::HostEvent(HostEvent::Rtc(RtcEvent::Failed {
+        actor.event(HostEvent::Rtc(RtcEvent::Failed {
             generation,
             message: "offline".into(),
-        })));
+        }));
         let timer = actor
             .host
             .effect_events()
@@ -1612,7 +1617,7 @@ mod tests {
     }
 
     #[test]
-    fn events_and_commands_are_serialized_and_effects_dispatched() {
+    fn host_completions_drive_recovery_through_a_full_command_mailbox() {
         let host = FakeHost::default();
         let mut actor = Actor::new(config(), host).unwrap();
         let (sender, receiver) = super::channel::mpsc::channel(1);
@@ -1633,13 +1638,49 @@ mod tests {
             })
             .expect("connection effect emitted");
 
-        handle
-            .send_host_event(HostEvent::Rtc(RtcEvent::Disconnected { generation }))
+        let deliver = |actor: &mut Actor<FakeHost>, event| {
+            handle.set_log_level(agent_core::LogLevel::Off).unwrap();
+            assert!(handle.set_log_level(agent_core::LogLevel::Off).is_err());
+            let before = actor.host.effect_events();
+            handle
+                .handle_host_event(event, actor.host.monotonic_time())
+                .unwrap();
+            assert_eq!(actor.host.effect_events(), before);
+            actor.process(receiver.try_recv().unwrap());
+            assert!(receiver.try_recv().is_none());
+        };
+        deliver(
+            &mut actor,
+            HostEvent::Rtc(RtcEvent::Failed {
+                generation,
+                message: "offline".into(),
+            }),
+        );
+        let timer = actor
+            .host
+            .effect_events()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Timer(agent_core::TimerEffect::Schedule { timer, .. }) => Some(timer),
+                _ => None,
+            })
             .unwrap();
-        actor.process(receiver.try_recv().unwrap());
-
-        let after = actor.host.effect_events();
-        assert!(after.len() > 1);
+        deliver(
+            &mut actor,
+            HostEvent::Timer(agent_core::TimerEvent::Fired { timer }),
+        );
+        assert!(actor.host.effect_events().iter().any(|effect| matches!(
+            effect, Effect::Rtc(RtcEffect::CreateOffer { generation: next, .. }) if *next != generation
+        )));
+        handle.abort();
+        assert!(
+            handle
+                .handle_host_event(
+                    HostEvent::Rtc(RtcEvent::Disconnected { generation }),
+                    Duration::ZERO
+                )
+                .is_err()
+        );
     }
 
     fn fail_core(actor: &mut Actor<FakeHost>) {
