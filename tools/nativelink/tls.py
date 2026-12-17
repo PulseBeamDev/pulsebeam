@@ -100,7 +100,7 @@ def client_context(directory, *, cert=True, ca=None):
 
 
 def validate_certificates(directory, *, allow_expired=False):
-    time_policy = ("-no_check_time",) if allow_expired else ()
+    time_policy = ("-no_check_time",) if allow_expired else ("-x509_strict",)
     openssl("verify", *time_policy, "-CAfile", CA, "-purpose", "sslserver", "-verify_ip", LOOPBACK, SERVER_CERT, cwd=directory)
     openssl("verify", *time_policy, "-CAfile", CA, "-purpose", "sslclient", CLIENT_CERT, cwd=directory)
     client_context(directory)
@@ -119,11 +119,13 @@ def generate(root):
         openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-noenc",
                 "-days", LIFETIME_DAYS, "-subj", "/CN=PulseBeam NativeLink private CA", "-keyout", "ca.key", "-out", CA,
                 "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+                "-addext", "subjectKeyIdentifier=hash",
                 "-addext", "keyUsage=critical,keyCertSign,cRLSign", cwd=directory)
         for leaf, usage, san in (("server", "serverAuth", f"subjectAltName=IP:{LOOPBACK}\n"),
                                  ("client", "clientAuth", "")):
             ext = directory / f"{leaf}.ext"
             with os.fdopen(open_private(ext, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "w") as stream:
+                stream.write("authorityKeyIdentifier=keyid:always\n")
                 stream.write(f"basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage={usage}\n{san}")
             openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-noenc",
                     "-subj", f"/CN=PulseBeam NativeLink {leaf}", "-keyout", f"{leaf}.key", "-out", f"{leaf}.csr", cwd=directory)
@@ -149,8 +151,13 @@ def prepare(root):
     if previous is not None:
         # Only rotate an intact generation. A stopped, expired one can still be renewed.
         validate_certificates(previous, allow_expired=True)
-        if all(openssl("x509", "-checkend", str(RENEW_SECONDS), "-noout", "-in", cert,
-                       cwd=previous, check=False).returncode == 0 for cert in (CA, SERVER_CERT, CLIENT_CERT)):
+        # Older OpenSSL defaults could issue leaves without an authority key identifier.
+        strict = openssl("verify", "-x509_strict", "-no_check_time", "-CAfile", CA, SERVER_CERT, CLIENT_CERT,
+                         cwd=previous, check=False)
+        if strict.returncode == 0 and all(
+            openssl("x509", "-checkend", str(RENEW_SECONDS), "-noout", "-in", cert,
+                    cwd=previous, check=False).returncode == 0 for cert in (CA, SERVER_CERT, CLIENT_CERT)
+        ):
             validate_certificates(previous)
             return previous
     directory = generate(root)

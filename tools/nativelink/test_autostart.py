@@ -256,11 +256,16 @@ class CredentialStateTests(unittest.TestCase):
             self.assertEqual(tls.prepare(self.root), old)
             f["generate"].assert_not_called()
             self.assertEqual(f["openssl"].call_args.args[:3], ("x509", "-checkend", str(30 * 86400)))
-            f["openssl"].return_value.returncode = 1
             f["generate"].return_value = new
-            self.assertEqual(tls.prepare(self.root), new)
-            self.assertEqual(tls.read_current(self.root), new)
-            self.assertEqual((old / tls.CLIENT_KEY).read_text(), "test")
+            for failing_command in ("verify", "x509"):
+                with self.subTest(failing_command=failing_command):
+                    tls.atomic_write_private(self.root / "current", old.name + "\n")
+                    f["openssl"].side_effect = lambda *args, **kwargs: subprocess.CompletedProcess(
+                        args, int(args[0] == failing_command)
+                    )
+                    self.assertEqual(tls.prepare(self.root), new)
+                    self.assertEqual(tls.read_current(self.root), new)
+                    self.assertEqual((old / tls.CLIENT_KEY).read_text(), "test")
 
 
 class ProbeTests(unittest.TestCase):
