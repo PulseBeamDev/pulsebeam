@@ -16,7 +16,7 @@ struct Lane {
 
 #[derive(Default)]
 pub(super) struct DataSetQueue {
-    observed: BTreeMap<TrackSelector, (String, DataDelivery)>,
+    observed: BTreeMap<TrackSelector, ReadCursor>,
     lanes: BTreeMap<Publication, Lane>,
     ready: VecDeque<Publication>,
     failed: BTreeSet<Publication>,
@@ -34,7 +34,7 @@ impl DataSetQueue {
         source: &TrackSelector,
         publication: &str,
         mode: DataDelivery,
-        event: DataEvent,
+        event: &DataEvent,
     ) -> Result<bool, ErrorInfo> {
         let key = Publication {
             source: source.clone(),
@@ -44,16 +44,36 @@ impl DataSetQueue {
             return Ok(false);
         }
         let retired = self.retire(source, Some(publication))?;
-        if !self.observed.contains_key(source) {
-            if self.observed.len() == DATA_RECEIVE_CAPACITY {
-                return Err(ErrorInfo::new(
-                    ErrorCode::CapacityExceeded,
-                    "Data set source capacity exceeded",
-                ));
-            }
-            self.observed
-                .insert(source.clone(), (publication.into(), mode));
+        if self.observed.len() == DATA_RECEIVE_CAPACITY && !self.observed.contains_key(source) {
+            return Err(ErrorInfo::new(
+                ErrorCode::CapacityExceeded,
+                "Data set source capacity exceeded",
+            ));
         }
+        let cursor = self
+            .observed
+            .entry(source.clone())
+            .or_insert_with(|| ReadCursor::new(publication, mode, event));
+        let Some((gap, event)) = cursor.advance(event, &source.track_id) else {
+            return Ok(retired);
+        };
+        if let DataEvent::SourceFailed { error, .. } = event {
+            return self.fail(key, error);
+        }
+        let gap_ready = if let Some(gap) = gap {
+            self.enqueue(key.clone(), mode, gap)?
+        } else {
+            false
+        };
+        Ok(self.enqueue(key, mode, event)? || gap_ready || retired)
+    }
+
+    fn enqueue(
+        &mut self,
+        key: Publication,
+        mode: DataDelivery,
+        event: DataEvent,
+    ) -> Result<bool, ErrorInfo> {
         let bytes = event.retained_bytes();
         let lane = self.lanes.entry(key.clone()).or_default();
         let was_ready = !lane.messages.is_empty();
@@ -90,7 +110,7 @@ impl DataSetQueue {
                     Self::continuity_loss("Reliable data set buffer was exhausted"),
                 )
             } else {
-                Ok(retired)
+                Ok(false)
             };
         }
         lane.messages.push_back((bytes, event));
@@ -103,6 +123,22 @@ impl DataSetQueue {
         Ok(true)
     }
 
+    pub(super) fn retire_transport(&mut self) {
+        self.messages = 0;
+        self.bytes = 0;
+        self.lanes.retain(|key, lane| {
+            if let Some(cursor) = self.observed.get_mut(&key.source)
+                && cursor.id == key.id
+            {
+                cursor.discard(&lane.messages);
+            }
+            lane.messages.clear();
+            lane.bytes = 0;
+            lane.failure.is_some()
+        });
+        self.ready.retain(|key| self.lanes.contains_key(key));
+    }
+
     pub(super) fn retire(
         &mut self,
         source: &TrackSelector,
@@ -111,11 +147,16 @@ impl DataSetQueue {
         if !self
             .observed
             .get(source)
-            .is_some_and(|(current, _)| Some(current.as_str()) != replacement)
+            .is_some_and(|cursor| Some(cursor.id.as_str()) != replacement)
         {
             return Ok(false);
         }
-        let Some((id, DataDelivery::Reliable)) = self.observed.remove(source) else {
+        let Some(ReadCursor {
+            id,
+            mode: DataDelivery::Reliable,
+            ..
+        }) = self.observed.remove(source)
+        else {
             return Ok(false);
         };
         self.fail(

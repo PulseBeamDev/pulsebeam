@@ -2273,23 +2273,99 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
     );
 }
 
+fn offer_replacement(agent: &mut Agent, cid: ChannelId) -> Generation {
+    let Effect::Rtc(RtcEffect::CreateOffer { generation, .. }) = next_effect(agent) else {
+        panic!("replacement offer")
+    };
+    agent
+        .handle(HostEvent::Rtc(RtcEvent::OfferCreated {
+            generation,
+            offer: offer(),
+            resources: resources(cid),
+        }))
+        .unwrap();
+    generation
+}
+
+#[test]
+fn transport_replacement_preserves_reader_progress_not_queued_payloads() {
+    let (mut agent, old) = control::connected();
+    let source = subscriber("state", DataDelivery::Reliable);
+    let reliable = receive_data_owner(&mut agent, &source);
+    let lossy = receive_data_owner(&mut agent, &subscriber("state", DataDelivery::Unreliable));
+    let latest = receive_data_owner(&mut agent, &subscriber("state", DataDelivery::Latest));
+    let old_channel = control::data_channel(&old.subscribe(
+        &mut agent,
+        &source,
+        native_connection::REMOTE_SOURCE,
+    ));
+    data_record_input(&mut agent, old.generation, old_channel, 10, b"before");
+    let read = |agent: &mut Agent, owner| agent.resource(ResourceCommand::ReadData { owner });
+    for owner in [reliable, lossy] {
+        assert!(matches!(
+            read(&mut agent, owner),
+            Ok(ResourceResult::Event {
+                event: Some(DataEvent::Message { sequence: 10, .. })
+            })
+        ));
+    }
+    agent.command(AgentCommand::Reconnect).unwrap();
+    let cid = channel(10);
+    let generation = offer_replacement(&mut agent, cid);
+    let (operation, _) = native_request(&mut agent, generation);
+    activate_connection(&mut agent, generation, operation, cid);
+    assert_eq!(
+        next_effect(&mut agent),
+        Effect::Rtc(RtcEffect::Close {
+            generation: old.generation
+        })
+    );
+    let replacement = control::Control {
+        generation,
+        channel: cid,
+    };
+    replacement.authorize(&mut agent, 1);
+    let fresh = control::data_channel(&replacement.subscribe(
+        &mut agent,
+        &source,
+        native_connection::REMOTE_SOURCE,
+    ));
+    let queued = read(&mut agent, latest).unwrap();
+    data_record_input(&mut agent, generation, fresh, 12, b"after");
+    let result = read(&mut agent, reliable);
+    assert!(
+        matches!(&result, Err(error) if ffi::ErrorInfo::from(error).code == ffi::ErrorCode::ContinuityLost),
+        "{result:?}"
+    );
+    assert_eq!(queued, ResourceResult::Event { event: None });
+    assert!(matches!(
+        read(&mut agent, lossy),
+        Ok(ResourceResult::Event {
+            event: Some(DataEvent::Gap {
+                from: 11,
+                to: 12,
+                ..
+            })
+        })
+    ));
+    for owner in [lossy, latest] {
+        assert!(matches!(
+            read(&mut agent, owner),
+            Ok(ResourceResult::Event {
+                event: Some(DataEvent::Message { sequence: 12, .. })
+            })
+        ));
+        assert_eq!(
+            read(&mut agent, owner).unwrap(),
+            ResourceResult::Event { event: None }
+        );
+    }
+}
+
 #[test]
 fn unavailable_pinned_attempt_recovers_with_a_distinct_key_and_the_same_receipt() {
     let (mut agent, _) = control::connected();
     assert_only_data_timers(&mut agent);
-    let offer_replacement = |agent: &mut Agent, cid| {
-        let Effect::Rtc(RtcEffect::CreateOffer { generation, .. }) = next_effect(agent) else {
-            panic!("replacement offer")
-        };
-        agent
-            .handle(HostEvent::Rtc(RtcEvent::OfferCreated {
-                generation,
-                offer: offer(),
-                resources: resources(cid),
-            }))
-            .unwrap();
-        generation
-    };
     agent.command(AgentCommand::Reconnect).unwrap();
     let first = offer_replacement(&mut agent, channel(10));
     let (original, original_request) = native_request(&mut agent, first);

@@ -2088,6 +2088,7 @@ impl Agent {
                     physical.rtp_receiver = None;
                 }
             }
+            self.resources.retire_data_transport();
             self.hide_catalog();
         }
         self.cancel_reconciliation();
@@ -3004,7 +3005,7 @@ impl Agent {
             && previous.generation != generation
         {
             self.hide_catalog();
-            self.settle_session_senders(&mut previous);
+            self.retire_session_data(&mut previous);
             if let Some(renewal) = previous.pending_renewal.take() {
                 self.cancel_credential_work(renewal);
             }
@@ -3551,7 +3552,7 @@ impl Agent {
             }
         }
         if let Some(mut active) = self.active.take() {
-            self.settle_session_senders(&mut active);
+            self.retire_session_data(&mut active);
             if let Some(renewal) = active.pending_renewal.take() {
                 self.cancel_credential_work(renewal);
             }
@@ -3575,7 +3576,10 @@ impl Agent {
         }
     }
 
-    fn settle_session_senders(&mut self, session: &mut Session) {
+    fn retire_session_data(&mut self, session: &mut Session) {
+        if !session.signaling_terminal {
+            self.resources.retire_data_transport();
+        }
         if let Some(webrtc) = session.webrtc_mut() {
             for physical in webrtc.payloads.values_mut() {
                 physical.settle_data_sender(self.data_now, true);

@@ -185,35 +185,12 @@ impl DataEvent {
         }
     }
 
-    fn for_reader(&self, track_id: &str, mode: DataDelivery) -> Option<Self> {
-        if let Self::Gap {
-            participant_id,
-            publication_id,
-            ..
-        } = self
-        {
-            match mode {
-                DataDelivery::Latest => return None,
-                DataDelivery::Reliable => {
-                    return Some(Self::SourceFailed {
-                        participant_id: participant_id.clone(),
-                        track_id: track_id.into(),
-                        publication_id: publication_id.clone(),
-                        delivery: mode,
-                        error: crate::ffi::ErrorInfo::new(
-                            crate::ffi::ErrorCode::ContinuityLost,
-                            "Reliable message was lost",
-                        ),
-                    });
-                }
-                DataDelivery::Unreliable => (),
-            }
+    fn start(&self) -> Option<u64> {
+        match self {
+            Self::Message { sequence, .. } => Some(*sequence),
+            Self::Gap { from, .. } => Some(*from),
+            _ => None,
         }
-        let mut event = self.clone();
-        if let Self::Message { delivery, .. } = &mut event {
-            *delivery = mode;
-        }
-        Some(event)
     }
 
     fn retained_bytes(&self) -> usize {
@@ -465,52 +442,145 @@ impl DataReceiveIntent {
     }
 }
 
+// Packet reordering and fragment assembly belong to one installation.
+// Completed message positions belong to the reader of this publication.
+struct ReadCursor {
+    id: String,
+    mode: DataDelivery,
+    next: Option<u64>,
+}
+
+impl ReadCursor {
+    fn new(id: &str, mode: DataDelivery, event: &DataEvent) -> Self {
+        Self {
+            id: id.into(),
+            mode,
+            next: event.start(),
+        }
+    }
+
+    // Unread bytes are installation-scoped. A new installation may supply
+    // them again; only a later position proves that they were lost.
+    fn discard(&mut self, events: &VecDeque<(usize, DataEvent)>) {
+        if self.mode != DataDelivery::Latest
+            && let Some((_, event)) = events.front()
+        {
+            self.next = event.start();
+        }
+    }
+
+    fn advance(
+        &mut self,
+        event: &DataEvent,
+        track: &str,
+    ) -> Option<(Option<DataEvent>, DataEvent)> {
+        let (participant_id, end, after) = match event {
+            DataEvent::Message {
+                participant_id,
+                sequence,
+                ..
+            } => (participant_id, *sequence, sequence.checked_add(1)),
+            DataEvent::Gap {
+                participant_id, to, ..
+            } => (participant_id, *to, Some(*to)),
+            _ => return Some((None, event.clone())),
+        };
+        let next = self.next?;
+        if after.is_some_and(|position| position <= next) {
+            return None;
+        }
+        self.next = after;
+        if end > next && self.mode == DataDelivery::Reliable {
+            let failure = DataEvent::SourceFailed {
+                participant_id: participant_id.clone(),
+                track_id: track.into(),
+                publication_id: self.id.clone(),
+                delivery: self.mode,
+                error: crate::ffi::ErrorInfo::new(
+                    crate::ffi::ErrorCode::ContinuityLost,
+                    "Reliable message was lost",
+                ),
+            };
+            return Some((None, failure));
+        }
+        let gap = (end > next && self.mode == DataDelivery::Unreliable).then(|| DataEvent::Gap {
+            participant_id: participant_id.clone(),
+            publication_id: self.id.clone(),
+            from: next,
+            to: end,
+        });
+        if matches!(event, DataEvent::Gap { .. }) {
+            return Some((None, gap?));
+        }
+        let mut message = event.clone();
+        if let DataEvent::Message { delivery, .. } = &mut message {
+            *delivery = self.mode;
+        }
+        Some((gap, message))
+    }
+}
+
 struct DataReceiver {
     intent: DataReceiveIntent,
-    source: Option<(String, DataDelivery)>,
+    source: Option<ReadCursor>,
     discontinuity: Option<DataEvent>,
     queue: DataReadQueue,
     failure: Option<TrackResourceError>,
 }
 
 impl DataReceiver {
-    fn push(&mut self, participant: &str, publication: &str, mode: DataDelivery, event: DataEvent) {
-        if self.failure.is_some() {
-            return;
+    fn receive(
+        &mut self,
+        subscriber: &TopicSubscriber,
+        publication: &str,
+        mode: DataDelivery,
+        event: &DataEvent,
+    ) -> bool {
+        if mode == DataDelivery::Latest && matches!(event, DataEvent::Gap { .. }) {
+            return false;
         }
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|source| source.id != publication)
+            && let Some(previous) = self.source.take()
+        {
+            if previous.mode == DataDelivery::Reliable {
+                self.lose_continuity("Reliable source was replaced");
+                return true;
+            }
+            let previous_publication_id = match self.discontinuity.take() {
+                Some(DataEvent::Discontinuity {
+                    previous_publication_id,
+                    ..
+                }) => previous_publication_id,
+                _ => previous.id,
+            };
+            self.queue.clear();
+            self.discontinuity = Some(DataEvent::Discontinuity {
+                participant_id: subscriber.participant_id.clone(),
+                previous_publication_id,
+                publication_id: publication.into(),
+            });
+        }
+        let cursor = self
+            .source
+            .get_or_insert_with(|| ReadCursor::new(publication, mode, event));
+        let Some((gap, event)) = cursor.advance(event, &subscriber.topic) else {
+            return false;
+        };
         if let DataEvent::SourceFailed { error, .. } = event {
             self.fail(TrackResourceError::ReceiveFailed(error));
-            return;
-        }
-        if self.source.as_ref().map(|(id, _)| id.as_str()) != Some(publication) {
-            if let Some((previous, previous_mode)) = self.source.take() {
-                if previous_mode == DataDelivery::Reliable {
-                    self.lose_continuity("Reliable source was replaced");
-                    return;
-                }
-                let previous_publication_id = match self.discontinuity.take() {
-                    Some(DataEvent::Discontinuity {
-                        previous_publication_id,
-                        ..
-                    }) => previous_publication_id,
-                    _ => previous,
-                };
-                self.queue.clear();
-                self.discontinuity = Some(DataEvent::Discontinuity {
-                    participant_id: participant.into(),
-                    previous_publication_id,
-                    publication_id: publication.into(),
-                });
-            }
-            self.source = Some((publication.into(), mode));
-        }
-        if !self.queue.push(mode, event) {
+        } else if gap.is_some_and(|gap| !self.queue.push(mode, gap))
+            || !self.queue.push(mode, event)
+        {
             if mode == DataDelivery::Reliable {
                 self.lose_continuity("Reliable receive buffer was exhausted");
             } else {
                 self.fail(TrackResourceError::ReceiveOverflow);
             }
         }
+        true
     }
 
     fn lose_continuity(&mut self, message: &str) {
@@ -1902,6 +1972,18 @@ impl TrackResources {
             .or_else(|| receiver.queue.pop()))
     }
 
+    pub(crate) fn retire_data_transport(&mut self) {
+        for receiver in self.receivers.values_mut() {
+            if let Some(cursor) = &mut receiver.source {
+                cursor.discard(&receiver.queue.events);
+            }
+            receiver.queue.clear();
+        }
+        for reader in self.data_sets.values_mut().flatten() {
+            reader.retire_transport();
+        }
+    }
+
     pub(crate) fn take_receiver_demand_change(&mut self) -> bool {
         core::mem::take(&mut self.receiver_demand_changed)
     }
@@ -1945,8 +2027,8 @@ impl TrackResources {
         self.receivers.iter_mut().filter_map(|(&owner, reader)| {
             if reader.failure.is_some()
                 || !matches!(&reader.intent, DataReceiveIntent::Inherit(selected) if selected == source)
-                || !reader.source.as_ref().is_some_and(|(publication, mode)| {
-                    *mode == DataDelivery::Reliable && Some(publication.as_str()) != replacement
+                || !reader.source.as_ref().is_some_and(|cursor| {
+                    cursor.mode == DataDelivery::Reliable && Some(cursor.id.as_str()) != replacement
                 })
             {
                 return None;
@@ -2026,19 +2108,15 @@ impl TrackResources {
                     DataReceiveIntent::Explicit(registration) => registration.mode,
                     DataReceiveIntent::Inherit(_) => hint?,
                 };
-                receiver.push(
-                    &subscriber.participant_id,
-                    publication_id,
-                    mode,
-                    event.for_reader(&subscriber.topic, mode)?,
-                );
+                if !receiver.receive(subscriber, publication_id, mode, &event) {
+                    return None;
+                }
                 self.receiver_demand_changed |= receiver.failure.is_some();
                 Some(owner.id())
             })
             .collect();
         if !self.data_sets.is_empty()
             && let Some(mode) = hint
-            && let Some(event) = event.for_reader(&subscriber.topic, mode)
         {
             let source = TrackSelector {
                 room: subscriber.room.clone(),
@@ -2053,7 +2131,7 @@ impl TrackResources {
                     if let DataEvent::SourceFailed { error, .. } = &event {
                         reader.fail_source(&source, publication_id, error.clone())
                     } else {
-                        reader.push(&source, publication_id, mode, event.clone())
+                        reader.push(&source, publication_id, mode, &event)
                     }
                 })
                 .into_iter()

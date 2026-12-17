@@ -500,6 +500,14 @@ fn failed_data_binding_does_not_reject_the_logical_admission() {
                 },
             ))
             .unwrap();
+        if version == 3 {
+            assert!(matches!(
+                agent.resource(ResourceCommand::ReadData { owner }).unwrap(),
+                ResourceResult::Event {
+                    event: Some(crate::DataEvent::Gap { from: 2, to: 3, .. })
+                }
+            ));
+        }
         assert!(matches!(
             agent.resource(ResourceCommand::ReadData { owner }).unwrap(),
             ResourceResult::Event { event: Some(crate::DataEvent::Message { data, sequence, .. }) }

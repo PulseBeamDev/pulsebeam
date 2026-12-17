@@ -1333,6 +1333,31 @@ fn data_set_keeps_queued_attribution_and_fences_only_the_retired_publication() {
             .is_empty()
     );
     assert_eq!(resources.read(owner).unwrap(), None);
+
+    let deliver = |resources: &mut TrackResources, source: &TopicSubscriber, id: &str, sequence| {
+        resources.receive_data_event(
+            source,
+            Some(source.mode),
+            id,
+            DataEvent::message(source, id, sequence, vec![42]),
+            |target| target == owner,
+        )
+    };
+    assert_eq!(deliver(&mut resources, &sibling, "C", 3), [owner.id()]);
+    resources.retire_data_transport();
+    assert_eq!(resources.read(owner).unwrap(), None);
+    assert!(deliver(&mut resources, &sibling, "C", 2).is_empty());
+    assert_eq!(deliver(&mut resources, &sibling, "C", 4), [owner.id()]);
+    assert_eq!(deliver(&mut resources, &replacement, "B", 3), [owner.id()]);
+    assert_eq!(
+        label(resources.read(owner).unwrap().unwrap()),
+        ("C".into(), None)
+    );
+    assert_eq!(
+        label(resources.read(owner).unwrap().unwrap()),
+        ("B".into(), Some(3))
+    );
+    assert_eq!(resources.read(owner).unwrap(), None);
 }
 
 #[test]
