@@ -626,6 +626,29 @@ impl IngressOwner {
         self.single_receive_binding(primary, encoding.media, Some(encoding))
     }
 
+    fn repair_binding(
+        &self,
+        facts: &IngressMediaFacts,
+        primary: u32,
+        payload: u8,
+    ) -> (Option<u8>, Option<u32>) {
+        let Some(&(repair, _)) = facts.repairs.iter().find(|&&(_, target)| target == payload)
+        else {
+            return (None, None);
+        };
+        let declared = facts.declared_repair_ssrc(primary);
+        // A successor on the same MID does not inherit its predecessor's FID pair.
+        if declared.is_none()
+            && facts
+                .ssrc_repairs
+                .iter()
+                .any(|(_, owner)| self.terminal_ssrcs.contains(owner))
+        {
+            return (None, None);
+        }
+        (Some(repair), declared)
+    }
+
     fn single_receive_binding(
         &self,
         primary: u32,
@@ -653,7 +676,11 @@ impl IngressOwner {
             .copied()
             .filter(|ssrc| !facts.ssrc_repairs.iter().any(|(repair, _)| repair == ssrc));
         let primary_matches = match declared_primaries.next() {
-            Some(ssrc) => ssrc == primary && declared_primaries.next().is_none(),
+            Some(ssrc) => {
+                declared_primaries.next().is_none()
+                    && (ssrc == primary
+                        || (discovered.is_some() && self.terminal_ssrcs.contains(&ssrc)))
+            }
             None => discovered.is_some(),
         };
         if !primary_matches
@@ -664,18 +691,15 @@ impl IngressOwner {
         {
             return None;
         }
-        let repair_payload_type = facts
-            .repairs
-            .iter()
-            .find_map(|&(repair, target)| (target == codec.payload_type).then_some(repair));
+        let (repair_payload_type, declared_repair_ssrc) =
+            self.repair_binding(facts, primary, codec.payload_type);
         Some(crate::RtpReceiveBinding {
             mid: &facts.mid,
             rid,
             primary_ssrc: primary,
             primary_codec: codec,
             repair_payload_type,
-            declared_repair_ssrc: repair_payload_type
-                .and_then(|_| facts.declared_repair_ssrc(primary)),
+            declared_repair_ssrc,
             receive_extensions: &facts.extensions,
             allow_mixed_extensions: facts.allow_mixed_extensions,
         })
@@ -783,10 +807,8 @@ impl IngressOwner {
         }
 
         if let Some(observe) = observer {
-            let repair_payload_type = facts
-                .repairs
-                .iter()
-                .find_map(|&(repair, primary)| (primary == primary_type).then_some(repair));
+            let (repair_payload_type, declared_repair_ssrc) =
+                self.repair_binding(facts, primary_ssrc, primary_type);
             observe(AuthenticatedRtp {
                 arrival,
                 mid: &facts.mid,
@@ -794,8 +816,7 @@ impl IngressOwner {
                 primary_ssrc,
                 primary_codec,
                 repair_payload_type,
-                declared_repair_ssrc: repair_payload_type
-                    .and_then(|_| facts.declared_repair_ssrc(primary_ssrc)),
+                declared_repair_ssrc,
                 is_repair: repair.is_some(),
                 receive_extensions: &facts.extensions,
                 allow_mixed_extensions: facts.allow_mixed_extensions,
@@ -1874,6 +1895,9 @@ mod tests {
         let mut ingress = rid_ingress(now);
         let facts = ingress.media.get_mut(&0).unwrap();
         facts.rids = Box::new(["q".into()]);
+        facts.rtcp_reduced_size = true;
+        facts.ssrcs = Box::new([11, 12]);
+        facts.ssrc_repairs = Box::new([(12, 11)]);
         let mut alternate = facts.payloads[0].clone();
         alternate.payload_type = 98;
         facts.payloads = Box::new([alternate, facts.payloads[0].clone()]);
@@ -1886,8 +1910,45 @@ mod tests {
         assert!(ingress.typed_receive_binding(11).is_none());
         ingress.accept_rtp(now, rid_packet(22, 1, Some(b'h')), None);
         assert!(ingress.sdp_receive_binding(22).is_none());
-        ingress.retire(11).unwrap();
+        assert_eq!(
+            ingress
+                .sdp_receive_binding(11)
+                .unwrap()
+                .declared_repair_ssrc,
+            Some(12)
+        );
+        let _ = received_rids(&mut ingress);
+        let (_, retired) = ingress.accept_rtcp(
+            now,
+            vec![0x81, 203, 0, 1, 0, 0, 0, 11],
+            PathEpoch::from_value(1),
+            None,
+            |_| {},
+        );
+        assert_eq!(retired, [11, 12]);
         assert!(ingress.sdp_receive_binding(11).is_none());
+        let mut observed = None;
+        ingress.accept_rtp_observed(
+            now,
+            rid_packet(33, 1, Some(b'q')),
+            None,
+            None,
+            Some(&mut |packet| {
+                observed = Some((
+                    packet.primary_ssrc,
+                    packet.repair_payload_type,
+                    packet.declared_repair_ssrc,
+                ));
+            }),
+        );
+        let successor = ingress
+            .sdp_receive_binding(33)
+            .expect("fresh RID after BYE");
+        assert_eq!(successor.declared_repair_ssrc, None);
+        assert_eq!(successor.primary_ssrc, 33);
+        assert_eq!(observed, Some((33, None, None)));
+        assert_eq!(successor.repair_payload_type, None);
+        assert_eq!(received_rids(&mut ingress), [(33, Some("q".into()))]);
     }
 
     #[test]
