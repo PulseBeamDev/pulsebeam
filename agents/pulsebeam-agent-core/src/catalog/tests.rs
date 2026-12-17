@@ -88,6 +88,56 @@ fn shared_pagination_stays_within_the_completed_room_and_cut() {
             .status,
         WatchStatus::ResetRequired
     );
+    // A refresh prefix cannot shift offsets in the previous completed cut.
+    let prefix = CatalogView {
+        view_revision: 8,
+        records: vec![participant("aaron")],
+    };
+    for collecting in [None, Some(&prefix)] {
+        catalogs.apply_shared(
+            "room",
+            CatalogSnapshot {
+                completed: Some(&view),
+                stale: true,
+                collecting,
+            },
+            None,
+        );
+        let retained = catalogs.state(follow).expect("refresh is not a reset");
+        assert_eq!(retained.status, WatchStatus::Stale);
+        let retained = retained.page.unwrap();
+        assert_eq!(retained.participants(), page.participants());
+        assert!(!retained.has_more());
+    }
+    catalogs.apply_shared("room", complete(), None);
+    assert_eq!(catalogs.state(follow).unwrap().status, WatchStatus::Live);
+    let settled = catalogs.apply_shared(
+        "room",
+        CatalogSnapshot {
+            completed: Some(&prefix),
+            stale: false,
+            collecting: None,
+        },
+        None,
+    );
+    assert!(
+        settled
+            .iter()
+            .any(|(owner, state)| *owner == follow && state.status == WatchStatus::ResetRequired)
+    );
+    assert!(catalogs.state(follow).is_none());
+    catalogs.apply_shared("room", complete(), None);
+    let follow = resources.new_owner().unwrap();
+    catalogs
+        .open(
+            follow,
+            "room".into(),
+            WatchConfig {
+                limit: 2,
+                cursor: catalogs.state(first).unwrap().page.unwrap().next_cursor(),
+            },
+        )
+        .unwrap();
     catalogs.disconnect();
     let settled = catalogs.apply_shared("room", complete(), None);
     assert!(

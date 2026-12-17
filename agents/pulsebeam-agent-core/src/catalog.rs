@@ -180,11 +180,8 @@ impl Catalogs {
         problem: Option<&CatalogProblem>,
     ) -> Vec<(TrackOwner, WatchState)> {
         let denied = matches!(problem, Some(CatalogProblem::Rejected(failure)) if failure.code() == wire::FailureCode::PermissionDenied);
-        let view = snapshot.collecting.or(snapshot.completed);
-        let completed = snapshot
-            .completed
-            .filter(|_| !snapshot.stale && snapshot.collecting.is_none());
-        let rows = participants(
+        let mut completed_rows = None;
+        let merged = participants(
             snapshot
                 .completed
                 .into_iter()
@@ -198,8 +195,20 @@ impl Catalogs {
                 return true;
             }
             let continuation = !watch.state.cursor.is_empty();
+            // A prefix can update the first page, but cannot move an offset
+            // issued against a completed cut.
+            let (view, rows) = if continuation {
+                let rows = if let (Some(cut), Some(_)) = (snapshot.completed, snapshot.collecting) {
+                    &*completed_rows.get_or_insert_with(|| participants(cut.records.iter()))
+                } else {
+                    &merged
+                };
+                (snapshot.completed, rows)
+            } else {
+                (snapshot.collecting.or(snapshot.completed), &merged)
+            };
             let offset = if continuation {
-                completed.and_then(|view| {
+                view.and_then(|view| {
                     parse_cursor(&watch.state.cursor, room, epoch, view.view_revision)
                         .filter(|&index| index > 0 && index < rows.len())
                 })
@@ -210,11 +219,9 @@ impl Catalogs {
                 WatchStatus::Failed
             } else if offset.is_none() {
                 WatchStatus::ResetRequired
-            } else if continuation {
-                WatchStatus::Live
-            } else if snapshot.collecting.is_some() {
+            } else if !continuation && snapshot.collecting.is_some() {
                 WatchStatus::Partial
-            } else if snapshot.stale {
+            } else if snapshot.stale || snapshot.collecting.is_some() {
                 WatchStatus::Stale
             } else if snapshot.completed.is_some() {
                 WatchStatus::Live
