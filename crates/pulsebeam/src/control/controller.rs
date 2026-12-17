@@ -201,24 +201,6 @@ impl AuthorizationLease {
             .is_none_or(|room| self.permissions.allows_join(room))
     }
 
-    fn replacing(
-        &self,
-        authorization: VerifiedAuthorization,
-        wall_now: SystemTime,
-        runtime_now: pulsebeam_runtime::time::Instant,
-    ) -> Result<Self, ControllerError> {
-        if !self.matches_identity(&authorization) {
-            return Err(ControllerError::AuthorizationRejected);
-        }
-        let mut next = Self::from_verified(authorization, wall_now, runtime_now)
-            .map_err(|_| ControllerError::AuthorizationExpired)?;
-        next.revision = self
-            .revision
-            .checked_add(1)
-            .ok_or(ControllerError::ServiceUnavailable)?;
-        Ok(next)
-    }
-
     pub(crate) fn deadline(&self) -> pulsebeam_runtime::time::Instant {
         self.deadline
     }
@@ -2252,7 +2234,7 @@ impl ControllerActor {
         if meta.scope.room != verified.room_id {
             return Err(ControllerError::AuthorizationRejected);
         }
-        let previous = meta.authorization.clone();
+        let previous = &meta.authorization;
         if !previous.matches_identity(&verified) {
             return Err(ControllerError::AuthorizationRejected);
         }
@@ -2268,28 +2250,13 @@ impl ControllerActor {
         i64::try_from(verified.expiry.unix_seconds())
             .map_err(|_| ControllerError::AuthorizationRejected)?;
         let participant = verified.participant_id;
-        let lease = previous.replacing(verified, wall_now, runtime_now)?;
-        let revision = lease.revision();
-        self.install_authorization(participant, request.connection_id, &previous, lease)?;
-        Ok(revision)
-    }
-
-    fn install_authorization(
-        &mut self,
-        participant: ParticipantId,
-        connection_id: ConnectionId,
-        previous: &AuthorizationLease,
-        lease: AuthorizationLease,
-    ) -> Result<(), ControllerError> {
-        let meta = self
-            .core
-            .registry
-            .get_incarnation(participant, connection_id)
-            .filter(|meta| &meta.authorization == previous)
-            .ok_or(ControllerError::GrantGone)?;
-        if !previous.matches_identity(&lease.authority) {
-            return Err(ControllerError::AuthorizationRejected);
-        }
+        let connection_id = request.connection_id;
+        let mut lease = AuthorizationLease::from_verified(verified, wall_now, runtime_now)
+            .map_err(|_| ControllerError::AuthorizationExpired)?;
+        lease.revision = previous
+            .revision()
+            .checked_add(1)
+            .ok_or(ControllerError::ServiceUnavailable)?;
         if !lease.allows_current_room() {
             self.terminate_incarnation(
                 participant,
@@ -2299,30 +2266,30 @@ impl ControllerActor {
             );
             return Err(ControllerError::AuthorizationRejected);
         }
+        let changed = (lease.authority != previous.authority)
+            .then_some((lease.authority.project_id, lease.authority.token_id));
+        let previous_deadline = previous.deadline();
         self.observe_native_authorization(connection_id, &lease)?;
         self.authorization_expiries
             .remove(&AuthorizationExpiryWork {
-                deadline: previous.deadline(),
+                deadline: previous_deadline,
                 participant_id: participant,
                 connection_id,
             });
+        let revision = lease.revision();
+        let deadline = lease.deadline();
         self.core
             .registry
-            .update_authorization(&participant, connection_id, lease.clone());
+            .update_authorization(&participant, connection_id, lease);
         self.authorization_expiries.insert(AuthorizationExpiryWork {
-            deadline: lease.deadline(),
+            deadline,
             participant_id: participant,
             connection_id,
         });
-        if lease.authority != previous.authority {
-            log::credential_event(
-                false,
-                lease.authority.project_id,
-                lease.authority.token_id,
-                connection_id,
-            );
+        if let Some((project, token)) = changed {
+            log::credential_event(false, project, token, connection_id);
         }
-        Ok(())
+        Ok(revision)
     }
 }
 
@@ -4311,70 +4278,44 @@ mod replacement_tests {
                     .count(),
                 1
             );
+            let renew = |actor: &mut ControllerActor, grants, expected_revision| {
+                actor.replace_authorization(
+                    ReplaceAuthorization {
+                        authorization: VerifiedAuthorization {
+                            grants,
+                            ..(*lease.authority).clone()
+                        },
+                        connection_id: old,
+                        expected_revision,
+                    },
+                    wall,
+                    now,
+                )
+            };
             let reason = if revoke_join {
-                use pulsebeam_core::auth::grants::{Action, Grant, GrantSet};
-                let mut joined = lease
-                    .replacing((*lease.authority).clone(), wall, now)
-                    .unwrap();
-                joined.permissions = crate::control::permissions::ResourcePermissions::Grants {
-                    joined_room: Some(RoomId::new("terminal-replacement").unwrap()),
-                    grants: GrantSet::new(vec![
-                        Grant::new(
-                            vec!["terminal-replacement".into()],
-                            vec![
-                                Action::Join,
-                                Action::Publish,
-                                Action::Discover,
-                                Action::Subscribe,
-                            ],
-                            None,
-                            None,
-                            None,
-                        )
-                        .unwrap(),
-                    ])
-                    .unwrap(),
-                };
-                actor
-                    .install_authorization(participant, old, &lease, joined.clone())
-                    .unwrap();
-                assert_eq!(
-                    actor
-                        .core
-                        .registry
-                        .get_participant(&participant)
-                        .unwrap()
-                        .authorization,
-                    joined
-                );
+                let joined = full_grants(room.as_str());
+                let revision = renew(&mut actor, joined.clone(), lease.revision()).unwrap();
+                let current = &actor
+                    .core
+                    .registry
+                    .get_incarnation(participant, old)
+                    .unwrap()
+                    .authorization;
+                assert_eq!(current.authority.grants, joined);
+                assert_eq!(current.revision(), revision);
                 assert!(matches!(
-                    actor.install_authorization(participant, old, &lease, lease.clone()),
-                    Err(ControllerError::GrantGone)
+                    renew(&mut actor, full_grants("*"), lease.revision()),
+                    Err(ControllerError::AuthorizationPrecondition { revision: actual }) if actual == revision
                 ));
                 assert!(actor.native_connections.contains_key(&old));
                 assert_eq!(actor.authorization_expiries.len(), 1);
-                let mut next = joined
-                    .replacing((*lease.authority).clone(), wall, now)
-                    .unwrap();
-                next.permissions = crate::control::permissions::ResourcePermissions::Grants {
-                    joined_room: Some(RoomId::new("terminal-replacement").unwrap()),
-                    grants: pulsebeam_core::auth::grants::GrantSet::default(),
-                };
                 assert!(matches!(
-                    actor.install_authorization(participant, old, &joined, next),
+                    renew(&mut actor, Default::default(), revision),
                     Err(ControllerError::AuthorizationRejected)
                 ));
                 assert!(actor.core.registry.get_participant(&participant).is_none());
                 assert!(matches!(
-                    actor.replace_authorization(
-                        ReplaceAuthorization {
-                            authorization: (*lease.authority).clone(),
-                            connection_id: old,
-                            expected_revision: lease.revision(),
-                        },
-                        wall,
-                        now,
-                    ),
+                    renew(&mut actor, full_grants("*"), lease.revision()),
                     Err(ControllerError::GrantGone)
                 ));
                 assert!(actor.core.registry.get_participant(&participant).is_none());
@@ -4463,7 +4404,7 @@ mod replacement_tests {
                     winner
                 );
                 assert!(matches!(
-                    actor.install_authorization(participant, old, &lease, lease.clone()),
+                    renew(&mut actor, full_grants("*"), lease.revision()),
                     Err(ControllerError::GrantGone)
                 ));
                 actor.remove_incarnation(participant, old);
@@ -6774,14 +6715,19 @@ mod replacement_tests {
         ));
         let mut exhausted = current.clone();
         exhausted.revision = u64::MAX;
+        actor
+            .core
+            .registry
+            .update_authorization(&participant_id, connection, exhausted);
         assert!(matches!(
-            exhausted.replacing(
-                narrowed.clone(),
-                now,
-                pulsebeam_runtime::time::Instant::now()
-            ),
+            replace(&mut actor, narrowed.clone(), u64::MAX),
             Err(ControllerError::ServiceUnavailable)
         ));
+        assert!(endpoint.grant_update().is_none());
+        actor
+            .core
+            .registry
+            .update_authorization(&participant_id, connection, current.clone());
         let mut stale = request();
         stale.connection_id = connection_id(2);
         assert!(matches!(
