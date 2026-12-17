@@ -2240,26 +2240,29 @@ impl Agent {
                             && let Some(active) = self.active.as_ref().and_then(Session::webrtc)
                         {
                             let selector = self.selectors.state(owner, Some(&active.state));
-                            let failure = selector.and_then(|selector| match selector.status {
-                                crate::SelectorStatus::Overflow => {
-                                    Some(crate::ffi::ErrorInfo::new(
-                                        crate::ffi::ErrorCode::CapacityExceeded,
-                                        "Data set selector capacity exceeded",
-                                    ))
-                                }
-                                crate::SelectorStatus::Rejected => selector.error,
-                                _ => None,
-                            });
-                            let ready = if let Some(error) = failure {
-                                self.resources.terminate_data_set(owner, error)
-                            } else {
-                                self.resources.revoke_data_set_memberships(owner, |source| {
-                                    self.selectors.contains_data_source(
+                            let ready = match selector.map(|state| (state.status, state.error)) {
+                                Some((crate::SelectorStatus::Overflow, _)) => {
+                                    self.resources.terminate_data_set(
                                         owner,
-                                        &active.state,
-                                        source,
+                                        crate::ffi::ErrorInfo::new(
+                                            crate::ffi::ErrorCode::CapacityExceeded,
+                                            "Data set selector capacity exceeded",
+                                        ),
                                     )
-                                })
+                                }
+                                Some((crate::SelectorStatus::Rejected, Some(error))) => {
+                                    self.resources.terminate_data_set(owner, error)
+                                }
+                                Some((crate::SelectorStatus::Complete, _)) => {
+                                    self.resources.revoke_data_set_memberships(owner, |source| {
+                                        self.selectors.contains_data_source(
+                                            owner,
+                                            &active.state,
+                                            source,
+                                        )
+                                    })
+                                }
+                                _ => false,
                             };
                             if ready {
                                 self.notifications.push_back(Notification::DataReady {

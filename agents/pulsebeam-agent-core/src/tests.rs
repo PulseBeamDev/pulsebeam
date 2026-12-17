@@ -2302,6 +2302,92 @@ fn offer_replacement(agent: &mut Agent, cid: ChannelId) -> Generation {
     generation
 }
 
+fn replace_connection(agent: &mut Agent, old: Generation) -> control::Control {
+    agent.command(AgentCommand::Reconnect).unwrap();
+    let cid = channel(10);
+    let generation = offer_replacement(agent, cid);
+    let (operation, _) = native_request(agent, generation);
+    activate_connection(agent, generation, operation, cid);
+    assert_eq!(
+        next_effect(agent),
+        Effect::Rtc(RtcEffect::Close { generation: old })
+    );
+    control::Control {
+        generation,
+        channel: cid,
+    }
+}
+
+#[test]
+fn pending_selector_during_reconnect_is_not_reliable_source_retirement() {
+    use pulsebeam_proto::state::{self, datagram::Request};
+    let (mut agent, old) = control::connected();
+    let source = subscriber("state", DataDelivery::Reliable);
+    let ResourceResult::Owned { owner } = agent
+        .resource(ResourceCommand::OpenDataSet {
+            room: source.room.clone(),
+            filter: TrackFilter {
+                participant_id: Some(source.participant_id.clone()),
+                track_id: Some(source.topic.clone()),
+            },
+        })
+        .unwrap()
+    else {
+        panic!("set owner")
+    };
+    let install = |agent: &mut Agent, control: &control::Control| {
+        let Request::Resource(request) = control.next(agent) else {
+            panic!("selector")
+        };
+        control.observe(
+            agent,
+            &request,
+            1,
+            state::control_result::Outcome::Selector(Default::default()),
+        );
+        if control.generation != old.generation {
+            control.authorize(agent, 1);
+        }
+        assert_eq!(
+            agent.resource(ResourceCommand::ReadData { owner }).unwrap(),
+            ResourceResult::Event { event: None }
+        );
+        let Request::Selector(page) = control.next(agent) else {
+            panic!("page")
+        };
+        control.selector_page(
+            agent,
+            page,
+            1,
+            vec![state::LogicalSourceAddress {
+                room: source.room.clone(),
+                participant_id: source.participant_id.clone(),
+                kind: state::TrackKind::Data as i32,
+                track_id: source.topic.clone(),
+            }],
+        );
+        control::data_channel(&control.subscribe(agent, &source, native_connection::REMOTE_SOURCE))
+    };
+    let read = |agent: &mut Agent| agent.resource(ResourceCommand::ReadData { owner }).unwrap();
+    let first = install(&mut agent, &old);
+    data_record_input(&mut agent, old.generation, first, 10, b"before");
+    assert!(matches!(
+        read(&mut agent),
+        ResourceResult::Event {
+            event: Some(DataEvent::Message { sequence: 10, .. })
+        }
+    ));
+    let fresh = replace_connection(&mut agent, old.generation);
+    let second = install(&mut agent, &fresh);
+    data_record_input(&mut agent, fresh.generation, second, 11, b"after");
+    assert!(matches!(
+        read(&mut agent),
+        ResourceResult::Event {
+            event: Some(DataEvent::Message { sequence: 11, .. })
+        }
+    ));
+}
+
 #[test]
 fn transport_replacement_preserves_reader_progress_not_queued_payloads() {
     let (mut agent, old) = control::connected();
@@ -2324,21 +2410,8 @@ fn transport_replacement_preserves_reader_progress_not_queued_payloads() {
             })
         ));
     }
-    agent.command(AgentCommand::Reconnect).unwrap();
-    let cid = channel(10);
-    let generation = offer_replacement(&mut agent, cid);
-    let (operation, _) = native_request(&mut agent, generation);
-    activate_connection(&mut agent, generation, operation, cid);
-    assert_eq!(
-        next_effect(&mut agent),
-        Effect::Rtc(RtcEffect::Close {
-            generation: old.generation
-        })
-    );
-    let replacement = control::Control {
-        generation,
-        channel: cid,
-    };
+    let replacement = replace_connection(&mut agent, old.generation);
+    let generation = replacement.generation;
     replacement.authorize(&mut agent, 1);
     let fresh = control::data_channel(&replacement.subscribe(
         &mut agent,
