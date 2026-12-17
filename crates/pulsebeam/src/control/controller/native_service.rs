@@ -983,10 +983,8 @@ impl ControllerActor {
         &mut self,
         connection: ConnectionId,
         result: Result<(), crate::control::native::OutputError>,
-    ) {
-        let Some(service) = self.native_connections.get_mut(&connection) else {
-            return;
-        };
+    ) -> Option<&StateProtocolHandler> {
+        let service = self.native_connections.get_mut(&connection)?;
         let native = &service.handler;
         if result.is_err() || !native.handoff.schedule() {
             tracing::warn!(?result, connection_id = %connection, "native controller observation failed");
@@ -998,7 +996,9 @@ impl ControllerActor {
             let deadline = pulsebeam_runtime::time::Instant::now();
             service.deadline = Some(deadline);
             self.native_deadlines.insert((deadline, connection));
+            return None;
         }
+        Some(native)
     }
 
     pub(super) fn observe_native_source(&mut self, meta: &crate::track::TrackMeta, appeared: bool) {
@@ -1036,27 +1036,26 @@ impl ControllerActor {
         &mut self,
         connection: ConnectionId,
         lease: &AuthorizationLease,
-    ) {
-        let Some(NativeService {
-            handler: native, ..
-        }) = self.native_connections.get_mut(&connection)
-        else {
-            return;
-        };
+    ) -> Result<(), ControllerError> {
+        let native = self
+            .native_connections
+            .get_mut(&connection)
+            .ok_or(ControllerError::GrantGone)?;
         let result = match lease.native_expiry() {
-            Ok(expiry) => {
-                native
-                    .model
-                    .authorization(expiry, lease.revision, lease.permissions().clone())
-            }
+            Ok(expiry) => native.handler.model.authorization(
+                expiry,
+                lease.revision,
+                lease.permissions().clone(),
+            ),
             Err(_) => Err(crate::control::native::OutputError::InvalidObservation),
         };
-        if result.is_ok() {
-            native
-                .handoff
-                .replace_grant(lease.revision(), lease.expiry());
-        }
-        self.finish_native_observation(connection, result.map(|_| ()));
+        let native = self
+            .finish_native_observation(connection, result.map(|_| ()))
+            .ok_or(ControllerError::GrantGone)?;
+        native
+            .handoff
+            .replace_grant(lease.revision(), lease.expiry());
+        Ok(())
     }
 }
 

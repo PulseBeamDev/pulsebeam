@@ -2280,6 +2280,7 @@ impl ControllerActor {
             );
             return Err(ControllerError::AuthorizationRejected);
         }
+        self.observe_native_authorization(connection_id, &lease)?;
         self.authorization_expiries
             .remove(&AuthorizationExpiryWork {
                 deadline: previous.deadline(),
@@ -2302,7 +2303,6 @@ impl ControllerActor {
                 connection_id,
             );
         }
-        self.observe_native_authorization(connection_id, &lease);
         Ok(())
     }
 }
@@ -4113,32 +4113,49 @@ mod replacement_tests {
                 SystemTime::now(),
             )
             .unwrap();
-        let (handoff, endpoint) = super::super::native::handoff::pair(
-            connection,
-            actor.native_ready_tx.clone(),
-            crate::entity::fixture_authorization_expiry(),
-        );
-        let native = StateProtocolHandler::new(
-            participant,
-            Some(room),
-            None,
-            handoff,
-            crate::control::native::fixture::web_resources(),
-        );
-        assert!(native.model.deadline().is_none());
+        let mut endpoint = native_endpoint(&mut actor, connection, participant, room);
+        let service = actor.native_connections.get_mut(&connection).unwrap();
+        assert!(service.handler.model.deadline().is_none());
         let previous = pulsebeam_runtime::time::Instant::now() + Duration::from_secs(60);
-        actor.native_connections.insert(
-            connection,
-            NativeService {
-                handler: native,
-                deadline: Some(previous),
-            },
-        );
+        service.deadline = Some(previous);
         actor.native_deadlines.insert((previous, connection));
 
+        let mut authorization = (*actor
+            .core
+            .registry
+            .get_participant(&participant)
+            .unwrap()
+            .authorization
+            .authority)
+            .clone();
+        authorization.token_id = "00000000-0000-4000-8000-000000000002".parse().unwrap();
+        let result = actor.replace_authorization(
+            ReplaceAuthorization {
+                authorization,
+                connection_id: connection,
+                expected_revision: 1,
+            },
+            SystemTime::now(),
+            pulsebeam_runtime::time::Instant::now(),
+        );
+        assert!(
+            matches!(result, Err(ControllerError::GrantGone)),
+            "{result:?}"
+        );
+        assert!(endpoint.failed());
+        assert!(endpoint.grant_update().is_none());
+        assert_eq!(
+            actor
+                .core
+                .registry
+                .get_participant(&participant)
+                .unwrap()
+                .authorization
+                .revision(),
+            1
+        );
         actor.wake_lookup_cohort((1..=u8::MAX).map(connection_id));
         assert!(actor.has_ready_egress());
-        assert!(endpoint.failed());
         assert_eq!(actor.native_deadlines.len(), 1);
         assert!(!actor.native_deadlines.contains(&(previous, connection)));
         actor.service_native_connections();
@@ -4684,6 +4701,33 @@ mod replacement_tests {
         });
     }
 
+    fn native_endpoint(
+        actor: &mut ControllerActor,
+        connection: ConnectionId,
+        participant_id: ParticipantId,
+        room_id: RoomId,
+    ) -> super::super::native::handoff::EndpointHandoff {
+        let (handoff, endpoint) = super::super::native::handoff::pair(
+            connection,
+            actor.native_ready_tx.clone(),
+            crate::entity::fixture_authorization_expiry(),
+        );
+        actor.native_connections.insert(
+            connection,
+            NativeService {
+                handler: StateProtocolHandler::new(
+                    participant_id,
+                    Some(room_id),
+                    None,
+                    handoff,
+                    crate::control::native::fixture::web_resources(),
+                ),
+                deadline: None,
+            },
+        );
+        endpoint
+    }
+
     fn connection_id(sequence: u8) -> ConnectionId {
         ConnectionId::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, sequence])
     }
@@ -4746,25 +4790,7 @@ mod replacement_tests {
                 UNIX_EPOCH,
             )
             .unwrap();
-        let (handoff, _old) = super::super::native::handoff::pair(
-            connection_id(1),
-            actor.native_ready_tx.clone(),
-            crate::entity::fixture_authorization_expiry(),
-        );
-        let handler = StateProtocolHandler::new(
-            participant_id,
-            Some(room_id),
-            None,
-            handoff,
-            crate::control::native::fixture::web_resources(),
-        );
-        actor.native_connections.insert(
-            connection_id(1),
-            NativeService {
-                handler,
-                deadline: None,
-            },
-        );
+        let _old = native_endpoint(&mut actor, connection_id(1), participant_id, room_id);
         let transport = actor.core.reserve_transport(SocketId::new(0));
         actor
             .commit_reserved_candidate(
@@ -4785,6 +4811,7 @@ mod replacement_tests {
             )
             .unwrap();
         assert!(actor.retiring_native.contains_key(&connection_id(1)));
+        let _current = native_endpoint(&mut actor, connection_id(2), participant_id, room_id);
         let authorization = VerifiedAuthorization {
             token_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
             grants: full_grants("*"),
@@ -6461,6 +6488,7 @@ mod replacement_tests {
                         .is_err()
                 );
             }
+            let _endpoint = native_endpoint(&mut actor, connection, participant, room);
             let mut finish = |token: &str| {
                 let verified = authenticate(token).authorize_room(room).unwrap();
                 let _ = actor.replace_authorization(
@@ -6547,24 +6575,7 @@ mod replacement_tests {
                 now,
             )
             .unwrap();
-        let (handoff, mut endpoint) = super::super::native::handoff::pair(
-            connection,
-            actor.native_ready_tx.clone(),
-            crate::entity::fixture_authorization_expiry(),
-        );
-        actor.native_connections.insert(
-            connection,
-            NativeService {
-                handler: StateProtocolHandler::new(
-                    participant_id,
-                    Some(room_id),
-                    None,
-                    handoff,
-                    crate::control::native::fixture::web_resources(),
-                ),
-                deadline: None,
-            },
-        );
+        let mut endpoint = native_endpoint(&mut actor, connection, participant_id, room_id);
         let verified = VerifiedAuthorization {
             token_id: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
             grants: full_grants("*"),
