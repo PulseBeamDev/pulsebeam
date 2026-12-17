@@ -14,12 +14,13 @@ from zipfile import ZipFile
 
 from proof_receipt import ReceiptError, candidate_sha256, proof_identity
 from qa_evidence import (CATALOG_OWNER, CATALOG_WIRE, CONFIG, DIRECTED_REPLAY_OWNER, MISSING_CLAIM_OWNER,
-                         MISSING_CLAIM_TOKEN, NATIVELINK_ENDPOINT, PROOF_OUTPUT, REGIONAL_OWNERS,
+                         MISSING_CLAIM_TOKEN, PROOF_OUTPUT, REGIONAL_OWNERS,
                          REGIONAL_PACKAGE, REGIONAL_SIMULATIONS, REGIONAL_SUITE, SIM_MANIFEST, SIM_REPLAY_TARGETS,
                          SUITE, ZIP_OUTPUT, MissingMediaClaim, Proof, check, check_regional, main,
                          media_matches, media_missing_claim_control, read_proof, read_witness, sha256)
 
 
+NATIVELINK_ENDPOINT = "grpcs://127.0.0.1:50051"
 CANDIDATE = "c" * 40
 INVOCATION = "15ac9d46-b57b-47fc-820d-7a379179c9a7"
 CONFIG_ID = "a" * 64
@@ -166,6 +167,8 @@ class EvidenceContract(EvidenceFixture):
             ("buildMetadata", "metadata", {"QA_CANDIDATE": "b" * 40}, "wrong BEP candidate"),
             ("workspaceStatus", "item", [{"key": "STABLE_SIM_DIRTY", "value": "true"}], "clean requested candidate"),
             ("optionsParsed", "cmdLine", ["--config=local"], "expected only the nativelink configuration"),
+            ("optionsParsed", "cmdLine", ["--config=nativelink", "--remote_executor=grpc://127.0.0.1:50051",
+                                          f"--remote_cache={NATIVELINK_ENDPOINT}"], "wrong effective nativelink remote_executor"),
         ]:
             with self.subTest(field=field):
                 original = deepcopy(self.events)

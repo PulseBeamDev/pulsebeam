@@ -20,7 +20,7 @@ from proof_receipt import ReceiptError, check_receipt, proof_identity, require
 
 SUITE = "//:test"
 CONFIG = "nativelink"
-NATIVELINK_ENDPOINT = "grpc://127.0.0.1:50051"
+NATIVELINK_ENDPOINT = "grpcs://127.0.0.1:50051"
 ZIP_OUTPUT = "test.outputs__outputs.zip"
 PROOF_OUTPUT = "proof_receipt.json"
 SHA256 = re.compile(r"[0-9a-f]{64}")
