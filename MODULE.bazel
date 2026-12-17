@@ -201,7 +201,7 @@ oci = use_extension("@rules_oci//oci:extensions.bzl", "oci")
 oci.pull(
     name = "distroless",
     image = "gcr.io/distroless/cc-debian13",
-    digest = "sha256:1ca671d851d5cd39326d095b949a1d4e6ec836f59c5022b21efcd2773bd3a6d5",
+    digest = "sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd",
     platforms = ["linux/amd64"],
 )
 use_repo(oci, "distroless", "distroless_linux_amd64")
