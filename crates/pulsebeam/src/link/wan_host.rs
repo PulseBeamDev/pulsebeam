@@ -2,7 +2,7 @@
 //! fixed peer path and publishes only after exact installation receipts.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io,
     net::SocketAddr,
     num::{NonZeroU16, NonZeroU32, NonZeroUsize},
@@ -14,7 +14,7 @@ use pulsebeam_core::{
     rtp_nack::{NackSchedule, Timing},
 };
 use pulsebeam_link::{
-    LinkTime, NetworkId, ReceiveTime,
+    NetworkId,
     wan::{
         self, Binding, Direction, Lease, Purpose, SocketOutcome, Staged, Submission, WindowSpec,
     },
@@ -211,9 +211,16 @@ impl Drop for LiveReceive {
     }
 }
 
+struct Datagram {
+    bytes: Box<[u8]>,
+    arrival: Instant,
+    ecn: Option<wan::Ecn>,
+}
+
 pub(crate) struct WanHost {
     id: NetworkId,
     origin: Instant,
+    input: VecDeque<Datagram>,
     socket: UdpSocket,
     driver: wan::Driver,
     receives: BTreeMap<NonZeroU32, LiveReceive>,
@@ -242,6 +249,7 @@ impl WanHost {
         Self {
             id,
             origin,
+            input: VecDeque::new(),
             socket,
             driver,
             receives: BTreeMap::new(),
@@ -320,58 +328,51 @@ impl WanHost {
 
         let binding = self.binding();
         let local = self.socket.local_addr();
-        let input = match self.socket.try_recv_batch() {
-            Ok(batch) => batch
-                .iter()
-                .filter(|packet| packet.source == binding.peer && packet.destination == local)
-                .take(RECEIVE_BUDGET)
-                .map(|packet| {
-                    (
-                        Box::<[u8]>::from(packet.payload),
-                        ReceiveTime {
-                            monotonic: LinkTime::from_nanos(
-                                u64::try_from(
-                                    packet
-                                        .received_at
-                                        .monotonic
-                                        .saturating_duration_since(self.origin)
-                                        .as_nanos(),
-                                )
-                                .unwrap_or(u64::MAX),
-                            ),
-                            wall: Some(packet.received_at.wall),
-                        },
-                        packet.ecn.map(|ecn| match ecn {
-                            pulsebeam_udp::Ecn::NotEct => wan::Ecn::NotEct,
-                            pulsebeam_udp::Ecn::Ect1 => wan::Ecn::Ect1,
-                            pulsebeam_udp::Ecn::Ect0 => wan::Ecn::Ect0,
-                            pulsebeam_udp::Ecn::Ce => wan::Ecn::Ce,
+        // Retain at most one kernel batch. GRO can yield more logical
+        // datagrams than we can authenticate in a turn.
+        if self.input.is_empty() {
+            match self.socket.try_recv_batch() {
+                Ok(batch) => self.input.extend(
+                    batch
+                        .iter()
+                        .filter(|packet| {
+                            packet.source == binding.peer && packet.destination == local
+                        })
+                        .map(|packet| Datagram {
+                            bytes: packet.payload.into(),
+                            arrival: packet.received_at.monotonic,
+                            ecn: packet.ecn.map(|ecn| match ecn {
+                                pulsebeam_udp::Ecn::NotEct => wan::Ecn::NotEct,
+                                pulsebeam_udp::Ecn::Ect1 => wan::Ecn::Ect1,
+                                pulsebeam_udp::Ecn::Ect0 => wan::Ecn::Ect0,
+                                pulsebeam_udp::Ecn::Ce => wan::Ecn::Ce,
+                            }),
                         }),
-                    )
-                })
-                .collect::<Vec<_>>(),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Vec::new(),
-            Err(error) => return Err(error.into()),
-        };
-        for (bytes, observed, ecn) in input {
+                ),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        for _ in 0..RECEIVE_BUDGET {
+            let Some(Datagram {
+                bytes,
+                arrival,
+                ecn,
+            }) = self.input.pop_front()
+            else {
+                break;
+            };
             #[cfg(feature = "sim")]
             let Some(bytes) = self.filter_simulated_loss(local, binding.peer, bytes, ecn) else {
                 continue;
             };
-            self.receive_datagram(now, binding, &bytes, observed, ecn)?;
+            self.receive_datagram(now, binding, &bytes, arrival, ecn)?;
         }
         #[cfg(feature = "sim")]
         if crate::sim_metrics::wan_repair::active(binding.peer, local)
             && let Some((bytes, ecn)) = crate::sim_metrics::wan_repair::release_original(self.id)
         {
-            let elapsed = now.saturating_duration_since(self.origin);
-            let observed = ReceiveTime {
-                monotonic: LinkTime::from_nanos(
-                    u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
-                ),
-                wall: None,
-            };
-            self.receive_datagram(now, binding, &bytes, observed, ecn)?;
+            self.receive_datagram(now, binding, &bytes, now, ecn)?;
         }
         self.send_pending_nacks(now);
         self.drain_media(now);
@@ -480,7 +481,7 @@ impl WanHost {
         now: Instant,
         binding: Binding,
         bytes: &[u8],
-        observed: ReceiveTime,
+        arrival: Instant,
         ecn: Option<wan::Ecn>,
     ) -> Result<(), Error> {
         let socket = &mut self.socket;
@@ -504,7 +505,7 @@ impl WanHost {
                         image.repaired.then_some(bytes),
                     );
                 }
-                self.deliver(image, observed, now);
+                self.deliver(image, arrival, now);
             }
             Ok(Some(wan::Ingress::Feedback(requests))) => {
                 #[cfg(feature = "sim")]
@@ -637,6 +638,9 @@ impl WanHost {
     }
 
     async fn ready(&mut self) -> Result<(), Error> {
+        if !self.input.is_empty() {
+            return Ok(());
+        }
         let deadline = self.next_deadline();
         let blocked = self.driver.control_write_blocked() || self.egress.socket_write_blocked();
         let timer = async {
@@ -672,14 +676,11 @@ impl WanHost {
         }
     }
 
-    fn deliver(&mut self, image: wan::Received, observed: ReceiveTime, now: Instant) {
+    fn deliver(&mut self, image: wan::Received, arrival: Instant, now: Instant) {
         let spec = image.route.spec();
         let packet = image.packet;
-        let Some(arrival) = self.origin.checked_add(std::time::Duration::from_nanos(
-            observed.monotonic.as_nanos(),
-        )) else {
-            return;
-        };
+        // The kernel receive timestamp can follow the start of this turn.
+        let now = now.max(arrival);
         #[cfg(feature = "sim")]
         if image.repaired {
             crate::sim_metrics::record_wan_rtx(

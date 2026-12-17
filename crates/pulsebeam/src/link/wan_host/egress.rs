@@ -1030,6 +1030,14 @@ impl Egress {
             .as_mut()
     }
 
+    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
+    pub(super) fn take_returned_repair(&mut self) -> Option<(u64, OwnedPacket)> {
+        let Lanes([_, _, _, lane]) = &mut self.inbox.as_mut()?.lanes;
+        let returned = lane.try_recv().ok()?;
+        assert!(matches!(returned.mode, MediaMode::Rtx(_)));
+        Some((returned.position, returned.packet))
+    }
+
     pub(super) fn evict_payload(&mut self, label: NonZeroU32, binding: BindingId, position: u64) {
         if let Some(sent) = self
             .history(label, binding)

@@ -294,399 +294,447 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
 async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
     use pulsebeam_core::fabric::{Extension, ExtensionKind};
 
-    let (mut left, mut right, mut control) = ready_pair().await.unwrap();
-    let (mut onward, mut terminal, mut onward_control) = ready_pair().await.unwrap();
-    let (outbound, outbound_commands, outbound_media) =
-        command_channel(onward.id, crate::fabric::Control::new());
-    onward.commands = Some(outbound_commands);
-    onward.egress.inbox = Some(outbound_media);
-    onward.egress.protected_egress_bps = NonZeroU64::new(1_000_000);
-    let (terminal_commands, inbox, _terminal_media) =
-        command_channel(terminal.id, crate::fabric::Control::new());
-    terminal.commands = Some(inbox);
-    let (commands, inbox, _media) = command_channel(right.id, crate::fabric::Control::new());
-    right.commands = Some(inbox);
-    let mut now = Instant::now();
-    let expires = now + Duration::from_secs(2);
-    let ssrc = NonZeroU32::new(0x0506_0708).unwrap();
-    let start = (1 << 32) | 0x18000;
-    let dd = ExtensionKind::DependencyDescriptor;
-    let window = Window::new(Profile::H264, start, 1, ssrc, dd.bit()).unwrap();
-    let authority = NonZeroU64::MIN;
-    let stage = |commands: &Commands, control: &mut LinkControl, window: Window, rtx| {
-        let mut fabric = crate::fabric::Control::new();
-        let mut spawned = fabric.capture_publication_actor();
-        let publication =
-            crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Video, "protected");
-        let emission = Emission::new(Profile::H264, &[dd]).unwrap();
-        let owner =
-            crate::fabric::Import::new(&fabric, publication, emission, authority, None).unwrap();
-        let actor =
-            pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
-        let input = LiveInput {
-            ingress: pulsebeam_link::FabricIngress {
-                association: commands.peer(),
-                key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
-            },
-            publication,
-            emission,
-            incarnation: authority,
-            window,
-            sequence_anchor: start,
-        };
-        let cutoff = control.reserve_wan_binding(commands.peer()).unwrap();
-        let deadline = wan::LiveDeadline::new(expires.into_std());
-        let activity = ReceiveActivity::new(true);
-        let (report, receipt) = oneshot::channel();
-        commands
-            .try_send(ReceiveCommand {
-                publication: commands.import(owner.clone()),
-                deadline: deadline.clone(),
-                timing: None,
-                activity: Some(activity.clone()),
-                rtx,
-                input,
-                cutoff: cutoff.clone(),
-                report,
-            })
-            .unwrap();
-        (
-            receipt, activity, actor, owner, input, cutoff, deadline, fabric,
-        )
-    };
-    let repair_ssrc = ssrc.saturating_add(3);
-    let (mut active, warm, mut actor, owner, input, inbound, lease, fabric) =
-        stage(&commands, &mut control, window, Some(repair_ssrc));
-    assert!(matches!(
-        active.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    ));
-    right.poll(now).unwrap();
-    assert_eq!(active.try_recv().unwrap().unwrap(), window);
-    assert_eq!(warm.last_observed(), None);
-    let (mut duplicate, _, _actor, _owner, _, rejected, _, _) =
-        stage(&commands, &mut control, window, None);
-    right.poll(now).unwrap();
-    assert!(duplicate.try_recv().unwrap().is_err());
-    assert!(!rejected.is_live());
-    assert!(inbound.is_live());
-
-    let spec = WindowSpec {
-        authority,
-        direction: Direction::Send,
-        start,
-        ssrc,
-        purpose: Purpose::Live,
-        expires: expires.into_std(),
-    };
-    let downstream_label = ssrc.saturating_add(1);
-    let alias = downstream_label.saturating_add(1);
-    let downstream = Window::new(
-        Profile::H264,
-        start,
-        window.forms(),
-        downstream_label,
-        dd.bit(),
-    )
-    .unwrap();
-    let (mut receipt, downstream_receive, _sink, _terminal_owner, _, _, _, _) = stage(
-        &terminal_commands,
-        &mut onward_control,
-        downstream,
-        Some(alias),
-    );
-    terminal.poll(now).unwrap();
-    assert_eq!(receipt.try_recv().unwrap().unwrap(), downstream);
-    assert_eq!(downstream_receive.last_observed(), None);
-    let cutoff = onward_control.reserve_wan_binding(onward.id).unwrap();
-    let mut pending = outbound
-        .install_send(
-            cutoff,
-            downstream,
-            SendAck {
-                rtx: Some(alias),
-                ..downstream.into()
-            },
-            WindowSpec {
-                ssrc: downstream_label,
-                ..spec
-            },
-            SendPolicy::Protected {
-                wire_bps: NonZeroU64::new(1_000_000).unwrap(),
-            },
-            Some(SendParent::transit(commands.upstream(
-                input,
-                inbound.clone(),
-                lease.clone(),
-            ))),
-        )
-        .unwrap();
-    onward.poll(now).unwrap();
-    let std::task::Poll::Ready(Some(output)) = pending.poll() else {
-        panic!("warm transit reservation required")
-    };
-    let local = owner.independent(None).unwrap();
-    let viewer = ConnectionId::new();
-    let (sink, mut playback) = fabric.subscriber(viewer, None).unwrap();
-    let viewing = fabric
-        .try_install(
-            &local.publisher().source(),
-            &sink,
-            crate::fabric::subscriber::Subscriber::new(viewer, input.publication),
-        )
-        .unwrap();
-    let (result, mut installed) = oneshot::channel();
-    owner.publisher().source().export(output.clone(), result);
-    crate::fabric::turn(&mut actor);
-    assert!(installed.try_recv().unwrap());
-
-    let sender = left
-        .driver
-        .stage(now.into_std(), left.binding(), spec, window, None)
-        .unwrap();
-    left.driver
-        .activate(now.into_std(), sender, window, spec, Some(repair_ssrc))
-        .unwrap();
-    let position = start + 2;
-    let packet = |bytes| {
-        FabricPacket::new(
-            Header {
-                profile: Profile::H264,
-                marker: true,
-                sequence: u32::try_from(position & u64::from(u32::MAX)).unwrap(),
-                timestamp: 9000,
-            },
-            &[Extension {
-                kind: dd,
-                value: &[0xc0, 0, 0],
-            }],
-            vec![0x65; bytes].into(),
-        )
-        .unwrap()
-    };
-    assert!(!output.try_send(now, expires, position, packet(1195)));
-    let packet = packet(1194);
-    let protected_len = Window::protected_len(&packet).unwrap();
-    assert_eq!(protected_len + size_of::<u16>(), wan::MAX_DATAGRAM_BYTES);
-    assert!(
-        onward
-            .protection_funding(
-                now,
-                output.cutoff().id(),
-                downstream,
-                expires,
-                protected_len
-            )
-            .is_some()
-    );
-    assert_eq!(downstream_receive.last_observed(), None);
-    let prepared = left.prepare(now, sender, position, &packet).unwrap();
-    assert!(matches!(
-        submit_paced(&mut left, &mut now, prepared).await,
-        Submission::Accepted { .. }
-    ));
-    pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
-        .await
-        .unwrap()
-        .unwrap();
-    right.poll(now).unwrap();
-    assert_eq!(warm.last_observed(), Some(now));
-    crate::fabric::turn(&mut actor);
-    assert!(viewing.is_live());
-    assert!(playback.try_receive().is_none());
-    drop(local);
-    assert!(!viewing.is_live());
-    assert!(output.is_live());
-    let parent = ParentSend {
-        cutoff: output.cutoff(),
-        window: downstream,
-    };
-    assert!(onward.egress.emitted(now, &parent, position).is_none());
-    let primary = terminal.receives[&downstream_label].window;
-    pulsebeam_runtime::time::timeout(Duration::from_millis(500), async {
-        // Drop B's actual primary before C can authenticate it.
-        loop {
-            let at = Instant::now();
-            onward.poll(at).unwrap();
-            if let Ok(batch) = terminal.socket.try_recv_batch()
-                && batch.iter().any(|datagram| {
-                    datagram.payload.len() == protected_len
-                        && datagram.payload.get(8..12)
-                            == Some(downstream_label.get().to_be_bytes().as_slice())
+    for fenced in [false, true] {
+        let (mut left, mut right, mut control) = ready_pair().await.unwrap();
+        let (mut onward, mut terminal, mut onward_control) = ready_pair().await.unwrap();
+        let (outbound, outbound_commands, outbound_media) =
+            command_channel(onward.id, crate::fabric::Control::new());
+        onward.commands = Some(outbound_commands);
+        onward.egress.inbox = Some(outbound_media);
+        onward.egress.protected_egress_bps = NonZeroU64::new(1_000_000);
+        let (terminal_commands, inbox, _terminal_media) =
+            command_channel(terminal.id, crate::fabric::Control::new());
+        terminal.commands = Some(inbox);
+        let (commands, inbox, _media) = command_channel(right.id, crate::fabric::Control::new());
+        right.commands = Some(inbox);
+        let mut now = Instant::now();
+        let expires = now + Duration::from_secs(2);
+        let ssrc = NonZeroU32::new(0x0506_0708).unwrap();
+        let start = (1 << 32) | 0x18000;
+        let dd = ExtensionKind::DependencyDescriptor;
+        let window = Window::new(Profile::H264, start, 1, ssrc, dd.bit()).unwrap();
+        let authority = NonZeroU64::MIN;
+        let stage = |commands: &Commands, control: &mut LinkControl, window: Window, rtx| {
+            let mut fabric = crate::fabric::Control::new();
+            let mut spawned = fabric.capture_publication_actor();
+            let publication = crate::entity::fixture_publication(
+                ConnectionId::new(),
+                TrackKind::Video,
+                "protected",
+            );
+            let emission = Emission::new(Profile::H264, &[dd]).unwrap();
+            let owner = crate::fabric::Import::new(&fabric, publication, emission, authority, None)
+                .unwrap();
+            let actor =
+                pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
+            let input = LiveInput {
+                ingress: pulsebeam_link::FabricIngress {
+                    association: commands.peer(),
+                    key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
+                },
+                publication,
+                emission,
+                incarnation: authority,
+                window,
+                sequence_anchor: start,
+            };
+            let cutoff = control.reserve_wan_binding(commands.peer()).unwrap();
+            let deadline = wan::LiveDeadline::new(expires.into_std());
+            let activity = ReceiveActivity::new(true);
+            let (report, receipt) = oneshot::channel();
+            commands
+                .try_send(ReceiveCommand {
+                    publication: commands.import(owner.clone()),
+                    deadline: deadline.clone(),
+                    timing: None,
+                    activity: Some(activity.clone()),
+                    rtx,
+                    input,
+                    cutoff: cutoff.clone(),
+                    report,
                 })
-            {
-                break;
-            }
-            pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
-        }
-        assert!(!downstream_receive.observed());
-        assert!(
-            terminal
-                .driver
-                .send_nack(
-                    Instant::now().into_std(),
-                    primary,
-                    (0x8002, 0),
-                    &mut |destination, bytes| send(&mut terminal.socket, destination, bytes, false)
-                )
-                .unwrap()
-        );
-        loop {
-            let at = Instant::now();
-            onward.poll(at).unwrap();
-            terminal.poll(at).unwrap();
-            if downstream_receive.observed() {
-                break;
-            }
-            pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .unwrap();
+                .unwrap();
+            (
+                receipt, activity, actor, owner, input, cutoff, deadline, fabric,
+            )
+        };
+        let repair_ssrc = ssrc.saturating_add(3);
+        let (mut active, warm, mut actor, owner, input, inbound, lease, fabric) =
+            stage(&commands, &mut control, window, Some(repair_ssrc));
+        assert!(matches!(
+            active.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        right.poll(now).unwrap();
+        assert_eq!(active.try_recv().unwrap().unwrap(), window);
+        assert_eq!(warm.last_observed(), None);
+        let (mut duplicate, _, _actor, _owner, _, rejected, _, _) =
+            stage(&commands, &mut control, window, None);
+        right.poll(now).unwrap();
+        assert!(duplicate.try_recv().unwrap().is_err());
+        assert!(!rejected.is_live());
+        assert!(inbound.is_live());
 
-    now = Instant::now();
-    assert_eq!(
-        terminal.receives[&downstream_label]
-            .repair
-            .as_ref()
-            .unwrap()
-            .bounds,
-        Some((position, position))
-    );
-    let send_pli = |host: &mut WanHost, at: Instant| {
-        assert!(
-            host.driver
-                .send_pli(at.into_std(), primary, &mut |destination, bytes| send(
-                    &mut host.socket,
-                    destination,
-                    bytes,
-                    false
-                ))
-                .unwrap()
+        let spec = WindowSpec {
+            authority,
+            direction: Direction::Send,
+            start,
+            ssrc,
+            purpose: Purpose::Live,
+            expires: expires.into_std(),
+        };
+        let downstream_label = ssrc.saturating_add(1);
+        let alias = downstream_label.saturating_add(1);
+        let downstream = Window::new(
+            Profile::H264,
+            start,
+            window.forms(),
+            downstream_label,
+            dd.bit(),
+        )
+        .unwrap();
+        let (mut receipt, downstream_receive, _sink, _terminal_owner, _, _, _, _) = stage(
+            &terminal_commands,
+            &mut onward_control,
+            downstream,
+            Some(alias),
         );
-    };
-    send_pli(&mut terminal, now);
-    let receive_pli = async |onward: &mut WanHost, right: &mut WanHost| {
-        pulsebeam_runtime::time::timeout(Duration::from_secs(1), async {
-            onward.socket.readable().await.unwrap();
-            onward.poll(now).unwrap();
-            assert!(right.commands.as_mut().unwrap().readable().await);
+        terminal.poll(now).unwrap();
+        assert_eq!(receipt.try_recv().unwrap().unwrap(), downstream);
+        assert_eq!(downstream_receive.last_observed(), None);
+        let cutoff = onward_control.reserve_wan_binding(onward.id).unwrap();
+        let mut pending = outbound
+            .install_send(
+                cutoff,
+                downstream,
+                SendAck {
+                    rtx: Some(alias),
+                    ..downstream.into()
+                },
+                WindowSpec {
+                    ssrc: downstream_label,
+                    ..spec
+                },
+                SendPolicy::Protected {
+                    wire_bps: NonZeroU64::new(1_000_000).unwrap(),
+                },
+                Some(SendParent::transit(commands.upstream(
+                    input,
+                    inbound.clone(),
+                    lease.clone(),
+                ))),
+            )
+            .unwrap();
+        onward.poll(now).unwrap();
+        let std::task::Poll::Ready(Some(output)) = pending.poll() else {
+            panic!("warm transit reservation required")
+        };
+        let local = owner.independent(None).unwrap();
+        let viewer = ConnectionId::new();
+        let (sink, mut playback) = fabric.subscriber(viewer, None).unwrap();
+        let viewing = fabric
+            .try_install(
+                &local.publisher().source(),
+                &sink,
+                crate::fabric::subscriber::Subscriber::new(viewer, input.publication),
+            )
+            .unwrap();
+        let (result, mut installed) = oneshot::channel();
+        owner.publisher().source().export(output.clone(), result);
+        crate::fabric::turn(&mut actor);
+        assert!(installed.try_recv().unwrap());
+
+        let sender = left
+            .driver
+            .stage(now.into_std(), left.binding(), spec, window, None)
+            .unwrap();
+        left.driver
+            .activate(now.into_std(), sender, window, spec, Some(repair_ssrc))
+            .unwrap();
+        let position = start + 2;
+        let packet = |bytes| {
+            FabricPacket::new(
+                Header {
+                    profile: Profile::H264,
+                    marker: true,
+                    sequence: u32::try_from(position & u64::from(u32::MAX)).unwrap(),
+                    timestamp: 9000,
+                },
+                &[Extension {
+                    kind: dd,
+                    value: &[0xc0, 0, 0],
+                }],
+                vec![0x65; bytes].into(),
+            )
+            .unwrap()
+        };
+        assert!(!output.try_send(now, expires, position, packet(1195)));
+        let packet = packet(1194);
+        let protected_len = Window::protected_len(&packet).unwrap();
+        assert_eq!(protected_len + size_of::<u16>(), wan::MAX_DATAGRAM_BYTES);
+        assert!(
+            onward
+                .protection_funding(
+                    now,
+                    output.cutoff().id(),
+                    downstream,
+                    expires,
+                    protected_len
+                )
+                .is_some()
+        );
+        assert_eq!(downstream_receive.last_observed(), None);
+        let prepared = left.prepare(now, sender, position, &packet).unwrap();
+        assert!(matches!(
+            submit_paced(&mut left, &mut now, prepared).await,
+            Submission::Accepted { .. }
+        ));
+        pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        right.poll(now).unwrap();
+        assert!(warm.last_observed().is_some_and(|arrival| arrival >= now));
+        crate::fabric::turn(&mut actor);
+        assert!(viewing.is_live());
+        assert!(playback.try_receive().is_none());
+        drop(local);
+        assert!(!viewing.is_live());
+        assert!(output.is_live());
+        let parent = ParentSend {
+            cutoff: output.cutoff(),
+            window: downstream,
+        };
+        assert!(onward.egress.emitted(now, &parent, position).is_none());
+        let primary = terminal.receives[&downstream_label].window;
+        pulsebeam_runtime::time::timeout(Duration::from_millis(500), async {
+            // Drop B's actual primary before C can authenticate it.
+            loop {
+                let at = Instant::now();
+                onward.poll(at).unwrap();
+                if let Ok(batch) = terminal.socket.try_recv_batch()
+                    && batch.iter().any(|datagram| {
+                        datagram.payload.len() == protected_len
+                            && datagram.payload.get(8..12)
+                                == Some(downstream_label.get().to_be_bytes().as_slice())
+                    })
+                {
+                    break;
+                }
+                pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(!downstream_receive.observed());
+            assert!(
+                terminal
+                    .driver
+                    .send_nack(
+                        Instant::now().into_std(),
+                        primary,
+                        (0x8002, 0),
+                        &mut |destination, bytes| send(
+                            &mut terminal.socket,
+                            destination,
+                            bytes,
+                            false
+                        )
+                    )
+                    .unwrap()
+            );
+            loop {
+                let at = Instant::now();
+                onward.poll(at).unwrap();
+                terminal.poll(at).unwrap();
+                if downstream_receive.observed() {
+                    break;
+                }
+                pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
+            }
         })
         .await
         .unwrap();
-    };
-    receive_pli(&mut onward, &mut right).await;
-    right.poll(now).unwrap();
-    assert_eq!(right.receives[&ssrc].last_pli, Some(now));
 
-    let sent = onward.egress.emitted(now, &parent, position).unwrap();
-    let deadline = sent.origin.expires;
-    assert_eq!(sent.origin.position, position);
-    assert!(sent.packet.as_ref().unwrap().same_content(&packet));
-    assert!(
-        onward
-            .egress
-            .emitted(now, &parent, position - (1 << 32))
-            .is_none()
-    );
-    let other = ParentSend {
-        cutoff: onward_control.reserve_wan_binding(onward.id).unwrap(),
-        window: downstream,
-    };
-    assert!(onward.egress.emitted(now, &other, position).is_none());
-    onward
-        .egress
-        .evict_payload(downstream_label, other.cutoff.id(), position);
-    assert!(
-        onward
-            .egress
-            .emitted(now, &parent, position)
-            .unwrap()
-            .packet
-            .is_some()
-    );
-    onward
-        .egress
-        .evict_payload(downstream_label, parent.cutoff.id(), position);
-    let evicted = onward.egress.emitted(now, &parent, position).unwrap();
-    assert!(evicted.packet.is_none());
-    assert_eq!(evicted.origin.position, position);
-    assert_eq!(evicted.origin.expires, deadline);
-    assert!(onward.egress.emitted(now, &parent, position - 1).is_none());
-    assert!(onward.egress.emitted(deadline, &parent, position).is_none());
-
-    // Request the evicted position twice, including an unsubmitted neighbor.
-    for _ in 0..2 {
-        assert!(
-            terminal
-                .driver
-                .send_nack(
-                    now.into_std(),
-                    primary,
-                    (0x8001, 1),
-                    &mut |destination, bytes| send(&mut terminal.socket, destination, bytes, false)
-                )
+        now = Instant::now();
+        assert_eq!(
+            terminal.receives[&downstream_label]
+                .repair
+                .as_ref()
                 .unwrap()
+                .bounds,
+            Some((position, position))
         );
-        let miss = pulsebeam_runtime::time::timeout(Duration::from_secs(1), async {
-            loop {
+        let send_pli = |host: &mut WanHost, at: Instant| {
+            assert!(
+                host.driver
+                    .send_pli(at.into_std(), primary, &mut |destination, bytes| send(
+                        &mut host.socket,
+                        destination,
+                        bytes,
+                        false
+                    ))
+                    .unwrap()
+            );
+        };
+        send_pli(&mut terminal, now);
+        let receive_pli = async |onward: &mut WanHost, right: &mut WanHost| {
+            pulsebeam_runtime::time::timeout(Duration::from_secs(1), async {
                 onward.socket.readable().await.unwrap();
                 onward.poll(now).unwrap();
-                if let Ok(command) = right.commands.as_mut().unwrap().try_recv() {
-                    let Command::NackUpstream(miss) = command else {
-                        panic!("unexpected command")
-                    };
-                    break miss;
+                assert!(right.commands.as_mut().unwrap().readable().await);
+            })
+            .await
+            .unwrap();
+        };
+        receive_pli(&mut onward, &mut right).await;
+        right.poll(now).unwrap();
+        assert_eq!(right.receives[&ssrc].last_pli, Some(now));
+
+        let sent = onward.egress.emitted(now, &parent, position).unwrap();
+        let deadline = sent.origin.expires;
+        assert_eq!(sent.origin.position, position);
+        assert!(sent.packet.as_ref().unwrap().same_content(&packet));
+        assert!(
+            onward
+                .egress
+                .emitted(now, &parent, position - (1 << 32))
+                .is_none()
+        );
+        let other = ParentSend {
+            cutoff: onward_control.reserve_wan_binding(onward.id).unwrap(),
+            window: downstream,
+        };
+        assert!(onward.egress.emitted(now, &other, position).is_none());
+        onward
+            .egress
+            .evict_payload(downstream_label, other.cutoff.id(), position);
+        assert!(
+            onward
+                .egress
+                .emitted(now, &parent, position)
+                .unwrap()
+                .packet
+                .is_some()
+        );
+        onward
+            .egress
+            .evict_payload(downstream_label, parent.cutoff.id(), position);
+        let evicted = onward.egress.emitted(now, &parent, position).unwrap();
+        assert!(evicted.packet.is_none());
+        assert_eq!(evicted.origin.position, position);
+        assert_eq!(evicted.origin.expires, deadline);
+        assert!(onward.egress.emitted(now, &parent, position - 1).is_none());
+        assert!(onward.egress.emitted(deadline, &parent, position).is_none());
+
+        // Duplicate misses include a neighbor that was never submitted.
+        for _ in 0..2 {
+            assert!(
+                terminal
+                    .driver
+                    .send_nack(
+                        now.into_std(),
+                        primary,
+                        (0x8001, 1),
+                        &mut |destination, bytes| send(
+                            &mut terminal.socket,
+                            destination,
+                            bytes,
+                            false
+                        )
+                    )
+                    .unwrap()
+            );
+            let miss = pulsebeam_runtime::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    onward.socket.readable().await.unwrap();
+                    onward.poll(now).unwrap();
+                    if let Ok(command) = right.commands.as_mut().unwrap().try_recv() {
+                        let Command::NackUpstream(miss) = command else {
+                            panic!("unexpected command")
+                        };
+                        break miss;
+                    }
                 }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(miss.position, position);
-        right.coalesce_upstream(now, *miss);
+            })
+            .await
+            .unwrap();
+            assert_eq!(miss.position, position);
+            right.coalesce_upstream(now, *miss);
+        }
+        assert!(right.commands.as_mut().unwrap().try_recv().is_err());
+        let repair = right
+            .receives
+            .get_mut(&ssrc)
+            .unwrap()
+            .repair
+            .as_mut()
+            .unwrap();
+        assert_eq!(repair.waiters.len(), 1);
+        assert_eq!(repair.poll(now.into_std()), Some((0x8002, 0)));
+        assert_eq!(repair.poll(now.into_std()), None);
+
+        let renewed = expires + Duration::from_secs(1);
+        assert!(lease.renew(now.into_std(), renewed.into_std()));
+        assert!(output.renew(now, renewed));
+        assert_eq!(output.expires(), renewed);
+        send_pli(&mut terminal, now);
+        receive_pli(&mut onward, &mut right).await;
+        right.poll(now + Duration::from_millis(1)).unwrap();
+        assert_eq!(right.receives[&ssrc].last_pli, Some(now));
+
+        let later = now + crate::track::KEYFRAME_DEBOUNCE;
+        send_pli(&mut terminal, now);
+        receive_pli(&mut onward, &mut right).await;
+        let turn = if fenced {
+            output.cutoff().fence();
+            let repair = right
+                .receives
+                .get_mut(&ssrc)
+                .unwrap()
+                .repair
+                .as_mut()
+                .unwrap();
+            assert_eq!(repair.poll(later.into_std()), None);
+            assert_eq!(repair.schedule.next_deadline(), None);
+            assert!(!repair.waiters.authorized(later, position));
+            later
+        } else {
+            now + Duration::from_millis(1)
+        };
+        let arrival = turn + Duration::from_micros(10);
+        right.deliver(
+            wan::Received {
+                route: right.receives[&ssrc].window,
+                expires: expires.into_std(),
+                position,
+                repaired: true,
+                packet: packet.clone(),
+            },
+            arrival,
+            turn,
+        );
+        if !fenced {
+            let (repaired, returned) = onward.egress.take_returned_repair().unwrap();
+            assert_eq!(repaired, position);
+            assert!(returned.same_content(&packet));
+        }
+        assert!(onward.egress.take_returned_repair().is_none());
+        output.cutoff().fence();
+        let repair = right
+            .receives
+            .get_mut(&ssrc)
+            .unwrap()
+            .repair
+            .as_mut()
+            .unwrap();
+        assert_eq!(repair.waiters.len(), 0);
+        assert_eq!(repair.schedule.next_deadline(), None);
+        right.poll(later.max(arrival)).unwrap();
+        assert_eq!(right.receives[&ssrc].last_pli, Some(now));
+        inbound.fence();
+        assert!(onward.egress.emitted(now, &parent, position).is_none());
+        assert!(!output.is_live());
+        right.poll(expires).unwrap();
+        assert!(right.receives.is_empty());
     }
-    assert!(right.commands.as_mut().unwrap().try_recv().is_err());
-    let repair = right
-        .receives
-        .get_mut(&ssrc)
-        .unwrap()
-        .repair
-        .as_mut()
-        .unwrap();
-    assert_eq!(repair.waiters.len(), 1);
-    assert_eq!(repair.poll(now.into_std()), Some((0x8002, 0)));
-    assert_eq!(repair.poll(now.into_std()), None);
-
-    let renewed = expires + Duration::from_secs(1);
-    assert!(lease.renew(now.into_std(), renewed.into_std()));
-    assert!(output.renew(now, renewed));
-    assert_eq!(output.expires(), renewed);
-    send_pli(&mut terminal, now);
-    receive_pli(&mut onward, &mut right).await;
-    right.poll(now + Duration::from_millis(1)).unwrap();
-    assert_eq!(right.receives[&ssrc].last_pli, Some(now));
-
-    let later = now + crate::track::KEYFRAME_DEBOUNCE;
-    send_pli(&mut terminal, now);
-    receive_pli(&mut onward, &mut right).await;
-    output.cutoff().fence();
-    let repair = right
-        .receives
-        .get_mut(&ssrc)
-        .unwrap()
-        .repair
-        .as_mut()
-        .unwrap();
-    assert_eq!(repair.poll(later.into_std()), None);
-    assert_eq!(repair.schedule.next_deadline(), None);
-    assert!(!repair.waiters.authorized(later, position));
-    right.poll(later).unwrap();
-    assert_eq!(right.receives[&ssrc].last_pli, Some(now));
-    inbound.fence();
-    assert!(onward.egress.emitted(now, &parent, position).is_none());
-    assert!(!output.is_live());
-    right.poll(expires).unwrap();
-    assert!(right.receives.is_empty());
 }
 
 async fn submit_paced(
@@ -884,6 +932,43 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
         std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
     );
     assert_eq!(wan::MAX_DATAGRAM_BYTES + 40 + 8, 1280);
+    // The only authenticated primary is the last segment of one GRO message.
+    let original = packet(0x18003, 800).unwrap();
+    let frame = left.prepare(now, sender, start + 3, &original).unwrap();
+    let stride = frame.wire_len();
+    assert!(matches!(
+        submit_paced(&mut left, &mut now, frame).await,
+        Submission::Accepted { .. }
+    ));
+    right.socket.readable().await.unwrap();
+    let mut burst = vec![0; stride * (pulsebeam_udp::MAX_GSO_SEGMENTS - 1)];
+    let batch = right.socket.try_recv_batch().unwrap();
+    let primary = batch.iter().find(|p| p.payload.len() == stride).unwrap();
+    burst.extend_from_slice(primary.payload);
+    let sent = left.socket.try_send_batch(&[pulsebeam_udp::SendDatagram {
+        destination: right.socket.local_addr(),
+        payload: &burst,
+        gso_segment_size: NonZeroU16::new(u16::try_from(stride).unwrap()),
+    }]);
+    assert_eq!(sent.accepted, 1);
+    right.socket.readable().await.unwrap();
+    let before = right.socket.counters().received_datagrams;
+    right.poll(now).unwrap();
+    assert_eq!(
+        right.socket.counters().received_datagrams - before,
+        pulsebeam_udp::MAX_GSO_SEGMENTS as u64
+    );
+    assert!(actor.try_import().is_none());
+    pulsebeam_runtime::time::timeout(Duration::ZERO, right.ready())
+        .await
+        .unwrap()
+        .unwrap();
+    right.poll(now).unwrap();
+    let imported = actor.try_import().expect("lost GRO suffix");
+    assert_eq!(imported.position, start + 3);
+    assert!(imported.image.same_content(&original));
+    assert!(actor.try_import().is_none());
+
     let next_start = start + pulsebeam_core::fabric::wan::WINDOW_SPAN;
     let next_ssrc = NonZeroU32::new(0x0506_0709).unwrap();
     let next_window = Window::new(Profile::H264, next_start, 0, next_ssrc, 0).unwrap();
