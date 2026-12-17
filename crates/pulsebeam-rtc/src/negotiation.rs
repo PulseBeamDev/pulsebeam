@@ -202,7 +202,7 @@ impl NegotiatedSessionFacts {
                         .collect(),
                     ssrcs: section.ssrcs.clone(),
                     rids: section
-                        .rids
+                        .inbound_rids
                         .iter()
                         .cloned()
                         .map(String::into_boxed_str)
@@ -376,7 +376,6 @@ struct NegotiatedMediaSection {
     codecs: Box<[crate::CodecInfo]>,
     extensions: Box<[HeaderExtensionFacts]>,
     allow_mixed_extensions: bool,
-    rids: Box<[String]>,
     inbound_rids: Box<[String]>,
     ssrcs: Box<[u32]>,
     ssrc_groups: Box<[SsrcGroupFacts]>,
@@ -803,8 +802,7 @@ pub(crate) fn matches_single_video_rfc8888_offer(
     matches!(
         facts.direction,
         Direction::ReceiveOnly | Direction::SendOnly
-    ) && facts.rids.is_empty()
-        && facts.inbound_rids.is_empty()
+    ) && !raw.iter().any(|line| line.starts_with("a=rid:"))
         && codec.rfc8888
         && codec.nack
         && codec.pli
@@ -1403,7 +1401,7 @@ fn parse_section(
     {
         return Err(NegotiationError::conflict());
     }
-    let rids = parse_rids(raw, kind)?;
+    validate_rids(raw, kind)?;
     validate_simulcast(raw, kind)?;
     let (ssrcs, groups) = parse_ssrcs(raw, kind)?;
     if let Some(accept) = codec_filter
@@ -1453,7 +1451,6 @@ fn parse_section(
             codecs: codecs.into_boxed_slice(),
             extensions: extensions.into_boxed_slice(),
             allow_mixed_extensions: allow_mixed,
-            rids: rids.into_boxed_slice(),
             inbound_rids: inbound_rids(raw)?.into_boxed_slice(),
             ssrcs: ssrcs.into_boxed_slice(),
             ssrc_groups: groups.into_boxed_slice(),
@@ -1784,11 +1781,10 @@ pub(crate) fn forward_extension(uri: &str) -> bool {
     ) && !TWCC_URIS.contains(&uri)
 }
 
-fn parse_rids(raw: &[String], kind: SectionKind) -> Result<Vec<String>, NegotiationError> {
-    let mut result = Vec::new();
+fn validate_rids(raw: &[String], kind: SectionKind) -> Result<(), NegotiationError> {
     let mut seen = HashSet::new();
     for value in raw.iter().filter_map(|line| line.strip_prefix("a=rid:")) {
-        if kind != SectionKind::Video || result.len() >= MAX_RIDS {
+        if kind != SectionKind::Video || seen.len() >= MAX_RIDS {
             return Err(NegotiationError::limit());
         }
         let mut fields = value.split_whitespace();
@@ -1804,9 +1800,8 @@ fn parse_rids(raw: &[String], kind: SectionKind) -> Result<Vec<String>, Negotiat
         {
             return Err(NegotiationError::invalid());
         }
-        result.push(id.to_owned());
     }
-    Ok(result)
+    Ok(())
 }
 
 fn inbound_rids(raw: &[String]) -> Result<Vec<String>, NegotiationError> {
@@ -3476,6 +3471,7 @@ mod tests {
         let two_directions = SdpOffer::new(
             firefox
                 .as_str()
+                .replace("a=recvonly", "a=sendrecv")
                 .replace("a=rid:low recv", "a=rid:sender_recv recv max-width=1280")
                 .replace("a=rid:high recv", "a=rid:receiver_send send max-width=640")
                 .replace(
@@ -3483,13 +3479,17 @@ mod tests {
                     "a=simulcast:recv sender_recv send ~receiver_send",
                 ),
         );
-        let accepted = RtcConnection::accept(
-            config(),
-            two_directions,
-            at(),
-            ConnectionEntropy::new([12; 32]),
-        )
-        .unwrap();
+        let mut entropy = EntropyConsumer::new(ConnectionEntropy::new([12; 32]));
+        let accepted = negotiate_inner(&config(), &two_directions, at(), &mut entropy).unwrap();
+        let receiving = accepted.facts.ingress_media();
+        let video = receiving
+            .iter()
+            .find(|media| media.kind == crate::MediaKind::Video)
+            .unwrap();
+        assert_eq!(
+            video.rids.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+            ["receiver_send"]
+        );
         assert!(
             accepted
                 .answer

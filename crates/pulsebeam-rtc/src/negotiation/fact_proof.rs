@@ -200,7 +200,6 @@ impl Section {
                 codecs: codec.into_iter().collect(),
                 extensions: extensions.into_boxed_slice(),
                 allow_mixed_extensions: false,
-                rids: Box::default(),
                 inbound_rids: Box::default(),
                 ssrcs: Box::default(),
                 ssrc_groups: Box::default(),
