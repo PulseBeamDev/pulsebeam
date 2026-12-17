@@ -31,8 +31,7 @@ def stage(inputs, proofs, plan, output):
         raise ValueError("staged release plan differs from the authorized plan")
     installer_digest = verify_checksum(global_dir / INSTALLER)
 
-    for entry in plan["targets"]:
-        target = entry["target"]
+    for target in plan["targets"]:
         bundle = inputs / f"release-{target}"
         stem = f"pulsebeam-{target}"
         archive = stem + ".tar.xz"

@@ -68,7 +68,7 @@ def publication(args):
     tag = distribution["tag-prefix"] + version
     plan = json.loads((args.global_assets / "release-plan.json").read_text())
     assert plan["tag"] == tag and plan["version"] == version
-    assert target in [row["target"] for row in plan["targets"]]
+    assert target in plan["targets"]
     assert {f"VERSION='{version}'", f"TAG='{tag}'", f"REPOSITORY='{distribution['repository']}'"} <= set(installer.read_text().splitlines())
     stem = archive.name.removesuffix(".tar.xz")
     metadata = json.loads((args.local / (stem + ".json")).read_text())

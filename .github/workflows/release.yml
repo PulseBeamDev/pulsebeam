@@ -12,14 +12,13 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-ci
       - id: plan
         name: Validate version tag against package authority
-        run: |
-          plan=$(./bazel run //release:plan -- --tag "$GITHUB_REF_NAME")
-          echo "plan=$plan" >> "$GITHUB_OUTPUT"
+        run: ./bazel run //release:plan -- --tag "$GITHUB_REF_NAME" --github-output "$GITHUB_OUTPUT"
   checks:
     needs: plan
     uses: ./.github/workflows/ci.yml
@@ -28,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.plan).targets }}
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

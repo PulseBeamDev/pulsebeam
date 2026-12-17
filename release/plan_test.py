@@ -28,7 +28,14 @@ class ReleasePlanTest(unittest.TestCase):
         plan = json.loads(result.stdout)
         self.assertEqual(plan["tag"], tag)
         self.assertEqual(plan["version"], package["version"])
-        self.assertEqual(plan["targets"], [
+        self.assertEqual(plan["targets"], ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            result = self.run_plan(INPUTS.manifest, "--tag", tag, "--github-output", str(output))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        self.assertEqual(json.loads(values["plan"]), plan)
+        self.assertEqual(json.loads(values["matrix"]), [
             {"target": "x86_64-unknown-linux-gnu", "npm": "linux-x64", "runner": "ubuntu-24.04"},
             {"target": "aarch64-unknown-linux-gnu", "npm": "linux-arm64", "runner": "ubuntu-24.04-arm",
              "platform": "//tools:linux_arm64"},
@@ -59,6 +66,7 @@ class ReleasePlanTest(unittest.TestCase):
                 plan = json.loads((output / "release-plan.json").read_text())
                 self.assertEqual(plan["tag"], tag)
                 self.assertEqual(plan["prerelease"], prerelease)
+                self.assertEqual(plan["targets"], ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"])
                 installer = (output / "pulsebeam-installer.sh").read_text()
                 self.assertIn(f"TAG='{tag}'", installer)
                 self.assertIn(f"VERSION='{version}'", installer)

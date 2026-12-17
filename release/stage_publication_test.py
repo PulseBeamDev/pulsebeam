@@ -17,7 +17,7 @@ class PublicationTest(unittest.TestCase):
         self.inputs, self.proofs, self.output = (root / name for name in ("inputs", "proofs", "output"))
         self.plan = {
             "tag": "pulsebeam-v1.2.3", "version": "1.2.3", "prerelease": False,
-            "targets": [{"target": "x86_64-unknown-linux-gnu"}, {"target": "aarch64-unknown-linux-gnu"}],
+            "targets": ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"],
         }
         global_dir = self.inputs / "global"
         global_dir.mkdir(parents=True)
@@ -25,8 +25,7 @@ class PublicationTest(unittest.TestCase):
         self.write_asset(self.installer, "installer")
         self.write_json(global_dir / "release-plan.json", self.plan)
         self.assets = {INSTALLER, INSTALLER + ".sha256", "release-plan.json"}
-        for entry in self.plan["targets"]:
-            target = entry["target"]
+        for target in self.plan["targets"]:
             bundle = self.inputs / f"release-{target}"
             bundle.mkdir()
             archive = self.write_bundle(target, f"archive {target}")
