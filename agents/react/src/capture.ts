@@ -231,11 +231,9 @@ export interface CapturedAudio extends PublishableAudioSource {
 }
 export interface DeviceCapture {
   readonly video:
-    | boolean
-    | (VideoCaptureSettings & { readonly device?: CameraDevice });
+    boolean | (VideoCaptureSettings & { readonly device?: CameraDevice });
   readonly audio:
-    | boolean
-    | (AudioCaptureSettings & { readonly device?: MicrophoneDevice });
+    boolean | (AudioCaptureSettings & { readonly device?: MicrophoneDevice });
 }
 export interface DisplayCapture {
   readonly video: true | VideoCaptureSettings;
@@ -387,18 +385,15 @@ function createSession(
     !display && settings.deviceId
       ? { kind, id: settings.deviceId, label: track.label }
       : null;
-  const settings = <K extends keyof MediaTrackSettings>(
+  const settings = <K extends keyof MediaTrackSettings, T>(
     keys: readonly K[],
     actual: MediaTrackSettings,
+    accepts: (value: unknown) => value is T,
   ) => {
-    const observed: Partial<Pick<MediaTrackSettings, K>> = {};
+    const observed: Partial<Record<K, T>> = {};
     for (const key of keys) {
       const value = actual[key];
-      if (
-        typeof value === "boolean" ||
-        (typeof value === "number" && Number.isFinite(value))
-      )
-        observed[key] = value;
+      if (accepts(value)) observed[key] = value;
     }
     return observed;
   };
@@ -416,7 +411,12 @@ function createSession(
         {
           kind: "video",
           device: selected,
-          settings: settings(videoPreferences, videoSettings),
+          settings: settings(
+            videoPreferences,
+            videoSettings,
+            (value): value is number =>
+              typeof value === "number" && Number.isFinite(value),
+          ),
         },
         WebVideoSource.fromTrack(video),
       );
@@ -431,7 +431,11 @@ function createSession(
         {
           kind: "audio",
           device: selected,
-          settings: settings(audioPreferences, audioSettings),
+          settings: settings(
+            audioPreferences,
+            audioSettings,
+            (value) => typeof value === "boolean",
+          ),
         },
         WebAudioSource.fromTrack(audio),
       );

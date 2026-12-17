@@ -20,7 +20,8 @@ try {
   const npmOptions = { cwd: temporary, encoding: "utf8", env: { ...process.env, BAZEL_BINDIR: ".", npm_config_cache: join(temporary, "cache") } };
   const packed = dependencies.map((dependency) => {
     const result = execFileSync(npm, ["pack", dependency, "--json", "--ignore-scripts", "--pack-destination", temporary], npmOptions);
-    return join(temporary, JSON.parse(result)[0].filename);
+    const [pack] = Object.values(JSON.parse(result));
+    return join(temporary, pack.filename);
   });
   execFileSync(npm, ["install", "--offline", "--ignore-scripts", "--omit=optional", "--no-audit", "--no-fund", "--package-lock=false", archive, ...packed], npmOptions);
   copyFileSync(join(here, "installed.mjs"), join(temporary, "installed.mjs"));

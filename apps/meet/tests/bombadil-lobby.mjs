@@ -24,9 +24,9 @@ const lobby = extract(({ document, window }) => {
     // Router mounts its live region on the client after hydration.
     ready: Boolean(
       document.querySelector("next-route-announcer") &&
-        input &&
-        submit &&
-        document.querySelector("main h1")?.textContent === "Ready to join?",
+      input &&
+      submit &&
+      document.querySelector("main h1")?.textContent === "Ready to join?",
     ),
     invalid: invalidEndpoints.includes(input?.value),
     corrected: input?.value === window.location.origin,

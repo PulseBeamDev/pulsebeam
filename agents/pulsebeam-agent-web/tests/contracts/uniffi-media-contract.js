@@ -7,14 +7,12 @@
       return Reflect.construct(target, args, newTarget);
     },
   });
-  const { Agent, AgentStatus, AgentError, ErrorCode } = await import(
-    "/sdk/dist/index.js"
-  ).finally(() => {
-    WebAssembly.Instance = Instance;
-  });
-  const { default: web } = await import(
-    "/sdk/dist/generated/bindings/pulsebeam_agent_web.js"
-  );
+  const { Agent, AgentStatus, AgentError, ErrorCode } =
+    await import("/sdk/dist/index.js").finally(() => {
+      WebAssembly.Instance = Instance;
+    });
+  const { default: web } =
+    await import("/sdk/dist/generated/bindings/pulsebeam_agent_web.js");
   const registry = await import("/sdk/dist/web/media-registry.js");
   const agent = new Agent(config);
   const cursor = agent.updates();

@@ -29,7 +29,7 @@ const bundle = join(directory, "consumer.mjs");
 await build({
   stdin: {
     contents:
-      'export * from "@pulsebeam/react"; export * as web from "@pulsebeam/web";',
+      'export * from "@pulsebeam/react"; export * as web from "@pulsebeam/web"; export { version as reactVersion } from "react";',
     resolveDir: directory,
   },
   outfile: bundle,
@@ -37,7 +37,8 @@ await build({
   platform: "browser",
   format: "esm",
 });
-const { web, ...sdk } = await import(pathToFileURL(bundle));
+const { web, reactVersion, ...sdk } = await import(pathToFileURL(bundle));
+assert.match(reactVersion, /^18\./, "packed consumer must use React 18");
 for (const name of [
   "useAgent",
   "useDevices",

@@ -54,10 +54,10 @@ pip.parse(
 use_repo(pip, "server_pypi", "native_agent_pypi")
 
 node = use_extension("@rules_nodejs//nodejs:extensions.bzl", "node")
-node.toolchain(node_version = "22.14.0")
+node.toolchain(node_version = "22.24.0")
 use_repo(node, "nodejs_toolchains")
 
-PNPM_VERSION = "10.12.4"
+PNPM_VERSION = "11.29.1"
 pnpm = use_extension("@aspect_rules_js//npm:extensions.bzl", "pnpm")
 pnpm.pnpm(name = "pnpm", pnpm_version = PNPM_VERSION)
 use_repo(pnpm, "pnpm", "pnpm__links")
@@ -68,9 +68,7 @@ npm.npm_translate_lock(name = "native_agent_npm", pnpm_lock = "//agents/pulsebea
 npm.npm_translate_lock(name = "react_npm", pnpm_lock = "//agents/react:pnpm-lock.yaml", npm_package_target_name = "package")
 npm.npm_translate_lock(name = "consumer_npm", pnpm_lock = "//agents/react/tests/consumer:pnpm-lock.yaml", npm_package_target_name = "package")
 npm.npm_translate_lock(name = "meet_npm", pnpm_lock = "//apps/meet:pnpm-lock.yaml", npm_package_target_name = "package")
-# Langium imports these transitive packages without declaring them directly.
-# Preserve pnpm's compatibility hoist using the existing locked version.
-npm.npm_translate_lock(name = "docs_npm", pnpm_lock = "//docs:pnpm-lock.yaml", public_hoist_packages = {"vscode-languageserver-types": ["docs"], "vscode-languageserver-protocol": ["docs"], "vscode-jsonrpc": ["docs"], "@chevrotain/regexp-to-ast": ["docs"], "@chevrotain/types": ["docs"]})
+npm.npm_translate_lock(name = "docs_npm", pnpm_lock = "//docs:pnpm-lock.yaml")
 npm.npm_translate_lock(name = "server_npm", pnpm_lock = "//server/typescript:pnpm-lock.yaml", npm_package_target_name = "package")
 use_repo(npm, "web_npm", "native_agent_npm", "react_npm", "consumer_npm", "meet_npm", "docs_npm", "server_npm", ubrn_core = "web_npm__at_ubjs_core__0.31.0-6")
 
@@ -157,8 +155,8 @@ http_archive(
 # are provisioned with the CLI, independently of application package lockfiles.
 http_archive(
     name = "npm_cli",
-    urls = ["https://registry.npmjs.org/npm/-/npm-11.6.4.tgz"],
-    sha256 = "9c07edca12853cddbf4fed4e372485aa60c064f9bf3e4cd157a2db5518a1792b",
+    urls = ["https://registry.npmjs.org/npm/-/npm-12.2.3.tgz"],
+    sha256 = "fa0711dd513fa1386bbad3962a292cb813461cb57dedf07d6eb7efe76dffe897",
     strip_prefix = "package",
     build_file_content = """
 load("@aspect_rules_js//js:defs.bzl", "js_binary")

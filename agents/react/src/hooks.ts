@@ -41,17 +41,12 @@ import {
 
 type Local = LocalVideoTrack | LocalAudioTrack | LocalDataTrack;
 type Source =
-  | VideoSource
-  | AudioSource
-  | PublishableVideoSource
-  | PublishableAudioSource;
+  VideoSource | AudioSource | PublishableVideoSource | PublishableAudioSource;
 type Publication = VideoPublication | AudioPublication | DataPublication;
 type AudioPublishOptions = PublicationConfig & { codec?: never };
 type TopicPublishOptions = DataPublishOptions & { codec?: never };
 type PublishOptions =
-  | VideoPublishOptions
-  | AudioPublishOptions
-  | TopicPublishOptions;
+  VideoPublishOptions | AudioPublishOptions | TopicPublishOptions;
 type Remote =
   | RemoteVideoTrack
   | RemoteAudioTrack

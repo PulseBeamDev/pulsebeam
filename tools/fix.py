@@ -102,8 +102,11 @@ def main():
                     files.append(str(path))
         if tool == "react":
             files.extend(str(path) for path in (root / "docs/react").glob("*.tsx"))
+        # The JS launcher otherwise follows its symlink to a standalone runfiles
+        # tree that can still contain the previous Prettier version after a repin.
         subprocess.run([tools[tool], "--write", *sorted(files)], cwd=package,
                        env=os.environ | {"BAZEL_BINDIR": ".", "JS_BINARY__CHDIR": str(package),
+                                         "RUNFILES_MANIFEST_FILE": str(Path.cwd().parent / "MANIFEST"),
                                          "JS_BINARY__PATCH_NODE_FS": "0"}, check=True)
 
 

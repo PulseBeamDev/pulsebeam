@@ -14584,6 +14584,9 @@
     }
   },
   "facts": {
+    "@@aspect_rules_js+//npm:extensions.bzl%pnpm": {
+      "11.29.1": "sha512-wTrf2/a6mt25cUyk3JU4gZ1JwW7T8UL/HVCcJZ34JTePaISqbGc7DGfe1dCOfKXgUjk6TWOPcu85gUcpiYNscw=="
+    },
     "@@rules_go+//go:extensions.bzl%go_sdk": {
       "1.22.4": {
         "aix_ppc64": [
@@ -14903,6 +14906,50 @@
         "windows_arm64": [
           "go1.26.7.windows-arm64.zip",
           "6f1b08de9e2dd94f69c52e524ab6834737275253291e8fd7f1c12ed4eceeda89"
+        ]
+      }
+    },
+    "@@rules_nodejs+//nodejs:extensions.bzl%node": {
+      "22.24.0": {
+        "22.24.0-darwin_amd64": [
+          "node-v22.24.0-darwin-x64.tar.gz",
+          "node-v22.24.0-darwin-x64",
+          "c31d8e8e0312aa534472f9bbc08745cc00df11ec32038a29a52c34a486478741"
+        ],
+        "22.24.0-darwin_arm64": [
+          "node-v22.24.0-darwin-arm64.tar.gz",
+          "node-v22.24.0-darwin-arm64",
+          "3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b"
+        ],
+        "22.24.0-linux_amd64": [
+          "node-v22.24.0-linux-x64.tar.xz",
+          "node-v22.24.0-linux-x64",
+          "d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2"
+        ],
+        "22.24.0-linux_arm64": [
+          "node-v22.24.0-linux-arm64.tar.xz",
+          "node-v22.24.0-linux-arm64",
+          "2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152"
+        ],
+        "22.24.0-linux_ppc64le": [
+          "node-v22.24.0-linux-ppc64le.tar.xz",
+          "node-v22.24.0-linux-ppc64le",
+          "3203ee4dab9ec56bdc61b322156af7b97e0c786eff2585485fdf6fb80d6f3d6c"
+        ],
+        "22.24.0-linux_s390x": [
+          "node-v22.24.0-linux-s390x.tar.xz",
+          "node-v22.24.0-linux-s390x",
+          "d0e001d6aed2ffddf3b148082732b30426d47e8f1f93bf39403e602545289245"
+        ],
+        "22.24.0-windows_amd64": [
+          "node-v22.24.0-win-x64.zip",
+          "node-v22.24.0-win-x64",
+          "4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366"
+        ],
+        "22.24.0-windows_arm64": [
+          "node-v22.24.0-win-arm64.zip",
+          "node-v22.24.0-win-arm64",
+          "05f458a6f16a9f035b1ee8e007416892b081fc3e3ce89f8f60feba99a8efae61"
         ]
       }
     },

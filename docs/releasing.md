@@ -148,7 +148,7 @@ signing infrastructure remain outside this workflow.
 ## npm SDKs
 
 Bazel owns package compilation, tarball assembly, release identity checks, and
-the checksum-pinned npm 11.6.4 CLI running on the pinned Node 22.14.0 toolchain.
+the checksum-pinned npm 12.2.3 CLI running on the pinned Node 22.24.0 toolchain.
 The GitHub workflow only provides an authorized tag trigger, runner setup,
 acceptance invocation, and OIDC credentials. Ordinary builds/tests never publish.
 

@@ -1,6 +1,6 @@
 packages:
   - .
-onlyBuiltDependencies:
-  - esbuild
+allowBuilds:
+  esbuild: true
 overrides:
   "@pulsebeam/web": link:../pulsebeam-agent-web

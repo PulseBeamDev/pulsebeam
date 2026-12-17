@@ -31,7 +31,7 @@ class ReleaseContract(unittest.TestCase):
     def test_bazel_provisioned_npm_cli(self):
         self.assertEqual(subprocess.check_output([
             str(args.npm.resolve()), "--version",
-        ], text=True).strip(), "11.6.4")
+        ], text=True).strip(), "12.2.3")
 
     def test_npm_launcher_without_bazel_test_environment(self):
         environment = {key: value for key, value in os.environ.items() if key not in (
@@ -42,7 +42,7 @@ class ReleaseContract(unittest.TestCase):
         def probe(command, **kwargs):
             self.assertIn(command[1], ("login", "publish"))
             result = run([command[0], "--version"], capture_output=True, text=True, **kwargs)
-            self.assertEqual(result.stdout.strip(), "11.6.4")
+            self.assertEqual(result.stdout.strip(), "12.2.3")
             return result
 
         for login in (True, False):

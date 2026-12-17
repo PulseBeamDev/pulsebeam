@@ -20,8 +20,7 @@ const handles = new WeakMap<MediaValue, bigint>();
 const trackLeaseListeners = new WeakMap<MediaStreamTrack, Set<() => void>>();
 let nextHandle = 1n;
 let pendingInput:
-  | { readonly id: bigint; readonly track: MediaStreamTrack }
-  | undefined;
+  { readonly id: bigint; readonly track: MediaStreamTrack } | undefined;
 
 function matches(value: unknown, kind: MediaKind): value is MediaValue {
   return kind === "track"

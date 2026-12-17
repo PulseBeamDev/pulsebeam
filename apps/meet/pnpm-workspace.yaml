@@ -1,3 +1,5 @@
 packages:
   - "."
-onlyBuiltDependencies: []
+allowBuilds:
+  esbuild: false
+  unrs-resolver: false
