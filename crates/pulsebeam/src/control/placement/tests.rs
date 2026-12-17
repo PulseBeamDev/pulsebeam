@@ -91,6 +91,43 @@ fn measured_admission_prefers_a_quieter_worker_even_with_more_participants() {
 }
 
 #[test]
+fn unrelated_churn_does_not_disqualify_measured_workers() {
+    let base = Instant::now();
+    let mut policy = Placement::default();
+    let mut core = ControllerCore::with_sockets(3);
+    for index in [1, 2, 2] {
+        core.reserve_transport(SocketId::new(index));
+    }
+    for millis in (0..=20_000).step_by(500) {
+        let snapshot = cohort(
+            base,
+            millis,
+            &[
+                &[(0, 550), (3, 350)],
+                &[(1, 50)],
+                &[(2, 0), (4 + usize::try_from(millis).unwrap(), 0)],
+            ],
+        );
+        let movement = policy.rebalance(snapshot.at, &snapshot, 3);
+        if millis == 20_000 {
+            assert_eq!(
+                (movement, policy.admit(&core, Some(&snapshot), snapshot.at)),
+                (
+                    Some(ServiceMove {
+                        id: 3,
+                        source: 0,
+                        destination: 1,
+                    }),
+                    Some(SocketId::new(1)),
+                )
+            );
+        } else {
+            assert!(movement.is_none());
+        }
+    }
+}
+
+#[test]
 fn elapsed_time_not_sample_count_controls_demand_and_candidate_persistence() {
     let base = Instant::now();
     for cadence in [250, 1000] {

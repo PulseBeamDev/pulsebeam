@@ -129,19 +129,25 @@ impl Placement {
         let counts = core.socket_load();
         let measured = execution
             .filter(|snapshot| observed(now, snapshot, counts.len()).is_some())
-            .and_then(|snapshot| self.estimates(now, snapshot));
-        let load_band = |index: usize| {
-            measured
-                .as_ref()
-                .and_then(|loads| loads.get(index))
-                .map_or(0.0, |load| (load.upper / ADMISSION_BAND).ceil())
-        };
-        let (owner, _) = counts.iter().enumerate().min_by(|&(a, ac), &(b, bc)| {
-            load_band(a)
-                .total_cmp(&load_band(b))
-                .then(ac.cmp(bc))
-                .then(a.cmp(&b))
-        })?;
+            .map(|snapshot| self.estimates(now, snapshot))
+            .unwrap_or_default();
+        let band = |load: &Bounds| (load.upper / ADMISSION_BAND).ceil();
+        let quietest = measured
+            .iter()
+            .flatten()
+            .map(band)
+            .fold(f64::INFINITY, f64::min);
+        // Unknown workers compete on reservations, never as measured idle capacity.
+        let (owner, _) = counts
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                measured
+                    .get(*index)
+                    .and_then(Option::as_ref)
+                    .is_none_or(|load| band(load) <= quietest)
+            })
+            .min_by_key(|(index, count)| (**count, *index))?;
         SocketId::try_from(owner).ok()
     }
 
@@ -202,13 +208,12 @@ impl Placement {
                 self.history.insert(sample.id, Demand::new(sample));
             }
         }
-        let Some(loads) = self.estimates(now, snapshot) else {
-            self.candidate = None;
-            return None;
-        };
+        let loads = self.estimates(now, snapshot);
         let mut best: Option<(ServiceMove, f64)> = None;
         for source in &snapshot.workers {
-            let source_load = loads.get(source.worker)?;
+            let Some(Some(source_load)) = loads.get(source.worker) else {
+                continue;
+            };
             for sample in &source.services {
                 if sample.kind == ServiceKind::Pinned {
                     continue;
@@ -233,7 +238,9 @@ impl Placement {
                     if source.worker == destination.worker {
                         continue;
                     }
-                    let destination_load = loads.get(destination.worker)?;
+                    let Some(Some(destination_load)) = loads.get(destination.worker) else {
+                        continue;
+                    };
                     let destination_after =
                         destination_load.upper + load.upper.max(demand.latest) + MOVE_RESERVE;
                     if destination_after > MAX_DESTINATION {
@@ -284,9 +291,9 @@ impl Placement {
         self.candidate = None;
     }
 
-    fn estimates(&self, now: Instant, snapshot: &ExecutionSnapshot) -> Option<Vec<Bounds>> {
+    fn estimates(&self, now: Instant, snapshot: &ExecutionSnapshot) -> Vec<Option<Bounds>> {
         if self.hold_until.is_some_and(|until| now < until) {
-            return None;
+            return Vec::new();
         }
         snapshot
             .workers
