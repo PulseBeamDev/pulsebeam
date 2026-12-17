@@ -36,6 +36,15 @@ fn main() {
 #[cfg(test)]
 const SUMS: &str = include_str!(concat!(env!("CODEC_FIXTURES"), "/vp9-pilot/SHA256SUMS"));
 
+fn sha256_hex(hash: Sha256) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(64);
+    for byte in hash.finalize() {
+        write!(result, "{byte:02x}").unwrap();
+    }
+    result
+}
+
 struct Case<'a> {
     codec: &'a str,
     mode: &'a str,
@@ -63,7 +72,7 @@ impl Case<'_> {
         let label = format!("{} {} unit {index}", self.codec, self.mode);
         match self.codec() {
             Codec::Vp8 | Codec::H264 => assert_eq!(
-                format!("{:x}", Sha256::digest(data)),
+                sha256_hex(Sha256::new_with_prefix(data)),
                 witness["unit_sha256"].as_str().unwrap(),
                 "{label}"
             ),
@@ -74,7 +83,7 @@ impl Case<'_> {
                 assert!(data == &self.encoded[offset..offset + size], "{label}");
             }
             Codec::Vp9 => assert_eq!(
-                format!("{:x}", Sha256::digest(data)),
+                sha256_hex(Sha256::new_with_prefix(data)),
                 observed["pre_packetization_sha256"][index]
                     .as_str()
                     .unwrap(),
@@ -173,7 +182,7 @@ fn av1_wire_obu_hashes(mut data: &[u8]) -> Vec<String> {
         hash.update([header & !2]);
         hash.update(extension);
         hash.update(body);
-        hashes.push(format!("{:x}", hash.finalize()));
+        hashes.push(sha256_hex(hash));
         data = rest;
     }
     hashes
@@ -613,7 +622,7 @@ fn assert_digest(mode: &str, name: &str, data: &[u8]) {
         (name == expected_name).then_some(digest)
     });
     assert_eq!(
-        Some(format!("{:x}", Sha256::digest(data)).as_str()),
+        Some(sha256_hex(Sha256::new_with_prefix(data)).as_str()),
         expected
     );
 }
