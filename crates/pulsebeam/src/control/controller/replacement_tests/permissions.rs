@@ -429,10 +429,148 @@ pub(super) fn source(
     }
 }
 
-#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-async fn direct_interest_reaches_the_authorized_tail_of_a_shared_selector() {
+fn selector_viewer(
+    actor: &mut ControllerActor,
+    subscriber: ParticipantId,
+    connection: ConnectionId,
+    publisher: &str,
+    spec: pulsebeam_proto::state::SubscriptionSelectorSpec,
+) -> crate::control::native::handoff::EndpointHandoff {
     use crate::control::native::handoff;
     use pulsebeam_proto::state as wire;
+    let room = RoomId::new("sdp-scope").unwrap();
+    let scope = ProjectRoomKey::fixture(room);
+    let mut lease = AuthorizationLease::fixture(scope.into(), subscriber);
+    lease.permissions = permissions(vec![Action::Subscribe], Some(publisher), None, None);
+    let request = wire::ResourceRequest {
+        generation: 1,
+        intent: Some(wire::ControlIntent {
+            resource: RECEIVER,
+            revision: 1,
+            action: Some(wire::control_intent::Action::Selector(
+                wire::ControlSelector {
+                    spec: Some(spec),
+                    enabled: Some(true),
+                },
+            )),
+        }),
+        attachment: None,
+    };
+    let transport = actor.core.reserve_transport(SocketId::new(0));
+    actor
+        .commit_reserved_candidate(
+            subscriber,
+            room,
+            transport,
+            connection,
+            lease.clone(),
+            SignalingProtocol::State,
+            SystemTime::now(),
+        )
+        .unwrap();
+    let (controller, endpoint) = handoff::pair(
+        connection,
+        actor.native_ready_tx.clone(),
+        crate::entity::fixture_authorization_expiry(),
+    );
+    let mut handler = StateProtocolHandler::new(
+        subscriber,
+        Some(room),
+        None,
+        controller,
+        receiver_resources(),
+    );
+    handler.model.identify(scope.project, connection);
+    handler
+        .model
+        .authorization(i64::MAX, 1, lease.permissions)
+        .unwrap();
+    actor.native_connections.insert(
+        connection,
+        NativeService {
+            handler,
+            deadline: None,
+        },
+    );
+    request_receiver(actor, &endpoint, &request);
+    endpoint
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn replacing_whip_with_different_names_withdraws_a_completed_selector_match() {
+    use pulsebeam_proto::state::{self as wire, control_selector_page_result::Outcome, datagram};
+    let (mut actor, _receivers) = actor_with_receivers(1);
+    let room = RoomId::new("sdp-scope").unwrap();
+    let writer = ParticipantId::new("writer").unwrap();
+    let publish = |actor: &mut ControllerActor, id, label: &str| {
+        let transport = actor.core.reserve_transport(SocketId::new(0));
+        actor
+            .commit_reserved_candidate(
+                writer,
+                room,
+                transport,
+                id,
+                AuthorizationLease::fixture(ProjectRoomKey::fixture(room).into(), writer),
+                SignalingProtocol::Whip,
+                SystemTime::now(),
+            )
+            .unwrap();
+        let track = source(room, writer, id, TrackKind::Audio, label);
+        actor
+            .lifecycle
+            .publish(track.clone(), &actor.core.registry)
+            .unwrap();
+        actor.observe_native_source(track.meta(), true);
+    };
+    publish(&mut actor, connection_id(1), "mic");
+    let mut endpoint = selector_viewer(
+        &mut actor,
+        ParticipantId::new("viewer").unwrap(),
+        connection_id(2),
+        "writer",
+        wire::SubscriptionSelectorSpec {
+            track_id: Some("mic".into()),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        receiver_result(&mut endpoint).outcome,
+        Some(wire::control_result::Outcome::Selector(_))
+    ));
+    let mut page = |actor: &mut ControllerActor, request| {
+        actor.service_native_connections();
+        let query = wire::ControlSelectorPageRequest {
+            request,
+            grant_revision: 1,
+            resource: RECEIVER,
+            revision: 1,
+            cut: 0,
+            offset: 0,
+        };
+        assert!(endpoint.input_datagram(
+            &datagram::encode_selector_page_request(&query, datagram::MAX_CONTROL_BYTES).unwrap()
+        ));
+        actor.service_native_connections();
+        let result = datagram::decode_selector_page_result(
+            &endpoint.output_datagram().unwrap(),
+            datagram::MAX_CONTROL_BYTES,
+        )
+        .unwrap();
+        let Some(Outcome::Page(page)) = result.outcome else {
+            panic!("missing completed page")
+        };
+        page
+    };
+    let before = page(&mut actor, 1);
+    assert_eq!(before.total, 1);
+    publish(&mut actor, connection_id(3), "ambient");
+    let after = page(&mut actor, 2);
+    assert_eq!(after.total, 0);
+    assert_ne!(before.cut, after.cut);
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn direct_interest_reaches_the_authorized_tail_of_a_shared_selector() {
     let (mut actor, _receivers) = actor_with_receivers(1);
     let room = RoomId::new("sdp-scope").unwrap();
     let scope = ProjectRoomKey::fixture(room);
@@ -444,20 +582,6 @@ async fn direct_interest_reaches_the_authorized_tail_of_a_shared_selector() {
         TrackKind::Audio,
         "mic",
     );
-    let request = wire::ResourceRequest {
-        generation: 1,
-        intent: Some(wire::ControlIntent {
-            resource: RECEIVER,
-            revision: 1,
-            action: Some(wire::control_intent::Action::Selector(
-                wire::ControlSelector {
-                    spec: Some(Default::default()),
-                    enabled: Some(true),
-                },
-            )),
-        }),
-        attachment: None,
-    };
     let transport = actor.core.reserve_transport(SocketId::new(0));
     actor
         .core
@@ -478,51 +602,13 @@ async fn direct_interest_reaches_the_authorized_tail_of_a_shared_selector() {
     for index in 1..=33 {
         let subscriber = ParticipantId::new(&format!("viewer-{index}")).unwrap();
         let connection = connection_id(index + 1);
-        let mut lease = AuthorizationLease::fixture(scope.into(), subscriber);
-        lease.permissions = permissions(
-            vec![Action::Subscribe],
-            Some(if index == 33 { "writer" } else { "other" }),
-            None,
-            None,
-        );
-        let transport = actor.core.reserve_transport(SocketId::new(0));
-        actor
-            .commit_reserved_candidate(
-                subscriber,
-                room,
-                transport,
-                connection,
-                lease.clone(),
-                SignalingProtocol::State,
-                wall,
-            )
-            .unwrap();
-        let (controller, endpoint) = handoff::pair(
-            connection,
-            actor.native_ready_tx.clone(),
-            crate::entity::fixture_authorization_expiry(),
-        );
-        let mut handler = StateProtocolHandler::new(
+        endpoints.push(selector_viewer(
+            &mut actor,
             subscriber,
-            Some(room),
-            None,
-            controller,
-            receiver_resources(),
-        );
-        handler.model.identify(scope.project, connection);
-        handler
-            .model
-            .authorization(i64::MAX, 1, lease.permissions)
-            .unwrap();
-        actor.native_connections.insert(
             connection,
-            NativeService {
-                handler,
-                deadline: None,
-            },
-        );
-        request_receiver(&mut actor, &endpoint, &request);
-        endpoints.push(endpoint);
+            if index == 33 { "writer" } else { "other" },
+            Default::default(),
+        ));
         actor
             .lifecycle
             .set_owned_subscription(

@@ -3250,8 +3250,10 @@ impl ControllerActor {
             meta.connection_id,
             &self.core.registry,
         );
+        // A replacement already owns the registry slot. Lifecycle removal
+        // identifies the predecessor's exact withdrawals without a fresh lookup.
         for source in sources {
-            self.observe_native_source(&source, false);
+            self.notify_scoped_source_changed(&source);
         }
         for outcome in outcomes {
             self.stage_lifecycle(
@@ -3266,6 +3268,7 @@ impl ControllerActor {
                 .remove_incarnation(&participant, meta.connection_id);
         }
         if remove_current && let Some(endpoint) = meta.endpoint() {
+            self.announce_ownership_change();
             self.reconcile_peer_source_changes(
                 BTreeSet::from([endpoint]),
                 pulsebeam_runtime::time::Instant::now(),
