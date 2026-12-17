@@ -534,6 +534,7 @@ pub struct ValidatedOffer {
     parsed: Sdp,
     raw: RawSdp,
     media: Box<[OfferedMediaSection]>,
+    codec_filter: Option<fn(crate::CodecInfo) -> bool>,
 }
 
 impl ValidatedOffer {
@@ -547,6 +548,12 @@ impl ValidatedOffer {
 
     pub fn media(&self) -> &[OfferedMediaSection] {
         &self.media
+    }
+
+    /// Narrow the initial answer to application-supported codecs and their RTX mappings.
+    pub fn with_codec_filter(mut self, accept: fn(crate::CodecInfo) -> bool) -> Self {
+        self.codec_filter = Some(accept);
+        self
     }
 
     fn parse_inner(offer: SdpOffer) -> Result<Self, NegotiationError> {
@@ -602,6 +609,7 @@ impl ValidatedOffer {
             parsed,
             raw,
             media,
+            codec_filter: None,
         })
     }
 }
@@ -718,7 +726,14 @@ pub(crate) fn matches_single_video_rfc8888_offer(
     if media.next().is_some() || offered.kind != SectionKind::Video {
         return false;
     }
-    let Ok(section) = parse_section(line, raw, offered, true, Some(capabilities)) else {
+    let Ok(section) = parse_section(
+        line,
+        raw,
+        offered,
+        true,
+        Some(capabilities),
+        offer.codec_filter,
+    ) else {
         return false;
     };
     let facts = &section.facts;
@@ -794,6 +809,7 @@ fn negotiate_validated(
             offered,
             allow_mixed,
             config.rtp_capabilities.as_ref(),
+            offer.codec_filter,
         )?);
     }
     let InitialMedia {
@@ -1284,6 +1300,7 @@ fn parse_section(
     offered: &OfferedMediaSection,
     allow_mixed: bool,
     capabilities: Option<&crate::RtpCapabilities>,
+    codec_filter: Option<fn(crate::CodecInfo) -> bool>,
 ) -> Result<SectionBuild, NegotiationError> {
     let OfferedMediaSection {
         media_index,
@@ -1310,7 +1327,7 @@ fn parse_section(
     let (codecs, accepted_payloads) = if disabled || kind == SectionKind::Application {
         (Vec::new(), Vec::new())
     } else {
-        parse_codecs(line, raw, kind, capabilities)?
+        parse_codecs(line, raw, kind, capabilities, codec_filter)?
     };
     let extensions = if disabled || kind == SectionKind::Application {
         Vec::new()
@@ -1363,6 +1380,7 @@ fn parse_codecs(
     raw: &[String],
     kind: SectionKind,
     capabilities: Option<&crate::RtpCapabilities>,
+    codec_filter: Option<fn(crate::CodecInfo) -> bool>,
 ) -> Result<(Vec<crate::CodecInfo>, Vec<u8>), NegotiationError> {
     let params = line
         .rtp_params()
@@ -1421,8 +1439,7 @@ fn parse_codecs(
             } else {
                 parse_codec_profile(raw, pt, kind)?
             };
-            payloads.push(pt);
-            codecs.push(crate::CodecInfo {
+            let codec = crate::CodecInfo {
                 payload_type: pt,
                 profile,
                 clock_rate,
@@ -1437,7 +1454,11 @@ fn parse_codecs(
                 fir: kind == SectionKind::Video
                     && allows_feedback("ccm fir")
                     && codec_feedback(raw, pt, "ccm fir"),
-            });
+            };
+            if codec_filter.is_none_or(|accept| accept(codec)) {
+                payloads.push(pt);
+                codecs.push(codec);
+            }
         }
     }
     if codecs.is_empty() {

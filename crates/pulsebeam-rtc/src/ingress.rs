@@ -610,7 +610,7 @@ impl IngressOwner {
         &self,
         primary: u32,
     ) -> Option<crate::RtpReceiveBinding<'_>> {
-        self.single_receive_binding(primary, *self.declared_primary.get(&primary)?)
+        self.single_receive_binding(primary, *self.declared_primary.get(&primary)?, None)
     }
 
     pub(crate) fn sdp_receive_binding(&self, primary: u32) -> Option<crate::RtpReceiveBinding<'_>> {
@@ -623,17 +623,24 @@ impl IngressOwner {
         if !bootstrap || encoding.retired || encoding.ssrc != Some(primary) {
             return None;
         }
-        self.single_receive_binding(primary, encoding.media)
+        self.single_receive_binding(primary, encoding.media, Some(encoding))
     }
 
     fn single_receive_binding(
         &self,
         primary: u32,
         media: u64,
+        discovered: Option<&Encoding>,
     ) -> Option<crate::RtpReceiveBinding<'_>> {
         let facts = self.media.get(&media)?;
-        let [codec] = facts.payloads.as_ref() else {
-            return None;
+        let codec = match discovered {
+            Some(encoding) => facts.payload(encoding.payload_type)?,
+            None => {
+                let [codec] = facts.payloads.as_ref() else {
+                    return None;
+                };
+                codec
+            }
         };
         let rid = match facts.rids.as_ref() {
             [] => None,
@@ -645,8 +652,14 @@ impl IngressOwner {
             .iter()
             .copied()
             .filter(|ssrc| !facts.ssrc_repairs.iter().any(|(repair, _)| repair == ssrc));
-        if declared_primaries.next() != Some(primary)
-            || declared_primaries.next().is_some()
+        let primary_matches = match declared_primaries.next() {
+            Some(ssrc) => ssrc == primary && declared_primaries.next().is_none(),
+            None => discovered.is_some(),
+        };
+        if !primary_matches
+            || discovered
+                .and_then(|encoding| encoding.rid.as_deref())
+                .is_some_and(|observed| Some(observed) != rid)
             || self.terminal_ssrcs.contains(&primary)
         {
             return None;
@@ -1853,6 +1866,28 @@ mod tests {
         assert!(received_rids(&mut ingress).is_empty());
         ingress.accept_rtp(now, rid_packet(11, 103, None), None);
         assert_eq!(received_rids(&mut ingress), [(11, Some("q".into()))]);
+    }
+
+    #[test]
+    fn sdp_discovery_binds_the_observed_payload_and_checks_declared_constraints() {
+        let now = Instant::now();
+        let mut ingress = rid_ingress(now);
+        let facts = ingress.media.get_mut(&0).unwrap();
+        facts.rids = Box::new(["q".into()]);
+        let mut alternate = facts.payloads[0].clone();
+        alternate.payload_type = 98;
+        facts.payloads = Box::new([alternate, facts.payloads[0].clone()]);
+        assert!(ingress.sdp_receive_binding(11).is_none());
+        ingress.accept_rtp(now, rid_packet(11, 1, Some(b'q')), None);
+        let binding = ingress.sdp_receive_binding(11).unwrap();
+        assert_eq!(binding.primary_ssrc, 11);
+        assert_eq!(binding.rid, Some("q"));
+        assert_eq!(binding.primary_codec.payload_type, 96);
+        assert!(ingress.typed_receive_binding(11).is_none());
+        ingress.accept_rtp(now, rid_packet(22, 1, Some(b'h')), None);
+        assert!(ingress.sdp_receive_binding(22).is_none());
+        ingress.retire(11).unwrap();
+        assert!(ingress.sdp_receive_binding(11).is_none());
     }
 
     #[test]

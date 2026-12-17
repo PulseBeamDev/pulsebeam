@@ -55,13 +55,19 @@ pub(super) fn fabric_data_config(
     })
 }
 
-fn sdp_fabric_profile(
-    codec: pulsebeam_rtc::CodecProfile,
-) -> Option<pulsebeam_core::fabric::Profile> {
-    use pulsebeam_rtc::CodecProfile;
-    match codec {
-        CodecProfile::Opaque | CodecProfile::Av1 { .. } => None,
-        _ => crate::control::rtp::packet_profile(codec),
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct SdpSender {
+    pub primary: u32,
+    pub codec: pulsebeam_rtc::CodecInfo,
+}
+
+impl SdpSender {
+    pub(super) fn fabric_profile(self) -> Option<pulsebeam_core::fabric::Profile> {
+        use pulsebeam_rtc::CodecProfile;
+        match self.codec.profile {
+            CodecProfile::Opaque | CodecProfile::Av1 { .. } => None,
+            codec => crate::control::rtp::packet_profile(codec),
+        }
     }
 }
 
@@ -710,34 +716,32 @@ impl RtcDriver {
         self.rtc.rtp_receive_binding(primary)
     }
 
-    pub(super) fn sdp_fabric_receive_binding(
+    pub(super) fn sdp_receive_binding(
         &self,
         mid: Mid,
-    ) -> Option<(
-        pulsebeam_core::fabric::Profile,
-        pulsebeam_rtc::RtpReceiveBinding<'_>,
-    )> {
+        primary: u32,
+    ) -> Option<(SdpSender, pulsebeam_rtc::RtpReceiveBinding<'_>)> {
+        let binding = self.rtc.sdp_receive_binding(primary)?;
+        if binding.mid != mid.as_str() {
+            return None;
+        }
         let media = self
             .sdp
             .as_ref()?
             .inbound_media
             .iter()
-            .find(|media| media.mid.as_ref() == mid.as_str())?;
-        let [primary] = media.primary_ssrcs.as_ref() else {
-            return None;
-        };
-        let [codec] = media.codecs.as_ref() else {
-            return None;
-        };
-        if !media.rids.is_empty() {
-            return None;
-        }
-        let binding = self.rtc.sdp_receive_binding(*primary)?;
-        let profile = sdp_fabric_profile(codec.profile)?;
-        (binding.mid == mid.as_str()
-            && binding.rid.is_none()
-            && binding.primary_codec.payload_type == codec.payload_type)
-            .then_some((profile, binding))
+            .find(|media| media.mid.as_ref() == binding.mid)?;
+        let codec = media
+            .codecs
+            .iter()
+            .find(|codec| codec.payload_type == binding.primary_codec.payload_type)?;
+        Some((
+            SdpSender {
+                primary,
+                codec: *codec,
+            },
+            binding,
+        ))
     }
 
     pub(super) fn sdp_fabric_send_profile(

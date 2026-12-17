@@ -1176,6 +1176,7 @@ async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media()
         false,
     );
 
+    let offered = config.rtc.sdp.as_ref().unwrap().inbound_media[0].primary_ssrcs[0];
     let mut connection = Connection::new(config, std::task::Waker::noop().clone()).0;
     let mut reports = Default::default();
     let mut sink = PipelineSinkRef::new(&mut reports, &connection);
@@ -1183,7 +1184,7 @@ async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media()
     assert!(
         connection
             .transport
-            .sdp_fabric_receive_binding(mid)
+            .sdp_receive_binding(mid, offered)
             .is_none()
     );
     let write = |pair: &mut Pair, timestamp, bytes: &'static [u8]| {

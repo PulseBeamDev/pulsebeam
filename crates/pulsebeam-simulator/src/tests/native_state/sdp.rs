@@ -246,30 +246,34 @@ const SOURCE_UNAVAILABLE: &str = "requested receive source is unavailable";
 pub(in crate::tests) fn camera(
     session: &mut Native,
     direction: RtpTransceiverDirection,
-    mode: &[u8],
-    profile_level: &[u8],
+    formats: &[(&[u8], &[u8])],
 ) -> anyhow::Result<(SessionPeerId, SessionSourceId, SessionTransceiverId)> {
-    let capability = session
-        .get_rtp_sender_capabilities(MediaType::Video)?
-        .into_iter()
-        .find(|codec| {
-            let parameters = codec.parameters();
-            codec.name_bytes().eq_ignore_ascii_case(b"h264")
-                && parameters
-                    .iter()
-                    .any(|p| p.key == b"packetization-mode" && p.value == mode)
-                && parameters
-                    .iter()
-                    .any(|p| p.key == b"profile-level-id" && p.value == profile_level)
-        })
-        .context("stock H.264 packetization capability")?;
+    let mut codecs = Vec::new();
+    for &(mode, profile_level) in formats {
+        codecs.push(
+            session
+                .get_rtp_sender_capabilities(MediaType::Video)?
+                .into_iter()
+                .find(|codec| {
+                    let parameters = codec.parameters();
+                    codec.name_bytes().eq_ignore_ascii_case(b"h264")
+                        && parameters
+                            .iter()
+                            .any(|p| p.key == b"packetization-mode" && p.value == mode)
+                        && parameters
+                            .iter()
+                            .any(|p| p.key == b"profile-level-id" && p.value == profile_level)
+                })
+                .context("stock H.264 packetization capability")?,
+        );
+    }
     let peer = session.create_peer(PeerConfiguration {
         srtp: SrtpPreference::GcmFirst,
         ..Default::default()
     })?;
     let source = session.create_raw_video_source()?;
     let transceiver = session.publish_video(peer, source, "whip-h264", direction, &[])?;
-    session.set_rtp_codec_preferences(transceiver, &[capability])?;
+    session.set_rtp_codec_preferences(transceiver, &codecs)?;
     let mut extensions = session.header_extensions_to_negotiate(transceiver)?;
     for extension in &mut extensions {
         if extension.uri() == pulsebeam_core::dd::URI {
@@ -308,6 +312,7 @@ pub(in crate::tests) async fn require_camera_sdp(
     media: SessionTransceiverId,
     resource: &SdpResource,
     direction: RtpTransceiverDirection,
+    profiles: &[&str],
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         session.current_direction_value(media)?
@@ -326,35 +331,61 @@ pub(in crate::tests) async fn require_camera_sdp(
         .find(|section| section.mid == mid && section.kind == client::Kind::Video)
         .context("applied H.264 media section")?;
     anyhow::ensure!(
-        matches!(section.codecs.as_slice(), [codec] if codec.parameters.name == "h264"
-            && codec.parameters.fmtp.get("packetization-mode").is_some_and(|mode| mode == "1"))
+        section.codecs.len() == profiles.len()
+            && section.codecs.iter().zip(profiles).all(|(codec, profile)| {
+                codec.parameters.name == "h264"
+                    && codec
+                        .parameters
+                        .fmtp
+                        .get("packetization-mode")
+                        .is_some_and(|actual| actual == "1")
+                    && codec
+                        .parameters
+                        .fmtp
+                        .get("profile-level-id")
+                        .is_some_and(|actual| actual == *profile)
+            })
             && !resource.answer.contains(pulsebeam_core::dd::URI),
-        "WHIP/WHEP must negotiate one ordinary H.264 codec without DD: {section:?}",
+        "expected mode-1 H.264 profiles {profiles:?} without DD: {section:?}",
     );
     wait_sdp_dtls(session, peer, mid.as_bytes()).await
 }
 
 async fn join_whip_camera(
+    rid: bool,
     session: &mut Native,
     peer: SessionPeerId,
     server: IpAddr,
 ) -> anyhow::Result<SdpResource> {
-    connect_sdp_peer(
+    let mut request = SdpRequest::gather(
         session,
         peer,
         server,
         WHIP_CAMERA,
         CAMERA_OWNER,
         &["join", "publish"],
+        60,
     )
-    .await
+    .await?;
+    anyhow::ensure!(request.offer.contains("a=ssrc:"));
+    if rid {
+        request.offer = request
+            .offer
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with("a=ssrc:") && !line.starts_with("a=ssrc-group:"))
+            .collect();
+        request.offer.push_str("a=rid:q send\r\n");
+    }
+    let response = request.post().await?;
+    anyhow::ensure!(String::from_utf8_lossy(response.body()).contains("a=rid:q recv") == rid);
+    request.apply(session, peer, response).await
 }
 
 async fn prove_h264(host: &NativeHost, server: IpAddr, cross_worker: bool) -> anyhow::Result<()> {
     use RtpTransceiverDirection::{ReceiveOnly, SendOnly};
 
     let (_lease, mut session) = host.media_session(None)?;
-    let (receiver, _, receive) = camera(&mut session, ReceiveOnly, b"1", b"42001f")?;
+    let (receiver, _, receive) = camera(&mut session, ReceiveOnly, &[(b"1", b"42001f")])?;
     let request = SdpRequest::gather(
         &mut session,
         receiver,
@@ -371,16 +402,28 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_worker: bool) -> an
         SOURCE_UNAVAILABLE,
     )?;
     anyhow::ensure!(session.descriptions(receiver)?.current_remote.is_none());
-    let (publisher, source, sender) = camera(&mut session, SendOnly, b"1", b"42001f")?;
-    let whip = join_whip_camera(&mut session, publisher, server).await?;
-    require_camera_sdp(&mut session, publisher, sender, &whip, SendOnly).await?;
+    let (publisher, source, sender) = camera(
+        &mut session,
+        SendOnly,
+        &[(b"1", b"42001f"), (b"0", b"42001f"), (b"1", b"42e01f")],
+    )?;
+    let whip = join_whip_camera(cross_worker, &mut session, publisher, server).await?;
+    require_camera_sdp(
+        &mut session,
+        publisher,
+        sender,
+        &whip,
+        SendOnly,
+        &["42001f", "42e01f"],
+    )
+    .await?;
     for frame in 1..=8 {
         push_camera(&mut session, source, frame, 40)?;
         tokio::time::sleep(Duration::from_millis(34)).await;
     }
 
     if !cross_worker {
-        let (incompatible, _, _) = camera(&mut session, ReceiveOnly, b"0", b"42001f")?;
+        let (incompatible, _, _) = camera(&mut session, ReceiveOnly, &[(b"0", b"42001f")])?;
         let rejected = SdpRequest::gather(
             &mut session,
             incompatible,
@@ -404,7 +447,15 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_worker: bool) -> an
     let whep = request
         .apply(&mut session, receiver, request.post().await?)
         .await?;
-    require_camera_sdp(&mut session, receiver, receive, &whep, ReceiveOnly).await?;
+    require_camera_sdp(
+        &mut session,
+        receiver,
+        receive,
+        &whep,
+        ReceiveOnly,
+        &["42001f"],
+    )
+    .await?;
 
     let sink = session.receiver(receive)?;
     session.attach_raw_video(sink)?;
@@ -511,10 +562,9 @@ fn run_public_rtc(workers: usize, case: PublicRtcCase) -> anyhow::Result<()> {
                 let (publisher, _source, _sender) = camera(
                     &mut session,
                     RtpTransceiverDirection::SendOnly,
-                    b"1",
-                    b"42001f",
+                    &[(b"1", b"42001f")],
                 )?;
-                join_whip_camera(&mut session, publisher, server)
+                join_whip_camera(false, &mut session, publisher, server)
                     .await?
                     .delete()
                     .await?;

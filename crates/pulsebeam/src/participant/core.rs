@@ -27,7 +27,7 @@ use crate::socket::events::PipelineSinkRef;
 use crate::participant::{
     batcher::UdpWork,
     downstream::Downstream,
-    transport::{RtcDriver, TransportPollOutput},
+    transport::{RtcDriver, SdpSender, TransportPollOutput},
     upstream::{MAX_UPSTREAM_SLOT_PER_TYPE, Upstream, UpstreamSlotKey},
 };
 use crate::rtp::fabric_egress::{AdmissionError, CandidatePacket, SenderLeg, SourceMetadata};
@@ -109,12 +109,6 @@ impl std::fmt::Debug for ConnectionConfig {
             .field("profile", &self.profile)
             .finish_non_exhaustive()
     }
-}
-
-struct PendingSdpSender {
-    kind: MediaKind,
-    track_id: Option<entity::TrackId>,
-    codec: Option<pulsebeam_rtc::CodecInfo>,
 }
 
 struct FabricRtpOutput {
@@ -306,7 +300,7 @@ pub struct Connection {
     downstream: Downstream,
     // Warm: touched per poll cycle
     upstream: Upstream,
-    sdp_senders: HashMap<Mid, PendingSdpSender>,
+    sdp_senders: HashMap<Mid, SdpSender>,
     negotiated: NegotiatedResources,
     signaling_profile: SignalingProtocol,
     media_ingress: HashMap<u32, Box<BoundFabricIngress>>,
@@ -1344,11 +1338,12 @@ impl Connection {
             return None;
         }
         let mid = self.upstream.mid_for_track_id(publication)?;
-        let (profile, binding) = self.transport.sdp_fabric_receive_binding(mid)?;
-        if self.media_ingress.contains_key(&binding.primary_ssrc) {
+        let sender = self.sdp_senders.get(&mid)?;
+        let (current, binding) = self.transport.sdp_receive_binding(mid, sender.primary)?;
+        if current != *sender || self.media_ingress.contains_key(&binding.primary_ssrc) {
             return None;
         }
-        let ingress = RtpIngress::bind_local_endpoint(profile, binding)?;
+        let ingress = RtpIngress::bind_local_endpoint(sender.fabric_profile()?, binding)?;
         let (track, announced) = self.upstream.announce_state_mut(mid)?;
         (*announced && track.id() == publication).then(|| (track.meta().clone(), ingress))
     }
@@ -1778,7 +1773,9 @@ impl Connection {
                 };
                 if self.native_rtp.owns_encoding(info.ssrc) {
                     self.transport.register_owned_encoding(info);
-                } else if self.activate_sdp_sender(mid) {
+                } else if let Some((sender, _)) = self.transport.sdp_receive_binding(mid, info.ssrc)
+                    && self.activate_sdp_sender(mid, sender)
+                {
                     self.transport.register_encoding(info);
                     self.handle_stream_paused(mid, false, events);
                 }
@@ -1973,16 +1970,7 @@ impl Connection {
             return;
         }
         match media.direction {
-            Direction::RecvOnly => {
-                self.sdp_senders.insert(
-                    media.mid,
-                    PendingSdpSender {
-                        kind: media.kind,
-                        track_id: media.publish_name,
-                        codec: media.publish_codec,
-                    },
-                );
-            }
+            Direction::RecvOnly => {}
             Direction::SendOnly => {
                 if self.native_handoff.is_none()
                     && media.kind == MediaKind::Video
@@ -2005,12 +1993,19 @@ impl Connection {
         }
     }
 
-    fn activate_sdp_sender(&mut self, mid: Mid) -> bool {
+    fn activate_sdp_sender(&mut self, mid: Mid, selected: SdpSender) -> bool {
         let Some(room) = self.scope.joined_room() else {
             return false;
         };
-        let Some(sender) = self.sdp_senders.remove(&mid) else {
-            return self.upstream.slot_for_mid(mid).is_some();
+        if let Some(current) = self.sdp_senders.get(&mid) {
+            return *current == selected;
+        }
+        let Some(sender) = self
+            .negotiated
+            .media(mid)
+            .filter(|media| media.direction == Direction::RecvOnly)
+        else {
+            return false;
         };
         let kind = match sender.kind {
             MediaKind::Audio => TrackKind::Audio,
@@ -2023,9 +2018,9 @@ impl Connection {
                 id: PublicationKey::new(kind, entity::PublicationId::mint()),
                 origin: self.participant_id,
                 connection_id: self.connection_id,
-                track_id: sender.track_id,
+                track_id: sender.publish_name,
             };
-            let format = sender.codec.and_then(crate::control::sdp::codec_format);
+            let format = crate::control::sdp::codec_format(selected.codec);
             if kind == TrackKind::Audio {
                 let mut track = track::new_audio(meta);
                 if let Track::Audio(audio) = &mut track.1 {
@@ -2043,6 +2038,7 @@ impl Connection {
             self.disconnect(DisconnectReason::TooManyUpstreamTracks);
             return false;
         }
+        self.sdp_senders.insert(mid, selected);
         true
     }
 
@@ -2195,6 +2191,7 @@ mod rtc_clock_tests {
                         .name_whip_tracks(&rtc.session, &Default::default())
                         .unwrap();
                 }
+                let codec = rtc.session.inbound_media[0].codecs[0];
                 let media = resources.media_sections().to_vec();
                 let (connection_id, _control) = if control {
                     rtc.connection
@@ -2239,9 +2236,9 @@ mod rtc_clock_tests {
                     }
                     match section.direction {
                         Direction::RecvOnly => {
-                            assert!(connection.sdp_senders.contains_key(&section.mid));
+                            let selected = SdpSender { primary: 11, codec };
                             assert!(connection.upstream.slot_for_mid(section.mid).is_none());
-                            assert!(connection.activate_sdp_sender(section.mid));
+                            assert!(connection.activate_sdp_sender(section.mid, selected));
                             let admitted = connection.upstream.slot_for_mid(section.mid).unwrap();
                             assert_eq!(admitted.1.kind(), TrackKind::Audio);
                             let (publication, _) =
@@ -2250,7 +2247,11 @@ mod rtc_clock_tests {
                                 publication.meta().track_id.unwrap().as_str(),
                                 section.mid.as_str()
                             );
-                            assert!(connection.activate_sdp_sender(section.mid));
+                            assert!(connection.activate_sdp_sender(section.mid, selected));
+                            assert!(!connection.activate_sdp_sender(
+                                section.mid,
+                                SdpSender { primary: 12, codec }
+                            ));
                             assert_eq!(
                                 connection.upstream.slot_for_mid(section.mid),
                                 Some(admitted)

@@ -41,7 +41,7 @@ async fn receive_regional(client: IpAddr, ingress: IpAddr, egress: IpAddr) -> an
     let (_lease, mut session) = host.media_session(None)?;
     // The public SDK installs the exact format, not any H.264 profile with
     // the same packetization mode. Use its Constrained Baseline envelope.
-    let (publisher, source, sender) = sdp::camera(&mut session, SendOnly, b"1", b"42e01f")?;
+    let (publisher, source, sender) = sdp::camera(&mut session, SendOnly, &[(b"1", b"42e01f")])?;
     let whip = sdp::connect_sdp_peer(
         &mut session,
         publisher,
@@ -51,7 +51,15 @@ async fn receive_regional(client: IpAddr, ingress: IpAddr, egress: IpAddr) -> an
         &["join", "publish"],
     )
     .await?;
-    sdp::require_camera_sdp(&mut session, publisher, sender, &whip, SendOnly).await?;
+    sdp::require_camera_sdp(
+        &mut session,
+        publisher,
+        sender,
+        &whip,
+        SendOnly,
+        &["42e01f"],
+    )
+    .await?;
 
     let observer = host.observe_udp_rtp_pair(ingress, egress);
     let (viewer, runtime) = sdk_agent(

@@ -69,7 +69,6 @@ pub struct NegotiatedMedia {
     pub kind: MediaKind,
     pub direction: Direction,
     pub(crate) publish_name: Option<crate::entity::TrackId>,
-    pub(crate) publish_codec: Option<pulsebeam_rtc::CodecInfo>,
     pub(crate) receive_publication: Option<crate::entity::PublicationKey>,
 }
 
@@ -132,14 +131,7 @@ impl NegotiatedResources {
             if inbound.rids.len() > 1 || inbound.primary_ssrcs.len() > 1 {
                 return Err(NegotiatorError::InvalidResources);
             }
-            let codecs = &inbound.codecs;
-            media.publish_codec = codecs.first().copied().filter(|codec| {
-                super::sdp::codec_format(*codec).is_some_and(|format| {
-                    codecs
-                        .iter()
-                        .all(|codec| super::sdp::codec_compatible(&format, *codec))
-                })
-            });
+
             media.publish_name = Some(match overrides.get(media.kind) {
                 Some(name) => *name,
                 None => crate::entity::TrackId::new(&section.mid)
@@ -276,6 +268,16 @@ impl Negotiator {
         let limits = self.limits;
         #[cfg(not(test))]
         let limits = pulsebeam_rtc::ConnectionLimits::default();
+        let offer = if rtp_capabilities.is_none()
+            && offer
+                .media()
+                .iter()
+                .any(|media| Direction::from(media.direction) == Direction::RecvOnly)
+        {
+            offer.with_codec_filter(|codec| super::sdp::codec_format(codec).is_some())
+        } else {
+            offer
+        };
         let accepted = RtcConnection::accept_validated(
             ConnectionConfig {
                 local_candidates: self.candidates.clone(),
@@ -461,7 +463,6 @@ impl Negotiator {
                 kind,
                 direction,
                 publish_name: None,
-                publish_codec: None,
                 receive_publication: None,
             });
         }
@@ -820,6 +821,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn whip_requires_a_forwardable_codec_before_publication() {
+        let offer = chrome_like_offer(Direction::SendOnly)
+            .replace("packetization-mode=1", "packetization-mode=0");
+        assert!(matches!(
+            negotiator().create_answer(offer, test_credentials(), Instant::now(), None),
+            Err(NegotiatorError::Rtc(AcceptError::CapabilityConflict))
+        ));
     }
 
     #[test]
