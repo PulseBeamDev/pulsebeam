@@ -31,35 +31,33 @@ impl SourceLookupKey {
         })
     }
 
-    fn interest_keys(self) -> impl Iterator<Item = InterestKey> {
-        std::iter::once(InterestKey::Exact(self)).chain(
-            [Component::Any, Component::Literal(self.room.room)]
-                .into_iter()
-                .flat_map(move |room| {
-                    [Component::Any, Component::Literal(self.participant)]
-                        .into_iter()
-                        .flat_map(move |participant| {
-                            [Component::Any, Component::Literal(self.kind)]
-                                .into_iter()
-                                .flat_map(move |kind| {
-                                    [Component::Any, Component::Literal(self.track_id)]
-                                        .into_iter()
-                                        .map(move |track| {
-                                            InterestKey::Selector(
-                                                self.room.project,
-                                                SubscriptionSelector {
-                                                    project: Component::Any,
-                                                    room,
-                                                    participant,
-                                                    kind,
-                                                    track,
-                                                },
-                                            )
-                                        })
-                                })
-                        })
-                }),
-        )
+    fn selector_keys(self) -> impl Iterator<Item = InterestKey> {
+        [Component::Any, Component::Literal(self.room.room)]
+            .into_iter()
+            .flat_map(move |room| {
+                [Component::Any, Component::Literal(self.participant)]
+                    .into_iter()
+                    .flat_map(move |participant| {
+                        [Component::Any, Component::Literal(self.kind)]
+                            .into_iter()
+                            .flat_map(move |kind| {
+                                [Component::Any, Component::Literal(self.track_id)]
+                                    .into_iter()
+                                    .map(move |track| {
+                                        InterestKey::Selector(
+                                            self.room.project,
+                                            SubscriptionSelector {
+                                                project: Component::Any,
+                                                room,
+                                                participant,
+                                                kind,
+                                                track,
+                                            },
+                                        )
+                                    })
+                            })
+                    })
+            })
     }
 }
 
@@ -295,7 +293,7 @@ impl SourceLookupIndex {
     }
 
     fn source_changed(&mut self, source: SourceLookupKey) {
-        for key in source.interest_keys() {
+        for key in source.selector_keys() {
             self.queue_wake(key);
         }
     }
@@ -484,7 +482,7 @@ impl ControllerActor {
                 latest = latest.max(Some(expiry));
             }
         }
-        for key in source.interest_keys() {
+        for key in std::iter::once(InterestKey::Exact(source)).chain(source.selector_keys()) {
             let Some(owners) = self.source_lookup_index.by_source.get(&key) else {
                 continue;
             };
@@ -1164,11 +1162,8 @@ mod source_lookup_index_tests {
             ..key
         });
         assert!(index.wake_queue.is_empty());
-        for _ in 0..2 {
-            index.source_changed(key);
-        }
-        assert_eq!(index.wake_queue.len(), 1);
-        assert!(index.wake_again.contains(index.wake_queue.front().unwrap()));
+        index.source_changed(key);
+        assert!(!index.has_wakes());
         assert_eq!(index.by_source.values().next().unwrap().len(), 2);
         let (project, selector) = index.by_owner[&(first, InterestOwner::Resource(1))]
             .project_selector()
@@ -1186,9 +1181,11 @@ mod source_lookup_index_tests {
         assert!(waiting.project_selector().is_none());
         index.set_interest(second, InterestOwner::Preparation(2), Some(waiting));
         index.queue_wake(InterestKey::Waiting(other_project_room, publication));
-        assert_eq!(index.wake_queue.len(), 1);
+        assert!(!index.has_wakes());
         index.queue_wake(waiting);
-        assert_eq!(index.wake_queue.len(), 2);
+        index.queue_wake(waiting);
+        assert_eq!(index.wake_queue.len(), 1);
+        assert!(index.wake_again.contains(&waiting));
         index.remove_connection(second);
         assert!(index.by_source.is_empty());
         assert!(index.by_owner.is_empty());
