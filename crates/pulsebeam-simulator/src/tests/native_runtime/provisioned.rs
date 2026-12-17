@@ -161,6 +161,16 @@ fn fabric_wan_diamond_converges() -> anyhow::Result<()> {
 }
 
 #[test]
+fn provisioned_wan_opus_direct_repair_reaches_listener() -> anyhow::Result<()> {
+    prove_provisioned_cluster(
+        2,
+        &[(0, 1)],
+        core_ffi::DataDelivery::Latest,
+        RepairProof::Opus,
+    )
+}
+
+#[test]
 fn provisioned_wan_opus_repairs_exact_position_on_negotiated_rtx() -> anyhow::Result<()> {
     prove_provisioned_cluster(
         3,
@@ -2654,30 +2664,61 @@ async fn prove_wan_opus_repair(
         "boundary-size Opus must fit each protected UDP leg: endpoints={wire:?}, WAN={wan}"
     );
 
+    // Native audio has one observation mode per receiver. Keep the subscription
+    // installed while switching from clean PCM to exact packets and back to PCM.
+    received.close();
+    let encoded = remote.observe(ReceiveMode::Encoded).await?;
+    let publication_id = publication
+        .state()
+        .admission
+        .publication_id
+        .context("installed Opus publication")?;
+    anyhow::ensure!(encoded.source_track_id().as_ref() == Some(&publication_id));
+    let mut observed = false;
+    let mut submitted = 0;
     let mut repair_wire = None;
     let mut frames = stock_opus_fixture().iter().cycle();
+    let mut next_input = || {
+        let mut frame = frames
+            .next()
+            .expect("stock Opus fixture is nonempty")
+            .clone();
+        frame.timestamp = timestamp;
+        timestamp += frame.samples_per_channel;
+        InputFrame::Opus { frame }
+    };
     let mut edges = repair_edges.iter().copied();
     let mut armed = None;
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    let mut frame = frames.next().expect("stock Opus fixture is nonempty").clone();
-                    frame.timestamp = timestamp;
-                    timestamp += frame.samples_per_channel;
-                    source.submit(InputFrame::Opus { frame }).await?;
+                    source.submit(next_input()).await?;
+                    submitted += 1;
                 }
-                frame = received.next() => {
-                    let frame = frame?.ok_or_else(|| anyhow::anyhow!("remote Opus closed"))?;
-                    if frame.sample_rate_hz == 0 || !frame.samples.iter().any(|&sample| sample != 0) {
-                        continue;
+                update = encoded.next() => {
+                    let frame = match update {
+                        MediaStreamUpdate::Track { .. } => continue,
+                        MediaStreamUpdate::Frame { frame } => frame,
+                        other => anyhow::bail!("unexpected Opus observation: {other:?}"),
+                    };
+                    anyhow::ensure!(frame.track.generation == encoded.generation()
+                        && frame.track.receiver == encoded.receiver());
+                    let OutputFrame::Opus { payload, .. } = frame.frame else {
+                        anyhow::bail!("expected encoded Opus");
+                    };
+                    if wan_repair::is_repaired_opus(&payload) {
+                        let matching = stock_opus_fixture().iter().cycle().take(submitted)
+                            .filter(|input| input.payload == payload).count();
+                        anyhow::ensure!(matching == 1 && !observed, "ambiguous or duplicate repaired Opus output");
+                        observed = true;
                     }
-                    if armed.is_none() && routing_counter("fabric_network_opus_receive") > before {
+                    if armed.is_none() && payload != original.payload {
                         let edge = edges.next().ok_or_else(|| anyhow::anyhow!("missing WAN repair path"))?;
                         repair_wire = Some(client.observe_udp_rtp_pair(publisher_ip, viewer_ip));
                         wan_repair::arm(edge.0, edge.1, None);
                         armed = Some(edge);
-                    } else if let Some(report) = wan_repair::report()
+                    } else if observed && let Some(report) = wan_repair::report()
                         && let Some(late_offers) = report.late_original_offers
                     {
                         let first = report.dropped_repair.ok_or_else(|| anyhow::anyhow!("missing first repair fault"))?;
@@ -2689,15 +2730,28 @@ async fn prove_wan_opus_repair(
                             "replacement repair changed canonical RTP timestamp: {report:?}"
                         );
                         anyhow::ensure!(report.repair_offers == 1 && late_offers == 0, "exact repair must queue once without delivering a late duplicate at {armed:?}: {report:?}");
-                        let Some(edge) = edges.next() else { return anyhow::Ok(()); };
-                        // The upstream repair itself can still be in flight on this leg.
+                        let Some(edge) = edges.next() else { break; };
+                        observed = false;
                         wan_repair::arm(edge.0, edge.1, Some(report.position));
                         armed = Some(edge);
                     }
                 }
             }
         }
-    }).await.map_err(|_| anyhow::anyhow!("WAN Opus repair did not converge: edge={armed:?}; {:?}; subscriber={:?}; ingress={}", wan_repair::report(), remote.state(), routing_counter("fabric_network_opus_receive")))??;
+        encoded.close().await;
+        let resumed = remote.frames()?;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => source.submit(next_input()).await?,
+                frame = resumed.next() => {
+                    let pcm = frame?.context("remote Opus closed after repair")?;
+                    if pcm.sample_rate_hz > 0 && pcm.samples.iter().any(|&sample| sample != 0) {
+                        return anyhow::Ok(());
+                    }
+                }
+            }
+        }
+    }).await.map_err(|_| anyhow::anyhow!("WAN Opus repair did not converge: edge={armed:?} observed={observed}; {:?}; subscriber={:?}; ingress={}", wan_repair::report(), remote.state(), routing_counter("fabric_network_opus_receive")))??;
     let wire = repair_wire
         .context("endpoint RTP observation at the WAN fault")?
         .peaks();
@@ -2707,21 +2761,23 @@ async fn prove_wan_opus_repair(
             .all(|bytes| (31..=UDP_CAP).contains(&bytes)),
         "expected protected Native Opus within the stock endpoint envelope during WAN repair: {wire:?}"
     );
-    media_claims::emit(MediaClaim {
-        predicate: "exact-source-position-repaired",
-        source_endpoint: "native-rtc",
-        receiver_endpoint: "native-rtc",
-        direction: "publish-to-subscribe",
-        path: "provisioned-wan",
-        grade: "encoded",
-        codec: "opus",
-        structure: "stereo",
-        admission: "admitted",
-        startup: "warm",
-        protection: "none",
-        fault: "delayed-original-and-first-repair-loss",
-        sample_min_frames: 1,
-    })?;
+    if repair_edges.len() == 1 {
+        media_claims::emit(MediaClaim {
+            predicate: "exact-source-position-repaired",
+            source_endpoint: "native-rtc",
+            receiver_endpoint: "native-rtc",
+            direction: "publish-to-subscribe",
+            path: "provisioned-wan",
+            grade: "encoded",
+            codec: "opus",
+            structure: "stereo",
+            admission: "admitted",
+            startup: "warm",
+            protection: "none",
+            fault: "delayed-original-and-first-repair-loss",
+            sample_min_frames: 1,
+        })?;
+    }
     publication.close().await?;
     source.close().await?;
     Ok(())

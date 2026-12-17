@@ -223,6 +223,17 @@ fn arm_probe(
     });
 }
 
+pub fn is_repaired_opus(payload: &[u8]) -> bool {
+    PROBE.with_borrow(|probe| {
+        probe
+            .as_ref()
+            .filter(|probe| probe.profile == Profile::Opus)
+            .and_then(|probe| probe.target.as_ref())
+            .and_then(|target| target.repaired_packet.as_ref())
+            .is_some_and(|image| image.payload() == payload)
+    })
+}
+
 pub fn report() -> Option<Report> {
     PROBE.with_borrow(|probe| Some(probe.as_ref()?.target.as_ref()?.report.clone()))
 }
