@@ -315,7 +315,11 @@ fn bearer_token(headers: &HeaderMap) -> Result<&str, ApiError> {
     Ok(token)
 }
 
-fn build_location(headers: &HeaderMap, cfg: &ApiConfig, path: &str) -> Result<String, ApiError> {
+fn build_location(
+    headers: &HeaderMap,
+    cfg: &ApiConfig,
+    path: &str,
+) -> Result<HeaderValue, ApiError> {
     let scheme = headers
         .get("x-forwarded-proto")
         .and_then(|value| value.to_str().ok())
@@ -327,7 +331,7 @@ fn build_location(headers: &HeaderMap, cfg: &ApiConfig, path: &str) -> Result<St
         .unwrap_or(&cfg.default_host);
     let url = format!("{scheme}://{host}{}{path}", cfg.base_path);
     url.parse::<Uri>().map_err(|_| ApiError::BadUrl)?;
-    Ok(url)
+    HeaderValue::from_str(&url).map_err(|_| ApiError::BadUrl)
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -769,6 +773,14 @@ async fn create_sdp_profile(
         pulsebeam_runtime::time::Instant::now(),
     )?;
     let connection_id = ConnectionId::new();
+    let location = build_location(
+        &headers,
+        &state.api_config,
+        &format!("/{resource}/{connection_id}"),
+    )?;
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(LOCATION, location);
+    response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/sdp"));
     let (reply_tx, reply_rx) = pulsebeam_runtime::sync::oneshot::channel();
     state
         .controller
@@ -790,17 +802,6 @@ async fn create_sdp_profile(
     let reply: CreateParticipantReply = reply_rx
         .await
         .map_err(|_| controller::ControllerError::ServiceUnavailable)??;
-    let location = build_location(
-        &headers,
-        &state.api_config,
-        &format!("/{resource}/{connection_id}"),
-    )?;
-    let mut response_headers = HeaderMap::new();
-    response_headers.insert(
-        LOCATION,
-        HeaderValue::from_str(&location).map_err(|_| ApiError::BadUrl)?,
-    );
-    response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/sdp"));
     Ok((StatusCode::CREATED, response_headers, reply.answer).into_response())
 }
 
@@ -1823,6 +1824,31 @@ mod tests {
             .unwrap()
             .token;
             let offer = directional_offer(direction);
+            let mut request = sdp_post(&token, resource, offer.as_bytes().to_vec());
+            *request.uri_mut() = match profile {
+                SignalingProtocol::Whip => format!("/api/v1/whip?room={ROOM}&track=audio.mic"),
+                SignalingProtocol::Whep => {
+                    format!("/api/v1/whep?track={ROOM}.{PARTICIPANT}.audio.mic")
+                }
+                SignalingProtocol::State => unreachable!(),
+            }
+            .parse()
+            .unwrap();
+            let mut invalid = sdp_post(&token, resource, offer.as_bytes().to_vec());
+            *invalid.uri_mut() = request.uri().clone();
+            invalid
+                .headers_mut()
+                .insert("x-forwarded-host", HeaderValue::from_static("invalid host"));
+            let rejected = futures_lite::future::poll_once(app.clone().oneshot(invalid)).await;
+            assert!(
+                commands.try_recv().is_err(),
+                "admitted without a valid Location"
+            );
+            assert_eq!(
+                rejected.unwrap().unwrap().status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+
             let answer = offer.clone();
             let responder = pulsebeam_runtime::task::spawn(async move {
                 let controller::ControllerCommand::CreateParticipant(message, reply) =
@@ -1845,16 +1871,6 @@ mod tests {
                 reply.send(Ok(CreateParticipantReply { answer })).unwrap();
                 message.state.connection_id
             });
-            let mut request = sdp_post(&token, resource, offer.as_bytes().to_vec());
-            *request.uri_mut() = match profile {
-                SignalingProtocol::Whip => format!("/api/v1/whip?room={ROOM}&track=audio.mic"),
-                SignalingProtocol::Whep => {
-                    format!("/api/v1/whep?track={ROOM}.{PARTICIPANT}.audio.mic")
-                }
-                SignalingProtocol::State => unreachable!(),
-            }
-            .parse()
-            .unwrap();
             let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
             let mut response = std::pin::pin!(app.oneshot(request));
             let response = std::future::poll_fn(|cx| {
