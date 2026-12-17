@@ -802,7 +802,7 @@ fn native_state_av1_carries_dd_without_selection_across_workers() {
 }
 
 fn prove_native_state_av1(workers: usize, dd: bool) {
-    let seed = std::env::var("PULSEBEAM_SIM_SEED").map_or(1, |seed| seed.parse().unwrap());
+    let seed = crate::seed::selected(1);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     pulsebeam_runtime::net::shaper::seed_impairments(seed);

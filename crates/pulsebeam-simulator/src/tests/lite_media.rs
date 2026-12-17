@@ -26,14 +26,12 @@ pub(super) fn run_topics() {
 
 #[test]
 fn lite_opus_uses_negotiated_rtp_binding_and_timing() {
-    let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
-    replay_scenario(host, Scenario::Opus);
+    run_media_witness(|_| Scenario::Opus);
 }
 
 #[test]
 fn lite_opus_matches_opaque_across_workers() {
-    let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
-    replay_scenario(host, Scenario::PairedAudio);
+    run_media_witness(|_| Scenario::PairedAudio);
 }
 
 #[test]
@@ -82,12 +80,10 @@ fn lite_h264_same_worker() {
     });
 }
 
-#[allow(clippy::unwrap_used, reason = "simulated node fixture must complete")]
 #[test]
 fn lite_single_encoding_vp9_spatial_targets_reach_live_receivers() {
-    let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
     for target in [0, 2] {
-        replay_scenario(host, Scenario::SpatialVp9 { target });
+        run_media_witness(|_| Scenario::SpatialVp9 { target });
     }
 }
 
@@ -192,22 +188,41 @@ fn prove_target_switches(graph: dd_video::Graph) {
     });
 }
 
+fn media_seed(default: u64) -> u64 {
+    let seed = crate::seed::selected(default);
+    crate::sim_rand::set_thread_rng(seed);
+    fastrand::seed(seed);
+    pulsebeam_runtime::net::shaper::seed_impairments(seed);
+    seed
+}
+
 fn run_media_witness(scenario: impl FnOnce(std::net::IpAddr) -> Scenario) {
+    let seed = media_seed(0);
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
     let scenario = scenario(host);
-    let (stop, timeout) = match scenario {
-        Scenario::FailedPath => (25, 10),
+    let network = |seconds| super::common::network(seed, Duration::from_secs(seconds));
+    let (config, timeout) = match scenario {
+        Scenario::Opus
+        | Scenario::PairedAudio
+        | Scenario::PairedVideo(..)
+        | Scenario::SpatialVp9 { .. } => (
+            pulsebeam_sim_net::Config {
+                seed,
+                ..Default::default()
+            },
+            10,
+        ),
+        Scenario::FailedPath => (network(25), 10),
         Scenario::MixedH264 { .. }
         | Scenario::MixedOpus { .. }
         | Scenario::Topics { .. }
-        | Scenario::DescriptorH264 => (10, 10),
-        _ => (100, 15),
+        | Scenario::DescriptorH264 => (network(10), 10),
+        _ => (network(100), 15),
     };
-    let mut sim = crate::tests::common::network(0, Duration::from_secs(stop))
-        .hosts([host])
-        .expect("valid simulation topology");
+    let mut sim = config.hosts([host]).expect("valid simulation topology");
+    let replay = Box::pin(witness(scenario));
     sim.start(host, async move {
-        witness(scenario).await?;
+        replay.await?;
         Ok(())
     })
     .expect("register simulation host");
@@ -265,10 +280,7 @@ fn run_spatial_vp9_receivers(
     use super::native_state::spatial_vp9::receive;
     use tokio::sync::oneshot;
 
-    let seed = super::common::sim_seed();
-    crate::sim_rand::set_thread_rng(seed);
-    fastrand::seed(seed);
-    pulsebeam_runtime::net::shaper::seed_impairments(seed);
+    let seed = media_seed(super::common::DEFAULT_SIM_SEED);
     let server = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
     let viewer = pulsebeam_runtime::testing::test_host_ip("192.168.250.104");
     let (publish, publication) = oneshot::channel();
@@ -314,17 +326,6 @@ fn run_spatial_vp9_receivers(
         split() > before,
         "VP9 match did not cross a worker boundary"
     );
-}
-
-fn replay_scenario(host: std::net::IpAddr, scenario: Scenario) {
-    // Keep the largest scenario's future out of the simulator's task wrappers.
-    let replay = Box::pin(witness(scenario));
-    pulsebeam_runtime::testing::run_local(host, async move {
-        pulsebeam_runtime::time::timeout(Duration::from_secs(10), replay)
-            .await
-            .unwrap()
-            .unwrap();
-    });
 }
 
 fn stage_rtp_source(publication_id: &str, mime: &str) -> pulsebeam_agent_core::RtpSource {
@@ -791,7 +792,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
         .advertise_bound_udp()
         .external_addrs(rtc_address.into_iter().collect())
         .ice_tcp(IceTcpConfig::Disabled)
-        .rng(rand::Rng::seed_from_u64(19))
+        .rng(rand::Rng::seed_from_u64(crate::seed::selected(19)))
         .with_http_api_listener(http)
         .with_key_registry(keys)
         .with_sim_startup_notification(notify);

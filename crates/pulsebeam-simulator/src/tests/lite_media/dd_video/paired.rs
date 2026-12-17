@@ -14,10 +14,9 @@ use std::{cell::RefCell, rc::Rc};
 
 #[test]
 fn layered_opaque_matches_vp9() {
-    let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
     let run = |custom| {
         let (result, mut trace) = tokio::sync::oneshot::channel();
-        super::super::replay_scenario(host, super::super::Scenario::PairedVideo(custom, result));
+        super::super::run_media_witness(|_| super::super::Scenario::PairedVideo(custom, result));
         trace.try_recv().unwrap()
     };
     compare(run(false), run(true));

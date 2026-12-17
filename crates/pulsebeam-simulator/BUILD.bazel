@@ -156,7 +156,7 @@ MIXED_TOPIC_CASE = "tests::lite::topics::mixed_topic_lifetimes"
 rust_test(
     name = "tcp_binary",
     crate_root = "src/tcp_main.rs",
-    srcs = ["src/tcp_main.rs", "src/sim_clock.rs", "src/tests/http_client.rs", "src/tests/tcp_transport.rs"],
+    srcs = ["src/tcp_main.rs", "src/seed.rs", "src/sim_clock.rs", "src/tests/http_client.rs", "src/tests/tcp_transport.rs"],
     lint_config = ":lints",
     edition = crate_edition(),
     deps = crate_deps(["bytes", "http", "http-body-util", "hyper", "hyper-util", "libc", "tokio", "tower"]) + [
@@ -543,7 +543,7 @@ py_binary(
 rust_test(
     name = "membership_binary",
     crate_root = "src/membership_main.rs",
-    srcs = ["src/membership_main.rs", "src/sim_clock.rs", "src/sim_rand.rs", "src/tests/membership.rs"],
+    srcs = ["src/membership_main.rs", "src/seed.rs", "src/sim_clock.rs", "src/sim_rand.rs", "src/tests/membership.rs"],
     edition = crate_edition(),
     lint_config = ":lints",
     deps = [

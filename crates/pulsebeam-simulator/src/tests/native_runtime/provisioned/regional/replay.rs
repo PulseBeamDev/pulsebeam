@@ -89,20 +89,17 @@ struct Failure {
 #[test]
 fn directed_cut_and_repair() -> anyhow::Result<()> {
     let supplied = std::env::var_os("PULSEBEAM_SIM_HISTORY");
-    let seed_override = std::env::var("PULSEBEAM_SIM_SEED").ok();
     let mut program: Program = match &supplied {
         Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
         None => serde_json::from_str(AUTHORED)?,
     };
     program.validate()?;
-    if let Some(seed) = seed_override {
-        let seed = seed.parse()?;
-        anyhow::ensure!(
-            supplied.is_none() || program.seed == seed,
-            "concrete replay seed mismatch"
-        );
-        program.seed = seed;
-    }
+    let seed = crate::seed::selected(program.seed);
+    anyhow::ensure!(
+        supplied.is_none() || program.seed == seed,
+        "concrete replay seed mismatch"
+    );
+    program.seed = seed;
     let artifacts = std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR");
     let artifacts = artifacts.as_deref().map(Path::new);
     if let Some(dir) = artifacts {

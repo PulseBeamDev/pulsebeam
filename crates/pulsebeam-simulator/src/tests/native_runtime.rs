@@ -588,9 +588,7 @@ impl OwnedData {
 
 #[test]
 fn native_agents_prove_media_topics_reconnect_and_close() {
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|value| value.parse().expect("simulation seed must be a u64"))
-        .unwrap_or(NATIVE_RUNTIME_SEED);
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     pulsebeam_runtime::net::shaper::seed_impairments(seed);
@@ -705,9 +703,7 @@ fn native_agents_prove_media_topics_reconnect_and_close() {
 
 #[test]
 fn native_joined_recovery_cannot_preempt_the_live_issuer() {
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|value| value.parse().expect("simulation seed must be a u64"))
-        .unwrap_or(NATIVE_RUNTIME_SEED);
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
@@ -1154,9 +1150,7 @@ fn native_claims_h264_and_av1_with_reordered_entry() {
 }
 
 fn mixed_codec_slots(default_seed: u64) {
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|value| value.parse().expect("simulation seed must be a u64"))
-        .unwrap_or(default_seed);
+    let seed = crate::seed::selected(default_seed);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     pulsebeam_runtime::net::shaper::seed_impairments(seed);
@@ -1550,9 +1544,7 @@ async fn mixed_decode(
 
 #[test]
 fn native_roomless_reception_survives_join_and_leave() {
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|value| value.parse().expect("simulation seed must be a u64"))
-        .unwrap_or(NATIVE_RUNTIME_SEED);
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     pulsebeam_runtime::net::shaper::seed_impairments(seed);

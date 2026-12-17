@@ -253,9 +253,7 @@ const ROOM: &str = "regional-weighted";
 fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
     use SimRegionalRole::{Edge, Router};
 
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|value| value.parse::<u64>())
-        .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
@@ -330,9 +328,7 @@ fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> an
         identity::ProjectId,
     };
 
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|value| value.parse::<u64>())
-        .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
@@ -579,9 +575,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
     use pulsebeam_agent_core::media::units::Codec;
     use pulsebeam_core::identity::{PublicationKey, RoomId, TrackKind};
 
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|value| value.parse::<u64>())
-        .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
@@ -948,9 +942,7 @@ fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
 -> anyhow::Result<()> {
     use SimRegionalRole::{Edge, Gateway, Router};
 
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|value| value.parse::<u64>())
-        .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();

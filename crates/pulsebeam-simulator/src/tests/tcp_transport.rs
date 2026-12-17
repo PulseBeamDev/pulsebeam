@@ -25,7 +25,7 @@ const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
 fn network(tcp_window: Option<NonZeroUsize>) -> std::io::Result<Driver> {
     Driver::new(
         Config {
-            seed: 0x7c9,
+            seed: crate::seed::selected(0x7c9),
             tcp_window,
             ..Config::default()
         },

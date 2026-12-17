@@ -146,9 +146,7 @@ async fn until(mut predicate: impl FnMut() -> bool) {
 
 #[test]
 fn membership_discovery_partition_restart_and_stale_replay() {
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|s| s.parse().unwrap())
-        .unwrap_or(1);
+    let seed = crate::seed::selected(1);
     crate::sim_rand::set_thread_rng(seed);
     let mut sim = pulsebeam_sim_net::Config {
         seed,

@@ -309,9 +309,7 @@ async fn receiver(
 }
 
 fn prove(workers: usize) {
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|seed| seed.parse().unwrap())
-        .unwrap_or(1);
+    let seed = crate::seed::selected(1);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     pulsebeam_runtime::net::shaper::seed_impairments(seed);

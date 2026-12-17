@@ -10,6 +10,8 @@
 #[path = "tests/membership.rs"]
 mod membership;
 #[cfg(test)]
+mod seed;
+#[cfg(test)]
 mod sim_clock;
 #[cfg(test)]
 mod sim_rand;

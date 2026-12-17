@@ -235,9 +235,7 @@ fn prove_provisioned_lite(case: LiteCase) -> anyhow::Result<()> {
         whole_video::{Endpoint, prove_whole_video},
     };
 
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|value| value.parse::<u64>())
-        .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = crate::tests::native_runtime::cluster_dir()?;
@@ -392,9 +390,7 @@ fn provisioned_video_pair(
 }
 
 fn prove_provisioned_av1(dd: bool, latency: Duration) -> anyhow::Result<()> {
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|value| value.parse::<u64>())
-        .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = crate::tests::native_runtime::cluster_dir()?;
@@ -464,9 +460,7 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
         native_state::spatial_vp9::{Check, check_viewer_isolation, receive},
     };
 
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|value| value.parse::<u64>())
-        .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = crate::tests::native_runtime::cluster_dir()?;
@@ -808,9 +802,7 @@ fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()
         native_state::spatial_vp9::{Check, receive},
     };
 
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|value| value.parse::<u64>())
-        .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = crate::tests::native_runtime::cluster_dir()?;
@@ -895,9 +887,7 @@ fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()
 
 #[test]
 fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Result<()> {
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|value| value.parse::<u64>())
-        .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
@@ -1505,9 +1495,7 @@ async fn decode_picture_within(
 
 #[test]
 fn local_reliable_topic_replacement_and_late_join() -> anyhow::Result<()> {
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|value| value.parse::<u64>())
-        .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
@@ -1754,9 +1742,7 @@ fn prove_provisioned_cluster(
     repair: RepairProof,
 ) -> anyhow::Result<()> {
     let exercise_media_repair = repair == RepairProof::Opus;
-    let seed = std::env::var("PULSEBEAM_SIM_SEED")
-        .map(|value| value.parse::<u64>())
-        .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();

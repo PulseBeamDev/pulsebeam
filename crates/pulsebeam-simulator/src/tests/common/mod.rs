@@ -50,13 +50,7 @@ pub const DEFAULT_SIM_UDP_MODE: UdpMode = UdpMode::Batch;
 /// quietly ran 200 iterations of the default seed would report the opposite of
 /// what it found.
 pub fn sim_seed() -> u64 {
-    match std::env::var("PULSEBEAM_SIM_SEED") {
-        Err(_) => DEFAULT_SIM_SEED,
-        Ok(raw) => raw
-            .trim()
-            .parse()
-            .unwrap_or_else(|_| panic!("PULSEBEAM_SIM_SEED={raw:?} is not a u64")),
-    }
+    crate::seed::selected(DEFAULT_SIM_SEED)
 }
 
 static NEXT_SUBNET: AtomicU32 = AtomicU32::new(0);
