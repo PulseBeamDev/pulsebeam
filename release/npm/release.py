@@ -213,6 +213,8 @@ def main():
         for path in args.archive:
             with tarfile.open(path) as archive:
                 archive_name = json.load(archive.extractfile("package/package.json"))["name"]
+            if archive_name in archives:
+                raise ValueError(f"duplicate archive for {archive_name}")
             validate_archive(path, manifests[archive_name])
             archives[archive_name] = path.resolve()
         if args.publish:

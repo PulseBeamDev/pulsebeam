@@ -157,7 +157,19 @@ class ReleaseContract(unittest.TestCase):
                 if json.load(archive.extractfile("package/package.json"))["name"] == manifest["name"]:
                     archives.append(path)
         self.assertEqual(len(archives), 1)
-        release.validate_archive(archives[0], manifest)
+        invocation = argparse.Namespace(
+            login=False, npm=args.npm, manifest=args.manifest, archive=archives,
+            tag="npm-agent-v" + manifest["version"], package=None, publish=True,
+        )
+        with patch.object(release, "arguments", return_value=invocation), patch.object(
+            release, "publish"
+        ) as publish, patch("sys.stdout", new_callable=io.StringIO):
+            release.main()
+            self.assertEqual(publish.call_args.args[2], archives[0].resolve())
+            invocation.archive = archives * 2
+            with self.assertRaisesRegex(ValueError, "duplicate archive"):
+                release.main()
+            publish.assert_called_once()
 
     def test_rejects_missing_export(self):
         with tempfile.TemporaryDirectory() as directory:

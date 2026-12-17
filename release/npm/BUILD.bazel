@@ -5,11 +5,12 @@ load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 
 package(default_visibility = ["//visibility:public"])
 
+AGENT_MANIFEST = "//agents/pulsebeam-agent-native:package.json"
 MANIFESTS = [
     "//agents/pulsebeam-agent-web:package.json",
     "//agents/react:package.json",
     "//server/typescript:package.json",
-    "//agents/pulsebeam-agent-native:package.json",
+    AGENT_MANIFEST,
 ]
 ARCHIVES = [
     "//agents/pulsebeam-agent-web:package.pack",
@@ -75,6 +76,14 @@ py_binary(
     main_module = RELEASE_MODULE,
     data = MANIFESTS + ARCHIVES + [":npm"],
     args = MANIFEST_ARGS + ARCHIVE_ARGS + ["--npm", "$(rootpath :npm)", "--publish"],
+    deps = [":release_lib"],
+)
+
+py_binary(
+    name = "publish_staged_agent",
+    main_module = RELEASE_MODULE,
+    data = [AGENT_MANIFEST, ":npm"],
+    args = ["--manifest", "$(rootpath %s)" % AGENT_MANIFEST, "--npm", "$(rootpath :npm)", "--publish"],
     deps = [":release_lib"],
 )
 

@@ -66,4 +66,4 @@ jobs:
           name: node-agent-package
           path: dist
       - name: Publish the validated archive using npm OIDC
-        run: ./bazel run //release/npm:publish -- --tag "$RELEASE_TAG" --archive "$PWD/dist/node_package.tgz"
+        run: ./bazel run //release/npm:publish_staged_agent -- --tag "$RELEASE_TAG" --archive "$PWD/dist/node_package.tgz"
