@@ -18,7 +18,7 @@ py_binary(
     name = "builder",
     srcs = ["build.py"],
     main = "build.py",
-    deps = [requirement("setuptools"), requirement("wheel")],
+    deps = [requirement("setuptools")],
 )
 
 run_binary(

@@ -37,18 +37,20 @@ python_config = use_extension("@rules_python//python/extensions:config.bzl", "co
 python_config.explicit_init_py(default = True)
 
 python = use_extension("@rules_python//python/extensions:python.bzl", "python")
-python.toolchain(python_version = "3.12.11")
-use_repo(python, "python_3_12_11", "python_3_12_11_host")
+PYTHON_VERSION = "3.12.16"
+
+python.toolchain(python_version = PYTHON_VERSION)
+use_repo(python, "python_3_12_16", "python_3_12_16_host")
 
 pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
 pip.parse(
     hub_name = "server_pypi",
-    python_version = "3.12.11",
+    python_version = PYTHON_VERSION,
     requirements_lock = "//server/python:requirements.lock",
 )
 pip.parse(
     hub_name = "native_agent_pypi",
-    python_version = "3.12.11",
+    python_version = PYTHON_VERSION,
     requirements_lock = "//agents/pulsebeam-agent-native:requirements.lock",
 )
 use_repo(pip, "server_pypi", "native_agent_pypi")
@@ -191,7 +193,7 @@ addon_sources(
     graph = "//tools/native_addon_licenses:graph.py",
     inventory = "//tools/native_addon_licenses:inventory.py",
     mpl = "//tools/native_licenses:supplemental/uniffi-MPL-2.0.txt",
-    python = "@python_3_12_11_host//:python",
+    python = "@python_3_12_16_host//:python",
 )
 
 oci = use_extension("@rules_oci//oci:extensions.bzl", "oci")

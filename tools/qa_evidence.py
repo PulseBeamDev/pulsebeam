@@ -235,7 +235,7 @@ PROOFS = {
             "qa/affine_time_proof.py", "src/domain/affine_time.vectors", "src/domain.rs",
             "src/domain/affine.rs", "src/domain/affine_time_tests.rs", "src/domain_tests.rs",
             "src/domain/timeline.rs", "src/lib.rs", "src/time.rs")),
-        ("finite-grid-v1", "seed=0xaff11e"), {"python-fractions": "3.12.11"},
+        ("finite-grid-v1", "seed=0xaff11e"), {"python-fractions": "3.12.16"},
         ("signed affine floor and Euclidean residue, including wide products and checked overflow",
          "exact slew crossing and ties preserve the sealed RTP frontier",
          "sender report drift and measurement intervals intersect at exact rational edges",

@@ -264,7 +264,7 @@ py_binary(
     name = "wheel_builder",
     srcs = ["build_wheel.py"],
     main = "build_wheel.py",
-    deps = [requirement("auditwheel"), requirement("pyelftools"), requirement("setuptools"), requirement("wheel")],
+    deps = [requirement("auditwheel"), requirement("pyelftools"), requirement("setuptools")],
 )
 
 run_binary(

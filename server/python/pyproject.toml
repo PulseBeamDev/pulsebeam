@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-dependencies = ["cryptography>=44,<47"]
+dependencies = ["cryptography>=44,<52"]
 
 [project.urls]
 Repository = "https://github.com/PulseBeamDev/pulsebeam"

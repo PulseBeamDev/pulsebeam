@@ -1,5 +1,5 @@
 from setuptools import Distribution, setup
-from wheel.bdist_wheel import bdist_wheel
+from setuptools.command.bdist_wheel import bdist_wheel
 
 
 class NativeDistribution(Distribution):
