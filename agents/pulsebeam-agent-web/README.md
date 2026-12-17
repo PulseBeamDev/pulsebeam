@@ -242,12 +242,13 @@ There is no implicit JSON codec, automatic iterator, or callback subscription.
 loss, or `{ delivery: DataDelivery.Latest }` for current values. Exact and
 data-set subscriptions follow the source's delivery mode. Each message identifies its publication and
 participant, and has a `bigint` sequence and binary data. Source replacement may
-produce a discontinuity; an unrecoverable Reliable gap rejects `next()` and
-ends only that subscription. Read one event at a time.
+produce a discontinuity. An unrecoverable Reliable gap rejects `next()` on
+an exact subscription. A data set reports `DataEvent.SourceFailed` for the
+affected publication and continues reading other sources. Read one event at a time.
 
 Messages go to current authorized subscribers. Await each `send(bytes)`
-before dependent application work. Fulfillment reflects the selected delivery
-mode, not remote application receipt. Transport is live and finite, not durable
+before dependent application work. In every delivery mode, fulfillment means
+local admission, not transmission or remote receipt. Transport is live and finite, not durable
 storage. A data-only session needs no media capture or device permissions.
 
 ## Observe state and release ownership

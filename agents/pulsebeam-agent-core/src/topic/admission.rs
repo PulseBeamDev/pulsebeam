@@ -10,8 +10,10 @@ pub enum DataSendFailure {
     TransportReplaced,
     #[error("data send channel failed")]
     ChannelFailed,
+    /// Reserved. Latest supersession at a receiver does not revoke local admission.
     #[error("data send was superseded by a newer value")]
     Superseded,
+    /// Reserved. A host refusal after admission does not resettle a managed send.
     #[error("data send was rejected by the host")]
     HostRejected,
     #[error("data send queue is full")]

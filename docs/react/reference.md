@@ -306,21 +306,22 @@ message's `participantId`, `publicationId`, `sequence` and `data` from
 change with `previousPublicationId` and `publicationId`.
 
 A discontinuity reports source replacement on a stream that can continue.
-Reliable subscriptions report unrecoverable continuity loss through `onError`.
+An exact Reliable subscription reports unrecoverable continuity loss through `onError`.
 PulseBeam does not apply JSON or text codecs. Applications must
 encode, decode, validate, version, and decide how to handle malformed payloads.
 Catch malformed-payload errors inside `onEvent` if reception should continue.
 
 Payloads may be empty or arbitrary binary bytes, up to 65,536 bytes. Admission
 copies bytes so later caller mutation does not alter the accepted send.
-Completion depends on delivery mode; it does not confirm remote application
-receipt. Pending sends can reject on disconnect, invalid binding, terminal
-failure, timeout, or host rejection rather than migrating to a replacement
-publication. Handle each send's promise even when rendering `state().sendError`.
+In every delivery mode, fulfillment means local admission. A later transport
+failure does not change the result. Pending sends can reject on disconnect,
+replacement, terminal failure, timeout, or a full queue. Handle each send's
+promise even when rendering `state().sendError`.
 
 Each receive owner buffers at most 256 events. Latest coalesces by publisher
-track, Unreliable may drop queued events, and Reliable overflow ends only the
-affected subscription.
+track and Unreliable may drop queued events. Reliable overflow ends an exact
+subscription. A data set reports a publication's continuity loss through
+`DataEvent.SourceFailed` in `onEvent`; other sources can continue.
 
 `onEvent` has type `(event: DataEvent) => void | Promise<void>`. Each mount
 runs one serial loop and awaits the handler before taking its next event. Other
@@ -348,7 +349,7 @@ cannot be forcibly cancelled, and its side effects cannot be undone.
 | Declare with `publish`, `subscribe`, `watch`; Web `configure`; `pipeTo` | Synchronous acceptance, not a live binding. React runs declarations and reconfiguration after commit. Native media `configure` is asynchronous. |
 | `await capture.request()` | Local acquisition has committed; no network or playback guarantee. |
 | `await retry()` from a playback callback | The current attempt actually played on that element. |
-| `await publication.send(bytes)` | The individual send completed according to its delivery mode, not a remote application acknowledgment. |
+| `await publication.send(bytes)` | Local admission, not transmission or remote application receipt. |
 | Await readiness, output or observation acquisition, or owner `close()` | Completion of that operation. Web `playbackOutput()` and Native `observe()` acquire a physical incarnation; neither proves presentation. Update cursors close synchronously. |
 
 Treat missing remote media, no local input, or no complete roster page as normal

@@ -57,6 +57,8 @@ pub struct TopicRegistrations {
     pub subscribers: Vec<TopicSubscriber>,
 }
 
+/// Registrations and current bindings. The four aggregate counters are reserved
+/// and remain zero. Use send results for local admission and reader events for delivery.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TopicSnapshot {
     pub publishers: Vec<TopicPublisherStatus>,
@@ -67,6 +69,8 @@ pub struct TopicSnapshot {
     pub channel_failures: u64,
 }
 
+/// Only registration, channel and publication ID describe the binding. Sequence,
+/// history, queue and pending fields are reserved, not sender observations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TopicPublisherStatus {
     pub registration: TopicPublisher,
@@ -83,6 +87,7 @@ pub struct TopicSubscriberStatus {
     pub registration: TopicSubscriber,
     pub channel: Option<ChannelId>,
     pub publishers: usize,
+    /// Reserved. Each reader owns its own queue; this is not a backlog measurement.
     pub buffered_messages: usize,
 }
 

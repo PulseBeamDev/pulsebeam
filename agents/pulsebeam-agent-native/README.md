@@ -298,8 +298,8 @@ for metadata, carrier limits and delivery boundaries.
 Call `publish()` on a local handle to synchronously reserve an owned
 `DataPublication`. In generated bindings, choose delivery in the publication's
 options; the default is Reliable. Await each `send(bytes)` before any dependent
-application action. Fulfillment depends on delivery mode and does not confirm
-remote application receipt. Close the publication when sending ends.
+application action. In every delivery mode, success means local admission,
+not transmission or remote receipt. Close the publication when sending ends.
 
 Call `subscribe()` on a participant's data handle for that exact room, participant and label. The call returns an owned subscription immediately, even before joining or publication. To consume several matching publications, subscribe to a room data set. Exact readers and sets inherit each publication's delivery mode. Local data handles only publish. Each call owns an independent bounded subscription (`DataReceiver` in Rust,
 `DataSubscription` in generated bindings). Rust `next` returns `DataUpdate::Event`
@@ -308,8 +308,9 @@ Terminal read failures reject the pending read. Message bytes are owned. No Agen
 
 Core owns buffering and delivery policy. Latest can supersede older values.
 Unreliable reports gaps and continues. A proven unrecoverable gap ends the
-affected Reliable subscription. Channel failure also ends the affected cursor.
-After a terminal read error, subsequent Rust reads return `Closed`.
+affected Reliable exact subscription. A data set reports `SourceFailed` for
+the affected publication and continues reading other sources. After a terminal
+read error, subsequent Rust reads return the same error, not `Closed`.
 
 Closing a receiver releases only its demand and completes its pending read. Dropping its final handle also releases that demand. Disconnect preserves logical receivers for a later connection; terminal Agent close completes all pending reads. Retained logical data handles and cursors do not keep the Agent's native graph alive.
 
