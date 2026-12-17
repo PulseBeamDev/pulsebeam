@@ -31,19 +31,23 @@ macro_rules! nanos {
 
 nanos!(
     /// Continuous TAI elapsed nanoseconds from the UTC Unix-epoch instant.
-    GlobalInstant, i64
+    GlobalInstant,
+    i64
 );
 nanos!(
     /// A signed difference on the global timescale.
-    GlobalDuration, i64
+    GlobalDuration,
+    i64
 );
 nanos!(
     /// Elapsed time on the caller's local monotonic clock, from a stable local origin.
-    MonotonicTime, u64
+    MonotonicTime,
+    u64
 );
 nanos!(
     /// Nanoseconds in a caller-established source reference coordinate, not UTC.
-    SourceTime, i64
+    SourceTime,
+    i64
 );
 
 impl GlobalInstant {
