@@ -145,6 +145,18 @@ fn shared_pagination_stays_within_the_completed_room_and_cut() {
             .iter()
             .any(|(owner, state)| *owner == follow && state.status == WatchStatus::ResetRequired)
     );
+    let failed = catalogs.apply_shared("room", complete(), Some(&CatalogProblem::Capacity));
+    let [(owner, state)] = failed.as_slice() else {
+        panic!("capacity must settle the remaining watch")
+    };
+    assert_eq!(*owner, first);
+    assert_eq!(state.status, WatchStatus::Failed);
+    assert_eq!(
+        state.error.as_ref().unwrap().code,
+        ErrorCode::CapacityExceeded
+    );
+    assert!(state.page.is_none());
+    assert!(catalogs.state(first).is_none());
 }
 
 fn open(catalogs: &mut Catalogs, resources: &mut TrackResources, room: &str) -> TrackOwner {

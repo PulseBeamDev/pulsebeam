@@ -179,7 +179,15 @@ impl Catalogs {
         snapshot: CatalogSnapshot<'_>,
         problem: Option<&CatalogProblem>,
     ) -> Vec<(TrackOwner, WatchState)> {
-        let denied = matches!(problem, Some(CatalogProblem::Rejected(failure)) if failure.code() == wire::FailureCode::PermissionDenied);
+        let failure = match problem {
+            Some(CatalogProblem::Rejected(reason))
+                if reason.code() == wire::FailureCode::PermissionDenied =>
+            {
+                Some(ErrorCode::PermissionDenied)
+            }
+            Some(CatalogProblem::Capacity) => Some(ErrorCode::CapacityExceeded),
+            _ => None,
+        };
         let mut completed_rows = None;
         let merged = participants(
             snapshot
@@ -215,7 +223,7 @@ impl Catalogs {
             } else {
                 Some(0)
             };
-            let status = if denied {
+            let status = if failure.is_some() {
                 WatchStatus::Failed
             } else if offset.is_none() {
                 WatchStatus::ResetRequired
@@ -229,10 +237,9 @@ impl Catalogs {
                 WatchStatus::Loading
             };
             let error = match status {
-                WatchStatus::Failed => Some(ErrorInfo::new(
-                    ErrorCode::PermissionDenied,
-                    "Catalog watch failed",
-                )),
+                WatchStatus::Failed => {
+                    failure.map(|code| ErrorInfo::new(code, "Catalog watch failed"))
+                }
                 WatchStatus::ResetRequired => Some(ErrorInfo::new(
                     ErrorCode::Closed,
                     "Catalog cursor is not valid for this query",

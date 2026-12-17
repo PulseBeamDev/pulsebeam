@@ -577,6 +577,25 @@ fn resource_hint_only_schedules_a_paced_catalog_recheck() {
 }
 
 #[test]
+fn identical_periodic_scans_keep_the_completed_cut_until_the_rows_change() {
+    let mut control = connected();
+    control.open_catalog(ROOM, at(0)).unwrap();
+    for (ms, revision, name, expected) in [(0, 7, "a", 7), (2000, 8, "a", 7), (4000, 9, "b", 9)] {
+        let query = catalog_request(&offer(&mut control, ms));
+        let result = page(
+            &query,
+            revision,
+            vec![presence(name)],
+            Progress::Complete(Complete {}),
+        );
+        control.receive(1, &result, at(ms)).unwrap();
+        let snapshot = control.catalog(ROOM).unwrap();
+        assert!(!snapshot.stale);
+        assert_eq!(snapshot.completed.unwrap().view_revision, expected);
+    }
+}
+
+#[test]
 fn predecessor_partial_and_stale_placements_never_enter_a_new_cut() {
     let mut control = connected();
     control.open_catalog(ROOM, at(0)).unwrap();
@@ -785,28 +804,52 @@ fn successor_reveals_only_attested_rows_after_repeated_fences() {
         Progress::Complete(Complete {}),
     );
     control.receive(1, &old, at(1)).unwrap();
+    let refresh = catalog_request(&offer(&mut control, 2_001));
+    let prefix = page(
+        &refresh,
+        8,
+        vec![presence("prefix")],
+        Progress::NextCursor(vec![2]),
+    );
+    control.receive(1, &prefix, at(2_002)).unwrap();
+    assert!(control.catalog(ROOM).unwrap().collecting.is_some());
     control.disconnect(1);
     assert!(control.catalog(ROOM).unwrap().completed.is_none());
     control
-        .connect_shared(2, epoch(2), BUDGET, None, at(3))
+        .connect_shared(2, epoch(2), BUDGET, None, at(2_003))
         .unwrap();
+    control
+        .authorize_catalog(2, NonZeroU64::new(1), Some(proof(None)), at(2_003))
+        .unwrap();
+    let restored = control.catalog(ROOM).unwrap().completed.unwrap();
+    assert_eq!(restored.view_revision, 7);
+    assert_eq!(restored.records, [presence("visible"), presence("hidden")]);
     control.disconnect(2);
     control
-        .connect_shared(3, epoch(3), BUDGET, None, at(4))
+        .connect_shared(3, epoch(3), BUDGET, None, at(2_004))
         .unwrap();
     assert!(control.catalog(ROOM).unwrap().completed.is_none());
     assert_eq!(
-        control.authorize_catalog(2, NonZeroU64::new(1), Some(proof(None)), at(4)),
+        control.authorize_catalog(2, NonZeroU64::new(1), Some(proof(None)), at(2_004)),
         Err(Error::Generation)
     );
     control
-        .authorize_catalog(3, NonZeroU64::new(1), Some(proof(Some("visible"))), at(4))
+        .authorize_catalog(
+            3,
+            NonZeroU64::new(1),
+            Some(proof(Some("visible"))),
+            at(2_004),
+        )
         .unwrap();
     let snapshot = control.catalog(ROOM).unwrap();
     assert!(snapshot.stale && snapshot.collecting.is_none());
     assert_eq!(snapshot.completed.unwrap().records, [presence("visible")]);
-    assert!(catalog_request(&offer(&mut control, 4)).cursor.is_empty());
-    assert!(control.receive(1, &old, at(5)).is_none());
+    assert!(
+        catalog_request(&offer(&mut control, 2_004))
+            .cursor
+            .is_empty()
+    );
+    assert!(control.receive(1, &old, at(2_005)).is_none());
 }
 
 #[test]

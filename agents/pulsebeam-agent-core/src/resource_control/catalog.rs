@@ -78,26 +78,8 @@ impl Query {
     }
 
     pub(super) fn conceal(&mut self) {
-        let mut view = self.completed.take();
-        if let Some(collecting) = self.collecting.take() {
-            if let Some(old) = &mut view {
-                for row in collecting.records {
-                    if let Some(previous) = old
-                        .records
-                        .iter_mut()
-                        .find(|previous| same_row(previous, &row))
-                    {
-                        *previous = row;
-                    } else if old.records.len() < MAX_PAGES * datagram::MAX_CATALOG_ROWS {
-                        old.records.push(row);
-                    }
-                }
-            } else {
-                view = Some(collecting);
-            }
-        }
-        if view.is_some() {
-            self.hidden = view;
+        if let Some(view) = self.completed.take() {
+            self.hidden = Some(view);
         }
         self.reset(None, true);
     }
@@ -243,7 +225,13 @@ impl Query {
                 });
                 view.records.extend(page.records);
                 self.reset(now.checked_add(super::DISCOVERY_RECHECK), false);
-                self.completed = Some(view);
+                // Each periodic scan gets a new wire serial. Keep cursors on the
+                // same completed cut when the entire ordered result is unchanged.
+                if self.completed.as_ref().is_none_or(|old| {
+                    old.view_revision >= view.view_revision || old.records != view.records
+                }) {
+                    self.completed = Some(view);
+                }
                 self.stale = false;
             }
             Some(Progress::NextCursor(cursor)) => {
@@ -280,15 +268,5 @@ impl Query {
             None => return Some(CatalogProblem::InvalidCut),
         }
         None
-    }
-}
-
-fn same_row(a: &ControlCatalogRecord, b: &ControlCatalogRecord) -> bool {
-    match (&a.value, &b.value) {
-        (Some(Value::Participant(a)), Some(Value::Participant(b))) => {
-            a.participant_id == b.participant_id
-        }
-        (Some(Value::Track(a)), Some(Value::Track(b))) => a.publication_id == b.publication_id,
-        _ => false,
     }
 }
