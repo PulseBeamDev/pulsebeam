@@ -155,7 +155,7 @@ pub(in crate::control::controller) async fn check_direct_renewal(
     actor: &mut ControllerActor,
     session: Session,
     network: NetworkId,
-    withdraw: impl FnOnce(&mut ControllerActor),
+    mut withdraw: impl FnMut(&mut ControllerActor),
 ) {
     let (lane, mut stream) = pulsebeam_link::StreamControl::new_authenticated(
         std::num::NonZeroUsize::new(32 * 1024).unwrap(),
@@ -172,7 +172,10 @@ pub(in crate::control::controller) async fn check_direct_renewal(
         },
     ));
     let mut last = None;
-    for _ in 0..50 {
+    for turn in 0..50 {
+        if turn == 2 {
+            withdraw(actor);
+        }
         let now = Instant::now();
         assoc.send_direct_interests(actor, assoc.reply_deadline(now).unwrap(), now);
         while let Ok(Some((bytes, _))) =
@@ -219,14 +222,19 @@ struct PendingImage {
 type InterestKey = (EndpointKey, PublicationKey);
 type InterestCursor = super::super::native_service::DirectInterestCursor;
 
+enum Renewal {
+    Current(InterestCursor),
+    Search(InterestCursor),
+}
+
 #[derive(Default)]
 struct Renewals {
-    owners: BTreeMap<InterestKey, InterestCursor>,
+    owners: BTreeMap<InterestKey, Renewal>,
     after: Option<InterestKey>,
 }
 
 impl Renewals {
-    fn next(&mut self) -> Option<(InterestKey, InterestCursor)> {
+    fn next(&mut self) -> Option<(InterestKey, Renewal)> {
         use std::ops::Bound::{Excluded, Unbounded};
         let start = self.after.map_or(Unbounded, Excluded);
         self.after = self
@@ -865,7 +873,10 @@ impl Association {
         // Nine rechecks per turn cover 128 relay slots in 15 turns (2.25 s).
         // Reserve one frame for new demand, even at capacity.
         const RECHECKS: usize = (FRAMES - 1) * interest::BATCH;
-        let mut owners_left = INSPECTIONS - RECHECKS;
+        // Reserve at least half the receiver budget for discovery. Unused
+        // renewal credit returns to the ordinary sweep in the same turn.
+        const RECHECK_LIMIT: usize = INSPECTIONS / 2 / RECHECKS;
+        let mut owners_left = INSPECTIONS;
         let after = self.interest_after;
         let start = match after {
             Some((endpoint, None)) => Excluded(endpoint),
@@ -895,69 +906,89 @@ impl Association {
         let mut rechecks = RECHECKS;
         for _ in 0..INSPECTIONS {
             let retry = (rechecks > 0).then(|| self.renewals.next()).flatten();
-            let renewing = retry.is_some();
             let previous = self.interest_after;
-            let mut single = 1;
-            let (endpoint, track, mut cursor, allowance) =
-                if let Some(((endpoint, id), cursor)) = retry {
-                    rechecks = rechecks.saturating_sub(1);
-                    let Some(track) = actor.lifecycle.source_exact(endpoint.room, id) else {
-                        continue;
-                    };
-                    if track.meta().origin != endpoint.participant
-                        || actor.lifecycle.direct_ingress(track) != Some(self.network)
-                        || actor
-                            .peer_ownership
-                            .session_endpoints_from(session, Included(endpoint))
-                            .next()
-                            != Some(endpoint)
-                    {
-                        continue;
-                    }
-                    (endpoint, track, Some(cursor), &mut single)
-                } else {
-                    rechecks = 0;
-                    let Some((endpoint, candidate)) = candidates.next() else {
-                        self.interest_after = None;
-                        self.interest_owner = None;
-                        break;
-                    };
-                    self.interest_after = Some((endpoint, candidate.map(|(track, _)| track.id())));
-                    let Some((track, Some(network))) = candidate else {
-                        continue;
-                    };
-                    if network != self.network
-                        || self.renewals.owners.contains_key(&(endpoint, track.id()))
-                    {
-                        continue;
-                    }
-                    (
-                        endpoint,
-                        track,
-                        self.interest_owner.take(),
-                        &mut owners_left,
-                    )
+            let (endpoint, track, renewal) = if let Some(((endpoint, id), renewal)) = retry {
+                rechecks = rechecks.saturating_sub(1);
+                let Some(track) = actor.lifecycle.source_exact(endpoint.room, id) else {
+                    continue;
                 };
-            let assertion = interest::Assertion::for_track(
-                actor,
-                track,
-                wall,
-                limit_ms,
-                &mut cursor,
-                allowance,
-            );
-            let Some(assertion) = assertion else {
-                if !renewing && cursor.is_some() {
-                    self.interest_owner = cursor;
-                    self.interest_after = previous;
+                if track.meta().origin != endpoint.participant
+                    || actor.lifecycle.direct_ingress(track) != Some(self.network)
+                    || actor
+                        .peer_ownership
+                        .session_endpoints_from(session, Included(endpoint))
+                        .next()
+                        != Some(endpoint)
+                {
+                    continue;
+                }
+                (endpoint, track, Some(renewal))
+            } else {
+                rechecks = 0;
+                let Some((endpoint, candidate)) = candidates.next() else {
+                    self.interest_after = None;
+                    self.interest_owner = None;
                     break;
+                };
+                self.interest_after = Some((endpoint, candidate.map(|(track, _)| track.id())));
+                let Some((track, Some(network))) = candidate else {
+                    continue;
+                };
+                if network != self.network
+                    || self.renewals.owners.contains_key(&(endpoint, track.id()))
+                {
+                    continue;
+                }
+                (endpoint, track, None)
+            };
+            let check = |cursor: &mut Option<InterestCursor>, remaining: &mut usize| {
+                interest::Assertion::for_track(actor, track, wall, limit_ms, cursor, remaining)
+            };
+            let renewing = renewal.is_some();
+            let mut cursor;
+            let assertion = if let Some(renewal) = renewal {
+                let mut left = RECHECK_LIMIT;
+                let result = match renewal {
+                    Renewal::Current(owner) => {
+                        // The next eligible owner can sort before the old one.
+                        cursor = Some(owner);
+                        left = RECHECK_LIMIT - 1;
+                        check(&mut cursor, &mut 1).or_else(|| {
+                            cursor = None;
+                            check(&mut cursor, &mut left)
+                        })
+                    }
+                    Renewal::Search(next) => {
+                        cursor = Some(next);
+                        check(&mut cursor, &mut left)
+                    }
+                };
+                owners_left = owners_left.saturating_sub(RECHECK_LIMIT.saturating_sub(left));
+                result
+            } else {
+                cursor = self.interest_owner.take();
+                check(&mut cursor, &mut owners_left)
+            };
+            let Some(assertion) = assertion else {
+                if let Some(cursor) = cursor {
+                    if renewing {
+                        self.renewals
+                            .owners
+                            .insert((endpoint, track.id()), Renewal::Search(cursor));
+                    } else {
+                        self.interest_owner = Some(cursor);
+                        self.interest_after = previous;
+                        break;
+                    }
                 }
                 continue;
             };
             if self.renewals.owners.len() < relay::LIMIT
                 && let Some(cursor) = cursor
             {
-                self.renewals.owners.insert((endpoint, track.id()), cursor);
+                self.renewals
+                    .owners
+                    .insert((endpoint, track.id()), Renewal::Current(cursor));
             }
             let key = relay::Key::new(endpoint.room, track.id());
             // An active receiver needs the first measured ladder sooner than

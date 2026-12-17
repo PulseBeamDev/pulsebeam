@@ -590,7 +590,8 @@ async fn direct_interest_renews_while_other_publications_scan_sparse_selectors()
         "writer",
         Default::default(),
     );
-    let _misses: Vec<_> = (1..768)
+    let other = ParticipantId::new("other-listener").unwrap();
+    let _misses: Vec<_> = (2..768)
         .map(|i| {
             selector_viewer(
                 &mut actor,
@@ -601,6 +602,8 @@ async fn direct_interest_renews_while_other_publications_scan_sparse_selectors()
             )
         })
         .collect();
+    let successor = ConnectionId::new();
+    let _other = selector_viewer(&mut actor, other, successor, "writer", Default::default());
     let network = pulsebeam_link::LinkControl::new()
         .unwrap()
         .reserve_network_id()
@@ -655,13 +658,15 @@ async fn direct_interest_renews_while_other_publications_scan_sparse_selectors()
             now + Duration::from_secs(15),
         )
         .unwrap();
+    let mut viewers = [(viewer, connection_id(1)), (other, successor)].into_iter();
     provisioned::check_direct_renewal(&mut actor, session, network, |actor| {
+        let (viewer, connection) = viewers.next().unwrap();
         let mut revoked = AuthorizationLease::fixture(ProjectRoomKey::fixture(room).into(), viewer);
         revoked.permissions = ResourcePermissions::Denied;
         actor
             .core
             .registry
-            .update_authorization(&viewer, connection_id(1), revoked);
+            .update_authorization(&viewer, connection, revoked);
     })
     .await;
 }
