@@ -48,8 +48,8 @@ PROOFS = {
     "vp9-temporal": f"{SIM} filters=lite_temporal_vp9_targets_change_native_decode_cadence,{CROSS_WORKER_TEMPORAL} (bounded reacquisition, not gapless)",
     "vp9-structure": f"{SIM} filter=lite_vp9_replaces_dependency_structure_on_one_binding (L1T2 to L1T3 at fixed target 1)",
     "browser": "//agents/pulsebeam-agent-web:web_runtime_browser native_platform_smoke (live-agent-contract and lite-agent-smoke)",
-    "mixed-h264": f"{SIM} filters=lite_h264,lite_descriptor_h264",
-    "h264-whole": f"{SIM} filters=provisioned_wan_h264_whole_preserves_encoded_units,lite_h264,lite_descriptor_h264",
+    "descriptor-h264": f"{SIM} filter=lite_descriptor_h264_preserves_selection_and_order",
+    "h264-whole": f"{SIM} filters=provisioned_wan_h264_whole_preserves_encoded_units,lite_h264",
     "opus": f"{SIM} filters=lite_opus,lite_mixed,provisioned_wan_opus_repairs_exact_position; browser native_platform_smoke",
     "data": f"//crates/pulsebeam-simulator:mixed_topics, :regional_receipt_history; {SIM} filters=local_ordered_,provisioned_wan_,sibling_regions_share_a_wan_branch; browser native_platform_smoke",
     "rtc-admission": "//crates/pulsebeam:unit_tests control::rtp::policy (applied binding and publication check)",
@@ -65,53 +65,53 @@ REGIONAL_CASE = "tests::native_runtime::provisioned::"
 NATIVE_CASE = "tests::native_state::"
 
 
-def witness(cell, owner, case, minimum, *, source, receiver, codec, structure,
+def witness(cell, owner, case, minimum, *, source, receiver, codec, structure, capability,
             predicate="source-frames-decoded", grade="decoded", startup="warm",
             protection="none", fault="none"):
     path = {"direct-wan": "provisioned-wan", "protected-base": "regional"}.get(cell, cell)
     values = (predicate, source, receiver, "publish-to-subscribe", path, grade,
               codec, structure, "admitted", startup, protection, fault)
-    return cell, SIM_PACKAGE + owner, case, minimum, values
+    return cell, SIM_PACKAGE + owner, case, minimum, capability, values
 
 
 COLD_VP9 = tuple(
     witness("regional", "media_fast", REGIONAL_CASE + "regional_wan_vp9_remote_only_cold_start", 10,
-            source="lite", receiver="rtc-wire", codec="vp9", structure="l3t1-dd", startup=startup)
+            source="lite", receiver="rtc-wire", codec="vp9", structure="l3t1-dd", capability="selectable", startup=startup)
     for startup in ("cold-180p", "cold-180p-promoted-720p")
 )
 PROTECTED_H264 = tuple(
     witness("protected-base", "production_soak", REGIONAL_CASE + "regional::regional_h264_protected_" + name, 14,
-            source="lite", receiver="native-rtc", codec="h264", structure="l1t3-dd",
+            source="lite", receiver="native-rtc", codec="h264", structure="l1t3-dd", capability="selectable",
             predicate="source-base-pictures-decoded-on-time", protection="protected-base", fault=fault)
     for name, fault in (("playback_survives_abrupt_primary_loss", "abrupt-primary-loss"),
                         ("playback_survives_planned_primary_drain", "planned-primary-drain"))
 )
 LOCAL_H264 = tuple(
     witness(path, owner, NATIVE_CASE + "sdp::" + owner, 3,
-            source="whip", receiver="whep", codec="h264", structure="l1t1")
+            source="whip", receiver="whep", codec="h264", structure="l1t1", capability="whole")
     for path, owner in (("same-worker", "public_rtc_same_worker"), ("cross-worker", "public_rtc_cross_worker"))
 )
 REGIONAL_H264 = (
     witness("regional", "public_rtc_regional", REGIONAL_CASE + "public_rtc::public_rtc_regional", 1,
-            source="whip", receiver="native-rtc", codec="h264", structure="l1t1"),
+            source="whip", receiver="native-rtc", codec="h264", structure="l1t1", capability="whole"),
 )
 EXECUTED_WITNESSES = {
     "cold-regional-vp9": COLD_VP9,
     "protected-regional-h264": PROTECTED_H264,
     "wan-opus-exact-repair": (
         witness("direct-wan", "media_fast", REGIONAL_CASE + "provisioned_wan_opus_direct_repair_reaches_listener", 1,
-                source="native-rtc", receiver="native-rtc", codec="opus", structure="stereo",
+                source="native-rtc", receiver="native-rtc", codec="opus", structure="stereo", capability="audio",
                 predicate="exact-source-position-repaired", grade="encoded", fault="delayed-original-and-first-repair-loss"),
     ),
     "whep-opus-identified-pcm": tuple(
         witness(path, owner, NATIVE_CASE + "native_opus_resource_lifetime" + suffix, 36,
-                source="rtc-wire", receiver="whep", codec="opus", structure="mono", predicate="source-pcm-identified")
+                source="rtc-wire", receiver="whep", codec="opus", structure="mono", capability="audio", predicate="source-pcm-identified")
         for path, owner, suffix in (("same-worker", "endpoint_media_opus_lifetime_same_worker", "_same_worker"),
                                      ("cross-worker", "endpoint_media_opus_lifetime", ""))
     ),
     "whip-opus-encoded": tuple(
         witness(path, owner, NATIVE_CASE + "sdp::" + owner, 5,
-                source="whip", receiver="whep", codec="opus", structure="mono",
+                source="whip", receiver="whep", codec="opus", structure="mono", capability="audio",
                 predicate="source-frames-received", grade="encoded")
         for path, owner in (("same-worker", "public_rtc_same_worker"), ("cross-worker", "public_rtc_cross_worker"))
     ),
@@ -165,12 +165,13 @@ def required_witnesses(contract):
         if not witnesses:
             continue
         covered = set()
-        for path, owner, case, minimum, values in witnesses:
+        for path, owner, case, minimum, capability, values in witnesses:
             selector = dict(zip(WITNESS_FIELDS, values, strict=True))
             require(path in cells and cells[path] == f"qualified-{selector['grade']}",
                     f"wrong qualification grade or path for {row['evidence']}: {path}")
             endpoint = {"publish": "source_endpoint", "receive": "receiver_endpoint"}.get(row["direction"])
             require(endpoint and selector[endpoint] == row["endpoint"]
+                    and capability == row["capability"]
                     and selector["codec"].upper() == row["codec"]
                     and selector["structure"] == row["structure"].lower().replace("+", "-"),
                     f"mismatched qualification cell: {row['evidence']} {row['endpoint']}/{row['direction']}")
@@ -186,7 +187,7 @@ def required_witnesses(contract):
 
 def describe_witnesses(witnesses, path):
     descriptions = []
-    for cell, owner, case, _, values in witnesses:
+    for cell, owner, case, _, _, values in witnesses:
         if cell != path:
             continue
         witness = dict(zip(WITNESS_FIELDS, values, strict=True))

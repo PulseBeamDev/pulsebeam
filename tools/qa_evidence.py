@@ -381,8 +381,7 @@ SIM_CASES = {
     SIM_PACKAGE + "membership_fast": {"membership::membership_discovery_partition_restart_and_stale_replay"},
     SIM_PACKAGE + "mixed_topics": {"tests::lite::topics::mixed_topic_lifetimes"},
 }
-WITNESSES = {
-    "//crates/pulsebeam-simulator:tcp_transport": ("simulation", (SIM_MANIFEST,)),
+BASE_WITNESSES = {
     "//crates/pulsebeam:catalog_watch_contract": ("tlc/rust-owner-replay", (r"catalog_watch_replay\.json",)),
     "//crates/pulsebeam-rtc:sctp_lifetime_proof": ("finite-enumeration+rust-owner-witnesses", (
         r"proof_receipt\.json",
@@ -391,14 +390,9 @@ WITNESSES = {
         r"transport-transitions\.json",
     )),
 
-    "//crates/pulsebeam-simulator:media_fast": ("simulation", (SIM_MANIFEST,)),
-    "//crates/pulsebeam-simulator:membership_fast": ("simulation", (SIM_MANIFEST,)),
-    "//crates/pulsebeam-simulator:regional_replay_contract": ("simulation", (REGIONAL_MANIFEST,)),
-    "//crates/pulsebeam-simulator:regional_discovery_reconnect": ("simulation", (SIM_MANIFEST,)),
     "//crates/pulsebeam-simulator:admission_refinement": ("simulation/tlc", (
         r"owner-witness\.json", r"model-trace\.json", r"rtc-install-witness\.json", r"lite-install-witness\.json",
     )),
-    "//crates/pulsebeam-simulator:mixed_topics": ("simulation", (SIM_MANIFEST,)),
     "//apps/meet:bombadil_contract": ("bombadil", (r"lobby\.json", r"inverted\.json", r"missing-premise\.json")),
     "//agents/pulsebeam-agent-web:web_runtime_browser": ("browser", ()),
     "//agents/pulsebeam-agent-web:meet_product_browser": ("browser", ()),
@@ -671,7 +665,15 @@ def read_proof(archive, label, proof, workspace):
     return {"member": name, "candidate_sha256": receipt["candidate_sha256"]}
 
 
-def read_witness(archive, pattern, label, workspace):
+def ci_witnesses(media):
+    return {
+        **BASE_WITNESSES,
+        **{label: ("simulation", (SIM_MANIFEST,)) for label in SIM_CASES.keys() | media.keys()},
+        **{label: ("simulation", (contract.member,)) for label, contract in REGIONAL_SIMULATIONS.items()},
+    }
+
+
+def read_witness(archive, pattern, label, workspace, selectors=()):
     name, raw = read_member(archive, pattern)
     witness = json.loads(raw, object_pairs_hook=unique_object)
     require(isinstance(witness, (dict, list)) and witness, f"empty witness: {name}")
@@ -681,11 +683,13 @@ def read_witness(archive, pattern, label, workspace):
             evidence.update(check_regional_manifest(label, witness, workspace, name))
         else:
             runtime = simulation_runtime(witness, label, workspace, name)
-            if label == SIM_PACKAGE + "media_fast":
-                evidence["reached"] = media_matches(label, witness, media_requirements(workspace)[label], runtime)
-            else:
-                same_keys(SIM_CASES[label], {case["case"] for case in witness["cases"]}, f"{label} cases")
             evidence["runtime_sha256"] = runtime
+            if label in SIM_CASES:
+                same_keys(SIM_CASES[label], {case["case"] for case in witness["cases"]}, f"{label} cases")
+        if selectors:
+            evidence["media"] = media_matches(label, witness, selectors, evidence["runtime_sha256"])
+    elif label == CATALOG_OWNER:
+        evidence["projection"] = catalog_projection(archive, witness)
     return evidence
 
 
@@ -759,7 +763,7 @@ def require_archive_members(archive, label):
     require(any(not item.is_dir() and item.file_size for item in archive.infolist()), f"{label}: empty archive")
 
 
-def test_evidence(label, outputs, workspace, proofs, witnesses):
+def test_evidence(label, outputs, workspace, proofs, witnesses, selectors):
     uri, relative, local = archive_path(label, outputs, workspace)
     with ZipFile(local) as archive:
         require_archive_members(archive, label)
@@ -768,18 +772,23 @@ def test_evidence(label, outputs, workspace, proofs, witnesses):
             members = [read_proof(archive, label, proofs[label], workspace)]
         else:
             engine, patterns = witnesses[label]
-            members = [read_witness(archive, pattern, label, workspace) for pattern in patterns]
+            members = [read_witness(archive, pattern, label, workspace, selectors) for pattern in patterns]
     return {"engine": engine, "uri": uri, "artifact_path": relative.as_posix(), "sha256": sha256(local),
             "members": members}
 
 
-def check(path, candidate, invocation_id, workspace, *, proofs=PROOFS, witnesses=WITNESSES,
+def check(path, candidate, invocation_id, workspace, *, proofs=PROOFS, witnesses=None,
           required_checks=REQUIRED_CHECKS):
     require(re.fullmatch(r"[0-9a-f]{40}", candidate) and str(UUID(invocation_id)) == invocation_id,
             "expected a candidate Git SHA and canonical invocation UUID")
     workspace = workspace.resolve()
     events = read_events(path)
     labels, start, finish, fingerprint = invocation(events, candidate, invocation_id, workspace)
+    media = {}
+    if witnesses is None:
+        media = media_requirements(workspace)
+        witnesses = ci_witnesses(media)
+        required_checks = required_checks | {MEDIA_LINT}
     required = proofs.keys() | witnesses.keys()
     excluded = (required | required_checks) - set(labels)
     require(not excluded, f"excluded required evidence owners: {sorted(excluded)}")
@@ -788,7 +797,7 @@ def check(path, candidate, invocation_id, workspace, *, proofs=PROOFS, witnesses
     for entry, outputs in test_runs(events, labels, start, finish):
         label = entry["label"]
         if label in required:
-            evidence = test_evidence(label, outputs, workspace, proofs, witnesses)
+            evidence = test_evidence(label, outputs, workspace, proofs, witnesses, media.get(label, ()))
             require(evidence["uri"] not in evidence_uris, f"{label}: duplicate evidence archive URI")
             evidence_uris.add(evidence["uri"])
             entry["evidence"] = evidence

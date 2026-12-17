@@ -17,7 +17,7 @@ from qa_evidence import (CATALOG_OWNER, CATALOG_WIRE, CONFIG, DIRECTED_REPLAY_OW
                          MEDIA_LINT, MEDIA_SUITE, MISSING_CLAIM_TOKEN, PROOF_OUTPUT, REGIONAL_OWNERS,
                          SIM_PACKAGE, REGIONAL_SIMULATIONS, REGIONAL_SUITE, SIM_MANIFEST,
                          SUITE, ZIP_OUTPUT, MissingMediaClaim, Proof, check, check_media, check_regional, main,
-                         media_matches, media_missing_claim_control, read_proof, read_witness, sha256)
+                         ci_witnesses, media_matches, media_missing_claim_control, read_proof, read_witness, sha256)
 
 
 NATIVELINK_ENDPOINT = "grpcs://127.0.0.1:50051"
@@ -383,6 +383,36 @@ class RegionalEvidenceContract(EvidenceFixture):
     def check(self, control=False):
         self.write_bep()
         return check_regional(self.bep, self.root, exercise_missing_claim_control=control)
+
+    def test_ci_requires_both_regional_and_media_evidence_from_the_same_archive(self):
+        public = SIM_PACKAGE + "public_rtc_same_worker"
+        soak = SIM_PACKAGE + "production_soak"
+        protected = self.manifests[soak]["cases"][1]["case"]
+        claim = {"grade": "decoded", "predicate": "fresh-base", "direction": "publish-to-subscribe", "path": "regional"}
+        media = {public: [("public", claim, 1)], soak: [(protected, claim, 1)]}
+        owners = ci_witnesses(media)
+        self.assertTrue(REGIONAL_OWNERS | media.keys() <= owners.keys())
+        self.manifests[public] = simulation_manifest(self.root / "tools/run-simulations.py", [simulation_case("public")])
+
+        def verify(label):
+            self.save_manifest(label)
+            with ZipFile(self.zip_path(label)) as archive:
+                pattern, = owners[label][1]
+                return read_witness(archive, pattern, label, self.root, media.get(label, ()))
+
+        for label in (public, soak):
+            with self.assertRaises(MissingMediaClaim):
+                verify(label)
+            manifest = self.manifests[label]
+            manifest["cases"][-1]["media_receipt"] = {
+                "version": 1, "runtime_sha256": manifest["proof"]["sha256"],
+                "claims": [claim | {"sample_min_frames": 1}],
+            }
+            verify(label)
+        for label in (soak, MISSING_CLAIM_OWNER):
+            self.manifests[label]["cases"][0]["reached"].pop()
+            with self.assertRaisesRegex(ReceiptError, "missing reached claim"):
+                verify(label)
 
     def test_exact_owners_and_claim_control_cli_does_not_modify_archive(self):
         report = self.check()

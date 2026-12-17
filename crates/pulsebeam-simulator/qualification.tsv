@@ -3,9 +3,9 @@ native-rtc	publish	H264	L1T1	whole	observed	observed	gap	gap	gap	gap	local-h264
 native-rtc	both	H264	L1T3+DD	whole	observed	observed	gap	gap	gap	-	native-h264-temporal
 native-rtc	publish	H264	L1T3+DD	selectable	observed	observed	gap	gap	gap	gap	native-h264-selectable
 native-rtc	receive	H264	L1T3+DD	selectable	observed	observed	gap	gap	gap	qualified-decoded	protected-regional-h264
-native-rtc	publish	AV1	L1T1	whole	observed	gap	gap	gap	gap	gap	native-av1
+native-rtc	publish	AV1	L1T1	whole	gap	gap	gap	gap	gap	gap	native-av1
 native-rtc	receive	H264	L1T1	whole	observed	observed	gap	gap	qualified-decoded	gap	regional-whip-h264
-native-rtc	receive	AV1	L1T1	whole	observed	gap	gap	gap	gap	gap	native-av1
+native-rtc	receive	AV1	L1T1	whole	gap	gap	gap	gap	gap	gap	native-av1
 rtc-wire	receive	AV1	L1T1	whole	observed	observed	gap	warm	gap	gap	av1-no-dd
 rtc-wire	receive	AV1	L1T1+DD	whole	observed	observed	gap	warm	gap	gap	av1-dd
 rtc-wire	receive	VP9	L3T1+DD	selectable	observed	observed	gap	warm	qualified-decoded	gap	cold-regional-vp9
@@ -15,7 +15,7 @@ web-rtc	receive	H264	L1T1	whole	observed	gap	gap	gap	gap	gap	browser
 web-rtc	publish	AV1	L1T1	whole	observed	gap	gap	gap	gap	gap	browser
 web-rtc	receive	AV1	L1T1	whole	observed	gap	gap	gap	gap	gap	browser
 lite	both	H264	L1T1	whole	encoded	encoded	gap	observed	gap	gap	h264-whole
-lite	both	H264	L1T1+DD	whole	encoded	encoded	gap	gap	gap	gap	mixed-h264
+lite	both	H264	L1T1+DD	selectable	encoded	gap	gap	gap	gap	gap	descriptor-h264
 lite	publish	H264	L1T3+DD	selectable	observed	observed	gap	observed	gap	qualified-decoded	protected-regional-h264
 lite	receive	H264	L1T3+DD	selectable	observed	observed	gap	observed	gap	gap	lite-h264-temporal
 lite	both	VP8	L1T1	whole	gap	gap	gap	observed	gap	gap	vp8-wan
