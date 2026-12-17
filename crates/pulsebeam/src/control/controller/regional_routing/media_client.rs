@@ -100,7 +100,7 @@ pub(super) struct Demand {
     pub(super) expires: Instant,
     pub(super) endpoint: EndpointKey,
     track: TrackId,
-    owners: BTreeMap<MediaInterestId, u64>,
+    owners: BTreeSet<MediaInterestId>,
 }
 
 impl Demand {
@@ -116,10 +116,11 @@ impl Demand {
         let descriptor = row.descriptor()?;
         let (endpoint, track) = media_permit::source_name(first.project, &descriptor)?;
         let kind = descriptor_kind(&descriptor)?;
-        let owners: BTreeMap<_, _> = interests
+        let owners: BTreeSet<_> = interests
             .iter()
             .filter(|interest| allows(interest, endpoint, kind, track))
-            .map(|interest| (interest.owner, interest.authorization))
+            .map(|interest| interest.owner)
+            .take(MAX_ATTACHMENTS)
             .collect();
         if owners.is_empty() {
             return None;
@@ -152,7 +153,7 @@ impl Demand {
     }
 
     pub(super) fn receivers(&self) -> impl Iterator<Item = crate::entity::ConnectionId> + '_ {
-        self.owners.keys().map(|&(connection, _)| connection)
+        self.owners.iter().map(|&(connection, _)| connection)
     }
 
     pub(super) fn authorized(
@@ -163,10 +164,9 @@ impl Demand {
     ) -> bool {
         now < self.expires
             && media_permit::unix_millis(wall).is_some_and(|wall| wall < self.wall_expiry_ms)
-            && self.owners.iter().any(|(&owner, &revision)| {
+            && self.owners.iter().any(|&owner| {
                 actor.media_interest_matches(
                     owner,
-                    revision,
                     self.endpoint,
                     self.source.publisher.publication.kind(),
                     self.track,
@@ -182,14 +182,13 @@ impl Demand {
             return false;
         }
         let kind = self.source.publisher.publication.kind();
-        let current = |owner, revision| {
-            actor.media_interest_matches(owner, revision, self.endpoint, kind, self.track, wall)
-        };
+        let current =
+            |owner| actor.media_interest_matches(owner, self.endpoint, kind, self.track, wall);
         // An exact receiver can install between signed replies. Its lookup
         // may expire first, but neither the permit nor the grant is renewed here.
         let mut installed = Vec::new();
-        self.owners.retain(|&owner, &mut revision| {
-            if current(owner, revision) {
+        self.owners.retain(|&owner| {
+            if current(owner) {
                 return true;
             }
             if matches!(owner.1, InterestOwner::Read(_))
@@ -200,9 +199,9 @@ impl Demand {
                     self.track,
                     &self.descriptor.publication_id,
                 )
-                && current(receiver, revision)
+                && current(receiver)
             {
-                installed.push((receiver, revision));
+                installed.push(receiver);
             }
             false
         });
@@ -377,22 +376,22 @@ impl Client {
     fn record(&mut self, origin: Member, mut demand: Demand) {
         let key = (origin, demand.source.scope());
         if let Some(current) = self.demand.get_mut(&key) {
+            // A newer permit does not give its page priority over existing viewers.
+            let incoming = std::mem::take(&mut demand.owners);
             // An identical signed reply is not a new local lease.
             if demand.issued_ms > current.issued_ms
                 || (demand.issued_ms == current.issued_ms
                     && demand.source.sequence_anchor > current.source.sequence_anchor
                     && demand.source.publisher == current.source.publisher)
             {
-                std::mem::swap(current, &mut demand);
+                demand.owners = std::mem::take(&mut current.owners);
+                *current = demand;
             }
-            for (owner, revision) in demand.owners {
-                if current.owners.contains_key(&owner) || current.owners.len() < MAX_ATTACHMENTS {
-                    current
-                        .owners
-                        .entry(owner)
-                        .and_modify(|old| *old = (*old).max(revision))
-                        .or_insert(revision);
+            for owner in incoming {
+                if current.owners.len() == MAX_ATTACHMENTS {
+                    break;
                 }
+                current.owners.insert(owner);
             }
         } else if self.demand.len() < relay::LIMIT {
             self.demand.insert(key, demand);
@@ -546,6 +545,31 @@ fn enqueue(ready: &mut VecDeque<Query>, interest: MediaInterest) {
             retry: None,
             empty: true,
         });
+    }
+}
+
+#[cfg(test)]
+pub(super) fn check_attachment_limit(
+    origin: Member,
+    interest: impl Fn() -> MediaInterest,
+    page: impl Fn(&[MediaInterest], u64) -> Demand,
+) {
+    let full: Vec<_> = (0..MAX_ATTACHMENTS).map(|_| interest()).collect();
+    let overflow = [interest()];
+    let admitted: BTreeSet<_> = full.iter().map(|i| i.owner.0).collect();
+    let mut client = Client::default();
+    for (offset, owners) in [
+        (0, full.as_slice()),
+        (1, &overflow[..]),
+        (2, &full),
+        (3, &overflow),
+    ] {
+        let demand = page(owners, offset);
+        let issued = demand.issued_ms;
+        client.record(origin, demand);
+        let current = client.demands().next().unwrap();
+        assert_eq!(current.issued_ms, issued);
+        assert_eq!(current.receivers().collect::<BTreeSet<_>>(), admitted);
     }
 }
 

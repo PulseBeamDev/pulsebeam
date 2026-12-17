@@ -142,6 +142,23 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
     assert!(demand(&[interest(endpoint.room.project, "bob")]).is_none());
     assert!(demand(&[interest(ProjectId::new(), "alice")]).is_none());
     assert!(demand(&[]).is_none());
+    super::super::media_client::check_attachment_limit(
+        origin,
+        || interest(endpoint.room.project, "alice"),
+        |owners, offset| {
+            let at = now + Duration::from_millis(offset);
+            let renewed = sign(&tree, &origin_key, assertion, at, until).unwrap();
+            Demand::verify(
+                &tree,
+                origin,
+                owners,
+                Row::new(&descriptor, renewed),
+                Instant::now(),
+                at,
+            )
+            .unwrap()
+        },
+    );
     check_branch(&tree, gateway, alternate_path, assertion, &permit, now);
 
     let video_source = WanSourceWindow {

@@ -435,7 +435,6 @@ impl ControllerActor {
     pub(super) fn media_interest_matches(
         &self,
         owner: MediaInterestId,
-        revision: u64,
         endpoint: EndpointKey,
         kind: TrackKind,
         track: TrackId,
@@ -447,8 +446,7 @@ impl ControllerActor {
             kind,
             track_id: track,
         };
-        self.matching_media_lease(owner, source, wall_now)
-            .is_some_and(|lease| lease.revision() == revision)
+        self.matching_media_lease(owner, source, wall_now).is_some()
     }
 
     fn matching_media_lease(

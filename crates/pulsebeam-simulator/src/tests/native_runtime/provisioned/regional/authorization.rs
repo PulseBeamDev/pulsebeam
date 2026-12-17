@@ -100,12 +100,6 @@ pub(super) async fn prove_cutoff(
         wire: control_wire,
         _lifetime,
     } = control;
-    announce
-        .send(publication.to_owned())
-        .map_err(|_| anyhow::anyhow!("control viewer left"))?;
-    let control_wire = control_wire
-        .await
-        .context("authorized viewer's RTP observer")?;
     let host = NativeHost::bind(client)?;
     let wire = host.observe_udp_rtp(edge);
     let initial = sign(SUBJECT, &["join", "subscribe"], 60)?;
@@ -114,7 +108,7 @@ pub(super) async fn prove_cutoff(
     runtime.connect().await?;
     wait_mixed_video_installed(&feed).await?;
     let frames = feed.frames()?;
-    let (revoked_receiver, _) = next_picture(&feed, &frames, publication).await?;
+    let (revoked_receiver, previous) = next_picture(&feed, &frames, publication).await?;
     let live_rtp = wire.peaks().received_count;
     anyhow::ensure!(
         live_rtp > 0,
@@ -124,6 +118,25 @@ pub(super) async fn prove_cutoff(
         .support_report()
         .connection_id
         .context("cutoff viewer connection")?;
+    // No other local interest can keep the import alive across renewal.
+    renew(&viewer, sign(SUBJECT, &["join", "subscribe"], 90)?).await?;
+    let before = wire.peaks().received_count;
+    let (renewed, picture) = next_picture(&feed, &frames, publication).await?;
+    anyhow::ensure!(
+        renewed == revoked_receiver,
+        "expiry-only renewal rebound the receiver"
+    );
+    ensure_newer(previous, picture)?;
+    anyhow::ensure!(
+        wire.peaks().received_count > before,
+        "no fresh RTP after renewal"
+    );
+    announce
+        .send(publication.to_owned())
+        .map_err(|_| anyhow::anyhow!("control viewer left"))?;
+    let control_wire = control_wire
+        .await
+        .context("authorized viewer's RTP observer")?;
     tokio::time::timeout(Duration::from_secs(4), async {
         let _ = decoded.wait_for(|progress| progress.count > 0).await?;
         while !protected().await? {
