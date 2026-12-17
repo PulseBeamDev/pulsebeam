@@ -126,6 +126,14 @@ pub(super) struct MediaInterest {
     pub(super) scope: pulsebeam_core::auth::grants::SubscribeScope,
 }
 
+/// First uninspected owner, never a cached authorization. None for the
+/// installed receiver index, then the fixed exact and selector key order.
+pub(super) struct DirectInterestCursor {
+    lifetime: crate::keys::PublicationLifetime,
+    lookup: Option<usize>,
+    owner: (ConnectionId, u64),
+}
+
 #[derive(Default)]
 pub(super) struct SourceLookupIndex {
     by_source:
@@ -322,6 +330,26 @@ pub(super) struct RetiringNative {
 }
 
 impl ControllerActor {
+    fn active_media_lease(
+        &self,
+        connection: ConnectionId,
+        project: ProjectId,
+        wall_now: SystemTime,
+    ) -> Option<&AuthorizationLease> {
+        let native = self.native_connections.get(&connection)?;
+        let meta = self
+            .core
+            .registry
+            .get_incarnation(native.handler.participant, connection)?;
+        let lease = &meta.authorization;
+        (meta.profile == SignalingProtocol::State
+            && meta.scope.project == project
+            && !lease.is_expired_at(wall_now)
+            && lease.allows_current_room()
+            && lease.matches_scope(meta.scope, native.handler.participant))
+        .then_some(lease)
+    }
+
     fn media_interest_lease(
         &self,
         owner: MediaInterestId,
@@ -329,18 +357,8 @@ impl ControllerActor {
     ) -> Option<(ProjectId, SubscriptionSelector, &AuthorizationLease)> {
         let key = *self.source_lookup_index.by_owner.get(&owner)?;
         let (project, selector) = key.project_selector()?;
-        let native = self.native_connections.get(&owner.0)?;
-        let meta = self
-            .core
-            .registry
-            .get_incarnation(native.handler.participant, owner.0)?;
-        let lease = &meta.authorization;
+        let lease = self.active_media_lease(owner.0, project, wall_now)?;
         if matches!(key, InterestKey::Read { grant, expires, .. } if grant != lease.revision() || Instant::now() >= expires)
-            || meta.profile != SignalingProtocol::State
-            || meta.scope.project != project
-            || lease.is_expired_at(wall_now)
-            || !lease.allows_current_room()
-            || !lease.matches_scope(meta.scope, native.handler.participant)
         {
             return None;
         }
@@ -423,18 +441,34 @@ impl ControllerActor {
         track: TrackId,
         wall_now: SystemTime,
     ) -> bool {
-        self.media_interest_lease(owner, wall_now)
-            .is_some_and(|(project, selector, lease)| {
-                lease.revision() == revision
-                    && lease.permissions().allows_selector_match(
-                        project,
-                        selector,
-                        endpoint.room,
-                        endpoint.participant,
-                        kind,
-                        track,
-                    )
-            })
+        let source = SourceLookupKey {
+            room: endpoint.room,
+            participant: endpoint.participant,
+            kind,
+            track_id: track,
+        };
+        self.matching_media_lease(owner, source, wall_now)
+            .is_some_and(|lease| lease.revision() == revision)
+    }
+
+    fn matching_media_lease(
+        &self,
+        owner: MediaInterestId,
+        source: SourceLookupKey,
+        wall_now: SystemTime,
+    ) -> Option<&AuthorizationLease> {
+        let (project, selector, lease) = self.media_interest_lease(owner, wall_now)?;
+        lease
+            .permissions()
+            .allows_selector_match(
+                project,
+                selector,
+                source.room,
+                source.participant,
+                source.kind,
+                source.track_id,
+            )
+            .then_some(lease)
     }
 
     pub(super) fn direct_media_interest_expiry(
@@ -442,7 +476,18 @@ impl ControllerActor {
         track: &crate::track::Track,
         wall_now: SystemTime,
         limit_ms: u64,
+        cursor: &mut Option<DirectInterestCursor>,
+        remaining: &mut usize,
     ) -> Option<u64> {
+        use std::ops::Bound::{Included, Unbounded};
+        let lifetime = self.lifecycle.lifetime(track.id());
+        let resume = cursor.take().filter(|c| c.lifetime == lifetime);
+        let start = |lookup| {
+            resume
+                .as_ref()
+                .filter(|c| c.lookup == lookup)
+                .map_or(Unbounded, |c| Included(c.owner))
+        };
         let meta = track.meta();
         let source = SourceLookupKey {
             room: meta.room,
@@ -450,67 +495,70 @@ impl ControllerActor {
             kind: track.id().kind(),
             track_id: meta.track_id?,
         };
+        let lookup = resume.as_ref().and_then(|c| c.lookup);
+        let installed = lookup
+            .is_none()
+            .then(|| self.lifecycle.exact_subscribers_from(track, start(None)))
+            .into_iter()
+            .flatten()
+            .map(|(connection, reference, enabled)| (None, (connection, reference), enabled));
+        let indexed = std::iter::once(InterestKey::Exact(source))
+            .chain(source.selector_keys())
+            .enumerate()
+            .skip(lookup.unwrap_or(0))
+            .filter_map(|(index, key)| {
+                self.source_lookup_index
+                    .by_source
+                    .get(&key)
+                    .map(|owners| (index, owners))
+            })
+            .flat_map(|(index, owners)| {
+                owners
+                    .range((start(Some(index)), Unbounded))
+                    .map(move |&owner| (Some(index), owner, true))
+            });
+
         let mut latest = None;
-        for connection in self.lifecycle.enabled_exact_subscribers(track) {
-            let Some(native) = self.native_connections.get(&connection) else {
-                continue;
+        for (lookup, owner, enabled) in installed.chain(indexed) {
+            let Some(left) = remaining.checked_sub(1) else {
+                if latest.is_none() {
+                    *cursor = Some(DirectInterestCursor {
+                        lifetime,
+                        lookup,
+                        owner,
+                    });
+                }
+                break;
             };
-            let Some(meta) = self
-                .core
-                .registry
-                .get_incarnation(native.handler.participant, connection)
-            else {
+            *remaining = left;
+            if !enabled {
                 continue;
+            }
+            let (connection, reference) = owner;
+            let lease = if lookup.is_some() {
+                let id = (connection, InterestOwner::Resource(reference));
+                self.matching_media_lease(id, source, wall_now).filter(|_| {
+                    self.native_connections
+                        .get(&connection)
+                        .is_some_and(|native| native.handler.model.wants_media(reference))
+                })
+            } else {
+                self.active_media_lease(connection, source.room.project, wall_now)
+                    .filter(|lease| {
+                        lease.permissions().allows_source_at_room(
+                            pulsebeam_core::auth::grants::Action::Subscribe,
+                            source.room.room.as_str(),
+                            Some(source.participant.as_str()),
+                            track,
+                        )
+                    })
             };
-            let lease = &meta.authorization;
-            if meta.profile == SignalingProtocol::State
-                && meta.scope.project == source.room.project
-                && !lease.is_expired_at(wall_now)
-                && lease.allows_current_room()
-                && lease.matches_scope(meta.scope, native.handler.participant)
-                && lease.permissions().allows_source_at_room(
-                    pulsebeam_core::auth::grants::Action::Subscribe,
-                    source.room.room.as_str(),
-                    Some(source.participant.as_str()),
-                    track,
-                )
-            {
+            if let Some(lease) = lease {
                 let expiry = lease.expiry().unix_seconds().saturating_mul(1_000);
                 if expiry >= limit_ms {
                     return Some(limit_ms);
                 }
                 latest = latest.max(Some(expiry));
-            }
-        }
-        for key in std::iter::once(InterestKey::Exact(source)).chain(source.selector_keys()) {
-            let Some(owners) = self.source_lookup_index.by_source.get(&key) else {
-                continue;
-            };
-            for &owner in owners.iter().take(LOOKUP_WAKE_BUDGET) {
-                let Some((project, selector, lease)) = self
-                    .media_interest_lease((owner.0, InterestOwner::Resource(owner.1)), wall_now)
-                else {
-                    continue;
-                };
-                if self
-                    .native_connections
-                    .get(&owner.0)
-                    .is_some_and(|native| native.handler.model.wants_media(owner.1))
-                    && lease.permissions().allows_selector_match(
-                        project,
-                        selector,
-                        source.room,
-                        source.participant,
-                        source.kind,
-                        source.track_id,
-                    )
-                {
-                    let expiry = lease.expiry().unix_seconds().saturating_mul(1_000);
-                    if expiry >= limit_ms {
-                        return Some(limit_ms);
-                    }
-                    latest = latest.max(Some(expiry));
-                }
             }
         }
         latest

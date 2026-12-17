@@ -6,7 +6,7 @@ use pulsebeam_runtime::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    control::controller::ControllerActor,
+    control::controller::{ControllerActor, native_service::DirectInterestCursor},
     entity::{ConnectionId, ProjectId, ProjectRoomKey, PublicationKey, RoomId},
 };
 
@@ -38,6 +38,8 @@ impl Assertion {
         track: &crate::track::Track,
         wall: SystemTime,
         limit_ms: u64,
+        cursor: &mut Option<DirectInterestCursor>,
+        remaining: &mut usize,
     ) -> Option<Self> {
         let source = track.meta();
         Some(Self {
@@ -45,7 +47,8 @@ impl Assertion {
             room: source.room.room,
             publication: source.id,
             connection: source.connection_id,
-            expires_ms: actor.direct_media_interest_expiry(track, wall, limit_ms)?,
+            expires_ms: actor
+                .direct_media_interest_expiry(track, wall, limit_ms, cursor, remaining)?,
         })
     }
 

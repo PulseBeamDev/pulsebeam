@@ -581,13 +581,16 @@ impl TrackLifecycle {
         self.topology.catalog_version()
     }
 
-    pub(super) fn enabled_exact_subscribers(
+    pub(super) fn exact_subscribers_from(
         &self,
         track: &Track,
-    ) -> impl Iterator<Item = ConnectionId> + '_ {
-        self.topology
-            .receivers(track.meta().room, track.id())
-            .filter_map(|(connection, _, enabled)| enabled.then_some(connection))
+        start: std::ops::Bound<(ConnectionId, u64)>,
+    ) -> impl Iterator<Item = (ConnectionId, u64, bool)> + '_ {
+        self.topology.receivers_in(
+            track.meta().room,
+            track.id(),
+            (start, std::ops::Bound::Unbounded),
+        )
     }
 
     pub(super) fn has_local_subscriber(&self, room: ProjectRoomKey) -> bool {

@@ -430,6 +430,160 @@ pub(super) fn source(
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn direct_interest_reaches_the_authorized_tail_of_a_shared_selector() {
+    use crate::control::native::handoff;
+    use pulsebeam_proto::state as wire;
+    let (mut actor, _receivers) = actor_with_receivers(1);
+    let room = RoomId::new("sdp-scope").unwrap();
+    let scope = ProjectRoomKey::fixture(room);
+    let wall = SystemTime::now();
+    let track = source(
+        room,
+        ParticipantId::new("writer").unwrap(),
+        connection_id(1),
+        TrackKind::Audio,
+        "mic",
+    );
+    let request = wire::ResourceRequest {
+        generation: 1,
+        intent: Some(wire::ControlIntent {
+            resource: RECEIVER,
+            revision: 1,
+            action: Some(wire::control_intent::Action::Selector(
+                wire::ControlSelector {
+                    spec: Some(Default::default()),
+                    enabled: Some(true),
+                },
+            )),
+        }),
+        attachment: None,
+    };
+    let transport = actor.core.reserve_transport(SocketId::new(0));
+    actor
+        .core
+        .registry
+        .commit_candidate(
+            track.meta().origin,
+            scope,
+            transport,
+            connection_id(1),
+            SignalingProtocol::State,
+        )
+        .unwrap();
+    actor
+        .lifecycle
+        .publish(track.clone(), &actor.core.registry)
+        .unwrap();
+    let mut endpoints = Vec::new();
+    for index in 1..=33 {
+        let subscriber = ParticipantId::new(&format!("viewer-{index}")).unwrap();
+        let connection = connection_id(index + 1);
+        let mut lease = AuthorizationLease::fixture(scope.into(), subscriber);
+        lease.permissions = permissions(
+            vec![Action::Subscribe],
+            Some(if index == 33 { "writer" } else { "other" }),
+            None,
+            None,
+        );
+        let transport = actor.core.reserve_transport(SocketId::new(0));
+        actor
+            .commit_reserved_candidate(
+                subscriber,
+                room,
+                transport,
+                connection,
+                lease.clone(),
+                SignalingProtocol::State,
+                wall,
+            )
+            .unwrap();
+        let (controller, endpoint) = handoff::pair(
+            connection,
+            actor.native_ready_tx.clone(),
+            crate::entity::fixture_authorization_expiry(),
+        );
+        let mut handler = StateProtocolHandler::new(
+            subscriber,
+            Some(room),
+            None,
+            controller,
+            receiver_resources(),
+        );
+        handler.model.identify(scope.project, connection);
+        handler
+            .model
+            .authorization(i64::MAX, 1, lease.permissions)
+            .unwrap();
+        actor.native_connections.insert(
+            connection,
+            NativeService {
+                handler,
+                deadline: None,
+            },
+        );
+        request_receiver(&mut actor, &endpoint, &request);
+        endpoints.push(endpoint);
+        actor
+            .lifecycle
+            .set_owned_subscription(
+                connection,
+                crate::control::topology::OwnedSubscription {
+                    source_room: scope,
+                    subscriber,
+                    reference: RECEIVER + 1,
+                    track: track.id(),
+                    lifetime: actor.lifecycle.lifetime(track.id()),
+                    enabled: false,
+                },
+                &actor.core.registry,
+            )
+            .unwrap();
+    }
+    // The first 33 positions are disabled receivers. The next 32 selectors
+    // intersect a grant, but only the last selector permits this publisher.
+    let limit = u64::try_from(wall.duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap() + 3000;
+    let mut cursor = None;
+    for _ in 0..2 {
+        let mut remaining = 32;
+        assert_eq!(
+            actor.direct_media_interest_expiry(&track, wall, limit, &mut cursor, &mut remaining),
+            None
+        );
+        assert!(cursor.is_some());
+        assert_eq!(remaining, 0);
+    }
+    let mut remaining = 32;
+    assert_eq!(
+        actor.direct_media_interest_expiry(&track, wall, limit, &mut cursor, &mut remaining),
+        Some(limit)
+    );
+    assert!(cursor.is_none());
+    assert_eq!(remaining, 30);
+
+    // A saved position is not a grant. Recheck the last viewer after withdrawal.
+    let mut remaining = 65;
+    assert_eq!(
+        actor.direct_media_interest_expiry(&track, wall, limit, &mut cursor, &mut remaining),
+        None
+    );
+    assert!(cursor.is_some());
+    let tail = ParticipantId::new("viewer-33").unwrap();
+    let mut narrowed = AuthorizationLease::fixture(scope.into(), tail);
+    narrowed.permissions = permissions(vec![Action::Subscribe], Some("other"), None, None);
+    actor
+        .core
+        .registry
+        .update_authorization(&tail, connection_id(34), narrowed);
+    let mut remaining = 1;
+    assert_eq!(
+        actor.direct_media_interest_expiry(&track, wall, limit, &mut cursor, &mut remaining),
+        None
+    );
+    assert!(cursor.is_none());
+    assert_eq!(remaining, 0);
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn exact_subscriptions_revoke_only_denied_grants_and_never_reopen_them() {
     let mut actor = actor_with_sockets(2);
     let room = RoomId::new("sdp-scope").unwrap();

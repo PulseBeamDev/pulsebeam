@@ -188,6 +188,7 @@ struct Association {
     exports: Vec<wan_transit::Export>,
     remote_wan: Option<(Instant, wire::WanOwnership)>,
     interest_after: Option<(EndpointKey, Option<PublicationKey>)>,
+    interest_owner: Option<super::super::native_service::DirectInterestCursor>,
     wan_refresh: WanRefresh,
     refresh: Instant,
     live_until: Instant,
@@ -421,6 +422,7 @@ impl Association {
             exports: Vec::new(),
             remote_wan: None,
             interest_after: None,
+            interest_owner: None,
             wan_refresh: WanRefresh::new(now),
             refresh: now,
             live_until: now.checked_add(LIVENESS).unwrap_or(now),
@@ -784,6 +786,8 @@ impl Association {
         // origin limits the sparse part of a sweep takes at most four turns.
         const INSPECTIONS: usize =
             (super::MAX_CLAIMS_PER_ORIGIN + super::MAX_PUBLICATIONS_PER_ORIGIN).div_ceil(4);
+        // Receiver fanout shares a separate bound across all publications.
+        let mut owners_left = INSPECTIONS;
         let after = self.interest_after;
         let start = match after {
             Some((endpoint, None)) => Excluded(endpoint),
@@ -813,8 +817,10 @@ impl Association {
         for _ in 0..INSPECTIONS {
             let Some((endpoint, candidate)) = candidates.next() else {
                 self.interest_after = None;
+                self.interest_owner = None;
                 break;
             };
+            let previous = self.interest_after;
             self.interest_after = Some((endpoint, candidate.map(|(track, _)| track.id())));
             let Some((track, Some(network))) = candidate else {
                 continue;
@@ -822,8 +828,18 @@ impl Association {
             if network != self.network {
                 continue;
             }
-            let Some(assertion) = interest::Assertion::for_track(actor, track, wall, limit_ms)
-            else {
+            let Some(assertion) = interest::Assertion::for_track(
+                actor,
+                track,
+                wall,
+                limit_ms,
+                &mut self.interest_owner,
+                &mut owners_left,
+            ) else {
+                if self.interest_owner.is_some() {
+                    self.interest_after = previous;
+                    break;
+                }
                 continue;
             };
             let key = relay::Key::new(endpoint.room, track.id());
