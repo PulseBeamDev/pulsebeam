@@ -112,23 +112,8 @@ impl RtcConnection {
         batch: RtpDataBatch,
         mut authorized: impl FnMut() -> bool,
     ) -> Result<(), (usize, WriteError)> {
-        let result = self.try_send_rtp_data_batch(at, batch, &mut authorized);
-        if matches!(result, Err((0, WriteError::WouldBlock)))
-            && let Some(sctp) = self.sctp.as_mut()
-        {
-            sctp.await_batch_capacity();
-        }
-        result
-    }
-
-    fn try_send_rtp_data_batch(
-        &mut self,
-        at: Instant,
-        batch: RtpDataBatch,
-        authorized: &mut impl FnMut() -> bool,
-    ) -> Result<(), (usize, WriteError)> {
         let binding = batch.binding;
-        let Some(sctp) = self.sctp.as_ref() else {
+        let Some(sctp) = self.sctp.as_mut() else {
             return Err((0, WriteError::InvalidState));
         };
         if batch.packets.is_empty()
@@ -137,6 +122,7 @@ impl RtcConnection {
             return Err((0, WriteError::InvalidState));
         }
         if !sctp.can_buffer(batch.packets.len(), batch.bytes) {
+            sctp.await_capacity();
             return Err((0, WriteError::WouldBlock));
         }
         for (accepted, packet) in batch.packets.into_iter().enumerate() {

@@ -113,7 +113,7 @@ impl BufferLimits {
     }
 }
 
-enum BatchRetry {
+enum WriteRetry {
     Idle,
     Blocked,
     Ready,
@@ -148,7 +148,7 @@ pub(crate) struct Association {
     reset_runtime_bytes: usize,
 
     buffered_payload_bytes: usize,
-    batch_retry: BatchRetry,
+    write_retry: WriteRetry,
     queued_inbound_payload_bytes: usize,
     shutdown_deadline: Option<Instant>,
     stopped: bool,
@@ -265,7 +265,7 @@ impl Association {
             reset_runtime_bytes: 0,
 
             buffered_payload_bytes: 0,
-            batch_retry: BatchRetry::Idle,
+            write_retry: WriteRetry::Idle,
             queued_inbound_payload_bytes: 0,
             shutdown_deadline: None,
             stopped: false,
@@ -544,15 +544,15 @@ impl Association {
                 .is_some_and(|extra| self.runtime_fits(extra))
     }
 
-    pub(crate) fn await_batch_capacity(&mut self) {
-        if matches!(self.batch_retry, BatchRetry::Idle) {
-            self.batch_retry = BatchRetry::Blocked;
+    pub(crate) fn await_capacity(&mut self) {
+        if matches!(self.write_retry, WriteRetry::Idle) {
+            self.write_retry = WriteRetry::Blocked;
         }
     }
 
-    pub(crate) fn take_batch_retry(&mut self) -> bool {
-        if matches!(self.batch_retry, BatchRetry::Ready) {
-            self.batch_retry = BatchRetry::Idle;
+    pub(crate) fn take_write_retry(&mut self) -> bool {
+        if matches!(self.write_retry, WriteRetry::Ready) {
+            self.write_retry = WriteRetry::Idle;
             return true;
         }
         false
@@ -614,7 +614,12 @@ impl Association {
         })();
         let (lifecycle, payload_bytes) = match admission {
             Ok(admission) => admission,
-            Err(reason) => return Err((reason, message)),
+            Err(reason) => {
+                if reason == WriteError::WouldBlock {
+                    self.await_capacity();
+                }
+                return Err((reason, message));
+            }
         };
         self.next_lifecycle = self.next_lifecycle.checked_add(1).unwrap_or(0);
         self.buffered_payload_bytes += payload_bytes;
@@ -895,8 +900,8 @@ impl Association {
                     }
                     SocketEvent::OnLifecycleEnd(id) => {
                         if let Some(message) = self.lifecycles.remove(&id.value()) {
-                            if matches!(self.batch_retry, BatchRetry::Blocked) {
-                                self.batch_retry = BatchRetry::Ready;
+                            if matches!(self.write_retry, WriteRetry::Blocked) {
+                                self.write_retry = WriteRetry::Ready;
                             }
                             self.buffered_payload_bytes =
                                 self.buffered_payload_bytes.saturating_sub(message);

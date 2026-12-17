@@ -222,7 +222,7 @@ pub(super) fn deliver(
     delivery: Delivery,
     now: Instant,
     unix_now: u64,
-) {
+) -> Option<Delivery> {
     let sender = output.key();
     let scope = scope(authority.id());
     let publication = authority.grant().publication();
@@ -232,9 +232,7 @@ pub(super) fn deliver(
         .and_then(DecodeTarget::new);
     let (source_active, limit) = match output {
         Output::Media { mid, sender, .. } => {
-            let Some(leg) = owner.direct_sender(*mid, *sender) else {
-                return;
-            };
+            let leg = owner.direct_sender(*mid, *sender)?;
             (
                 owner.direct_selected_active(*mid, scope),
                 leg.max_wire_bytes,
@@ -284,26 +282,24 @@ pub(super) fn deliver(
         .as_ref()
         .is_some_and(|entry| entry.authority == authority.id());
     if wants_entry && starts && (picture.is_none() || belongs) {
-        let Some(start) = Picture::start(delivery, limit) else {
-            return;
-        };
+        let start = Picture::start(delivery, limit)?;
         pictures.insert(sender, start);
     } else if belongs {
-        let Some(entry) = picture else {
-            return;
-        };
+        let entry = picture?;
+        // A complete entry is waiting for writer capacity, not another fragment.
+        if desired.is_some_and(|target| entry.complete(target)) {
+            return Some(delivery);
+        }
         if desired.is_none() || !entry.push(delivery) {
             pictures.remove(&sender);
             authority.request_refresh();
-            return;
+            return None;
         }
     } else {
         if wants_entry {
             authority.request_refresh();
         }
-        let Some(active) = selector.active.as_mut().filter(|_| source_active) else {
-            return;
-        };
+        let active = selector.active.as_mut().filter(|_| source_active)?;
         let target = active.branch.selected_target().index();
         if active.branch.awaiting_entry()
             || !owner.direct_selected_allows(sender, publication, encoding, target, true)
@@ -316,12 +312,12 @@ pub(super) fn deliver(
             {
                 active.positions = next;
             }
-            return;
+            return None;
         }
         let Some(dd) = dd.filter(|dd| dd.qualified.structure_origin == active.origin) else {
             active.branch.lose_context();
             authority.request_refresh();
-            return;
+            return None;
         };
         let image = delivery.packet.image.as_view();
         let marker = active.final_spatial.map_or_else(
@@ -343,7 +339,7 @@ pub(super) fn deliver(
                     )
                     .is_ok()
         });
-        return;
+        return None;
     }
 
     if let Some(entry) = pictures.get(&sender)
@@ -351,6 +347,7 @@ pub(super) fn deliver(
     {
         pictures.remove(&sender);
     }
+    None
 }
 
 // Keep only the original images while blocked. Recheck the target and rebuild

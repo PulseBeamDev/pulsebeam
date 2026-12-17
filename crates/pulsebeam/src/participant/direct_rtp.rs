@@ -499,11 +499,7 @@ impl Inbox {
             // Another worker can publish after this endpoint turn sampled its clock.
             if now < delivery.packet.arrival {
                 let arrival = delivery.packet.arrival;
-                self.held = Some(delivery);
-                return Some(
-                    self.picture_deadline()
-                        .map_or(arrival, |due| arrival.min(due)),
-                );
+                return Some(self.hold(delivery, arrival));
             }
             if let Some(miss) = delivery.repair {
                 if let Some((authority, parent)) = self.resolve(miss.scope())
@@ -536,7 +532,7 @@ impl Inbox {
                 owner.observe_temporal_structure(delivery.authority.grant().publication(), facts);
             }
             if let Some(selector) = &mut binding.selected {
-                selected::deliver(
+                if let Some(pending) = selected::deliver(
                     owner,
                     (&mut binding.output, &binding.authority),
                     selector,
@@ -544,7 +540,9 @@ impl Inbox {
                     delivery,
                     now,
                     unix_now,
-                );
+                ) {
+                    return Some(self.hold(pending, expires));
+                }
                 continue;
             }
             let Some(output) = whole(&delivery, binding.dependency_descriptors) else {
@@ -574,11 +572,7 @@ impl Inbox {
                 result,
                 Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::WouldBlock))
             ) {
-                self.held = Some(delivery);
-                return Some(
-                    self.picture_deadline()
-                        .map_or(expires, |deadline| expires.min(deadline)),
-                );
+                return Some(self.hold(delivery, expires));
             }
         }
         let deadline = self.picture_deadline();
@@ -591,6 +585,11 @@ impl Inbox {
             self.wake.wake_by_ref();
         }
         deadline
+    }
+
+    fn hold(&mut self, delivery: Delivery, until: Instant) -> Instant {
+        self.held = Some(delivery);
+        self.picture_deadline().map_or(until, |due| until.min(due))
     }
 
     fn picture_deadline(&self) -> Option<Instant> {
