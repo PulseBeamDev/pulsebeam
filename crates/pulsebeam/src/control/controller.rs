@@ -426,6 +426,12 @@ pub enum ControllerError {
     Unknown(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControllerTurn {
+    Work,
+    Maintenance,
+}
+
 const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
 const API_COMMAND_BUDGET: usize = 16;
 const MAX_PENDING_MATERIALIZATIONS: usize = API_COMMAND_BUDGET;
@@ -823,75 +829,88 @@ impl ControllerActor {
 
         describe_controller_metrics();
 
-        loop {
-            let authorization_deadline = self
-                .authorization_expiries
-                .first()
-                .map(|work| work.deadline)
-                .into_iter()
-                .chain(self.native_deadlines.first().map(|(deadline, _)| *deadline))
-                .chain(self.peer_ownership.deadline())
-                .chain(self.peer_selections.deadline())
-                .chain(
-                    self.provisioned_peers
-                        .iter()
-                        .map(peer_ownership::provisioned::Peer::deadline),
-                )
-                .min();
-            let maintenance_due = if self.has_ready_egress() {
-                false
-            } else {
-                let trusted = self
-                    .receipt_trust
-                    .as_ref()
-                    .is_some_and(ownership::receipt::Authority::ready);
-                pulsebeam_runtime::select! {
-                    biased;
-                    _ = shutdown.cancelled() => break,
-                    _ = pulsebeam_runtime::time::sleep_until(
-                        authorization_deadline.unwrap_or_else(pulsebeam_runtime::time::Instant::now)
-                    ), if authorization_deadline.is_some() => false,
-                    true = endpoint_event_rx.readable() => false,
-                    true = self.native_ready_rx.readable() => false,
-                    () = poll_fn(|cx| Self::poll_materializations(&mut self.materializations, cx)) => false,
-                    () = poll_fn(|cx| {
-                        let links = &mut self.links;
-                        let now = pulsebeam_runtime::time::Instant::now();
-                        if self.provisioned_peers.iter_mut().any(|peer| {
-                                peer.poll_control(cx).is_ready() || (trusted && links.as_mut()
-                                    .is_some_and(|links| peer.poll_target_samples(links, now, cx)))
-                            })
-                        {
-                            Poll::Ready(())
-                        } else {
-                            Poll::Pending
-                        }
-                    }) => false,
-                    Some(bytes) = self.deletion_rx.recv() => {
-                        self.release_deletion(bytes);
-                        false
-                    },
-                    result = self.publisher_handoffs.wait_for_write() => {
-                        self.publisher_handoffs.complete_write(result);
-                        false
-                    },
-                    _ = poll_interval.tick() => true,
-                    true = command_rx.readable() => false,
-                }
-            };
-
+        while let Some(turn) = self
+            .wait_for_turn(
+                &mut command_rx,
+                &mut endpoint_event_rx,
+                &shutdown,
+                &mut poll_interval,
+            )
+            .await
+        {
             #[cfg(feature = "sim")]
             crate::sim_metrics::wait_controller_stall().await;
 
-            self.tick(&mut command_rx, &mut endpoint_event_rx, maintenance_due);
+            self.tick(&mut command_rx, &mut endpoint_event_rx, turn);
         }
+    }
+
+    async fn wait_for_turn(
+        &mut self,
+        command_rx: &mut mailbox::Receiver<ControllerCommand>,
+        endpoint_event_rx: &mut mailbox::Receiver<EndpointReport>,
+        shutdown: &CancellationToken,
+        poll_interval: &mut pulsebeam_runtime::time::Interval,
+    ) -> Option<ControllerTurn> {
+        let authorization_deadline = self
+            .authorization_expiries
+            .first()
+            .map(|work| work.deadline)
+            .into_iter()
+            .chain(self.native_deadlines.first().map(|(deadline, _)| *deadline))
+            .chain(self.peer_ownership.deadline())
+            .chain(self.peer_selections.deadline())
+            .chain(
+                self.provisioned_peers
+                    .iter()
+                    .map(peer_ownership::provisioned::Peer::deadline),
+            )
+            .min();
+        let egress_ready = self.has_ready_egress();
+        let trusted = self
+            .receipt_trust
+            .as_ref()
+            .is_some_and(ownership::receipt::Authority::ready);
+        pulsebeam_runtime::select! {
+            biased;
+            _ = shutdown.cancelled() => return None,
+            _ = poll_interval.tick() => return Some(ControllerTurn::Maintenance),
+            () = std::future::ready(()), if egress_ready => {},
+            _ = pulsebeam_runtime::time::sleep_until(
+                authorization_deadline.unwrap_or_else(pulsebeam_runtime::time::Instant::now)
+            ), if authorization_deadline.is_some() => {},
+            true = endpoint_event_rx.readable() => {},
+            true = self.native_ready_rx.readable() => {},
+            () = poll_fn(|cx| Self::poll_materializations(&mut self.materializations, cx)) => {},
+            () = poll_fn(|cx| {
+                let links = &mut self.links;
+                let now = pulsebeam_runtime::time::Instant::now();
+                if self.provisioned_peers.iter_mut().any(|peer| {
+                        peer.poll_control(cx).is_ready() || (trusted && links.as_mut()
+                            .is_some_and(|links| peer.poll_target_samples(links, now, cx)))
+                    })
+                {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }) => {},
+            Some(bytes) = self.deletion_rx.recv() => {
+                self.release_deletion(bytes);
+            },
+            result = self.publisher_handoffs.wait_for_write() => {
+                self.publisher_handoffs.complete_write(result);
+            },
+            true = command_rx.readable() => {},
+        }
+        Some(ControllerTurn::Work)
     }
 
     fn tick(
         &mut self,
         command_rx: &mut mailbox::Receiver<ControllerCommand>,
         endpoint_event_rx: &mut mailbox::Receiver<EndpointReport>,
-        maintenance_due: bool,
+        turn: ControllerTurn,
     ) {
         let started = pulsebeam_runtime::time::Instant::now();
         for _ in 0..API_COMMAND_BUDGET {
@@ -918,7 +937,7 @@ impl ControllerActor {
         }
         self.record_budget_hit("endpoint_events", endpoint_events, ENDPOINT_EVENT_BUDGET);
 
-        if maintenance_due {
+        if turn == ControllerTurn::Maintenance {
             self.ownership.expire(started, API_COMMAND_BUDGET);
             self.maintain_placement(pulsebeam_runtime::time::Instant::now());
         }
@@ -4090,6 +4109,39 @@ mod replacement_tests {
         assert!(ready_rx.try_recv().is_err());
     }
 
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn ready_work_does_not_mask_controller_maintenance_or_shutdown() {
+        let mut actor = actor();
+        let (_commands, mut commands) = mailbox::bounded(std::num::NonZeroUsize::MIN);
+        let (_events, mut events) = mailbox::bounded(std::num::NonZeroUsize::MIN);
+        let shutdown = CancellationToken::new();
+        let mut interval = pulsebeam_runtime::time::interval(MAINTENANCE_INTERVAL);
+        interval.tick().await;
+        actor.native_ready_tx.try_send(connection_id(1)).unwrap();
+        assert_eq!(
+            actor
+                .wait_for_turn(&mut commands, &mut events, &shutdown, &mut interval)
+                .await,
+            Some(ControllerTurn::Work)
+        );
+        pulsebeam_runtime::time::advance(MAINTENANCE_INTERVAL).await;
+        assert_eq!(
+            actor
+                .wait_for_turn(&mut commands, &mut events, &shutdown, &mut interval)
+                .await,
+            Some(ControllerTurn::Maintenance)
+        );
+        actor.wake_lookup_cohort((1..=u8::MAX).map(connection_id));
+        assert!(actor.has_ready_egress());
+        shutdown.cancel();
+        assert_eq!(
+            actor
+                .wait_for_turn(&mut commands, &mut events, &shutdown, &mut interval)
+                .await,
+            None
+        );
+    }
+
     #[test]
     fn native_readiness_overflow_retires_without_a_queued_wake_or_stale_deadline() {
         let mut actor = actor();
@@ -4565,7 +4617,7 @@ mod replacement_tests {
             mailbox::bounded(const { core::num::NonZeroUsize::new(4).unwrap() });
         let (_event_tx, mut events) =
             mailbox::bounded(const { core::num::NonZeroUsize::new(4).unwrap() });
-        actor.tick(&mut commands, &mut events, false);
+        actor.tick(&mut commands, &mut events, ControllerTurn::Work);
         assert_eq!(replies[1].try_recv().unwrap().unwrap().answer, "answer");
         assert!(matches!(
             replies[0].try_recv(),
@@ -4594,7 +4646,7 @@ mod replacement_tests {
                     profile,
                 }))
                 .unwrap();
-            actor.tick(&mut commands, &mut events, false);
+            actor.tick(&mut commands, &mut events, ControllerTurn::Work);
             assert_eq!(
                 actor
                     .core
@@ -4605,7 +4657,7 @@ mod replacement_tests {
             );
         }
         drop(acknowledgements);
-        actor.tick(&mut commands, &mut events, false);
+        actor.tick(&mut commands, &mut events, ControllerTurn::Work);
         assert!(matches!(
             replies[0].try_recv().unwrap(),
             Err(ControllerError::ServiceUnavailable)
