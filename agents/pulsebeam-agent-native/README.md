@@ -104,9 +104,9 @@ when creating receive owners. Public session snapshots no longer contain a globa
 catalog or receiver mapping.
 
 `updates()` is current-first and coalesced, with up to 32 independent cursors and
-one pending `next()` per cursor. Close each cursor separately. Watch close is
-synchronous in generated APIs and releases its reservation without closing
-independent subscriptions. A healthy close publishes Closed and clears the page;
+one pending `next()` per cursor. Close each cursor separately. In generated
+APIs, use `await watch.close()` to release the watch reservation without
+closing independent subscriptions. A healthy close publishes Closed and clears the page;
 closing a failed watch preserves its terminal failure.
 
 ## Own sources and observations
@@ -257,11 +257,11 @@ removed. Acquire observations through an owned subscription instead.
 
 Snapshot, event and producer-feedback observations are bounded and report `Lagged`/`Closed` explicitly. Native statistics are owned SDK report JSON plus its generation and native timestamp, not synthetic transport counters.
 
-Generated `leave` (Rust `leave_room`) accepts intent to disconnect without
-closing logical publications, independent sources or subscriptions. Use
-`join` to request admission again. The Rust-only `disconnect` additionally
-waits for transport retirement and completion or failure of the corresponding
-HTTP DELETE requests. It does not wait for a subsequent join. `close` is terminal and idempotent: it immediately rejects further work, lets Core complete disconnection and bounded signaling cleanup, then retires all logical resources and completes pending observations. `is_closed` reports terminal intent; a closed Agent cannot reconnect. Rust-only `abort` immediately disposes the actor without signaling, for controlled failure injection and emergency cancellation. It is not part of the generated common interface. Dropping the final Agent handle also requests immediate disposal; retained media and observation handles do not retain the RTC graph.
+Generated `leave` (Rust `leave_room`) clears room intent without closing
+logical publications, independent sources or subscriptions. The Agent can
+reconnect without joining a room. Use `join` to request room admission again.
+The Rust-only `disconnect` stops connection intent and waits for transport
+retirement and completion or failure of the corresponding HTTP DELETE requests. It does not wait for a subsequent join. `close` is terminal and idempotent: it immediately rejects further work, lets Core complete disconnection and bounded signaling cleanup, then retires all logical resources and completes pending observations. `is_closed` reports terminal intent; a closed Agent cannot reconnect. Rust-only `abort` immediately disposes the actor without signaling, for controlled failure injection and emergency cancellation. It is not part of the generated common interface. Dropping the final Agent handle also requests immediate disposal; retained media and observation handles do not retain the RTC graph.
 
 Observation APIs must serve a concrete production consumer and action. Before
 expanding them, show why existing source, remote, snapshot/event or statistics
