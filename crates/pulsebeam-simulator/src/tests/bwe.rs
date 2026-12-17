@@ -9,14 +9,19 @@ use super::common::{
 };
 use std::time::Duration;
 
-/// Seeds every tight allocation plan is run under.
+/// Run the authored matrix unless replay or sweep requested one schedule.
 ///
 /// Determinism is what makes a failure reproducible; it is not what makes a plan representative.
 /// One seed exercises one interleaving of packet arrival, jitter and loss, and a plan that holds
 /// under exactly one interleaving has demonstrated very little. Re-running the whole plan under
 /// several fixed seeds keeps every failure reproducible while asserting the property is a property
 /// of the implementation rather than of a lucky schedule.
-const QOS_SEEDS: [u64; 4] = [0xDEAD_BEEF, 0x1234_5678, 0x0BAD_F00D, 0xFEED_FACE];
+fn qos_seeds() -> Vec<u64> {
+    match crate::seed::requested() {
+        Some(seed) => vec![seed],
+        None => vec![0xDEAD_BEEF, 0x1234_5678, 0x0BAD_F00D, 0xFEED_FACE],
+    }
+}
 
 /// Priority decides between 15 fps minimums whose submitted inputs cannot both fit.
 #[test]
@@ -27,7 +32,7 @@ fn competing_native_temporal_minimums_follow_priority() {
     // (about 772 kbps of coded slices alone).
     const ONE_MINIMUM_BPS: u64 = 650_000;
     let full = native_temporal_fixture(&["f"]);
-    for seed in QOS_SEEDS {
+    for seed in qos_seeds() {
         LocalNodeSim::new()
             .with_rng_seed(seed)
             .with_link(LinkProfile::fiber())
@@ -98,7 +103,7 @@ mod slow {
     /// semantics, not on a variable-bitrate source.
     #[test]
     fn hidden_stream_frees_its_bandwidth_test() {
-        for seed in QOS_SEEDS {
+        for seed in qos_seeds() {
             LocalNodeSim::new()
             .with_rng_seed(seed)
             .with_bandwidth(2_000_000)
@@ -143,7 +148,7 @@ mod slow {
     /// and byte-count checks cannot see.
     #[test]
     fn steady_subscriptions_keep_camera_source_decodable_test() {
-        for seed in QOS_SEEDS {
+        for seed in qos_seeds() {
             LocalNodeSim::new()
                 .with_rng_seed(seed)
                 .with_bandwidth(3_500_000)
@@ -198,7 +203,7 @@ mod slow {
     /// path - which on a mobile uplink it usually is, and worse.
     #[test]
     fn camera_source_decodes_through_lossy_feedback_test() {
-        for seed in QOS_SEEDS {
+        for seed in qos_seeds() {
             let mut link = LinkProfile::cellular();
             link.bandwidth_bps = Some(3_000_000);
             LocalNodeSim::new()
@@ -242,7 +247,7 @@ mod slow {
     /// Requested source video remains decodable under imposed reordering and duplication.
     #[test]
     fn a_reordering_path_keeps_camera_source_decodable_test() {
-        for seed in QOS_SEEDS {
+        for seed in qos_seeds() {
             let mut link = LinkProfile::fiber();
             link.bandwidth_bps = Some(3_000_000);
             // Markedly worse than the wifi default, so the assertion is about tolerating reordering rather
