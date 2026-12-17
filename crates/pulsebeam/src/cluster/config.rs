@@ -805,7 +805,7 @@ mod tests {
         let cert_path = dir.path().join("cert.der");
         let key_path = dir.path().join("key.der");
         let receipt_path = dir.path().join("receipt.key");
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = rcgen::CertificateParams::default()
             .self_signed(&key)
             .unwrap();
