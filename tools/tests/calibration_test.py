@@ -133,7 +133,7 @@ class CalibrationContract(unittest.TestCase):
                 if "--list" in command:
                     if "--ignored" not in command:
                         trace.write("".join("tests::calibration::" + case + ": test\n" for case in CALIBRATE.CASES.values()))
-                    return 0, None
+                    return 0, None, 1
                 invoked.append((binary, command[2]))
                 claim = next(claim for claim, case in CALIBRATE.CASES.items() if command[2].endswith("::" + case))
                 # All binaries are no-ops in this fixture. They must survive,
@@ -141,7 +141,7 @@ class CalibrationContract(unittest.TestCase):
                 if claim == "local-fanout":
                     path = Path(kwargs["env"]["TEST_UNDECLARED_OUTPUTS_DIR"]) / "calibration.jsonl"
                     path.write_text("".join(json.dumps(e) + "\n" for e in fanout_events([0, 1])))
-                return 0, None
+                return 0, None, 1
 
             with patch("sys.argv", argv), patch.object(CALIBRATE.runner, "run_process", side_effect=process):
                 self.assertEqual(CALIBRATE.main(), 1)
@@ -177,10 +177,10 @@ class CalibrationContract(unittest.TestCase):
                 if "--list" in command:
                     if "--ignored" not in command:
                         trace.write(args.filter + ": test\n")
-                    return 0, None
+                    return 0, None, 1
                 (Path(kwargs["env"]["TEST_UNDECLARED_OUTPUTS_DIR"]) / "linked-artifact").symlink_to(external)
                 trace.write("complete child failure trace\n")
-                return 101, "exit"
+                return 101, "exit", 1
 
             def assess(record, outputs):
                 return CALIBRATE.classify("local-fanout", "local-fanout", record, fanout_events([0]))
