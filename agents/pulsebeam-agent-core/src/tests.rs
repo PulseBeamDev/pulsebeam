@@ -3525,6 +3525,48 @@ fn exact_subscription_receiver_follows_admission_and_live_owner_without_playback
     assert!(agent.exact_subscription_receiver(audio).is_none());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn lite_accepts_binding_intent_but_not_managed_observation_or_delivery() {
+    let mut agent = Agent::new_lite(config()).unwrap();
+    agent.command(AgentCommand::Join("room".into())).unwrap();
+    let owner = receive_data_owner(&mut agent, &subscriber("events", DataDelivery::Reliable));
+    assert!(matches!(
+        agent.next_effect_after_turn(),
+        Some(Effect::Lite(LiteEffect::Prepare { .. }))
+    ));
+    let before = agent.snapshot().clone();
+    let spec = TrackSpec::Data {
+        track_id: "state".into(),
+        delivery: DataDelivery::Reliable,
+    };
+    let errors = [
+        agent.catalog_watch("room".into(), Default::default()).err(),
+        agent
+            .open_subscription_selector(SubscriptionSelector {
+                participant_id: Some("remote".into()),
+                ..Default::default()
+            })
+            .err(),
+        agent
+            .resource(ResourceCommand::ReadData { owner })
+            .err()
+            .as_ref()
+            .map(ffi::ErrorInfo::from),
+        agent
+            .send_data(spec, vec![42])
+            .err()
+            .as_ref()
+            .map(ffi::ErrorInfo::from),
+    ];
+    assert_eq!(
+        errors.map(|error| error.map(|e| e.code)),
+        [Some(ffi::ErrorCode::Unsupported); 4]
+    );
+    assert_eq!(agent.snapshot(), &before);
+    assert!(agent.next_effect_after_turn().is_none());
+}
+
 #[test]
 fn catalog_and_installed_media_have_independent_lifetimes() {
     use pulsebeam_proto::state::{self, control_catalog_record::Value, datagram};

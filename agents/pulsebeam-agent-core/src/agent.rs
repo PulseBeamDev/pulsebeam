@@ -596,11 +596,23 @@ impl Agent {
         self.send_data_inner(spec, payload, now, None)
     }
 
+    fn require_managed_host(&self) -> Result<(), crate::ffi::ErrorInfo> {
+        match self.transport {
+            Transport::Sdp => Ok(()),
+            Transport::Lite => Err(crate::ffi::ErrorInfo::new(
+                crate::ffi::ErrorCode::Unsupported,
+                "Lite callers drive discovery and message I/O through the installed session",
+            )),
+        }
+    }
+
     pub fn begin_owned_data_send(
         &mut self,
         owner: u64,
         bytes: usize,
     ) -> Result<DataSendReceipt, AgentError> {
+        self.require_managed_host()
+            .map_err(AgentError::OperationFailed)?;
         let owner = crate::TrackOwner(owner);
         let ticket = self.resources.begin_data_send(owner, bytes)?;
         Ok(DataSendReceipt {
@@ -668,6 +680,8 @@ impl Agent {
         now: Duration,
         receipt: Option<DataSendReceipt>,
     ) -> Result<OperationId, AgentError> {
+        self.require_managed_host()
+            .map_err(AgentError::OperationFailed)?;
         self.data_now = self.data_now.max(now);
         if let Some(failure) = &self.snapshot.terminal_failure {
             return Err(AgentError::OperationFailed(failure.into()));
@@ -1028,6 +1042,8 @@ impl Agent {
                 ResourceResult::Owned { owner: owner.id() }
             }
             ResourceCommand::ReadData { owner } => {
+                self.require_managed_host()
+                    .map_err(AgentError::OperationFailed)?;
                 return Ok(ResourceResult::Event {
                     event: self.resources.read(TrackOwner(owner))?,
                 });
@@ -3233,6 +3249,7 @@ impl Agent {
         room: String,
         config: crate::ffi::WatchConfig,
     ) -> Result<crate::TrackOwner, crate::ffi::ErrorInfo> {
+        self.require_managed_host()?;
         let owner = self.resources.new_owner().map_err(|_| {
             crate::ffi::ErrorInfo::new(
                 crate::ffi::ErrorCode::CapacityExceeded,
@@ -3285,6 +3302,7 @@ impl Agent {
         &mut self,
         selector: SubscriptionSelector,
     ) -> Result<crate::TrackOwner, crate::ffi::ErrorInfo> {
+        self.require_managed_host()?;
         let owner = self.resources.new_owner().map_err(|_| {
             crate::ffi::ErrorInfo::new(
                 crate::ffi::ErrorCode::CapacityExceeded,

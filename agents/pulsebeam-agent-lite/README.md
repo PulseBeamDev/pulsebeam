@@ -51,6 +51,12 @@ traffic. See the [Linux host prerequisites](../../docs/build.md#required-linux-t
    returns the original packet. Submission is not a delivery receipt.
    Fence the old generation on replacement.
 
+Use `ResourceControl::open_catalog` and `ResourceControl::catalog` for
+discovery. Drive requests and replies with `Bindings::offer_control` and
+`Bindings::receive_control`. For topics, drive the `message` stage yourself.
+A Lite Agent accepts exact binding intent, but returns `Unsupported` for
+managed catalog watches, subscription selectors and message reads or sends.
+
 ## Agree on an application format
 
 Publish and subscribe as Data using the same case-sensitive label. Agree on
