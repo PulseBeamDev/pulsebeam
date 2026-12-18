@@ -145,6 +145,23 @@ GitHub/GHCR/Pages publication. A real publication needs separate human authoriza
 or the existing authorized automation trigger. Native SDK publication and new
 signing infrastructure remain outside this workflow.
 
+## Native SDK archives
+
+The [local Node and Python builds](./build.md#native-sdk-archives) have
+separate validation workflows. Check that the native `package.json` and
+`pyproject.toml` versions match. Use `npm-agent-v<version>` with
+`//release/npm:plan` and `pypi-agent-v<version>` with `//release/pypi:plan`
+and `//release/pypi:validate`, passing the tag after `-- --tag` to
+`./bazel run`. Verify the packed native libraries and notices and run
+complete acceptance before tagging.
+
+Unlike the npm SDKs below, tag pushes validate and retain artifacts only.
+Publication requires separate authorization, trusted publishers and manual
+dispatch of `npm-agent.yml` or `pypi.yml` at the same tag with `publish`
+enabled. Never embed registry tokens. Do not publish the Rust crate without
+a registry-resolvable dependency graph and an external Cargo consumer
+that builds, links, runs media and shuts down without the Bazel workspace.
+
 ## npm SDKs
 
 Bazel owns package compilation, tarball assembly, release identity checks, and

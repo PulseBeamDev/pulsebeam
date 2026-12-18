@@ -20,7 +20,7 @@ python -m pip install /path/to/pulsebeam_agent-0.3.2-py3-none-manylinux_2_39_x86
 python -c 'from pulsebeam_agent import pulsebeam_agent_native as native; print(native.Agent)'
 ```
 
-The commands print the generated Agent class, confirming that the package and native library load. They do not establish a session. Use an application-issued session endpoint and participant token to connect; applications must keep signing secrets on their backend. Import the Agent and shared types from `@pulsebeam/agent` in Node. Python uses `pulsebeam_agent.pulsebeam_agent_core` and `pulsebeam_agent.pulsebeam_agent_native`.
+Node prints `function`; Python prints the Agent class. These checks confirm the package loads. They do not establish a session. Use an application-issued session endpoint and participant token to connect; applications must keep signing secrets on their backend. Import the Agent and shared types from `@pulsebeam/agent` in Node. Python uses `pulsebeam_agent.pulsebeam_agent_core` and `pulsebeam_agent.pulsebeam_agent_native`.
 
 Construction does not join a room. Call `agent.join("conference-42")` with
 a token granting access to that room. Check `agent.state()` for admission:
