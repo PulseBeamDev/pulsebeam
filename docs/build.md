@@ -200,6 +200,24 @@ checks. Named `dev`,
 settings; use those build configurations for runtime binaries, not abort-panic
 settings for libtest.
 
+## Local client examples
+
+For caller-owned RTP, build the [Lite packet client](https://github.com/PulseBeamDev/pulsebeam/blob/main/agents/pulsebeam-agent-lite/examples/packet_client.rs)
+with `./bazel build //agents/pulsebeam-agent-lite:packet_client`. It is a library,
+not a capture or playback application.
+
+For Meet, start the server and `//:meet_dev` as shown under
+[development servers](#local-development). On an isolated host, issue a token:
+
+```sh
+./bazel run //:cli -- token --room demo --participant alice
+```
+
+Open <http://localhost:3000>, set Server URL to `http://localhost:7070`,
+enter room `demo` and the token, enable capture and join. Repeat with a
+different participant in another tab. Never expose public development
+credentials or use them against a hosted demo.
+
 ## Native SDK archives
 
 Use Linux x86_64 with glibc 2.39 or later. From the repository root:

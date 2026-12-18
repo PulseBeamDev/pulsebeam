@@ -29,8 +29,10 @@ Coalesce topic registrations, not ordered sends or completion results.
 Retry missing replies with the same encoded request. A local send or a reply
 for a different generation, revision, binding or source cannot settle it.
 Rejection preserves prior accepted resources, siblings and application intent.
-Keep discovery, [prepared reception](../agents/pulsebeam-agent-core/README.md#prepared-reception)
-and execution failures distinct.
+Keep discovery, receiver preparation and execution failures distinct.
+Server capabilities do not prove a local receiver exists. Before requesting
+admission, Core MUST wait for the adapter to complete local SDP preparation
+for the exact owner, generation and operation.
 
 ## Track ownership
 
