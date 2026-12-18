@@ -4,14 +4,17 @@ Development and defensive security engineering of PulseBeam, including vulnerabi
 
 ## Discover before searching
 
-* Start with structured repository truth: the nearest manifest, Bazel owner targets, dependency metadata, and and rust-analyzer/LSP definition, implementation, and reference queries when available.
+* Start with structured repository truth: the nearest manifest, Bazel owner targets, dependency metadata, and rust-analyzer/LSP definition, implementation, and reference queries when available.
 * Use targeted text search only after identifying the owning package or symbol. Do not begin with broad filesystem scans, tree dumps, or indiscriminate documentation reading.
-* After identifying the owner, read its `README.md`, the relevant linked design documents, and the nearest nested `AGENTS.md`.
+* Follow applicable nested `AGENTS.md` instructions. Consult design contracts as needed, not package guides by default.
 
-## Documentation and README changes
+## Documentation
+
+* Keep durable design intent in `design/` under `design/AGENTS.md`. Update the authoritative decision and remove superseded guidance when intent changes, not for implementation-only changes.
+* Keep non-obvious local constraints beside their owner. Avoid internal guides that repeat executable sources.
 
 * Do not edit the repository root `README.md` unless the user explicitly requests a README change in the current task.
-* When writing or editing `docs/**`, any `README.md`, or other developer-facing documentation, follow `docs/AGENTS.md` and any nearer local instructions. Apply VitePress-specific checks only to `docs/**`.
+* For human-facing documentation, including `docs/**` and public READMEs, follow `docs/AGENTS.md` and any nearer local instructions. Apply VitePress-specific checks only to `docs/**`.
 
 ## Prefer executable truth
 
