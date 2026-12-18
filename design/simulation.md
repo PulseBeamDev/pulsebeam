@@ -28,6 +28,20 @@ adaptive playout does not acquire a fabricated fixed age bound. The native ICE
 report correlation used to identify active fixture admissions is qualified
 against the pinned backend, not a new portable SDK statistics schema.
 
+## Media fixture evidence
+
+Use committed fixtures, not package-time regeneration. Verify deterministic
+encoder settings, frame identities, hashes, lengths and decodability on
+replacement. Recorded VP9 S2T1 and L2T1 observations distinguish independent
+upper pictures from lower-layer dependencies in those captures. Inventory
+checks alone run no decoder and prove no forwarding or recovery behavior.
+
+Compare rungs against the same capture from the decoded 720p source. Its text
+labels are source content, not output-rung evidence. Independently labeled
+lower-resolution assets are not interchangeable references. Disclose the
+extra codec generation. Compare held images against the current capture;
+report blank time separately from decoded-only quality.
+
 ## Host isolation
 
 Clock and randomness hooks are process-wide. Isolate cases in fresh processes

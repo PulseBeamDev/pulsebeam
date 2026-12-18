@@ -49,4 +49,4 @@ independent of application intent and desired settings evaluation.
 Cancellation retains actual applied identity history. Hosts retain owned
 transceivers and tracks until stop/description repair completes. New source
 incarnations require fresh receiver lifetimes, never silent retargeting.
-See the [wire receive contract](../../crates/pulsebeam-proto/README.md#prepared-media-reception-and-failure).
+See the [wire receive contract](../../design/resource-control.md#prepared-media-reception-and-failure).
