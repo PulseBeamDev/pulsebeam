@@ -4,7 +4,7 @@ load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_tes
 load("//tools:kani.bzl", "standalone_kani_test")
 
 package(default_visibility = ["//visibility:public"])
-filegroup(name = "workflow_inputs", srcs = glob(["*.md"]))
+filegroup(name = "workflow_inputs", srcs = glob(["*.md"], allow_empty = True))
 exports_files(["Cargo.toml"])
 filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.rs"]))
 

@@ -17,7 +17,7 @@ filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "uniffi.tom
 CORE_DEPS = ["//crates/pulsebeam-core", "//crates/pulsebeam-cc:pulsebeam-cc", "//crates/pulsebeam-feedback:pulsebeam-feedback"]
 TRANSPORT_DEPS = ["//crates/pulsebeam-transport"]
 RTC_SRCS = glob(["src/**/*.rs", "tests/support/**/*.rs"], exclude = ["src/bin/**"])
-RTC_COMPILE_DATA = glob(["README.md", "src/**"], exclude = ["src/**/*.rs"]) + glob(["tests/fixtures/**", "tests/traces/**"])
+RTC_COMPILE_DATA = glob(["tests/fixtures/**", "tests/traces/**"])
 TEST_DEPS = depset(all_crate_deps(normal = True, normal_dev = True)).to_list() + CORE_DEPS + TRANSPORT_DEPS + [":pulsebeam-rtc", "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation"]
 TEST_ALIASES = aliases(normal_dev = True, proc_macro_dev = True) | aliases()
 
