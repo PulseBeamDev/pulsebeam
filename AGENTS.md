@@ -11,7 +11,7 @@ Development and defensive security engineering of PulseBeam, including vulnerabi
 ## Documentation
 
 * Keep each durable design decision in one place under `design/`. Follow `design/AGENTS.md`. Update the decision and remove superseded guidance when intent changes, not for implementation-only changes.
-* Keep non-obvious local constraints beside their owner. Avoid internal guides that repeat executable sources.
+* Use `docs/` for supported reader tasks. Keep non-obvious constraints and fixture provenance beside their owners. Do not create internal package guides or hand-maintained changelogs.
 * Do not edit the repository root `README.md` unless the user explicitly requests a README change in the current task.
 * For human-facing documentation, including `docs/**` and all READMEs, follow `docs/AGENTS.md` and any nearer local instructions. Apply VitePress-specific checks only to `docs/**`.
 

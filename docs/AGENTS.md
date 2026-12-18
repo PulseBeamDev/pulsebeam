@@ -27,7 +27,7 @@ Applies to `docs/**` and every repository `README.md` (via the root `AGENTS.md`)
 - **Reference:** state exact APIs, types, defaults, limits, errors, and behavior for quick lookup.
 - **Explanation:** build a mental model and explain rationale and tradeoffs.
 - **Troubleshooting:** connect symptom → diagnosis → fix → confirmation.
-- **README:** orient its actual audience, show minimal verified usage or development commands, and link to deeper material.
+- **Package README:** retain one for a distribution, not as an internal guide. Limit it to purpose, supported installation, minimal verified usage, essential limits and links that work outside the checkout.
 
 These are writing patterns, not mandatory website sections. A README can combine them briefly.
 
