@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Offline, conservative Cargo.lock source notice inventory (Python 3.12+)."""
+"""Offline, conservative Cargo.lock source notice inventory (Python 3.12+).
+
+Pin the lock digest independently and verify source origins before collection.
+All reachable edges count, even build and other-platform dependencies. Review
+nested components and missing texts manually. Source inventory is neither
+binary provenance nor a compliance decision.
+"""
 import argparse
 import hashlib
 import io

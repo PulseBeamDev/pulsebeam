@@ -114,7 +114,7 @@ This also works for output bases whose worktrees were already deleted. Clean
 only individually identified output bases, not the whole user cache directory.
 
 On a trusted Linux x86_64 machine, eligible development builds and tests use
-the [shared per-user NativeLink worker](https://github.com/PulseBeamDev/pulsebeam/blob/main/tools/nativelink/README.md) over
+the shared per-user NativeLink worker over
 mutual TLS. Use `--config=local` to use the disk cache without starting a
 service. Pull request CI selects NativeLink explicitly; release and profile
 builds do not select it implicitly.
@@ -147,6 +147,15 @@ and `--build_event_json_file=<path>` in a fresh worktree, then repeat the same
 command there. The build-event runner counts and cached test summaries distinguish
 execution from disk-cache hits and internal materialization.
 
+On a trusted single-user Linux x86_64 host, first use needs Python 3,
+OpenSSL 3 or 4 and network access. For bootstrap failures inspect
+`~/.cache/pulsebeam/nativelink/v2/autostart.log`. The service credentials
+there do not isolate processes running as the same user. Before restarting,
+finish builds across worktrees and confirm the owner in `autostart.json`
+matches the listener. Never remove live state. Check connectivity with
+`./bazel test --config=nativelink //tools/nativelink:resources_test`;
+a cache hit confirms reachability, not execution.
+
 ## Entrypoints
 
 ```sh
@@ -160,7 +169,8 @@ execution from disk-cache hits and internal materialization.
 | `//:fast` | Unit/integration tests, ordinary isolated simulation, admission model and trace replay, live DATA receipts, source conformance, formatting and inexpensive tool contracts. No distribution assembly, browser fixtures, Meet export or docs site. |
 | `//:check` | Compiler, architectural, generated-interface, package-consumer and artifact contracts, including offline decoder interop. This is not the cheap feedback loop. |
 | `//:slow` | Controlled native RTC interoperability and required Web and Meet browser acceptance. Ordinary simulator coverage is entirely in `//:fast`. |
-| `//:test` | Integrated non-release acceptance: the union of all three gates, including Rust-pin validation. |
+| `//:formal` | Required formal proofs and their owner witnesses. |
+| `//:test` | Integrated non-release acceptance: `//:fast`, `//:check`, `//:slow` and `//:formal`, including Rust-pin validation. |
 
 Test installed production binaries and image artifacts separately from
 `//:test`, with the actual [release configuration](./releasing.md). The root
@@ -213,7 +223,7 @@ For Meet, start the server and `//:meet_dev` as shown under
 ./bazel run //:cli -- token --room demo --participant alice
 ```
 
-Open <http://localhost:3000>, set Server URL to `http://localhost:7070`,
+Open `http://localhost:3000`, set Server URL to `http://localhost:7070`,
 enter room `demo` and the token, enable capture and join. Repeat with a
 different participant in another tab. Never expose public development
 credentials or use them against a hosted demo.
@@ -227,8 +237,8 @@ Use Linux x86_64 with glibc 2.39 or later. From the repository root:
 ./bazel test //agents/pulsebeam-agent-native:generated_api_contract
 ```
 
-Use `./bazel cquery --output=files` on each archive target to locate the
-outputs. Use Node 22 or Python 3.12 respectively. Build through Bazel, not
+For each archive, pass its full target label to `./bazel cquery --output=files`
+to locate the output. Use Node 22 or Python 3.12 respectively. Build through Bazel, not
 standalone Cargo. The repository rule in `crates/pulsebeam-libwebrtc-sys/repositories.bzl`
 fetches pinned WebRTC, depot_tools, DEPS and the Bullseye amd64 sysroot.
 Initial acquisition requires network access. Keep WebRTC and libvpx unmodified.
@@ -484,11 +494,19 @@ files, manifests, generator configuration and locked dependencies are declared
 inputs; change those rather than generated output. SDK and application outputs
 rebuild transitively. An unchanged build reuses completed generation actions.
 
-Tool/dependency authority is described in [the integration inventory](https://github.com/PulseBeamDev/pulsebeam/blob/main/tools/README.md).
+When changing the Web runtime or wasm-bindgen pin, first run
+`./bazel run --lockfile_mode=update //tools:update-rust-pins -- --proof-manifest-only`
+and refresh `Cargo.lock` before the full projection.
 After changing authoritative Rust manifests, toolchain/generator pins or lock
 metadata, run `./bazel run --lockfile_mode=update //tools:update-rust-pins`, then
 `./bazel mod deps --lockfile_mode=update`, and review the derived files.
 Normal commands reject stale lock metadata rather than rewriting tracked files.
+For Rust toolchain or build-tool changes, repin the build-tool universe with
+`CARGO_BAZEL_REPIN=1 CARGO_BAZEL_REPIN_ONLY=build_tools ./bazel mod deps --lockfile_mode=update`.
+If protobuf lock inputs resolve under `@@//.bazel/output`, regenerate from
+the original lock with the intended inputs in a clean checkout using
+`./bazel --batch --output_base="$(mktemp -d)" mod deps --lockfile_mode=update`.
+Verify portability with `./bazel test //tools:rust_pins_contract`.
 Refresh [editor assets](ide.md) after dependency/generated-input changes.
 Remote caches and execution are optional optimizations, never correctness inputs.
 
