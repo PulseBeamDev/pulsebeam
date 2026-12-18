@@ -21,9 +21,14 @@ expiry preserves replay protection. Node identity alone is not fencing.
 ## Regional paths
 
 Keep pinned DTLS credentials, receipt keys and regional TLS credentials
-separate from tenant signing keys. Controllers choose authorized adjacencies and reserve each direction. Regional TLS carries topology, discovery and ownership exchanges. A provisioned pair can use the small protected peer control lane. Neither control path needs a live media window to make progress.
+separate from tenant signing keys. Reserve each direction independently.
+Regional TLS and the protected peer control lane MUST both make progress
+without a live media window.
 
-A peer needs a verified pin and usable DTLS-SRTP exporter, agreed packet capabilities, a qualified path and an authorized live window. A handshake alone grants no media access. The full-size probe tests a 1,232-byte protected UDP datagram. A failed probe limits that path, not a sibling.
+A handshake alone grants no media access. Require a verified pin, usable
+DTLS-SRTP exporter, agreed packet capabilities, a qualified path and an
+authorized live window. A failed full-size probe (1,232 protected UDP
+payload bytes) limits that path, not a sibling.
 
 Each export is a subscriber and each import a publisher. Retain original
 parent, expiry and lineage at [hop boundaries](routing.md#peer-boundaries).
@@ -32,13 +37,13 @@ parent, expiry and lineage at [hop boundaries](routing.md#peer-boundaries).
 
 Capacity follows real resources: service slots, bounded queues, writer space
 and regional reservations. Admission can fail before a new endpoint or branch
-becomes live. It must release partial reservations without evicting unrelated
+becomes live. It MUST release partial reservations without evicting unrelated
 work. A slow subscriber can lose its own copy without blocking another sink.
 
 Keep protected standby capacity independent of the active path. Retain a
 usable base until the replacement entry is proved and admitted. During an
 authorized overlap, both legs remain subject to their own grants and deadlines.
-A rejected entry cannot displace the incumbent. The successor must establish
+A rejected entry cannot displace the incumbent. The successor MUST establish
 ownership before its predecessor drains.
 
 ## Failure and reconstruction

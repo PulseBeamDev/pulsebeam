@@ -28,9 +28,8 @@ current placement.
    Losing its last match wakes the endpoint even if no packets follow. Another
    receiver's match cannot keep this receiver ready.
 
-A change names the affected
-connection and publication lifetime. A later publication cannot inherit a
-queued withdrawal just because a key or SSRC matches.
+A queued withdrawal is scoped to the affected connection and publication
+lifetime, even when a subsequent publication reuses a key or SSRC.
 
 ## Follow a packet
 
@@ -38,14 +37,13 @@ The socket owner classifies input and offers it to the endpoint inbox.
 The endpoint authenticates and normalizes RTP, including repair, before
 publishing an immutable packet. Opaque formats retain their negotiated clock,
 metadata and payload bytes. The publication service shares the payload across
-viewers and owns history and the fanout cursor. A match installed after the actor first observed a packet cannot
-receive it. A blocked sink can lose its copy without blocking other viewers.
+viewers and owns history and the fanout cursor. A match installed after
+the actor first observed a packet cannot receive it.
 
 Each output applies its own selection, sequence projection, extension layout
-and admission budget. The writer checks authority again at submission.
-Admission is not a successful write, and a write is not proof of application
-delivery. Repair uses the emitted position and its original source, not the
-current occupant of a reused binding.
+and admission budget. Recheck authority at [writer submission](rtc.md#writer-acceptance-and-refusal).
+Repair uses the emitted position and its original source, not the current
+occupant of a reused binding.
 
 ## Socket binding lifetime
 
@@ -57,7 +55,7 @@ binding cannot remove a replacement, even if both used the same flow.
 
 UDP affinity includes both the source and destination address. A batch that
 lands on another socket owner can be forwarded to the owning inbox.
-Authentication of a flow must still refer to the installed connection.
+Authentication of a flow MUST still refer to the installed connection.
 ICE-TCP hands off the accepted stream once. The socket owner retains the
 framing cursor across partial writes.
 
@@ -68,12 +66,12 @@ writes before binding retirement.
 TCP input permits follow deferred frames. Close the flow on queue overflow
 instead of dropping a middle frame. Cancellation preserves partial reads;
 an empty frame is not EOF. A failed or cancelled write may have sent a prefix,
-so retire the flow. Drain must progress even with all input slots occupied.
+so retire the flow. Drain MUST progress even with all input slots occupied.
 
 ## Peer boundaries
 
 A peer window binds a source and direction to a live association. Link exports
-projected RTP and imports authenticated packets as a publisher. A relay must
+projected RTP and imports authenticated packets as a publisher. A relay MUST
 hold both the ingress authority and its own outgoing grant. Replacing a
 parent cannot renew the authority of packets already held for that parent.
 

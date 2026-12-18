@@ -18,7 +18,7 @@ Require fresh decoded pictures, recovered samples or exact messages according
 to the claim. First output is not continuity. Check complete windows from the
 user action using shared simulated time, not host-local clock origins. Exclude
 pre-repair frames from recovery evidence. Negative isolation checks cover the
-entire forbidden interval. Independent service must progress before quiescence.
+entire forbidden interval. Independent service MUST progress before quiescence.
 
 Strict source service uses independent application source-event ledgers joined
 to actual encoded and native decoded output. Its complete-window deadline is
@@ -63,12 +63,12 @@ Prove the exact fault site and count, atomicity, convergence and fresh delivery.
 Compare placements by application outcomes under the same network, not byte
 equality. Shared scenarios correlate claims. Preserve each claim's qualifying
 case budget and prove conditional assertions were reached. A rejected sibling
-must not hide another failure.
+MUST NOT hide another failure.
 
 Transition checks permit outstanding intent and pending service installations.
 Retirement fences use each owner's generation rather than a global atomic
 snapshot. After the final repair/recovery command, exact convergence and fresh
-decoded intended-origin delivery must complete within the existing 30-second
+decoded intended-origin delivery MUST complete within the existing 30-second
 simulated recovery window. Crash retirement remains bounded from the crash by
 20 simulated seconds. Holds and controller stalls last at most five simulated
 seconds. These are recovery proof bounds, not new media-quality SLOs.
@@ -87,7 +87,7 @@ inputs, ambiguous reductions, incompatible versions or unavailable evidence
 are infrastructure failures, never product passes. Preserve the child outcome
 separately. Do not follow artifacts outside the owned directory.
 
-Property reduction must reproduce the same phase, reached assertions and
+Property reduction MUST reproduce the same phase, reached assertions and
 first diagnostic. Replay both original and reduced inputs without generation.
 A reproduced failure remains nonzero. Semantic histories retain the reached
 claim and failure phase, not filtered no-ops. Only an unambiguous top-level

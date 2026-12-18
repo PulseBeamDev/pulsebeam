@@ -12,7 +12,7 @@ retaining frontiers for still-owned logical subscriptions. Unsubscribe and
 session close release frontiers. New source IDs start live without inheriting
 another source's cursor; ordered gaps keep their bounded-history semantics.
 
-A new transport must install a fresh receiver for the selected source. A
+A new transport MUST install a fresh receiver for the selected source. A
 catalog page is neither required for installation nor proof of delivery.
 
 Applications do not manage internal ownership generations or wire cursors.
@@ -76,5 +76,5 @@ answers preserve CNAME and mode. Submit only complete bindings.
 
 Distinguish cancellation before application from cancellation after application.
 The latter preserves actual SDP history while suppressing declaration. Hosts
-own cleanup and stale-completion fencing. Errors must not expose SDP or ICE
+own cleanup and stale-completion fencing. Errors MUST NOT expose SDP or ICE
 credentials.

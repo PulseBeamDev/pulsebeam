@@ -56,10 +56,10 @@ RTC input/output carries socket tuples, not public flow IDs. Snapshot the chosen
 socket incarnation when accepting output for adapter submission. Later output at
 the same tuple does not authorize moving saved bytes to a different socket.
 
-A pending or partially written frame must finish on its original socket or cause
+A pending or partially written frame MUST finish on its original socket or cause
 that socket to close. Never drop a suffix and continue with a later frame, append
 old bytes to a replacement stream, or feed stale closed-socket input into RTC.
-The adapter must filter retired incarnations before receive and preserve any
+The adapter MUST filter retired incarnations before receive and preserve any
 required ordering around replacement. These are socket ownership obligations,
 not an RTC registry or retry service.
 
@@ -79,9 +79,9 @@ measure wrapping 32-bit sequence progress, not send count or playout.
 
 ## Data channel reuse
 
-Explicit streams are binary, unordered and without retransmission. Stream 1
-carries resource control. SCTP has independent congestion and acknowledgment
-state. Do not credit RTP feedback for SCTP traffic.
+[Negotiated streams](resource-control.md#carrier-boundaries) are binary,
+unordered and without retransmission. SCTP has independent congestion and
+acknowledgment state. Do not credit RTP feedback for SCTP traffic.
 
 `install_data_channel` accepts an exact explicitly identified negotiated config
 with prepaid storage for channel state, resets and notifications. RTC owns waiting

@@ -27,7 +27,7 @@ cannot install twice; a retained success replays without extending authority
 or displacing a successor. Renewal requires the current authorization ETag.
 Another node requires fresh admission.
 
-Control datagrams can be lost. An identical retry must not repeat installation.
+Control datagrams can be lost. An identical retry MUST NOT repeat installation.
 Loss of a required execution fact terminates only that connection. Make room
 for the terminal notice by discarding an unsent ordinary reply on cutoff.
 

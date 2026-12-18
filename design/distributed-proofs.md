@@ -39,7 +39,7 @@ around publication. It tests missed-change recovery, not distributed pagination.
 An observer admits an edge only when both live reports name each other's exact
 generations. Expiry removes the edge, not the enrollment stamp. An equal stamp
 cannot revive it. Reboot resets only the local view. After lane replacement
-a newer revision must fence delayed work even from the same sender.
+a newer revision MUST fence delayed work even from the same sender.
 
 Conditional convergence assumes a stable timely renewal round with weakly fair
 publication, enqueue and service. Fairness alone cannot overcome expiry or

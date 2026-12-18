@@ -14,7 +14,8 @@ two-byte sequence on repairable primaries. RTX has a separate sequence space.
 The [wire vectors](../crates/pulsebeam-core/src/fabric/wan/tests.rs) pin the
 layout. Passing them does not establish association authority or DD context.
 
-The marker is profile-specific. Topic endpoints interpret it as the end of a message. Fabric does not decode message fragments or exchange application receipts.
+The marker is profile-specific. Topic endpoints interpret it as the end
+of a message. Fabric does not decode fragments or exchange receipts.
 
 ## Forwarding evidence
 
@@ -23,7 +24,11 @@ descriptor-required encoding, validate Dependency Descriptors against the
 source context and require them on every non-padding primary. Absolute Capture
 Time is timing evidence, not an expiry deadline.
 
-Video payloads keep their negotiated packetization: H.264 single NAL, STAP-A, or FU-A; VP8 and VP9 RTP payload descriptors; or AV1 RTP aggregation headers with OBU elements. Later spatial frames can share the same timestamp as the first. The marker terminates the transmitted picture; DD first and last flags delimit individual frames. A filtered projection preserves required ancestors and rewrites DD in the destination frame-number space rather than attaching a second descriptor.
+Video payloads keep their negotiated packetization. Spatial frames can
+share a timestamp. The marker terminates the transmitted picture; DD first
+and last flags delimit individual frames. A filtered projection preserves
+required ancestors and rewrites DD in the destination frame-number space
+rather than attaching a second descriptor.
 
 ## Time across relays
 

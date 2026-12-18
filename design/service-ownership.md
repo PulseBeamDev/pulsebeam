@@ -26,14 +26,14 @@ queue or blocking I/O.
 A publication visits only eligible live subscriptions. Charge every visit
 against the turn budget, including full or closed sinks. Resume at the saved
 cursor rather than restarting at the first subscriber. Dropping one sink's
-copy must not delay its siblings.
+copy MUST NOT delay its siblings.
 
 ## Install and retire work
 
 The controller owns topology, authorization, native signaling and placement.
 It installs scoped capabilities and immutable policy. The endpoint validates
 the binding against its live RTC state. A rejected replacement leaves the
-incumbent usable. Forwarding must not consult a placement map or synchronously
+incumbent usable. Forwarding MUST NOT consult a placement map or synchronously
 ask the controller for permission.
 
 A socket binding identifies a transport reservation, not the endpoint's worker.
@@ -44,7 +44,7 @@ proof of ownership. Retire aliases with their exact binding.
 Deliver input to the registered inbox with its arrival and path facts. On output,
 revalidate the exact authority at submission. Distinguish queue admission,
 actual writer submission, transport feedback and application delivery. A cutoff
-fences unsent work. A started TCP frame must settle or the stream must close
+fences unsent work. A started TCP frame MUST settle or the stream MUST close
 before retirement. See [packet routing](routing.md).
 
 ## Move a live service
@@ -66,6 +66,7 @@ settling interval and requires fresh measurements before another decision.
    Keep queued input, held output, fanout cursors and absolute deadlines.
 3. On adoption, poll with the new worker's waker, including already queued work
    and elapsed deadlines. If adoption fails, return once or close that lifetime.
+   Rollback preserves the same work and wakeup obligations as adoption.
 4. Fence old wakes and observations by generation. A retired ID cannot address
    a replacement. Shutdown joins resident and in-flight work.
 

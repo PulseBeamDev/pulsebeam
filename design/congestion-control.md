@@ -41,7 +41,8 @@ and padding remain subject to RTC's independent native wire accounting.
 
 ## Feedback evidence
 
-Each connection selects one negotiated packet-feedback mode. TWCC and RFC 8888
+Outbound RTP requires one negotiated feedback mode, even for audio alone.
+Application-only bootstrap does not require RTP feedback. TWCC and RFC 8888
 normalize to the same bounded committed-packet history; they do not both credit
 one departure. TWCC uses the bundled transport sequence space. RFC 8888 uses
 per-SSRC RTP progression rather than an invented connection-wide RTP cursor.
@@ -69,7 +70,7 @@ load alone. Parsing ECN does not qualify a path for ECN/L4S control.
 
 ## One debt pacer
 
-Every complete original, repair and padding packet must fit the current send
+Every complete original, repair and padding packet MUST fit the current send
 window. A positive slack or padding grant alone cannot admit it. Charge
 [committed departures](rtc.md#writer-acceptance-and-refusal) only. Preserve
 debt and processed time across hint and queue changes. Successful generic
