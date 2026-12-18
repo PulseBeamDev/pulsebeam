@@ -19,7 +19,6 @@ rust_library(
     crate_name = "pulsebeam_steer",
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"]),
-    compile_data = ["README.md"],
     lint_config = ":lints",
     edition = "2024",
     version = "0.3.2",

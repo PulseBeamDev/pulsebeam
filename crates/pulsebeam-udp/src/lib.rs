@@ -1,4 +1,67 @@
-#![doc = include_str!("../README.md")]
+//! Bounded UDP socket I/O for single-owner event loops. Bind a socket, attach any
+//! host-owned Linux reuseport program before activation, then drive readiness and
+//! nonblocking send/receive calls. The crate does not own routing, advertised
+//! addresses, protocol state, pacing, retries, or network simulation policy.
+//!
+//! ```rust
+//! use pulsebeam_udp::{BindOptions, SendDatagram, SendStop};
+//!
+//! # async fn example() -> std::io::Result<()> {
+//! let bound = pulsebeam_udp::bind(BindOptions::new("127.0.0.1:0".parse().unwrap())).await?;
+//! let loopback = bound.local_addr();
+//! let mut socket = bound.activate()?;
+//! socket.writable().await?;
+//! let entries = [SendDatagram {
+//!     destination: loopback,
+//!     payload: b"complete datagram",
+//!     gso_segment_size: None,
+//! }];
+//! let report = socket.try_send_batch(&entries);
+//! let unsent = &entries[report.accepted..];
+//! match report.stop {
+//!     None => assert!(unsent.is_empty()),
+//!     Some(SendStop::Blocked) => return Err(std::io::ErrorKind::WouldBlock.into()),
+//!     Some(SendStop::Error(error)) => return Err(error),
+//! }
+//! socket.readable().await?;
+//! match socket.try_recv_batch() {
+//!     Ok(batch) => {
+//!         for datagram in batch.iter() {
+//!             // Inspect borrowed bytes here; copy explicitly for an owned handoff.
+//!             assert!(!datagram.destination.ip().is_unspecified());
+//!         }
+//!     }
+//!     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+//!     Err(error) => return Err(error),
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! `accepted` counts a contiguous prefix of input entries submitted to the local
+//! backend, not delivered packets. A GSO aggregate is one atomic entry. All entries
+//! are validated before any send. Calls accept at most 32 input entries and reject
+//! larger batches before submission; short success,
+//! `WouldBlock`, and errors retain exact progress and leave the suffix unsubmitted.
+//! There is no application send queue. Socket-local counters distinguish submission,
+//! receive, local invalid/truncated drops, blocked calls, and errors, not network loss.
+//!
+//! Receive slices borrow reusable socket storage until the batch is dropped. GRO is
+//! split into individual logical datagrams, including a final short segment. Source,
+//! actual local destination, and original receive time remain attached to each item.
+//! The default 1500-byte receive ceiling is a memory/safety bound, not path MTU; set
+//! `max_datagram_bytes` up to 65507 for larger payloads. Kernel messages and GRO
+//! segments are independently bounded at 32 and 64.
+//!
+//! Linux uses safe nix batch syscalls, including destination pktinfo in scalar mode.
+//! Offloads are probed; callers must inspect capabilities before building GSO entries.
+//! Explicit `Batch` fails on platforms without batching; `Auto` selects scalar there.
+//! The portable scalar backend requires a specific local address and separate IPv4
+//! and IPv6 sockets because it cannot recover wildcard/dual-stack destination metadata.
+//! On Linux, configure steering on the bound socket before activation. Activate
+//! it once on the worker that will own readiness, send batches and receive storage.
+//! Only the bound socket exposes its file descriptor.
+
 #[cfg(all(test, feature = "sim"))]
 mod simulation_tests;
 #[cfg(test)]

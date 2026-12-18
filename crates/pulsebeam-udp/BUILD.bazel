@@ -3,7 +3,7 @@ load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints"
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_binary", "rust_clippy_test", "rustfmt_test")
 
 package(default_visibility = ["//visibility:public"])
-filegroup(name = "workflow_inputs", srcs = glob(["*.md"]))
+filegroup(name = "workflow_inputs", srcs = glob(["*.md"], allow_empty = True))
 exports_files(["Cargo.toml"])
 filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.rs", "benches/**/*.rs"], allow_empty = True))
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
@@ -18,7 +18,6 @@ rust_library(
     name = "pulsebeam-udp",
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"]),
-    compile_data = ["README.md"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
@@ -31,7 +30,6 @@ rust_library(
     crate_name = "pulsebeam_udp",
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"]),
-    compile_data = ["README.md"],
     edition = crate_edition(),
     crate_features = ["portable-scalar"],
     rustc_env_files = [":cargo_env"],
@@ -60,7 +58,6 @@ rust_library(
     rustc_flags = ["-Copt-level=2", "-Cdebug-assertions=yes", "-Coverflow-checks=yes"],
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"]),
-    compile_data = ["README.md"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     crate_features = ["sim"],

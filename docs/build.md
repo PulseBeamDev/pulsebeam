@@ -361,9 +361,16 @@ is required. The SDK witness supplies explicit loopback interface enumeration,
 not a virtual packet network; stock native interface discovery retains its
 separate production-native proof. Simulation still owns behavioral matrices,
 while these small real-boundary witnesses catch kernel and native socket/family
-integration regressions it cannot establish. See the
-[server host contract](https://github.com/PulseBeamDev/pulsebeam/blob/main/crates/pulsebeam/docs/linux-only.md#ci) and
-[native claim boundaries](#native-sdk-archives).
+integration regressions it cannot establish. See the [native claim boundaries](#native-sdk-archives).
+
+The server requires Linux. Reuseport selection needs no privileged setup;
+a socket hint is not ICE authentication. Dataplane FIFO scheduling is best
+effort and does not require granting `CAP_SYS_NICE` for startup. Supply
+a current [leap-second policy](./deployment.md) covering startup UTC. Replace
+it atomically before expiry; the server checks every minute. Only attest
+`--unsmeared-utc` with unsmeared time and a correct `CLOCK_TAI` offset.
+Absent reliable discipline, absolute uncertainty is unknown even if the
+media clock keeps advancing.
 
 ### Choose proof that earns its cost
 
@@ -495,8 +502,11 @@ Replay and sweeps select explicit seed windows. Sweeps are advisory, print
 reproduction commands, and do not weaken committed merge gates. `scoreboard`
 explicitly updates `bwe-baseline.txt`; review its diff. Criterion reports remain
 under `target/criterion`. The UDP benchmark prints fixed-workload throughput,
-thread CPU, allocation counts and I/O-processing latency percentiles; see its
-[measurement boundaries](https://github.com/PulseBeamDev/pulsebeam/blob/main/crates/pulsebeam-udp/README.md#measure-io-cost).
+thread CPU, allocation counts and I/O-processing latency percentiles. Compare identical sample counts,
+builds and CPU placement. These synthetic Linux loopback batches include
+syscalls and receive iteration but exclude readiness waits, so the tails
+are not network latency. Keep raw results outside the checkout.
+
 Profiling builds retain optimized code, symbols and
 frame pointers. The server's `:6060` metrics/pprof endpoints remain available.
 Capture a profile with an OS HTTP client and inspect it using:
