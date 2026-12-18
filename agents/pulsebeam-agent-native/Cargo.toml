@@ -2,7 +2,7 @@
 name = "pulsebeam-agent-native"
 description = "Native PulseBeam client for caller-fed audio, video, and session control"
 readme = "README.md"
-include = ["src/**", "Cargo.toml", "README.md", "BUILDING.md", "QUALIFICATION.md", "LICENSE", "uniffi.toml"]
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE", "uniffi.toml"]
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

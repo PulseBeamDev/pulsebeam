@@ -200,6 +200,22 @@ checks. Named `dev`,
 settings; use those build configurations for runtime binaries, not abort-panic
 settings for libtest.
 
+## Native SDK archives
+
+Use Linux x86_64 with glibc 2.39 or later. From the repository root:
+
+```sh
+./bazel build //:native //agents/pulsebeam-agent-native:node_package.pack //agents/pulsebeam-agent-native:python_wheel
+./bazel test //agents/pulsebeam-agent-native:generated_api_contract
+```
+
+Use `./bazel cquery --output=files` on each archive target to locate the
+outputs. Use Node 22 or Python 3.12 respectively. Build through Bazel, not
+standalone Cargo: the native integration requires the pinned WebRTC build.
+Generated bindings alone do not establish mobile support. Controlled media
+checks do not qualify device capture, hardware acceleration or rendering.
+Local archive tests do not establish release readiness.
+
 ## Profile installed-binary media
 
 Run the release contract with a viewer sweep to compare revisions on the same
@@ -329,7 +345,7 @@ separate production-native proof. Simulation still owns behavioral matrices,
 while these small real-boundary witnesses catch kernel and native socket/family
 integration regressions it cannot establish. See the
 [server host contract](https://github.com/PulseBeamDev/pulsebeam/blob/main/crates/pulsebeam/docs/linux-only.md#ci) and
-[native claim boundaries](https://github.com/PulseBeamDev/pulsebeam/blob/main/agents/pulsebeam-agent-native/QUALIFICATION.md).
+[native claim boundaries](#native-sdk-archives).
 
 ### Choose proof that earns its cost
 

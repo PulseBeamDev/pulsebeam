@@ -559,7 +559,7 @@
           "FILE:@@//crates/pulsebeam-udp/Cargo.toml 845be665f546c4a1926be6100fa8fde8ef147c8eb67de8e7cc29c0f716b54db9",
           "FILE:@@//agents/pulsebeam-agent-core/Cargo.toml 685c68f7eb65f904aebc734fe9cc52e30cd658dd19a792ff1734d37a93058d1c",
           "FILE:@@//agents/pulsebeam-agent-lite/Cargo.toml d84c908f43a1951a84fcd9ba53385bdf9601ed2797908a28b33975e89652c3e9",
-          "FILE:@@//agents/pulsebeam-agent-native/Cargo.toml b804cc8a6a4091635c27792162f565332eba9fe7bd6e84fc06ae07285ad4a874",
+          "FILE:@@//agents/pulsebeam-agent-native/Cargo.toml 5b8af0a76bf2d06a2020834555ee2289f356cb78d702b9381a5d74aa1e120e18",
           "FILE:@@//crates/pulsebeam-libwebrtc-sys/Cargo.toml 3392063b29207f7abe03b682d6219216d06514277f0e5fc86c2d1a5087b3feaf",
           "FILE:@@//crates/pulsebeam-rtc/simulation/Cargo.toml c663c8fd62ef4e60ef6d9f01988da9d50dbe2b3bc24569047f2a221832410ab8",
           "FILE:@@//server/rust/Cargo.toml c33f717d1983f5b4830fc73681d8f1b523e5d35a4ecb01cdd9f8fc1133aca3b7",
