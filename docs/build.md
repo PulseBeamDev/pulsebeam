@@ -229,7 +229,12 @@ Use Linux x86_64 with glibc 2.39 or later. From the repository root:
 
 Use `./bazel cquery --output=files` on each archive target to locate the
 outputs. Use Node 22 or Python 3.12 respectively. Build through Bazel, not
-standalone Cargo: the native integration requires the pinned WebRTC build.
+standalone Cargo. The repository rule in `crates/pulsebeam-libwebrtc-sys/repositories.bzl`
+fetches pinned WebRTC, depot_tools, DEPS and the Bullseye amd64 sysroot.
+Initial acquisition requires network access. Keep WebRTC and libvpx unmodified.
+For build failures, isolate the native build with
+`./bazel test --config=local //crates/pulsebeam-libwebrtc-sys:native_build_test`
+before diagnosing SDK behavior.
 Generated bindings alone do not establish mobile support. Controlled media
 checks do not qualify device capture, hardware acceleration or rendering.
 Local archive tests do not establish release readiness.
@@ -427,8 +432,8 @@ run, shard and attempt. `cachedLocally` or `executionInfo.cachedRemotely` means
 the current invocation reused evidence; original logs and timing do not become
 fresh. Use `--nocache_test_results` when measuring new execution. A dirty
 fingerprint attributes sources but does not package them.
-See the [simulator guide](https://github.com/PulseBeamDev/pulsebeam/blob/main/crates/pulsebeam-simulator/README.md)
-for seed, fidelity and exception details.
+See [simulation limits](https://github.com/PulseBeamDev/pulsebeam/blob/main/design/simulation.md)
+for seed and replay identity.
 
 ### Iterate narrowly, accept completely
 
@@ -486,6 +491,19 @@ metadata, run `./bazel run --lockfile_mode=update //tools:update-rust-pins`, the
 Normal commands reject stale lock metadata rather than rewriting tracked files.
 Refresh [editor assets](ide.md) after dependency/generated-input changes.
 Remote caches and execution are optional optimizations, never correctness inputs.
+
+## Calibrate public-contract detectors
+
+Run the bounded catalog explicitly:
+
+```sh
+./bazel test //crates/pulsebeam-simulator:calibration --nocache_test_results
+./bazel run //crates/pulsebeam-simulator:calibration_replay -- --replay-bundle /absolute/path/to/run-or-case
+```
+
+Calibration checks whether seeded faults trigger the intended detectors.
+The weekly/manual workflow retains failures. These mutant builds are not
+part of ordinary acceptance. Replay with the calibration owner, not `//:replay`.
 
 ## Simulation and performance utilities
 

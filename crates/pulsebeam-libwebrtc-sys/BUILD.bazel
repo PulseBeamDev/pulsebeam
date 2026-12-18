@@ -8,7 +8,6 @@ load(":tests.bzl", "ASAN_FLAGS", "runtime_tests")
 package(default_visibility = ["//visibility:public"])
 exports_files(glob(["gn/**"]) + ["Cargo.toml", "repositories.bzl", "deps.MODULE.bazel", "source_manifest.py"])
 filegroup(name = "cargo_metadata_inputs", srcs = ["Cargo.toml"] + glob(["src/**/*.rs", "examples/*.rs"]))
-filegroup(name = "workflow_inputs", srcs = ["README.md"])
 
 string_flag(name = "flavor", build_setting_default = "core", values = ["core", "native"])
 bool_flag(name = "asan", build_setting_default = False)
