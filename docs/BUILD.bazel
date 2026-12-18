@@ -4,7 +4,7 @@ load("@docs_npm//:defs.bzl", "npm_link_all_packages")
 load("@docs_npm//docs:vitepress/package_json.bzl", vitepress = "bin")
 
 package(default_visibility = ["//visibility:public"])
-filegroup(name = "workflow_inputs", srcs = glob(["*.md", "Justfile", "*.json", "*.yaml"], allow_empty = True))
+filegroup(name = "workflow_inputs", srcs = glob(["*.md", "*.json", "*.yaml"], allow_empty = True))
 exports_files(["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "react/Room.tsx", "react/main.tsx", "react/index.html"])
 filegroup(name = "react_example", srcs = ["react/Room.tsx", "react/main.tsx", "react/index.html"])
 

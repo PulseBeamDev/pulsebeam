@@ -221,7 +221,7 @@ py_test(
     data = [":scoreboard_parser"],
     env = {"PYTHONDONTWRITEBYTECODE": "1"},
 )
-filegroup(name = "workflow_inputs", srcs = glob(["*.md", "Justfile"], allow_empty = True))
+filegroup(name = "workflow_inputs", srcs = glob(["*.md"], allow_empty = True))
 
 py_test(
     name = "clippy_fix_contract",

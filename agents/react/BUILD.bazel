@@ -10,7 +10,7 @@ load("@react_npm//agents/react:typescript/package_json.bzl", typescript = "bin")
 load("@react_npm//agents/react:prettier/package_json.bzl", prettier = "bin")
 
 package(default_visibility = ["//visibility:public"])
-filegroup(name = "workflow_inputs", srcs = glob(["*.md", "docs/**/*.md", "Justfile", "*.json", "*.yaml", "scripts/*.sh"], allow_empty = True))
+filegroup(name = "workflow_inputs", srcs = glob(["*.md", "docs/**/*.md", "*.json", "*.yaml", "scripts/*.sh"], allow_empty = True))
 exports_files(["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"])
 
 npm_link_all_packages(name = "node_modules", imported_links = [link_web_binding_runtime])
