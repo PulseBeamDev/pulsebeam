@@ -73,6 +73,21 @@ class SimulationRunnerContract(unittest.TestCase):
             self.results = [json.loads(path.read_text()) for path in Path(temp).glob("simulations/run-*/case-*/result.json")]
         return status, executed, output.getvalue()
 
+    def test_replay_rejects_unsupported_versions_without_discovery(self):
+        status, _, output = self.invoke("--exact", "--filter", FAST)
+        self.assertEqual(status, 0, output)
+        replay, = self.replays
+        with tempfile.TemporaryDirectory() as temp:
+            for version in (1, 2, 3, 4, True, float(RUNNER.Bundle.replay_version)):
+                with self.subTest(version=version):
+                    RUNNER.write_json(Path(temp) / "replay.json", replay | {"version": version})
+                    status, executed, output = self.invoke("--replay-bundle", temp)
+                    self.assertEqual(status, 1, output)
+                    self.assertIn("unsupported replay bundle version", output)
+                    self.assertEqual(executed, [])
+                    self.assertEqual(self.manifest["status"], "infrastructure")
+                    self.assertEqual(self.manifest["discovery"], [])
+
     def test_advisory_search_is_explicit_captured_and_does_not_leak_from_environment(self):
         with patch.dict(os.environ, {"PULSEBEAM_HISTORY_SEARCH": "wrong"}):
             status, _, output = self.invoke("--filter", FAST, "--history-search", "guided")
@@ -650,26 +665,7 @@ class SimulationProcessesContract(unittest.TestCase):
                 self.assertFalse((bundle / "case-0000/replay.json").exists())
                 self.assertNotIn("After extraction:", result.stdout)
 
-    def test_replay_rejects_unsupported_versions_without_discovery(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            result = self.run_fixture(root, "--exact", "--filter", "tests::first")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            bundle = next(root.glob("simulations/run-*"))
-            for version in [1, 2, 3, 4, 6, True]:
-                replay = json.loads((bundle / "replay.json").read_text())
-                replay["version"] = version
-                (bundle / "replay.json").write_text(json.dumps(replay))
-                result = self.run_fixture(root, "--replay-bundle", str(bundle))
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn("unsupported replay bundle version", result.stderr)
-                artifact_root = next(line.split(" ", 1)[1] for line in result.stdout.splitlines()
-                                     if line.startswith("[simulation-artifacts] "))
-                manifest = json.loads((Path(artifact_root) / "manifest.json").read_text())
-                self.assertEqual(manifest["status"], "infrastructure")
-                self.assertEqual(manifest["discovery"], [])
-
-    def test_replay_rejects_wrong_owner_or_retired_selection_before_discovery(self):
+    def test_cli_rejects_incompatible_replay_before_discovery(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             result = self.run_fixture(root, "--exact", "--filter", "tests::first")
@@ -677,6 +673,7 @@ class SimulationProcessesContract(unittest.TestCase):
             bundle = next(root.glob("simulations/run-*"))
             original = json.loads((bundle / "replay.json").read_text())
             for changes, message in [
+                ({"version": 6}, "unsupported replay bundle version"),
                 ({"replay_target": "//crates/pulsebeam-simulator:membership_replay"}, "recorded simulator owner"),
                 ({"selection": original["selection"] | {"mode": "fast"}}, "unsupported replay selection"),
             ]:
@@ -687,6 +684,7 @@ class SimulationProcessesContract(unittest.TestCase):
                 artifact_root = next(line.split(" ", 1)[1] for line in result.stdout.splitlines()
                                      if line.startswith("[simulation-artifacts] "))
                 manifest = json.loads((Path(artifact_root) / "manifest.json").read_text())
+                self.assertEqual(manifest["status"], "infrastructure")
                 self.assertEqual(manifest["discovery"], [])
 
     def test_provenance_input_and_evidence_errors_are_infrastructure_failures(self):
