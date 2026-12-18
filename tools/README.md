@@ -206,7 +206,7 @@ approval before implementation.
   owners and replay targets. It runs actual Bazel-built test binaries, not Cargo commands.
   Its owned bundles retain host timing and checksummed failure artifacts,
   including concrete history inputs. Evidence-retention errors remain separate
-  from the child failure phase. See the [evidence and replay contract](../crates/pulsebeam-simulator/docs/simulation.md#retain-and-replay-generated-failures).
+  from the child failure phase. See the [evidence and replay contract](../design/simulation.md#replay-identity).
   These diagnostics do not introduce SDK observations or private-state oracles.
 - `rust_ide.py` uses the `rules_rust` setup command to install discovery and
   flycheck. It adapts the settings for Neovim or JSON clients and installs a

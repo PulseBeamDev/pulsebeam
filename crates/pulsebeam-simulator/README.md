@@ -4,20 +4,7 @@ Deterministic end-to-end verification of the PulseBeam SFU and native agents.
 Each authored plan runs in an isolated process with virtual time, seeded process-
 wide randomness, shaped networks, real signaling, and invariant-based oracles.
 
-A seed-dependent failure is a reproducible behavior difference, not flakiness.
-Do not weaken an oracle or add wall-clock waiting to make a plan pass.
-
-Read the [simulation contract](docs/sim.md) before changing the harness and the
-[testing guide](docs/simulation.md) before adding plans, randomness, thresholds,
-or failure injection.
-
-## Contributor map
-
-- `src/tests/common/client.rs` adapts scenario operations to complete native-agent desired-state revisions and coherent snapshots.
-- `src/tests/common/media.rs` owns deterministic encoded video and audio source behavior used only by simulation.
-- `src/tests/common/harness.rs` owns automatic discovery/subscription policy, lifecycle commands, reports, and bounded convergence checkpoints.
-- `src/tests/common/oracle.rs` models plan-derived intent and compares coherent control, service and client observations.
-- `src/tests/native_runtime.rs` is the narrow UniFFI-facing native-runtime vertical slice; the authored scenarios exercise the same runtime through the common harness.
+See [simulation evidence](../../design/simulation.md) for observation and replay limits.
 
 ## Native playback contracts
 
@@ -148,47 +135,6 @@ and set `--case-timeout` for that run. It is not part of `//:test`. This workloa
 offers one million distinct rooms; it does not promise one million concurrent
 admissions or establish a fleet capacity or latency SLO.
 
-## Observation boundaries
-
-System fidelity claims use documented SDK/API behavior and end-user media/data
-output with expectations derived from application inputs. SDK admission,
-remote delivery, native decoding and UI presentation are different boundaries.
-Existing production snapshots, events, native statistics and encoded/decoded
-observers prove their actual contracts, not hidden state behind those APIs.
-Put private structural invariants inline in their production owners with
-`assert!` or `debug_assert!`; simulation gates enable those assertions.
-Principled named BUGGIFY injection remains valid fault control, not a public
-correctness oracle.
-
-Do not add SDK observations for fixture convenience or report population.
-A new public observation needs a concrete production consumer and action,
-inadequate existing alternatives, a minimal stable semantic surface and
-justified compatibility, portability, privacy and maintenance costs.
-
-## Cross-lane histories and source service
-
-Concrete histories compose media/data ownership and bounded application input
-with outstanding fault/recovery work. They check progress before repair as well
-as final convergence through public delivery and decode.
-See [semantic histories](docs/simulation.md#replay-semantic-intent-histories)
-for supported policies, replay, budgets and opt-in equal-budget discovery.
-
-Strict source service uses independent application source-event ledgers joined
-to actual encoded and native decoded output. Its complete-window deadline is
-derived from declared cadence, explicit normalized fixed playout and the clean
-link allowance. Sparse uniform content and intentional silence are legitimate;
-adaptive playout does not acquire a fabricated fixed age bound. The native ICE
-report correlation used to identify active fixture admissions is qualified
-against the pinned backend, not a new portable SDK statistics schema.
-
-## Build profile
-
-Simulator runners apply the workspace's Cargo `sim` optimization and safety
-settings to the full target-configured Rust dependency closure. Proc macros and
-build scripts keep their normal execution configuration, and other owners keep
-their normal build configuration. Target-local optimization alone does not
-optimize runtime dependencies.
-
 ## Commands
 
 See the [contributor testing contract](../../docs/build.md#testing-contract) for
@@ -217,9 +163,6 @@ replay. Controlled peers do not replace browser or production evidence.
 - `./bazel run //:replay -- --seed <seed> --exact --filter tests::histories::required_intent_histories --history-search compare --show-output`
   runs opt-in guided/unguided discovery at equal per-arm budgets, not a merge gate.
 - `./bazel run //:scoreboard` explicitly regenerates the diffable BWE scoreboard.
-
-See [failure retention and replay](docs/simulation.md#retain-and-replay-generated-failures)
-for bundle contents, runtime identity requirements and retention limits.
 
 ## Calibrate public-contract detectors
 

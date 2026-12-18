@@ -4,7 +4,7 @@ load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_tes
 
 package(default_visibility = ["//visibility:public"])
 exports_files(["Cargo.toml"])
-filegroup(name = "workflow_inputs", srcs = ["README.md"])
+filegroup(name = "workflow_inputs", srcs = glob(["*.md"], allow_empty = True))
 filegroup(name = "cargo_metadata_inputs", srcs = ["Cargo.toml"] + glob(["src/**/*.rs"]))
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
