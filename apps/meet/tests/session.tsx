@@ -181,13 +181,6 @@ assert.equal(button("Join room").disabled, true);
 await click("Retry capture");
 const owned = stream();
 await flush(() => captures.at(-1)!.resolve(owned));
-await input(endpoint, "ftp://not-an-endpoint");
-assert.equal(
-  button("Join room").disabled,
-  true,
-  "invalid endpoint cannot join with capture",
-);
-await input(endpoint, "http://localhost:7070");
 assert.equal(
   button("Join room").disabled,
   true,
@@ -205,6 +198,20 @@ await flush(() =>
 );
 assert.equal(sdk.agents.length, 0, "invalid room never starts an Agent");
 await input(roomField, "selected-room");
+assert.equal(button("Join room").disabled, false);
+await input(endpoint, "ftp://not-an-endpoint");
+assert.equal(button("Join room").disabled, true);
+assert.equal(endpoint.getAttribute("aria-invalid"), "true");
+const endpointError =
+  "Enter an absolute HTTP(S) URL without query or fragment.";
+assert.equal(
+  document.getElementById(endpoint.getAttribute("aria-describedby") ?? "")
+    ?.textContent,
+  endpointError,
+);
+await input(endpoint, "http://localhost:7070");
+assert.notEqual(endpoint.getAttribute("aria-invalid"), "true");
+assert.ok(!host.textContent?.includes(endpointError));
 assert.equal(button("Join room").disabled, false);
 await click("Mute microphone");
 await click("Turn camera off");
