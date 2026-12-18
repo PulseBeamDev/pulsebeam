@@ -16,7 +16,7 @@ cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Carg
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
 
 _SRCS = glob(["src/**/*.rs"], exclude = ["src/bin/**"])
-_COMPILE_DATA = glob(["README.md", "src/**"], exclude = ["src/**/*.rs"])
+_COMPILE_DATA = glob(["src/**"], exclude = ["src/**/*.rs"], allow_empty = True)
 _DEPS = all_crate_deps(normal = True) + [
     "//crates/pulsebeam-udp",
     "//crates/pulsebeam-queue",
@@ -791,7 +791,7 @@ filegroup(
     name = "calibration_inputs",
     srcs = ["src/control/controller.rs", "src/fabric.rs"],
 )
-sfu_variant_sources(glob(["README.md", "src/**"], exclude = ["src/bin/**"]))
+sfu_variant_sources(glob(["src/**"], exclude = ["src/bin/**"]))
 
 _SIM_DEPS = all_crate_deps(normal = True) + ["//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-link:pulsebeam-link", "//crates/pulsebeam-core", "//crates/pulsebeam-proto:pulsebeam-proto-json", "//crates/pulsebeam-rtc:pulsebeam-rtc", "//crates/pulsebeam-steer:pulsebeam-steer", "//crates/pulsebeam-clock", "//crates/pulsebeam-membership", "//crates/pulsebeam-transport", ":regional_proto"]
 
@@ -804,7 +804,7 @@ SIM_LIBRARIES = {"control": "pulsebeam-sim"} | {variant: "pulsebeam-sim-" + vari
     crate_name = "pulsebeam",
     crate_root = "src/lib.rs" if variant == "control" else ":calibration-" + variant + "-root",
     srcs = glob(["src/**/*.rs"], exclude = ["src/bin/**"]) if variant == "control" else [":calibration-" + variant + "-sources"],
-    compile_data = glob(["README.md", "src/**"], exclude = ["src/**/*.rs"]) if variant == "control" else [":calibration-" + variant + "-compile_data"],
+    compile_data = glob(["src/**"], exclude = ["src/**/*.rs"], allow_empty = True) if variant == "control" else [":calibration-" + variant + "-compile_data"],
     edition = crate_edition(),
     crate_features = ["sim"],
     rustc_flags = ["-Copt-level=2", "-Cdebug-assertions=yes", "-Coverflow-checks=yes"],
@@ -820,7 +820,7 @@ rust_test(
     crate_name = "pulsebeam",
     crate_root = "src/lib.rs",
     srcs = _SRCS,
-    compile_data = glob(["README.md", "src/**"], exclude = ["src/**/*.rs"]),
+    compile_data = glob(["src/**"], exclude = ["src/**/*.rs"], allow_empty = True),
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     crate_features = ["sim"],

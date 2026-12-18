@@ -82,8 +82,14 @@ false sharing and for reference counts touched when a different worker releases
 a packet. Keep packet-rate counters local and publish observations at low rate.
 Check costs under fanout and worker changes, not only single-core throughput.
 
-The architectural lints in `clippy.toml` flag shared types and blocking calls.
-Justify narrow exceptions at the use site. Exercise ownership transfer with
-`//crates/pulsebeam-runtime:unit_tests`, `//crates/pulsebeam:socket_handoff_contract`
-and `//crates/pulsebeam:fabric_install_owner`. Use the simulator for repeated
-placement and impairment histories.
+## Observation boundaries
+
+Only native Linux supports cross-reactor moves. Simulation shares a paused
+runtime; synthetic sockets stay on the simulation thread. Worker busy time
+restarts with the worker envelope, while scheduling wait follows the pinned
+service. Fence counter baselines across moves and rollback. Do not subtract
+observations from unrelated generations.
+
+The concurrent SDK loopback witness covers ICE selection and application
+delivery across handoff, not deployed interface discovery. Raw socket
+conformance alone proves neither selection nor delivery.

@@ -28,8 +28,7 @@ current placement.
    Losing its last match wakes the endpoint even if no packets follow. Another
    receiver's match cannot keep this receiver ready.
 
-See [control/lifecycle.rs](../src/control/lifecycle.rs) for reconciliation and
-[fabric.rs](../src/fabric.rs) for match admission. A change names the affected
+A change names the affected
 connection and publication lifetime. A later publication cannot inherit a
 queued withdrawal just because a key or SSRC matches.
 
@@ -48,9 +47,6 @@ Admission is not a successful write, and a write is not proof of application
 delivery. Repair uses the emitted position and its original source, not the
 current occupant of a reused binding.
 
-An endpoint or publication can move between workers. Its inbox, pending work
-and deadlines move with the service. Socket affinity does not move with it.
-
 ## Socket binding lifetime
 
 The controller assigns a fresh 64-bit serial for every reservation, even on
@@ -65,7 +61,14 @@ Authentication of a flow must still refer to the installed connection.
 ICE-TCP hands off the accepted stream once. The socket owner retains the
 framing cursor across partial writes.
 
-See [reservation](../src/control/core.rs) and [demultiplexing](../src/socket/demux.rs).
+UDP handoff preserves source, destination, arrival and ECN. Settle only the
+submitted prefix of a protected batch. Endpoint close waits for outstanding
+writes before binding retirement.
+
+TCP input permits follow deferred frames. Close the flow on queue overflow
+instead of dropping a middle frame. Cancellation preserves partial reads;
+an empty frame is not EOF. A failed or cancelled write may have sent a prefix,
+so retire the flow. Drain must progress even with all input slots occupied.
 
 ## Peer boundaries
 

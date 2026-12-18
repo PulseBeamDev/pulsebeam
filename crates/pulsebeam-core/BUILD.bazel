@@ -20,7 +20,7 @@ rust_library(
     name = "pulsebeam-core",
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"], exclude = ["src/bin/**"]),
-    compile_data = glob(["README.md", "src/**"], exclude = ["src/**/*.rs"]) + ["//server/auth:development.json"],
+    compile_data = glob(["src/**"], exclude = ["src/**/*.rs"], allow_empty = True) + ["//server/auth:development.json"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",

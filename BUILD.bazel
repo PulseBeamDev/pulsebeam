@@ -175,6 +175,6 @@ alias(name = "image", actual = "//release:image")
 
 filegroup(
     name = "workflow_inputs",
-    srcs = glob(["*.md", "Justfile", ".cargo/*.toml", ".github/**/*.yml", ".github/**/*.yaml", "scripts/*.sh"], allow_empty = True) +
+    srcs = glob(["*.md", "design/*.md", "Justfile", ".cargo/*.toml", ".github/**/*.yml", ".github/**/*.yaml", "scripts/*.sh"], allow_empty = True) +
            ["//%s:workflow_inputs" % owner for owner in RUST_OWNERS + ["crates/pulsebeam-simulator", "agents/react", "apps/meet", "docs", "tools", "server/auth", "server/typescript", "server/go", "server/python", "server/rust"]],
 )
