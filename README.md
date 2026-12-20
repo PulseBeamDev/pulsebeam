@@ -22,80 +22,44 @@ Your backend owns authentication, authorization, application state, persistence,
 
 ## Work with tracks
 
-React today:
+Start with the [React quickstart](https://github.com/PulseBeamDev/pulsebeam/blob/main/docs/react/quickstart.md) to install the SDK and issue short-lived participant tokens on your backend. Keep signing keys off the client.
+
+To watch a known peer publishing `camera` and `microphone`, pass the server endpoint, a token granting Join and Subscribe, the room name and the other participant's ID:
 
 ```tsx
-const capture = useCapture("device", { video: true, audio: true })
-const agent = useAgent({ endpoint, token })
+import { Audio, Video, useAgent, useSubscribe } from "@pulsebeam/react";
 
-const videos = agent.remote.participants.flatMap(({ tracks }) =>
-  tracks.filter(
-    (track): track is RemoteVideoTrack => track.kind === "video",
-  ),
-)
+type Props = { endpoint: string; token: string; room: string; peer: string };
 
-return (
-  <>
-    <button onClick={() => void capture.request().catch(() => {})}>
-      Enable camera & mic
-    </button>
-    {capture.error && <p role="alert">{capture.error.message}</p>}
-    <button onClick={() => agent.connect()}>
-      Connect
-    </button>
+export function Viewer({ endpoint, token, room, peer }: Props) {
+  const agent = useAgent({ endpoint, token });
+  const remote = agent.room(room).participant(peer);
+  const video = useSubscribe(remote.video("camera"), { priority: 200 });
+  const audio = useSubscribe(remote.audio("microphone"));
+  const state = agent.state();
 
-    <Publish track={agent.video("camera")} source={capture.video} />
-    <Publish track={agent.audio("microphone")} source={capture.audio} />
-
-    {videos.map((video) => (
-      <Video
-        key={`${video.participantId}:${video.label}`}
-        source={video}
-        style={{ width: 320, height: 240 }}
-      />
-    ))}
-
-    <Audio agent={agent} />
-  </>
-)
+  return (
+    <>
+      <button onClick={() => agent.join(room)}>Join room</button>
+      {state.error && <p role="alert">{state.error.message}</p>}
+      <Video source={video} style={{ width: 320, height: 240 }} />
+      <Audio source={audio} />
+    </>
+  );
+}
 ```
 
-`Publish` is a [renderless component](https://kyleshevlin.com/renderless-components/): mount it to own publication; capture stays independent.
+Joining requests admission. To send your own media, request devices from a user gesture with `useCapture` and publish each source with `usePublish`. See the [two-way room](https://github.com/PulseBeamDev/pulsebeam/blob/main/docs/react/Room.tsx).
 
 ### Video demand follows the UI
 
-`Video` is more than playback. A visible, nonzero-sized video creates receive demand, and the runtime adapts what it requests as layout and bandwidth change.
+Use `useSubscribe` to request a track and set receive preferences such as priority. Unmounting just `Video` stops playback, not the subscription. Mount the subscription hook in the tile to release both when the tile disappears.
 
-Use `receive` when application intent matters:
-
-```tsx
-<Video
-  source={video}
-  receive={{
-    priority: pinned ? 200 : 10,
-    minFps: 15,
-    playoutDelay: { minMs: 100, maxMs: 200 },
-  }}
-/>
-```
-
-So the default path follows the UI automatically, while pinned tiles, latency-sensitive views, or other application-specific cases can override policy.
+If you don't know the peer ID, [discover participants with a bounded roster](https://github.com/PulseBeamDev/pulsebeam/blob/main/docs/react/guides.md#remote-discovery-and-video-receive-policy). Discovery requires its own permission and doesn't start media reception.
 
 ### Data is a track, too
 
-```tsx
-const cursor = agent.data("cursor", "latest")
-const reactions = agent.data("reactions", "lossy")
-const messages = agent.data("messages", "ordered")
-```
-
-| Mode | Semantics |
-| --- | --- |
-| `latest` | Only the newest state matters |
-| `lossy` | Missing events are not recovered |
-| `ordered` | Preserve order with bounded recovery |
-
-Payloads are bytes. `ordered` reports a gap when recovery history is no longer available. Data is live delivery, not durable storage.
+`agent.data("chat")` identifies a local track. Use `usePublish` to own the publication and await its `send` operation. Choose delivery on the owner, not the track lookup. Payloads are bytes, and even the default Reliable delivery is live, not durable storage.
 
 [Data delivery and recovery](https://github.com/PulseBeamDev/pulsebeam/blob/main/docs/react/guides.md#data-tracks)
 
@@ -129,7 +93,7 @@ Create two participant tokens:
   --participant bob
 ```
 
-Open `http://localhost:3000` in two tabs. Use a different token in each tab, set the server URL to `http://localhost:7070`, allow camera and microphone access, and join.
+Open `http://localhost:3000` in two tabs. Use Alice's token in one tab and Bob's in the other. In both tabs, set the server URL to `http://localhost:7070`, enter `demo` in **Room**, enable camera and microphone access, and join.
 
 Each tab should discover the other participant. Select the remote video tile to view its camera. Mute both microphones to avoid feedback.
 
