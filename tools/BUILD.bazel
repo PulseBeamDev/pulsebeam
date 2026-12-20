@@ -145,7 +145,7 @@ py_test(
     main = "tests/launcher_test.py",
     args = ["--launcher", "$(rootpath //:bazel)", "--bash", "$(rootpath @contract_test_tools//:bin/bash)"],
     data = [
-        "//:bazel", "@contract_test_tools//:bin/bash", "@contract_test_tools//:bin/dirname",
+        "//:bazel", "@contract_test_tools//:bin/bash", "@contract_test_tools//:bin/dirname", "@contract_test_tools//:bin/stat",
         "@contract_test_tools//:bin/flock", "@contract_test_tools//:bin/mkdir",
         "@contract_test_tools//:bin/readlink", "@contract_test_tools//:bin/sha256sum", "@contract_test_tools//:bin/uname",
     ],

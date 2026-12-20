@@ -59,6 +59,12 @@ class StartupTests(unittest.TestCase):
     def marker(self, identity="compatible"):
         return {"pid": 42, "start": "123", "boot": "boot", "identity": identity, "tls_generation": self.tls_dir.name}
 
+    def test_bootstrap_inherits_disk_target(self):
+        flag = "--experimental_disk_cache_gc_max_size=1234"
+        with mock.patch.dict(autostart.os.environ, PULSEBEAM_BOOTSTRAP_LIMIT=flag):
+            self.start()
+        self.assertIn(flag, self.run.call_args.args[0])
+
     def test_first_start_and_reuse(self):
         self.run.side_effect = lambda *args, stdout, **kwargs: stdout.write("bootstrap output\n")
         self.assertEqual(self.start(), self.session)

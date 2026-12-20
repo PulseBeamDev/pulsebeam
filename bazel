@@ -154,6 +154,24 @@ done
 
 front=()
 back=()
+# Match cache_budget in resources.py without requiring Python for local builds.
+# The project RC supplies a finite fallback when the filesystem is unknown.
+disk_limit=
+if [[ -n "$command_name" && "$ignore_rc" == 0 && "$custom_rc" == 0 &&
+      ( "$workspace_rc" == 1 || "$project_rc" == 1 ) && -f "$workspace/.bazelrc" &&
+      ! -f "$HOME/.bazelrc" && ! -f /etc/bazel.bazelrc ]]; then
+  cache_path="$HOME/.cache/pulsebeam/bazel/disk-cache"
+  while [[ ! -d "$cache_path" && -n "$cache_path" ]]; do cache_path=${cache_path%/*}; done
+  if volume=$(stat -f -c '%b %S %a' "$cache_path" 2>/dev/null) &&
+     [[ "$volume" =~ ^([0-9]+)\ ([0-9]+)\ ([0-9]+)$ ]]; then
+    limit=$((BASH_REMATCH[1] * BASH_REMATCH[2] / 10))
+    available=$((BASH_REMATCH[3] * BASH_REMATCH[2]))
+    if (( available < limit )); then limit=$available; fi
+    if (( limit <= 0 )); then limit=1; fi
+    disk_limit="--experimental_disk_cache_gc_max_size=$limit"
+    front+=("$disk_limit")
+  fi
+fi
 route=none
 if [[ -n "$command_name" && -z "$expect" ]]; then
   if [[ "$command_name" == run && "$manual_server" == 1 ]] || [[ "$force_local" == 1 ]]; then
@@ -193,7 +211,7 @@ if [[ "$route" != none ]]; then
     reason='managed service requires Linux x86_64'
   elif ! command -v python3 >/dev/null; then
     reason='managed service requires python3'
-  elif service_info=$(python3 "$workspace/tools/nativelink/autostart.py" \
+  elif service_info=$(PULSEBEAM_BOOTSTRAP_LIMIT="$disk_limit" python3 "$workspace/tools/nativelink/autostart.py" \
       --workspace "$workspace" --bazelisk "$launcher" --output-base "$workspace/.bazel/output" --print-session 2>&1); then
     mapfile -t fields <<< "$service_info"
     if [[ ${#fields[@]} != 4 ]]; then

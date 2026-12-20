@@ -56,7 +56,7 @@ def main():
     parser.add_argument("--state", type=Path, default=Path.home() / ".cache/pulsebeam/nativelink/manual")
     parser.add_argument("--cpu", type=positive)
     parser.add_argument("--memory-kb", type=positive)
-    parser.add_argument("--cache-bytes", type=positive, help="eviction target per CAS tier; default: 10%% of the state filesystem")
+    parser.add_argument("--cache-bytes", type=positive, help="eviction target per CAS tier; default: 5%% of capacity or half available, whichever is smaller")
     parser.add_argument("--reapi-port", type=port, default=50051)
     parser.add_argument("--worker-port", type=port, default=50061)
     transport = parser.add_mutually_exclusive_group(required=True)
@@ -72,8 +72,13 @@ def main():
             cpu, memory_kb = machine_budget()
             args.cpu = cpu if args.cpu is None else args.cpu
             args.memory_kb = memory_kb if args.memory_kb is None else args.memory_kb
-        if args.cache_bytes is None:
-            args.cache_bytes = cache_budget(state)
+        def tier(name):
+            directory = state / name
+            return args.cache_bytes or cache_budget(directory if directory.exists() else state)
+
+        main_bytes = tier("cas")
+        worker_bytes = tier("worker-cas")
+        action_bytes = max(1, tier("ac") // 100)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     try:
@@ -94,7 +99,8 @@ def main():
     entrypoint.write_text(sandbox_script(host, work, runtime))
     entrypoint.chmod(0o700)
     config = make_config(str(state), args.cpu, args.memory_kb, 1, 1_048_576,
-                         args.reapi_port, args.worker_port, cache_bytes=args.cache_bytes, tls_dir=tls_dir)
+                         args.reapi_port, args.worker_port, cache_bytes=main_bytes, tls_dir=tls_dir,
+                         worker_bytes=worker_bytes, action_bytes=action_bytes)
     worker = config["workers"][0]["local"]
     worker["entrypoint"] = str(entrypoint)
     worker["platform_properties"]["OSFamily"] = {"values": ["Linux"]}
@@ -107,7 +113,7 @@ def main():
     os.set_inheritable(lock, True)
     scheme = "grpcs" if tls_dir is not None else "grpc"
     print(f"NativeLink REAPI {scheme}://127.0.0.1:{args.reapi_port}, scheduler capacity {args.cpu} CPU / {args.memory_kb} KiB", flush=True)
-    print(f"Cache eviction targets: {args.cache_bytes} bytes per CAS tier, {max(1, args.cache_bytes // 100)} bytes for action results", flush=True)
+    print(f"Cache eviction targets: {main_bytes} bytes CAS, {worker_bytes} bytes worker CAS, {action_bytes} bytes for action results", flush=True)
     print(f"State: {state}. Stop with Ctrl-C.", flush=True)
     os.execve(os.path.abspath(args.binary), [args.binary, str(config_path)],
               {**os.environ, "PATH": str(host)})

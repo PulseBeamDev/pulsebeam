@@ -14,16 +14,19 @@ class ResourceTests(unittest.TestCase):
 
     def test_cache_budget_scales_with_state_filesystem_capacity(self):
         for blocks, block_size in [(1000, 4096), (1_000_000, 8192)]:
-            volume = mock.Mock(f_blocks=blocks, f_frsize=block_size)
+            volume = mock.Mock(f_blocks=blocks, f_bavail=blocks, f_frsize=block_size)
             with self.subTest(blocks=blocks, block_size=block_size), \
                  mock.patch.object(resources.os, "statvfs", return_value=volume) as statvfs:
-                self.assertEqual(resources.cache_budget("/state"), blocks * block_size // 10)
+                self.assertEqual(resources.cache_budget("/state"), blocks * block_size // 20)
                 statvfs.assert_called_once_with("/state")
 
-    def test_unknown_filesystem_capacity_is_an_error(self):
-        with mock.patch.object(resources.os, "statvfs", return_value=mock.Mock(f_blocks=0, f_frsize=4096)):
-            with self.assertRaisesRegex(ValueError, "filesystem capacity"):
-                resources.cache_budget("/state")
+    def test_pressure_and_probe_failure_never_disable_eviction(self):
+        for free, expected in [(5, 10240), (0, 1)]:
+            volume = mock.Mock(f_blocks=100, f_bavail=free, f_frsize=4096)
+            with mock.patch.object(resources.os, "statvfs", return_value=volume):
+                self.assertEqual(resources.cache_budget("/state"), expected)
+        with mock.patch.object(resources.os, "statvfs", side_effect=OSError):
+            self.assertEqual(resources.cache_budget("/state"), 512 * 1024**2)
 
     def test_client_dispatch_window_scales_with_scheduler_capacity(self):
         for cpu, jobs in [(1, 2), (2, 4), (4, 8), (20, 40), (64, 128), (65, 128), (100, 128)]:

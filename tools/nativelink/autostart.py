@@ -230,7 +230,9 @@ def start(workspace, bazelisk, output_base, state):
         log_path = state / "autostart.log"
         with os.fdopen(open_private(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND), "a") as log:
             try:
-                subprocess.run([str(bazelisk), f"--output_base={output_base}", "build", "--config=local", "//tools/nativelink:server"],
+                limit = os.environ.get("PULSEBEAM_BOOTSTRAP_LIMIT", "")
+                flags = [limit] if re.fullmatch(r"--experimental_disk_cache_gc_max_size=[1-9][0-9]*", limit) else []
+                subprocess.run([str(bazelisk), f"--output_base={output_base}", "build", "--config=local", *flags, "//tools/nativelink:server"],
                                cwd=workspace, check=True, stdout=log, stderr=subprocess.STDOUT)
             except subprocess.CalledProcessError as error:
                 raise StartupError(f"Bazel bootstrap exited {error.returncode}; inspect {log_path}") from error

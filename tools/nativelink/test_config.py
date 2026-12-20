@@ -33,6 +33,14 @@ class ConfigTest(unittest.TestCase):
         self.cache_bytes = 32 * 1024**3
         self.config = config.make_config("/tmp/pulsebeam-test", 8, 8_388_608, 1, 1_048_576, 50051, 50061, cache_bytes=self.cache_bytes)
 
+    def test_separate_store_limits(self):
+        cfg = config.make_config("/tmp/state", 8, 8192, 1, 1024, 50051, 50061,
+                                 cache_bytes=10000, worker_bytes=2000, action_bytes=30)
+        cas, ac, fast = cfg["stores"]
+        self.assertEqual(cas["filesystem"]["eviction_policy"]["max_bytes"], 10000)
+        self.assertEqual(ac["completeness_checking"]["backend"]["filesystem"]["eviction_policy"]["max_bytes"], 30)
+        self.assertEqual(fast["fast_slow"]["fast"]["filesystem"]["eviction_policy"]["max_bytes"], 2000)
+
     def test_topology_and_bounds(self):
         c = self.config
         self.assertEqual([s["listener"]["http"]["socket_address"] for s in c["servers"]],

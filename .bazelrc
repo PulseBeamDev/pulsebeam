@@ -11,7 +11,7 @@ common --repo_contents_cache=~/.cache/pulsebeam/bazel/repo-contents-cache
 common --repo_contents_cache_gc_idle_delay=30s
 common --watchfs
 build --disk_cache=~/.cache/pulsebeam/bazel/disk-cache
-build --experimental_disk_cache_gc_max_size=400G
+build --experimental_disk_cache_gc_max_size=1G
 build --experimental_disk_cache_gc_idle_delay=30s
 build --local_resources=webrtc_gn=1
 build --incompatible_strict_action_env

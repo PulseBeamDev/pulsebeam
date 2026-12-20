@@ -59,7 +59,19 @@ class LauncherContractTest(unittest.TestCase):
 
     def forwarded_arguments(self, result):
         self.assertEqual(result.returncode, 0, result.stderr.decode())
-        return result.stdout.decode().split("\0")[:-1]
+        return [arg for arg in result.stdout.decode().split("\0")[:-1]
+                if not arg.startswith("--experimental_disk_cache_gc_max_size=")]
+
+    def test_cache_default_precedes_explicit_override(self):
+        stat = self.root / "runtime-bin/stat"
+        flag = "--experimental_disk_cache_gc_max_size="
+        for free, expected in [(500, 409600), (10, 40960), (0, 1)]:
+            stat.write_text(f"#!/bin/sh\necho 1000 4096 {free}\n")
+            stat.chmod(0o755)
+            for mode in ("local", "nativelink"):
+                result = self.run_launcher("build", "--config=" + mode, flag + "3G")
+                self.assertEqual([a for a in result.stdout.decode().split("\0") if a.startswith(flag)],
+                                 [flag + str(expected), flag + "3G"])
 
     @property
     def output_base(self):
@@ -301,7 +313,8 @@ class LauncherContractTest(unittest.TestCase):
         result = self.run_launcher(*args)
         self.assertEqual(result.returncode, 42)
         self.assertEqual(result.stderr.decode().splitlines(), ["NativeLink unavailable; using local Bazel: service failed"])
-        self.assertEqual(result.stdout.decode().split("\0")[:-1], ["1", self.output_base, *args])
+        self.assertEqual([a for a in result.stdout.decode().split("\0")[:-1]
+                          if not a.startswith("--experimental_disk_cache_gc_max_size=")], ["1", self.output_base, *args])
 
     def test_autostart_failure_stops_bazel(self):
         helper = self.root / "tools/nativelink/autostart.py"

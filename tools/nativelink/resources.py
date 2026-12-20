@@ -14,11 +14,13 @@ def machine_budget():
 
 
 def cache_budget(state):
-    volume = os.statvfs(state)
-    capacity = volume.f_blocks * volume.f_frsize
-    if capacity <= 0:
-        raise ValueError("cannot determine cache filesystem capacity")
-    return max(1, capacity // 10)
+    try:
+        volume = os.statvfs(state)
+    except OSError:
+        return 512 * 1024**2
+    # Each CAS tier gets half the share used by the Bazel launcher.
+    return max(1, min(volume.f_blocks * volume.f_frsize // 10,
+                      volume.f_bavail * volume.f_frsize) // 2)
 
 
 def client_jobs(cpu):

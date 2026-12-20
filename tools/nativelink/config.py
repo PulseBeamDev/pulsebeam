@@ -22,7 +22,7 @@ def port(value):
     return number
 
 
-def make_config(state, cpu, memory_kb, action_cpu, action_memory_kb, reapi_port, worker_port, *, cache_bytes, tls_dir=None):
+def make_config(state, cpu, memory_kb, action_cpu, action_memory_kb, reapi_port, worker_port, *, cache_bytes, tls_dir=None, worker_bytes=None, action_bytes=None):
     state = Path(state)
     if not state.is_absolute() or "$" in str(state):
         raise ValueError("state must be an absolute path without '$'")
@@ -67,18 +67,25 @@ def make_config(state, cpu, memory_kb, action_cpu, action_memory_kb, reapi_port,
                            "key_file": str(tls_dir / tls.CLIENT_KEY)},
         }
 
+    if worker_bytes is None:
+        worker_bytes = cache_bytes
+    if action_bytes is None:
+        action_bytes = max(1, cache_bytes // 100)
+    if min(worker_bytes, action_bytes) <= 0:
+        raise ValueError("store capacities must be positive")
+
     cas, ac, fast, scheduler = "CAS_MAIN_STORE", "AC_MAIN_STORE", "WORKER_FAST_SLOW_STORE", "MAIN_SCHEDULER"
     return {
         "stores": [
             {"name": cas, **filesystem("cas", cache_bytes)},
             {"name": ac, "completeness_checking": {
-                "backend": filesystem("ac", max(1, cache_bytes // 100)),
+                "backend": filesystem("ac", action_bytes),
                 "cas_store": {"ref_store": {"name": cas}},
             }},
             {"name": fast, "fast_slow": {
                 # A smaller tier can evict resolved input paths before staging
                 # finishes, repeatedly copying them back from the local CAS.
-                "fast": filesystem("worker-cas", cache_bytes),
+                "fast": filesystem("worker-cas", worker_bytes),
                 "slow": {"ref_store": {"name": cas}},
             }},
         ],
