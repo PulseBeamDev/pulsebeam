@@ -62,6 +62,16 @@ class LauncherContractTest(unittest.TestCase):
         return [arg for arg in result.stdout.decode().split("\0")[:-1]
                 if not arg.startswith("--experimental_disk_cache_gc_max_size=")]
 
+    def test_disk_volume_and_disable(self):
+        stat = self.root / "runtime-bin/stat"
+        stat.write_text('#!/bin/sh\nif [ "$4" = "$HOME" ]; then echo 1000 4096 5; else echo 1000 4096 50; fi\n')
+        stat.chmod(0o755)
+        flag = "--experimental_disk_cache_gc_max_size="
+        result = self.run_launcher("build", "--config=local", "--disk_cache", self.env["HOME"])
+        self.assertIn(flag + "20480", result.stdout.decode().split("\0"))
+        for args in [("test", "--disk_cache="), ("--ignore_all_rc_files", "build")]:
+            self.assertNotIn(flag, self.run_launcher(*args).stdout.decode())
+
     def test_cache_default_precedes_explicit_override(self):
         stat = self.root / "runtime-bin/stat"
         flag = "--experimental_disk_cache_gc_max_size="

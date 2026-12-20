@@ -105,6 +105,7 @@ endpoint=
 remote_executor=
 remote_cache=
 webrtc=--//crates/pulsebeam-libwebrtc-sys:
+disk_path="$HOME/.cache/pulsebeam/bazel/disk-cache"
 apply_config() {
   case "$1" in
     local) force_local=1; full=0; executor=local; remote_executor=; remote_cache= ;;
@@ -127,6 +128,7 @@ for arg in "$@"; do
     case "$expect" in
       executor) executor=$arg ;; endpoint) endpoint=$arg ;;
       remote_executor) remote_executor=$arg ;; remote_cache) remote_cache=$arg ;;
+      disk_cache) disk_path=$arg ;;
       config) apply_config "$arg" ;;
     esac
     expect=
@@ -146,6 +148,8 @@ for arg in "$@"; do
     --remote_default_exec_properties|--remote_download_outputs|--remote_download_regex|--remote_timeout|--jobs) expect=skip ;;
     --remote_default_exec_properties=*|--remote_download_outputs=*|--remote_download_regex=*|--remote_timeout=*|--jobs=*) ;;
     --remote_*|--noremote_*|--experimental_remote_*|--noexperimental_remote_*|--tls_*|--notls_*) remote_policy=1 ;;
+    --disk_cache=*) disk_path=${arg#*=} ;;
+    --disk_cache) expect=disk_cache ;;
     --config=*) apply_config "${arg#*=}" ;;
     --config) expect=config ;;
     //tools/nativelink:server) manual_server=1 ;;
@@ -156,11 +160,10 @@ front=()
 back=()
 # Match cache_budget in resources.py without requiring Python for local builds.
 # The project RC supplies a finite fallback when the filesystem is unknown.
-disk_limit=
-if [[ -n "$command_name" && "$ignore_rc" == 0 && "$custom_rc" == 0 &&
-      ( "$workspace_rc" == 1 || "$project_rc" == 1 ) && -f "$workspace/.bazelrc" &&
-      ! -f "$HOME/.bazelrc" && ! -f /etc/bazel.bazelrc ]]; then
-  cache_path="$HOME/.cache/pulsebeam/bazel/disk-cache"
+disk_target() {
+  local cache_path=$1 volume limit available
+  if [[ "$cache_path" == "~/"* ]]; then cache_path="$HOME/${cache_path:2}"; fi
+  if [[ "$cache_path" != /* ]]; then cache_path="$PWD/$cache_path"; fi
   while [[ ! -d "$cache_path" && -n "$cache_path" ]]; do cache_path=${cache_path%/*}; done
   if volume=$(stat -f -c '%b %S %a' "$cache_path" 2>/dev/null) &&
      [[ "$volume" =~ ^([0-9]+)\ ([0-9]+)\ ([0-9]+)$ ]]; then
@@ -168,9 +171,17 @@ if [[ -n "$command_name" && "$ignore_rc" == 0 && "$custom_rc" == 0 &&
     available=$((BASH_REMATCH[3] * BASH_REMATCH[2]))
     if (( available < limit )); then limit=$available; fi
     if (( limit <= 0 )); then limit=1; fi
-    disk_limit="--experimental_disk_cache_gc_max_size=$limit"
-    front+=("$disk_limit")
+    printf '%s' "--experimental_disk_cache_gc_max_size=$limit"
   fi
+}
+disk_limit=
+if [[ -n "$command_name" && "$ignore_rc" == 0 && "$custom_rc" == 0 &&
+      ( "$workspace_rc" == 1 || "$project_rc" == 1 ) && -f "$workspace/.bazelrc" &&
+      ! -f "$HOME/.bazelrc" && ! -f /etc/bazel.bazelrc ]]; then
+  disk_limit=$(disk_target "$HOME/.cache/pulsebeam/bazel/disk-cache")
+  target=$disk_limit
+  if [[ "$disk_path" != "$HOME/.cache/pulsebeam/bazel/disk-cache" ]]; then target=$(disk_target "$disk_path"); fi
+  if [[ -n "$disk_path" && -n "$target" ]]; then front+=("$target"); fi
 fi
 route=none
 if [[ -n "$command_name" && -z "$expect" ]]; then
