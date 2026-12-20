@@ -2,6 +2,7 @@
 """Start or reuse the per-user NativeLink service, without invoking the launcher."""
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -11,8 +12,10 @@ import re
 import socket
 import stat
 import subprocess
+from subprocess import Popen
 import sys
 import time
+import threading
 
 import tls
 from tls import open_private
@@ -206,6 +209,45 @@ def session_info(state, tls_dir):
     return host, runtime, jobs, tls_dir
 
 
+LOG_LIMIT = 8 * 1024**2
+
+
+def drain_log(source, log, limit=LOG_LIMIT):
+    # Compact the same private file, so no writer can pin an unlinked log.
+    fcntl.flock(log, fcntl.LOCK_EX)
+    size = log.seek(0, os.SEEK_END)
+    while True:
+        data = source.read(min(65536, limit // 2))
+        if size + len(data) > limit:
+            log.seek(-(limit // 2), os.SEEK_END)
+            recent = log.read(limit // 2)
+            log.seek(0)
+            log.write(recent)
+            size = log.truncate()
+        if not data:
+            break
+        log.write(data)
+        size += len(data)
+
+
+@contextmanager
+def bounded_log(path, *, detached=False):
+    # The pipe reader follows the writer's lifetime, not that of the launcher.
+    # Never inherit the launcher's stdout pipe or its autostart lock.
+    with os.fdopen(open_private(path, os.O_RDWR | os.O_CREAT), "r+b") as output:
+        reader = subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), "--drain-log"], cwd=path.parent,
+                                  stdin=subprocess.PIPE, stdout=output,
+                                  stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        with reader.stdin:
+            yield reader.stdin
+    finally:
+        if detached:
+            threading.Thread(target=reader.wait, daemon=True).start()
+        elif reader.wait() != 0:
+            raise StartupError(f"Cannot capture output in {path}")
+
+
 def start(workspace, bazelisk, output_base, state):
     fd = open_private(state / "autostart.lock", os.O_RDWR | os.O_CREAT)
     try:
@@ -228,7 +270,7 @@ def start(workspace, bazelisk, output_base, state):
         ports_free()
         tls_dir = tls.prepare(state / "tls")
         log_path = state / "autostart.log"
-        with os.fdopen(open_private(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND), "a") as log:
+        with bounded_log(log_path) as log:
             try:
                 limit = os.environ.get("PULSEBEAM_BOOTSTRAP_LIMIT", "")
                 flags = [limit] if re.fullmatch(r"--experimental_disk_cache_gc_max_size=[1-9][0-9]*", limit) else []
@@ -244,15 +286,12 @@ def start(workspace, bazelisk, output_base, state):
         if not binary.is_file() or not host_file.is_file() or not runtime_file.is_file():
             raise StartupError(f"Bazel did not produce NativeLink, host-bin or runtime-root in {output_base}")
         ports_free()
-        log = open_private(state / "autostart.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
-        try:
-            child = subprocess.Popen([sys.executable, str(workspace / "tools/nativelink/server.py"),
-                                      "--binary", str(binary), "--host-bin-file", str(host_file),
-                                      "--runtime-root-file", str(runtime_file),
-                                      "--state", str(state), "--tls-dir", str(tls_dir)], cwd=state, stdin=subprocess.DEVNULL,
-                                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
-        finally:
-            os.close(log)
+        with bounded_log(log_path, detached=True) as log:
+            child = Popen([sys.executable, str(workspace / "tools/nativelink/server.py"),
+                           "--binary", str(binary), "--host-bin-file", str(host_file),
+                           "--runtime-root-file", str(runtime_file), "--state", str(state),
+                           "--tls-dir", str(tls_dir)], cwd=state, stdin=subprocess.DEVNULL,
+                          stdout=log, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
         try:
             start_time = process_start(child.pid)
             if start_time is None:
@@ -298,4 +337,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if sys.argv[1:] == ["--drain-log"]:
+        with os.fdopen(1, "r+b", buffering=0) as log:
+            drain_log(sys.stdin.buffer.raw, log)
+    else:
+        sys.exit(main())

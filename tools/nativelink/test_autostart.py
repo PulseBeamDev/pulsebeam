@@ -15,6 +15,23 @@ import autostart
 import tls
 
 
+class LogTests(unittest.TestCase):
+    def test_live_log_keeps_recent_output_across_compactions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "autostart.log"
+            with autostart.bounded_log(path) as pipe:
+                inode = path.stat().st_ino
+                for _ in range(4):
+                    pipe.write(b"x" * autostart.LOG_LIMIT)
+                    pipe.flush()
+                    self.assertLessEqual(path.stat().st_size, autostart.LOG_LIMIT)
+                    self.assertEqual(path.stat().st_ino, inode)
+                pipe.write(b"recent failure")
+            self.assertTrue(path.read_bytes().endswith(b"recent failure"))
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+
 class StartupTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -50,7 +67,7 @@ class StartupTests(unittest.TestCase):
         self.read_tls = mock.patch.object(tls, "read_current", return_value=self.tls_dir).start()
         self.run = mock.patch.object(autostart.subprocess, "run").start()
         self.addCleanup(mock.patch.stopall)
-        self.popen = mock.patch.object(autostart.subprocess, "Popen").start()
+        self.popen = mock.patch.object(autostart, "Popen").start()
         self.popen.return_value.pid = 42
 
     def start(self):
@@ -66,7 +83,7 @@ class StartupTests(unittest.TestCase):
         self.assertIn(flag, self.run.call_args.args[0])
 
     def test_first_start_and_reuse(self):
-        self.run.side_effect = lambda *args, stdout, **kwargs: stdout.write("bootstrap output\n")
+        self.run.side_effect = lambda *args, stdout, **kwargs: stdout.write(b"bootstrap output\n")
         self.assertEqual(self.start(), self.session)
         self.run.assert_called_once()
         args, kwargs = self.run.call_args
