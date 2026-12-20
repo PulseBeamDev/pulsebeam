@@ -121,9 +121,24 @@ builds do not select it implicitly.
 
 Declared SDK/browser files, toolchains and action arguments remain part of the
 action keys. The cache does not weaken checks or make results from a different
-runtime reusable. Bazel garbage-collects the shared action cache toward 400 GB
-after 30 seconds of server inactivity. This is a background target, not a hard
-quota; builds can temporarily exceed it. Repository contents use Bazel's default
+runtime reusable.
+
+### Manage shared storage
+
+On Linux with the project RC, `./bazel` targets 10% of the disk cache filesystem
+or the available bytes, whichever is smaller. Bazel starts collection after 30
+seconds idle. Check the output base's `java.log` for bytes reclaimed. A busy
+collector may need another idle interval. Override with
+`--experimental_disk_cache_gc_max_size=20G`, for example. The project RC defaults
+to 1 GiB when probing fails or a custom RC prevents launcher sizing.
+
+At startup NativeLink targets 5% of capacity or half the available bytes, whichever
+is smaller, for each of its main and worker content stores. The action store gets
+1% of that calculation on its filesystem. The fallback per content store is
+512 MiB. A manual server's `--cache-bytes` overrides the per-tier default.
+Running workers retain their settings until restarted.
+
+These are eviction targets, not hard quotas. Repository contents use Bazel's default
 14-day unused-entry policy, with the same 30-second idle delay. That policy does
 not bound their size. The separate download cache and worktree output state are
 not covered by the action-cache target. `--disk_cache=` explicitly disables
@@ -150,11 +165,26 @@ execution from disk-cache hits and internal materialization.
 On a trusted single-user Linux x86_64 host, first use needs Python 3,
 OpenSSL 3 or 4 and network access. For bootstrap failures inspect
 `~/.cache/pulsebeam/nativelink/v2/autostart.log`. The service credentials
-there do not isolate processes running as the same user. Before restarting,
+there do not isolate processes running as the same user. The launcher keeps
+the latest 4 to 8 MiB once the log fills. Before restarting,
 finish builds across worktrees and confirm the owner in `autostart.json`
 matches the listener. Never remove live state. Check connectivity with
 `./bazel test --config=nativelink //tools/nativelink:resources_test`;
 a cache hit confirms reachability, not execution.
+
+If you use the dev harness, run `dev wt storage` to compare output, cache and
+log sizes. Shared extents and compression mean the rows do not add up to
+reclaimable space. Check free space separately with `df -h`.
+Old generations and experiments are report-only. A missing lock observation
+does not mean a directory is abandoned. Legacy v1 launchers lock files inside
+the directory itself. Removing it could let two launchers lock different files
+at the same path.
+
+For offline review, stop builds and prevent new starts across all worktrees,
+including older checkouts and manual servers. Verify the exact path, ownership,
+generation, process and lock state. Keep the directory if any are uncertain.
+Retiring confirmed obsolete state requires separate operator approval; neither
+worktree cleanup nor active cache eviction retires it.
 
 ## Entrypoints
 
