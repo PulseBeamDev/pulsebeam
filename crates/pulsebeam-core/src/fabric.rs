@@ -429,6 +429,7 @@ impl Form {
     }
 }
 
+pub mod canonical;
 pub mod media_source;
 pub mod wan;
 

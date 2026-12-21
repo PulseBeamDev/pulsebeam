@@ -1,0 +1,208 @@
+use super::*;
+use Priority::*;
+
+const BINDING: Binding = Binding {
+    profile: Profile::Av1,
+    primary: 7,
+    repair: Some(8),
+};
+const MAX: Budget = Budget(1232);
+const DD: &[u8] = &[0xc0, 0, 42, 0x22, 0x60];
+const IMAGE: &[u8] = &[
+    0x90, 0xe1, 3, 32, 0, 0, 0, 1, 0, 0, 0, 7, 0xbe, 0xde, 0, 4, 0x16, 0, 0, 0, 0, 0, 42, 3, 0x24,
+    0xc0, 0, 42, 0x22, 0x60, 0, 0, 9,
+];
+
+#[test]
+fn literal_blocks_and_independent_sequences() {
+    let (packet, tx) = BINDING.decode(MAX, IMAGE).unwrap();
+    assert_eq!(
+        tx,
+        Transmission {
+            sequence: 800,
+            osn: None
+        }
+    );
+    assert_eq!(packet.position.get(), 42);
+    assert_eq!(packet.dd, Dependencies::new(3, DD).unwrap());
+    let mut out = vec![];
+    BINDING.write(MAX, packet, tx, &mut out).unwrap();
+    assert_eq!(out, IMAGE);
+    BINDING
+        .write(
+            MAX,
+            Original {
+                dd: Dependencies::NONE,
+                ..packet
+            },
+            tx,
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(
+        &out[12..],
+        &[0xbe, 0xde, 0, 2, 0x16, 0, 0, 0, 0, 0, 42, 0, 9]
+    );
+    assert_eq!(Position::new(1 << 48), None);
+    for (pt, rtx) in [(96, 99), (97, 100), (98, 101), (102, 103)] {
+        let profile = Profile::from_pt(pt).unwrap();
+        let binding = Binding { profile, ..BINDING };
+        assert_eq!(profile.clock_rate(), if pt == 96 { 48000 } else { 90000 });
+        for dd in [
+            Dependencies::NONE,
+            packet.dd,
+            Dependencies::new(32, &[0xff; 17]).unwrap(),
+        ] {
+            let packet = Original {
+                profile,
+                dd,
+                position: Position::new((1 << 48) - 1).unwrap(),
+                ..packet
+            };
+            for osn in [None, Some(800)] {
+                let tx = Transmission { sequence: 12, osn };
+                binding.write(MAX, packet, tx, &mut out).unwrap();
+                assert_eq!(out[1] & 127, if osn.is_some() { rtx } else { pt });
+                if dd.bytes().len() == 17 {
+                    assert_eq!(&out[12..18], &[16, 0, 0, 7, 1, 7]);
+                }
+                assert_eq!(binding.decode(MAX, &out), Ok((packet, tx)));
+            }
+        }
+    }
+    for pt in [95, 99, 100, 101, 103, 104, 106, 108, 110] {
+        assert!(Profile::from_pt(pt).is_err());
+    }
+}
+
+#[test]
+fn invalid_envelope_does_not_produce_an_original() {
+    for (offset, value) in [
+        (0, 0x80),
+        (0, 0xb0),
+        (0, 0x91),
+        (1, 96),
+        (11, 9),
+        (11, 8),
+        (16, 0x15),
+        (16, 0x36),
+        (23, 0),
+        (23, 33),
+        (23, 6),
+        (24, 0x14),
+        (24, 0x21),
+        (24, 0x2f),
+        (30, 0x20),
+    ] {
+        let mut image = IMAGE.to_vec();
+        image[offset] = value;
+        assert!(BINDING.decode(MAX, &image).is_err(), "{offset} {value}");
+    }
+    let mut image = IMAGE.to_vec();
+    image[30] = 0x30;
+    assert_eq!(BINDING.decode(MAX, &image), BINDING.decode(MAX, IMAGE));
+}
+
+#[test]
+fn protected_limits_include_both_extension_headers_and_osn() {
+    assert!(Budget::new(511).is_err());
+    assert!(Budget::new(1233).is_err());
+    for (len, cap) in [
+        (5, 1182),
+        (8, 1178),
+        (12, 1174),
+        (16, 1170),
+        (17, 1170),
+        (255, 930),
+    ] {
+        let bytes = vec![0xff; len];
+        let dd = Dependencies::new(3, &bytes).unwrap();
+        for repair in [false, true] {
+            let limit = if repair { cap } else { cap + 2 };
+            assert_eq!(MAX.protected_len(dd, limit, repair), Ok(1232));
+            assert!(MAX.protected_len(dd, limit + 1, repair).is_err());
+        }
+    }
+    let short = Dependencies::new(3, DD).unwrap();
+    let long = Dependencies::new(14, &[0xff; 8]).unwrap();
+    assert_eq!(MAX.protected_len(short, 1180, false), Ok(1228));
+    assert_eq!(MAX.protected_len(short, 1180, true), Ok(1230));
+    assert_eq!(MAX.protected_len(long, 1180, false), Ok(1232));
+    assert!(MAX.protected_len(long, 1180, true).is_err());
+    assert_eq!(
+        Budget::new(512).unwrap().protected_len(
+            Dependencies::new(1, &[0xff; 255]).unwrap(),
+            210,
+            true
+        ),
+        Ok(512)
+    );
+}
+
+#[test]
+fn selection_uses_original_slot_indices_and_only_this_fragment() {
+    let dd = Dependencies::new(3, DD).unwrap();
+    assert_eq!(dd.select(0), None);
+    for (d, priority) in [
+        (1, ShedFirst),
+        (2, Prune),
+        (4, Protect),
+        (5, Protect),
+        (8, Ordinary),
+        (u32::MAX, Protect),
+    ] {
+        assert_eq!(
+            dd.select(d),
+            Some(Decision {
+                priority,
+                invalid_selection: d == 8
+            })
+        );
+    }
+    let suffix = &[0xc0, 3, 0xe8, 0x32, 0xc6, 0xa0];
+    for (count, priority) in [(2, ShedFirst), (5, Protect)] {
+        assert_eq!(
+            Dependencies::new(count, suffix)
+                .unwrap()
+                .select(u32::MAX)
+                .unwrap()
+                .priority,
+            priority
+        );
+    }
+    for flags in [0x80, 0x67] {
+        assert_eq!(
+            Dependencies::new(3, &[0, 0, 42, flags, 0x40])
+                .unwrap()
+                .select(2)
+                .unwrap()
+                .priority,
+            Protect
+        );
+    }
+    for bytes in [&[0, 0, 42][..], &[0, 0, 42, 0]] {
+        assert_eq!(
+            Dependencies::new(3, bytes)
+                .unwrap()
+                .select(1)
+                .unwrap()
+                .priority,
+            Ordinary
+        );
+    }
+    let mut middle = [0; 12];
+    middle[3] = 0x20;
+    assert_eq!(
+        Dependencies::new(32, &middle)
+            .unwrap()
+            .select(u32::MAX)
+            .unwrap()
+            .priority,
+        Ordinary
+    );
+    middle[11] = 0x18;
+    let dd = Dependencies::new(32, &middle).unwrap();
+    assert_eq!(dd.select(0x80000002).unwrap().priority, Protect);
+    assert_eq!(dd.select(0x40000002).unwrap().priority, Prune);
+    assert!(Dependencies::new(32, &middle[..11]).is_err());
+}

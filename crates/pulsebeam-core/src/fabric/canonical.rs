@@ -1,0 +1,359 @@
+//! Fabric v0 normalized originals and per-binding RTP images (Fabric RFC §11).
+use super::{MAX_UDP_PAYLOAD_BYTES, SRTP_GCM_TAG_BYTES, WireError};
+use crate::packet::{RtpPacket, split_rtx};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Profile {
+    Opus = 96,
+    Av1 = 97,
+    Opaque = 98,
+    H264 = 102,
+}
+
+impl Profile {
+    pub const fn from_pt(pt: u8) -> Result<Self, WireError> {
+        match pt {
+            96 => Ok(Self::Opus),
+            97 => Ok(Self::Av1),
+            98 => Ok(Self::Opaque),
+            102 => Ok(Self::H264),
+            _ => Err(WireError::PayloadType),
+        }
+    }
+
+    pub const fn rtx(self) -> u8 {
+        match self {
+            Self::Opus => 99,
+            Self::Av1 => 100,
+            Self::Opaque => 101,
+            Self::H264 => 103,
+        }
+    }
+
+    pub const fn clock_rate(self) -> u32 {
+        match self {
+            Self::Opus => 48_000,
+            _ => 90_000,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Position([u8; 6]);
+
+impl Position {
+    pub const fn new(n: u64) -> Option<Self> {
+        match n.to_be_bytes() {
+            [0, 0, a, b, c, d, e, f] => Some(Self([a, b, c, d, e, f])),
+            _ => None,
+        }
+    }
+
+    pub const fn get(self) -> u64 {
+        let [a, b, c, d, e, f] = self.0;
+        u64::from_be_bytes([0, 0, a, b, c, d, e, f])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    Prune,
+    ShedFirst,
+    Ordinary,
+    Protect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Decision {
+    pub priority: Priority,
+    pub invalid_selection: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dependencies<'a> {
+    count: u8,
+    bytes: &'a [u8],
+}
+
+impl<'a> Dependencies<'a> {
+    pub const NONE: Self = Self {
+        count: 0,
+        bytes: &[],
+    };
+
+    pub fn new(count: u8, bytes: &'a [u8]) -> Result<Self, WireError> {
+        if !(1..=32).contains(&count) || !(3..=255).contains(&bytes.len()) {
+            return Err(WireError::ExtensionValue);
+        }
+        if bytes.get(3).is_some_and(|flags| flags & 0xe0 == 0x20)
+            && bytes.len() < (29usize.strict_add(usize::from(count).strict_mul(2))).div_ceil(8)
+        {
+            return Err(WireError::ExtensionValue);
+        }
+        Ok(Self { count, bytes })
+    }
+
+    pub const fn count(self) -> u8 {
+        self.count
+    }
+    pub const fn bytes(self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Caller supplies the current authorized branch selection. Zero withdraws it.
+    pub fn select(self, demand: u32) -> Option<Decision> {
+        if demand == 0 {
+            return None;
+        }
+        let result = |priority| {
+            Some(Decision {
+                priority,
+                invalid_selection: false,
+            })
+        };
+        let Some(&flags) = self.bytes.get(3) else {
+            return result(Priority::Ordinary);
+        };
+        if flags & 0xc0 != 0 {
+            return result(Priority::Protect);
+        }
+        if flags & 0x20 == 0 {
+            return result(Priority::Ordinary);
+        }
+        let whole = demand == u32::MAX;
+        if !whole && demand.checked_shr(u32::from(self.count)).unwrap_or(0) != 0 {
+            return Some(Decision {
+                priority: Priority::Ordinary,
+                invalid_selection: true,
+            });
+        }
+        let mut priority = if whole {
+            Priority::Ordinary
+        } else {
+            Priority::Prune
+        };
+        // Only the 001xx prefix puts the vector immediately after the flags.
+        let mut bits = self
+            .bytes
+            .iter()
+            .flat_map(|byte| (0..8).rev().map(move |bit| (byte >> bit) & 1))
+            .skip(29);
+        for i in 0..self.count {
+            let value = (bits.next()? << 1) | bits.next()?;
+            if demand & (1u32 << i) != 0 {
+                match value {
+                    0 => (),
+                    1 => priority = Priority::ShedFirst,
+                    _ => return result(Priority::Protect),
+                }
+            }
+        }
+        result(priority)
+    }
+
+    fn element_bytes(self) -> usize {
+        match self.bytes.len() {
+            0 => 8,
+            n @ 1..=16 => n.strict_add(9),
+            n => n.strict_add(11),
+        }
+        .next_multiple_of(4)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget(u16);
+
+impl Budget {
+    pub fn new(bytes: u16) -> Result<Self, WireError> {
+        (512..=MAX_UDP_PAYLOAD_BYTES)
+            .contains(&bytes)
+            .then_some(Self(bytes))
+            .ok_or(WireError::Oversize)
+    }
+
+    fn check(self, plaintext: usize) -> Result<usize, WireError> {
+        let protected = plaintext
+            .checked_add(SRTP_GCM_TAG_BYTES)
+            .ok_or(WireError::Oversize)?;
+        (protected <= usize::from(self.0))
+            .then_some(protected)
+            .ok_or(WireError::Oversize)
+    }
+
+    /// Can be checked before allocating an original position.
+    pub fn protected_len(
+        self,
+        dd: Dependencies<'_>,
+        payload: usize,
+        repair: bool,
+    ) -> Result<usize, WireError> {
+        if payload == 0 {
+            return Err(WireError::PayloadLength);
+        }
+        let header = dd.element_bytes().strict_add(if repair { 18 } else { 16 });
+        self.check(payload.checked_add(header).ok_or(WireError::Oversize)?)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Original<'a> {
+    pub position: Position,
+    pub profile: Profile,
+    pub marker: bool,
+    pub timestamp: u32,
+    pub dd: Dependencies<'a>,
+    pub payload: &'a [u8],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Transmission {
+    pub sequence: u16,
+    /// The primary hop sequence, only for a repair.
+    pub osn: Option<u16>,
+}
+
+/// Supplied by the authenticated association for one publication and direction.
+#[derive(Clone, Copy, Debug)]
+pub struct Binding {
+    pub profile: Profile,
+    pub primary: u32,
+    pub repair: Option<u32>,
+}
+
+impl Binding {
+    fn stream(self, repair: bool) -> Result<(u32, u8), WireError> {
+        if self.repair == Some(self.primary) {
+            return Err(WireError::RouteKey);
+        }
+        if repair {
+            Ok((self.repair.ok_or(WireError::RouteKey)?, self.profile.rtx()))
+        } else {
+            Ok((self.primary, self.profile as u8))
+        }
+    }
+
+    pub fn write(
+        self,
+        budget: Budget,
+        packet: Original<'_>,
+        tx: Transmission,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WireError> {
+        if packet.profile != self.profile {
+            return Err(WireError::PayloadType);
+        }
+        if self.profile == Profile::Opaque && !packet.marker {
+            return Err(WireError::Header);
+        }
+        let repair = tx.osn.is_some();
+        let (ssrc, pt) = self.stream(repair)?;
+        let dd = packet.dd;
+        let size = budget
+            .protected_len(dd, packet.payload.len(), repair)?
+            .strict_sub(SRTP_GCM_TAG_BYTES);
+        let length = u8::try_from(dd.bytes.len()).map_err(|_| WireError::ExtensionValue)?;
+        let words =
+            u16::try_from(dd.element_bytes() / 4).map_err(|_| WireError::ExtensionLayout)?;
+        out.clear();
+        out.reserve(size);
+        out.extend([0x90, pt | (u8::from(packet.marker) << 7)]);
+        out.extend(tx.sequence.to_be_bytes());
+        out.extend(packet.timestamp.to_be_bytes());
+        out.extend(ssrc.to_be_bytes());
+        let two = length > 16;
+        out.extend(if two { [0x10, 0] } else { [0xbe, 0xde] });
+        out.extend(words.to_be_bytes());
+        if two {
+            out.extend([1, 7]);
+        } else {
+            out.push(0x16);
+        }
+        out.extend(packet.position.0);
+        out.push(dd.count);
+        if length != 0 {
+            if two {
+                out.extend([2, length]);
+            } else {
+                out.push(0x20 | length.strict_sub(1));
+            }
+            out.extend_from_slice(dd.bytes);
+        }
+        out.resize(16usize.strict_add(dd.element_bytes()), 0);
+        if let Some(osn) = tx.osn {
+            out.extend(osn.to_be_bytes());
+        }
+        out.extend_from_slice(packet.payload);
+        debug_assert_eq!(out.len(), size);
+        Ok(())
+    }
+
+    /// Decode after authentication and transport replay checks.
+    pub fn decode(
+        self,
+        budget: Budget,
+        bytes: &[u8],
+    ) -> Result<(Original<'_>, Transmission), WireError> {
+        budget.check(bytes.len())?;
+        let rtp = RtpPacket::parse(bytes).map_err(|_| WireError::Header)?;
+        if bytes.first() != Some(&0x90)
+            || !matches!(rtp.extension_profile(), Some(0xbede | 0x1000))
+            || self.profile == Profile::Opaque && !rtp.marker()
+        {
+            return Err(WireError::Header);
+        }
+        let repair = rtp.ssrc() != self.primary;
+        let (ssrc, pt) = self.stream(repair)?;
+        if ssrc != rtp.ssrc() {
+            return Err(WireError::RouteKey);
+        }
+        if pt != rtp.payload_type() {
+            return Err(WireError::PayloadType);
+        }
+        let mut identity = None;
+        let mut descriptor = None;
+        for element in rtp.extensions().map_err(|_| WireError::ExtensionLayout)? {
+            match element.id() {
+                1 if identity.is_none() => identity = Some(element.value()),
+                2 if descriptor.is_none() => descriptor = Some(element.value()),
+                0..=2 => return Err(WireError::ExtensionLayout),
+                _ => (),
+            }
+        }
+        let Some(&[a, b, c, d, e, f, count]) = identity else {
+            return Err(WireError::ExtensionLayout);
+        };
+        let dd = match (count, descriptor) {
+            (0, None) => Dependencies::NONE,
+            (_, Some(value)) => Dependencies::new(count, value)?,
+            _ => return Err(WireError::ExtensionValue),
+        };
+        let (osn, payload) = if repair {
+            let (osn, payload) = split_rtx(rtp.payload()).ok_or(WireError::PayloadLength)?;
+            (Some(osn), payload)
+        } else {
+            (None, rtp.payload())
+        };
+        if payload.is_empty() {
+            return Err(WireError::PayloadLength);
+        }
+        Ok((
+            Original {
+                position: Position([a, b, c, d, e, f]),
+                profile: self.profile,
+                marker: rtp.marker(),
+                timestamp: rtp.timestamp(),
+                dd,
+                payload,
+            },
+            Transmission {
+                sequence: rtp.sequence(),
+                osn,
+            },
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests;
