@@ -643,7 +643,7 @@ fn wan_av1_entry_waits_for_the_selected_picture_end() {
             DependencyDescriptor, DependencyDescriptorWriter, FrameDependencyTemplate,
             TemplateDependencyStructure,
         },
-        fabric::{Extension, ExtensionKind, Header, OwnedPacket, Profile, wan::Window},
+        fabric::{Extension, ExtensionKind, Header, OwnedPacket, Profile, wan::MediaBinding},
         identity::TrackKind,
     };
     use pulsebeam_link::LinkControl;
@@ -677,7 +677,8 @@ fn wan_av1_entry_waits_for_the_selected_picture_end() {
         )
         .unwrap();
     let mut link = LinkControl::new().unwrap();
-    let window = Window::new(Profile::Av1, 0, 1, std::num::NonZeroU32::MIN, kind.bit()).unwrap();
+    let media_binding =
+        MediaBinding::new(Profile::Av1, 1, std::num::NonZeroU32::MIN, kind.bit()).unwrap();
     let association = link.reserve_network_id().unwrap();
     let cutoff = link.reserve_wan_binding(association).unwrap();
     let base = FrameDependencyTemplate {
@@ -738,10 +739,10 @@ fn wan_av1_entry_waits_for_the_selected_picture_end() {
                     ingress: pulsebeam_link::FabricIngress {
                         association,
                         key: pulsebeam_link::NodeRouteKey::from_bytes(
-                            window.ssrc().get().to_be_bytes(),
+                            media_binding.ssrc().get().to_be_bytes(),
                         ),
                     },
-                    window,
+                    media_binding,
                     path: crate::link::wan_host::ReceiveGate::fixture(cutoff.clone()),
                     expires: now + crate::fabric::MAX_AGE,
                     capture: None,

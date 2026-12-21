@@ -50,14 +50,14 @@ struct Flight {
     expires: Instant,
 }
 
-pub(in crate::control::controller) struct Window {
+pub(in crate::control::controller) struct MediaBinding {
     order: Order,
     after: Option<ParticipantId>,
     expires: Instant,
     result: owner::NeighborWindow,
 }
 
-impl Window {
+impl MediaBinding {
     fn matches(&self, order: Order) -> bool {
         self.order.same_read(order)
             && order
@@ -88,7 +88,7 @@ impl Window {
     }
 }
 
-impl RoomRead for Window {
+impl RoomRead for MediaBinding {
     fn scope(&self) -> ReadScope {
         self.order.demand.watch.scope
     }
@@ -119,7 +119,7 @@ impl RoomRead for Window {
 
 #[derive(Default)]
 pub(in crate::control::controller) struct Reads {
-    windows: BTreeMap<WatchKey, Window>,
+    windows: BTreeMap<WatchKey, MediaBinding>,
     flight: Option<Flight>,
     serial: u64,
     last_sent: Option<WatchKey>,
@@ -130,7 +130,7 @@ impl Reads {
         &self,
         order: Order,
         now: Instant,
-    ) -> Option<&Window> {
+    ) -> Option<&MediaBinding> {
         self.windows
             .get(&order.demand.key())
             .filter(|window| now < window.expires && window.matches(order))
@@ -261,7 +261,7 @@ impl Reads {
             } => Some(scanned_through.as_str()) > lower_bound,
             owner::NeighborWindow::Exhausted { .. } => true,
         };
-        let window = Window {
+        let window = MediaBinding {
             order,
             after: floor,
             expires: now.checked_add(WINDOW_TTL)?,

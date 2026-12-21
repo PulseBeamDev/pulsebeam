@@ -24,7 +24,7 @@ use super::{
     forwarding::{Links, Router, Ticket},
     media_permit,
 };
-use crate::control::controller::peer_ownership::relay::wan_source::WanSourceWindow;
+use crate::control::controller::peer_ownership::relay::wan_source::WanSource;
 
 const GET: &[u8] = &[1, 0x16, 0];
 const REPLY: &[u8] = &[1, 0x16, 1];
@@ -146,10 +146,7 @@ pub(super) struct OwnerReads {
     queued: Vec<(Ticket, Get)>,
     pending: Vec<Pending>,
     replies: Vec<(Ticket, Reply)>,
-    anchors: BTreeMap<
-        crate::control::controller::peer_ownership::relay::Key,
-        (WanSourceWindow, Instant),
-    >,
+    anchors: BTreeMap<crate::control::controller::peer_ownership::relay::Key, (WanSource, Instant)>,
 }
 
 impl OwnerReads {
@@ -284,19 +281,14 @@ impl OwnerReads {
             let row = match pending.sample.try_recv() {
                 Err(oneshot::error::TryRecvError::Empty) => return true,
                 Ok(Some(sample)) => {
-                    let mut source = WanSourceWindow::from_sample(
-                        pending.room,
-                        pending.publisher,
-                        sample.sequence,
-                    )
-                    .with_projection(sample.timing)
-                    .with_ladder(sample.ladder);
+                    let mut source =
+                        WanSource::from_sample(pending.room, pending.publisher, sample.sequence)
+                            .with_projection(sample.timing)
+                            .with_ladder(sample.ladder);
                     let scope = source.scope();
                     if let Some((previous, until)) = self.anchors.get_mut(&scope) {
-                        if previous.publisher == source.publisher
-                            && previous.window_start == source.window_start
-                        {
-                            source = WanSourceWindow {
+                        if previous.publisher == source.publisher {
+                            source = WanSource {
                                 ladder: source.ladder,
                                 ..*previous
                             };
@@ -350,7 +342,7 @@ fn issue_row(
     tree: &RegionTree,
     origin: Member,
     key: &ApiSigningKey,
-    source: WanSourceWindow,
+    source: WanSource,
     scope: &SubscribeScope,
     wall_now: SystemTime,
 ) -> Option<Row> {

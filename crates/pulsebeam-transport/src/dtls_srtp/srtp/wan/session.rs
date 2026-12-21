@@ -15,7 +15,7 @@ use super::capability::Capability;
 mod history;
 pub use history::Feedback;
 mod routes;
-pub use routes::{LiveDeadline, Opened, Purpose, RepairRequest, Rtx, WindowSpec, WindowTicket};
+pub use routes::{BindingSpec, BindingTicket, LiveDeadline, Opened, Purpose, RepairRequest, Rtx};
 
 use super::{
     Limits, Protector,
@@ -35,7 +35,7 @@ pub enum Error {
     Dtls(pulsebeam_dtls::Error),
     Protection(super::Error),
     Incompatible,
-    Window,
+    MediaBinding,
     Control,
     Time,
     Capacity,
@@ -66,7 +66,7 @@ pub struct Session {
     limits: Limits,
     protector: Option<Protector>,
     path: Option<Path>,
-    windows: routes::Windows,
+    bindings: routes::Bindings,
     history: history::History,
     now: Instant,
     dtls_deadline: Option<Instant>,
@@ -102,7 +102,7 @@ impl Session {
             limits: config.limits,
             protector: None,
             path: None,
-            windows: routes::Windows::default(),
+            bindings: routes::Bindings::default(),
             history: history::History::new(config.binding, now)?,
             now,
             dtls_deadline: Some(now),
@@ -282,14 +282,14 @@ impl Session {
         self.dtls.close();
         self.protector = None;
         self.path = None;
-        self.windows.clear();
+        self.bindings.clear();
         let _ = self.history.sync(None, self.now);
         self.incoming_owner = None;
     }
 
     fn finish(&mut self, result: Result<(), Error>) -> Result<(), Error> {
         let result = result.and_then(|()| {
-            self.prune_windows()?;
+            self.prune_bindings()?;
             self.history.poll(self.now)
         });
         if result.is_err() {

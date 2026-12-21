@@ -58,14 +58,14 @@ pub(crate) struct LiveInput {
     pub incarnation: NonZeroU64,
     pub sequence_anchor: u64,
     pub emission: Emission,
-    pub window: pulsebeam_core::fabric::wan::Window,
+    pub media_binding: pulsebeam_core::fabric::wan::MediaBinding,
 }
 
 impl LiveInput {
-    pub(crate) fn valid_window(self) -> bool {
-        self.window.profile() == self.emission.profile()
-            && self.window.emission() == self.emission.wire_profile().1
-            && self.window.ssrc().get().to_be_bytes() == self.ingress.key.to_bytes()
+    pub(crate) fn valid_binding(self) -> bool {
+        self.media_binding.profile() == self.emission.profile()
+            && self.media_binding.emission() == self.emission.wire_profile().1
+            && self.media_binding.ssrc().get().to_be_bytes() == self.ingress.key.to_bytes()
     }
 }
 
@@ -512,7 +512,7 @@ pub(crate) struct PublicationActor {
     lifecycle: Arc<LifecycleSender>,
 }
 
-/// Adjacent windows share the publication lifetime, never a packet's parent.
+/// Overlapping bindings share the publication lifetime, never a packet's parent.
 #[derive(Clone)]
 #[allow(
     clippy::disallowed_types,
@@ -900,7 +900,7 @@ pub(crate) enum InputDomain {
 pub(crate) struct Parent {
     pub domain: InputDomain,
     pub ingress: pulsebeam_link::FabricIngress,
-    pub window: pulsebeam_core::fabric::wan::Window,
+    pub media_binding: pulsebeam_core::fabric::wan::MediaBinding,
     pub path: crate::link::wan_host::ReturnPath,
     pub expires: Instant,
     pub capture: Option<pulsebeam_clock::deadline::Timing>,
@@ -908,12 +908,12 @@ pub(crate) struct Parent {
 
 type ParentWindow = (
     pulsebeam_link::BindingId,
-    pulsebeam_core::fabric::wan::Window,
+    pulsebeam_core::fabric::wan::MediaBinding,
 );
 
 impl Packet {
-    fn parent_window(&self) -> Option<ParentWindow> {
-        self.parent().map(|p| (p.path.cutoff.id(), p.window))
+    fn parent_binding(&self) -> Option<ParentWindow> {
+        self.parent().map(|p| (p.path.cutoff.id(), p.media_binding))
     }
 
     // Renewing an ingress lease never extends a hole opened on the previous lease.
@@ -966,7 +966,7 @@ impl Packet {
         };
         (self.image.header().position.get() == self.position
             && parent.path.cutoff.is_live()
-            && parent.window.profile() == self.image.header().profile)
+            && parent.media_binding.profile() == self.image.header().profile)
             .then(|| expires.min(parent.expires))
     }
 
@@ -1995,8 +1995,7 @@ impl Driver {
                 return;
             }
             if let Some((_, held)) = next
-                && let Some(parent) = held.ingress.packet.parent()
-                && parent.window.contains(packet.position)
+                && held.ingress.packet.parent().is_some()
                 && let Some(expires) = held.ingress.packet.repair_deadline()
                 && now < expires
                 && publication
@@ -2004,7 +2003,7 @@ impl Driver {
                     .expected(&packet, source.0.initial_sequence)
                     .is_some_and(|low| low <= packet.position)
             {
-                if held.ingress.packet.parent_window() != packet.parent_window() {
+                if held.ingress.packet.parent_binding() != packet.parent_binding() {
                     return;
                 }
                 Packet::limit_parent(&mut packet, expires);

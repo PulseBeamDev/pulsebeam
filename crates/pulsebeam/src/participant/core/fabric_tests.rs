@@ -1327,7 +1327,7 @@ async fn drive_publication_at(
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_publisher() {
     use crate::socket::bindings::FabricRtpFixture;
-    use pulsebeam_core::fabric::{Profile, wan::Window};
+    use pulsebeam_core::fabric::{Profile, wan::MediaBinding};
     use str0m::media::{Direction, KeyframeRequestKind, MediaKind};
 
     let (mut tx, tx_config, tx_leg, tx_mid, tx_pt) =
@@ -1472,8 +1472,7 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
 
     let frames: Vec<_> = std::iter::from_fn(|| observer.try_receive()).collect();
     assert_eq!(frames.len(), 3);
-    let window =
-        Window::from_tuple([3, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 6, 7, 8], 0).unwrap();
+    let media_binding = MediaBinding::from_tuple([102, 0, 5, 6, 7, 8], 0).unwrap();
     let mut large_positions = Vec::new();
     for frame in frames {
         let offer = frame.packet;
@@ -1487,9 +1486,12 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
         assert_eq!(offer.image.payload(), expected);
         let mut image = [0; 1174];
         let sequence = 799 + u16::try_from(large_positions.len()).unwrap();
-        assert_eq!(window.write(sequence, &offer.image, &mut image), Ok(1174));
+        assert_eq!(
+            media_binding.write(sequence, &offer.image, &mut image),
+            Ok(1174)
+        );
         assert_eq!(image[0..2], [0x90, 0xe6]);
-        let (hop, decoded) = window.decode(&image).unwrap();
+        let (hop, decoded) = media_binding.decode(&image).unwrap();
         assert_eq!(hop, sequence);
         assert_eq!(decoded.header().position.get(), offer.position);
         assert!(decoded.same_content(&offer.image));
@@ -3935,7 +3937,7 @@ async fn direct_fabric_transmits_opaque_whole_vp8_and_vp9() {
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn imported_primary_retains_its_parent_until_socket_submission() {
-    use pulsebeam_core::fabric::{Header, OwnedPacket, Profile, wan::Window};
+    use pulsebeam_core::fabric::{Header, OwnedPacket, Profile, wan::MediaBinding};
     use pulsebeam_link::LinkControl;
 
     let DirectVideo {
@@ -3946,7 +3948,7 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
     path.drive_fabric();
     let publisher = import.publisher();
     let mut link = LinkControl::new().unwrap();
-    let window = Window::new(Profile::H264, 0, 0, NonZeroU32::MIN, 0).unwrap();
+    let media_binding = MediaBinding::new(Profile::H264, 0, NonZeroU32::MIN, 0).unwrap();
     let mut lost = None;
     for sequence in 1u32..=7 {
         let association = link.reserve_network_id().unwrap();
@@ -3978,10 +3980,10 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
                 ingress: pulsebeam_link::FabricIngress {
                     association,
                     key: pulsebeam_link::NodeRouteKey::from_bytes(
-                        window.ssrc().get().to_be_bytes(),
+                        media_binding.ssrc().get().to_be_bytes(),
                     ),
                 },
-                window,
+                media_binding,
                 path: gate,
                 expires,
                 capture: None,

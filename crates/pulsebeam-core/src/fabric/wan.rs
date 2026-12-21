@@ -6,20 +6,14 @@ use std::num::{NonZeroU16, NonZeroU32};
 use super::{
     Extension, ExtensionKind, FabricPacket, Header, OwnedPacket, Profile, SRTP_GCM_TAG_BYTES,
     WireError,
-    canonical::{Binding, Budget, Position, Transmission},
+    canonical::{Binding, Budget, Transmission},
 };
 
-mod window_bits;
-
-pub use window_bits::WINDOW_SPAN;
-
 pub const TIMING_REVISION: u8 = 1;
-pub const WINDOW_TUPLE_BYTES: usize = 17;
-pub const WINDOW_REVISION: u8 = 2;
+pub const BINDING_BYTES: usize = 6;
 /// Wire facts for an installed primary. The association owns the RTX pairing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Window {
-    start: Position,
+pub struct MediaBinding {
     ssrc: NonZeroU32,
     profile: Profile,
     repair_pt: u8,
@@ -27,44 +21,13 @@ pub struct Window {
     emission: u16,
 }
 
-impl Window {
-    pub fn from_tuple(tuple: [u8; WINDOW_TUPLE_BYTES], emission: u16) -> Result<Self, WireError> {
-        let [
-            3,
-            WINDOW_REVISION,
-            TIMING_REVISION,
-            profile,
-            a,
-            b,
-            c,
-            d,
-            e,
-            f,
-            g,
-            h,
-            forms,
-            i,
-            j,
-            k,
-            l,
-        ] = tuple
-        else {
-            return Err(WireError::Window);
-        };
-        let profile = match profile {
-            1 => Profile::Opus,
-            2 => Profile::H264,
-            3 => Profile::Av1,
-            5 => Profile::Vp8,
-            6 => Profile::Vp9,
-            7 => Profile::Opaque,
-            _ => return Err(WireError::PayloadType),
-        };
-        let start = u64::from_be_bytes([a, b, c, d, e, f, g, h]);
+impl MediaBinding {
+    pub fn from_tuple(tuple: [u8; BINDING_BYTES], emission: u16) -> Result<Self, WireError> {
+        let [pt, forms, i, j, k, l] = tuple;
+        let profile = Profile::from_pt(pt)?;
         let ssrc = u32::from_be_bytes([i, j, k, l]);
         Self::new(
             profile,
-            start,
             forms,
             NonZeroU32::new(ssrc).ok_or(WireError::RouteKey)?,
             emission,
@@ -73,13 +36,12 @@ impl Window {
 
     pub fn new(
         profile: Profile,
-        start: u64,
         forms: u8,
         ssrc: NonZeroU32,
         emission: u16,
     ) -> Result<Self, WireError> {
-        if Self::start_for(start) != start || !window_bits::valid_policy(forms, emission) {
-            return Err(WireError::Window);
+        if forms & !3 != 0 || emission & !0x03fc != 0 || (forms == 0 && emission != 0) {
+            return Err(WireError::MediaBinding);
         }
         for id in 2..=9 {
             let kind = ExtensionKind::from_id(id)?;
@@ -90,7 +52,6 @@ impl Window {
         let [_, repair_pt] = profile.payload_types()?;
         Ok(Self {
             repair_pt,
-            start: Position::new(start).ok_or(WireError::Window)?,
             ssrc,
             profile,
             forms,
@@ -98,52 +59,17 @@ impl Window {
         })
     }
 
-    pub const fn to_tuple(self) -> [u8; WINDOW_TUPLE_BYTES] {
-        let profile = match self.profile {
-            Profile::Opus => 1,
-            Profile::H264 => 2,
-            Profile::Av1 => 3,
-            Profile::Vp8 => 5,
-            Profile::Vp9 => 6,
-            Profile::Opaque => 7,
-        };
-        let [a, b, c, d, e, f, g, h] = self.start().to_be_bytes();
-        let [i, j, k, l] = self.ssrc.get().to_be_bytes();
-        [
-            3,
-            WINDOW_REVISION,
-            TIMING_REVISION,
-            profile,
-            a,
-            b,
-            c,
-            d,
-            e,
-            f,
-            g,
-            h,
-            self.forms,
-            i,
-            j,
-            k,
-            l,
-        ]
+    pub const fn to_tuple(self) -> [u8; BINDING_BYTES] {
+        let [a, b, c, d] = self.ssrc.get().to_be_bytes();
+        [self.profile as u8, self.forms, a, b, c, d]
     }
 
     pub const fn ssrc(self) -> NonZeroU32 {
         self.ssrc
     }
 
-    pub const fn start_for(position: u64) -> u64 {
-        window_bits::start_for(position)
-    }
-
     pub const fn forms(self) -> u8 {
         self.forms
-    }
-
-    pub const fn start(self) -> u64 {
-        self.start.get()
     }
 
     pub const fn profile(self) -> Profile {
@@ -157,10 +83,6 @@ impl Window {
 
     pub const fn emission(self) -> u16 {
         self.emission
-    }
-
-    pub const fn contains(self, position: u64) -> bool {
-        Self::start_for(position) == self.start()
     }
 
     fn binding(self) -> Binding {

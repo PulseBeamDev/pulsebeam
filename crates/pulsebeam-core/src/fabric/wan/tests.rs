@@ -2,12 +2,12 @@ use super::*;
 
 #[test]
 fn peer_binding_carries_source_gaps_without_spending_a_hop_sequence() {
-    let route = Window::new(Profile::H264, 0, 0, NonZeroU32::MIN, 0).unwrap();
+    let route = MediaBinding::new(Profile::H264, 0, NonZeroU32::MIN, 0).unwrap();
     let mut out = [0; 64];
     for (n, sequence) in [(100, 800), (102, 801), (101, 802)] {
         let image = FabricPacket::new(
             Header {
-                position: Position::new(n).unwrap(),
+                position: crate::fabric::canonical::Position::new(n).unwrap(),
                 timestamp: 42,
                 marker: false,
                 profile: Profile::H264,
@@ -28,7 +28,7 @@ fn peer_binding_carries_source_gaps_without_spending_a_hop_sequence() {
 
 #[test]
 fn described_input_requires_verified_target_count() {
-    let route = Window::new(Profile::Opus, 0, 1, NonZeroU32::MIN, 4).unwrap();
+    let route = MediaBinding::new(Profile::Opus, 1, NonZeroU32::MIN, 4).unwrap();
     let image = FabricPacket::new(
         Header {
             position: 42u32.into(),

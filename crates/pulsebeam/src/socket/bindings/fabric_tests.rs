@@ -8,7 +8,7 @@ use crate::{
 };
 
 #[test]
-fn imported_images_retain_their_exact_parent_across_window_rollover() {
+fn imported_images_retain_their_exact_parent_across_binding_replacement() {
     use pulsebeam_link::{FabricIngress, LinkControl, NodeRouteKey};
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
@@ -21,9 +21,8 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
     let association = link.reserve_network_id().unwrap();
     let binding = link.reserve_wan_binding(association).unwrap();
     let adjacent = link.reserve_wan_binding(association).unwrap();
-    let window = pulsebeam_core::fabric::wan::Window::new(
+    let media_binding = pulsebeam_core::fabric::wan::MediaBinding::new(
         Profile::Opus,
-        1 << 32,
         0,
         std::num::NonZeroU32::new(0x0100_0000).unwrap(),
         0,
@@ -38,7 +37,7 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
         incarnation: std::num::NonZeroU64::MIN,
         sequence_anchor: 0,
         emission: Emission::new(Profile::Opus, &[]).unwrap(),
-        window,
+        media_binding,
     };
     let mut control = crate::fabric::Control::new();
     let mut launched = control.capture_publication_actor();
@@ -77,7 +76,7 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
         .unwrap()
     };
     let received = |packet,
-                    window: pulsebeam_core::fabric::wan::Window,
+                    media_binding: pulsebeam_core::fabric::wan::MediaBinding,
                     position,
                     cutoff|
      -> crate::fabric::SharedPacket {
@@ -87,11 +86,11 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
             now,
             crate::fabric::Parent {
                 ingress: FabricIngress {
-                    key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
+                    key: NodeRouteKey::from_bytes(media_binding.ssrc().get().to_be_bytes()),
                     ..input.ingress
                 },
                 expires: now + std::time::Duration::from_millis(50),
-                window,
+                media_binding,
                 path: crate::link::wan_host::ReceiveGate::fixture(cutoff),
                 domain: crate::fabric::InputDomain::Full,
                 capture: None,
@@ -99,7 +98,7 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
         )
         .into()
     };
-    let image = || received(packet(), window, position, binding.clone());
+    let image = || received(packet(), media_binding, position, binding.clone());
     let capture = pulsebeam_clock::deadline::Timing {
         instant: pulsebeam_clock::time::GlobalInstant::from_nanos(0),
         absolute_uncertainty_ns: None,
@@ -118,7 +117,7 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
     assert_eq!(timing.capture_for(1, packet().header().timestamp), None);
     assert_eq!(timing.capture_for(position, 1), None);
     let first = image();
-    assert!(!received(packet(), window, 1, binding.clone()).live(now));
+    assert!(!received(packet(), media_binding, 1, binding.clone()).live(now));
     publisher.publish(first.clone());
     publisher.publish(first);
     crate::fabric::turn(&mut actor);
@@ -130,10 +129,9 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
     );
     assert!(inbox.try_receive().is_none());
     let next_ssrc = std::num::NonZeroU32::new(0x0200_0000).unwrap();
-    let next_start = window.start() + pulsebeam_core::fabric::wan::WINDOW_SPAN;
+    let next_start = position + 1;
     let next_window =
-        pulsebeam_core::fabric::wan::Window::new(Profile::Opus, next_start, 0, next_ssrc, 0)
-            .unwrap();
+        pulsebeam_core::fabric::wan::MediaBinding::new(Profile::Opus, 0, next_ssrc, 0).unwrap();
 
     let next_image = |position| {
         received(
@@ -829,7 +827,7 @@ impl FabricRtpFixture {
 fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     use std::num::NonZeroU32;
 
-    use pulsebeam_core::fabric::wan::Window;
+    use pulsebeam_core::fabric::wan::MediaBinding;
     use pulsebeam_runtime::time::Duration;
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
@@ -837,26 +835,20 @@ fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
     let publication =
         crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Video, "video");
     let emission = Emission::new(Profile::H264, &[]).unwrap();
-    let window = Window::new(Profile::H264, 0, 0, NonZeroU32::new(7).unwrap(), 0).unwrap();
+    let media_binding =
+        MediaBinding::new(Profile::H264, 0, NonZeroU32::new(7).unwrap(), 0).unwrap();
     let expires_at = start + Duration::from_secs(4);
-    let (mut fixture, peer, tx) = crate::link::wan_host::SendFixture::new(window, expires_at);
+    let (mut fixture, peer, tx) =
+        crate::link::wan_host::SendFixture::new(media_binding, expires_at);
     let tx = fixture.publisher(peer, &tx);
     let now = Instant::now();
-    let position = window.start();
+
     let lifetime = tx.cutoff();
     let parent = crate::link::wan_host::ParentSend {
         cutoff: lifetime,
-        window,
+        media_binding,
     };
-    assert!(
-        parent
-            .refresh(
-                position + pulsebeam_core::fabric::wan::WINDOW_SPAN,
-                expires_at
-            )
-            .is_none()
-    );
-    let request = parent.refresh(position, expires_at).unwrap();
+    let request = parent.refresh(expires_at).unwrap();
     assert!(!tx.request_refresh(request.clone(), now));
     let (_control, actor, driver) = crate::fabric::Control::fixture(publication);
     let (signal, mut inbox) =

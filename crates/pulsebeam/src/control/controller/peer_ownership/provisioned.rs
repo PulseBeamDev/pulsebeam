@@ -24,7 +24,7 @@ use super::{
         },
         wire,
     },
-    relay::{self, interest, wan_source::WanSourceWindow, wan_transit},
+    relay::{self, interest, wan_source::WanSource, wan_transit},
     transfer::{self, Frame},
 };
 
@@ -216,7 +216,7 @@ struct PendingImage {
     revision: NonZeroU64,
     expires: Instant,
     wan_samples: Vec<WanSample>,
-    wan_sources: Vec<WanSourceWindow>,
+    wan_sources: Vec<WanSource>,
 }
 
 type InterestKey = (EndpointKey, PublicationKey);
@@ -262,7 +262,7 @@ struct Association {
     pending_image: Option<PendingImage>,
     standby_cursor: usize,
     local_wan_receipts: Box<[super::relay::fabric::WanLiveRouteAck]>,
-    local_wan_sources: Box<[WanSourceWindow]>,
+    local_wan_sources: Box<[WanSource]>,
     offer_cut: u64,
     wan_sends: super::relay::wan_send::Sends,
     transit_advertisements: Vec<wan_transit::Advertisement>,
@@ -330,7 +330,7 @@ impl Peer {
         &self,
         order: client::Order,
         now: Instant,
-    ) -> Option<&client::Window> {
+    ) -> Option<&client::MediaBinding> {
         self.association.as_ref()?.catalog_reads.window(order, now)
     }
 
@@ -675,7 +675,7 @@ impl Association {
                 .retain_mut(|((room, publisher), receipt)| match receipt.try_recv() {
                     Ok(Some(sample)) => {
                         pending.wan_sources.push(
-                            WanSourceWindow::from_sample(*room, *publisher, sample.sequence)
+                            WanSource::from_sample(*room, *publisher, sample.sequence)
                                 .with_projection(sample.timing)
                                 .with_ladder(sample.ladder),
                         );
@@ -704,7 +704,7 @@ impl Association {
         &mut self,
         actor: &mut ControllerActor,
         revision: NonZeroU64,
-        mut wan_sources: Vec<WanSourceWindow>,
+        mut wan_sources: Vec<WanSource>,
         now: Instant,
     ) {
         let Some(Authority::Provisioned(trust)) = actor.receipt_trust.as_ref() else {
@@ -734,7 +734,7 @@ impl Association {
             source.origin = origin;
             source.lineage = Some(lineage);
         }
-        let mut wan_sources = super::relay::wan_source::plan_windows(
+        let mut wan_sources = super::relay::wan_source::plan_sources(
             wan_sources,
             &self.local_wan_sources,
             super::relay::LIMIT,
@@ -767,7 +767,7 @@ impl Association {
             }
             if !wan_sources
                 .iter()
-                .any(|source| source.same_window(advertisement.source))
+                .any(|source| source.same_source(advertisement.source))
             {
                 wan_sources.push(advertisement.source);
             }
@@ -813,7 +813,7 @@ impl Association {
                     .routes
                     .iter()
                     .filter_map(|ack| {
-                        let label = ack.window.ssrc();
+                        let label = ack.media_binding.ssrc();
                         self.wan_sends
                             .retired(label)
                             .then_some(label.get().to_be_bytes())
@@ -883,7 +883,7 @@ impl Association {
             Some((endpoint, Some(_))) => Included(endpoint),
             None => Unbounded,
         };
-        // Ownership can precede a media window. Walk the current source
+        // Ownership can precede a media binding. Walk the current source
         // index, not just installed relay routes. None ends a publisher.
         let mut candidates = actor
             .peer_ownership
@@ -1699,12 +1699,12 @@ impl ControllerActor {
                     };
                     if advertisements
                         .iter()
-                        .any(|old| old.source.same_window(source))
+                        .any(|old| old.source.same_source(source))
                     {
                         continue;
                     }
                     let mut ad = wan_transit::Advertisement {
-                        source: WanSourceWindow {
+                        source: WanSource {
                             lineage: Some(lineage),
                             offer_cut: None,
                             ..source
@@ -1726,7 +1726,7 @@ impl ControllerActor {
                     let demanded = !regional
                         || (outbound.has_live_view(now)
                             && outbound.local_wan_sources.iter().any(|offered| {
-                                offered.same_window(ad.source)
+                                offered.same_source(ad.source)
                                     && offered.offer_cut == ad.source.offer_cut
                             })
                             && outbound.remote_wan.as_ref().is_some_and(|(until, image)| {

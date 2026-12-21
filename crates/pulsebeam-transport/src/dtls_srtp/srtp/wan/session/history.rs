@@ -12,7 +12,7 @@ use pulsebeam_feedback::{
     SenderConfig, SpaceId,
 };
 
-use super::{Binding, Error, Lease, Purpose, RepairRequest, Send, Session, WindowTicket};
+use super::{Binding, BindingTicket, Error, Lease, Purpose, RepairRequest, Send, Session};
 use crate::dtls_srtp::wan::{
     Direction, SrtpError,
     feedback::{MAX_METRICS, Report, validate},
@@ -318,7 +318,7 @@ impl History {
         for (base, timestamp, report) in reports {
             let (metrics, tail) = rest
                 .split_at_checked(report.metrics().len())
-                .ok_or(Error::Window)?;
+                .ok_or(Error::MediaBinding)?;
             rest = tail;
             if self
                 .remote_clock
@@ -353,7 +353,7 @@ impl History {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Feedback {
     Nack(RepairRequest),
-    Pli(WindowTicket),
+    Pli(BindingTicket),
 }
 
 impl Session {
@@ -370,17 +370,17 @@ impl Session {
         if !due(&self.history) || self.lease(now).is_none() {
             return Ok(());
         }
-        // A window expiring at the deadline no longer requires feedback.
-        self.prune_windows()?;
+        // A binding expiring at the deadline no longer requires feedback.
+        self.prune_bindings()?;
         if due(&self.history) {
             // Missing media reports invalidate the path proof, not the
             // authenticated control association. Fence every old ticket before
             // accepting another reply, including one for an outstanding probe.
             self.path
                 .as_mut()
-                .ok_or(Error::Window)?
+                .ok_or(Error::MediaBinding)?
                 .invalidate(now, self.binding);
-            self.prune_windows()?;
+            self.prune_bindings()?;
         }
         Ok(())
     }
@@ -392,17 +392,17 @@ impl Session {
         wire: &[u8],
     ) -> Result<Vec<Feedback>, Error> {
         if binding != self.binding || self.lease(now).is_none() {
-            return Err(Error::Window);
+            return Err(Error::MediaBinding);
         }
         self.advance(now)?;
         self.enforce_feedback_deadline(now)?;
         if self.lease(now).is_none() {
-            return Err(Error::Window);
+            return Err(Error::MediaBinding);
         }
         let (plaintext, index) = self
             .protector
             .as_mut()
-            .ok_or(Error::Window)?
+            .ok_or(Error::MediaBinding)?
             .open_rtcp(wire)
             .map_err(Error::Protection)?;
         let invalid = |_| Error::Protection(SrtpError::InvalidPacket.into());
@@ -414,18 +414,18 @@ impl Session {
             if packet.packet_type() == 205 && packet.count() == 11 {
                 let report =
                     Report::parse(packet).map_err(|error| Error::Protection(error.into()))?;
-                self.feedback_window(Direction::Send, report.ssrc, now)
-                    .ok_or(Error::Window)?;
+                self.feedback_binding(Direction::Send, report.ssrc, now)
+                    .ok_or(Error::MediaBinding)?;
                 let offset = u16::try_from(report.metrics().len().saturating_sub(1))
-                    .map_err(|_| Error::Window)?;
-                let sent = &self.protector.as_ref().ok_or(Error::Window)?.send;
+                    .map_err(|_| Error::MediaBinding)?;
+                let sent = &self.protector.as_ref().ok_or(Error::MediaBinding)?.send;
                 let base = sent
                     .sent_index(report.ssrc.get(), report.begin)
-                    .ok_or(Error::Window)?;
+                    .ok_or(Error::MediaBinding)?;
                 if sent.sent_index(report.ssrc.get(), report.begin.wrapping_add(offset))
                     != base.checked_add(u64::from(offset))
                 {
-                    return Err(Error::Window);
+                    return Err(Error::MediaBinding);
                 }
                 let timestamp = pulsebeam_core::rtp_serial::extend_feedback::<32>(
                     report.timestamp,
@@ -449,7 +449,10 @@ impl Session {
                     if requests.len() >= MAX_REQUESTED_PACKETS {
                         return Err(Error::Capacity);
                     }
-                    requests.push(Feedback::Nack(RepairRequest { window, position }));
+                    requests.push(Feedback::Nack(RepairRequest {
+                        ticket: window,
+                        position,
+                    }));
                 }
             } else if let Some(pli) = packet.pli().map_err(invalid)?
                 && let Some(ssrc) = NonZeroU32::new(pli.media_ssrc())
@@ -471,19 +474,24 @@ impl Session {
         Ok(requests)
     }
 
-    fn feedback_deadline(&mut self, now: Instant, receive: WindowTicket) -> Result<Instant, Error> {
+    fn feedback_deadline(
+        &mut self,
+        now: Instant,
+        receive: BindingTicket,
+    ) -> Result<Instant, Error> {
         self.advance(now)?;
         let spec = receive.spec();
         if spec.direction != Direction::Receive || spec.purpose != Purpose::Live {
-            return Err(Error::Window);
+            return Err(Error::MediaBinding);
         }
-        self.active_deadline(receive, now).ok_or(Error::Window)
+        self.active_deadline(receive, now)
+            .ok_or(Error::MediaBinding)
     }
 
     pub fn send_pli(
         &mut self,
         now: Instant,
-        receive: WindowTicket,
+        receive: BindingTicket,
         send: &mut Send<'_>,
     ) -> Result<bool, Error> {
         let expires = self.feedback_deadline(now, receive)?;
@@ -494,7 +502,7 @@ impl Session {
     pub fn send_nack(
         &mut self,
         now: Instant,
-        receive: WindowTicket,
+        receive: BindingTicket,
         pair: (u16, u16),
         send: &mut Send<'_>,
     ) -> Result<bool, Error> {
@@ -508,7 +516,7 @@ impl Session {
         Ok(self
             .protector
             .as_ref()
-            .ok_or(Error::Window)?
+            .ok_or(Error::MediaBinding)?
             .local
             .reporter
             .get())
@@ -541,19 +549,19 @@ impl Session {
             return Ok(());
         };
         let ssrc = u32::try_from(window.space.0).ok().and_then(NonZeroU32::new);
-        let route = ssrc.and_then(|ssrc| self.feedback_window(Direction::Receive, ssrc, now));
+        let route = ssrc.and_then(|ssrc| self.feedback_binding(Direction::Receive, ssrc, now));
         let Some(spec) = route else {
             let _ = self.history.receive.accept(window, window.count, elapsed);
             return Ok(());
         };
         let begin =
-            u16::try_from(window.base.0 & u64::from(u16::MAX)).map_err(|_| Error::Window)?;
+            u16::try_from(window.base.0 & u64::from(u16::MAX)).map_err(|_| Error::MediaBinding)?;
         validate(begin, window.count).map_err(|error| Error::Protection(error.into()))?;
         let bytes = self
             .history
             .receive
             .encode_ccfb(window, self.reporter()?, elapsed)
-            .map_err(|_| Error::Window)?;
+            .map_err(|_| Error::MediaBinding)?;
         if self.submit_rtcp(now, spec.expires, &bytes, send) {
             let _ = self.history.receive.accept(window, window.count, elapsed);
         } else {

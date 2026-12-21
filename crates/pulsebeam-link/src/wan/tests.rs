@@ -105,8 +105,8 @@ fn open_pair(tx: &mut Driver, rx: &mut Driver, now: Instant, wire: &mut Wire) {
 fn replacement_pin_rejects_retired_credential_before_control_or_media() {
     let now = Instant::now();
     let limits = Limits {
-        active_windows: 1,
-        epoch_windows: 2,
+        active_bindings: 1,
+        epoch_bindings: 2,
     };
     let client = LocalIdentity::generate().unwrap();
     let replacement = LocalIdentity::generate().unwrap();
@@ -136,8 +136,8 @@ fn exact_binding_gates_link_delivery_of_full_position() {
     let ((mut tx, tx_control), (mut rx, mut rx_control)) = link_pair(
         now,
         Limits {
-            active_windows: 1,
-            epoch_windows: 2,
+            active_bindings: 1,
+            epoch_bindings: 2,
         },
     );
     let ownership: Box<[u8]> = Box::new([1, 11, 0x55]);
@@ -146,29 +146,23 @@ fn exact_binding_gates_link_delivery_of_full_position() {
         Err(crate::SendErrorKind::NotReady)
     );
     let mut wire = Wire::new();
-    let window = Window::new(
-        Profile::Opaque,
-        (1 << 47) | 0x18000,
-        1,
-        NonZeroU32::new(0x05060708).unwrap(),
-        0,
-    )
-    .unwrap();
-    let position = window.start() | 0x7fff;
-    let spec = WindowSpec {
+    let binding =
+        MediaBinding::new(Profile::Opaque, 1, NonZeroU32::new(0x05060708).unwrap(), 0).unwrap();
+    let position = (1u64 << 47) | 0x1ffff;
+    let spec = BindingSpec {
         authority: NonZeroU64::MIN,
         direction: Direction::Send,
-        ssrc: window.ssrc(),
+        ssrc: binding.ssrc(),
         purpose: Purpose::Live,
         expires: now.checked_add(Duration::from_secs(4)).unwrap(),
     };
-    assert!(tx.stage(now, tx.binding(), spec, window, None).is_err());
+    assert!(tx.stage(now, tx.binding(), spec, binding, None).is_err());
     tx.tick(now, &mut capture(&mut wire)).unwrap();
     rx.tick(now, &mut capture(&mut wire)).unwrap();
     deliver(&mut tx, &mut rx, now, &mut wire, 1200).unwrap();
     assert!(tx_control.is_ready() && rx_control.is_ready());
     assert!(tx.lease(now).is_none() && rx.lease(now).is_none());
-    assert!(tx.stage(now, tx.binding(), spec, window, None).is_err());
+    assert!(tx.stage(now, tx.binding(), spec, binding, None).is_err());
     assert!(tx.send_budget(now).is_none());
     let mut full = vec![1; 1024].into_boxed_slice();
     full[1] = 2;
@@ -213,17 +207,17 @@ fn exact_binding_gates_link_delivery_of_full_position() {
     assert!(wire.is_empty());
     let now = now + Duration::from_secs(2);
     open_pair(&mut tx, &mut rx, now, &mut wire);
-    let send = tx.stage(now, tx.binding(), spec, window, None).unwrap();
-    let receive_spec = WindowSpec {
+    let send = tx.stage(now, tx.binding(), spec, binding, None).unwrap();
+    let receive_spec = BindingSpec {
         direction: Direction::Receive,
         ..spec
     };
     let receive = rx
-        .stage(now, rx.binding(), receive_spec, window, None)
+        .stage(now, rx.binding(), receive_spec, binding, None)
         .unwrap();
-    let wrong = Window::new(Profile::Opaque, window.start(), 2, window.ssrc(), 0).unwrap();
+    let wrong = MediaBinding::new(Profile::Opaque, 2, binding.ssrc(), 0).unwrap();
     assert!(matches!(
-        tx.stage(now, tx.binding(), spec, window, None),
+        tx.stage(now, tx.binding(), spec, binding, None),
         Err(Error::Scope)
     ));
     assert!(matches!(
@@ -238,8 +232,8 @@ fn exact_binding_gates_link_delivery_of_full_position() {
         tx.activate(
             now,
             send,
-            window,
-            WindowSpec {
+            binding,
+            BindingSpec {
                 authority: NonZeroU64::MIN.saturating_add(1),
                 ..spec
             },
@@ -248,11 +242,11 @@ fn exact_binding_gates_link_delivery_of_full_position() {
         Err(Error::Scope)
     ));
     assert!(tx.prepare(now, send, &sample(position, 42)).is_err());
-    tx.activate(now, send, window, spec, None).unwrap();
-    assert!(tx.activate(now, send, window, spec, None).is_err());
+    tx.activate(now, send, binding, spec, None).unwrap();
+    assert!(tx.activate(now, send, binding, spec, None).is_err());
     let image = sample(position, 42);
     let mut rtp = [0; 25];
-    assert_eq!(window.write(u16::MAX, &image, &mut rtp).unwrap(), 25);
+    assert_eq!(binding.write(u16::MAX, &image, &mut rtp).unwrap(), 25);
     assert_eq!(
         rtp,
         [
@@ -288,7 +282,7 @@ fn exact_binding_gates_link_delivery_of_full_position() {
         rx.receive(now, rx.binding(), &packet, None, &mut collect)
             .is_err()
     );
-    rx.activate(now, receive, window, receive_spec, None)
+    rx.activate(now, receive, binding, receive_spec, None)
         .unwrap();
     let Ingress::Media(opened) = rx
         .receive(now, rx.binding(), &packet, None, &mut collect)
@@ -331,7 +325,7 @@ fn exact_binding_gates_link_delivery_of_full_position() {
     );
     assert!(rx.retire(receive));
     assert!(
-        rx.activate(feedback_at, receive, window, receive_spec, None)
+        rx.activate(feedback_at, receive, binding, receive_spec, None)
             .is_err()
     );
     assert!(
@@ -346,16 +340,16 @@ fn exact_binding_gates_link_delivery_of_full_position() {
     );
     assert!(tx.retire(send));
     let next_position = position.saturating_sub(1);
-    let next_key = window.ssrc().saturating_add(1);
-    let next_window = Window::new(Profile::Opaque, window.start(), 1, next_key, 0).unwrap();
-    let next_spec = WindowSpec {
+    let next_key = binding.ssrc().saturating_add(1);
+    let next_binding = MediaBinding::new(Profile::Opaque, 1, next_key, 0).unwrap();
+    let next_spec = BindingSpec {
         ssrc: next_key,
         ..spec
     };
     let staged = tx
-        .stage(feedback_at, tx.binding(), next_spec, next_window, None)
+        .stage(feedback_at, tx.binding(), next_spec, next_binding, None)
         .unwrap();
-    tx.activate(feedback_at, staged, next_window, next_spec, None)
+    tx.activate(feedback_at, staged, next_binding, next_spec, None)
         .unwrap();
     let sealed = tx
         .prepare(feedback_at, staged, &sample(next_position, 43))
@@ -393,26 +387,26 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
     let ((mut tx, _), (mut rx, _)) = link_pair(
         now,
         Limits {
-            active_windows: 2,
-            epoch_windows: 3,
+            active_bindings: 2,
+            epoch_bindings: 3,
         },
     );
     let mut wire = Wire::new();
     open_pair(&mut tx, &mut rx, now, &mut wire);
-    let window = Window::new(Profile::Opaque, 0x18000, 1, NonZeroU32::MIN, 0).unwrap();
-    let spec = WindowSpec {
+    let binding = MediaBinding::new(Profile::Opaque, 1, NonZeroU32::MIN, 0).unwrap();
+    let spec = BindingSpec {
         authority: NonZeroU64::MIN,
         direction: Direction::Send,
-        ssrc: window.ssrc(),
+        ssrc: binding.ssrc(),
         purpose: Purpose::Live,
         expires: now + Duration::from_millis(5),
     };
     let tx_deadline = LiveDeadline::new(spec.expires);
     let rx_deadline = LiveDeadline::new(spec.expires);
     let send = tx
-        .stage(now, tx.binding(), spec, window, Some(tx_deadline.clone()))
+        .stage(now, tx.binding(), spec, binding, Some(tx_deadline.clone()))
         .unwrap();
-    let receive_spec = WindowSpec {
+    let receive_spec = BindingSpec {
         direction: Direction::Receive,
         ..spec
     };
@@ -421,41 +415,34 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
             now,
             rx.binding(),
             receive_spec,
-            window,
+            binding,
             Some(rx_deadline.clone()),
         )
         .unwrap();
     let alias = NonZeroU32::MIN.saturating_add(1);
-    let collision = Window::new(
-        Profile::Opaque,
-        window.start(),
-        1,
-        alias.saturating_add(1),
-        0,
-    )
-    .unwrap();
-    let other = WindowSpec {
+    let collision = MediaBinding::new(Profile::Opaque, 1, alias.saturating_add(1), 0).unwrap();
+    let other = BindingSpec {
         ssrc: collision.ssrc(),
         ..spec
     };
     let rejected = tx.stage(now, tx.binding(), other, collision, None).unwrap();
     assert!(
-        tx.activate(now, rejected, collision, other, Some(window.ssrc()))
+        tx.activate(now, rejected, collision, other, Some(binding.ssrc()))
             .is_err()
     );
     assert!(!tx.retire(rejected));
     assert!(tx.stage(now, tx.binding(), other, collision, None).is_err());
     let stream = tx
-        .activate(now, send, window, spec, Some(alias))
+        .activate(now, send, binding, spec, Some(alias))
         .unwrap()
         .unwrap();
-    rx.activate(now, receive, window, receive_spec, Some(alias))
+    rx.activate(now, receive, binding, receive_spec, Some(alias))
         .unwrap();
     let expires = now + Duration::from_secs(1);
     assert!(tx_deadline.renew(now, expires));
     assert!(rx_deadline.renew(now, expires));
 
-    // Transport-authenticated RTP with a payload type outside the installed window.
+    // Transport-authenticated RTP with a payload type outside the installed binding.
     let wrong_pt = [
         0x90, 0xe0, 0x80, 0, 1, 2, 3, 4, 0, 0, 0, 1, 0xbe, 0xde, 0, 2, 0x16, 0, 0, 0, 1, 0x80, 0,
         0, 42,

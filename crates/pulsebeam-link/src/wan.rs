@@ -3,10 +3,10 @@
 
 use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroU32, time::Instant};
 
-use pulsebeam_core::fabric::{OwnedPacket, WireError, wan::Window};
+use pulsebeam_core::fabric::{OwnedPacket, WireError, wan::MediaBinding};
 use pulsebeam_transport::{
     PacketKind, classify,
-    dtls_srtp::wan::session::{Config, Session, WindowTicket},
+    dtls_srtp::wan::session::{BindingTicket, Config, Session},
 };
 
 pub use pulsebeam_transport::dtls_srtp::wan::{
@@ -14,7 +14,7 @@ pub use pulsebeam_transport::dtls_srtp::wan::{
     handoff::{Dropped, Prepared, SocketOutcome, Submission},
     path::{Binding, Lease},
     session::{
-        Ecn, Fingerprint, LiveDeadline, LocalIdentity, Purpose, Role, SendBudget, WindowSpec,
+        BindingSpec, Ecn, Fingerprint, LiveDeadline, LocalIdentity, Purpose, Role, SendBudget,
     },
 };
 
@@ -50,16 +50,16 @@ impl From<WireError> for Error {
 /// peer ACK and child receipt before asking Link to activate this ticket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Staged {
-    route: WindowTicket,
-    descriptor: Window,
+    route: BindingTicket,
+    descriptor: MediaBinding,
 }
 
 impl Staged {
-    pub fn descriptor(self) -> Window {
+    pub fn descriptor(self) -> MediaBinding {
         self.descriptor
     }
 
-    pub fn spec(self) -> WindowSpec {
+    pub fn spec(self) -> BindingSpec {
         self.route.spec()
     }
 }
@@ -102,7 +102,7 @@ impl Repair {
 
 /// An RTX alias is not an independently decodable application route.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RepairStream(WindowTicket);
+pub struct RepairStream(BindingTicket);
 
 /// A packet can be delivered only on a previously activated receive ticket.
 pub struct Driver {
@@ -110,7 +110,7 @@ pub struct Driver {
     session: Session,
     origin: Instant,
     control: Option<ControlLane>,
-    windows: BTreeMap<(Direction, NonZeroU32), Staged>,
+    bindings: BTreeMap<(Direction, NonZeroU32), Staged>,
 }
 
 struct ControlLane {
@@ -125,7 +125,7 @@ impl Driver {
             session: Session::new(config, now)?,
             origin: now,
             control: None,
-            windows: BTreeMap::new(),
+            bindings: BTreeMap::new(),
         })
     }
 
@@ -283,22 +283,22 @@ impl Driver {
         &mut self,
         now: Instant,
         binding: Binding,
-        spec: WindowSpec,
-        descriptor: Window,
+        spec: BindingSpec,
+        descriptor: MediaBinding,
         deadline: Option<LiveDeadline>,
     ) -> Result<Staged, Error> {
         let key = (spec.direction, spec.ssrc);
         if matches!(spec.purpose, Purpose::Rtx(_))
             || descriptor.ssrc() != spec.ssrc
-            || self.windows.contains_key(&key)
+            || self.bindings.contains_key(&key)
         {
             return Err(Error::Scope);
         }
         let route = self
             .session
-            .stage_window_with_deadline(now, binding, spec, deadline)?;
+            .stage_binding_with_deadline(now, binding, spec, deadline)?;
         let staged = Staged { route, descriptor };
-        self.windows.insert(key, staged);
+        self.bindings.insert(key, staged);
         Ok(staged)
     }
 
@@ -308,17 +308,17 @@ impl Driver {
         &mut self,
         now: Instant,
         staged: Staged,
-        acknowledged: Window,
-        spec: WindowSpec,
+        acknowledged: MediaBinding,
+        spec: BindingSpec,
         repair: Option<NonZeroU32>,
     ) -> Result<Option<RepairStream>, Error> {
         if staged.descriptor != acknowledged
             || staged.spec() != spec
-            || self.windows.get(&(spec.direction, spec.ssrc)) != Some(&staged)
+            || self.bindings.get(&(spec.direction, spec.ssrc)) != Some(&staged)
         {
             return Err(Error::Scope);
         }
-        self.session.activate_window(now, staged.route)?;
+        self.session.activate_binding(now, staged.route)?;
         let Some(alias) = repair else {
             return Ok(None);
         };
@@ -327,8 +327,8 @@ impl Driver {
             .session
             .stage_rtx(now, staged.route, alias, acknowledged.payload_types())
             .and_then(|rtx| {
-                if let Err(error) = self.session.activate_window(now, rtx) {
-                    self.session.retire_window(rtx);
+                if let Err(error) = self.session.activate_binding(now, rtx) {
+                    self.session.retire_binding(rtx);
                     return Err(error);
                 }
                 Ok(RepairStream(rtx))
@@ -342,15 +342,19 @@ impl Driver {
     pub fn retire(&mut self, staged: Staged) -> bool {
         let spec = staged.spec();
         let key = (spec.direction, spec.ssrc);
-        if self.windows.get(&key) != Some(&staged) {
+        if self.bindings.get(&key) != Some(&staged) {
             return false;
         }
-        self.windows.remove(&key);
-        self.session.retire_window(staged.route)
+        self.bindings.remove(&key);
+        self.session.retire_binding(staged.route)
     }
 
-    fn receive_ticket(&self, primary: Staged) -> Result<WindowTicket, Error> {
-        if self.windows.get(&(Direction::Receive, primary.spec().ssrc)) != Some(&primary) {
+    fn receive_ticket(&self, primary: Staged) -> Result<BindingTicket, Error> {
+        if self
+            .bindings
+            .get(&(Direction::Receive, primary.spec().ssrc))
+            != Some(&primary)
+        {
             return Err(Error::Scope);
         }
         Ok(primary.route)
@@ -390,7 +394,7 @@ impl Driver {
         packet: &OwnedPacket,
     ) -> Result<Prepared, Error> {
         let primary = repair.primary;
-        if self.windows.get(&(Direction::Send, primary.spec().ssrc)) != Some(&primary) {
+        if self.bindings.get(&(Direction::Send, primary.spec().ssrc)) != Some(&primary) {
             return Err(Error::Scope);
         }
         let mut bytes = [0; MAX_DATAGRAM_BYTES];
@@ -403,7 +407,7 @@ impl Driver {
             now,
             stream.0,
             pulsebeam_transport::dtls_srtp::wan::session::RepairRequest {
-                window: primary.route,
+                ticket: primary.route,
                 position: repair.position,
             },
             original,
@@ -416,7 +420,7 @@ impl Driver {
             return false;
         }
         self.binding = binding;
-        self.windows.clear();
+        self.bindings.clear();
         self.close_control();
         true
     }
@@ -429,7 +433,7 @@ impl Driver {
     ) -> Result<Prepared, Error> {
         let spec = staged.spec();
         if spec.direction != Direction::Send
-            || self.windows.get(&(spec.direction, spec.ssrc)) != Some(&staged)
+            || self.bindings.get(&(spec.direction, spec.ssrc)) != Some(&staged)
         {
             return Err(Error::Scope);
         }
@@ -484,8 +488,8 @@ impl Driver {
                 let result = self.session.receive_feedback(now, binding, bytes);
                 self.sync_control();
                 use pulsebeam_transport::dtls_srtp::wan::session::Feedback as Request;
-                let resolve = |ticket: WindowTicket| {
-                    self.windows
+                let resolve = |ticket: BindingTicket| {
+                    self.bindings
                         .get(&(Direction::Send, ticket.spec().ssrc))
                         .filter(|primary| primary.route == ticket)
                         .copied()
@@ -496,7 +500,7 @@ impl Driver {
                         Some(match request {
                             Request::Pli(ticket) => Feedback::Pli(resolve(ticket)?),
                             Request::Nack(request) => Feedback::Nack(Repair {
-                                primary: resolve(request.window)?,
+                                primary: resolve(request.ticket)?,
                                 position: request.position,
                             }),
                         })
@@ -507,10 +511,10 @@ impl Driver {
             (PacketKind::RtpRtcp, _) => {
                 let opened = self.session.open_media_with_ecn(now, binding, bytes, ecn)?;
                 let route = self
-                    .windows
-                    .get(&(Direction::Receive, opened.window.spec().ssrc))
+                    .bindings
+                    .get(&(Direction::Receive, opened.ticket.spec().ssrc))
                     .copied()
-                    .filter(|route| route.route == opened.window)
+                    .filter(|route| route.route == opened.ticket)
                     .ok_or(Error::Scope)?;
                 let (sequence, packet) = route.descriptor.decode(&opened.plaintext)?;
                 let [.., hi, lo] = opened.position.to_be_bytes();

@@ -2441,7 +2441,7 @@ impl ControllerActor {
         let Some(links) = &mut self.links else { return };
         links.drive_wan_target_demands(network, now, |ack, generation, projection, expires| {
             let demand = peer_ownership::target_demand::Demand {
-                label: ack.window.ssrc(),
+                label: ack.media_binding.ssrc(),
                 incarnation: ack.incarnation,
                 generation,
                 projection,
@@ -8793,8 +8793,8 @@ mod replacement_tests {
                 links.reserve_network_id().unwrap(),
                 NonZeroU64::MIN,
                 wan::Limits {
-                    active_windows: 1,
-                    epoch_windows: 1,
+                    active_bindings: 1,
+                    epoch_bindings: 1,
                 },
                 now,
                 now,

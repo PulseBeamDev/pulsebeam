@@ -215,7 +215,7 @@ async fn prove_regional_lanes() {
     let (receiver, router_control) = open_media(router);
     let edge_task = task::spawn(edge_media.activate(stop.child_token()).unwrap());
     let router_task = task::spawn(router_media.activate(stop.child_token()).unwrap());
-    let (source, tx, window) = open_data(
+    let (source, tx, media_binding) = open_data(
         edge.links.as_mut().unwrap(),
         router.links.as_mut().unwrap(),
         [sender, receiver],
@@ -228,7 +228,7 @@ async fn prove_regional_lanes() {
         Header {
             profile: Profile::Opaque,
             marker: true,
-            position: pulsebeam_core::fabric::canonical::Position::new(window.start()).unwrap(),
+            position: pulsebeam_core::fabric::canonical::Position::new(0x1_8000).unwrap(),
             timestamp: 1,
         },
         &[],
@@ -242,9 +242,9 @@ async fn prove_regional_lanes() {
     assert!(
         image
             .parent()
-            .is_some_and(|p| p.ingress.association == receiver && p.window == window)
+            .is_some_and(|p| p.ingress.association == receiver && p.media_binding == media_binding)
     );
-    assert_eq!(image.position, window.start());
+    assert_eq!(image.position, 0x1_8000);
     assert!(image.image.same_content(&packet));
 
     assert!(edge_control.is_ready() && router_control.is_ready());
@@ -339,10 +339,10 @@ async fn open_data(
     [sender_peer, receiver_peer]: [NetworkId; 2],
     room: ProjectRoomKey,
     imports: &mut pulsebeam_queue::Receiver<crate::fabric::Driver>,
-) -> (WanSourceWindow, wan_host::WanTx, fabric::wan::Window) {
+) -> (WanSource, wan_host::WanTx, fabric::wan::MediaBinding) {
     let now = Instant::now();
     let deadline = now + Duration::from_secs(5);
-    let start = fabric::wan::Window::start_for(0x1_8000);
+    let start = 0x1_8000;
     let connection = ConnectionId::from_bytes([7; 16]);
     let publication =
         crate::entity::fixture_publication(connection, TrackKind::Data, "regional-data");
@@ -358,11 +358,10 @@ async fn open_data(
         publisher: connection,
         ingress: receiver_peer,
     };
-    let source = WanSourceWindow {
+    let source = WanSource {
         room,
         publisher,
-        sequence_anchor: 0,
-        window_start: start,
+        sequence_anchor: start,
         timing: None,
         ladder: None,
         origin: None,
@@ -397,7 +396,7 @@ async fn open_data(
         }
     })
     .await
-    .expect("pinned WAN receive window was not accepted");
+    .expect("pinned WAN receive media_binding was not accepted");
     // The receiver's lease does not order the sender's socket task.
     let tx = time::timeout(Duration::from_secs(2), async {
         loop {
@@ -423,6 +422,6 @@ async fn open_data(
         }
     })
     .await
-    .expect("pinned WAN send window was not accepted");
-    (source, tx, ack.window)
+    .expect("pinned WAN send media_binding was not accepted");
+    (source, tx, ack.media_binding)
 }

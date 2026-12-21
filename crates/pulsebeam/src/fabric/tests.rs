@@ -261,11 +261,15 @@ fn encodings_share_one_actor_but_retire_independently() {
         high_match.id()
     );
 
-    let window =
-        pulsebeam_core::fabric::wan::Window::new(Profile::H264, 0, 0, std::num::NonZeroU32::MIN, 0)
-            .unwrap();
+    let media_binding = pulsebeam_core::fabric::wan::MediaBinding::new(
+        Profile::H264,
+        0,
+        std::num::NonZeroU32::MIN,
+        0,
+    )
+    .unwrap();
     let (mut wire, peer, template) =
-        crate::link::wan_host::SendFixture::new(window, Instant::now() + MAX_AGE);
+        crate::link::wan_host::SendFixture::new(media_binding, Instant::now() + MAX_AGE);
     let tx = wire.publisher(peer, &template);
     let (result, mut receipt) = oneshot::channel();
     high_source.export(tx.clone(), result);
@@ -313,7 +317,7 @@ fn encodings_share_one_actor_but_retire_independently() {
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn relay_admits_once_in_arrival_order_before_edge_reordering() {
-    use pulsebeam_core::fabric::{FabricPacket, wan::Window};
+    use pulsebeam_core::fabric::{FabricPacket, wan::MediaBinding};
     use std::num::{NonZeroU32, NonZeroUsize};
     let now = Instant::now();
     let (control, actor, driver) = Control::fixture(publication());
@@ -324,9 +328,12 @@ async fn relay_admits_once_in_arrival_order_before_edge_reordering() {
     let _grant = control
         .try_install(&source, &sink, grant(&source, &sink))
         .unwrap();
-    let window = Window::new(Profile::H264, 0, 1, NonZeroU32::MIN, 4).unwrap();
-    let (mut wire, peer, template) =
-        crate::link::wan_host::SendFixture::with_capacity(window, now + MAX_AGE, NonZeroUsize::MIN);
+    let media_binding = MediaBinding::new(Profile::H264, 1, NonZeroU32::MIN, 4).unwrap();
+    let (mut wire, peer, template) = crate::link::wan_host::SendFixture::with_capacity(
+        media_binding,
+        now + MAX_AGE,
+        NonZeroUsize::MIN,
+    );
     let install = |service: &mut ManagedService<Driver>, tx: &WanTx| {
         let (result, mut receipt) = oneshot::channel();
         source.export(tx.clone(), result);
@@ -392,7 +399,7 @@ fn sibling_demand_prunes_one_shared_egress_without_attachment_translation() {
             TemplateDependencyStructure,
             evidence::{DecodeTarget, ProjectionContext},
         },
-        fabric::{FabricPacket, wan::Window},
+        fabric::{FabricPacket, wan::MediaBinding},
     };
     use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
@@ -402,9 +409,9 @@ fn sibling_demand_prunes_one_shared_egress_without_attachment_translation() {
         .unwrap()
         .with_required_av1_dd()
         .unwrap();
-    let window = Window::new(Profile::Av1, 0, 1, NonZeroU32::MIN, dd.bit()).unwrap();
+    let media_binding = MediaBinding::new(Profile::Av1, 1, NonZeroU32::MIN, dd.bit()).unwrap();
     let (mut wire, peer, template) = crate::link::wan_host::SendFixture::with_capacity(
-        window,
+        media_binding,
         now + MAX_LEASE * 2,
         NonZeroUsize::new(4).unwrap(),
     );
@@ -613,11 +620,15 @@ fn partial_fanout_keeps_its_frontier_and_pending_revoke_across_workers() {
             (authority, sink, subscriber)
         })
         .collect::<Vec<_>>();
-    let window =
-        pulsebeam_core::fabric::wan::Window::new(Profile::H264, 0, 0, std::num::NonZeroU32::MIN, 0)
-            .unwrap();
+    let media_binding = pulsebeam_core::fabric::wan::MediaBinding::new(
+        Profile::H264,
+        0,
+        std::num::NonZeroU32::MIN,
+        0,
+    )
+    .unwrap();
     let (mut wire, peer, tx) =
-        crate::link::wan_host::SendFixture::new(window, Instant::now() + MAX_AGE);
+        crate::link::wan_host::SendFixture::new(media_binding, Instant::now() + MAX_AGE);
     let install = |tx| {
         let (result, receipt) = oneshot::channel();
         source.export(tx, result);
@@ -802,18 +813,11 @@ async fn imported_repairs_retain_their_original_parent_and_deadline() {
     let mut service = ManagedService::without_socket(driver);
     let head = 100u32;
 
-    // An identical window on a replacement binding cannot renew a held image.
-    use pulsebeam_core::fabric::wan::Window;
+    // An matching SSRC on a replacement binding cannot renew a held image.
+    use pulsebeam_core::fabric::wan::MediaBinding;
     use pulsebeam_link::LinkControl;
     let mut link = LinkControl::new().unwrap();
-    let window = Window::new(
-        Profile::H264,
-        Window::start_for(u64::from(head)),
-        0,
-        std::num::NonZeroU32::MIN,
-        0,
-    )
-    .unwrap();
+    let media_binding = MediaBinding::new(Profile::H264, 0, std::num::NonZeroU32::MIN, 0).unwrap();
     let association = link.reserve_network_id().unwrap();
     let imported = |position, cutoff, age: std::time::Duration| {
         let local = packet(position, None);
@@ -825,10 +829,10 @@ async fn imported_repairs_retain_their_original_parent_and_deadline() {
                 ingress: pulsebeam_link::FabricIngress {
                     association,
                     key: pulsebeam_link::NodeRouteKey::from_bytes(
-                        window.ssrc().get().to_be_bytes(),
+                        media_binding.ssrc().get().to_be_bytes(),
                     ),
                 },
-                window,
+                media_binding,
                 path: crate::link::wan_host::ReceiveGate::fixture(cutoff),
                 expires: local.arrival + age,
                 capture: None,

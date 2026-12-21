@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use pulsebeam_core::fabric::wan::Window;
+use pulsebeam_core::fabric::wan::MediaBinding;
 use pulsebeam_link::NetworkId;
 use pulsebeam_proto::state::Track;
 use pulsebeam_runtime::time::Instant;
@@ -14,7 +14,7 @@ use crate::{
         controller::{
             ControllerActor,
             ownership::observations::PublicationFact,
-            peer_ownership::relay::{self, wan_source::WanSourceWindow},
+            peer_ownership::relay::{self, wan_source::WanSource},
         },
         link::{
             Links as MediaLinks,
@@ -60,9 +60,7 @@ impl<'a> Group<'a> {
             || self.offer.descriptor != offer.descriptor
         {
             self.ambiguous = true;
-        } else if (self.offer.source.window_start, self.offer.issued_ms)
-            < (offer.source.window_start, offer.issued_ms)
-        {
+        } else if self.offer.issued_ms < offer.issued_ms {
             self.offer = offer;
         }
     }
@@ -145,10 +143,10 @@ pub(super) fn plan<'a>(
                 return None;
             }
             let target = offer.source.origin?;
-            children.retain(|lease| offer.source.same_window(lease.source));
+            children.retain(|lease| offer.source.same_source(lease.source));
             // Permit freshness must not switch a shared route on every child
             // renewal. Prefer the local route, then stable downstream order.
-            let cursor = if local.is_some_and(|demand| offer.source.same_window(demand.source)) {
+            let cursor = if local.is_some_and(|demand| offer.source.same_source(demand.source)) {
                 None
             } else {
                 Some(*children.first()?)
@@ -201,11 +199,11 @@ pub(super) fn plan<'a>(
 }
 
 struct Installed {
-    source: WanSourceWindow,
+    source: WanSource,
     descriptor: Track,
     upstream: Edge,
     canonical: NetworkId,
-    window: Option<Window>,
+    media_binding: Option<MediaBinding>,
     viewer_only: bool,
     base_only: bool,
     drained: Option<Member>,
@@ -223,7 +221,7 @@ impl Receives {
             demand.endpoint,
             demand.source.publisher.publication,
         ))?;
-        (installed.source.same_window(demand.source)
+        (installed.source.same_source(demand.source)
             && installed.source.origin == demand.source.origin)
             .then_some(installed.canonical)
     }
@@ -235,7 +233,7 @@ impl Receives {
         ))?;
         installed
             .source
-            .same_window(demand.source)
+            .same_source(demand.source)
             .then_some(installed.drained)
             .flatten()
     }
@@ -244,7 +242,7 @@ impl Receives {
         &mut self,
         links: &mut MediaLinks,
         endpoint: EndpointKey,
-        source: WanSourceWindow,
+        source: WanSource,
         upstream: Edge,
         relay: Member,
         now: Instant,
@@ -252,20 +250,22 @@ impl Receives {
         let installed = self
             .installed
             .get_mut(&Key::new(endpoint, source.publisher.publication))?;
-        let window = installed.window?;
+        let media_binding = installed.media_binding?;
         if !installed.viewer_only
             || installed.upstream != upstream
-            || !installed.source.same_window(source)
+            || !installed.source.same_source(source)
             || installed.source.origin != source.origin
             || installed.drained.is_some()
-            || links.routed_input(upstream.network, window, now).is_none()
+            || links
+                .routed_input(upstream.network, media_binding, now)
+                .is_none()
         {
             return None;
         }
         installed.drained = Some(relay);
         installed.base_only = true;
-        installed.window = None;
-        links.retire_routed_wan_receive(upstream.network, window);
+        installed.media_binding = None;
+        links.retire_routed_wan_receive(upstream.network, media_binding);
         let mut updates = Vec::new();
         installed.renewal.withdraw(&mut updates, now);
         Some(updates)
@@ -347,7 +347,7 @@ impl Receives {
                 descriptor: offer.descriptor.clone(),
                 upstream,
                 canonical,
-                window: None,
+                media_binding: None,
                 viewer_only: pin_ingress,
                 base_only: false,
                 drained: None,
@@ -356,7 +356,7 @@ impl Receives {
             // A cold full receive can start mid-frame. Keep the warm base leg
             // carrying playback instead of splicing an arbitrary suffix into it.
             installed.viewer_only = pin_ingress;
-            if !installed.source.same_window(source) {
+            if !installed.source.same_source(source) {
                 installed.drained = None;
             }
             installed.base_only = installed.drained.is_some()
@@ -366,16 +366,17 @@ impl Receives {
                         .links
                         .as_ref()
                         .is_some_and(|links| protected.fresh_on(links, source, upstream, now));
-            let window = receive(actor, &mut installed, source, upstream, offer.expires, now);
+            let media_binding =
+                receive(actor, &mut installed, source, upstream, offer.expires, now);
             installed.upstream = upstream;
             installed
                 .renewal
-                .retain(upstream, window, &mut updates, now);
-            if let Some(window) = window
+                .retain(upstream, media_binding, &mut updates, now);
+            if let Some(media_binding) = media_binding
                 && let Some(input) = actor
                     .links
                     .as_ref()
-                    .and_then(|links| links.routed_input(upstream.network, window, now))
+                    .and_then(|links| links.routed_input(upstream.network, media_binding, now))
             {
                 let ack = input.ack();
                 if let Some(track) = actor
@@ -431,32 +432,32 @@ impl Receives {
 fn receive(
     actor: &mut ControllerActor,
     installed: &mut Installed,
-    source: WanSourceWindow,
+    source: WanSource,
     upstream: Edge,
     expires: Instant,
     now: Instant,
-) -> Option<Window> {
+) -> Option<MediaBinding> {
     let links = actor.links.as_mut()?;
-    if let Some(window) = installed.window {
+    if let Some(media_binding) = installed.media_binding {
         let same_source =
-            installed.source.same_window(source) && installed.source.origin == source.origin;
+            installed.source.same_source(source) && installed.source.origin == source.origin;
         if same_source
             && !installed.base_only
             && installed.upstream == upstream
-            && links.retain_routed_wan_receive(upstream.network, window, expires, now)
+            && links.retain_routed_wan_receive(upstream.network, media_binding, expires, now)
         {
-            return Some(window);
+            return Some(media_binding);
         }
-        tracing::debug!(?window, ?upstream.network, same_source, "regional media receive replaced");
-        links.retire_routed_wan_receive(installed.upstream.network, window);
-        installed.window = None;
+        tracing::debug!(?media_binding, ?upstream.network, same_source, "regional media receive replaced");
+        links.retire_routed_wan_receive(installed.upstream.network, media_binding);
+        installed.media_binding = None;
     }
     installed.source = source;
     installed.upstream = upstream;
     if installed.base_only {
         return None;
     }
-    installed.window = actor
+    installed.media_binding = actor
         .stage_peer_wan_live_receive(
             now,
             WanLiveReceiveSpec {
@@ -467,8 +468,8 @@ fn receive(
                 expires,
             },
         )
-        .map(|ack| ack.window);
-    installed.window
+        .map(|ack| ack.media_binding);
+    installed.media_binding
 }
 
 fn retire(
@@ -479,10 +480,10 @@ fn retire(
     now: Instant,
 ) {
     installed.renewal.withdraw(updates, now);
-    if let Some(window) = installed.window
+    if let Some(media_binding) = installed.media_binding
         && let Some(links) = &mut actor.links
     {
-        links.retire_routed_wan_receive(installed.upstream.network, window);
+        links.retire_routed_wan_receive(installed.upstream.network, media_binding);
     }
     let endpoint = key.0;
     let publication = key.publication();

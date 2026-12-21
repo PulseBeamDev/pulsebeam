@@ -85,8 +85,8 @@ pub enum Direction {
 /// epoch quota even though their bitmaps are released.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    pub active_windows: usize,
-    pub epoch_windows: usize,
+    pub active_bindings: usize,
+    pub epoch_bindings: usize,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -150,7 +150,7 @@ impl Protector {
         if exporter.len() != profile.keying_material_len() {
             return Err(SrtpError::InvalidPacket.into());
         }
-        if limits.active_windows == 0 || limits.active_windows > limits.epoch_windows {
+        if limits.active_bindings == 0 || limits.active_bindings > limits.epoch_bindings {
             return Err(Error::Binding);
         }
         Ok(Self {
@@ -299,7 +299,7 @@ impl Windows {
         if self.entries.contains_key(&ssrc.get()) {
             return Err(Error::Binding);
         }
-        if self.active >= limits.active_windows || self.entries.len() >= limits.epoch_windows {
+        if self.active >= limits.active_bindings || self.entries.len() >= limits.epoch_bindings {
             return Err(Error::Exhausted);
         }
         let stream = match direction {

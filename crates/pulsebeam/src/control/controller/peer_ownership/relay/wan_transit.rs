@@ -6,10 +6,10 @@ use crate::{
     fabric::LiveInput,
 };
 
-use super::wan_source::WanSourceWindow;
+use super::wan_source::WanSource;
 
 pub(in crate::control) struct Advertisement {
-    pub(in crate::control) source: WanSourceWindow,
+    pub(in crate::control) source: WanSource,
     pub(in crate::control) endpoint: (EndpointKey, EndpointFact),
     pub(in crate::control) upstream: NetworkId,
     pub(in crate::control) upstream_cut: Option<std::num::NonZeroU64>,
@@ -18,7 +18,7 @@ pub(in crate::control) struct Advertisement {
 
 impl Advertisement {
     pub(in crate::control) fn same_source(&self, other: &Self) -> bool {
-        self.source.same_window(other.source)
+        self.source.same_source(other.source)
             && self.source.origin == other.source.origin
             && self.source.lineage == other.source.lineage
             && self.endpoint == other.endpoint
@@ -28,7 +28,7 @@ impl Advertisement {
 }
 
 pub(in crate::control) struct Export {
-    pub(in crate::control) source: WanSourceWindow,
+    pub(in crate::control) source: WanSource,
     pub(in crate::control) input: LiveInput,
     pub(in crate::control) expires: Instant,
 }

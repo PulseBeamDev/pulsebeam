@@ -1,4 +1,4 @@
-//! Local transport receipts for windows after the route owner authorizes the
+//! Local transport receipts for bindings after the route owner authorizes the
 //! scope. The caller matches the complete wire ACK and child installation
 //! before activating a receipt. No packet can manufacture a receipt.
 
@@ -44,7 +44,7 @@ impl Rtx {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WindowSpec {
+pub struct BindingSpec {
     pub authority: NonZeroU64,
     pub direction: Direction,
     pub ssrc: NonZeroU32,
@@ -54,36 +54,36 @@ pub struct WindowSpec {
 
 #[allow(
     clippy::disallowed_types,
-    reason = "control renews one shared expiry; installed route windows read it without a control round trip"
+    reason = "control renews one shared expiry; installed route bindings read it without a control round trip"
 )]
 mod live_deadline;
 pub use live_deadline::LiveDeadline;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WindowTicket {
+pub struct BindingTicket {
     lease: Lease,
-    spec: WindowSpec,
+    spec: BindingSpec,
 }
 
-impl WindowTicket {
-    pub const fn spec(self) -> WindowSpec {
+impl BindingTicket {
+    pub const fn spec(self) -> BindingSpec {
         self.spec
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum WindowPhase {
+enum BindingPhase {
     Staged,
     Active,
 }
 
-struct WindowState {
-    ticket: WindowTicket,
-    phase: WindowPhase,
+struct BindingState {
+    ticket: BindingTicket,
+    phase: BindingPhase,
     deadline: Option<LiveDeadline>,
 }
 
-impl WindowState {
+impl BindingState {
     fn expires(&self) -> Instant {
         self.deadline
             .as_ref()
@@ -92,23 +92,23 @@ impl WindowState {
 }
 
 #[derive(Default)]
-pub(super) struct Windows(BTreeMap<(Direction, NonZeroU32), WindowState>);
+pub(super) struct Bindings(BTreeMap<(Direction, NonZeroU32), BindingState>);
 
-impl Windows {
+impl Bindings {
     pub(super) fn clear(&mut self) {
         self.0.clear();
     }
 }
 
-/// One position requested inside an authenticated, active send window.
+/// One primary transmission requested on an authenticated send binding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RepairRequest {
-    pub window: WindowTicket,
+    pub ticket: BindingTicket,
     pub position: u64,
 }
 
 pub struct Opened {
-    pub window: WindowTicket,
+    pub ticket: BindingTicket,
     pub expires: Instant,
     pub position: u64,
     pub plaintext: Vec<u8>,
@@ -118,66 +118,66 @@ pub struct Opened {
 impl Session {
     /// Stage nonce/replay state for a specific receiver-issued label. No data
     /// is usable until the exact local ticket is activated by the owner.
-    pub fn stage_window(
+    pub fn stage_binding(
         &mut self,
         now: Instant,
         binding: Binding,
-        spec: WindowSpec,
-    ) -> Result<WindowTicket, Error> {
-        self.stage_window_with_deadline(now, binding, spec, None)
+        spec: BindingSpec,
+    ) -> Result<BindingTicket, Error> {
+        self.stage_binding_with_deadline(now, binding, spec, None)
     }
 
-    pub fn stage_window_with_deadline(
+    pub fn stage_binding_with_deadline(
         &mut self,
         now: Instant,
         binding: Binding,
-        spec: WindowSpec,
+        spec: BindingSpec,
         deadline: Option<LiveDeadline>,
-    ) -> Result<WindowTicket, Error> {
+    ) -> Result<BindingTicket, Error> {
         if binding != self.binding
             || spec.expires <= now
             || deadline
                 .as_ref()
                 .is_some_and(|deadline| deadline.expires() != spec.expires)
         {
-            return Err(Error::Window);
+            return Err(Error::MediaBinding);
         }
         self.advance(now)?;
-        self.prune_windows()?;
-        let lease = self.lease(now).ok_or(Error::Window)?;
-        let ticket = WindowTicket { lease, spec };
+        self.prune_bindings()?;
+        let lease = self.lease(now).ok_or(Error::MediaBinding)?;
+        let ticket = BindingTicket { lease, spec };
         if let Purpose::Rtx(binding) = spec.purpose {
             let (_, expires) = self
                 .rtx_primary(ticket, binding, now)
-                .ok_or(Error::Window)?;
+                .ok_or(Error::MediaBinding)?;
             if !binding.admits(spec.ssrc)
                 || spec.expires > expires
-                || self.windows.0.values().any(|state| {
+                || self.bindings.0.values().any(|state| {
                     state.ticket.spec.direction == spec.direction && state.ticket.spec.ssrc != spec.ssrc
                         && matches!(state.ticket.spec.purpose, Purpose::Rtx(installed) if installed.primary == binding.primary)
                 })
             {
-                return Err(Error::Window);
+                return Err(Error::MediaBinding);
             }
         }
         let key = (spec.direction, spec.ssrc);
-        if let Some(state) = self.windows.0.get(&key) {
+        if let Some(state) = self.bindings.0.get(&key) {
             return if state.ticket == ticket && state.deadline.is_none() && deadline.is_none() {
                 Ok(ticket)
             } else {
-                Err(Error::Window)
+                Err(Error::MediaBinding)
             };
         }
         self.protector
             .as_mut()
-            .ok_or(Error::Window)?
+            .ok_or(Error::MediaBinding)?
             .install(spec.direction, spec.ssrc)
             .map_err(Error::Protection)?;
-        self.windows.0.insert(
+        self.bindings.0.insert(
             key,
-            WindowState {
+            BindingState {
                 ticket,
-                phase: WindowPhase::Staged,
+                phase: BindingPhase::Staged,
                 deadline,
             },
         );
@@ -187,19 +187,19 @@ impl Session {
     pub fn stage_rtx(
         &mut self,
         now: Instant,
-        primary: WindowTicket,
+        primary: BindingTicket,
         alias: NonZeroU32,
         [primary_pt, repair_pt]: [u8; 2],
-    ) -> Result<WindowTicket, Error> {
+    ) -> Result<BindingTicket, Error> {
         let primary_spec = primary.spec;
         let parent = self
-            .windows
+            .bindings
             .0
             .get(&(primary_spec.direction, primary_spec.ssrc))
             .filter(|state| state.ticket == primary && primary_spec.purpose == Purpose::Live)
-            .ok_or(Error::Window)?;
+            .ok_or(Error::MediaBinding)?;
         let deadline = parent.deadline.clone();
-        let spec = WindowSpec {
+        let spec = BindingSpec {
             ssrc: alias,
             purpose: Purpose::Rtx(Rtx {
                 primary: primary_spec.ssrc,
@@ -209,40 +209,40 @@ impl Session {
             expires: parent.expires(),
             ..primary_spec
         };
-        self.stage_window_with_deadline(now, self.binding, spec, deadline)
+        self.stage_binding_with_deadline(now, self.binding, spec, deadline)
     }
 
-    pub fn activate_window(&mut self, now: Instant, ticket: WindowTicket) -> Result<(), Error> {
+    pub fn activate_binding(&mut self, now: Instant, ticket: BindingTicket) -> Result<(), Error> {
         self.advance(now)?;
-        self.prune_windows()?;
+        self.prune_bindings()?;
         if let Purpose::Rtx(binding) = ticket.spec.purpose
             && self.rtx_primary(ticket, binding, now).is_none()
         {
-            return Err(Error::Window);
+            return Err(Error::MediaBinding);
         }
         let state = self
-            .windows
+            .bindings
             .0
             .get_mut(&(ticket.spec.direction, ticket.spec.ssrc))
-            .ok_or(Error::Window)?;
-        if state.ticket != ticket || state.phase != WindowPhase::Staged {
-            return Err(Error::Window);
+            .ok_or(Error::MediaBinding)?;
+        if state.ticket != ticket || state.phase != BindingPhase::Staged {
+            return Err(Error::MediaBinding);
         }
-        state.phase = WindowPhase::Active;
+        state.phase = BindingPhase::Active;
         Ok(())
     }
 
-    pub fn retire_window(&mut self, ticket: WindowTicket) -> bool {
+    pub fn retire_binding(&mut self, ticket: BindingTicket) -> bool {
         let key = (ticket.spec.direction, ticket.spec.ssrc);
         if self
-            .windows
+            .bindings
             .0
             .get(&key)
             .is_none_or(|state| state.ticket != ticket)
         {
             return false;
         }
-        self.windows.0.remove(&key);
+        self.bindings.0.remove(&key);
         if ticket.spec.direction == Direction::Send {
             self.history.retire_send(ticket.spec.ssrc);
         }
@@ -250,7 +250,7 @@ impl Session {
             protector.retire(ticket.spec.direction, ticket.spec.ssrc);
         }
         if ticket.spec.purpose == Purpose::Live {
-            self.windows.0.retain(|&(direction, ssrc), state| {
+            self.bindings.0.retain(|&(direction, ssrc), state| {
                 if direction == ticket.spec.direction
                     && matches!(state.ticket.spec.purpose, Purpose::Rtx(binding) if binding.primary == ticket.spec.ssrc) {
                     if direction == Direction::Send {
@@ -283,26 +283,28 @@ impl Session {
         }
         self.binding = binding;
         self.incoming_owner = None;
-        self.prune_windows().is_ok()
+        self.prune_bindings().is_ok()
     }
 
     pub fn prepare_media(
         &mut self,
         now: Instant,
-        ticket: WindowTicket,
+        ticket: BindingTicket,
         plaintext: &[u8],
     ) -> Result<Prepared, Error> {
         self.advance(now)?;
-        let expires = self.active_deadline(ticket, now).ok_or(Error::Window)?;
+        let expires = self
+            .active_deadline(ticket, now)
+            .ok_or(Error::MediaBinding)?;
         if ticket.spec.direction != Direction::Send
             || matches!(ticket.spec.purpose, Purpose::Rtx(_))
             || plaintext.len() > MAX_DATAGRAM_BYTES
         {
-            return Err(Error::Window);
+            return Err(Error::MediaBinding);
         }
         let header = rtp_header(plaintext, 0).map_err(|err| Error::Protection(err.into()))?;
         if ticket.spec.ssrc.get() != header.ssrc {
-            return Err(Error::Window);
+            return Err(Error::MediaBinding);
         }
         self.prepare_packet(now, expires, plaintext)
     }
@@ -312,28 +314,28 @@ impl Session {
     pub fn prepare_rtx(
         &mut self,
         now: Instant,
-        repair: WindowTicket,
+        repair: BindingTicket,
         request: RepairRequest,
         original: &[u8],
         expires: Instant,
     ) -> Result<Prepared, Error> {
         self.advance(now)?;
         let Purpose::Rtx(binding) = repair.spec.purpose else {
-            return Err(Error::Window);
+            return Err(Error::MediaBinding);
         };
         if repair.spec.direction != Direction::Send
             || now >= expires
             || self
                 .rtx_primary(repair, binding, now)
-                .is_none_or(|(window, _)| window != request.window)
+                .is_none_or(|(ticket, _)| ticket != request.ticket)
         {
-            return Err(Error::Window);
+            return Err(Error::MediaBinding);
         }
         let expires = self
             .active_deadline(repair, now)
-            .ok_or(Error::Window)?
+            .ok_or(Error::MediaBinding)?
             .min(expires);
-        let packet = RtpPacket::parse(original).map_err(|_| Error::Window)?;
+        let packet = RtpPacket::parse(original).map_err(|_| Error::MediaBinding)?;
         if packet.ssrc() != binding.primary.get()
             || packet.payload_type() != binding.primary_pt
             || self
@@ -342,7 +344,7 @@ impl Session {
                 .and_then(|p| p.send.sent_index(binding.primary.get(), packet.sequence()))
                 != Some(request.position)
         {
-            return Err(Error::Window);
+            return Err(Error::MediaBinding);
         }
         let plaintext = packet
             .serialize_rtx(
@@ -351,7 +353,7 @@ impl Session {
                 0,
                 MAX_DATAGRAM_BYTES - RTP_TAG_BYTES,
             )
-            .ok_or(Error::Window)?;
+            .ok_or(Error::MediaBinding)?;
         self.prepare_packet(now, expires, &plaintext)
     }
 
@@ -361,13 +363,13 @@ impl Session {
         expires: Instant,
         plaintext: &[u8],
     ) -> Result<Prepared, Error> {
-        let path = self.path.as_ref().ok_or(Error::Window)?;
+        let path = self.path.as_ref().ok_or(Error::MediaBinding)?;
         self.protector
             .as_mut()
-            .ok_or(Error::Window)?
+            .ok_or(Error::MediaBinding)?
             .prepare_rtp(path, now, expires, plaintext)
             .map_err(|error| match error {
-                PrepareError::Stale => Error::Window,
+                PrepareError::Stale => Error::MediaBinding,
                 PrepareError::Seal(error) => Error::Protection(error),
             })
     }
@@ -399,7 +401,7 @@ impl Session {
         let Some(ssrc) = NonZeroU32::new(ssrc) else {
             return Submission::Dropped(Dropped::Stale);
         };
-        let Some(route) = self.windows.0.get(&(Direction::Send, ssrc)) else {
+        let Some(route) = self.bindings.0.get(&(Direction::Send, ssrc)) else {
             return Submission::Dropped(Dropped::Stale);
         };
         let ticket = route.ticket;
@@ -447,7 +449,7 @@ impl Session {
             }
             other => other.into(),
         };
-        let _ = self.prune_windows();
+        let _ = self.prune_bindings();
         submission
     }
 
@@ -468,44 +470,46 @@ impl Session {
         ecn: Option<super::Ecn>,
     ) -> Result<Opened, Error> {
         if binding != self.binding || wire.len() > MAX_DATAGRAM_BYTES {
-            return Err(Error::Window);
+            return Err(Error::MediaBinding);
         }
         self.advance(now)?;
         let header =
             rtp_header(wire, RTP_TAG_BYTES).map_err(|err| Error::Protection(err.into()))?;
-        let ssrc = NonZeroU32::new(header.ssrc).ok_or(Error::Window)?;
-        let window = self
-            .windows
+        let ssrc = NonZeroU32::new(header.ssrc).ok_or(Error::MediaBinding)?;
+        let ticket = self
+            .bindings
             .0
             .get(&(Direction::Receive, ssrc))
-            .ok_or(Error::Window)?
+            .ok_or(Error::MediaBinding)?
             .ticket;
-        let expires = self.active_deadline(window, now).ok_or(Error::Window)?;
+        let expires = self
+            .active_deadline(ticket, now)
+            .ok_or(Error::MediaBinding)?;
         let (position, mut plaintext) = self
             .protector
             .as_mut()
-            .ok_or(Error::Window)?
+            .ok_or(Error::MediaBinding)?
             .open_parsed_rtp(wire, &header)
             .map_err(Error::Protection)?;
         self.history.observe(now, ssrc, position, ecn);
-        if let Purpose::Rtx(binding) = window.spec.purpose {
+        if let Purpose::Rtx(binding) = ticket.spec.purpose {
             let (primary, _) = self
-                .rtx_primary(window, binding, now)
-                .ok_or(Error::Window)?;
+                .rtx_primary(ticket, binding, now)
+                .ok_or(Error::MediaBinding)?;
             let sequence = RtpPacket::restore_rtx(
                 &mut plaintext,
                 binding.repair_pt,
                 primary.spec.ssrc.get(),
                 binding.primary_pt,
             )
-            .ok_or(Error::Window)?;
+            .ok_or(Error::MediaBinding)?;
             let position = self
                 .protector
                 .as_ref()
                 .and_then(|p| p.receive.received_index(primary.spec.ssrc.get(), sequence))
-                .ok_or(Error::Window)?;
+                .ok_or(Error::MediaBinding)?;
             return Ok(Opened {
-                window: primary,
+                ticket: primary,
                 expires,
                 position,
                 plaintext,
@@ -513,7 +517,7 @@ impl Session {
             });
         }
         Ok(Opened {
-            window,
+            ticket,
             expires,
             position,
             plaintext,
@@ -521,33 +525,33 @@ impl Session {
         })
     }
 
-    pub(super) fn feedback_window(
+    pub(super) fn feedback_binding(
         &self,
         direction: Direction,
         ssrc: NonZeroU32,
         now: Instant,
-    ) -> Option<WindowSpec> {
-        let ticket = self.windows.0.get(&(direction, ssrc))?.ticket;
-        Some(WindowSpec {
+    ) -> Option<BindingSpec> {
+        let ticket = self.bindings.0.get(&(direction, ssrc))?.ticket;
+        Some(BindingSpec {
             expires: self.active_deadline(ticket, now)?,
             ..ticket.spec
         })
     }
 
-    pub(super) fn live_sender(&self, ssrc: NonZeroU32, now: Instant) -> Option<WindowTicket> {
-        let ticket = self.windows.0.get(&(Direction::Send, ssrc))?.ticket;
+    pub(super) fn live_sender(&self, ssrc: NonZeroU32, now: Instant) -> Option<BindingTicket> {
+        let ticket = self.bindings.0.get(&(Direction::Send, ssrc))?.ticket;
         (ticket.spec.purpose == Purpose::Live && self.active_deadline(ticket, now).is_some())
             .then_some(ticket)
     }
 
     fn rtx_primary(
         &self,
-        repair: WindowTicket,
+        repair: BindingTicket,
         binding: Rtx,
         now: Instant,
-    ) -> Option<(WindowTicket, Instant)> {
+    ) -> Option<(BindingTicket, Instant)> {
         let primary = self
-            .windows
+            .bindings
             .0
             .get(&(repair.spec.direction, binding.primary))?
             .ticket;
@@ -560,15 +564,15 @@ impl Session {
         Some((primary, self.active_deadline(primary, now)?))
     }
 
-    pub(super) fn active_deadline(&self, ticket: WindowTicket, now: Instant) -> Option<Instant> {
+    pub(super) fn active_deadline(&self, ticket: BindingTicket, now: Instant) -> Option<Instant> {
         let state = self
-            .windows
+            .bindings
             .0
             .get(&(ticket.spec.direction, ticket.spec.ssrc))?;
         let expires = state.expires();
         if now >= expires
             || self.lease(now) != Some(ticket.lease)
-            || state.phase != WindowPhase::Active
+            || state.phase != BindingPhase::Active
             || state.ticket != ticket
         {
             return None;
@@ -580,7 +584,7 @@ impl Session {
         Some(expires)
     }
 
-    pub(super) fn prune_windows(&mut self) -> Result<(), Error> {
+    pub(super) fn prune_bindings(&mut self) -> Result<(), Error> {
         let lease = self.lease(self.now);
         let now = self.now;
         if let Err(error) = self.history.sync(lease, now) {
@@ -589,7 +593,7 @@ impl Session {
         }
         let protector = &mut self.protector;
         let history = &mut self.history;
-        self.windows.0.retain(|&(direction, ssrc), state| {
+        self.bindings.0.retain(|&(direction, ssrc), state| {
             if now < state.expires() && lease == Some(state.ticket.lease) {
                 return true;
             }

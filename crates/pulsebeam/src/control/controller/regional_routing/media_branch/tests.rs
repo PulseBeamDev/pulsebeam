@@ -1,10 +1,6 @@
 use std::{num::NonZeroU64, time::UNIX_EPOCH};
 
-use pulsebeam_core::{
-    auth::ApiSigningKey,
-    fabric::wan::{WINDOW_SPAN, Window},
-    identity::NodeId,
-};
+use pulsebeam_core::{auth::ApiSigningKey, fabric::wan::MediaBinding, identity::NodeId};
 
 use super::*;
 use crate::{
@@ -34,6 +30,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_pending(false)
+    }
+
+    fn with_pending(pending: bool) -> Self {
         let now = Instant::now();
         let wall = UNIX_EPOCH + Duration::from_secs(100);
         let (mut actor, room, publisher, _owner) = regional_origin_publisher(now, wall, 110);
@@ -64,9 +64,9 @@ impl Fixture {
             node: local.node,
             generation: local.incarnation,
         };
-        let source = WanSourceWindow {
+        let source = WanSource {
             origin: Some(origin),
-            ..WanSourceWindow::from_sample(room, publisher, 42)
+            ..WanSource::from_sample(room, publisher, 42)
         };
         let live = media_permit::live_publisher(&actor, source, wall).unwrap();
         let (endpoint, claim) = (live.endpoint, live.claim);
@@ -87,16 +87,15 @@ impl Fixture {
         })).unwrap();
         let (descriptor, permit) =
             media_permit::issue(&actor, &tree, origin, &key, source, wall).unwrap();
-        let window = Window::new(
+        let media_binding = MediaBinding::new(
             publisher.emission.profile(),
-            source.window_start,
             source.forms(),
             NonZeroU32::MIN,
             publisher.emission.wire_profile().1,
         )
         .unwrap();
         let accepted_deadline = now + Duration::from_secs(3);
-        let (_host, network, tx) = SendFixture::new(window, accepted_deadline);
+        let (_host, network, tx) = SendFixture::new(media_binding, accepted_deadline);
         let downstream = Member {
             node: direct.node,
             generation: direct.incarnation,
@@ -112,7 +111,7 @@ impl Fixture {
             sequence_anchor: source.sequence_anchor,
             offer_cut: None,
             rtx: NonZeroU32::new(3).unwrap(),
-            window,
+            media_binding,
         };
         let branch = Lease {
             source,
@@ -130,39 +129,30 @@ impl Fixture {
             protection: None,
         };
         let mut leases = Leases::default();
-        leases.inner.insert(
-            (
-                downstream,
-                origin,
-                source.scope(),
-                source.window_start,
-                None,
-            ),
-            branch,
-        );
+        leases
+            .inner
+            .insert((downstream, origin, source.scope(), None), branch);
         let mut sends = BranchSends::default();
-        assert!(
-            sends
-                .peers
-                .entry(network)
-                .or_default()
-                .insert_test_route(
-                    network,
-                    SendPermit {
-                        source: &source,
-                        ack,
-                        protected_wire_bps: None,
-                        regional: Some(RegionalGrant {
-                            claim,
-                            downstream,
-                            stream: link.stream
-                        }),
-                    },
-                    tx.clone(),
-                    false
-                )
-                .is_none()
+        let receipt = sends.peers.entry(network).or_default().insert_test_route(
+            network,
+            SendPermit {
+                source: &source,
+                ack,
+                protected_wire_bps: None,
+                regional: Some(RegionalGrant {
+                    claim,
+                    downstream,
+                    stream: link.stream,
+                }),
+            },
+            tx.clone(),
+            pending,
         );
+        if pending {
+            receipt.unwrap().send(true).unwrap();
+        } else {
+            assert!(receipt.is_none());
+        }
         Self {
             actor,
             origin,
@@ -219,78 +209,6 @@ fn regional_origin_retains_only_installed_authority_during_view_refresh() {
     let wall = f.wall;
     let peer = f.branch().downstream.network;
     let source = f.branch().source;
-    let claim = media_permit::live_publisher(&f.actor, source, wall)
-        .unwrap()
-        .claim;
-    let active = f.leases.iter().next().unwrap();
-    let downstream = active.downstream;
-    let next = WanSourceWindow {
-        origin: Some(f.origin),
-        ..WanSourceWindow::from_sample(
-            source.room,
-            source.publisher,
-            source.sequence_anchor + WINDOW_SPAN,
-        )
-    };
-    let (descriptor, permit) =
-        media_permit::issue(&f.actor, &f.tree, f.origin, &f.key, next, wall).unwrap();
-    let ack = WanLiveRouteAck {
-        sequence_anchor: next.sequence_anchor,
-        window: Window::new(
-            next.publisher.emission.profile(),
-            next.window_start,
-            next.forms(),
-            NonZeroU32::new(2).unwrap(),
-            next.publisher.emission.wire_profile().1,
-        )
-        .unwrap(),
-        ..active.ack
-    };
-    let awaiting = Lease {
-        source: next,
-        descriptor,
-        permit,
-        ack,
-        downstream,
-        visited: active.visited.clone(),
-        border: None,
-        attempt: 0,
-        expires: active.expires,
-        issued_ms: active.issued_ms,
-        wall_expiry_ms: active.wall_expiry_ms,
-        permit_deadline: active.permit_deadline,
-        protection: None,
-    };
-    let pending = SendPermit {
-        source: &next,
-        ack,
-        protected_wire_bps: None,
-        regional: Some(RegionalGrant {
-            claim,
-            downstream: downstream.link.member,
-            stream: downstream.link.stream,
-        }),
-    };
-    let (_host, _, pending_tx) = SendFixture::new(ack.window, f.accepted_deadline);
-    let pending_cutoff = pending_tx.cutoff();
-    let receipt = f
-        .sends
-        .peers
-        .get_mut(&peer)
-        .unwrap()
-        .insert_test_route(peer, pending, pending_tx, true)
-        .unwrap();
-    receipt.send(true).unwrap();
-    f.leases.inner.insert(
-        (
-            downstream.link.member,
-            f.origin,
-            next.scope(),
-            next.window_start,
-            None,
-        ),
-        awaiting,
-    );
     let demand = Demand {
         label: NonZeroU32::MIN,
         incarnation: source.publisher.incarnation,
@@ -322,12 +240,7 @@ fn regional_origin_retains_only_installed_authority_during_view_refresh() {
         f.tx.is_live(),
         "an unrelated relay boot must not fence the installed direct send"
     );
-    assert!(
-        !pending_cutoff.is_live(),
-        "the pending install must not become authority"
-    );
     assert!(!f.sends.retired(peer, demand.label));
-    assert!(f.sends.retired(peer, ack.window.ssrc()));
     assert_eq!(f.tx.expires(), f.accepted_deadline);
     f.step(f.accepted_deadline, wall + Duration::from_secs(3));
     assert!(
@@ -335,6 +248,16 @@ fn regional_origin_retains_only_installed_authority_during_view_refresh() {
         "a later demand must not extend the accepted grant"
     );
     assert!(f.sends.peers.is_empty());
+}
+
+#[test]
+fn regional_origin_rejects_pending_install_during_view_refresh() {
+    let mut f = Fixture::with_pending(true);
+    let peer = f.branch().downstream.network;
+    f.replace_unrelated_relay();
+    f.step(f.now, f.wall);
+    assert!(!f.tx.is_live());
+    assert!(!f.sends.peers.contains_key(&peer));
 }
 
 #[test]
@@ -373,9 +296,12 @@ fn regional_origin_fences_ineligible_and_changed_grants_during_view_refresh() {
                 .retire(endpoint, claim);
             (f.now, f.wall)
         }),
-        ("changed route window", |f: &mut Fixture| {
+        ("changed route binding", |f: &mut Fixture| {
             let branch = f.branch();
-            branch.ack.window = branch.source.window(NonZeroU32::new(2).unwrap()).unwrap();
+            branch.ack.media_binding = branch
+                .source
+                .media_binding(NonZeroU32::new(2).unwrap())
+                .unwrap();
             (f.now, f.wall)
         }),
         ("downstream boot", |f: &mut Fixture| {

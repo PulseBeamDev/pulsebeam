@@ -1,6 +1,6 @@
 use std::{num::NonZeroU64, time::Duration};
 
-use pulsebeam_core::{fabric::wan::WINDOW_SPAN, identity::NodeId};
+use pulsebeam_core::identity::NodeId;
 use pulsebeam_proto::state::{DataDelivery, DataTrack, track::Kind};
 
 use super::*;
@@ -11,7 +11,7 @@ use crate::{
 };
 
 #[test]
-fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
+fn media_permit_pins_origin_incarnation_scope_binding_descriptor_and_expiry() {
     let origin_key = ApiSigningKey::from_seed([1; 32]);
     let gateway_key = ApiSigningKey::from_seed([2; 32]);
     let origin = Member {
@@ -61,9 +61,9 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
         emission: Emission::opaque(DataTrack::topic(DataDelivery::Latest)).unwrap(),
         incarnation: NonZeroU64::new(7).unwrap(),
     };
-    let source = WanSourceWindow {
+    let source = WanSource {
         origin: Some(origin),
-        ..WanSourceWindow::from_sample(endpoint.room, publisher, WINDOW_SPAN + 42)
+        ..WanSource::from_sample(endpoint.room, publisher, 65536 + 42)
     };
     let descriptor = Track {
         publication_id: publisher.publication.as_str(),
@@ -161,7 +161,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
     );
     check_branch(&tree, gateway, alternate_path, assertion, &permit, now);
 
-    let video_source = WanSourceWindow {
+    let video_source = WanSource {
         publisher: PublisherAnchor {
             publication: crate::entity::fixture_publication(connection, TrackKind::Video, "feed"),
             emission: Emission::new(
@@ -240,7 +240,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
             &tree,
             &origin_key,
             SourceAssertion {
-                source: WanSourceWindow {
+                source: WanSource {
                     offer_cut: Some(NonZeroU64::MIN),
                     ..source
                 },
@@ -267,7 +267,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
     let (signed, signature) = permit.split_at(permit.len() - SIGNATURE_BYTES);
     let mut altered = DOMAIN.to_vec();
     let mut body: Statement = serde_json::from_slice(&signed[DOMAIN.len()..]).unwrap();
-    body.source = WanSourceWindow {
+    body.source = WanSource {
         sequence_anchor: source.sequence_anchor + 1,
         ..source
     }
@@ -295,7 +295,7 @@ fn check_branch(
             media_read::Row,
         },
     };
-    use pulsebeam_core::fabric::wan::Window;
+    use pulsebeam_core::fabric::wan::MediaBinding;
     use pulsebeam_link::LinkControl;
     use pulsebeam_runtime::time::Instant;
     use std::num::NonZeroU32;
@@ -337,9 +337,8 @@ fn check_branch(
         sequence_anchor: source.sequence_anchor,
         offer_cut: None,
         rtx: NonZeroU32::new(3).unwrap(),
-        window: Window::new(
+        media_binding: MediaBinding::new(
             source.publisher.emission.profile(),
-            source.window_start,
             source.forms(),
             NonZeroU32::MIN,
             source.publisher.emission.wire_profile().1,
@@ -438,12 +437,11 @@ fn check_branch(
         (0, 0),
         "an adjacent and simple path that takes a border away from the origin"
     );
-    let stale_window = Window::new(
-        ack.window.profile(),
-        source.window_start - WINDOW_SPAN,
-        ack.window.forms(),
-        ack.window.ssrc(),
-        ack.window.emission(),
+    let stale_binding = MediaBinding::new(
+        ack.media_binding.profile(),
+        ack.media_binding.forms() ^ 1,
+        ack.media_binding.ssrc(),
+        ack.media_binding.emission(),
     )
     .unwrap();
     for stale in [
@@ -452,14 +450,14 @@ fn check_branch(
             ..ack
         },
         WanLiveRouteAck {
-            window: stale_window,
+            media_binding: stale_binding,
             ..ack
         },
     ] {
         assert_eq!(
             deliver(stale, vec![downstream], None),
             (0, 0),
-            "stale ACK/window"
+            "stale ACK/binding"
         );
     }
     assert_eq!(
@@ -476,9 +474,8 @@ fn check_branch(
     assert_eq!(deliver(ack, vec![downstream], protection.clone()), (1, 0));
     let distinct = WanLiveRouteAck {
         rtx: NonZeroU32::new(4).unwrap(),
-        window: Window::new(
+        media_binding: MediaBinding::new(
             source.publisher.emission.profile(),
-            source.window_start,
             source.forms(),
             NonZeroU32::new(2).unwrap(),
             source.publisher.emission.wire_profile().1,
@@ -486,7 +483,7 @@ fn check_branch(
         .unwrap(),
         ..ack
     };
-    let protected_count = usize::from(ack.window.profile().is_video());
+    let protected_count = usize::from(ack.media_binding.profile().is_video());
     assert_eq!(
         deliver(distinct, vec![downstream], protection.clone()),
         (1, protected_count)

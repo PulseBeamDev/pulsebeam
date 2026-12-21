@@ -19,11 +19,11 @@ impl Commands {
 }
 
 async fn ready_pair() -> anyhow::Result<(WanHost, WanHost, LinkControl)> {
-    ready_pair_with_windows(2).await
+    ready_pair_with_bindings(2).await
 }
 
-async fn ready_pair_with_windows(
-    active_windows: usize,
+async fn ready_pair_with_bindings(
+    active_bindings: usize,
 ) -> anyhow::Result<(WanHost, WanHost, LinkControl)> {
     let origin = Instant::now();
     let mut control =
@@ -65,8 +65,8 @@ async fn ready_pair_with_windows(
             id,
             NonZeroU64::MIN,
             wan::Limits {
-                active_windows,
-                epoch_windows: 4.max(active_windows * 2),
+                active_bindings,
+                epoch_bindings: 4.max(active_bindings * 2),
             },
             origin.into_std(),
             origin.into_std(),
@@ -110,31 +110,23 @@ async fn ready_pair_with_windows(
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
-    let (mut host, _remote, mut control) = ready_pair_with_windows(4).await.unwrap();
+async fn protected_send_receipts_charge_only_live_bindings_on_the_hop() {
+    let (mut host, _remote, mut control) = ready_pair_with_bindings(4).await.unwrap();
     let (commands, inbox, media) = command_channel(host.id, crate::fabric::Control::new());
     host.commands = Some(inbox);
     host.egress.inbox = Some(media);
     let now = Instant::now();
     let expires = now + Duration::from_millis(500);
     let extension = expires + Duration::from_millis(500);
-    let window = |label| {
-        Window::new(
-            Profile::H264,
-            (1 << 32) | 0x18000,
-            0,
-            NonZeroU32::new(label).unwrap(),
-            0,
-        )
-        .unwrap()
-    };
+    let media_binding =
+        |label| MediaBinding::new(Profile::H264, 0, NonZeroU32::new(label).unwrap(), 0).unwrap();
     let mut install = |host: &mut WanHost,
                        label,
                        rate,
                        at: Instant,
                        deadline: Instant,
                        repeat: Option<&WanTx>| {
-        let window = window(label);
+        let media_binding = media_binding(label);
         let cutoff = repeat.map_or_else(
             || control.reserve_wan_binding(host.id).unwrap(),
             WanTx::cutoff,
@@ -143,12 +135,12 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
         let mut pending = commands
             .install_send(
                 cutoff.clone(),
-                window,
-                window,
-                WindowSpec {
+                media_binding,
+                media_binding,
+                BindingSpec {
                     authority: NonZeroU64::MIN,
                     direction: Direction::Send,
-                    ssrc: window.ssrc(),
+                    ssrc: media_binding.ssrc(),
                     purpose: Purpose::Live,
                     expires: deadline.into_std(),
                 },
@@ -186,18 +178,18 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
     let first_id = first.cutoff().id();
     let second_id = second.cutoff().id();
     let quote = |host: &WanHost, at, bytes| {
-        host.protection_funding(at, first_id, window(101), extension, bytes)
+        host.protection_funding(at, first_id, media_binding(101), extension, bytes)
     };
     assert!(
-        host.protection_funding(now, second_id, window(101), expires, udp)
+        host.protection_funding(now, second_id, media_binding(101), expires, udp)
             .is_none()
     );
     assert!(
-        host.protection_funding(now, first_id, window(101), now, udp)
+        host.protection_funding(now, first_id, media_binding(101), now, udp)
             .is_none()
     );
     assert!(
-        host.protection_funding(now, first_id, window(101), expires, udp + 1)
+        host.protection_funding(now, first_id, media_binding(101), expires, udp + 1)
             .is_none()
     );
     for _ in 0..egress::PACKETS_PER_FLOW {
@@ -213,7 +205,7 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
     );
     assert!(quote(&host, now, 1).is_none());
     let sibling = host
-        .protection_funding(now, second_id, window(102), expires, udp)
+        .protection_funding(now, second_id, media_binding(102), expires, udp)
         .unwrap();
     host.egress.commit_funding(sibling);
     assert!(quote(&host, now, udp).is_none());
@@ -235,7 +227,7 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
 
     second.cutoff().fence();
     assert!(
-        host.protection_funding(now, second_id, window(102), expires, udp)
+        host.protection_funding(now, second_id, media_binding(102), expires, udp)
             .is_none()
     );
     assert!(install(&mut host, 104, 450_001, now, expires, None).is_none());
@@ -245,7 +237,7 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
         host.protection_funding(
             extension,
             first_id,
-            window(101),
+            media_binding(101),
             extension + Duration::from_secs(1),
             udp
         )
@@ -261,7 +253,7 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
             None,
         )
         .is_none(),
-        "an expired window label cannot be used to issue another burst"
+        "an expired binding label cannot be used to issue another burst"
     );
     assert!(
         install(
@@ -311,9 +303,12 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
         let ssrc = NonZeroU32::new(0x0506_0708).unwrap();
         let start = (1 << 32) | 0x18000;
         let dd = ExtensionKind::DependencyDescriptor;
-        let window = Window::new(Profile::H264, start, 1, ssrc, dd.bit()).unwrap();
+        let media_binding = MediaBinding::new(Profile::H264, 1, ssrc, dd.bit()).unwrap();
         let authority = NonZeroU64::MIN;
-        let stage = |commands: &Commands, control: &mut LinkControl, window: Window, rtx| {
+        let stage = |commands: &Commands,
+                     control: &mut LinkControl,
+                     media_binding: MediaBinding,
+                     rtx| {
             let mut fabric = crate::fabric::Control::new();
             let mut spawned = fabric.capture_publication_actor();
             let publication = crate::entity::fixture_publication(
@@ -329,12 +324,12 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
             let input = LiveInput {
                 ingress: pulsebeam_link::FabricIngress {
                     association: commands.peer(),
-                    key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
+                    key: NodeRouteKey::from_bytes(media_binding.ssrc().get().to_be_bytes()),
                 },
                 publication,
                 emission,
                 incarnation: authority,
-                window,
+                media_binding,
                 sequence_anchor: start,
             };
             let cutoff = control.reserve_wan_binding(commands.peer()).unwrap();
@@ -359,22 +354,22 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
         };
         let repair_ssrc = ssrc.saturating_add(3);
         let (mut active, warm, mut actor, owner, input, inbound, lease, fabric) =
-            stage(&commands, &mut control, window, Some(repair_ssrc));
+            stage(&commands, &mut control, media_binding, Some(repair_ssrc));
         assert!(matches!(
             active.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
         right.poll(now).unwrap();
-        assert_eq!(active.try_recv().unwrap().unwrap(), window);
+        assert_eq!(active.try_recv().unwrap().unwrap(), media_binding);
         assert_eq!(warm.last_observed(), None);
         let (mut duplicate, _, _actor, _owner, _, rejected, _, _) =
-            stage(&commands, &mut control, window, None);
+            stage(&commands, &mut control, media_binding, None);
         right.poll(now).unwrap();
         assert!(duplicate.try_recv().unwrap().is_err());
         assert!(!rejected.is_live());
         assert!(inbound.is_live());
 
-        let spec = WindowSpec {
+        let spec = BindingSpec {
             authority,
             direction: Direction::Send,
             ssrc,
@@ -383,10 +378,9 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
         };
         let downstream_label = ssrc.saturating_add(1);
         let alias = downstream_label.saturating_add(1);
-        let downstream = Window::new(
+        let downstream = MediaBinding::new(
             Profile::H264,
-            start,
-            window.forms(),
+            media_binding.forms(),
             downstream_label,
             dd.bit(),
         )
@@ -409,7 +403,7 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
                     rtx: Some(alias),
                     ..downstream.into()
                 },
-                WindowSpec {
+                BindingSpec {
                     ssrc: downstream_label,
                     ..spec
                 },
@@ -444,10 +438,16 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
 
         let sender = left
             .driver
-            .stage(now.into_std(), left.binding(), spec, window, None)
+            .stage(now.into_std(), left.binding(), spec, media_binding, None)
             .unwrap();
         left.driver
-            .activate(now.into_std(), sender, window, spec, Some(repair_ssrc))
+            .activate(
+                now.into_std(),
+                sender,
+                media_binding,
+                spec,
+                Some(repair_ssrc),
+            )
             .unwrap();
         let position = start + 2;
         let packet = |bytes| {
@@ -470,7 +470,7 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
         };
         assert!(!output.try_send(now, expires, position, packet(1187)));
         let packet = packet(1186);
-        let protected_len = Window::protected_len(&packet).unwrap();
+        let protected_len = MediaBinding::protected_len(&packet).unwrap();
         assert_eq!(protected_len + size_of::<u16>(), wan::MAX_DATAGRAM_BYTES);
         assert!(
             onward
@@ -506,7 +506,7 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
         assert!(output.is_live());
         let parent = ParentSend {
             cutoff: output.cutoff(),
-            window: downstream,
+            media_binding: downstream,
         };
         assert!(
             onward
@@ -514,7 +514,7 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
                 .emitted_original(now, &parent, position)
                 .is_none()
         );
-        let primary = terminal.receives[&downstream_label].window;
+        let primary = terminal.receives[&downstream_label].media_binding;
         let lost = pulsebeam_runtime::time::timeout(Duration::from_millis(500), async {
             // Drop B's actual primary before C can authenticate it.
             let lost = loop {
@@ -535,7 +535,7 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
             assert!(!downstream_receive.observed());
             let other = ParentSend {
                 cutoff: onward_control.reserve_wan_binding(onward.id).unwrap(),
-                window: downstream,
+                media_binding: downstream,
             };
             assert!(onward.egress.emitted(now, &other, hop).is_none());
             onward
@@ -691,7 +691,7 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
         let arrival = turn + Duration::from_micros(10);
         right.deliver(
             wan::Received {
-                route: right.receives[&ssrc].window,
+                route: right.receives[&ssrc].media_binding,
                 expires: expires.into_std(),
                 hop_position: upstream_index,
                 repaired: true,
@@ -768,11 +768,11 @@ async fn submit_paced(
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn protected_boundary_datagrams_reach_only_activated_publication_windows() {
+async fn protected_boundary_datagrams_reach_only_activated_bindings() {
     let (mut left, mut right, mut control) = ready_pair().await.unwrap();
     let ssrc = NonZeroU32::new(0x0506_0708).unwrap();
     let start = (1 << 32) | 0x18000;
-    let window = Window::new(Profile::H264, start, 0, ssrc, 0).unwrap();
+    let media_binding = MediaBinding::new(Profile::H264, 0, ssrc, 0).unwrap();
 
     let cutoff = control.reserve_wan_binding(right.id).unwrap();
     let input = crate::fabric::LiveInput {
@@ -788,7 +788,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
         incarnation: NonZeroU64::MIN,
         sequence_anchor: 0,
         emission: Emission::new(Profile::H264, &[]).unwrap(),
-        window,
+        media_binding,
     };
     let mut now = Instant::now();
     let expires = now.checked_add(Duration::from_secs(2)).unwrap();
@@ -831,7 +831,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
         cutoff: cutoff.clone(),
         report,
     };
-    let spec = WindowSpec {
+    let spec = BindingSpec {
         authority: input.incarnation,
         direction: Direction::Send,
         ssrc,
@@ -840,7 +840,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
     };
     let sender = left
         .driver
-        .stage(now.into_std(), left.binding(), spec, window, None)
+        .stage(now.into_std(), left.binding(), spec, media_binding, None)
         .unwrap();
     let packet = |sequence: u32, len| {
         FabricPacket::new(
@@ -862,7 +862,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
             .is_err()
     );
     left.driver
-        .activate(now.into_std(), sender, window, spec, None)
+        .activate(now.into_std(), sender, media_binding, spec, None)
         .unwrap();
     let early = left
         .prepare(now, sender, &packet(0x18000, 1187).unwrap())
@@ -884,7 +884,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
     ));
     right.install(now, install);
     right.poll(now).unwrap();
-    assert_eq!(active.try_recv().unwrap().unwrap(), window);
+    assert_eq!(active.try_recv().unwrap().unwrap(), media_binding);
     actor.apply_changes();
     assert!(viewer.is_live());
     viewer.revoke();
@@ -899,7 +899,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
     {
         let position = start | delta;
         let original = packet(sequence, payload).unwrap();
-        assert_eq!(Window::protected_len(&original), Ok(sealed_len));
+        assert_eq!(MediaBinding::protected_len(&original), Ok(sealed_len));
         assert!(sealed_len + 40 + 8 <= 1280);
         let prepared = left.prepare(now, sender, &original).unwrap();
         assert_eq!(prepared.wire_len(), sealed_len);
@@ -923,7 +923,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
         assert!(
             image.position == position
                 && image.parent().is_some_and(|p| p.ingress == input.ingress
-                    && p.window == window
+                    && p.media_binding == media_binding
                     && p.path.cutoff.id() == cutoff.id())
                 && image.image.same_content(&original)
                 && image
@@ -935,7 +935,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
     assert!(activity.observed());
     let oversize = packet(0x18003, 1193).unwrap();
     assert_eq!(
-        Window::protected_len(&oversize),
+        MediaBinding::protected_len(&oversize),
         Err(pulsebeam_core::fabric::WireError::Oversize)
     );
     assert!(left.prepare(now, sender, &oversize).is_err());
@@ -981,15 +981,15 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
     assert!(imported.image.same_content(&original));
     assert!(actor.try_import().is_none());
 
-    let next_start = start + pulsebeam_core::fabric::wan::WINDOW_SPAN;
+    let next_start = (1u64 << 32) | 0x20000;
     let next_ssrc = NonZeroU32::new(0x0506_0709).unwrap();
-    let next_window = Window::new(Profile::H264, next_start, 0, next_ssrc, 0).unwrap();
+    let next_binding = MediaBinding::new(Profile::H264, 0, next_ssrc, 0).unwrap();
     let next_input = crate::fabric::LiveInput {
         ingress: pulsebeam_link::FabricIngress {
             key: NodeRouteKey::from_bytes(next_ssrc.get().to_be_bytes()),
             ..input.ingress
         },
-        window: next_window,
+        media_binding: next_binding,
         ..input
     };
     let next_cutoff = control.reserve_wan_binding(right.id).unwrap();
@@ -1008,13 +1008,19 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
             report,
         },
     );
-    let next_spec = WindowSpec {
+    let next_spec = BindingSpec {
         ssrc: next_ssrc,
         ..spec
     };
     let next = left
         .driver
-        .stage(now.into_std(), left.binding(), next_spec, next_window, None)
+        .stage(
+            now.into_std(),
+            left.binding(),
+            next_spec,
+            next_binding,
+            None,
+        )
         .unwrap();
     assert!(
         left.prepare(now, next, &packet(0x20000, 16).unwrap())
@@ -1022,14 +1028,14 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
     );
 
     right.poll(now).unwrap();
-    assert_eq!(active.try_recv().unwrap().unwrap(), next_window);
+    assert_eq!(active.try_recv().unwrap().unwrap(), next_binding);
     left.driver
-        .activate(now.into_std(), next, next_window, next_spec, None)
+        .activate(now.into_std(), next, next_binding, next_spec, None)
         .unwrap();
     let positions = [
-        (sender, window, next_start - 1, 0x1ffff),
-        (next, next_window, next_start, 0x20000),
-        (sender, window, next_start - 129, 0x1ff7f),
+        (sender, media_binding, next_start - 1, 0x1ffff),
+        (next, next_binding, next_start, 0x20000),
+        (sender, media_binding, next_start - 129, 0x1ff7f),
     ];
     for (route, _, _, sequence) in positions {
         let frame = left
@@ -1051,12 +1057,11 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
     .await
     .unwrap();
     for ((_, wanted, position, _), frame) in positions.into_iter().zip(frames) {
-        assert_eq!(frame.parent().unwrap().window, wanted);
+        assert_eq!(frame.parent().unwrap().media_binding, wanted);
         assert_eq!(frame.position, position);
     }
-    assert!(replacement.request_refresh());
-    right.poll(now).unwrap();
-    assert_eq!(right.receives[&next_ssrc].last_pli, Some(now));
+    // Overlap alone cannot redirect feedback away from a live parent.
+    assert_eq!(right.receives[&next_ssrc].last_pli, None);
     let queued_old = left
         .prepare(now, sender, &packet(0x18004, 16).unwrap())
         .unwrap();
@@ -1074,6 +1079,22 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
     cutoff.fence();
     assert!(!held.live(held.arrival));
     assert!(next_cutoff.is_live());
+    let frame = left
+        .prepare(now, next, &packet(0x20001, 16).unwrap())
+        .unwrap();
+    assert!(matches!(
+        submit_paced(&mut left, &mut now, frame).await,
+        Submission::Accepted { .. }
+    ));
+    pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
+        .await
+        .unwrap()
+        .unwrap();
+    right.poll(now).unwrap();
+    assert_eq!(actor.try_import().unwrap().position, next_start + 1);
+    assert!(replacement.request_refresh());
+    right.poll(now).unwrap();
+    assert_eq!(right.receives[&next_ssrc].last_pli, Some(now));
     drop(right);
     assert!(!next_cutoff.is_live());
 }
@@ -1081,9 +1102,9 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() {
     use pulsebeam_core::fabric::{Extension, ExtensionKind};
-    let (mut left, mut right, mut control) = ready_pair_with_windows(3).await.unwrap();
+    let (mut left, mut right, mut control) = ready_pair_with_bindings(3).await.unwrap();
     // The second and third generations overlap, each with a primary and RTX SSRC.
-    let (mut onward, _terminal, mut output) = ready_pair_with_windows(4).await.unwrap();
+    let (mut onward, _terminal, mut output) = ready_pair_with_bindings(4).await.unwrap();
     let (outbound, commands, media) = command_channel(onward.id, crate::fabric::Control::new());
     onward.commands = Some(commands);
     onward.egress.inbox = Some(media);
@@ -1119,7 +1140,7 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
     let mut held: Option<crate::fabric::SharedPacket> = None;
     for generation in [1, 2, 3] {
         let ssrc = NonZeroU32::new(0x0506_0708 + generation).unwrap();
-        let window = Window::new(Profile::Av1, start, 1, ssrc, dd.bit()).unwrap();
+        let media_binding = MediaBinding::new(Profile::Av1, 1, ssrc, dd.bit()).unwrap();
         let parent = control.reserve_wan_binding(right.id).unwrap();
         let input = crate::fabric::LiveInput {
             ingress: pulsebeam_link::FabricIngress {
@@ -1130,7 +1151,7 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
             incarnation: NonZeroU64::MIN,
             sequence_anchor: start,
             emission,
-            window,
+            media_binding,
         };
 
         let (report, mut active) = oneshot::channel();
@@ -1149,8 +1170,8 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         );
 
         right.poll(now).unwrap();
-        assert_eq!(active.try_recv().unwrap().unwrap(), window);
-        let spec = WindowSpec {
+        assert_eq!(active.try_recv().unwrap().unwrap(), media_binding);
+        let spec = BindingSpec {
             authority: input.incarnation,
             direction: Direction::Send,
             ssrc,
@@ -1159,13 +1180,13 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         };
         let sender = left
             .driver
-            .stage(now.into_std(), left.binding(), spec, window, None)
+            .stage(now.into_std(), left.binding(), spec, media_binding, None)
             .unwrap();
         left.driver
-            .activate(now.into_std(), sender, window, spec, None)
+            .activate(now.into_std(), sender, media_binding, spec, None)
             .unwrap();
         let downstream =
-            Window::new(Profile::Av1, start, 1, ssrc.saturating_add(10), dd.bit()).unwrap();
+            MediaBinding::new(Profile::Av1, 1, ssrc.saturating_add(10), dd.bit()).unwrap();
         let cutoff = output.reserve_wan_binding(onward.id).unwrap();
         let mut pending = outbound
             .install_send(
@@ -1175,7 +1196,7 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
                     rtx: Some(ssrc.saturating_add(20)),
                     ..downstream.into()
                 },
-                WindowSpec {
+                BindingSpec {
                     ssrc: downstream.ssrc(),
                     ..spec
                 },
@@ -1224,7 +1245,7 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         .unwrap()
         .with_target_count(1)
         .unwrap();
-        assert_eq!(Window::protected_len(&packet), Ok(1230));
+        assert_eq!(MediaBinding::protected_len(&packet), Ok(1230));
         let prepared = left.prepare(now, sender, &packet).unwrap();
         assert!(matches!(
             submit_paced(&mut left, &mut now, prepared).await,
@@ -1273,7 +1294,7 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         let sent = onward.socket.counters().submitted_bytes - submitted;
         let route = ParentSend {
             cutoff,
-            window: downstream,
+            media_binding: downstream,
         };
         let emitted = onward.egress.emitted_original(now, &route, position);
         if generation != 2 {

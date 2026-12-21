@@ -1,6 +1,6 @@
 use std::{cell::RefCell, net::SocketAddr, num::NonZeroU32};
 
-use pulsebeam_core::fabric::{Profile, wan::Window};
+use pulsebeam_core::fabric::{Profile, wan::MediaBinding};
 use pulsebeam_link::{NetworkId, wan::Ecn};
 
 use pulsebeam_core::fabric::OwnedPacket;
@@ -310,16 +310,16 @@ pub(crate) fn filter(
     association: NetworkId,
     bytes: Box<[u8]>,
     ecn: Option<Ecn>,
-    window: Window,
+    media_binding: MediaBinding,
     position: u64,
     wire_timestamp: u32,
     alias: NonZeroU32,
 ) -> Option<Box<[u8]>> {
-    let label = window.ssrc();
+    let label = media_binding.ssrc();
     PROBE.with_borrow_mut(|probe| {
         let Some(probe) = probe
             .as_mut()
-            .filter(|probe| probe.profile == window.profile())
+            .filter(|probe| probe.profile == media_binding.profile())
         else {
             return Some(bytes);
         };
@@ -353,7 +353,7 @@ pub(crate) fn filter(
 
 pub(crate) fn authenticated(
     association: NetworkId,
-    window: Window,
+    media_binding: MediaBinding,
     position: u64,
     packet: &OwnedPacket,
     rtx: Option<&[u8]>,
@@ -361,7 +361,7 @@ pub(crate) fn authenticated(
     PROBE.with_borrow_mut(|probe| {
         let Some(probe) = probe
             .as_mut()
-            .filter(|probe| probe.profile == window.profile())
+            .filter(|probe| probe.profile == media_binding.profile())
         else {
             return;
         };
@@ -371,7 +371,7 @@ pub(crate) fn authenticated(
         if target.association != association || target.report.position != position {
             return;
         }
-        if window.ssrc() != target.report.live {
+        if media_binding.ssrc() != target.report.live {
             return;
         }
         if let Some([_, _, hi, lo, _, _, _, _, a, b, c, d, ..]) = rtx {

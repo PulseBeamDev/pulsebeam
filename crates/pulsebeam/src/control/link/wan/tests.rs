@@ -18,7 +18,7 @@ use crate::{
 use super::*;
 use pulsebeam_runtime::rt::ManagedService;
 
-impl WanSourceWindow {
+impl WanSource {
     pub(in crate::control) fn export_fixture(
         self,
         tx: wan_host::WanTx,
@@ -32,7 +32,7 @@ impl WanSourceWindow {
         let publisher = origin.publisher(self.publisher.emission, None)?;
         let mut outgoing = ManagedService::without_socket(driver);
         let (install, mut receipt) = oneshot::channel();
-        let primary = crate::fabric::Packet::local(packet, self.window_start, Instant::now());
+        let primary = crate::fabric::Packet::local(packet, self.sequence_anchor, Instant::now());
         assert!(!tx.accepts_live(Instant::now(), &primary));
         publisher.source().export(tx, install);
         crate::fabric::turn(&mut outgoing);
@@ -209,7 +209,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         ingress: peer,
     };
     let start = (1 << 34) | 0x18000;
-    let source = WanSourceWindow {
+    let source = WanSource {
         room,
         publisher: PublisherAnchor {
             publication,
@@ -221,8 +221,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             })
             .unwrap(),
         },
-        sequence_anchor: 0,
-        window_start: start,
+        sequence_anchor: start,
         timing: None,
         ladder: None,
         origin: None,
@@ -272,19 +271,19 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let abandoned = links
         .stage_wan_live_receive(now, spec(), Some(scope))
         .unwrap();
-    let abandoned_cutoff = links.wan[&peer].receives[&abandoned.window.ssrc()]
+    let abandoned_cutoff = links.wan[&peer].receives[&abandoned.media_binding.ssrc()]
         .cutoff
         .clone();
     links.withdraw_import(scope);
     assert!(!abandoned_cutoff.is_live());
     assert!(links.imported_source(publication, now).is_none());
     let _abandoned_actor = spawned.try_recv().unwrap();
-    let live_window = links
+    let live_binding = links
         .stage_wan_live_receive(now, spec(), Some(scope))
         .unwrap()
-        .window;
+        .media_binding;
     let mut live_import = spawned.try_recv().unwrap();
-    let staged = &links.wan[&peer].receives[&live_window.ssrc()];
+    let staged = &links.wan[&peer].receives[&live_binding.ssrc()];
     let (input, live_cutoff) = staged.publication_input().unwrap();
     assert!(staged.pending.is_some());
     let offers = pulsebeam_runtime::time::timeout(timeout, async {
@@ -299,21 +298,20 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     .await
     .unwrap();
     let alias = offers[0].rtx;
-    assert_ne!(alias, live_window.ssrc());
+    assert_ne!(alias, live_binding.ssrc());
     assert_eq!(
         offers.as_ref(),
         &[WanLiveRouteAck {
             room,
             publication,
             incarnation: input.incarnation,
-            sequence_anchor: 0,
+            sequence_anchor: start,
             offer_cut: None,
             rtx: alias,
-            window: live_window
+            media_binding: live_binding
         }]
     );
-    assert_eq!(input.window, live_window);
-    assert_eq!(live_window.start(), start);
+    assert_eq!(input.media_binding, live_binding);
     let ack = offers[0];
     let deadline = now + Duration::from_secs(2);
     let publish = PublisherSendSpec {
@@ -381,23 +379,22 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert!(
         image
             .parent()
-            .is_some_and(|p| p.ingress == input.ingress && p.window == live_window)
+            .is_some_and(|p| p.ingress == input.ingress && p.media_binding == live_binding)
     );
     assert_eq!(image.position, start);
     assert!(image.image.same_content(&packet));
 
     assert!(live_cutoff.is_live());
 
-    let relay_window = Window::new(
-        live_window.profile(),
-        start,
-        live_window.forms(),
+    let relay_binding = MediaBinding::new(
+        live_binding.profile(),
+        live_binding.forms(),
         NonZeroU32::new(90).unwrap(),
-        live_window.emission(),
+        live_binding.emission(),
     )
     .unwrap();
     let relay_ack = WanLiveRouteAck {
-        window: relay_window,
+        media_binding: relay_binding,
         rtx: NonZeroU32::new(91).unwrap(),
         ..ack
     };
@@ -454,13 +451,13 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert!(receipt.try_recv().unwrap());
     assert!(relay_tx.accepts_live(Instant::now(), &image));
     assert!(relay_tx.is_live());
-    let retired_label = [live_window.ssrc().get().to_be_bytes()];
+    let retired_label = [live_binding.ssrc().get().to_be_bytes()];
     assert!(!links.accept_wan_retirements(sender_peer, &retired_label));
     assert!(relay_tx.is_live());
     let renewed = deadline + Duration::from_secs(3);
     links.retain_wan_live_receives(peer, now, renewed, |current, _| current == source);
     assert_eq!(
-        links.wan[&peer].receives[&live_window.ssrc()].expires(),
+        links.wan[&peer].receives[&live_binding.ssrc()].expires(),
         renewed
     );
     assert!(live_cutoff.is_live());
@@ -474,7 +471,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert!(!relay_tx.accepts_live(Instant::now(), &image));
 
     let (origin, sender, other_relay) = (member(), sender_boot, member());
-    let routed_source = WanSourceWindow {
+    let routed_source = WanSource {
         origin: Some(origin),
         ..source
     };
@@ -495,19 +492,19 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let now = Instant::now();
     let routed_expires = now + timeout;
     routed.expires = routed_expires;
-    let routed_window = links
+    let routed_binding = links
         .stage_wan_live_receive(now, routed, Some(scope))
         .unwrap()
-        .window;
+        .media_binding;
     let _routed_import = spawned.try_recv().unwrap();
-    let (routed_input, routed_cutoff) = links.wan[&peer].receives[&routed_window.ssrc()]
+    let (routed_input, routed_cutoff) = links.wan[&peer].receives[&routed_binding.ssrc()]
         .publication_input()
         .unwrap();
-    assert!(links.routed_input(peer, routed_window, now).is_none());
+    assert!(links.routed_input(peer, routed_binding, now).is_none());
     let routed_ack = pulsebeam_runtime::time::timeout(timeout, async {
         loop {
             links.reap();
-            if let Some(route) = links.routed_input(peer, routed_window, Instant::now()) {
+            if let Some(route) = links.routed_input(peer, routed_binding, Instant::now()) {
                 break route.ack();
             }
             pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
@@ -516,22 +513,22 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     .await
     .unwrap();
     let routed_alias = routed_ack.rtx;
-    assert_ne!(routed_alias, routed_window.ssrc());
+    assert_ne!(routed_alias, routed_binding.ssrc());
     assert_ne!(routed_alias, alias);
     assert_eq!(
         routed_ack,
         WanLiveRouteAck {
-            window: routed_window,
+            media_binding: routed_binding,
             rtx: routed_alias,
             ..ack
         }
     );
     assert!(
         links
-            .routed_input(sender_peer, routed_window, now)
+            .routed_input(sender_peer, routed_binding, now)
             .is_none()
     );
-    assert!(links.routed_input(peer, live_window, now).is_none());
+    assert!(links.routed_input(peer, live_binding, now).is_none());
     let path = Lineage::root(origin.node).extend(sender.node).unwrap();
     let competing = Lineage::root(origin.node)
         .extend(other_relay.node)
@@ -543,7 +540,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         .unwrap()
         .extend(sender.node)
         .unwrap();
-    let label = routed_window.ssrc();
+    let label = routed_binding.ssrc();
     let stale = RegionalStream {
         member: sender,
         stream: NonZeroU64::new(2).unwrap(),
@@ -560,7 +557,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     }
     assert!(
         links
-            .routed_input(peer, routed_window, now)
+            .routed_input(peer, routed_binding, now)
             .and_then(|input| input.transit(routed_source))
             .is_none()
     );
@@ -568,26 +565,26 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         links.bind_routed_wan_lineage(peer, label, stream(sender), receiver_member, announced, now);
         assert_eq!(
             links
-                .routed_input(peer, routed_window, now)
+                .routed_input(peer, routed_binding, now)
                 .and_then(|input| input.transit(routed_source)),
             Some((routed_input, routed_expires, path))
         );
     }
     assert!(
         links
-            .routed_input(peer, live_window, now)
+            .routed_input(peer, live_binding, now)
             .and_then(|input| input.transit(source))
             .is_none()
     );
-    links.retire_routed_wan_receive(peer, live_window);
+    links.retire_routed_wan_receive(peer, live_binding);
     assert!(routed_cutoff.is_live());
     for _ in 0..2 {
         links.retire_routed_label(peer, label, stream(sender));
         assert!(!routed_cutoff.is_live());
-        assert!(links.routed_input(peer, routed_window, now).is_none());
+        assert!(links.routed_input(peer, routed_binding, now).is_none());
         assert!(
             links
-                .routed_input(peer, routed_window, now)
+                .routed_input(peer, routed_binding, now)
                 .and_then(|input| input.transit(source))
                 .is_none()
         );
@@ -606,11 +603,11 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         publication: replacement_source.publisher.publication,
         ..scope
     };
-    let replacement_window = links
+    let replacement_binding = links
         .stage_wan_live_receive(now, replacement, Some(replacement_scope))
         .unwrap()
-        .window;
-    assert_ne!(replacement_window.ssrc(), live_window.ssrc());
+        .media_binding;
+    assert_ne!(replacement_binding.ssrc(), live_binding.ssrc());
     links.withdraw_import(scope);
     let imported = links
         .imported_source(replacement_source.publisher.publication, now)
@@ -644,7 +641,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     })
     .await
     .unwrap();
-    assert_eq!(replacement_ack.window, replacement_window);
+    assert_eq!(replacement_ack.media_binding, replacement_binding);
     assert_ne!(replacement_ack.rtx, alias);
     assert!(!links.accept_wan_retirements(peer, &retired_label));
     let (_, mut flight) = links
@@ -697,7 +694,10 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let mut service = ManagedService::without_socket(actor);
     crate::fabric::turn(&mut service);
     let held = viewer.try_receive().unwrap();
-    assert_eq!(held.packet.parent().unwrap().window, replacement_window);
+    assert_eq!(
+        held.packet.parent().unwrap().media_binding,
+        replacement_binding
+    );
     assert_eq!(held.packet.position, start);
     assert!(held.packet.image.same_content(&opaque));
     assert!(held.packet.live(Instant::now()));

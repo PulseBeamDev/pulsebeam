@@ -12,12 +12,12 @@ if __name__ == "__main__":
         source_attributes=("#[derive(Clone, Copy)]",),
         postcondition="(result is Some) == (signed is Some && signed->Some_0.2),",
         false_postcondition="(result is Some) == (signed is Some),",
-        property_name="exact admission and remaining lease time after the checked path and signed window",
+        property_name="exact admission and remaining lease time after the checked path and signed source",
         domain="all visited counts, hop budgets, timestamps, and decoded admission facts",
         trust=(
             "regional forwarding supplies the current downstream edge",
             "Member equality and RegionTree supply simple, adjacent paths directed toward the origin",
             "media_permit decodes and binds the source to the descriptor, origin and tree; pinned crypto primitives",
-            "WanSourceWindow::matches_ack compares the signed window fields, not the hop-local SSRC",
+            "WanSource::matches_ack compares the signed source fields, not the hop-local SSRC",
         ),
     ))

@@ -22,10 +22,10 @@ use crate::{
     },
     fabric::LiveInput,
     fabric::PublisherAnchor,
-    link::wan_host::{MAX_EPOCH_WINDOWS, PendingTx, SendPolicy, WanTx},
+    link::wan_host::{MAX_EPOCH_BINDINGS, PendingTx, SendPolicy, WanTx},
 };
 
-use super::{fabric::WanLiveRouteAck, wan_source::WanSourceWindow, wan_transit::Export};
+use super::{fabric::WanLiveRouteAck, wan_source::WanSource, wan_transit::Export};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::control::controller) struct RegionalGrant {
@@ -56,7 +56,7 @@ struct Route {
 
 #[derive(Clone, Copy)]
 pub(in crate::control::controller) struct SendPermit<'a> {
-    pub source: &'a WanSourceWindow,
+    pub source: &'a WanSource,
     pub ack: WanLiveRouteAck,
     pub protected_wire_bps: Option<NonZeroU64>,
     pub regional: Option<RegionalGrant>,
@@ -125,7 +125,7 @@ impl<'a> Plan<'a> {
             return;
         }
         self.desired.insert(
-            send.ack.window.ssrc(),
+            send.ack.media_binding.ssrc(),
             (
                 Candidate::Publisher(send, publisher.source.clone()),
                 expires,
@@ -142,7 +142,7 @@ impl<'a> Plan<'a> {
         expires: Instant,
     ) {
         self.desired.insert(
-            ack.window.ssrc(),
+            ack.media_binding.ssrc(),
             (
                 Candidate::Transit(input, ack, stream, protected_wire_bps),
                 expires,
@@ -187,7 +187,7 @@ impl Sends {
         now: Instant,
         interval: Duration,
     ) -> Option<(LiveInput, Instant)> {
-        let entry = self.entries.get_mut(&ack.window.ssrc())?;
+        let entry = self.entries.get_mut(&ack.media_binding.ssrc())?;
         let Parent::Transit {
             input,
             stream: Some(installed),
@@ -236,7 +236,7 @@ impl Sends {
         actor: &mut ControllerActor,
         peer: NetworkId,
         exports: &[Export],
-        sources: &[WanSourceWindow],
+        sources: &[WanSource],
         remote: Option<(Instant, &[WanLiveRouteAck])>,
         now: Instant,
     ) {
@@ -250,7 +250,7 @@ impl Sends {
                 };
                 if let Some(export) = exports.iter().find(|export| {
                     now < export.expires
-                        && export.source.same_window(*source)
+                        && export.source.same_source(*source)
                         && export.source.matches_ack(ack)
                 }) {
                     plan.transit(export.input, ack, None, None, expires.min(export.expires));
@@ -299,7 +299,7 @@ impl Sends {
             return;
         };
         for (ssrc, (candidate, expires)) in plan.desired {
-            if self.used.len() >= MAX_EPOCH_WINDOWS {
+            if self.used.len() >= MAX_EPOCH_BINDINGS {
                 break;
             }
             if now >= expires || self.used.contains(&ssrc) {
@@ -359,7 +359,7 @@ impl Sends {
         tx: WanTx,
         installing: bool,
     ) -> Option<oneshot::Sender<bool>> {
-        let label = send.ack.window.ssrc();
+        let label = send.ack.media_binding.ssrc();
         let cutoff = tx.cutoff();
         let next_path_announcement = tx.expires();
         let (phase, result) = if installing {

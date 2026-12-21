@@ -10,9 +10,7 @@ use super::{
     observations::{EndpointFact, Error, PublicationFact, Snapshot, validate_publications},
     receipt::epoch::Checkpoint,
 };
-use crate::control::controller::peer_ownership::relay::wan_source::{
-    WanSourceWindow, WireWanSourceWindow,
-};
+use crate::control::controller::peer_ownership::relay::wan_source::{WanSource, WireWanSource};
 use crate::{
     control::controller::peer_ownership::{
         MAX_CLAIMS_PER_ORIGIN, MAX_PUBLICATIONS_PER_ORIGIN, relay, transfer::MAX_IMAGE_BYTES,
@@ -29,7 +27,7 @@ struct WanImage {
     authority: Checkpoint,
     endpoints: Box<[EndpointImage]>,
     wan_routes: Box<[relay::fabric::WireWanLiveRouteAck]>,
-    wan_sources: Box<[WireWanSourceWindow]>,
+    wan_sources: Box<[WireWanSource]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     wan_retired: Vec<[u8; 4]>,
 }
@@ -43,7 +41,7 @@ pub(in crate::control) struct Decoded {
 
 pub(in crate::control) struct WanOwnership {
     pub routes: Box<[relay::fabric::WanLiveRouteAck]>,
-    pub sources: Box<[WanSourceWindow]>,
+    pub sources: Box<[WanSource]>,
     pub retired: Vec<[u8; 4]>,
 }
 
@@ -162,7 +160,7 @@ fn parse_rid(input: Option<&str>) -> Result<Option<Rid>, Error> {
 #[derive(Default)]
 pub(in crate::control) struct WanRoutes {
     pub offers: Box<[relay::fabric::WireWanLiveRouteAck]>,
-    pub sources: Box<[WanSourceWindow]>,
+    pub sources: Box<[WanSource]>,
     pub retired: Vec<[u8; 4]>,
 }
 
@@ -278,33 +276,15 @@ pub(in crate::control) fn decode_wan(data: &[u8]) -> Result<Decoded, Error> {
     })
 }
 
-fn validate_wan_sources(sources: &[WanSourceWindow], snapshot: &Snapshot) -> Result<(), Error> {
+fn validate_wan_sources(sources: &[WanSource], snapshot: &Snapshot) -> Result<(), Error> {
     if sources.len() > relay::LIMIT {
         return Err(Error::Capacity);
     }
-    use pulsebeam_core::fabric::wan::WINDOW_SPAN;
-    use relay::wan_source::WINDOWS_PER_SOURCE;
-    use std::collections::BTreeMap;
-    let mut scopes: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for &source in sources {
-        let windows = scopes.entry(source.scope()).or_default();
-        if windows.len() >= WINDOWS_PER_SOURCE
-            || (source.ladder.is_some()
-                && windows
-                    .iter()
-                    .any(|window: &WanSourceWindow| window.ladder.is_some()))
-            || pulsebeam_core::fabric::wan::Window::start_for(source.window_start)
-                != source.window_start
+    let mut scopes = std::collections::BTreeSet::new();
+    for source in sources {
+        if !scopes.insert(source.scope())
             || !source.present_in(snapshot)
-        {
-            return Err(Error::Invalid);
-        }
-        windows.push(source);
-    }
-    for windows in scopes.values_mut() {
-        windows.sort_unstable_by_key(|source| source.window_start);
-        if windows.windows(2).any(|pair| matches!(pair, [left, right]
-            if left.publisher != right.publisher || left.window_start.checked_add(WINDOW_SPAN) != Some(right.window_start)))
+            || pulsebeam_core::fabric::canonical::Position::new(source.sequence_anchor).is_none()
         {
             return Err(Error::Invalid);
         }
@@ -469,8 +449,8 @@ mod tests {
     }
 
     #[test]
-    fn wan_image_rejects_retired_fields_and_duplicate_window_labels() {
-        use pulsebeam_core::fabric::wan::Window;
+    fn wan_image_rejects_retired_fields_and_duplicate_binding_labels() {
+        use pulsebeam_core::fabric::wan::MediaBinding;
         use relay::fabric::WanLiveRouteAck;
         use std::num::NonZeroU32;
         let endpoints = snapshot();
@@ -485,7 +465,7 @@ mod tests {
             sequence_anchor: 37,
             offer_cut: Some(NonZeroU64::MIN),
             rtx: NonZeroU32::new(2).unwrap(),
-            window: Window::new(Profile::H264, 1 << 33, 0, NonZeroU32::MIN, 0).unwrap(),
+            media_binding: MediaBinding::new(Profile::H264, 0, NonZeroU32::MIN, 0).unwrap(),
         };
         let encode_image =
             |routes| encode(NonZeroU64::MIN, authority(), &endpoints, routes).unwrap();
@@ -533,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn wan_video_window_requires_exact_codec_and_single_stream() {
+    fn wan_video_binding_requires_exact_codec_and_single_stream() {
         let mut endpoints = snapshot();
         let room = endpoints[0].0.room;
         let connection = endpoints[0].1.claim.connection();
@@ -544,7 +524,7 @@ mod tests {
         video.format.as_mut().unwrap().mime_type = "video/h264".into();
         let publication = PublicationKey::Video(fact.descriptor.publication_id.parse().unwrap());
         let source = |profile, publication| {
-            WanSourceWindow::from_sample(
+            WanSource::from_sample(
                 room,
                 PublisherAnchor {
                     publication,
@@ -653,22 +633,22 @@ mod tests {
             .is_none()
         );
         let offered = av1.with_ladder(Some(ladder));
-        assert!(offered.same_window(av1));
-        use relay::wan_source::{LadderSample, plan_windows};
+        assert!(offered.same_source(av1));
+        use relay::wan_source::{LadderSample, plan_sources};
         assert_eq!(offered.ladder, Some(LadderSample::Measured(ladder)));
-        let planned = plan_windows(vec![offered], &[av1], 2);
+        let planned = plan_sources(vec![offered], &[av1], 2);
         assert_eq!(planned[0], offered);
-        assert!(planned[1].ladder.is_none());
+        assert_eq!(planned.len(), 1);
         let ladder = crate::rtp::monitor::MeasuredTargetLadder {
-            through: planned[1].window_start + 1,
+            through: av1.sequence_anchor + 65537,
             ..ladder
         };
-        let current = WanSourceWindow::from_sample(room, av1.publisher, ladder.through);
-        let rollover = plan_windows(vec![current.with_ladder(Some(ladder))], &planned, 3);
-        assert!(rollover[1].same_window(planned[1]));
-        let decoded = decode_wan(&encode(&endpoints, rollover[1]).unwrap()).unwrap();
+        let current = WanSource::from_sample(room, av1.publisher, ladder.through);
+        let rollover = plan_sources(vec![current.with_ladder(Some(ladder))], &planned, 3);
+        assert!(rollover[0].same_source(planned[0]));
+        let decoded = decode_wan(&encode(&endpoints, rollover[0]).unwrap()).unwrap();
         let sources = decoded.wan.sources;
-        assert_eq!(sources.as_ref(), &[rollover[1]]);
+        assert_eq!(sources.as_ref(), &[rollover[0]]);
         let (endpoint, observed) = &decoded.endpoints[0];
         let routed = PublicationFact::routed_track(
             *endpoint,
@@ -680,14 +660,12 @@ mod tests {
         assert!(video.guarantees_video_dd);
         let now = pulsebeam_runtime::time::Instant::now();
         let expires = now + std::time::Duration::from_secs(1);
-        for window in [sources[0], rollover[2], rollover[0]] {
-            window.refresh_track_ladder(&routed, expires, now);
-        }
+        sources[0].refresh_track_ladder(&routed, expires, now);
         assert_eq!(routed.wan_ladder(now), Some(ladder));
-        let withdrawn = plan_windows(vec![current.with_ladder(None)], &rollover, 2);
-        withdrawn[1].refresh_track_ladder(&routed, expires, now);
+        let withdrawn = plan_sources(vec![current.with_ladder(None)], &rollover, 2);
+        withdrawn[0].refresh_track_ladder(&routed, expires, now);
         assert_eq!(routed.wan_ladder(now), None);
-        assert!(validate_wan_sources(&[offered, rollover[1]], &endpoints).is_err());
+        assert!(validate_wan_sources(&[offered, rollover[0]], &endpoints).is_err());
 
         let bare_vp8 = source(Profile::Vp8, publication);
         assert!(matches!(encode(&endpoints, bare_vp8), Err(Error::Invalid)));
@@ -714,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn wan_opus_windows_preserve_exact_publication_and_sender_timing() {
+    fn wan_opus_sources_preserve_exact_publication_and_sender_timing() {
         let mut audio = snapshot();
         let fact = &mut audio[0].1;
         let publication = &mut fact.publications[0];
@@ -738,21 +716,14 @@ mod tests {
             )
             .unwrap(),
         };
-        use pulsebeam_core::fabric::wan::WINDOW_SPAN;
-        use relay::wan_source::plan_windows;
-        let source = WanSourceWindow::from_sample(audio[0].0.room, publisher, (1 << 33) + 0x1_fffe);
-        let prepared = plan_windows(vec![source], &[], 3);
-        assert_eq!(prepared.len(), 2);
-        assert_eq!(prepared[1].window_start, source.window_start + WINDOW_SPAN);
+        use relay::wan_source::plan_sources;
+        let source = WanSource::from_sample(audio[0].0.room, publisher, (1 << 33) + 0x1_fffe);
+        let prepared = plan_sources(vec![source], &[], 3);
+        assert_eq!(prepared.as_ref(), &[source]);
         let crossed =
-            WanSourceWindow::from_sample(source.room, publisher, prepared[1].window_start + 17);
-        let rollover = plan_windows(vec![crossed], &prepared, 3);
-        assert_eq!(&rollover[..2], prepared.as_ref());
-        assert_eq!(
-            rollover[2].window_start,
-            prepared[1].window_start + WINDOW_SPAN
-        );
-        assert_eq!(plan_windows(vec![crossed], &prepared, 2), prepared);
+            WanSource::from_sample(source.room, publisher, source.sequence_anchor + 65537);
+        let rollover = plan_sources(vec![crossed], &prepared, 1);
+        assert_eq!(rollover, prepared);
         let wan = encode(
             NonZeroU64::MIN,
             authority(),
@@ -779,7 +750,7 @@ mod tests {
         let lineage = relay::wan_source::Lineage::root(origin.node)
             .extend(sender)
             .unwrap();
-        let timed = WanSourceWindow {
+        let timed = WanSource {
             origin: Some(origin),
             lineage: Some(lineage),
             offer_cut: Some(NonZeroU64::MIN),
@@ -798,8 +769,8 @@ mod tests {
         }));
         assert!(timed.timing.is_some());
         assert_ne!(timed, source);
-        assert!(timed.same_window(source));
-        assert!(!timed.same_window(WanSourceWindow::from_sample(
+        assert!(timed.same_source(source));
+        assert!(!timed.same_source(WanSource::from_sample(
             source.room,
             PublisherAnchor {
                 incarnation: NonZeroU64::MAX,
@@ -807,22 +778,22 @@ mod tests {
             },
             source.sequence_anchor,
         )));
-        let timed_windows = plan_windows(vec![timed], &[], 3);
-        assert_eq!(timed_windows[0], timed);
-        assert!(timed_windows[1].timing.is_none());
+        let timed_sources = plan_sources(vec![timed], &[], 3);
+        assert_eq!(timed_sources[0], timed);
+        assert_eq!(timed_sources.len(), 1);
         let image = encode(
             NonZeroU64::MIN,
             authority(),
             &audio,
             WanRoutes {
                 offers: Box::default(),
-                sources: timed_windows.clone(),
+                sources: timed_sources.clone(),
                 retired: Vec::new(),
             },
         )
         .unwrap();
         let decoded = decode_wan(&image).unwrap().wan.sources;
-        assert_eq!(decoded, timed_windows);
+        assert_eq!(decoded, timed_sources);
         assert!(decoded[0].admits_provisioned_receive(sender, receiver));
         assert!(!decoded[0].admits_provisioned_receive(sender, origin.node));
         assert!(!decoded[0].admits_provisioned_receive(origin.node, receiver));
@@ -832,12 +803,12 @@ mod tests {
                 path.extend(pulsebeam_core::identity::NodeId::new())
             });
         assert!(too_long.is_none());
-        let advanced = WanSourceWindow {
+        let advanced = WanSource {
             origin: Some(origin),
             lineage: Some(lineage),
-            ..WanSourceWindow::from_sample(source.room, publisher, source.sequence_anchor + 1)
+            ..WanSource::from_sample(source.room, publisher, source.sequence_anchor + 1)
         };
-        let updated = plan_windows(vec![advanced], &timed_windows, 3);
+        let updated = plan_sources(vec![advanced], &timed_sources, 3);
         assert_eq!(updated[0].sequence_anchor, source.sequence_anchor);
         assert!(updated[0].timing.is_none());
 
@@ -848,7 +819,7 @@ mod tests {
                 &audio,
                 WanRoutes {
                     offers: Box::default(),
-                    sources: Box::new([source, rollover[2]]),
+                    sources: Box::new([source, crossed]),
                     retired: Vec::new(),
                 }
             ),
@@ -861,9 +832,8 @@ mod tests {
             sequence_anchor: source.sequence_anchor,
             offer_cut: None,
             rtx: std::num::NonZeroU32::new(2).unwrap(),
-            window: pulsebeam_core::fabric::wan::Window::new(
+            media_binding: pulsebeam_core::fabric::wan::MediaBinding::new(
                 Profile::Opus,
-                source.window_start,
                 source.forms(),
                 std::num::NonZeroU32::MIN,
                 publisher.emission.wire_profile().1,
@@ -871,7 +841,7 @@ mod tests {
             .unwrap(),
         };
         assert!(source.matches_ack(ack));
-        let cut = WanSourceWindow {
+        let cut = WanSource {
             offer_cut: Some(NonZeroU64::MIN),
             ..source
         };
@@ -917,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn wan_data_window_requires_the_exact_source_incarnation() {
+    fn wan_data_binding_requires_the_exact_source_incarnation() {
         use pulsebeam_proto::state::{DataDelivery, DataTrack};
         let mut snapshot = snapshot();
         let source = NonZeroU64::new(73);
@@ -948,22 +918,22 @@ mod tests {
         let publisher = owner.publications[0]
             .data_publisher(owner.claim.connection())
             .unwrap();
-        let window =
-            WanSourceWindow::from_sample(endpoint.room, publisher, u64::from(u32::MAX) + 7);
-        let ladder = spatial_ladder(window.sequence_anchor);
-        let window = window.with_ladder(Some(ladder));
+        let media_binding =
+            WanSource::from_sample(endpoint.room, publisher, u64::from(u32::MAX) + 7);
+        let ladder = spatial_ladder(media_binding.sequence_anchor);
+        let media_binding = media_binding.with_ladder(Some(ladder));
         let bytes = encode(
             NonZeroU64::MIN,
             authority(),
             &snapshot,
             WanRoutes {
-                sources: Box::new([window]),
+                sources: Box::new([media_binding]),
                 ..Default::default()
             },
         )
         .unwrap();
         let decoded = decode_wan(&bytes).unwrap();
-        assert_eq!(decoded.wan.sources.as_ref(), &[window]);
+        assert_eq!(decoded.wan.sources.as_ref(), &[media_binding]);
         assert_eq!(decoded.endpoints, snapshot);
         let (endpoint, owner) = &decoded.endpoints[0];
         let advertised = owner.publications[0]
@@ -992,7 +962,7 @@ mod tests {
                 authority(),
                 &mismatched,
                 WanRoutes {
-                    sources: Box::new([window]),
+                    sources: Box::new([media_binding]),
                     ..Default::default()
                 }
             ),

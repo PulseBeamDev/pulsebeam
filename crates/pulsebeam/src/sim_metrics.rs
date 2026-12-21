@@ -19,7 +19,7 @@
 pub mod regional_permit;
 pub mod wan_repair;
 
-use pulsebeam_core::fabric::wan::Window;
+use pulsebeam_core::fabric::wan::MediaBinding;
 use pulsebeam_link::{NetworkId, wan::Staged};
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 use std::cell::RefCell;
@@ -393,7 +393,7 @@ pub(crate) fn record_wan_miss(primary: WanPrimary, position: u64) {
     });
 }
 
-pub(crate) fn record_wan_nack(edge: (IpAddr, IpAddr), window: Window, position: u64) {
+pub(crate) fn record_wan_nack(edge: (IpAddr, IpAddr), window: MediaBinding, position: u64) {
     SAMPLES.with_borrow_mut(|samples| {
         if let Some(loss) = samples.wan_loss.as_mut()
             && let Some(eviction) = &mut loss.report.eviction

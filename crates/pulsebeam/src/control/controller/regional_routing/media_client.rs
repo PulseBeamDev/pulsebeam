@@ -16,7 +16,7 @@ use crate::{
         controller::{
             ControllerActor,
             native_service::{InterestOwner, MediaInterest, MediaInterestId},
-            peer_ownership::relay::{self, wan_source::WanSourceWindow},
+            peer_ownership::relay::{self, wan_source::WanSource},
         },
         permissions::grant_kind,
     },
@@ -92,7 +92,7 @@ struct Flight {
 }
 
 pub(super) struct Demand {
-    pub(super) source: WanSourceWindow,
+    pub(super) source: WanSource,
     pub(super) descriptor: Track,
     pub(super) permit: Box<[u8]>,
     pub(super) issued_ms: u64,

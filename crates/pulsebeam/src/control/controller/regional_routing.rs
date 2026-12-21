@@ -26,7 +26,7 @@ use super::{
     catalog::{
         neighbor::{
             self, Get, MessageOnStream,
-            client::{Order, Reads, Window},
+            client::{MediaBinding, Order, Reads},
         },
         responders::DeclarationId,
     },
@@ -330,7 +330,12 @@ impl Routing {
         self.reads.keys().copied()
     }
 
-    pub(super) fn window(&self, member: Member, order: Order, now: Instant) -> Option<&Window> {
+    pub(super) fn window(
+        &self,
+        member: Member,
+        order: Order,
+        now: Instant,
+    ) -> Option<&MediaBinding> {
         self.reads.get(&member)?.window(order, now)
     }
 
@@ -523,7 +528,7 @@ impl Routing {
                             .media_branches
                             .receive(&self.tree, self.local, edge, request, now, wall_now)
                     {
-                        let label = lease.ack.window.ssrc();
+                        let label = lease.ack.media_binding.ssrc();
                         if self.media_sends.retired(edge.network, label)
                             && let Some(frame) = frames::Frame::BranchRetired(label).encode()
                         {

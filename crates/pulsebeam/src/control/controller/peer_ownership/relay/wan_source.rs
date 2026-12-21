@@ -2,10 +2,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use pulsebeam_clock::domain::{Projection, Provenance, Quality};
 use pulsebeam_core::{
-    fabric::{
-        MAJOR, Profile, REGISTRY_REVISION,
-        wan::{WINDOW_SPAN, Window},
-    },
+    fabric::{MAJOR, Profile, REGISTRY_REVISION, wan::MediaBinding},
     identity::NodeId,
 };
 use pulsebeam_proto::state::{DataTrack, Track, track};
@@ -24,18 +21,16 @@ use crate::{
 
 use super::fabric::WanLiveRouteAck;
 
-pub(in crate::control) const WINDOWS_PER_SOURCE: usize = 3;
-
-/// Keep the current position window for every eligible source first. Under
-/// pressure, retain an advertised predecessor before prearming a successor.
-pub(in crate::control) fn plan_windows(
-    mut current: Vec<WanSourceWindow>,
-    previous: &[WanSourceWindow],
+/// Keep one installed source per publication. A newer timing sample
+/// cannot change the anchor of an already accepted grant.
+pub(in crate::control) fn plan_sources(
+    mut current: Vec<WanSource>,
+    previous: &[WanSource],
     limit: usize,
-) -> Box<[WanSourceWindow]> {
+) -> Box<[WanSource]> {
     current.sort_unstable_by_key(|source| source.scope());
     current.truncate(limit);
-    let stable = |candidate: WanSourceWindow| {
+    let stable = |candidate: WanSource| {
         previous
             .iter()
             .find(|&source| {
@@ -43,7 +38,6 @@ pub(in crate::control) fn plan_windows(
                     && source.origin == candidate.origin
                     && source.lineage == candidate.lineage
                     && source.publisher == candidate.publisher
-                    && source.window_start == candidate.window_start
             })
             .copied()
     };
@@ -52,56 +46,17 @@ pub(in crate::control) fn plan_windows(
             let timing = (previous.sequence_anchor == source.sequence_anchor)
                 .then_some(source.timing)
                 .flatten();
-            *source = WanSourceWindow {
+            *source = WanSource {
                 timing,
                 ladder: source.ladder,
                 ..previous
             };
         }
     }
-    let sources = current.len();
-    for index in 0..sources {
-        if current.len() >= limit {
-            break;
-        }
-        if let Some(&source) = current.get(index)
-            && let Some(window_start) = source.window_start.checked_sub(WINDOW_SPAN)
-            && let Some(predecessor) = stable(WanSourceWindow {
-                window_start,
-                ..source
-            })
-        {
-            current.push(WanSourceWindow {
-                timing: None,
-                ladder: None,
-                ..predecessor
-            });
-        }
-    }
-    for index in 0..sources {
-        if current.len() >= limit {
-            break;
-        }
-        if let Some(&source) = current.get(index)
-            && let Some(window_start) = source.window_start.checked_add(WINDOW_SPAN)
-        {
-            let successor = WanSourceWindow {
-                window_start,
-                offer_cut: None,
-                ..source
-            };
-            current.push(WanSourceWindow {
-                timing: None,
-                ladder: None,
-                ..stable(successor).unwrap_or(successor)
-            });
-        }
-    }
-    current.sort_unstable_by_key(|source| (source.scope(), source.window_start));
     current.into_boxed_slice()
 }
 
-/// Evidence for the exact sequence anchor, not a bound for other samples in its window.
+/// Evidence for the exact sequence anchor, not a bound for other samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::control) struct WanTimingPoint {
@@ -190,21 +145,19 @@ impl Lineage {
     }
 }
 
-/// Only the sampled window updates target costs. An adjacent window has no
-/// update, while an unavailable measurement explicitly withdraws old costs.
+/// An unavailable measurement explicitly withdraws previously advertised costs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::control) enum LadderSample {
     Unavailable,
     Measured(MeasuredTargetLadder),
 }
 
-/// One publisher-owned position window, before the receiver allocates its SSRC.
+/// One publisher-owned source, before the receiver allocates its SSRC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::control) struct WanSourceWindow {
+pub(in crate::control) struct WanSource {
     pub room: ProjectRoomKey,
     pub publisher: PublisherAnchor,
     pub sequence_anchor: u64,
-    pub window_start: u64,
     pub timing: Option<WanTimingPoint>,
     pub ladder: Option<LadderSample>,
     // Routing provenance, not the owner or signer of the publication.
@@ -213,7 +166,7 @@ pub(in crate::control) struct WanSourceWindow {
     pub offer_cut: Option<NonZeroU64>,
 }
 
-impl WanSourceWindow {
+impl WanSource {
     pub(in crate::control) fn from_sample(
         room: ProjectRoomKey,
         publisher: PublisherAnchor,
@@ -223,7 +176,6 @@ impl WanSourceWindow {
             room,
             publisher,
             sequence_anchor,
-            window_start: Window::start_for(sequence_anchor),
             timing: None,
             ladder: None,
             origin: None,
@@ -253,7 +205,8 @@ impl WanSourceWindow {
     pub(in crate::control) fn with_ladder(mut self, ladder: Option<MeasuredTargetLadder>) -> Self {
         self.ladder = match (self.publisher.emission.spatial_targets(), ladder) {
             (true, Some(value))
-                if Window::start_for(value.through) == self.window_start && value.valid() =>
+                if pulsebeam_core::fabric::canonical::Position::new(value.through).is_some()
+                    && value.valid() =>
             {
                 Some(LadderSample::Measured(value))
             }
@@ -293,7 +246,7 @@ impl WanSourceWindow {
         }
     }
 
-    pub(in crate::control) fn window_timing(
+    pub(in crate::control) fn packet_timing(
         self,
     ) -> Option<pulsebeam_clock::deadline::PacketTiming> {
         let point = self.timing?;
@@ -350,37 +303,39 @@ impl WanSourceWindow {
         .increment(1);
     }
 
-    pub(in crate::control) fn window(
+    pub(in crate::control) fn media_binding(
         &self,
         ssrc: NonZeroU32,
-    ) -> Result<Window, pulsebeam_core::fabric::WireError> {
+    ) -> Result<MediaBinding, pulsebeam_core::fabric::WireError> {
         let emission = self.publisher.emission;
-        Window::new(
+        MediaBinding::new(
             emission.profile(),
-            self.window_start,
             self.forms(),
             ssrc,
             emission.wire_profile().1,
         )
     }
 
-    pub(in crate::control) fn ack(&self, window: Window, rtx: NonZeroU32) -> WanLiveRouteAck {
+    pub(in crate::control) fn ack(
+        &self,
+        media_binding: MediaBinding,
+        rtx: NonZeroU32,
+    ) -> WanLiveRouteAck {
         WanLiveRouteAck {
             room: self.room,
             publication: self.publisher.publication,
             incarnation: self.publisher.incarnation,
             sequence_anchor: self.sequence_anchor,
             offer_cut: self.offer_cut,
-            window,
+            media_binding,
             rtx,
         }
     }
 
-    pub(in crate::control) fn same_window(self, other: Self) -> bool {
+    pub(in crate::control) fn same_source(self, other: Self) -> bool {
         self.room == other.room
             && self.publisher == other.publisher
             && self.sequence_anchor == other.sequence_anchor
-            && self.window_start == other.window_start
     }
 
     pub(in crate::control) fn matches_ack(self, ack: WanLiveRouteAck) -> bool {
@@ -388,11 +343,10 @@ impl WanSourceWindow {
             && self.publisher.publication == ack.publication
             && self.publisher.incarnation == ack.incarnation
             && self.sequence_anchor == ack.sequence_anchor
-            && self.window_start == ack.window.start()
             && self.offer_cut == ack.offer_cut
-            && self.forms() == ack.window.forms()
-            && self.publisher.emission.profile() == ack.window.profile()
-            && self.publisher.emission.wire_profile().1 == ack.window.emission()
+            && self.forms() == ack.media_binding.forms()
+            && self.publisher.emission.profile() == ack.media_binding.profile()
+            && self.publisher.emission.wire_profile().1 == ack.media_binding.emission()
     }
 
     pub(in crate::control) fn present_in(self, snapshot: &Snapshot) -> bool {
@@ -435,14 +389,13 @@ impl WanSourceWindow {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::control) struct WireWanSourceWindow {
+pub(in crate::control) struct WireWanSource {
     project: ProjectId,
     room: RoomId,
     publication: PublicationId,
     connection: ConnectionId,
     incarnation: NonZeroU64,
     sequence_anchor: u64,
-    window_start: u64,
     profile: u8,
     extensions: u16,
     forms: u8,
@@ -458,8 +411,8 @@ pub(in crate::control) struct WireWanSourceWindow {
     offer_cut: Option<NonZeroU64>,
 }
 
-impl From<WanSourceWindow> for WireWanSourceWindow {
-    fn from(source: WanSourceWindow) -> Self {
+impl From<WanSource> for WireWanSource {
+    fn from(source: WanSource) -> Self {
         let (profile, extensions) = source.publisher.emission.wire_profile();
         Self {
             project: source.room.project,
@@ -468,7 +421,6 @@ impl From<WanSourceWindow> for WireWanSourceWindow {
             connection: source.publisher.connection,
             incarnation: source.publisher.incarnation,
             sequence_anchor: source.sequence_anchor,
-            window_start: source.window_start,
             profile,
             extensions,
             forms: source.forms(),
@@ -481,11 +433,11 @@ impl From<WanSourceWindow> for WireWanSourceWindow {
     }
 }
 
-impl WireWanSourceWindow {
+impl WireWanSource {
     pub(in crate::control) fn decode<'a>(
         self,
         descriptors: impl IntoIterator<Item = &'a Track>,
-    ) -> Option<WanSourceWindow> {
+    ) -> Option<WanSource> {
         let emission = if self.profile == Profile::Opaque as u8 {
             let id = self.publication.as_str();
             let descriptor = descriptors
@@ -523,7 +475,7 @@ impl WireWanSourceWindow {
             }
             _ => return None,
         };
-        let source = WanSourceWindow {
+        let source = WanSource {
             room: ProjectRoomKey {
                 project: self.project,
                 room: self.room,
@@ -535,7 +487,6 @@ impl WireWanSourceWindow {
                 emission,
             },
             sequence_anchor: self.sequence_anchor,
-            window_start: self.window_start,
             origin: self.origin,
             lineage: match self.lineage {
                 Some(nodes) => Some(Lineage::decode(&nodes)?),
@@ -543,9 +494,7 @@ impl WireWanSourceWindow {
             },
             offer_cut: self.offer_cut,
             ladder: None,
-            timing: self.timing.filter(|point| {
-                Window::start_for(self.sequence_anchor) == self.window_start && point.valid()
-            }),
+            timing: self.timing.filter(|point| point.valid()),
         };
         let source = match self.ladder {
             Some(LadderSample::Measured(value)) => source.with_ladder(Some(value)),
@@ -553,7 +502,7 @@ impl WireWanSourceWindow {
             None => source,
         };
         (source.ladder == self.ladder
-            && Window::start_for(self.window_start) == self.window_start
+            && pulsebeam_core::fabric::canonical::Position::new(self.sequence_anchor).is_some()
             && source.forms() == self.forms)
             .then_some(source)
     }

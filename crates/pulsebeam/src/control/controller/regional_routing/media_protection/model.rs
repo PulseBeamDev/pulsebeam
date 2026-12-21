@@ -5,7 +5,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use pulsebeam_core::{
-    fabric::{ExtensionKind, Profile, wan::Window},
+    fabric::{ExtensionKind, Profile, wan::MediaBinding},
     identity::NodeId,
 };
 use pulsebeam_link::LinkControl;
@@ -74,7 +74,7 @@ impl State {
 struct Fixture {
     now: Instant,
     descriptor: Track,
-    sources: [WanSourceWindow; 2],
+    sources: [WanSource; 2],
     local: Member,
     relays: [Member; 2],
     edges: [Edge; 2],
@@ -110,9 +110,9 @@ impl Fixture {
                 incarnation,
                 emission,
             };
-            WanSourceWindow {
+            WanSource {
                 origin: Some(origin),
-                ..WanSourceWindow::from_sample(room, publisher, 42)
+                ..WanSource::from_sample(room, publisher, 42)
             }
         });
         let descriptor = Track {
@@ -189,9 +189,8 @@ impl Fixture {
             sequence_anchor: source.sequence_anchor,
             offer_cut: source.offer_cut,
             rtx: NonZeroU32::new(label + 8).unwrap(),
-            window: Window::new(
+            media_binding: MediaBinding::new(
                 Profile::H264,
-                source.window_start,
                 source.forms(),
                 NonZeroU32::new(label).unwrap(),
                 source.publisher.emission.wire_profile().1,

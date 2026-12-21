@@ -16,7 +16,7 @@ use crate::{
         controller::{
             ControllerActor,
             ownership::{ClaimRank, receipt::Authority},
-            peer_ownership::relay::wan_source::{WanSourceWindow, WireWanSourceWindow},
+            peer_ownership::relay::wan_source::{WanSource, WireWanSource},
         },
         native::track_descriptor,
     },
@@ -39,12 +39,12 @@ struct Statement {
     participant: ParticipantId,
     track: TrackId,
     descriptor: [u8; 32],
-    source: WireWanSourceWindow,
+    source: WireWanSource,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct VerifiedSource {
-    pub(super) source: WanSourceWindow,
+    pub(super) source: WanSource,
     pub(super) issued_ms: u64,
     pub(super) expires_ms: u64,
     pub(super) lifetime: permit_check::LiveInterval,
@@ -79,7 +79,7 @@ fn descriptor_hash(descriptor: &Track) -> [u8; 32] {
 }
 
 fn matches_descriptor(
-    source: WanSourceWindow,
+    source: WanSource,
     endpoint: EndpointKey,
     track: TrackId,
     descriptor: &Track,
@@ -111,7 +111,7 @@ pub(super) struct LivePublisher<'a> {
 
 pub(super) fn live_publisher(
     actor: &ControllerActor,
-    source: WanSourceWindow,
+    source: WanSource,
     now: SystemTime,
 ) -> Option<LivePublisher<'_>> {
     actor.receipt_trust.as_ref()?;
@@ -155,7 +155,7 @@ pub(super) fn issue(
     tree: &RegionTree,
     origin: Member,
     key: &ApiSigningKey,
-    mut source: WanSourceWindow,
+    mut source: WanSource,
     now: SystemTime,
 ) -> Option<(Track, Box<[u8]>)> {
     if !actor.receipt_trust.as_ref().is_some_and(Authority::ready) {
@@ -185,7 +185,7 @@ struct SourceAssertion<'a> {
     endpoint: EndpointKey,
     track: TrackId,
     descriptor: &'a Track,
-    source: WanSourceWindow,
+    source: WanSource,
 }
 
 fn sign(

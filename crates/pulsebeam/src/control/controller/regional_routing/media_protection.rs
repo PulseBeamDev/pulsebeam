@@ -12,7 +12,7 @@ use pulsebeam_runtime::time::Instant;
 use crate::control::{
     controller::{
         ControllerActor,
-        peer_ownership::relay::{self, fabric::WanLiveRouteAck, wan_source::WanSourceWindow},
+        peer_ownership::relay::{self, fabric::WanLiveRouteAck, wan_source::WanSource},
     },
     link::{
         Links as MediaLinks,
@@ -85,7 +85,7 @@ struct Relay {
 }
 
 struct Input {
-    source: WanSourceWindow,
+    source: WanSource,
     descriptor: Track,
     hop: Hop,
     ack: WanLiveRouteAck,
@@ -109,9 +109,9 @@ impl Input {
             && self.matches_source(permit.source)
     }
 
-    fn matches_source(&self, source: WanSourceWindow) -> bool {
+    fn matches_source(&self, source: WanSource) -> bool {
         self.source.origin == source.origin
-            && self.source.same_window(source)
+            && self.source.same_source(source)
             && source.matches_ack(self.ack)
     }
 
@@ -161,7 +161,7 @@ impl Transit {
         } in plans
         {
             let permit = Permit::from(lease);
-            let key = (lease.downstream.link.member, lease.ack.window.ssrc());
+            let key = (lease.downstream.link.member, lease.ack.media_binding.ssrc());
             if sends.retired(lease.downstream.network, key.1) {
                 continue;
             }
@@ -393,25 +393,25 @@ impl Input {
 
     fn refresh_routed(&self, links: &MediaLinks, expires: Instant, now: Instant) -> Option<bool> {
         let peer = self.hop.upstream.network;
-        let window = self.ack.window;
+        let media_binding = self.ack.media_binding;
         links
-            .retain_routed_wan_receive(peer, window, expires, now)
+            .retain_routed_wan_receive(peer, media_binding, expires, now)
             .then(|| {
                 links
-                    .routed_input(peer, window, now)
+                    .routed_input(peer, media_binding, now)
                     .is_some_and(|input| input.ack() == self.ack)
             })
     }
 
     fn fresh_media(&self, links: &MediaLinks, now: Instant) -> bool {
         media_is_fresh(
-            links.protected_wan_last_media(self.hop.upstream.network, self.ack.window, now),
+            links.protected_wan_last_media(self.hop.upstream.network, self.ack.media_binding, now),
             now,
         )
     }
 
     fn retire_routed(mut self, links: &mut MediaLinks, now: Instant, updates: &mut Vec<Update>) {
-        links.retire_routed_wan_receive(self.hop.upstream.network, self.ack.window);
+        links.retire_routed_wan_receive(self.hop.upstream.network, self.ack.media_binding);
         self.renewal.withdraw(updates, now);
     }
 }
@@ -519,12 +519,7 @@ impl ReceiveLegs {
             .count()
     }
 
-    fn fresh_on(
-        &self,
-        source: WanSourceWindow,
-        edge: Edge,
-        fresh: impl Fn(&Input) -> bool,
-    ) -> bool {
+    fn fresh_on(&self, source: WanSource, edge: Edge, fresh: impl Fn(&Input) -> bool) -> bool {
         self.legs
             .iter()
             .any(|leg| leg.matches_source(source) && leg.hop.upstream == edge && fresh(leg))
@@ -578,7 +573,7 @@ impl Receivers {
     pub(super) fn retire_relay(
         &mut self,
         links: &mut MediaLinks,
-        source: WanSourceWindow,
+        source: WanSource,
         relay: Member,
         now: Instant,
     ) -> Vec<Update> {
@@ -592,7 +587,7 @@ impl Receivers {
     pub(super) fn fresh_on(
         &self,
         links: &MediaLinks,
-        source: WanSourceWindow,
+        source: WanSource,
         edge: Edge,
         now: Instant,
     ) -> bool {

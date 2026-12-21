@@ -128,7 +128,7 @@ fn protection_requires_qualified_h264_base_packets() {
         fabric::{Control, Packet, turn},
         link::wan_host::SendFixture,
     };
-    use pulsebeam_core::fabric::wan::Window;
+    use pulsebeam_core::fabric::wan::MediaBinding;
     use pulsebeam_runtime::{rt::ManagedService, sync::oneshot};
     use std::num::NonZeroU32;
 
@@ -143,8 +143,8 @@ fn protection_requires_qualified_h264_base_packets() {
     let publisher = actor.publisher(emission, None).unwrap();
     let now = Instant::now();
     let fixture = |ssrc| {
-        let window = Window::new(Profile::H264, 0, 1, ssrc, dd.bit()).unwrap();
-        SendFixture::new(window, now + Duration::from_secs(2))
+        let media_binding = MediaBinding::new(Profile::H264, 1, ssrc, dd.bit()).unwrap();
+        SendFixture::new(media_binding, now + Duration::from_secs(2))
     };
     let (mut primary, peer, first) = fixture(NonZeroU32::MIN);
     let (mut standby, other, second) = fixture(NonZeroU32::new(2).unwrap());

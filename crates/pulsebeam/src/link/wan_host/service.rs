@@ -11,11 +11,11 @@ use pulsebeam_runtime::sync::CancellationToken;
 
 use super::*;
 
-pub(crate) const MAX_EPOCH_WINDOWS: usize = 4096;
+pub(crate) const MAX_EPOCH_BINDINGS: usize = 4096;
 
 const LIMITS: wan::Limits = wan::Limits {
-    active_windows: 128,
-    epoch_windows: MAX_EPOCH_WINDOWS,
+    active_bindings: 128,
+    epoch_bindings: MAX_EPOCH_BINDINGS,
 };
 
 /// One fixed-address, nonfragmenting socket, reused only by fresh WAN

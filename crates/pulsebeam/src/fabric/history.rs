@@ -372,7 +372,7 @@ impl Input {
             let range = self.repairs.iter().find(|range| {
                 range.missing.contains(&position)
                     && packet.arrival < range.expires
-                    && packet.parent_window() == range.parent
+                    && packet.parent_binding() == range.parent
             });
             if packet.parent().is_some() && range.is_none() {
                 return Err(());
@@ -394,9 +394,8 @@ impl Input {
             return Ok((None, true));
         }
         if let Some(missing) = missing {
-            let start = missing.start;
             let expires = match packet.parent() {
-                Some(parent) if parent.window.contains(start) => packet.repair_deadline(),
+                Some(_) => packet.repair_deadline(),
                 None if origin.initial_sequence.is_some() => packet.live_deadline(),
                 _ => None,
             };
@@ -407,7 +406,7 @@ impl Input {
                 self.repairs.push_back(RepairRange {
                     missing,
                     frontier: *frontier,
-                    parent: packet.parent_window(),
+                    parent: packet.parent_binding(),
                     expires,
                 });
             }

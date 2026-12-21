@@ -79,7 +79,7 @@ pub(super) struct Parents {
 struct Receive {
     tag: NonZeroU64,
     path: crate::link::wan_host::ReturnPath,
-    window: pulsebeam_core::fabric::wan::Window,
+    media_binding: pulsebeam_core::fabric::wan::MediaBinding,
 }
 
 impl Parents {
@@ -97,7 +97,7 @@ impl Parents {
             .iter()
             .find(|old| old.path.cutoff.id() == parent.path.cutoff.id())
         {
-            (receive.window == parent.window).then_some(receive.tag)?
+            (receive.media_binding == parent.media_binding).then_some(receive.tag)?
         } else {
             self.live.retain(|receive| receive.path.cutoff.is_live());
             if self.live.len() >= crate::fabric::MAX_BRANCHES {
@@ -108,7 +108,7 @@ impl Parents {
             self.live.push(Receive {
                 tag,
                 path: parent.path.clone(),
-                window: parent.window,
+                media_binding: parent.media_binding,
             });
             tag
         };
@@ -117,11 +117,10 @@ impl Parents {
         Some(())
     }
 
-    fn get(&self, tag: NonZeroU64, position: Option<u64>) -> Option<&Receive> {
-        let receive = self.live.iter().find(|receive| receive.tag == tag)?;
-        position
-            .is_none_or(|position| receive.window.contains(position))
-            .then_some(receive)
+    fn get(&self, tag: NonZeroU64) -> Option<&Receive> {
+        self.live
+            .iter()
+            .find(|receive| receive.tag == tag && receive.path.cutoff.is_live())
     }
 }
 
@@ -412,7 +411,7 @@ impl Inbox {
             let Output::Media { parents, .. } = &binding.output else {
                 return None;
             };
-            Some(parents.get(tag, scope.source_position())?)
+            Some(parents.get(tag)?)
         } else {
             None
         };
@@ -436,7 +435,7 @@ impl Inbox {
             sink: self.sink.clone(),
         };
         if let Some(parent) = parent {
-            parent.path.request(parent.window, repair);
+            parent.path.request(parent.media_binding, repair);
         } else if let Some(position) = miss.scope().source_position() {
             authority.source().request_repair(position, repair);
         }
@@ -506,7 +505,7 @@ impl Inbox {
                         (None, None) => true,
                         (Some(parent), Some(input)) => {
                             input.path.cutoff.id() == parent.path.cutoff.id()
-                                && input.window == parent.window
+                                && input.media_binding == parent.media_binding
                         }
                         _ => false,
                     }

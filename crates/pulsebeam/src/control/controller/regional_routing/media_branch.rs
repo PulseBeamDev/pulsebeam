@@ -1,5 +1,5 @@
 //! Per-hop downstream demand. The signed row identifies the origin and source
-//! window. The ACK is for the adjacent receiver, not for the origin or an
+//! binding. The ACK is for the adjacent receiver, not for the origin or an
 //! arbitrary downstream hop. No transit is installed by decoding this frame.
 
 use std::{
@@ -21,7 +21,7 @@ use crate::control::{
             self,
             fabric::{WanLiveRouteAck, WireWanLiveRouteAck},
             wan_send::{Plan, RegionalGrant, SendPermit, Sends},
-            wan_source::WanSourceWindow,
+            wan_source::WanSource,
         },
     },
     link::Links as MediaLinks,
@@ -78,7 +78,7 @@ pub(super) fn encode(
 
 #[derive(Clone, Copy)]
 pub(super) struct Permit<'a> {
-    pub(super) source: WanSourceWindow,
+    pub(super) source: WanSource,
     pub(super) descriptor: &'a Track,
     pub(super) signed: &'a [u8],
     pub(super) issued_ms: u64,
@@ -136,12 +136,12 @@ impl Renewal {
     pub(super) fn retain(
         &mut self,
         upstream: Edge,
-        window: Option<pulsebeam_core::fabric::wan::Window>,
+        media_binding: Option<pulsebeam_core::fabric::wan::MediaBinding>,
         updates: &mut Vec<Update>,
         now: Instant,
     ) {
         if self.0.as_ref().is_some_and(|sent| {
-            sent.route.upstream != upstream || Some(sent.route.ack.window) != window
+            sent.route.upstream != upstream || Some(sent.route.ack.media_binding) != media_binding
         }) {
             self.withdraw(updates, now);
         }
@@ -234,7 +234,7 @@ pub(super) struct Edge {
 }
 
 pub(super) struct Lease {
-    pub(super) source: WanSourceWindow,
+    pub(super) source: WanSource,
     pub(super) descriptor: Track,
     pub(super) permit: Box<[u8]>,
     pub(super) ack: WanLiveRouteAck,
@@ -312,7 +312,7 @@ impl Lease {
     }
 }
 
-pub(super) fn supports_protection(source: WanSourceWindow, descriptor: &Track) -> bool {
+pub(super) fn supports_protection(source: WanSource, descriptor: &Track) -> bool {
     let emission = source.publisher.emission;
     emission.profile() == pulsebeam_core::fabric::Profile::H264
         && emission.carries_video_dd()
@@ -340,8 +340,8 @@ fn valid_path(tree: &RegionTree, local: Member, origin: Member, visited: &[Membe
 }
 
 // Ordinary demand can aggregate to one receive; protected legs are keyed by
-// the additional exact downstream window and never feed ordinary aggregation.
-type BranchKey = (Member, Member, relay::Key, u64, Option<NonZeroU32>);
+// the additional exact downstream binding and never feed ordinary aggregation.
+type BranchKey = (Member, Member, relay::Key, Option<NonZeroU32>);
 
 #[derive(Default)]
 pub(super) struct Leases {
@@ -366,12 +366,11 @@ impl Leases {
                 .ok()
                 .and_then(WireWanLiveRouteAck::decode)
             {
-                for leg in [None, Some(ack.window.ssrc())] {
+                for leg in [None, Some(ack.media_binding.ssrc())] {
                     let key = (
                         from.link.member,
                         request.target,
                         relay::Key::new(ack.room, ack.publication),
-                        ack.window.start(),
                         leg,
                     );
                     if self.inner.get(&key).is_some_and(|lease| {
@@ -390,13 +389,15 @@ impl Leases {
             from.link.member,
             request.target,
             lease.source.scope(),
-            lease.source.window_start,
-            lease.protection.as_ref().map(|_| lease.ack.window.ssrc()),
+            lease
+                .protection
+                .as_ref()
+                .map(|_| lease.ack.media_binding.ssrc()),
         );
         if self.inner.iter().any(|(other, current)| {
             &key != other
                 && current.downstream.network == from.network
-                && current.ack.window.ssrc() == lease.ack.window.ssrc()
+                && current.ack.media_binding.ssrc() == lease.ack.media_binding.ssrc()
         }) {
             return None;
         }
@@ -481,7 +482,8 @@ impl BranchSends {
                     .routed_wan_lineage(input, now)
                     .and_then(|path| path.extend(router.local.node))
                     .filter(|path| path.can_send_to(edge.link.member.node))
-                && let Some(frame) = Frame::BranchPath(lease.ack.window.ssrc(), path).encode()
+                && let Some(frame) =
+                    Frame::BranchPath(lease.ack.media_binding.ssrc(), path).encode()
             {
                 router
                     .links

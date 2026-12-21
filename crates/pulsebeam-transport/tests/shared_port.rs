@@ -68,8 +68,8 @@ fn engines(server: SocketAddr, client: SocketAddr, now: Instant) -> (Session, Se
                 peer: remote.fingerprint(),
                 role,
                 limits: Limits {
-                    active_windows: 1,
-                    epoch_windows: 1,
+                    active_bindings: 1,
+                    epoch_bindings: 1,
                 },
             },
             now,

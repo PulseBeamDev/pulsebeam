@@ -36,7 +36,7 @@ pub(super) fn reconcile_wan_receives(
     peer: NetworkId,
     session: super::Session,
     regional_peer: Option<crate::cluster::mesh::Member>,
-    remote: Option<(Instant, &[wan_source::WanSourceWindow])>,
+    remote: Option<(Instant, &[wan_source::WanSource])>,
     now: Instant,
 ) {
     let Some(links) = &mut actor.links else {
@@ -106,7 +106,7 @@ pub(super) fn reconcile_wan_receives(
     links.retain_wan_live_receives(peer, now, expires, |installed, canonical| {
         if let Some(index) = desired.iter().position(|(source, selected, _)| {
             *selected == canonical
-                && source.same_window(installed)
+                && source.same_source(installed)
                 && source.offer_cut == installed.offer_cut
                 && source.origin == installed.origin
                 && source.lineage == installed.lineage

@@ -32,7 +32,7 @@ impl Pending {
     }
 }
 
-/// Owned by one receive installation, never shared across windows or encodings.
+/// Owned by one receive installation, never shared across bindings or encodings.
 #[derive(Default)]
 pub(crate) struct Waiters<const N: usize>(Vec<Pending>);
 

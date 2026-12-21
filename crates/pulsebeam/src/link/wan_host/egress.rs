@@ -130,7 +130,7 @@ struct Active {
     history: Option<BTreeMap<u64, Sent>>,
 }
 
-// The owning Active fixes both windows, their cutoffs and primary SSRCs.
+// The owning Active fixes both bindings, their cutoffs and primary SSRCs.
 pub(super) struct Sent {
     pub(super) expires: Instant,
     pub(super) packet: OwnedPacket,
@@ -183,7 +183,7 @@ impl Drop for Active {
 #[derive(Clone, Copy, Debug)]
 struct Scope {
     binding: BindingId,
-    window: Window,
+    media_binding: MediaBinding,
     deadline: Instant,
 }
 
@@ -213,7 +213,7 @@ impl Media {
         Self {
             scope: Scope {
                 binding,
-                window: request.primary().descriptor(),
+                media_binding: request.primary().descriptor(),
                 deadline,
             },
             queued_at: now,
@@ -247,16 +247,16 @@ enum Wait {
 #[cfg(test)]
 pub(crate) struct ParentSend {
     pub cutoff: BindingCutoff,
-    pub window: Window,
+    pub media_binding: MediaBinding,
 }
 
 #[cfg(test)]
 impl ParentSend {
-    pub(crate) fn refresh(&self, position: u64, deadline: Instant) -> Option<RefreshRequest> {
-        (self.window.contains(position) && self.cutoff.is_live()).then(|| RefreshRequest {
+    pub(crate) fn refresh(&self, deadline: Instant) -> Option<RefreshRequest> {
+        self.cutoff.is_live().then(|| RefreshRequest {
             scope: Scope {
                 binding: self.cutoff.id(),
-                window: self.window,
+                media_binding: self.media_binding,
                 deadline,
             },
             downstream: self.cutoff.clone(),
@@ -264,12 +264,12 @@ impl ParentSend {
     }
 }
 
-// The socket stages the window first. Its one publisher binding is filled
+// The socket stages the binding first. Its one publisher binding is filled
 // by the source owner, then only read, including on blocked write retries.
 #[derive(Clone, Default)]
 #[allow(
     clippy::disallowed_types,
-    reason = "single assignment per staged publisher window"
+    reason = "single assignment per staged publisher binding"
 )]
 pub(crate) struct SendParent(std::sync::Arc<Export>);
 
@@ -352,16 +352,16 @@ impl RefreshRequest {
 }
 
 pub(crate) struct SendAck {
-    pub window: Window,
+    pub media_binding: MediaBinding,
     pub service: PacketService,
     pub rtx: Option<NonZeroU32>,
 }
 
-impl From<Window> for SendAck {
-    fn from(window: Window) -> Self {
+impl From<MediaBinding> for SendAck {
+    fn from(media_binding: MediaBinding) -> Self {
         Self {
-            window,
-            service: window.profile().default_service(),
+            media_binding,
+            service: media_binding.profile().default_service(),
             rtx: None,
         }
     }
@@ -372,9 +372,9 @@ pub(crate) struct Install {
     protected_wire_bps: Option<NonZeroU64>,
     cutoff: BindingCutoff,
     parent: Option<SendParent>,
-    window: Window,
+    media_binding: MediaBinding,
     acknowledged: SendAck,
-    spec: WindowSpec,
+    spec: BindingSpec,
     deadline: Option<wan::LiveDeadline>,
     report: oneshot::Sender<Result<(), Error>>,
 }
@@ -383,7 +383,7 @@ pub(crate) struct Install {
 pub(crate) struct WanTx {
     cutoff: BindingCutoff,
     parent: Option<SendParent>,
-    window: Window,
+    media_binding: MediaBinding,
     rtx: bool,
     expires: Instant,
     deadline: Option<wan::LiveDeadline>,
@@ -403,7 +403,7 @@ impl fmt::Debug for WanTx {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.debug_struct("WanTx")
             .field("cutoff", &self.cutoff)
-            .field("window", &self.window)
+            .field("media_binding", &self.media_binding)
             .finish_non_exhaustive()
     }
 }
@@ -419,8 +419,8 @@ fn only_required_repair_can_block_an_exact_fit_primary() {
     use pulsebeam_core::fabric::{FabricPacket, Header, Profile};
     let now = Instant::now();
     let expires = now + crate::fabric::MAX_AGE;
-    let window = Window::new(Profile::H264, 0, 0, NonZeroU32::MIN, 0).unwrap();
-    let (mut fixture, _, mut tx) = SendFixture::new(window, expires);
+    let media_binding = MediaBinding::new(Profile::H264, 0, NonZeroU32::MIN, 0).unwrap();
+    let (mut fixture, _, mut tx) = SendFixture::new(media_binding, expires);
     tx.rtx = true;
     let packet = |len| {
         FabricPacket::new(
@@ -456,12 +456,12 @@ fn only_required_repair_can_block_an_exact_fit_primary() {
 
 #[cfg(test)]
 impl SendFixture {
-    pub(crate) fn new(window: Window, expires: Instant) -> (Self, NetworkId, WanTx) {
-        Self::with_capacity(window, expires, NonZeroUsize::MIN)
+    pub(crate) fn new(media_binding: MediaBinding, expires: Instant) -> (Self, NetworkId, WanTx) {
+        Self::with_capacity(media_binding, expires, NonZeroUsize::MIN)
     }
 
     pub(crate) fn with_capacity(
-        window: Window,
+        media_binding: MediaBinding,
         expires: Instant,
         capacity: NonZeroUsize,
     ) -> (Self, NetworkId, WanTx) {
@@ -471,11 +471,11 @@ impl SendFixture {
         let tx = WanTx {
             cutoff: links.reserve_wan_binding(peer).unwrap(),
             parent: None,
-            window,
+            media_binding,
             rtx: false,
             expires,
             deadline: None,
-            class: media_class(window.profile().default_service(), false),
+            class: media_class(media_binding.profile().default_service(), false),
             sender,
         };
         (Self { links, receiver }, peer, tx)
@@ -581,8 +581,8 @@ impl WanTx {
         let Some(gate) = &self.parent else {
             return false;
         };
-        self.window.profile() == source.profile()
-            && self.window.emission() == source.emission().wire_profile().1
+        self.media_binding.profile() == source.profile()
+            && self.media_binding.emission() == source.emission().wire_profile().1
             && self.class == media_class(source.emission().service, self.is_protected_base())
             && self.is_live()
             && source.authorized()
@@ -605,7 +605,7 @@ impl WanTx {
     pub(crate) fn request_refresh(&self, request: RefreshRequest, now: Instant) -> bool {
         let scope = request.scope;
         self.cutoff.id() == scope.binding
-            && self.window == scope.window
+            && self.media_binding == scope.media_binding
             && self.is_live()
             && self.parent.as_ref().is_none_or(SendParent::bound)
             && now < scope.deadline.min(self.expires())
@@ -613,10 +613,6 @@ impl WanTx {
                 .parent
                 .as_ref()
                 .is_some_and(|gate| gate.request_refresh(request))
-    }
-
-    pub(crate) fn covers(&self, position: u64) -> bool {
-        self.window.contains(position)
     }
 
     #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
@@ -633,7 +629,6 @@ impl WanTx {
     pub(crate) fn accepts_live(&self, now: Instant, packet: &crate::fabric::Packet) -> bool {
         self.is_live()
             && now < self.expires()
-            && self.covers(packet.position)
             && packet.live(now)
             && match (&self.parent, packet.parent()) {
                 (None, None) => true,
@@ -643,7 +638,7 @@ impl WanTx {
                             (None, None) => true,
                             (Some(upstream), Some(parent)) => {
                                 upstream.cutoff.id() == parent.path.cutoff.id()
-                                    && upstream.input.window == parent.window
+                                    && upstream.input.media_binding == parent.media_binding
                                     && upstream.input.ingress == parent.ingress
                             }
                             _ => false,
@@ -676,7 +671,7 @@ impl WanTx {
     ) -> bool {
         let expires = self.expires();
         let deadline = deadline.min(expires);
-        if deadline <= now || !self.is_live() || !self.covers(position) {
+        if deadline <= now || !self.is_live() || packet.header().position.get() != position {
             return false;
         }
         use pulsebeam_core::fabric::canonical::{Budget, Repair};
@@ -699,7 +694,7 @@ impl WanTx {
             .try_send(Media {
                 scope: Scope {
                     binding: self.cutoff.id(),
-                    window: self.window,
+                    media_binding: self.media_binding,
                     deadline,
                 },
                 queued_at: now,
@@ -775,9 +770,9 @@ impl Commands {
     pub(crate) fn install_send(
         &self,
         cutoff: BindingCutoff,
-        window: Window,
+        media_binding: MediaBinding,
         acknowledged: impl Into<SendAck>,
-        spec: WindowSpec,
+        spec: BindingSpec,
         policy: SendPolicy,
         parent: Option<SendParent>,
     ) -> Result<PendingTx, BindError> {
@@ -796,7 +791,7 @@ impl Commands {
         let tx = WanTx {
             cutoff: cutoff.clone(),
             parent: parent.clone(),
-            window,
+            media_binding,
             rtx: acknowledged.rtx.is_some(),
             expires: Instant::from_std(spec.expires),
             deadline: deadline.clone(),
@@ -812,7 +807,7 @@ impl Commands {
             protected_wire_bps,
             cutoff,
             parent,
-            window,
+            media_binding,
             acknowledged,
             spec,
             deadline,
@@ -827,7 +822,7 @@ impl Egress {
         let Some(limit) = self.protected_egress_bps else {
             return false;
         };
-        // Active windows are already bounded by the association. Charge the
+        // Active bindings are already bounded by the association. Charge the
         // same set that can actually depart, including both warm legs when
         // they carry distinct streams through this shared hop.
         self.routes
@@ -889,7 +884,7 @@ impl Egress {
         self.budget_at = now.checked_add(std::time::Duration::from_millis(100));
         let floor = self.payload_floor.take();
         let budget = snapshot.and_then(|snapshot| {
-            // Adjacent position windows of one encoding share a single rate.
+            // Count an encoding once during binding overlap.
             let mut sources = std::collections::BTreeSet::new();
             let flows = self
                 .routes
@@ -943,11 +938,16 @@ impl Egress {
             return false;
         };
         let routes = &self.routes;
-        self.queued
-            .push_ranked(class, media.scope.window.ssrc(), bytes, media, |item| {
+        self.queued.push_ranked(
+            class,
+            media.scope.media_binding.ssrc(),
+            bytes,
+            media,
+            |item| {
                 let route = Self::current_route(routes, now, item.scope)?;
                 route.priority(now, item.packet.dependencies().ok()?.selection())
-            })
+            },
+        )
     }
 
     fn stage_media(&mut self, now: Instant) {
@@ -1013,9 +1013,9 @@ impl Egress {
     }
 
     fn scoped_route(routes: &BTreeMap<NonZeroU32, Active>, scope: Scope) -> Option<&Active> {
-        let active = routes.get(&scope.window.ssrc())?;
+        let active = routes.get(&scope.media_binding.ssrc())?;
         (active.cutoff.id() == scope.binding
-            && active.route.descriptor() == scope.window
+            && active.route.descriptor() == scope.media_binding
             && active.ready())
         .then_some(active)
     }
@@ -1034,9 +1034,9 @@ impl Egress {
     }
 
     fn remember(&mut self, scope: Scope, position: u64, sent: Sent) {
-        // One association-wide eviction order. Retiring a window releases
+        // One association-wide eviction order. Retiring a binding releases
         // its payloads immediately, even before its keys leave the FIFO.
-        let label = scope.window.ssrc();
+        let label = scope.media_binding.ssrc();
         let Some(history) = self.history(label, scope.binding) else {
             return;
         };
@@ -1080,7 +1080,11 @@ impl Egress {
         parent: &ParentSend,
         position: u64,
     ) -> Option<&Sent> {
-        let history = self.routes.get(&parent.window.ssrc())?.history.as_ref()?;
+        let history = self
+            .routes
+            .get(&parent.media_binding.ssrc())?
+            .history
+            .as_ref()?;
         let (&index, _) = history
             .iter()
             .find(|(_, sent)| sent.packet.header().position.get() == position)?;
@@ -1094,13 +1098,13 @@ impl Egress {
         parent: &ParentSend,
         position: u64,
     ) -> Option<&Sent> {
-        let primary = self.routes.get(&parent.window.ssrc())?;
+        let primary = self.routes.get(&parent.media_binding.ssrc())?;
         let sent = primary.history.as_ref()?.get(&position)?;
         self.route(
             now,
             Scope {
                 binding: parent.cutoff.id(),
-                window: parent.window,
+                media_binding: parent.media_binding,
                 deadline: sent.expires,
             },
         )?;
@@ -1110,9 +1114,9 @@ impl Egress {
     pub(super) fn commit_funding(&mut self, funding: Funding) {
         let Funding { scope, next } = funding;
         // The submit can retire a route but cannot install or refill one.
-        if let Some(active) = self.routes.get_mut(&scope.window.ssrc())
+        if let Some(active) = self.routes.get_mut(&scope.media_binding.ssrc())
             && active.cutoff.id() == scope.binding
-            && active.route.descriptor() == scope.window
+            && active.route.descriptor() == scope.media_binding
         {
             active.protection = Some(next);
         }
@@ -1159,11 +1163,11 @@ impl WanHost {
                 wan::Feedback::Nack(repair) => repair.primary(),
                 wan::Feedback::Pli(primary) => primary,
             };
-            let window = primary.descriptor();
+            let media_binding = primary.descriptor();
             let Some(active) = self
                 .egress
                 .routes
-                .get_mut(&window.ssrc())
+                .get_mut(&media_binding.ssrc())
                 .filter(|active| active.route == primary && active.ready())
             else {
                 continue;
@@ -1174,7 +1178,7 @@ impl WanHost {
             }
             let scope = Scope {
                 binding: active.cutoff.id(),
-                window,
+                media_binding,
                 deadline,
             };
             if let wan::Feedback::Nack(request) = request {
@@ -1219,7 +1223,7 @@ impl WanHost {
             protected_wire_bps,
             cutoff,
             parent,
-            window,
+            media_binding,
             acknowledged,
             spec,
             deadline,
@@ -1236,36 +1240,35 @@ impl WanHost {
         }
         let allowed_parent = parent.as_ref().is_none_or(|gate| {
             gate.0.upstream.as_ref().is_none_or(|upstream| {
-                let input = upstream.input.window;
+                let input = upstream.input.media_binding;
                 upstream.cutoff.is_live()
                     && now.into_std() < upstream.deadline.expires()
                     && spec.expires <= upstream.deadline.expires()
                     && upstream.input.incarnation == spec.authority
                     && upstream.input.emission.service == acknowledged.service
-                    && Window::new(
+                    && MediaBinding::new(
                         input.profile(),
-                        input.start(),
                         input.forms(),
-                        window.ssrc(),
+                        media_binding.ssrc(),
                         input.emission(),
                     )
                     .ok()
-                        == Some(window)
+                        == Some(media_binding)
             })
         });
         if spec.direction != Direction::Send
-            || window != acknowledged.window
+            || media_binding != acknowledged.media_binding
             || !allowed_parent
             || !cutoff.is_live()
             || report.is_closed()
-            || self.egress.routes.contains_key(&window.ssrc())
+            || self.egress.routes.contains_key(&media_binding.ssrc())
         {
             cutoff.fence();
             let _ = report.send(Err(Error::Binding));
             return;
         }
         let protection = if let Some(wire_bps) = protected_wire_bps {
-            if !window.profile().is_video() {
+            if !media_binding.profile().is_video() {
                 cutoff.fence();
                 let _ = report.send(Err(Error::Binding));
                 return;
@@ -1296,7 +1299,7 @@ impl WanHost {
             now.into_std(),
             self.binding(),
             spec,
-            window,
+            media_binding,
             deadline.clone(),
         ) {
             Ok(route) => route,
@@ -1309,7 +1312,7 @@ impl WanHost {
         let rtx = match self.driver.activate(
             now.into_std(),
             route,
-            acknowledged.window,
+            acknowledged.media_binding,
             spec,
             acknowledged.rtx,
         ) {
@@ -1322,7 +1325,7 @@ impl WanHost {
             }
         };
         self.egress.routes.insert(
-            window.ssrc(),
+            media_binding.ssrc(),
             Active {
                 class,
                 route,
@@ -1335,25 +1338,25 @@ impl WanHost {
             },
         );
         if report.send(Ok(())).is_err() {
-            self.egress.routes.remove(&window.ssrc());
+            self.egress.routes.remove(&media_binding.ssrc());
             self.driver.retire(route);
         }
     }
 
-    /// Owner-local status check for one exact directed send window and a
+    /// Owner-local status check for one exact directed send binding and a
     /// complete protected UDP payload length. Funding is not path or media
     /// activity, nor a reservation against later sends.
     pub(crate) fn protection_funding(
         &self,
         now: Instant,
         binding: BindingId,
-        window: Window,
+        media_binding: MediaBinding,
         deadline: Instant,
         protected_udp_bytes: usize,
     ) -> Option<Funding> {
         let scope = Scope {
             binding,
-            window,
+            media_binding,
             deadline,
         };
         let active = Egress::scoped_route(&self.egress.routes, scope)?;
@@ -1431,7 +1434,7 @@ impl WanHost {
                         let Some(rtx) = self
                             .egress
                             .routes
-                            .get_mut(&media.scope.window.ssrc())
+                            .get_mut(&media.scope.media_binding.ssrc())
                             .and_then(|route| route.rtx.as_mut())
                         else {
                             continue;
@@ -1478,7 +1481,7 @@ impl WanHost {
                 let Some(funding) = self.protection_funding(
                     now,
                     scope.binding,
-                    scope.window,
+                    scope.media_binding,
                     scope.deadline,
                     prepared.wire_len(),
                 ) else {
@@ -1526,8 +1529,11 @@ impl WanHost {
                             position,
                             parent,
                         ) {
-                            self.egress
-                                .evict_payload(scope.window.ssrc(), scope.binding, position);
+                            self.egress.evict_payload(
+                                scope.media_binding.ssrc(),
+                                scope.binding,
+                                position,
+                            );
                         }
                     }
                     self.egress.departures.accepted(now, queued_at, bytes);

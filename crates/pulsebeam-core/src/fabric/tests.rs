@@ -101,7 +101,7 @@ fn only_verified_dependency_metadata_crosses_the_peer_boundary() {
                         .with_target_count(if described { 3 } else { 0 })
                         .unwrap();
                     let window =
-                        wan::Window::new(profile, 0, 3, NonZeroU32::MIN, mask << 2).unwrap();
+                        wan::MediaBinding::new(profile, 3, NonZeroU32::MIN, mask << 2).unwrap();
                     let len = window.write(800, &source, &mut rtp).unwrap();
                     let (received, image) = window.decode(&rtp[..len]).unwrap();
                     assert_eq!(received, 800);
@@ -116,7 +116,7 @@ fn only_verified_dependency_metadata_crosses_the_peer_boundary() {
                     );
                     assert_eq!(
                         len + SRTP_GCM_TAG_BYTES,
-                        wan::Window::protected_len(&source).unwrap()
+                        wan::MediaBinding::protected_len(&source).unwrap()
                     );
                 }
             }

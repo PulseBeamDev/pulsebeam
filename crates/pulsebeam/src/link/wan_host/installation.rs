@@ -3,7 +3,7 @@ use pulsebeam_runtime::sync::oneshot;
 use super::*;
 use crate::fabric::RefreshDemand;
 
-type Report = oneshot::Sender<Result<Window, Error>>;
+type Report = oneshot::Sender<Result<MediaBinding, Error>>;
 
 pub(crate) struct Commands {
     peer: NetworkId,
@@ -152,11 +152,11 @@ impl ReceiveGate {
         )
     }
 
-    pub(crate) fn request(&self, window: Window, repair: crate::fabric::ViewerRepair) {
+    pub(crate) fn request(&self, media_binding: MediaBinding, repair: crate::fabric::ViewerRepair) {
         if let Some(sender) = &self.sender
             && let Some(position) = repair.miss.scope().source_position()
         {
-            UpstreamMiss::send(sender, window, &self.cutoff, position, repair);
+            UpstreamMiss::send(sender, media_binding, &self.cutoff, position, repair);
         }
     }
 }
@@ -169,23 +169,18 @@ pub(crate) struct BoundImport {
 impl BoundImport {
     #[allow(
         clippy::disallowed_types,
-        reason = "publish an immutable feedback capability only on window changes"
+        reason = "publish an immutable feedback capability only on binding changes"
     )]
     pub(super) fn activate(
         &self,
         input: LiveInput,
         cutoff: &pulsebeam_link::BindingCutoff,
         deadline: &wan::LiveDeadline,
-        observed: bool,
     ) {
         let Some(port) = self.owner.refresh() else {
             return;
         };
-        // A prearmed window must carry a primary before taking over from a live parent.
-        let replaces = |current: &Upstream| {
-            !current.cutoff.is_live()
-                || (observed && current.input.window.start() < input.window.start())
-        };
+        let replaces = |current: &Upstream| !current.cutoff.is_live();
         if port.0.load().as_deref().is_none_or(replaces) {
             port.0.rcu(|current| {
                 if cutoff.is_live() && current.as_deref().is_none_or(replaces) {
@@ -234,7 +229,7 @@ pub(crate) struct Pli {
 }
 
 pub(crate) struct UpstreamMiss {
-    pub window: Window,
+    pub media_binding: MediaBinding,
     pub position: u64,
     pub(super) waiter: super::Waiter,
 }
@@ -248,7 +243,7 @@ impl UpstreamMiss {
         before_return: impl FnOnce(),
     ) {
         let parent = packet.parent().unwrap();
-        assert_eq!(parent.window, self.window);
+        assert_eq!(parent.media_binding, self.media_binding);
         assert_eq!(parent.path.cutoff.id(), self.waiter.cutoff.id());
         assert_eq!(self.position, packet.position);
         let mut repair =
@@ -267,7 +262,7 @@ impl UpstreamMiss {
 
     fn send(
         sender: &pulsebeam_queue::Sender<Command>,
-        window: Window,
+        media_binding: MediaBinding,
         cutoff: &pulsebeam_link::BindingCutoff,
         position: u64,
         target: crate::fabric::ViewerRepair,
@@ -278,7 +273,7 @@ impl UpstreamMiss {
                 target,
             };
             let _ = sender.try_send(Command::NackUpstream(Box::new(Self {
-                window,
+                media_binding,
                 position,
                 waiter,
             })));
@@ -343,7 +338,7 @@ impl WanHost {
             }
         };
 
-        let window = ticket.descriptor();
+        let media_binding = ticket.descriptor();
         // DD projection loses its reference chain at settlement. Leave time for RTX.
         let reorder = if input.emission.selects_dd_encoding() {
             super::Timing::REORDER
@@ -354,7 +349,7 @@ impl WanHost {
         let alias = repair.as_ref().map(|r| r.alias);
         if let Err(error) =
             self.driver
-                .activate(now.into_std(), ticket, window, ticket.spec(), alias)
+                .activate(now.into_std(), ticket, media_binding, ticket.spec(), alias)
         {
             self.driver.retire(ticket);
             cutoff.fence();
@@ -362,12 +357,12 @@ impl WanHost {
             return;
         }
 
-        if !cutoff.is_live() || report.send(Ok(window)).is_err() {
+        if !cutoff.is_live() || report.send(Ok(media_binding)).is_err() {
             cutoff.fence();
             self.driver.retire(ticket);
             return;
         }
-        publication.activate(input, &cutoff, &deadline, false);
+        publication.activate(input, &cutoff, &deadline);
         let path = ReturnPath::new(ReceiveGate {
             cutoff,
             sender: rtx.map(|_| publication.sender.clone()),
@@ -378,10 +373,10 @@ impl WanHost {
             InputDomain::Full
         };
         self.receives.insert(
-            window.ssrc(),
+            media_binding.ssrc(),
             LiveReceive {
                 publication,
-                window: ticket,
+                media_binding: ticket,
                 last_pli: None,
                 domain,
                 deadline,
@@ -400,7 +395,7 @@ impl WanHost {
         command: &ReceiveCommand,
     ) -> Result<Staged, Error> {
         let input = command.input;
-        let window = input.window;
+        let media_binding = input.media_binding;
         let source = command.publication.owner.publisher().source();
         let protected = command
             .activity
@@ -408,11 +403,11 @@ impl WanHost {
             .is_some_and(|activity| activity.protected);
         if self.lease.is_none()
             || command.report.is_closed()
-            || self.receives.contains_key(&window.ssrc())
+            || self.receives.contains_key(&media_binding.ssrc())
             || (protected
-                && (window.profile() != pulsebeam_core::fabric::Profile::H264
+                && (media_binding.profile() != pulsebeam_core::fabric::Profile::H264
                     || !input.emission.carries_video_dd()))
-            || !input.valid_window()
+            || !input.valid_binding()
             || input.ingress.association != self.id
             || source.publication() != input.publication
             || source.emission() != input.emission
@@ -421,10 +416,10 @@ impl WanHost {
         {
             return Err(Error::Binding);
         }
-        let spec = WindowSpec {
+        let spec = BindingSpec {
             authority: input.incarnation,
             direction: Direction::Receive,
-            ssrc: window.ssrc(),
+            ssrc: media_binding.ssrc(),
             purpose: Purpose::Live,
             expires: command.deadline.expires(),
         };
@@ -433,7 +428,7 @@ impl WanHost {
                 now.into_std(),
                 self.binding(),
                 spec,
-                window,
+                media_binding,
                 Some(command.deadline.clone()),
             )
             .map_err(Error::from)

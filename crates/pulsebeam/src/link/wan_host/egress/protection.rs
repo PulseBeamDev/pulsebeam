@@ -5,7 +5,7 @@ verus! {
 const UDP_IPV6_BYTES: u128 = 40 + 8;
 const NANOBITS_PER_BYTE: u128 = 8_000_000_000;
 
-/// One directed send window owns one bucket. Clock values are nanoseconds on
+/// One directed send binding owns one bucket. Clock values are nanoseconds on
 /// the socket owner's clock; credit is in nanobits to retain fractional refill.
 pub(crate) struct Envelope {
     rate: u64,

@@ -10,13 +10,13 @@ use std::{
 
 use pulsebeam_core::fabric::OwnedPacket;
 use pulsebeam_core::{
-    fabric::wan::Window,
+    fabric::wan::MediaBinding,
     rtp_nack::{NackSchedule, Timing},
 };
 use pulsebeam_link::{
     NetworkId,
     wan::{
-        self, Binding, Direction, Lease, Purpose, SocketOutcome, Staged, Submission, WindowSpec,
+        self, Binding, BindingSpec, Direction, Lease, Purpose, SocketOutcome, Staged, Submission,
     },
 };
 use pulsebeam_runtime::time::Instant;
@@ -34,7 +34,7 @@ pub(crate) use egress::{ParentSend, SendFixture};
 pub(crate) use egress::{PendingTx, RefreshRequest, SendAck, SendParent, SendPolicy, WanTx};
 use installation::Command;
 pub(crate) use installation::{Commands, ReceiveCommand, RefreshPort, ReturnPath};
-pub(crate) use service::{MAX_EPOCH_WINDOWS, Provisioner, Service};
+pub(crate) use service::{MAX_EPOCH_BINDINGS, Provisioner, Service};
 
 const RECEIVE_BUDGET: usize = 32;
 
@@ -104,7 +104,7 @@ impl ReceiveActivity {
 
 struct LiveReceive {
     publication: installation::BoundImport,
-    window: Staged,
+    media_binding: Staged,
     last_pli: Option<Instant>,
     domain: InputDomain,
     deadline: wan::LiveDeadline,
@@ -400,7 +400,7 @@ impl WanHost {
         receives.get_mut(&primary).filter(|route| {
             route.path.cutoff.id() == binding
                 && route.path.cutoff.is_live()
-                && route.input.window == route.window.descriptor()
+                && route.input.media_binding == route.media_binding.descriptor()
                 && matches(route.input)
         })
     }
@@ -408,7 +408,7 @@ impl WanHost {
     fn send_pli(&mut self, now: Instant, request: installation::Pli) {
         let Some(route) = Self::feedback_route(
             &mut self.receives,
-            request.input.window.ssrc(),
+            request.input.media_binding.ssrc(),
             request.binding,
             |input| input == request.input,
         ) else {
@@ -420,7 +420,7 @@ impl WanHost {
         {
             return;
         }
-        let (primary, last) = (route.window, &mut route.last_pli);
+        let (primary, last) = (route.media_binding, &mut route.last_pli);
         if last.is_some_and(|last| {
             now.saturating_duration_since(last) < crate::track::KEYFRAME_DEBOUNCE
         }) {
@@ -434,7 +434,7 @@ impl WanHost {
             })
             .unwrap_or(false)
         {
-            tracing::debug!(peer=?self.id,window=?primary.descriptor(), "Submitted upstream WAN PLI");
+            tracing::debug!(peer=?self.id,media_binding=?primary.descriptor(), "Submitted upstream WAN PLI");
             *last = Some(now);
         }
     }
@@ -447,9 +447,9 @@ impl WanHost {
         let id = self.id;
         let Some(route) = Self::feedback_route(
             &mut self.receives,
-            miss.window.ssrc(),
+            miss.media_binding.ssrc(),
             miss.waiter.cutoff.id(),
-            |input| input.window == miss.window,
+            |input| input.media_binding == miss.media_binding,
         ) else {
             return;
         };
@@ -458,7 +458,7 @@ impl WanHost {
             && repair.request(now, miss.position, expires, miss.waiter)
         {
             #[cfg(feature = "sim")]
-            crate::sim_metrics::record_wan_miss((id, route.window), miss.position);
+            crate::sim_metrics::record_wan_miss((id, route.media_binding), miss.position);
         }
     }
 
@@ -472,7 +472,7 @@ impl WanHost {
                 if now >= route.expires() || !route.path.cutoff.is_live() {
                     return None;
                 }
-                Some((route.window, route.repair.as_mut()?.poll(now)?))
+                Some((route.media_binding, route.repair.as_mut()?.poll(now)?))
             })
             .take(RECEIVE_BUDGET)
         {
@@ -481,7 +481,7 @@ impl WanHost {
                 .send_nack(now, ticket, pair, &mut |destination, bytes| {
                     send(socket, destination, bytes, false)
                 });
-            tracing::debug!(target: "pulsebeam::link::wan_host::repair", window = ?ticket.descriptor(), ?pair, ?sent, "WAN NACK");
+            tracing::debug!(target: "pulsebeam::link::wan_host::repair", media_binding = ?ticket.descriptor(), ?pair, ?sent, "WAN NACK");
         }
     }
 
@@ -522,17 +522,17 @@ impl WanHost {
                     let wan::Feedback::Nack(request) = request else {
                         continue;
                     };
-                    let window = request.primary().descriptor();
-                    if window.profile() == pulsebeam_core::fabric::Profile::H264 {
+                    let media_binding = request.primary().descriptor();
+                    if media_binding.profile() == pulsebeam_core::fabric::Profile::H264 {
                         crate::sim_metrics::wan_repair::protected_nack(
                             (self.socket.local_addr(), binding.peer),
-                            window.ssrc(),
+                            media_binding.ssrc(),
                             request.position(),
                         );
                     }
                     crate::sim_metrics::record_wan_nack(
                         (self.socket.local_addr().ip(), binding.peer.ip()),
-                        window,
+                        media_binding,
                         request.position(),
                     );
                 }
@@ -578,8 +578,8 @@ impl WanHost {
         let Some(route) = self.receives.get(&label) else {
             return Some(bytes);
         };
-        let window = route.window.descriptor();
-        if pt & 0x7f != window.payload_types()[0] {
+        let media_binding = route.media_binding.descriptor();
+        if pt & 0x7f != media_binding.payload_types()[0] {
             return Some(bytes);
         }
         // Fault injection only: the clear RTP extension identifies the original
@@ -587,12 +587,20 @@ impl WanHost {
         let Some(position) = sim_metrics::wan_repair::original_position(&bytes) else {
             return Some(bytes);
         };
-        match window.profile() {
+        match media_binding.profile() {
             Profile::Opus | Profile::Vp9 if media_probe => {
                 let Some(rtx) = route.repair.as_ref() else {
                     return Some(bytes);
                 };
-                wan_repair::filter(self.id, bytes, ecn, window, position, timestamp, rtx.alias)
+                wan_repair::filter(
+                    self.id,
+                    bytes,
+                    ecn,
+                    media_binding,
+                    position,
+                    timestamp,
+                    rtx.alias,
+                )
             }
             Profile::H264
                 if protected_probe
@@ -707,7 +715,7 @@ impl WanHost {
         let Some(route) = self
             .receives
             .get_mut(&spec.ssrc)
-            .filter(|route| route.window == image.route)
+            .filter(|route| route.media_binding == image.route)
         else {
             return;
         };
@@ -749,7 +757,7 @@ impl WanHost {
         if !image.repaired {
             route
                 .publication
-                .activate(route.input, &route.path.cutoff, &route.deadline, true);
+                .activate(route.input, &route.path.cutoff, &route.deadline);
         }
         #[cfg(feature = "sim")]
         if image.repaired && route.domain == InputDomain::Protected {
@@ -758,7 +766,7 @@ impl WanHost {
         let parent = crate::fabric::Parent {
             domain: route.domain,
             ingress: route.input.ingress,
-            window: route.window.descriptor(),
+            media_binding: route.media_binding.descriptor(),
             path: route.path.clone(),
             expires: deadline,
             capture,
@@ -798,7 +806,7 @@ impl WanHost {
         self.receives.retain(|_, route| {
             if changed || now.into_std() >= route.expires() || !route.path.cutoff.is_live() {
                 fence_receive(route);
-                self.driver.retire(route.window);
+                self.driver.retire(route.media_binding);
                 false
             } else {
                 true

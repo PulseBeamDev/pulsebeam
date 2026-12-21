@@ -12,8 +12,8 @@ const PROFILE: SrtpProfile = SrtpProfile::AEAD_AES_256_GCM;
 const SSRC: NonZeroU32 = NonZeroU32::new(0x0506_0708).unwrap();
 const REPORTER: NonZeroU32 = NonZeroU32::new(0x0a0b_0c0d).unwrap();
 const LIMITS: Limits = Limits {
-    active_windows: 1,
-    epoch_windows: 2,
+    active_bindings: 1,
+    epoch_bindings: 2,
 };
 
 #[test]
@@ -99,8 +99,8 @@ fn independent_exporter_vectors_pin_sparse_rtp_and_srtcp_layout() {
     let exporter: Vec<u8> = (0..88).collect();
     let provider = str0m::crypto::from_feature_flags();
     let limits = Limits {
-        active_windows: 4,
-        epoch_windows: 4,
+        active_bindings: 4,
+        epoch_bindings: 4,
     };
     let mut tx = Protector::new(&exporter, PROFILE, true, &provider, limits).unwrap();
     let mut rx = Protector::new(&exporter, PROFILE, false, &provider, limits).unwrap();
