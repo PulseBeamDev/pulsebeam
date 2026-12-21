@@ -23,6 +23,7 @@ use super::{
 };
 use pulsebeam_core::{rtp_serial::extend_u16, rtp_window::Receipts};
 
+pub use pulsebeam_core::fabric::canonical::Budget as PacketBudget;
 pub const MAX_DATAGRAM_BYTES: usize = pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES as usize;
 const BOOTSTRAP_BYTES: usize = 1200;
 const RTP_TAG_BYTES: usize = 16;
@@ -85,6 +86,7 @@ pub enum Direction {
 /// epoch quota even though their bitmaps are released.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
+    pub packet_budget: PacketBudget,
     pub active_bindings: usize,
     pub epoch_bindings: usize,
 }
@@ -204,7 +206,7 @@ impl Protector {
         let layout = self
             .crypto
             .rtp_layout(plaintext.len())?
-            .check_limit(Some(MAX_DATAGRAM_BYTES))?;
+            .check_limit(Some(self.limits.packet_budget.bytes()))?;
         let ssrc = rtp_header(plaintext, 0)?.ssrc;
         let Some(Stream::Send { counter, .. }) = self.send.active_mut(ssrc) else {
             return Err(Error::Binding);
@@ -222,7 +224,7 @@ impl Protector {
 
     #[cfg(test)]
     fn open_rtp(&mut self, sealed: &[u8]) -> Result<Vec<u8>, Error> {
-        if sealed.len() > MAX_DATAGRAM_BYTES {
+        if sealed.len() > self.limits.packet_budget.bytes() {
             return Err(SrtpError::OutputTooLarge.into());
         }
         self.open_parsed_rtp(sealed, &rtp_header(sealed, RTP_TAG_BYTES)?)
@@ -240,11 +242,11 @@ impl Protector {
             })
     }
 
-    fn rtcp_limit(packet: &[u8]) -> usize {
+    fn rtcp_limit(&self, packet: &[u8]) -> usize {
         if matches!(packet, [0x82, 204, ..]) {
-            MAX_DATAGRAM_BYTES
+            self.limits.packet_budget.bytes()
         } else {
-            BOOTSTRAP_BYTES
+            BOOTSTRAP_BYTES.min(self.limits.packet_budget.bytes())
         }
     }
 
@@ -253,13 +255,13 @@ impl Protector {
         let layout = self
             .crypto
             .rtcp_layout(plaintext.len())?
-            .check_limit(Some(Self::rtcp_limit(plaintext)))?;
+            .check_limit(Some(self.rtcp_limit(plaintext)))?;
         self.crypto.reserve_output(layout)?;
         Ok(self.crypto.seal_rtcp(plaintext)?)
     }
 
     fn open_rtcp(&mut self, sealed: &[u8]) -> Result<(Vec<u8>, u32), Error> {
-        if sealed.len() > Self::rtcp_limit(sealed) {
+        if sealed.len() > self.rtcp_limit(sealed) {
             return Err(SrtpError::OutputTooLarge.into());
         }
         if sealed.len() < 8 + RTCP_TRAILER_BYTES {

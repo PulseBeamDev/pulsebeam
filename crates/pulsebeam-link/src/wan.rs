@@ -10,7 +10,7 @@ use pulsebeam_transport::{
 };
 
 pub use pulsebeam_transport::dtls_srtp::wan::{
-    Direction, Limits, MAX_DATAGRAM_BYTES, MAX_MEDIA_SSRC,
+    Direction, Limits, MAX_DATAGRAM_BYTES, MAX_MEDIA_SSRC, PacketBudget,
     handoff::{Dropped, Prepared, SocketOutcome, Submission},
     path::{Binding, Lease},
     session::{
@@ -187,6 +187,10 @@ impl Driver {
 
     pub fn lease(&self, now: Instant) -> Option<Lease> {
         self.session.lease(now)
+    }
+
+    pub fn packet_budget(&self) -> PacketBudget {
+        self.session.packet_budget()
     }
 
     pub fn send_budget(&self, now: Instant) -> Option<SendBudget> {

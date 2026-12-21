@@ -11,7 +11,7 @@ use std::{
 use pulsebeam_core::packet::RtpPacket;
 
 use crate::dtls_srtp::wan::{
-    Direction, MAX_DATAGRAM_BYTES, RTP_TAG_BYTES,
+    Direction, RTP_TAG_BYTES,
     handoff::{Dropped, PrepareError, Prepared, Submission},
     rtp_header,
     write::Handoff,
@@ -298,7 +298,7 @@ impl Session {
             .ok_or(Error::MediaBinding)?;
         if ticket.spec.direction != Direction::Send
             || matches!(ticket.spec.purpose, Purpose::Rtx(_))
-            || plaintext.len() > MAX_DATAGRAM_BYTES
+            || plaintext.len() > self.limits.packet_budget.bytes()
         {
             return Err(Error::MediaBinding);
         }
@@ -351,7 +351,7 @@ impl Session {
                 repair.spec.ssrc.get(),
                 binding.repair_pt,
                 0,
-                MAX_DATAGRAM_BYTES - RTP_TAG_BYTES,
+                self.limits.packet_budget.bytes().strict_sub(RTP_TAG_BYTES),
             )
             .ok_or(Error::MediaBinding)?;
         self.prepare_packet(now, expires, &plaintext)
@@ -469,7 +469,7 @@ impl Session {
         wire: &[u8],
         ecn: Option<super::Ecn>,
     ) -> Result<Opened, Error> {
-        if binding != self.binding || wire.len() > MAX_DATAGRAM_BYTES {
+        if binding != self.binding || wire.len() > self.limits.packet_budget.bytes() {
             return Err(Error::MediaBinding);
         }
         self.advance(now)?;

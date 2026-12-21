@@ -4,7 +4,7 @@
 use std::{net::SocketAddr, time::Instant};
 
 use super::{
-    Error, MAX_DATAGRAM_BYTES, Protector, SendRoute,
+    Error, Protector, SendRoute,
     path::{Lease, Path},
     write::{self, Handoff},
 };
@@ -77,7 +77,7 @@ impl Protector {
         let ssrc = super::rtp_header(plaintext, 0).map_err(Error::from)?.ssrc;
         self.crypto
             .rtp_layout(plaintext.len())
-            .and_then(|layout| layout.check_limit(Some(MAX_DATAGRAM_BYTES)))
+            .and_then(|layout| layout.check_limit(Some(self.limits.packet_budget.bytes())))
             .map_err(Error::from)?;
         self.send.next(ssrc).ok_or(Error::Binding)?;
         let route = SendRoute { ssrc, spent: None };
@@ -140,7 +140,7 @@ impl Protector {
                     .get(&route.ssrc)
                     .is_some_and(Option::is_some)
             })
-            || prepared.wire_len() > MAX_DATAGRAM_BYTES
+            || prepared.wire_len() > self.limits.packet_budget.bytes()
         {
             return Handoff::Dropped(Dropped::Stale);
         }

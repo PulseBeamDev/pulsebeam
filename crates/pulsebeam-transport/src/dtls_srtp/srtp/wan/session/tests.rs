@@ -6,6 +6,7 @@ use std::{
 use super::*;
 
 const LIMITS: Limits = Limits {
+    packet_budget: pulsebeam_core::fabric::canonical::Budget::MAX,
     active_bindings: 3,
     epoch_bindings: 4,
 };

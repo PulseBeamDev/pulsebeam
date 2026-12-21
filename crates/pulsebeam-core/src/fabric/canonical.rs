@@ -137,6 +137,10 @@ impl Budget {
             .ok_or(WireError::Oversize)
     }
 
+    pub const fn bytes(self) -> usize {
+        self.0 as usize
+    }
+
     fn check(self, plaintext: usize) -> Result<usize, WireError> {
         let protected = plaintext
             .checked_add(SRTP_GCM_TAG_BYTES)

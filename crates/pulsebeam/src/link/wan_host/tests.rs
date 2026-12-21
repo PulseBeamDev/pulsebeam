@@ -65,6 +65,7 @@ async fn ready_pair_with_bindings(
             id,
             NonZeroU64::MIN,
             wan::Limits {
+                packet_budget: pulsebeam_core::fabric::canonical::Budget::MAX,
                 active_bindings,
                 epoch_bindings: 4.max(active_bindings * 2),
             },
@@ -112,7 +113,11 @@ async fn ready_pair_with_bindings(
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn protected_send_receipts_charge_only_live_bindings_on_the_hop() {
     let (mut host, _remote, mut control) = ready_pair_with_bindings(4).await.unwrap();
-    let (commands, inbox, media) = command_channel(host.id, crate::fabric::Control::new());
+    let (commands, inbox, media) = command_channel(
+        host.id,
+        host.driver.packet_budget(),
+        crate::fabric::Control::new(),
+    );
     host.commands = Some(inbox);
     host.egress.inbox = Some(media);
     let now = Instant::now();
@@ -288,15 +293,25 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
     for fenced in [false, true] {
         let (mut left, mut right, mut control) = ready_pair().await.unwrap();
         let (mut onward, mut terminal, mut onward_control) = ready_pair().await.unwrap();
-        let (outbound, outbound_commands, outbound_media) =
-            command_channel(onward.id, crate::fabric::Control::new());
+        let (outbound, outbound_commands, outbound_media) = command_channel(
+            onward.id,
+            onward.driver.packet_budget(),
+            crate::fabric::Control::new(),
+        );
         onward.commands = Some(outbound_commands);
         onward.egress.inbox = Some(outbound_media);
         onward.egress.protected_egress_bps = NonZeroU64::new(1_000_000);
-        let (terminal_commands, inbox, _terminal_media) =
-            command_channel(terminal.id, crate::fabric::Control::new());
+        let (terminal_commands, inbox, _terminal_media) = command_channel(
+            terminal.id,
+            terminal.driver.packet_budget(),
+            crate::fabric::Control::new(),
+        );
         terminal.commands = Some(inbox);
-        let (commands, inbox, _media) = command_channel(right.id, crate::fabric::Control::new());
+        let (commands, inbox, _media) = command_channel(
+            right.id,
+            right.driver.packet_budget(),
+            crate::fabric::Control::new(),
+        );
         right.commands = Some(inbox);
         let mut now = Instant::now();
         let expires = now + Duration::from_secs(2);
@@ -796,7 +811,11 @@ async fn protected_boundary_datagrams_reach_only_activated_bindings() {
     let (report, mut active) = oneshot::channel();
 
     let activity = ReceiveActivity::default();
-    let (commands, inbox, _media) = command_channel(right.id, crate::fabric::Control::new());
+    let (commands, inbox, _media) = command_channel(
+        right.id,
+        right.driver.packet_budget(),
+        crate::fabric::Control::new(),
+    );
     right.commands = Some(inbox);
     let mut fabric = crate::fabric::Control::new();
     let mut spawned = fabric.capture_publication_actor();
@@ -1105,11 +1124,18 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
     let (mut left, mut right, mut control) = ready_pair_with_bindings(3).await.unwrap();
     // The second and third generations overlap, each with a primary and RTX SSRC.
     let (mut onward, _terminal, mut output) = ready_pair_with_bindings(4).await.unwrap();
-    let (outbound, commands, media) = command_channel(onward.id, crate::fabric::Control::new());
+    let (outbound, commands, media) = command_channel(
+        onward.id,
+        onward.driver.packet_budget(),
+        crate::fabric::Control::new(),
+    );
     onward.commands = Some(commands);
     onward.egress.inbox = Some(media);
-    let (inbound, commands, _input_media) =
-        command_channel(right.id, crate::fabric::Control::new());
+    let (inbound, commands, _input_media) = command_channel(
+        right.id,
+        right.driver.packet_budget(),
+        crate::fabric::Control::new(),
+    );
     right.commands = Some(commands);
     let start = 0x18000;
     let dd = ExtensionKind::DependencyDescriptor;

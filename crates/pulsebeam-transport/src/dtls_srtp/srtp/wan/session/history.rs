@@ -42,7 +42,11 @@ pub(super) struct History {
 }
 
 impl History {
-    pub(super) fn new(binding: Binding, origin: Instant) -> Result<Self, Error> {
+    pub(super) fn new(
+        binding: Binding,
+        origin: Instant,
+        budget: super::super::PacketBudget,
+    ) -> Result<Self, Error> {
         let epoch = Epoch(binding.epoch.get());
         let send = Sender::new(
             SenderConfig {
@@ -61,7 +65,7 @@ impl History {
         let mut receive = Receiver::new(
             ReceiverConfig {
                 capacity: CAPACITY,
-                max_report_statuses: MAX_METRICS,
+                max_report_statuses: super::super::feedback::report_limit(budget),
                 interval: REPORT_INTERVAL,
                 order: ReportOrder::Independent,
             },

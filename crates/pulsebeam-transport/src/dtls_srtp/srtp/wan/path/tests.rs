@@ -1,3 +1,4 @@
+use super::super::MAX_DATAGRAM_BYTES;
 use super::super::write::{self, SocketOutcome};
 use super::*;
 
@@ -25,8 +26,8 @@ fn probe(path: &mut Path, now: Instant, outcome: SocketOutcome) -> NonZeroU64 {
 #[test]
 fn only_complete_handoff_and_an_exact_full_challenge_qualify_one_direction() {
     let mut now = Instant::now();
-    let mut sender = Path::after_accept(binding(), Role::Client, now);
-    let mut receiver = Path::after_accept(binding(), Role::Server, now);
+    let mut sender = Path::after_accept(binding(), Role::Client, now, PacketBudget::MAX);
+    let mut receiver = Path::after_accept(binding(), Role::Server, now, PacketBudget::MAX);
     for outcome in [
         SocketOutcome::Accepted {
             bytes: MAX_DATAGRAM_BYTES - 1,
@@ -58,7 +59,7 @@ fn only_complete_handoff_and_an_exact_full_challenge_qualify_one_direction() {
 #[test]
 fn lost_revalidation_and_expiry_fence_queued_work_until_fresh_evidence() {
     let start = Instant::now();
-    let mut path = Path::after_accept(binding(), Role::Client, start);
+    let mut path = Path::after_accept(binding(), Role::Client, start, PacketBudget::MAX);
     let id = probe(&mut path, start, FULL);
     assert!(path.reply(start, id));
     let initial = path.lease(start).unwrap();
@@ -85,7 +86,7 @@ fn lost_revalidation_and_expiry_fence_queued_work_until_fresh_evidence() {
 fn replacement_and_mtu_failure_invalidate_inflight_replies() {
     let start = Instant::now();
     let key = binding();
-    let mut path = Path::after_accept(key, Role::Client, start);
+    let mut path = Path::after_accept(key, Role::Client, start, PacketBudget::MAX);
     let first = probe(&mut path, start, FULL);
     assert!(!path.replace(
         start,

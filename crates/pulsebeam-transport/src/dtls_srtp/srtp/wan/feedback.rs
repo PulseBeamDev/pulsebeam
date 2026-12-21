@@ -7,6 +7,14 @@ use super::{RTCP_TRAILER_BYTES, SrtpError};
 const MAX_PLAINTEXT_BYTES: usize = super::BOOTSTRAP_BYTES - RTCP_TRAILER_BYTES;
 pub const MAX_METRICS: usize = (MAX_PLAINTEXT_BYTES - ccfb::SINGLE_BLOCK_OVERHEAD) / 4 * 2;
 
+pub(super) fn report_limit(budget: super::PacketBudget) -> usize {
+    let available = budget
+        .bytes()
+        .min(super::BOOTSTRAP_BYTES)
+        .strict_sub(RTCP_TRAILER_BYTES + ccfb::SINGLE_BLOCK_OVERHEAD);
+    (available / 4).strict_mul(2)
+}
+
 /// A managed report covers exactly one nonempty half-range window.
 #[derive(Debug)]
 pub struct Report<'a> {

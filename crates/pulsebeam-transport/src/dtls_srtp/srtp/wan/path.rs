@@ -7,7 +7,7 @@ use std::{
 };
 
 use super::{
-    Error, MAX_DATAGRAM_BYTES,
+    Error, PacketBudget,
     write::{Dropped, Handoff},
 };
 use pulsebeam_dtls::Role;
@@ -35,6 +35,7 @@ struct Qualified {
 }
 
 pub struct Path {
+    probe_bytes: usize,
     binding: Binding,
     role: Role,
     now: Instant,
@@ -48,9 +49,10 @@ pub struct Path {
 }
 
 impl Path {
-    pub fn after_accept(binding: Binding, role: Role, now: Instant) -> Self {
+    pub fn after_accept(binding: Binding, role: Role, now: Instant, budget: PacketBudget) -> Self {
         Self {
             binding,
+            probe_bytes: super::app::probe_bytes(budget),
             role,
             now,
             next_id: Some(NonZeroU64::MIN),
@@ -117,7 +119,7 @@ impl Path {
         self.next_id = id.checked_add(1);
         self.next_probe = now.checked_add(INTERVAL).ok_or(Error::Exhausted)?;
         match send(id)? {
-            Handoff::Accepted(write) if write.bytes() == MAX_DATAGRAM_BYTES => {
+            Handoff::Accepted(write) if write.bytes() == self.probe_bytes => {
                 self.challenge = Some(id);
             }
             Handoff::Dropped(Dropped::Mtu) => self.invalidate(now, self.binding),
@@ -127,7 +129,7 @@ impl Path {
     }
 
     pub(super) fn challenge(&mut self, now: Instant, id: NonZeroU64, wire_len: usize) -> bool {
-        if wire_len != MAX_DATAGRAM_BYTES
+        if wire_len != self.probe_bytes
             || !self.advance(now)
             || self.peer_probe.is_some_and(|latest| id <= latest)
         {

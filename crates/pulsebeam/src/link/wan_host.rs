@@ -817,6 +817,7 @@ impl WanHost {
 
 fn command_channel(
     id: NetworkId,
+    packet_budget: wan::PacketBudget,
     publications: crate::fabric::Control,
 ) -> (
     Commands,
@@ -826,7 +827,7 @@ fn command_channel(
     let (sender, receiver) = pulsebeam_queue::bounded(const { NonZeroUsize::new(16).unwrap() });
     let (media, inbox, budget) = egress::media_channels();
     (
-        Commands::new(id, publications, sender, media, budget),
+        Commands::new(id, publications, sender, media, budget, packet_budget),
         receiver,
         inbox,
     )

@@ -8793,6 +8793,7 @@ mod replacement_tests {
                 links.reserve_network_id().unwrap(),
                 NonZeroU64::MIN,
                 wan::Limits {
+                    packet_budget: pulsebeam_core::fabric::canonical::Budget::MAX,
                     active_bindings: 1,
                     epoch_bindings: 1,
                 },

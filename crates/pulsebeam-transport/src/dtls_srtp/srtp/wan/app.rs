@@ -5,11 +5,17 @@ use std::num::{NonZeroU32, NonZeroU64};
 use pulsebeam_core::packet::RtcpPacket;
 
 use super::capability::Capability;
-use super::{MAX_DATAGRAM_BYTES, RTCP_TRAILER_BYTES, SrtpError};
+use super::{PacketBudget, RTCP_TRAILER_BYTES, SrtpError};
 
 const NAME: &[u8; 4] = b"PBFB";
 const HEADER: usize = 16;
-const FULL: usize = MAX_DATAGRAM_BYTES - RTCP_TRAILER_BYTES;
+pub(super) fn probe_bytes(budget: PacketBudget) -> usize {
+    // SRTCP adds a word-aligned trailer to a word-aligned compound packet.
+    budget.bytes() & !3
+}
+fn challenge_length(budget: PacketBudget) -> usize {
+    probe_bytes(budget).strict_sub(RTCP_TRAILER_BYTES + HEADER)
+}
 
 pub(super) fn owner_control(bytes: &[u8]) -> bool {
     bytes.len() <= 1024 && matches!(bytes, [1, _, ..])
@@ -24,7 +30,12 @@ pub enum App<'a> {
 }
 
 impl<'a> App<'a> {
-    pub fn encode(self, sender: NonZeroU32, out: &mut [u8]) -> Result<&[u8], SrtpError> {
+    pub fn encode(
+        self,
+        sender: NonZeroU32,
+        out: &mut [u8],
+        budget: PacketBudget,
+    ) -> Result<&[u8], SrtpError> {
         let id;
         let capability;
         let (kind, payload): (u8, &[u8]) = match self {
@@ -48,7 +59,7 @@ impl<'a> App<'a> {
         };
         // The challenge fill belongs to the payload. Only word alignment is excluded.
         let len = if kind == 2 {
-            FULL - HEADER
+            challenge_length(budget)
         } else {
             payload.len()
         };
@@ -73,7 +84,7 @@ impl<'a> App<'a> {
         Ok(out)
     }
 
-    pub fn parse(plaintext: &'a [u8], sender: NonZeroU32) -> Option<Self> {
+    pub fn parse(plaintext: &'a [u8], sender: NonZeroU32, budget: PacketBudget) -> Option<Self> {
         let packet = RtcpPacket::parse(plaintext).ok()?;
         if packet.packet_type() != 204 || packet.padding() != 0 {
             return None;
@@ -99,7 +110,7 @@ impl<'a> App<'a> {
             1 if Capability::decode(payload) == Some(Capability::Accept) => {
                 Some(Self::Capability(Capability::Accept))
             }
-            2 if length == FULL - HEADER => {
+            2 if length == challenge_length(budget) => {
                 let (id, fill) = payload.split_first_chunk()?;
                 if fill.iter().any(|&b| b != 0) {
                     return None;
@@ -123,7 +134,7 @@ mod tests {
     fn exact_app_images_reject_cross_subtypes_lengths_and_fill() {
         let sender = NonZeroU32::MIN;
         let id = NonZeroU64::MIN;
-        let mut out = [0xff; FULL];
+        let mut out = [0xff; PacketBudget::MAX.bytes() - RTCP_TRAILER_BYTES];
         let mut owner = [1; 1025];
         owner[1] = 2;
         for (value, kind, len) in [
@@ -134,40 +145,50 @@ mod tests {
             (App::Owner(&[1, 3]), 4, 2),
             (App::Owner(&owner[..1024]), 4, 1024),
         ] {
-            let mut bytes = value.encode(sender, &mut out).unwrap().to_vec();
+            let mut bytes = value
+                .encode(sender, &mut out, PacketBudget::MAX)
+                .unwrap()
+                .to_vec();
             assert_eq!(bytes.len(), 16 + usize::from(len).next_multiple_of(4));
             assert_eq!(&bytes[..2], &[0x80 | kind, 204]);
             assert_eq!(&bytes[4..12], b"\0\0\0\x01PBFB");
             assert_eq!(&bytes[12..14], &len.to_be_bytes());
-            assert_eq!(App::parse(&bytes, sender), Some(value));
-            assert_eq!(App::parse(&bytes, sender.saturating_add(1)), None);
+            assert_eq!(App::parse(&bytes, sender, PacketBudget::MAX), Some(value));
+            assert_eq!(
+                App::parse(&bytes, sender.saturating_add(1), PacketBudget::MAX),
+                None
+            );
             for index in [1, 3, 8, 12, 14, 15] {
                 bytes[index] ^= 1;
-                assert_eq!(App::parse(&bytes, sender), None);
+                assert_eq!(App::parse(&bytes, sender, PacketBudget::MAX), None);
                 bytes[index] ^= 1;
             }
             bytes[0] |= 0x1f;
-            assert_eq!(App::parse(&bytes, sender), None);
+            assert_eq!(App::parse(&bytes, sender, PacketBudget::MAX), None);
             bytes[0] = 0x80 | kind;
             if kind < 4 {
                 bytes[0] ^= 1;
-                assert_eq!(App::parse(&bytes, sender), None);
+                assert_eq!(App::parse(&bytes, sender, PacketBudget::MAX), None);
                 bytes[0] ^= 1;
             }
             if matches!(kind, 2 | 3) {
                 bytes[23] = 0;
-                assert_eq!(App::parse(&bytes, sender), None);
+                assert_eq!(App::parse(&bytes, sender, PacketBudget::MAX), None);
                 bytes[23] = 1;
             }
             if !len.is_multiple_of(4) || kind == 2 {
                 *bytes.last_mut().unwrap() = 1;
-                assert_eq!(App::parse(&bytes, sender), None);
+                assert_eq!(App::parse(&bytes, sender, PacketBudget::MAX), None);
                 bytes[0] |= 0x20;
-                assert_eq!(App::parse(&bytes, sender), None);
+                assert_eq!(App::parse(&bytes, sender, PacketBudget::MAX), None);
             }
         }
         for invalid in [&owner[..], &[1], &[0, 3]] {
-            assert!(App::Owner(invalid).encode(sender, &mut out).is_err());
+            assert!(
+                App::Owner(invalid)
+                    .encode(sender, &mut out, PacketBudget::MAX)
+                    .is_err()
+            );
         }
     }
 }

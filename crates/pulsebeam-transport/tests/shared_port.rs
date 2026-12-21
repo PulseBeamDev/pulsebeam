@@ -16,7 +16,7 @@ use pulsebeam_rtc::{
 use pulsebeam_transport::{
     PacketKind, classify,
     dtls_srtp::wan::{
-        Limits, MAX_DATAGRAM_BYTES,
+        Limits, MAX_DATAGRAM_BYTES, PacketBudget,
         handoff::SocketOutcome,
         path::Binding,
         session::{Config, LocalIdentity, Role, Session},
@@ -68,6 +68,7 @@ fn engines(server: SocketAddr, client: SocketAddr, now: Instant) -> (Session, Se
                 peer: remote.fingerprint(),
                 role,
                 limits: Limits {
+                    packet_budget: PacketBudget::MAX,
                     active_bindings: 1,
                     epoch_bindings: 1,
                 },

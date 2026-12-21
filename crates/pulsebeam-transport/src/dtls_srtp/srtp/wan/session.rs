@@ -96,14 +96,14 @@ impl Session {
                 config.role,
                 config.local,
                 config.peer,
-                super::BOOTSTRAP_BYTES,
+                super::BOOTSTRAP_BYTES.min(config.limits.packet_budget.bytes()),
                 now,
             )?,
             limits: config.limits,
             protector: None,
             path: None,
             bindings: routes::Bindings::default(),
-            history: history::History::new(config.binding, now)?,
+            history: history::History::new(config.binding, now, config.limits.packet_budget)?,
             now,
             dtls_deadline: Some(now),
             capability_deadline: None,
@@ -119,6 +119,10 @@ impl Session {
     /// Capability agreement needs an authenticated exporter but no media lease.
     pub fn control_ready(&self) -> bool {
         self.path.is_some()
+    }
+
+    pub const fn packet_budget(&self) -> super::PacketBudget {
+        self.limits.packet_budget
     }
 
     pub const fn is_closed(&self) -> bool {
@@ -187,7 +191,8 @@ impl Session {
     fn receive_app(&mut self, wire: &[u8], send: &mut Send<'_>) -> Result<(), Error> {
         let protector = self.protector.as_mut().ok_or(Error::Control)?;
         let (plain, _) = protector.open_rtcp(wire).map_err(Error::Protection)?;
-        let app = App::parse(&plain, protector.remote.control).ok_or(Error::Control)?;
+        let app = App::parse(&plain, protector.remote.control, self.limits.packet_budget)
+            .ok_or(Error::Control)?;
         match (self.role, app) {
             (Role::Server, App::Capability(Capability::Offer)) => self.accept_pending = true,
             (Role::Client, App::Capability(Capability::Accept)) if self.offer_attempted => {
@@ -302,7 +307,9 @@ impl Session {
         self.enforce_feedback_deadline(self.now)?;
         self.dtls.handle_timeout(self.now)?;
         self.drain(send)?;
-        if let Some(input) = input.filter(|packet| packet.len() <= super::BOOTSTRAP_BYTES) {
+        if let Some(input) = input.filter(|packet| {
+            packet.len() <= super::BOOTSTRAP_BYTES.min(self.limits.packet_budget.bytes())
+        }) {
             self.dtls.handle_packet(input)?;
             self.drain(send)?;
         }
@@ -339,7 +346,7 @@ impl Session {
         for _ in 0..MAX_OUTPUTS {
             match self.dtls.poll_output(&mut self.buffer)? {
                 Output::Datagram(wire) => {
-                    if wire.len() > super::BOOTSTRAP_BYTES {
+                    if wire.len() > super::BOOTSTRAP_BYTES.min(self.limits.packet_budget.bytes()) {
                         return Err(Error::Incompatible);
                     }
                     if send(self.binding.peer, wire) == SocketOutcome::Mtu
@@ -380,7 +387,12 @@ impl Session {
 
     fn confirm(&mut self) {
         if self.path.is_none() {
-            self.path = Some(Path::after_accept(self.binding, self.role, self.now));
+            self.path = Some(Path::after_accept(
+                self.binding,
+                self.role,
+                self.now,
+                self.limits.packet_budget,
+            ));
         }
         self.capability_deadline = None;
         self.offer_at = None;
@@ -395,7 +407,7 @@ impl Protector {
         peer: SocketAddr,
         send: &mut Send<'_>,
     ) -> Result<Handoff<()>, super::Error> {
-        let plain = app.encode(self.local.control, buffer)?;
+        let plain = app.encode(self.local.control, buffer, self.limits.packet_budget)?;
         let wire = self.seal_rtcp(plain)?;
         let result = write::finish((), wire.len(), send(peer, &wire));
         self.crypto.reclaim(wire);

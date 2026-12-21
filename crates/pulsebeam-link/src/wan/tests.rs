@@ -96,7 +96,7 @@ fn deliver(
 fn open_pair(tx: &mut Driver, rx: &mut Driver, now: Instant, wire: &mut Wire) {
     tx.tick(now, &mut capture(wire)).unwrap();
     rx.tick(now, &mut capture(wire)).unwrap();
-    deliver(tx, rx, now, wire, MAX_DATAGRAM_BYTES).unwrap();
+    deliver(tx, rx, now, wire, tx.packet_budget().bytes()).unwrap();
     assert!(tx.lease(now).is_some());
     assert!(rx.lease(now).is_some());
 }
@@ -105,6 +105,7 @@ fn open_pair(tx: &mut Driver, rx: &mut Driver, now: Instant, wire: &mut Wire) {
 fn replacement_pin_rejects_retired_credential_before_control_or_media() {
     let now = Instant::now();
     let limits = Limits {
+        packet_budget: pulsebeam_core::fabric::canonical::Budget::MAX,
         active_bindings: 1,
         epoch_bindings: 2,
     };
@@ -136,6 +137,7 @@ fn exact_binding_gates_link_delivery_of_full_position() {
     let ((mut tx, tx_control), (mut rx, mut rx_control)) = link_pair(
         now,
         Limits {
+            packet_budget: pulsebeam_core::fabric::canonical::Budget::MAX,
             active_bindings: 1,
             epoch_bindings: 2,
         },
@@ -383,10 +385,17 @@ fn exact_binding_gates_link_delivery_of_full_position() {
 
 #[test]
 fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
+    for ceiling in [512, 513, 1232] {
+        exercise_protected_repair(PacketBudget::new(ceiling).unwrap());
+    }
+}
+
+fn exercise_protected_repair(packet_budget: PacketBudget) {
     let now = Instant::now();
     let ((mut tx, _), (mut rx, _)) = link_pair(
         now,
         Limits {
+            packet_budget,
             active_bindings: 2,
             epoch_bindings: 3,
         },
@@ -399,7 +408,7 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
         direction: Direction::Send,
         ssrc: binding.ssrc(),
         purpose: Purpose::Live,
-        expires: now + Duration::from_millis(5),
+        expires: now.checked_add(Duration::from_millis(5)).unwrap(),
     };
     let tx_deadline = LiveDeadline::new(spec.expires);
     let rx_deadline = LiveDeadline::new(spec.expires);
@@ -438,7 +447,7 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
         .unwrap();
     rx.activate(now, receive, binding, receive_spec, Some(alias))
         .unwrap();
-    let expires = now + Duration::from_secs(1);
+    let expires = now.checked_add(Duration::from_secs(1)).unwrap();
     assert!(tx_deadline.renew(now, expires));
     assert!(rx_deadline.renew(now, expires));
 
@@ -460,7 +469,7 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
         rx.receive(now, rx.binding(), &primary, None, &mut capture(&mut wire)),
         Err(Error::Wire(WireError::PayloadType))
     ));
-    let at = now + Duration::from_millis(10);
+    let at = now.checked_add(Duration::from_millis(10)).unwrap();
     rx.tick(at, &mut capture(&mut wire)).unwrap();
     let (_, report) = wire.pop_front().unwrap();
     tx.receive(at, tx.binding(), &report, None, &mut capture(&mut wire))
@@ -470,7 +479,20 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
         at,
         "local refusal cannot erase an authenticated hop receipt"
     );
-    let original = sample(102, 42);
+    let image =
+        |size| OwnedPacket::new(sample(102, 42).header(), &[], vec![42; size].into()).unwrap();
+    let primary_limit = packet_budget.bytes().strict_sub(40);
+    assert!(
+        tx.prepare(at, send, &image(primary_limit.strict_add(1)))
+            .is_err()
+    );
+    assert_eq!(
+        tx.prepare(at, send, &image(primary_limit))
+            .unwrap()
+            .wire_len(),
+        packet_budget.bytes()
+    );
+    let original = image(primary_limit.strict_sub(2));
     let mut indices = Vec::new();
     for packet in [sample(100, 41), original.clone()] {
         let prepared = tx.prepare(at, send, &packet).unwrap();
@@ -487,7 +509,7 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
         );
         indices.push(index);
     }
-    assert_eq!(indices[1], indices[0] + 1);
+    assert_eq!(indices[1], indices[0].strict_add(1));
     let lost = u16::try_from(indices[1]).unwrap();
     assert!(
         rx.send_nack(at, receive, (lost, 0), &mut capture(&mut wire))
@@ -523,6 +545,7 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
         Submission::Accepted { .. }
     ));
     let (_, repair) = wire.pop_front().unwrap();
+    assert_eq!(repair.len(), packet_budget.bytes());
     let Ingress::Media(opened) = rx
         .receive(at, rx.binding(), &repair, None, &mut capture(&mut wire))
         .unwrap()
@@ -537,7 +560,7 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
         opened.packet.header().position.get(),
         original.header().position.get()
     );
-    assert_eq!(opened.packet.payload(), &[42]);
+    assert_eq!(opened.packet.payload(), original.payload());
 
     let held = tx
         .prepare_repair(at, stream, *request, expires, &original)

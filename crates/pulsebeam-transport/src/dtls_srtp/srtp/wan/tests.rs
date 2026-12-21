@@ -12,6 +12,7 @@ const PROFILE: SrtpProfile = SrtpProfile::AEAD_AES_256_GCM;
 const SSRC: NonZeroU32 = NonZeroU32::new(0x0506_0708).unwrap();
 const REPORTER: NonZeroU32 = NonZeroU32::new(0x0a0b_0c0d).unwrap();
 const LIMITS: Limits = Limits {
+    packet_budget: pulsebeam_core::fabric::canonical::Budget::MAX,
     active_bindings: 1,
     epoch_bindings: 2,
 };
@@ -99,6 +100,7 @@ fn independent_exporter_vectors_pin_sparse_rtp_and_srtcp_layout() {
     let exporter: Vec<u8> = (0..88).collect();
     let provider = str0m::crypto::from_feature_flags();
     let limits = Limits {
+        packet_budget: pulsebeam_core::fabric::canonical::Budget::MAX,
         active_bindings: 4,
         epoch_bindings: 4,
     };
@@ -334,12 +336,14 @@ fn control_and_reports_share_indexes_but_not_replay_windows() {
     let mut out = [0; 24];
     let reply = App::Reply(NonZeroU64::MIN);
     for wrong in [SSRC, tx.remote.control, tx.local.reporter] {
-        let plaintext = reply.encode(wrong, &mut out).unwrap();
+        let plaintext = reply.encode(wrong, &mut out, PacketBudget::MAX).unwrap();
         assert_eq!(tx.seal_rtcp(plaintext), Err(Error::Binding));
         let sealed = tx.crypto.protect_rtcp(plaintext, None).unwrap();
         assert_eq!(rx.open_rtcp(&sealed), Err(Error::Binding));
     }
-    let plaintext = reply.encode(tx.local.control, &mut out).unwrap();
+    let plaintext = reply
+        .encode(tx.local.control, &mut out, PacketBudget::MAX)
+        .unwrap();
     let index = tx.crypto.test_rtcp_packets();
     let control = tx.seal_rtcp(plaintext).unwrap();
     let feedback = pulsebeam_core::rtcp::ccfb::encode(
@@ -448,6 +452,7 @@ fn path(now: Instant) -> Path {
         },
         Role::Client,
         now,
+        PacketBudget::MAX,
     )
 }
 

@@ -14,6 +14,7 @@ use super::*;
 pub(crate) const MAX_EPOCH_BINDINGS: usize = 4096;
 
 const LIMITS: wan::Limits = wan::Limits {
+    packet_budget: pulsebeam_core::fabric::canonical::Budget::MAX,
     active_bindings: 128,
     epoch_bindings: MAX_EPOCH_BINDINGS,
 };
@@ -197,7 +198,8 @@ impl Provisioner {
     }
 
     fn install(&self, id: NetworkId, driver: wan::Driver) -> Result<Commands, LinkError> {
-        let (port, commands, media) = command_channel(id, self.publications.clone());
+        let (port, commands, media) =
+            command_channel(id, driver.packet_budget(), self.publications.clone());
         self.opens
             .try_send(Open {
                 id,

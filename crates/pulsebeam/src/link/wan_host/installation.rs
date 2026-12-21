@@ -6,6 +6,7 @@ use crate::fabric::RefreshDemand;
 type Report = oneshot::Sender<Result<MediaBinding, Error>>;
 
 pub(crate) struct Commands {
+    pub(super) packet_budget: wan::PacketBudget,
     peer: NetworkId,
     pub(crate) publications: crate::fabric::Control,
     pub(super) sender: pulsebeam_queue::Sender<Command>,
@@ -20,9 +21,11 @@ impl Commands {
         sender: pulsebeam_queue::Sender<Command>,
         media: super::egress::MediaSenders,
         budget: super::egress::BudgetReader,
+        packet_budget: wan::PacketBudget,
     ) -> Self {
         Self {
             peer,
+            packet_budget,
             publications,
             sender,
             media,

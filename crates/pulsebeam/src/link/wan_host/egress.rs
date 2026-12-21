@@ -381,6 +381,7 @@ pub(crate) struct Install {
 
 #[derive(Clone)]
 pub(crate) struct WanTx {
+    packet_budget: wan::PacketBudget,
     cutoff: BindingCutoff,
     parent: Option<SendParent>,
     media_binding: MediaBinding,
@@ -469,6 +470,7 @@ impl SendFixture {
         let peer = links.reserve_network_id().unwrap();
         let (sender, receiver) = pulsebeam_queue::bounded(capacity);
         let tx = WanTx {
+            packet_budget: wan::PacketBudget::MAX,
             cutoff: links.reserve_wan_binding(peer).unwrap(),
             parent: None,
             media_binding,
@@ -674,7 +676,7 @@ impl WanTx {
         if deadline <= now || !self.is_live() || packet.header().position.get() != position {
             return false;
         }
-        use pulsebeam_core::fabric::canonical::{Budget, Repair};
+        use pulsebeam_core::fabric::canonical::Repair;
         let policy = if !self.rtx {
             Repair::Disabled
         } else if self.is_protected_base() {
@@ -684,7 +686,7 @@ impl WanTx {
         };
         let Ok(sizes) = packet
             .dependencies()
-            .and_then(|dd| Budget::MAX.admit(dd, packet.payload().len(), policy))
+            .and_then(|dd| self.packet_budget.admit(dd, packet.payload().len(), policy))
         else {
             return false;
         };
@@ -789,6 +791,7 @@ impl Commands {
         };
         let class = media_class(acknowledged.service, protected_wire_bps.is_some());
         let tx = WanTx {
+            packet_budget: self.packet_budget,
             cutoff: cutoff.clone(),
             parent: parent.clone(),
             media_binding,
@@ -925,16 +928,18 @@ impl Egress {
         inbox.budget.send_replace(budget);
     }
 
-    fn enqueue(&mut self, now: Instant, class: Class, media: Media) -> bool {
+    fn enqueue(
+        &mut self,
+        now: Instant,
+        class: Class,
+        media: Media,
+        ceiling: wan::PacketBudget,
+    ) -> bool {
         let Ok(dd) = media.packet.dependencies() else {
             return false;
         };
         let repair = matches!(media.mode, MediaMode::Rtx(_));
-        let Ok(bytes) = pulsebeam_core::fabric::canonical::Budget::MAX.protected_len(
-            dd,
-            media.packet.payload().len(),
-            repair,
-        ) else {
+        let Ok(bytes) = ceiling.protected_len(dd, media.packet.payload().len(), repair) else {
             return false;
         };
         let routes = &self.routes;
@@ -950,7 +955,7 @@ impl Egress {
         )
     }
 
-    fn stage_media(&mut self, now: Instant) {
+    fn stage_media(&mut self, now: Instant, ceiling: wan::PacketBudget) {
         for class in Class::ALL {
             for _ in 0..BUDGET {
                 let Some(media) = self
@@ -978,7 +983,7 @@ impl Egress {
                 } else if route.class != class {
                     continue;
                 }
-                if !self.enqueue(now, class, media) && class == Class::LowDelay {
+                if !self.enqueue(now, class, media, ceiling) && class == Class::LowDelay {
                     opus_egress_event("fabric_wan_opus_schedule_full");
                 }
             }
@@ -1200,7 +1205,8 @@ impl WanHost {
                 // A downstream loss names only this hop. Consume one repair
                 // opportunity, never translate a cache miss into an upstream NACK.
                 let media = Media::repair(now, scope.binding, deadline, request, sent.packet);
-                self.egress.enqueue(now, Class::Repair, media);
+                self.egress
+                    .enqueue(now, Class::Repair, media, self.driver.packet_budget());
                 continue;
             }
             let refresh = RefreshRequest {
@@ -1279,7 +1285,7 @@ impl WanHost {
                 return;
             }
             let (Ok(max_datagram), Ok(packets)) = (
-                u32::try_from(wan::MAX_DATAGRAM_BYTES),
+                u32::try_from(self.driver.packet_budget().bytes()),
                 u32::try_from(PACKETS_PER_FLOW),
             ) else {
                 cutoff.fence();
@@ -1375,7 +1381,7 @@ impl WanHost {
         self.egress
             .departures
             .report(now, || self.driver.send_budget(now.into_std()));
-        self.egress.stage_media(now);
+        self.egress.stage_media(now, self.driver.packet_budget());
         let priority_live =
             self.egress
                 .routes
@@ -1473,7 +1479,7 @@ impl WanHost {
                 continue;
             };
             if active.priority(now, selection).is_none()
-                || prepared.wire_len() > wan::MAX_DATAGRAM_BYTES
+                || prepared.wire_len() > self.driver.packet_budget().bytes()
             {
                 continue;
             }
@@ -1496,7 +1502,7 @@ impl WanHost {
                 .into_iter()
                 .any(|priority| priority_live[priority] && priority.precedes(class))
             {
-                wan::MAX_DATAGRAM_BYTES
+                self.driver.packet_budget().bytes()
             } else {
                 0
             };
