@@ -21,7 +21,10 @@ use super::{
     Extension, ExtensionKind, ExtensionWidth, FabricPacket, Header, OwnedPacket, Profile, WireError,
 };
 
+mod native;
 mod window;
+
+pub use native::NativeSource;
 
 pub struct Limits {
     /// Owner-reserved positions, at most 4096. Copy evidence retains at most

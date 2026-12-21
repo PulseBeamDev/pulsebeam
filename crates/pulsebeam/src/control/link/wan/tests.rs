@@ -1,7 +1,11 @@
 use std::{task::Poll, time::Duration};
 
 use pulsebeam_core::{
-    fabric::{Header, OwnedPacket, Profile},
+    fabric::{
+        OwnedPacket,
+        canonical::{Budget, Dependencies, Position, Repair},
+        media_source::NativeSource,
+    },
     identity::NodeId,
 };
 use pulsebeam_link::{
@@ -32,7 +36,8 @@ impl WanSource {
         let publisher = origin.publisher(self.publisher.emission, None)?;
         let mut outgoing = ManagedService::without_socket(driver);
         let (install, mut receipt) = oneshot::channel();
-        let primary = crate::fabric::Packet::local(packet, self.sequence_anchor, Instant::now());
+        let position = packet.header().position.get();
+        let primary = crate::fabric::Packet::local(packet, position, Instant::now());
         assert!(!tx.accepts_live(Instant::now(), &primary));
         publisher.source().export(tx, install);
         crate::fabric::turn(&mut outgoing);
@@ -216,7 +221,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             connection: receiver,
             incarnation: NonZeroU64::MIN,
             emission: Emission::opaque(pulsebeam_proto::state::DataTrack {
-                clock_rate: 48_000,
+                clock_rate: 90_000,
                 ..Default::default()
             })
             .unwrap(),
@@ -361,17 +366,25 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let extended = deadline + Duration::from_secs(1);
     assert!(tx.renew(now, extended));
     assert_eq!(tx.expires(), extended);
-    let packet = OwnedPacket::new(
-        Header {
-            profile: Profile::Opaque,
-            marker: true,
-            position: pulsebeam_core::fabric::canonical::Position::new(start).unwrap(),
-            timestamp: 0,
-        },
-        &[],
-        vec![0; 64].into(),
-    )
-    .unwrap();
+    use pulsebeam_runtime::rand::RngCore;
+    let producer = || {
+        NativeSource::datagrams(
+            Position::new(start).unwrap(),
+            Budget::MAX,
+            Repair::Optional,
+            now.into_std(),
+            pulsebeam_runtime::rand::os_rng().next_u32(),
+        )
+    };
+    let mut first = producer();
+    assert!(
+        first
+            .admit_datagram(now.into_std(), Dependencies::NONE, vec![0; 1193].into())
+            .is_err()
+    );
+    let (packet, _) = first
+        .admit_datagram(now.into_std(), Dependencies::NONE, vec![0; 64].into())
+        .unwrap();
     let _first = source.export_fixture(tx.clone(), packet.clone()).unwrap();
     let image = pulsebeam_runtime::time::timeout(timeout, live_import.next_import())
         .await
@@ -666,25 +679,21 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     .await
     .unwrap();
     assert!(sender_lane.is_ready() && receiver_lane.is_ready());
-    let old_packet = OwnedPacket::new(
-        Header {
-            position: pulsebeam_core::fabric::canonical::Position::new(
-                packet.header().position.get() + 1,
-            )
-            .unwrap(),
-            ..packet.header()
-        },
-        &[],
-        vec![0; 64].into(),
-    )
-    .unwrap();
+    let (old_packet, _) = first
+        .admit_datagram(
+            Instant::now().into_std(),
+            Dependencies::NONE,
+            vec![0; 64].into(),
+        )
+        .unwrap();
     assert!(tx.try_send(Instant::now(), deadline, start + 1, old_packet));
-    let opaque = OwnedPacket::new(
-        packet.header(),
-        &[],
-        bytes::Bytes::from_static(b"arbitrary bytes"),
-    )
-    .unwrap();
+    let (opaque, _) = producer()
+        .admit_datagram(
+            Instant::now().into_std(),
+            Dependencies::NONE,
+            bytes::Bytes::from_static(b"arbitrary bytes"),
+        )
+        .unwrap();
     let _replacement = replacement_source
         .export_fixture(replacement_tx, opaque.clone())
         .unwrap();

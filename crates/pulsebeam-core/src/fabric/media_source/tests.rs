@@ -1,4 +1,80 @@
 use super::*;
+use crate::fabric::canonical::{Budget, Dependencies, Position as OriginalPosition, Repair};
+
+#[test]
+fn native_positions_commit_only_after_admission_and_never_wrap() {
+    let budget = Budget::new(512).unwrap();
+    let last = (1u64 << 48) - 1;
+    let start = OriginalPosition::new(last - 1).unwrap();
+    for disabled in [Profile::Vp8, Profile::Vp9, Profile::Opaque] {
+        assert!(NativeSource::media(disabled, start, budget, Repair::Required).is_err());
+    }
+    let mut source = NativeSource::media(Profile::Av1, start, budget, Repair::Required).unwrap();
+    let dd = Dependencies::new(1, &[0x80, 0, 1, 0x26]).unwrap();
+    let payload = |n| bytes::Bytes::from(vec![1; n]);
+    assert_eq!(
+        source.admit_media(10, false, dd, payload(463)),
+        Err(Rejected::Wire(WireError::Oversize))
+    );
+    let (head, sizes) = source.admit_media(10, false, dd, payload(462)).unwrap();
+    assert_eq!(sizes.repair, Some(512));
+    assert_eq!(head.header().position, start);
+    assert!(!head.header().marker);
+    assert_eq!(head.dependencies(), Ok(dd));
+    let changed = Dependencies::new(2, &[0x40, 0, 1]).unwrap();
+    assert_eq!(
+        source.admit_media(10, true, changed, payload(1)),
+        Err(Rejected::Conflict)
+    );
+    let end = Dependencies::new(1, &[0x40, 0, 1, 0x26]).unwrap();
+    let (tail, _) = source.admit_media(10, true, end, payload(1)).unwrap();
+    assert_eq!(tail.header().position.get(), last);
+    assert!(tail.header().marker);
+    assert_eq!(tail.header().timestamp, head.header().timestamp);
+    assert_eq!(
+        source.admit_media(20, true, end, payload(1)),
+        Err(Rejected::Fenced)
+    );
+}
+
+#[test]
+fn native_datagrams_are_whole_and_use_an_admission_clock() {
+    let now = Instant::now();
+    let later = now + Duration::from_millis(1);
+    let mut source =
+        NativeSource::datagrams(0.into(), Budget::MAX, Repair::Optional, now, u32::MAX);
+    let none = Dependencies::NONE;
+    let payload = bytes::Bytes::from_static(b"opaque\x00data");
+    assert_eq!(
+        source.admit_datagram(now, none, bytes::Bytes::new()),
+        Err(Rejected::Wire(WireError::PayloadLength))
+    );
+    let partial = Dependencies::new(1, &[0x80, 0, 0]).unwrap();
+    assert_eq!(
+        source.admit_datagram(later, partial, payload.clone()),
+        Err(Rejected::Wire(WireError::ExtensionValue))
+    );
+    let (packet, sizes) = source
+        .admit_datagram(now, none, vec![1; 1192].into())
+        .unwrap();
+    assert_eq!(packet.header().position.get(), 0);
+    assert_eq!(packet.header().timestamp, u32::MAX);
+    assert_eq!(sizes.primary, 1232);
+    assert_eq!(sizes.repair, None);
+    let dd = Dependencies::new(1, &[0xc0, 0, 0]).unwrap();
+    for n in [1, 2] {
+        let (image, _) = source.admit_datagram(later, dd, payload.clone()).unwrap();
+        assert_eq!(image.header().position.get(), n);
+        assert!(image.header().marker);
+        assert_eq!(image.header().timestamp, 89);
+        assert_eq!(image.payload(), payload.as_ref());
+        assert_eq!(image.dependencies(), Ok(dd));
+        assert_eq!(
+            source.admit_datagram(now, none, payload.clone()),
+            Err(Rejected::Stale)
+        );
+    }
+}
 
 impl MediaIdentity<OwnedPacket> {
     fn admit(
