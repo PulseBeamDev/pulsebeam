@@ -128,7 +128,8 @@ impl Waiter {
 
 struct ReceiveRepair {
     alias: NonZeroU32,
-    bounds: Option<(u64, u64)>,
+    // Only authenticated primaries establish the loss frontier or name a viewer repair.
+    originals: BTreeMap<u64, u64>,
     schedule: NackSchedule,
     waiters: crate::fabric::RepairWaiters<{ egress::PACKETS_PER_FLOW }>,
 }
@@ -137,7 +138,7 @@ impl ReceiveRepair {
     fn new(alias: NonZeroU32, reorder: std::time::Duration) -> Self {
         Self {
             alias,
-            bounds: None,
+            originals: BTreeMap::new(),
             waiters: Default::default(),
             schedule: NackSchedule::new(Timing {
                 reorder,
@@ -154,7 +155,10 @@ impl ReceiveRepair {
         expires: std::time::Instant,
         waiter: Waiter,
     ) -> bool {
-        let Some((first, highest)) = self.bounds else {
+        let Some((&highest, _)) = self.originals.last_key_value() else {
+            return false;
+        };
+        let Some((&hop, _)) = self.originals.iter().rev().find(|&(_, &n)| n == position) else {
             return false;
         };
         self.waiters.request(
@@ -164,36 +168,47 @@ impl ReceiveRepair {
                 position,
                 target: waiter.target,
             },
-            |p| p >= first,
-            || {
-                self.schedule
-                    .request(highest, position, now.into_std(), expires)
-            },
+            |p| self.originals.values().any(|&n| n == p),
+            || self.schedule.request(highest, hop, now.into_std(), expires),
         )
     }
 
     fn poll(&mut self, now: std::time::Instant) -> Option<(u16, u16)> {
-        self.schedule.poll_authorized(now, |position| {
-            self.waiters.authorized(Instant::from_std(now), position)
+        self.schedule.poll_authorized(now, |hop| {
+            self.originals
+                .get(&hop)
+                .is_some_and(|&n| self.waiters.authorized(Instant::from_std(now), n))
         })
     }
 
-    fn observe(&mut self, now: std::time::Instant, position: u64, expires: std::time::Instant) {
+    fn observe(
+        &mut self,
+        now: std::time::Instant,
+        hop: u64,
+        original: u64,
+        expires: std::time::Instant,
+    ) {
         let expires = now
             .checked_add(crate::fabric::MAX_REPAIR_LIFETIME)
             .map_or(expires, |limit| expires.min(limit));
         self.schedule.observe(
-            self.bounds.map(|(_, high)| high),
-            position,
+            self.originals.last_key_value().map(|(&high, _)| high),
+            hop,
             now,
             Some(expires),
         );
-        self.bounds = Some(
-            self.bounds
-                .map_or((position, position), |(first, highest)| {
-                    (first.min(position), highest.max(position))
-                }),
-        );
+        self.originals.insert(hop, original);
+        if self.originals.len() > NackSchedule::WINDOW {
+            self.originals.pop_first();
+        }
+    }
+
+    fn recovered(&mut self, hop: u64, original: u64) -> bool {
+        if self.originals.get(&hop).is_some_and(|&n| n != original) {
+            return false;
+        }
+        self.schedule.fill(hop);
+        true
     }
 }
 
@@ -426,9 +441,6 @@ impl WanHost {
 
     fn coalesce_upstream(&mut self, now: Instant, miss: installation::UpstreamMiss) {
         if !miss.waiter.live(now) {
-            return;
-        }
-        if !miss.window.contains(miss.position) {
             return;
         }
         #[cfg(feature = "sim")]
@@ -714,7 +726,13 @@ impl WanHost {
             }
         }
         if let Some(repair) = &mut route.repair {
-            repair.observe(now.into_std(), image.hop_position, image.expires);
+            if image.repaired {
+                if !repair.recovered(image.hop_position, position) {
+                    return;
+                }
+            } else {
+                repair.observe(now.into_std(), image.hop_position, position, image.expires);
+            }
         }
         if route.domain == InputDomain::Protected {
             tracing::trace!(target: "pulsebeam_protection", position = position, timestamp = packet.header().timestamp, "protected media authenticated");

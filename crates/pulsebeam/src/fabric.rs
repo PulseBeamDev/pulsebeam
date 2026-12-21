@@ -2051,8 +2051,8 @@ impl Driver {
                 frontier
             }
         };
-        // Only a timed release, not queue pressure, warrants refresh.
-        let gap = released && publication.has_gap_before(&packet, now);
+        // Imported N gaps can be intentional selection, not picture loss.
+        let gap = released && packet.parent().is_none() && publication.has_gap_before(&packet, now);
         let Ok((projected, dd, fills_hole)) = publication.history.observe(
             &mut packet,
             &mut frontier,

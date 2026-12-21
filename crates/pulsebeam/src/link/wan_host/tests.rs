@@ -574,13 +574,14 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
         .unwrap();
 
         now = Instant::now();
-        assert_eq!(
+        assert!(
             terminal.receives[&downstream_label]
                 .repair
                 .as_ref()
                 .unwrap()
-                .bounds,
-            Some((u64::from(lost), u64::from(lost)))
+                .originals
+                .is_empty(),
+            "an RTX is not a primary observation"
         );
         let send_pli = |host: &mut WanHost, at: Instant| {
             assert!(
@@ -723,6 +724,27 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
         right.poll(expires).unwrap();
         assert!(right.receives.is_empty());
     }
+}
+
+#[test]
+fn only_primary_hop_gaps_schedule_recovery() {
+    let now = Instant::now().into_std();
+    let expires = now + Duration::from_secs(1);
+    let mut repair = ReceiveRepair::new(NonZeroU32::MIN, Duration::ZERO);
+    repair.observe(now, 800, 100, expires);
+    repair.observe(now, 801, 102, expires);
+    assert_eq!(repair.poll(now), None);
+    assert!(!repair.recovered(801, 101));
+    assert!(repair.recovered(900, 200));
+    repair.observe(now, 803, 101, expires);
+    assert_eq!(repair.poll(now), Some((802, 0)));
+    assert!(repair.recovered(802, 103));
+    assert_eq!(repair.poll(now + Duration::from_millis(61)), None);
+    for hop in 804..1200 {
+        repair.observe(now, hop, hop + 1000, expires);
+    }
+    assert_eq!(repair.originals.len(), NackSchedule::WINDOW);
+    assert!(!repair.originals.contains_key(&800));
 }
 
 async fn submit_paced(

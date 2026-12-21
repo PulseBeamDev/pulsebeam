@@ -255,11 +255,12 @@ impl UpstreamMiss {
             super::ReceiveRepair::new(std::num::NonZeroU32::MIN, crate::fabric::REORDER_WAIT);
         repair.observe(
             packet.arrival.into_std(),
+            800,
             packet.position,
             parent.expires.into_std(),
         );
         assert!(repair.request(now, self.position, parent.expires.into_std(), self.waiter));
-        assert!(repair.poll(now.into_std()).is_some());
+        assert_eq!(repair.poll(now.into_std()), Some((800, 0)));
         before_return();
         assert!(repair.waiters.complete(now, packet));
     }
@@ -271,7 +272,7 @@ impl UpstreamMiss {
         position: u64,
         target: crate::fabric::ViewerRepair,
     ) {
-        if cutoff.is_live() && window.contains(position) {
+        if cutoff.is_live() {
             let waiter = super::Waiter {
                 cutoff: cutoff.clone(),
                 target,

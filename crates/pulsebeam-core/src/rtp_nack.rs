@@ -63,13 +63,7 @@ impl NackSchedule {
                         && hole.expires.is_some_and(|end| now < end))
             });
         }
-        if let Ok(index) = self
-            .holes
-            .binary_search_by_key(&position, |hole| hole.position)
-            && let Some(hole) = self.holes.get_mut(index)
-        {
-            hole.attempts = self.timing.attempts;
-        }
+        self.fill(position);
         let Some(highest) = highest.filter(|highest| *highest < position) else {
             return;
         };
@@ -90,6 +84,17 @@ impl NackSchedule {
                 attempts: 0,
                 requested: false,
             });
+        }
+    }
+
+    /// An RTX OSN can close a known hole but is not a new primary observation.
+    pub fn fill(&mut self, position: u64) {
+        if let Ok(index) = self
+            .holes
+            .binary_search_by_key(&position, |hole| hole.position)
+            && let Some(hole) = self.holes.get_mut(index)
+        {
+            hole.attempts = self.timing.attempts;
         }
     }
 
