@@ -630,7 +630,7 @@ async fn one_publication_projects_independent_targets_across_wrap() {
 }
 
 #[test]
-fn wan_vp9_entry_waits_for_the_selected_picture_end() {
+fn wan_av1_entry_waits_for_the_selected_picture_end() {
     use crate::{
         entity::ConnectionId,
         fabric::Emission,
@@ -654,7 +654,13 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
     let mut service = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
     let kind = ExtensionKind::DependencyDescriptor;
     let publisher = actor
-        .publisher(Emission::new(Profile::Vp9, &[kind]).unwrap(), None)
+        .publisher(
+            Emission::new(Profile::Av1, &[kind])
+                .unwrap()
+                .with_required_av1_dd()
+                .unwrap(),
+            None,
+        )
         .unwrap();
     let receiver = ConnectionId::new();
     let (sink, mut sub) = control.subscriber(receiver, None).unwrap();
@@ -666,7 +672,7 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
         )
         .unwrap();
     let mut link = LinkControl::new().unwrap();
-    let window = Window::new(Profile::Vp9, 0, 1, std::num::NonZeroU32::MIN, kind.bit()).unwrap();
+    let window = Window::new(Profile::Av1, 0, 1, std::num::NonZeroU32::MIN, kind.bit()).unwrap();
     let association = link.reserve_network_id().unwrap();
     let cutoff = link.reserve_wan_binding(association).unwrap();
     let base = FrameDependencyTemplate {
@@ -705,7 +711,7 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
             .unwrap();
         let packet = OwnedPacket::new(
             Header {
-                profile: Profile::Vp9,
+                profile: Profile::Av1,
                 marker: index == 1,
                 sequence,
                 timestamp: 9000,

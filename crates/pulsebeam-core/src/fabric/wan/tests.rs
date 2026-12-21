@@ -4,7 +4,7 @@ use super::*;
 use crate::fabric::Extension;
 
 const H264: [u8; 17] = [3, 2, 1, 2, 0, 0, 0, 0, 0, 1, 0x80, 0, 3, 5, 6, 7, 8];
-const LIVE: [u8; 14] = [0x80, 0xe1, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0x65, 0x88];
+const LIVE: [u8; 14] = [0x80, 0xe6, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0x65, 0x88];
 
 #[test]
 fn live_packet_matches_literal_layout_and_uses_installed_position() {
@@ -36,7 +36,7 @@ fn live_packet_matches_literal_layout_and_uses_installed_position() {
 fn historical_core_extension_is_not_admitted() {
     let window = Window::from_tuple(H264, 1 << 2).unwrap();
     let legacy = [
-        0x90, 0xe1, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0xbe, 0xde, 0, 2, 0x16, 1, 2, 3, 4, 0, 1,
+        0x90, 0xe6, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0xbe, 0xde, 0, 2, 0x16, 1, 2, 3, 4, 0, 1,
         0xc0, 0x65, 0x88,
     ];
     assert!(window.decode(&legacy).is_err());
@@ -179,12 +179,10 @@ fn check_envelope(profile: Profile, cap: usize) {
 #[test]
 fn each_profile_has_a_fixed_mux_safe_primary_and_rtx_mapping() {
     for (profile, id, primary, rtx) in [
-        (Profile::Opus, 1, 96, 104),
-        (Profile::H264, 2, 97, 105),
-        (Profile::Av1, 3, 98, 106),
-        (Profile::Opaque, 7, 102, 110),
-        (Profile::Vp8, 5, 100, 108),
-        (Profile::Vp9, 6, 101, 109),
+        (Profile::Opus, 1, 96, 99),
+        (Profile::H264, 2, 102, 103),
+        (Profile::Av1, 3, 97, 100),
+        (Profile::Opaque, 7, 98, 101),
     ] {
         let mut tuple = H264;
         tuple[3] = id;

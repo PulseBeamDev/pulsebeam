@@ -500,7 +500,20 @@ impl WireWanSourceWindow {
             }
             emission
         } else {
-            Emission::from_wire_profile(self.profile, self.extensions, MAJOR, REGISTRY_REVISION)?
+            let emission = Emission::from_wire_profile(
+                self.profile,
+                self.extensions,
+                MAJOR,
+                REGISTRY_REVISION,
+            )?;
+            if emission.profile() == Profile::Av1 && descriptors.into_iter().any(|track| {
+                track.publication_id == self.publication.as_str() &&
+                    matches!(&track.kind, Some(track::Kind::Video(video)) if video.guarantees_video_dd)
+            }) {
+                emission.with_required_av1_dd()?
+            } else {
+                emission
+            }
         };
         let publication = match emission.profile() {
             Profile::Opaque => PublicationKey::Data(self.publication),

@@ -466,8 +466,10 @@ fn endpoint_pair_at(
         offer_sdp = offer_sdp.replace("a=rtcp-mux\r\n", "a=rtcp-mux\r\na=rtcp-rsize\r\n");
     }
     let mut negotiator = crate::control::Negotiator::new(vec![LocalCandidate::Udp(local)]);
-    // Exercise payload eviction on the direct VP8 receiver with two full samples.
-    if video_profile == Some(Profile::Vp8) && direction == str0m::media::Direction::RecvOnly {
+    // Exercise payload eviction on direct receivers with two full samples.
+    if matches!(video_profile, Some(Profile::Vp8 | Profile::H264))
+        && direction == str0m::media::Direction::RecvOnly
+    {
         negotiator.limits.max_retransmission_bytes = 1_232;
     }
     if native && data_stream.is_some() {
@@ -1488,7 +1490,7 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
             window.write(offer.position, &offer.image, &mut image),
             Ok(1162)
         );
-        assert_eq!(image[0..2], [0x80, 0xe1]);
+        assert_eq!(image[0..2], [0x80, 0xe6]);
         let (position, decoded) = window.decode(&image).unwrap();
         assert_eq!(position, offer.position);
         assert!(decoded.same_content(&offer.image.as_view()));
@@ -3939,13 +3941,13 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
 
     let DirectVideo {
         mut rx, mut path, ..
-    } = direct_whip_video(Profile::Vp8);
+    } = direct_whip_video(Profile::H264);
     let import = path.replace_import();
     path.install();
     path.drive_fabric();
     let publisher = import.publisher();
     let mut link = LinkControl::new().unwrap();
-    let window = Window::new(Profile::Vp8, 0, 0, NonZeroU32::MIN, 0).unwrap();
+    let window = Window::new(Profile::H264, 0, 0, NonZeroU32::MIN, 0).unwrap();
     let mut lost = None;
     for sequence in 1u32..=7 {
         let association = link.reserve_network_id().unwrap();
@@ -3956,13 +3958,17 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
         let (gate, requests) = crate::link::wan_host::ReceiveGate::capture(cutoff.clone());
         let image = OwnedPacket::new(
             Header {
-                profile: Profile::Vp8,
+                profile: Profile::H264,
                 sequence,
                 timestamp: 3000 * sequence,
                 marker: true,
             },
             &[],
-            bytes::Bytes::from(vec![u8::try_from(sequence).unwrap(); 800]),
+            bytes::Bytes::from({
+                let mut payload = vec![u8::try_from(sequence).unwrap(); 800];
+                payload[0] = 0x65;
+                payload
+            }),
         )
         .unwrap();
         let packet: crate::fabric::SharedPacket = crate::fabric::Packet::imported(
@@ -4048,10 +4054,11 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
         }
         path.assert_udp_refused(handoff);
     }
-    rx.received.sort_unstable_by_key(|packet| packet.payload[0]);
+    rx.received.sort_unstable_by_key(|packet| packet.payload[1]);
     assert_eq!(rx.received.len(), 4);
     for (sample, packet) in [3, 4, 5, 7].into_iter().zip(rx.received) {
-        assert_eq!(packet.payload.as_ref(), [sample; 800]);
+        assert_eq!(packet.payload[0], 0x65);
+        assert_eq!(&packet.payload[1..], &[sample; 799]);
     }
 }
 

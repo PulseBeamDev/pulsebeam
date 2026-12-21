@@ -627,28 +627,43 @@ mod tests {
         };
         video.format = CodecFormat::stock("video/vp9");
         assert!(matches!(encode(&endpoints, bare_vp9), Err(Error::Invalid)));
-        let ladder = spatial_ladder(vp9.sequence_anchor);
+        assert!(matches!(encode(&endpoints, vp9), Err(Error::Invalid)));
+        let Some(track::Kind::Video(video)) = &mut endpoints[0].1.publications[0].descriptor.kind
+        else {
+            panic!("expected video")
+        };
+        video.format = CodecFormat::stock("video/av1");
+        video.guarantees_video_dd = true;
+        let mut av1 = source(Profile::Av1, publication);
+        av1.publisher.emission = Emission::new(
+            Profile::Av1,
+            &[pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor],
+        )
+        .unwrap()
+        .with_required_av1_dd()
+        .unwrap();
+        let ladder = spatial_ladder(av1.sequence_anchor);
         assert!(h264.with_ladder(Some(ladder)).ladder.is_none());
         assert!(
-            vp9.with_ladder(Some(crate::rtp::monitor::MeasuredTargetLadder {
+            av1.with_ladder(Some(crate::rtp::monitor::MeasuredTargetLadder {
                 heights: [180, 360, 720],
                 ..ladder
             }))
             .ladder
             .is_none()
         );
-        let offered = vp9.with_ladder(Some(ladder));
-        assert!(offered.same_window(vp9));
+        let offered = av1.with_ladder(Some(ladder));
+        assert!(offered.same_window(av1));
         use relay::wan_source::{LadderSample, plan_windows};
         assert_eq!(offered.ladder, Some(LadderSample::Measured(ladder)));
-        let planned = plan_windows(vec![offered], &[vp9], 2);
+        let planned = plan_windows(vec![offered], &[av1], 2);
         assert_eq!(planned[0], offered);
         assert!(planned[1].ladder.is_none());
         let ladder = crate::rtp::monitor::MeasuredTargetLadder {
             through: planned[1].window_start + 1,
             ..ladder
         };
-        let current = WanSourceWindow::from_sample(room, vp9.publisher, ladder.through);
+        let current = WanSourceWindow::from_sample(room, av1.publisher, ladder.through);
         let rollover = plan_windows(vec![current.with_ladder(Some(ladder))], &planned, 3);
         assert!(rollover[1].same_window(planned[1]));
         let decoded = decode_wan(&encode(&endpoints, rollover[1]).unwrap()).unwrap();
@@ -681,11 +696,8 @@ mod tests {
             panic!("expected video");
         };
         video.format = CodecFormat::stock("video/vp8");
-        let image = encode(&endpoints, bare_vp8).unwrap();
-        assert_eq!(
-            decode_wan(&image).unwrap().wan.sources.as_ref(),
-            &[bare_vp8]
-        );
+        video.guarantees_video_dd = false;
+        assert!(matches!(encode(&endpoints, bare_vp8), Err(Error::Invalid)));
 
         let mut vp8_dd = bare_vp8;
         vp8_dd.publisher.emission = Emission::new(

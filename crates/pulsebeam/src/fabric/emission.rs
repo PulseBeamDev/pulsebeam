@@ -47,7 +47,7 @@ impl Emission {
             mask,
             minimum_revision,
             clock_rate: profile.clock_rate(),
-            peer_refresh: matches!(profile, Profile::H264 | Profile::Vp9),
+            peer_refresh: matches!(profile, Profile::H264 | Profile::Av1 | Profile::Vp9),
             service: profile.default_service(),
             require_capture_time: false,
             portable_bytes: None,
@@ -127,13 +127,7 @@ impl Emission {
     }
 
     pub(crate) fn supports_wan_rtp(self) -> bool {
-        match self.profile {
-            Profile::Opus | Profile::H264 | Profile::Opaque => true,
-            // WAN source metadata carries the extension set, not the AV1 DD guarantee.
-            Profile::Av1 => !self.selectable,
-            Profile::Vp8 => !self.carries_video_dd(),
-            Profile::Vp9 => self.carries_video_dd(),
-        }
+        self.profile.payload_types().is_ok()
     }
 
     pub(crate) const fn wire_profile(self) -> (u8, u16) {

@@ -26,7 +26,6 @@ use window_bits::low32;
 pub const TIMING_REVISION: u8 = 1;
 pub const WINDOW_TUPLE_BYTES: usize = 17;
 pub const WINDOW_REVISION: u8 = 2;
-const RTX_PT_OFFSET: u8 = 8;
 const GCM_TAG_BYTES: usize = 16;
 
 fn check_size(optional_len: usize, payload_len: usize) -> Result<usize, WireError> {
@@ -42,6 +41,7 @@ pub struct Window {
     start: u64,
     ssrc: NonZeroU32,
     profile: Profile,
+    payload_types: [u8; 2],
     forms: u8,
     emission: u16,
 }
@@ -107,6 +107,7 @@ impl Window {
             }
         }
         Ok(Self {
+            payload_types: profile.payload_types()?,
             start,
             ssrc,
             profile,
@@ -169,8 +170,7 @@ impl Window {
 
     /// The immutable primary PT and its RFC 4588 RTX mapping.
     pub const fn payload_types(self) -> [u8; 2] {
-        let primary = self.profile as u8;
-        [primary, primary.strict_add(RTX_PT_OFFSET)]
+        self.payload_types
     }
 
     pub const fn emission(self) -> u16 {

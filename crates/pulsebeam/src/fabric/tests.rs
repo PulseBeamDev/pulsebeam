@@ -327,8 +327,11 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
 
     let now = Instant::now();
     let dd = ExtensionKind::DependencyDescriptor;
-    let emission = Emission::new(Profile::Vp9, &[dd]).unwrap();
-    let window = Window::new(Profile::Vp9, 0, 1, NonZeroU32::MIN, dd.bit()).unwrap();
+    let emission = Emission::new(Profile::Av1, &[dd])
+        .unwrap()
+        .with_required_av1_dd()
+        .unwrap();
+    let window = Window::new(Profile::Av1, 0, 1, NonZeroU32::MIN, dd.bit()).unwrap();
     let (mut wire, peer, template) = crate::link::wan_host::SendFixture::with_capacity(
         window,
         now + MAX_LEASE * 2,
@@ -382,7 +385,7 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
             let len = writer.write(&descriptor, &mut raw).unwrap();
             let packet = FabricPacket::new(
                 Header {
-                    profile: Profile::Vp9,
+                    profile: Profile::Av1,
                     marker: true,
                     sequence: position.into(),
                     timestamp: u32::from(position) * 3000,

@@ -557,10 +557,17 @@ impl Track {
         }
         let state = match self {
             Self::Video(video)
-                if publisher.emission.profile() == pulsebeam_core::fabric::Profile::Vp9
-                    && video.format.as_ref().is_some_and(|format| {
-                        format.mime_type.eq_ignore_ascii_case("video/vp9")
-                    }) =>
+                if video.format.as_ref().is_some_and(|format| {
+                    match publisher.emission.profile() {
+                        pulsebeam_core::fabric::Profile::Vp9 => {
+                            format.mime_type.eq_ignore_ascii_case("video/vp9")
+                        }
+                        pulsebeam_core::fabric::Profile::Av1 => {
+                            format.mime_type.eq_ignore_ascii_case("video/av1")
+                        }
+                        _ => false,
+                    }
+                }) =>
             {
                 &video.stats
             }

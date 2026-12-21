@@ -50,8 +50,6 @@ fn projections_preserve_every_legal_extension_subset() {
         (Opaque, 0b0000_0011),
         (H264, 0b1111_1011),
         (Av1, 0b1111_1011),
-        (Vp8, 0b1111_1011),
-        (Vp9, 0b1111_1011),
     ] {
         let payload = &[0x65; 22][..];
         for position in [0xffff_ffff, 0x1_0000_0000, u64::MAX] {
@@ -156,7 +154,7 @@ fn wan_rejects_duplicate_or_descending_ids_in_both_forms() {
         ),
     ] {
         let words = block.len().div_ceil(4);
-        let mut rtp = vec![0x90, 102, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let mut rtp = vec![0x90, 98, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         rtp.extend(if two { [0x10, 0] } else { [0xbe, 0xde] });
         rtp.extend(u16::try_from(words).unwrap().to_be_bytes());
         rtp.extend_from_slice(block);

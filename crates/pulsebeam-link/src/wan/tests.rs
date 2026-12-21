@@ -258,7 +258,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     let image = sample(position, 42);
     let mut rtp = [0; 13];
     assert_eq!(window.write(position, &image, &mut rtp).unwrap(), 13);
-    assert_eq!(rtp, [0x80, 102, 0xff, 0xff, 1, 2, 3, 4, 5, 6, 7, 8, 42]);
+    assert_eq!(rtp, [0x80, 98, 0xff, 0xff, 1, 2, 3, 4, 5, 6, 7, 8, 42]);
     let sealed = tx.prepare(now, send, position, &image).unwrap();
     let mut attempted = None;
     let Submission::Retry(sealed) = tx.submit(now, sealed, 0, &mut |destination, bytes| {

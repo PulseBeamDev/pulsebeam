@@ -14,11 +14,12 @@ pub const MAX_GCM_RTP_BYTES: usize = MAX_UDP_PAYLOAD_BYTES as usize - SRTP_GCM_T
 #[repr(u8)]
 pub enum Profile {
     Opus = 96,
-    H264 = 97,
-    Av1 = 98,
-    Vp8 = 100,
-    Vp9 = 101,
-    Opaque = 102,
+    Av1 = 97,
+    Opaque = 98,
+    H264 = 102,
+    // Local client codecs only. Their compatibility rows are not enabled.
+    Vp8 = 106,
+    Vp9 = 108,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,16 +43,25 @@ impl Profile {
         }
     }
 
-    pub fn from_pt(pt: u8) -> Result<Self, WireError> {
+    pub const fn from_pt(pt: u8) -> Result<Self, WireError> {
         match pt {
             96 => Ok(Self::Opus),
-            97 => Ok(Self::H264),
-            98 => Ok(Self::Av1),
-            100 => Ok(Self::Vp8),
-            101 => Ok(Self::Vp9),
-            102 => Ok(Self::Opaque),
+            97 => Ok(Self::Av1),
+            98 => Ok(Self::Opaque),
+            102 => Ok(Self::H264),
             _ => Err(WireError::PayloadType),
         }
+    }
+
+    pub const fn payload_types(self) -> Result<[u8; 2], WireError> {
+        let rtx = match self {
+            Self::Opus => 99,
+            Self::Av1 => 100,
+            Self::Opaque => 101,
+            Self::H264 => 103,
+            Self::Vp8 | Self::Vp9 => return Err(WireError::PayloadType),
+        };
+        Ok([self as u8, rtx])
     }
 
     pub const fn is_video(self) -> bool {

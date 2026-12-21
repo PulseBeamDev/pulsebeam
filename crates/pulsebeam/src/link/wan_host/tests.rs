@@ -1068,7 +1068,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() {
+async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() {
     use pulsebeam_core::fabric::{Extension, ExtensionKind};
     let (mut left, mut right, mut control) = ready_pair().await.unwrap();
     let (mut onward, _terminal, mut output) = ready_pair().await.unwrap();
@@ -1085,7 +1085,10 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
     let mut spawned = fabric.capture_publication_actor();
     let publication =
         crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Video, "wan");
-    let emission = Emission::new(Profile::Vp9, &[dd]).unwrap();
+    let emission = Emission::new(Profile::Av1, &[dd])
+        .unwrap()
+        .with_required_av1_dd()
+        .unwrap();
     let owner =
         crate::fabric::Import::new(&fabric, publication, emission, NonZeroU64::MIN, None).unwrap();
     let mut actor =
@@ -1104,7 +1107,7 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
     let mut held: Option<crate::fabric::SharedPacket> = None;
     for generation in [1, 2] {
         let ssrc = NonZeroU32::new(0x0506_0708 + generation).unwrap();
-        let window = Window::new(Profile::Vp9, start, 1, ssrc, dd.bit()).unwrap();
+        let window = Window::new(Profile::Av1, start, 1, ssrc, dd.bit()).unwrap();
         let parent = control.reserve_wan_binding(right.id).unwrap();
         let input = crate::fabric::LiveInput {
             ingress: pulsebeam_link::FabricIngress {
@@ -1151,7 +1154,7 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
             .activate(now.into_std(), sender, window, spec, None)
             .unwrap();
         let downstream =
-            Window::new(Profile::Vp9, start, 1, ssrc.saturating_add(10), dd.bit()).unwrap();
+            Window::new(Profile::Av1, start, 1, ssrc.saturating_add(10), dd.bit()).unwrap();
         let cutoff = output.reserve_wan_binding(onward.id).unwrap();
         let mut pending = outbound
             .install_send(
@@ -1196,7 +1199,7 @@ async fn vp9_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         let position = start + u64::from(generation);
         let packet = FabricPacket::new(
             Header {
-                profile: Profile::Vp9,
+                profile: Profile::Av1,
                 marker: true,
                 sequence: u32::try_from(position).unwrap(),
                 timestamp: generation * 9000,

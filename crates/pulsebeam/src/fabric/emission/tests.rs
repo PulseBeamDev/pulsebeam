@@ -378,7 +378,7 @@ fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
     use std::num::{NonZeroU32, NonZeroUsize};
     let now = Instant::now();
     let dd = ExtensionKind::DependencyDescriptor;
-    let window = Window::new(Profile::Vp9, 0, 1, NonZeroU32::MIN, dd.bit()).unwrap();
+    let window = Window::new(Profile::Av1, 0, 1, NonZeroU32::MIN, dd.bit()).unwrap();
     let (mut fixture, _, tx) =
         SendFixture::with_capacity(window, now + MAX_AGE, NonZeroUsize::new(4).unwrap());
     let mut qualified = Qualified {
@@ -418,7 +418,7 @@ fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
     let mut offer = |position, excluded: bool, length, requested| {
         let packet = FabricPacket::new(
             Header {
-                profile: Profile::Vp9,
+                profile: Profile::Av1,
                 marker: true,
                 sequence: u32::try_from(position).unwrap(),
                 timestamp: 9000,
@@ -524,8 +524,8 @@ fn wan_rtp_admission_matrix_distinguishes_whole_stream_and_dd() {
     for (profile, bare, with_dd) in [
         (Profile::Opus, true, true),
         (Profile::H264, true, true),
-        (Profile::Vp8, true, false),
-        (Profile::Vp9, false, true),
+        (Profile::Vp8, false, false),
+        (Profile::Vp9, false, false),
         (Profile::Av1, true, true),
         (Profile::Opaque, true, true),
     ] {
@@ -552,7 +552,7 @@ fn required_av1_dd_is_not_inferred_from_the_extension_mask() {
     assert!(!optional.selects_dd_encoding());
     assert!(required.selects_dd_encoding());
     assert!(optional.supports_wan_rtp());
-    assert!(!required.supports_wan_rtp());
+    assert!(required.supports_wan_rtp());
     let (profile, extensions) = required.wire_profile();
     assert_eq!(
         Emission::from_wire_profile(profile, extensions, MAJOR, REGISTRY_REVISION),

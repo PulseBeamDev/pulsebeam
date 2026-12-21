@@ -2,42 +2,7 @@
 use super::{MAX_UDP_PAYLOAD_BYTES, SRTP_GCM_TAG_BYTES, WireError};
 use crate::packet::{RtpPacket, split_rtx};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Profile {
-    Opus = 96,
-    Av1 = 97,
-    Opaque = 98,
-    H264 = 102,
-}
-
-impl Profile {
-    pub const fn from_pt(pt: u8) -> Result<Self, WireError> {
-        match pt {
-            96 => Ok(Self::Opus),
-            97 => Ok(Self::Av1),
-            98 => Ok(Self::Opaque),
-            102 => Ok(Self::H264),
-            _ => Err(WireError::PayloadType),
-        }
-    }
-
-    pub const fn rtx(self) -> u8 {
-        match self {
-            Self::Opus => 99,
-            Self::Av1 => 100,
-            Self::Opaque => 101,
-            Self::H264 => 103,
-        }
-    }
-
-    pub const fn clock_rate(self) -> u32 {
-        match self {
-            Self::Opus => 48_000,
-            _ => 90_000,
-        }
-    }
-}
+use super::Profile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Position([u8; 6]);
@@ -245,13 +210,14 @@ pub struct Binding {
 
 impl Binding {
     fn stream(self, repair: bool) -> Result<(u32, u8), WireError> {
+        let [primary_pt, rtx_pt] = self.profile.payload_types()?;
         if self.repair == Some(self.primary) {
             return Err(WireError::RouteKey);
         }
         if repair {
-            Ok((self.repair.ok_or(WireError::RouteKey)?, self.profile.rtx()))
+            Ok((self.repair.ok_or(WireError::RouteKey)?, rtx_pt))
         } else {
-            Ok((self.primary, self.profile as u8))
+            Ok((self.primary, primary_pt))
         }
     }
 
