@@ -74,24 +74,59 @@ pub struct Decision {
 pub struct Dependencies<'a> {
     count: u8,
     bytes: &'a [u8],
+    classification: Classification,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Classification {
+    Ordinary,
+    Carrier,
+    Explicit { discardable: u32, protected: u32 },
 }
 
 impl<'a> Dependencies<'a> {
     pub const NONE: Self = Self {
         count: 0,
         bytes: &[],
+        classification: Classification::Ordinary,
     };
 
     pub fn new(count: u8, bytes: &'a [u8]) -> Result<Self, WireError> {
         if !(1..=32).contains(&count) || !(3..=255).contains(&bytes.len()) {
             return Err(WireError::ExtensionValue);
         }
-        if bytes.get(3).is_some_and(|flags| flags & 0xe0 == 0x20)
-            && bytes.len() < (29usize.strict_add(usize::from(count).strict_mul(2))).div_ceil(8)
-        {
-            return Err(WireError::ExtensionValue);
-        }
-        Ok(Self { count, bytes })
+        let classification = match bytes.get(3) {
+            Some(flags) if flags & 0xc0 != 0 => Classification::Carrier,
+            Some(flags) if flags & 0x20 != 0 => {
+                // Unpack once per original, not once per output. Only the 001xx
+                // prefix puts the vector immediately after the flags.
+                let mut discardable = 0;
+                let mut protected = 0;
+                let mut bits = bytes
+                    .iter()
+                    .flat_map(|byte| (0..8).rev().map(move |bit| (byte >> bit) & 1))
+                    .skip(29);
+                for i in 0..count {
+                    let high = bits.next().ok_or(WireError::ExtensionValue)?;
+                    let low = bits.next().ok_or(WireError::ExtensionValue)?;
+                    if high != 0 {
+                        protected |= 1u32 << i;
+                    } else if low != 0 {
+                        discardable |= 1u32 << i;
+                    }
+                }
+                Classification::Explicit {
+                    discardable,
+                    protected,
+                }
+            }
+            _ => Classification::Ordinary,
+        };
+        Ok(Self {
+            count,
+            bytes,
+            classification,
+        })
     }
 
     pub const fn count(self) -> u8 {
@@ -112,15 +147,14 @@ impl<'a> Dependencies<'a> {
                 invalid_selection: false,
             })
         };
-        let Some(&flags) = self.bytes.get(3) else {
-            return result(Priority::Ordinary);
+        let (discardable, protected) = match self.classification {
+            Classification::Carrier => return result(Priority::Protect),
+            Classification::Ordinary => return result(Priority::Ordinary),
+            Classification::Explicit {
+                discardable,
+                protected,
+            } => (discardable, protected),
         };
-        if flags & 0xc0 != 0 {
-            return result(Priority::Protect);
-        }
-        if flags & 0x20 == 0 {
-            return result(Priority::Ordinary);
-        }
         let whole = demand == u32::MAX;
         if !whole && demand.checked_shr(u32::from(self.count)).unwrap_or(0) != 0 {
             return Some(Decision {
@@ -128,28 +162,15 @@ impl<'a> Dependencies<'a> {
                 invalid_selection: true,
             });
         }
-        let mut priority = if whole {
+        result(if protected & demand != 0 {
+            Priority::Protect
+        } else if discardable & demand != 0 {
+            Priority::ShedFirst
+        } else if whole {
             Priority::Ordinary
         } else {
             Priority::Prune
-        };
-        // Only the 001xx prefix puts the vector immediately after the flags.
-        let mut bits = self
-            .bytes
-            .iter()
-            .flat_map(|byte| (0..8).rev().map(move |bit| (byte >> bit) & 1))
-            .skip(29);
-        for i in 0..self.count {
-            let value = (bits.next()? << 1) | bits.next()?;
-            if demand & (1u32 << i) != 0 {
-                match value {
-                    0 => (),
-                    1 => priority = Priority::ShedFirst,
-                    _ => return result(Priority::Protect),
-                }
-            }
-        }
-        result(priority)
+        })
     }
 
     fn element_bytes(self) -> usize {
