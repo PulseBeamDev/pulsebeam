@@ -39,7 +39,7 @@ fn source_content_includes_timestamp_and_full_position() {
 }
 
 #[test]
-fn projections_preserve_every_legal_extension_subset() {
+fn only_verified_dependency_metadata_crosses_the_peer_boundary() {
     use std::num::NonZeroU32;
 
     // The constructor sorts the reversed input before RTP projection.
@@ -65,7 +65,7 @@ fn projections_preserve_every_legal_extension_subset() {
         for position in [0xffff_ffff, 0x1_0000_0000, (1 << 48) - 1] {
             let header = Header {
                 profile,
-                marker: position % 2 == 0,
+                marker: profile == Opaque || position % 2 == 0,
                 position: crate::fabric::canonical::Position::new(position).unwrap(),
                 timestamp: 0xf234_5678,
             };
@@ -95,81 +95,32 @@ fn projections_preserve_every_legal_extension_subset() {
                     expected.reverse();
                     let source = FabricPacket::new(header, &expected, payload).unwrap();
                     expected.reverse();
-                    let two = dd == 17 && mask & 1 != 0;
-                    let width = if two { 2_u8 } else { 1 };
-                    let metadata: usize = expected
-                        .iter()
-                        .map(|ext| usize::from(width) + ext.value.len())
-                        .sum();
-                    let window = wan::Window::new(
-                        profile,
-                        wan::Window::start_for(position),
-                        width,
-                        NonZeroU32::MIN,
-                        mask << 2,
-                    )
-                    .unwrap();
-                    let len = window.write(position, &source, &mut rtp).unwrap();
-                    assert_eq!(rtp[0], if mask == 0 { 0x80 } else { 0x90 });
-                    assert_eq!(rtp[1], profile as u8 | (u8::from(header.marker) << 7));
-                    if mask != 0 {
-                        let rtp_profile = if two { [0x10, 0] } else { [0xbe, 0xde] };
-                        let words = metadata.div_ceil(4);
-                        assert_eq!(rtp[12..14], rtp_profile);
-                        assert_eq!(rtp[14..16], u16::try_from(words).unwrap().to_be_bytes());
-                        assert!(
-                            rtp[16 + metadata..16 + 4 * words]
-                                .iter()
-                                .all(|byte| *byte == 0)
-                        );
-                        assert_eq!(len, 16 + 4 * words + payload.len());
-                    } else {
-                        assert_eq!(len, 12 + payload.len());
-                    }
+                    assert!(source.extensions().eq(expected.iter().copied()));
+                    let described = mask & 1 != 0;
+                    let source = source
+                        .with_target_count(if described { 3 } else { 0 })
+                        .unwrap();
+                    let window =
+                        wan::Window::new(profile, 0, 3, NonZeroU32::MIN, mask << 2).unwrap();
+                    let len = window.write(800, &source, &mut rtp).unwrap();
                     let (received, image) = window.decode(&rtp[..len]).unwrap();
-                    assert_eq!(received, position);
+                    assert_eq!(received, 800);
                     assert_eq!(image.header(), header);
                     assert_eq!(image.payload(), payload);
-                    assert!(image.extensions().eq(expected.iter().copied()));
+                    assert_eq!(image.dependencies(), source.dependencies());
+                    assert!(
+                        image.extensions().eq(expected
+                            .iter()
+                            .copied()
+                            .filter(|ext| ext.kind == DependencyDescriptor))
+                    );
+                    assert_eq!(
+                        len + SRTP_GCM_TAG_BYTES,
+                        wan::Window::protected_len(&source).unwrap()
+                    );
                 }
             }
         }
-    }
-}
-
-#[test]
-fn wan_rejects_duplicate_or_descending_ids_in_both_forms() {
-    use std::num::NonZeroU32;
-
-    let window = wan::Window::new(Opaque, 0, 3, NonZeroU32::MIN, 0x000c).unwrap();
-    for (two, block) in [
-        (false, &[0x22, 0, 0, 0, 0x22, 0, 0, 0][..]),
-        (false, &[0x37, 0, 0, 0, 0, 0, 0, 0, 0, 0x22, 0, 0, 0][..]),
-        (
-            true,
-            &[2, 17]
-                .into_iter()
-                .chain([0; 17])
-                .chain([2, 3, 0, 0, 0])
-                .collect::<Vec<_>>(),
-        ),
-        (
-            true,
-            &[3, 8]
-                .into_iter()
-                .chain([0; 8])
-                .chain([2, 17])
-                .chain([0; 17])
-                .collect::<Vec<_>>(),
-        ),
-    ] {
-        let words = block.len().div_ceil(4);
-        let mut rtp = vec![0x90, 98, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        rtp.extend(if two { [0x10, 0] } else { [0xbe, 0xde] });
-        rtp.extend(u16::try_from(words).unwrap().to_be_bytes());
-        rtp.extend_from_slice(block);
-        rtp.resize(16 + words * 4 + 22, 0);
-        assert_eq!(window.decode(&rtp), Err(WireError::ExtensionLayout));
     }
 }
 

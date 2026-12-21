@@ -467,9 +467,11 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
                 vec![0x65; bytes].into(),
             )
             .unwrap()
+            .with_target_count(1)
+            .unwrap()
         };
-        assert!(!output.try_send(now, expires, position, packet(1195)));
-        let packet = packet(1194);
+        assert!(!output.try_send(now, expires, position, packet(1187)));
+        let packet = packet(1186);
         let protected_len = Window::protected_len(&packet).unwrap();
         assert_eq!(protected_len + size_of::<u16>(), wan::MAX_DATAGRAM_BYTES);
         assert!(
@@ -684,7 +686,7 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
             wan::Received {
                 route: right.receives[&ssrc].window,
                 expires: expires.into_std(),
-                position,
+                hop_position: position,
                 repaired: true,
                 packet: packet.clone(),
             },
@@ -832,7 +834,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
         .unwrap();
     assert!(matches!(
         submit_paced(&mut left, &mut now, early).await,
-        Submission::Accepted { bytes: 1215 }
+        Submission::Accepted { bytes: 1227 }
     ));
     pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
         .await
@@ -858,7 +860,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
     right.poll(now).unwrap();
     assert_eq!(right.receives[&ssrc].last_pli, Some(now));
     for (delta, sequence, payload, sealed_len) in
-        [(1, 0x18001, 1203, 1231), (2, 0x18002, 1204, 1232)]
+        [(1, 0x18001, 1191, 1231), (2, 0x18002, 1192, 1232)]
     {
         let position = start | delta;
         let original = packet(sequence, payload).unwrap();
@@ -896,7 +898,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
         );
     }
     assert!(activity.observed());
-    let oversize = packet(0x18003, 1205).unwrap();
+    let oversize = packet(0x18003, 1193).unwrap();
     assert_eq!(
         Window::protected_len(&oversize),
         Err(pulsebeam_core::fabric::WireError::Oversize)
@@ -1183,8 +1185,10 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
                 kind: dd,
                 value: &[0xc0, 0, 0],
             }],
-            vec![1; 1194].into(),
+            vec![1; 1186].into(),
         )
+        .unwrap()
+        .with_target_count(1)
         .unwrap();
         assert_eq!(Window::protected_len(&packet), Ok(1230));
         let prepared = left.prepare(now, sender, position, &packet).unwrap();

@@ -118,6 +118,8 @@ fn write_dd_test_packet(
         bytes::Bytes::from_static(b"opaque"),
     )
     .unwrap()
+    .with_target_count(descriptor.frame_dependencies.dtis.len().try_into().unwrap())
+    .unwrap()
 }
 
 #[test]
@@ -433,6 +435,8 @@ fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
                 vec![1; length].into()
             },
         )
+        .unwrap()
+        .with_target_count(1)
         .unwrap();
         let packet: SharedPacket = Packet::local(packet, position, now).into();
         let mut enqueued = 0;
@@ -474,7 +478,7 @@ fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
     assert_eq!(fixture.take(), Some(104));
 
     offer(106, true, 100, requested);
-    assert_eq!(offer(107, false, MAX_GCM_RTP_BYTES - 20, requested).0, 1);
+    assert_eq!(offer(107, false, MAX_GCM_RTP_BYTES - 28, requested).0, 1);
     let (position, packet) = fixture.take_packet().unwrap();
     assert_eq!(position, 105);
     assert_eq!(packet.header().position.get(), 107);

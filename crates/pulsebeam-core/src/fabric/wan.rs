@@ -1,47 +1,28 @@
-//! Fabric WAN RTP timing revision 1, based on [RFC #275 §9.1][rfc].
-//! The authenticated route
-//! selects the profile, SSRC, aligned 32,768-position window and allowed RTP
-//! extensions. The header has V=2, P=0, CC=0, optional X, M, fixed profile PT,
-//! low sequence bits, timestamp and SSRC. Fields are big-endian. An RFC 8285 block
-//! uses ascending IDs 2–9 and minimum zero padding. The projected sequence is
-//! the RTP sequence. Plaintext is at most 1,216 bytes before the 16-byte SRTP tag.
-//!
-//! The caller owns association authorization, SRTP and DD context.
-//! The literal vectors in `wan/tests.rs` pin this layout.
-//!
-//! [rfc]: https://github.com/PulseBeamDev/pulsebeam/issues/275
+//! Authenticated peer media. The association resolves the publication and
+//! restores RTX framing before delivering a normalized primary.
 
 use std::num::{NonZeroU16, NonZeroU32};
 
 use super::{
-    BorrowedPacket, ExtensionKind, FabricPacket, Form, Header, MAX_GCM_RTP_BYTES, Profile,
-    WireError, rtp_size,
+    Extension, ExtensionKind, FabricPacket, Header, OwnedPacket, Profile, SRTP_GCM_TAG_BYTES,
+    WireError,
+    canonical::{Binding, Budget, Position, Transmission},
 };
 
 mod window_bits;
 
-use super::canonical::Position;
 pub use window_bits::WINDOW_SPAN;
 
 pub const TIMING_REVISION: u8 = 1;
 pub const WINDOW_TUPLE_BYTES: usize = 17;
 pub const WINDOW_REVISION: u8 = 2;
-const GCM_TAG_BYTES: usize = 16;
-
-fn check_size(optional_len: usize, payload_len: usize) -> Result<usize, WireError> {
-    let len = rtp_size(optional_len, payload_len);
-    (len <= MAX_GCM_RTP_BYTES)
-        .then_some(len)
-        .ok_or(WireError::Oversize)
-}
-
 /// Wire facts for an installed primary. The association owns the RTX pairing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Window {
-    start: u64,
+    start: Position,
     ssrc: NonZeroU32,
     profile: Profile,
-    payload_types: [u8; 2],
+    repair_pt: u8,
     forms: u8,
     emission: u16,
 }
@@ -97,10 +78,7 @@ impl Window {
         ssrc: NonZeroU32,
         emission: u16,
     ) -> Result<Self, WireError> {
-        if Position::new(start).is_none()
-            || Self::start_for(start) != start
-            || !window_bits::valid_policy(forms, emission)
-        {
+        if Self::start_for(start) != start || !window_bits::valid_policy(forms, emission) {
             return Err(WireError::Window);
         }
         for id in 2..=9 {
@@ -109,9 +87,10 @@ impl Window {
                 return Err(WireError::ExtensionProfile);
             }
         }
+        let [_, repair_pt] = profile.payload_types()?;
         Ok(Self {
-            payload_types: profile.payload_types()?,
-            start,
+            repair_pt,
+            start: Position::new(start).ok_or(WireError::Window)?,
             ssrc,
             profile,
             forms,
@@ -128,7 +107,7 @@ impl Window {
             Profile::Vp9 => 6,
             Profile::Opaque => 7,
         };
-        let [a, b, c, d, e, f, g, h] = self.start.to_be_bytes();
+        let [a, b, c, d, e, f, g, h] = self.start().to_be_bytes();
         let [i, j, k, l] = self.ssrc.get().to_be_bytes();
         [
             3,
@@ -164,7 +143,7 @@ impl Window {
     }
 
     pub const fn start(self) -> u64 {
-        self.start
+        self.start.get()
     }
 
     pub const fn profile(self) -> Profile {
@@ -173,7 +152,7 @@ impl Window {
 
     /// The immutable primary PT and its RFC 4588 RTX mapping.
     pub const fn payload_types(self) -> [u8; 2] {
-        self.payload_types
+        [self.profile as u8, self.repair_pt]
     }
 
     pub const fn emission(self) -> u16 {
@@ -182,190 +161,67 @@ impl Window {
 
     /// Resolve a sequence against the installed window, without ROC inference.
     pub fn position(self, sequence: u16) -> Result<u64, WireError> {
-        window_bits::position(self.start, sequence).ok_or(WireError::Window)
+        window_bits::position(self.start(), sequence).ok_or(WireError::Window)
     }
 
     pub const fn contains(self, position: u64) -> bool {
-        Self::start_for(position) == self.start
+        Self::start_for(position) == self.start()
     }
 
-    /// Decode one authenticated RTP plaintext under the exact window binding.
-    pub fn decode(self, bytes: &[u8]) -> Result<(u64, BorrowedPacket<'_>), WireError> {
-        if bytes.len() > MAX_GCM_RTP_BYTES {
-            return Err(WireError::Oversize);
+    fn binding(self) -> Binding {
+        Binding {
+            profile: self.profile,
+            primary: self.ssrc.get(),
+            repair: None,
         }
-        let [
-            first @ (0x80 | 0x90),
-            pt,
-            a,
-            b,
-            c,
-            d,
-            e,
-            f,
-            i,
-            j,
-            k,
-            l,
-            body @ ..,
-        ] = bytes
-        else {
-            return Err(WireError::Header);
-        };
-        if u32::from_be_bytes([*i, *j, *k, *l]) != self.ssrc.get() {
-            return Err(WireError::RouteKey);
-        }
-        let position = self.position(u16::from_be_bytes([*a, *b]))?;
-        if pt & 0x7f != self.payload_types()[0] {
-            return Err(WireError::PayloadType);
-        }
-        let (form, optional, payload) = if *first == 0x90 {
-            let [a, b, c, d, rest @ ..] = body else {
-                return Err(WireError::ExtensionLayout);
-            };
-            let form = Form::from_profile([*a, *b])?;
-            let block_len = usize::from(u16::from_be_bytes([*c, *d])).saturating_mul(4);
-            let (block, payload) = rest
-                .split_at_checked(block_len)
-                .ok_or(WireError::ExtensionLayout)?;
-            (form, self.optional_bytes(form, block)?, payload)
-        } else {
-            (Form::One, &[][..], body)
-        };
-        Profile::validate_payload(payload.len())?;
-        let protected = bytes.len().saturating_add(GCM_TAG_BYTES);
-        let wan_received_bytes = u16::try_from(protected).ok().and_then(NonZeroU16::new);
-        Ok((
-            position,
-            FabricPacket {
-                header: Header {
-                    profile: self.profile,
-                    marker: pt & 0x80 != 0,
-                    position: Position::new(position).ok_or(WireError::Window)?,
-                    timestamp: u32::from_be_bytes([*c, *d, *e, *f]),
-                },
-                form,
-                optional,
-                payload,
-                source_protected_bytes: None,
-                wan_received_bytes,
+    }
+
+    /// The received RTP sequence names a transmission, not a publication position.
+    pub fn decode(self, bytes: &[u8]) -> Result<(u16, OwnedPacket), WireError> {
+        let (original, tx) = self.binding().decode(Budget::MAX, bytes)?;
+        let dd = (original.dd.count() != 0).then_some(Extension {
+            kind: ExtensionKind::DependencyDescriptor,
+            value: original.dd.bytes(),
+        });
+        let mut packet = FabricPacket::new(
+            Header {
+                profile: original.profile,
+                marker: original.marker,
+                position: original.position,
+                timestamp: original.timestamp,
             },
-        ))
+            dd.as_slice(),
+            bytes::Bytes::copy_from_slice(original.payload),
+        )?;
+        packet.target_count = original.dd.count();
+        packet.wan_received_bytes = u16::try_from(bytes.len().strict_add(SRTP_GCM_TAG_BYTES))
+            .ok()
+            .and_then(NonZeroU16::new);
+        Ok((tx.sequence, packet))
     }
 
-    /// Complete UDP payload size including the SRTP authentication tag.
     pub fn protected_len<P: AsRef<[u8]>, E: AsRef<[u8]>>(
         packet: &FabricPacket<P, E>,
     ) -> Result<usize, WireError> {
-        Ok(
-            check_size(packet.optional.as_ref().len(), packet.payload().len())?
-                .saturating_add(GCM_TAG_BYTES),
-        )
+        Budget::MAX.protected_len(packet.dependencies()?, packet.payload().len(), false)
     }
 
-    /// Serialize a primary RTP image. SRTP index ownership is separate.
     pub fn write<P: AsRef<[u8]>, E: AsRef<[u8]>>(
         self,
-        position: u64,
+        transmission: u64,
         packet: &FabricPacket<P, E>,
         output: &mut [u8],
     ) -> Result<usize, WireError> {
-        let header = packet.header();
-        if !self.contains(position)
-            || !self.contains(header.position.get())
-            || header.profile != self.profile
-        {
+        if !self.contains(transmission) {
             return Err(WireError::Window);
         }
-        let optional = packet.optional.as_ref();
-        for ext in packet.extensions() {
-            self.check_extension(ext.kind as u8, ext.value)?;
-        }
-        let optional_len = optional.len();
-        if optional_len > 0 && !self.allows_form(packet.form) {
-            return Err(WireError::ExtensionLayout);
-        }
-        let payload = packet.payload();
-        let len = check_size(optional_len, payload.len())?;
-        let header_len = rtp_size(optional_len, 0);
-        let (rtp, payload_out) = output
-            .get_mut(..len)
-            .and_then(|out| out.split_at_mut_checked(header_len))
-            .ok_or(WireError::OutputTooSmall)?;
-        let [.., a, b] = position.to_be_bytes();
-        let [c, d, e, f] = header.timestamp.to_be_bytes();
-        let [i, j, k, l] = self.ssrc.get().to_be_bytes();
-        let pt = self.payload_types()[0] | (u8::from(header.marker) << 7);
-        let (base, block) = rtp
-            .split_at_mut_checked(12)
-            .ok_or(WireError::OutputTooSmall)?;
-        base.copy_from_slice(&[
-            if optional.is_empty() { 0x80 } else { 0x90 },
-            pt,
-            a,
-            b,
-            c,
-            d,
-            e,
-            f,
-            i,
-            j,
-            k,
-            l,
-        ]);
-        if let [a, b, c, d, body @ ..] = block {
-            [*a, *b] = packet.form.profile();
-            [*c, *d] = u16::try_from(body.len() / 4)
-                .map_err(|_| WireError::Oversize)?
-                .to_be_bytes();
-            let (dst, pad) = body
-                .split_at_mut_checked(optional_len)
-                .ok_or(WireError::OutputTooSmall)?;
-            dst.copy_from_slice(optional);
-            pad.fill(0);
-        }
-        payload_out.copy_from_slice(payload);
-        Ok(len)
-    }
-
-    const fn allows_form(self, form: Form) -> bool {
-        self.forms
-            & (match form {
-                Form::One => 1,
-                Form::Two => 2,
-            })
-            != 0
-    }
-
-    fn optional_bytes(self, form: Form, block: &[u8]) -> Result<&[u8], WireError> {
-        if !self.allows_form(form) {
-            return Err(WireError::ExtensionLayout);
-        }
-        let mut rest = block;
-        let mut last = 1;
-        while rest.first().is_some_and(|byte| *byte != 0) {
-            let (id, value, next) = form.read_element(rest)?;
-            if id <= last {
-                return Err(WireError::ExtensionLayout);
-            }
-            self.check_extension(id, value)?;
-            last = id;
-            rest = next;
-        }
-        if last == 1 || rest.len() > 3 || rest.iter().any(|byte| *byte != 0) {
-            return Err(WireError::ExtensionLayout);
-        }
-        block
-            .get(..block.len().saturating_sub(rest.len()))
-            .ok_or(WireError::ExtensionLayout)
-    }
-
-    fn check_extension(self, id: u8, value: &[u8]) -> Result<(), WireError> {
-        let kind = ExtensionKind::from_id(id)?;
-        if self.emission & extension_bit(id) == 0 {
-            return Err(WireError::ExtensionProfile);
-        }
-        kind.validate(self.profile, value)
+        let [.., a, b] = transmission.to_be_bytes();
+        let tx = Transmission {
+            sequence: u16::from_be_bytes([a, b]),
+            osn: None,
+        };
+        self.binding()
+            .write(Budget::MAX, packet.original()?, tx, output)
     }
 }
 

@@ -1485,15 +1485,15 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
         };
         large_positions.push(offer.position);
         assert_eq!(offer.image.payload(), expected);
-        let mut image = [0; 1162];
+        let mut image = [0; 1174];
         assert_eq!(
             window.write(offer.position, &offer.image, &mut image),
-            Ok(1162)
+            Ok(1174)
         );
-        assert_eq!(image[0..2], [0x80, 0xe6]);
+        assert_eq!(image[0..2], [0x90, 0xe6]);
         let (position, decoded) = window.decode(&image).unwrap();
-        assert_eq!(position, offer.position);
-        assert!(decoded.same_content(&offer.image.as_view()));
+        assert_eq!(u64::from(position), offer.position);
+        assert!(decoded.same_content(&offer.image));
     }
     assert_eq!(large_positions, [100, 101]);
 

@@ -67,7 +67,7 @@ impl Staged {
 pub struct Received {
     pub route: Staged,
     pub expires: Instant,
-    pub position: u64,
+    pub hop_position: u64,
     pub repaired: bool,
     pub packet: OwnedPacket,
 }
@@ -514,16 +514,16 @@ impl Driver {
                     .copied()
                     .filter(|route| route.route == opened.window)
                     .ok_or(Error::Scope)?;
-                let (position, packet) = route.descriptor.decode(&opened.plaintext)?;
-                if position != opened.position {
+                let (sequence, packet) = route.descriptor.decode(&opened.plaintext)?;
+                if route.descriptor.position(sequence)? != opened.position {
                     return Err(Error::Scope);
                 }
                 Ok(Some(Ingress::Media(Received {
                     route,
                     expires: opened.expires,
-                    position,
+                    hop_position: opened.position,
                     repaired: opened.repaired,
-                    packet: packet.into_owned(),
+                    packet,
                 })))
             }
             _ => Ok(None),

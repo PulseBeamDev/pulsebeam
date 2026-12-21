@@ -189,6 +189,7 @@ pub enum WireError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FabricPacket<P, E = Box<[u8]>> {
     header: Header,
+    target_count: u8,
     form: Form,
     optional: E,
     payload: P,
@@ -200,6 +201,7 @@ impl FabricPacket<&[u8]> {
     pub fn copy_payload(self) -> OwnedPacket {
         FabricPacket {
             header: self.header,
+            target_count: self.target_count,
             form: self.form,
             optional: self.optional,
             payload: bytes::Bytes::copy_from_slice(self.payload),
@@ -260,6 +262,7 @@ impl<P: AsRef<[u8]>> FabricPacket<P> {
         }
         Ok(Self {
             header,
+            target_count: 0,
             form,
             optional: optional.into_boxed_slice(),
             payload,
@@ -286,6 +289,7 @@ impl BorrowedPacket<'_> {
     pub fn into_owned(self) -> OwnedPacket {
         FabricPacket {
             header: self.header,
+            target_count: self.target_count,
             form: self.form,
             optional: self.optional.into(),
             payload: bytes::Bytes::copy_from_slice(self.payload),
@@ -300,9 +304,39 @@ impl<P: AsRef<[u8]>, E: AsRef<[u8]>> FabricPacket<P, E> {
         self.header
     }
 
+    /// Set by the publishing edge after qualification, or copied from authenticated ID 1.
+    pub fn with_target_count(mut self, count: u8) -> Result<Self, WireError> {
+        self.target_count = count;
+        self.dependencies()?;
+        Ok(self)
+    }
+
+    pub fn dependencies(&self) -> Result<canonical::Dependencies<'_>, WireError> {
+        match self
+            .extensions()
+            .find(|ext| ext.kind == ExtensionKind::DependencyDescriptor)
+        {
+            Some(ext) => canonical::Dependencies::new(self.target_count, ext.value),
+            None if self.target_count == 0 => Ok(canonical::Dependencies::NONE),
+            None => Err(WireError::ExtensionValue),
+        }
+    }
+
+    pub fn original(&self) -> Result<canonical::Original<'_>, WireError> {
+        Ok(canonical::Original {
+            position: self.header.position,
+            profile: self.header.profile,
+            marker: self.header.marker,
+            timestamp: self.header.timestamp,
+            dd: self.dependencies()?,
+            payload: self.payload(),
+        })
+    }
+
     /// Compare source facts independently of extension packing.
     pub fn same_content(&self, other: &Self) -> bool {
-        self.header.profile == other.header.profile
+        self.target_count == other.target_count
+            && self.header.profile == other.header.profile
             && self.header.marker == other.header.marker
             && self.header.position == other.header.position
             && self.header.timestamp == other.header.timestamp
@@ -319,6 +353,7 @@ impl<P: AsRef<[u8]>, E: AsRef<[u8]>> FabricPacket<P, E> {
     pub fn as_view(&self) -> BorrowedPacket<'_> {
         FabricPacket {
             header: self.header,
+            target_count: self.target_count,
             form: self.form,
             optional: self.optional.as_ref(),
             payload: self.payload(),
@@ -366,7 +401,7 @@ impl<P: AsRef<[u8]>, E: AsRef<[u8]>> FabricPacket<P, E> {
         })
     }
 
-    /// Normalized primary including its fixed header and aligned extension block.
+    /// Local RTP image, including adapter metadata. Peer sizing uses the canonical layout.
     pub fn rtp_plaintext_len(&self) -> usize {
         rtp_size(self.optional.as_ref().len(), self.payload().len())
     }
@@ -385,21 +420,6 @@ pub enum ExtensionWidth {
 use ExtensionWidth as Form;
 
 impl Form {
-    const fn profile(self) -> [u8; 2] {
-        match self {
-            Self::One => [0xbe, 0xde],
-            Self::Two => [0x10, 0x00],
-        }
-    }
-
-    const fn from_profile(bytes: [u8; 2]) -> Result<Self, WireError> {
-        match bytes {
-            [0xbe, 0xde] => Ok(Self::One),
-            [0x10, 0x00] => Ok(Self::Two),
-            _ => Err(WireError::ExtensionLayout),
-        }
-    }
-
     const fn header_bytes(self) -> usize {
         match self {
             Self::One => 1,

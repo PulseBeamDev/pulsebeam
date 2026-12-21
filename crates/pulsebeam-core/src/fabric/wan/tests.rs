@@ -1,244 +1,60 @@
-use std::num::NonZeroU16;
-
 use super::*;
-use crate::fabric::Extension;
-
-const H264: [u8; 17] = [3, 2, 1, 2, 0, 0, 0, 0, 0, 1, 0x80, 0, 3, 5, 6, 7, 8];
-const LIVE: [u8; 14] = [0x80, 0xe6, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0x65, 0x88];
 
 #[test]
-fn live_packet_matches_literal_layout_and_uses_installed_position() {
-    let window = Window::from_tuple(H264, 0).unwrap();
-    let header = Header {
-        profile: Profile::H264,
-        marker: true,
-        position: 0x18000u32.into(),
-        timestamp: 0x0102_0304,
-    };
-    let packet = FabricPacket::new(header, &[], [0x65, 0x88]).unwrap();
-    let mut bytes = [0xff; 14];
-    assert_eq!(window.write(0x18000, &packet, &mut bytes), Ok(14));
-    assert_eq!(bytes, LIVE);
-    let (position, decoded) = window.decode(&LIVE).unwrap();
-    assert_eq!(position, 0x18000);
-    assert!(decoded.same_content(&packet.as_view()));
-    assert_eq!(window.position(0xffff), Ok(0x1ffff));
-    assert_eq!(window.position(0), Err(WireError::Window));
-    let mut next = H264;
-    next[9..12].copy_from_slice(&[2, 0, 0]);
-    next[16] = 9;
-    let next = Window::from_tuple(next, 0).unwrap();
-    assert_eq!(next.position(0), Ok(0x20000));
-    assert_eq!(next.decode(&LIVE), Err(WireError::RouteKey));
-}
-
-#[test]
-fn historical_core_extension_is_not_admitted() {
-    let window = Window::from_tuple(H264, 1 << 2).unwrap();
-    let legacy = [
-        0x90, 0xe6, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0xbe, 0xde, 0, 2, 0x16, 1, 2, 3, 4, 0, 1,
-        0xc0, 0x65, 0x88,
-    ];
-    assert!(window.decode(&legacy).is_err());
-}
-
-#[test]
-fn media_keeps_both_extension_forms_and_minimum_padding() {
-    let window = Window::from_tuple(H264, 1 << 2).unwrap();
-    for (block, expected_form) in [
-        (&[0xbe, 0xde, 0, 1, 0x22, 0xc0, 0, 0][..], Form::One),
-        (&[0x10, 0, 0, 2, 2, 3, 0xc0, 0, 0, 0, 0, 0][..], Form::Two),
-    ] {
-        let mut bytes = LIVE[..12].to_vec();
-        bytes[0] = 0x90;
-        bytes.extend_from_slice(block);
-        bytes.extend_from_slice(&LIVE[12..]);
-        let (position, decoded) = window.decode(&bytes).unwrap();
-        assert_eq!(decoded.form, expected_form);
-        let fresh = FabricPacket::pack(
-            decoded.header(),
-            &[Extension {
-                kind: ExtensionKind::DependencyDescriptor,
-                value: &[0xc0, 0, 0],
-            }],
-            decoded.payload(),
-            Some(expected_form),
+fn peer_binding_carries_source_gaps_without_spending_a_hop_sequence() {
+    let route = Window::new(Profile::H264, 0, 0, NonZeroU32::MIN, 0).unwrap();
+    let mut out = [0; 64];
+    for (n, sequence) in [(100, 800), (102, 801), (101, 802)] {
+        let image = FabricPacket::new(
+            Header {
+                position: Position::new(n).unwrap(),
+                timestamp: 42,
+                marker: false,
+                profile: Profile::H264,
+            },
+            &[],
+            [0x61],
         )
         .unwrap();
-        assert!(decoded.same_content(&fresh.as_view()));
-        assert!(decoded.extensions().eq([Extension {
-            kind: ExtensionKind::DependencyDescriptor,
-            value: &[0xc0, 0, 0],
-        }]));
-        let mut next = [0; 26];
-        let len = window.write(position, &decoded, &mut next).unwrap();
-        assert_eq!(next[..len], bytes);
-        bytes[11] = 9;
-        assert_eq!(window.decode(&bytes), Err(WireError::RouteKey));
+        let len = route.write(sequence, &image, &mut out).unwrap();
+        assert_eq!(len, 25);
+        let (hop, received) = route.decode(&out[..len]).unwrap();
+        assert_eq!(u64::from(hop), sequence);
+        assert_eq!(received.header(), image.header());
+        assert_eq!(received.wan_received_bytes().unwrap().get(), 41);
+        assert_eq!(received.payload(), image.payload());
     }
 }
 
 #[test]
-fn unregistered_extension_after_dd_is_rejected_in_both_forms() {
-    let window = Window::from_tuple(H264, 1 << 2).unwrap();
-    for block in [
-        [0xbe, 0xde, 0, 2, 0x22, 0xc0, 0, 0, 0xa0, 2, 0, 0],
-        [0x10, 0, 0, 2, 2, 3, 0xc0, 0, 0, 10, 1, 2],
-    ] {
-        let mut bytes = LIVE[..12].to_vec();
-        bytes[0] = 0x90;
-        bytes.extend_from_slice(&block);
-        bytes.extend_from_slice(&LIVE[12..]);
-        assert!(window.decode(&bytes).is_err());
-    }
-}
-
-#[test]
-fn protected_wan_primary_can_grow_within_the_path_envelope() {
-    let window = Window::new(Profile::Opus, 0, 0, NonZeroU32::new(11).unwrap(), 0).unwrap();
-    let packet = FabricPacket::new(
+fn described_input_requires_verified_target_count() {
+    let route = Window::new(Profile::Opus, 0, 1, NonZeroU32::MIN, 4).unwrap();
+    let image = FabricPacket::new(
         Header {
+            position: 42u32.into(),
+            timestamp: 42,
+            marker: true,
             profile: Profile::Opus,
-            marker: false,
-            position: 1u32.into(),
-            timestamp: 960,
         },
-        &[],
-        [0xf8, 0xff, 0xfe],
+        &[Extension {
+            kind: ExtensionKind::DependencyDescriptor,
+            value: &[0xc0, 0, 42, 0x22, 0x60],
+        }],
+        [0xf8],
     )
     .unwrap();
     let mut out = [0; 64];
-    let packet = packet.with_source_protected_bytes(NonZeroU16::new(30).unwrap());
-    assert_eq!(window.write(1, &packet, &mut out), Ok(15));
-}
-
-#[test]
-fn timing_revision_does_not_restore_the_retired_opus_budget_extension() {
-    let window = Window::new(Profile::Opus, 0, 3, NonZeroU32::new(11).unwrap(), 1 << 4).unwrap();
-    let tuple = window.to_tuple();
-    assert_eq!(Window::from_tuple(tuple, window.emission()), Ok(window));
     assert_eq!(
-        Window::from_tuple(tuple, window.emission() | (1 << 10)),
-        Err(WireError::Window)
+        route.write(800, &image, &mut out),
+        Err(WireError::ExtensionValue)
     );
-}
-
-#[test]
-fn accepts_through_envelope_and_rejects_next_byte() {
-    for profile in [Profile::H264, Profile::Opaque] {
-        check_envelope(profile, MAX_GCM_RTP_BYTES);
-    }
-}
-
-fn check_envelope(profile: Profile, cap: usize) {
-    let window = Window::new(profile, 0x18000, 0, NonZeroU32::new(0x0506070b).unwrap(), 0).unwrap();
-    let base = [
-        0x80,
-        window.payload_types()[0],
-        0x80,
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        0x0b,
-    ];
-    for (len, seq_low) in [(cap - 1, 0), (cap, 1), (cap + 1, 2)] {
-        let mut image = base.to_vec();
-        image[3] = seq_low;
-        image.resize(len, 0x61);
-        if len > cap {
-            assert_eq!(window.decode(&image), Err(WireError::Oversize));
-            let header = Header {
-                position: 0x18002u32.into(),
-                profile,
-                marker: false,
-                timestamp: 0,
-            };
-            let packet = FabricPacket::new(header, &[], &image[12..]).unwrap();
-            let mut out = [0; MAX_GCM_RTP_BYTES + 1];
-            assert_eq!(
-                window.write(0x18002, &packet, &mut out),
-                Err(WireError::Oversize)
-            );
-        } else {
-            let (position, packet) = window.decode(&image).unwrap();
-            assert_eq!(packet.rtp_plaintext_len(), len);
-            assert_eq!(Window::protected_len(&packet), Ok(len + GCM_TAG_BYTES));
-            let mut out = [0; MAX_GCM_RTP_BYTES];
-            assert_eq!(window.write(position, &packet, &mut out), Ok(len));
-            assert_eq!(out[..len], image);
-            assert_eq!(window.decode(&out[..len]), Ok((position, packet)));
-        }
-    }
-}
-
-#[test]
-fn each_profile_has_a_fixed_mux_safe_primary_and_rtx_mapping() {
-    for (profile, id, primary, rtx) in [
-        (Profile::Opus, 1, 96, 99),
-        (Profile::H264, 2, 102, 103),
-        (Profile::Av1, 3, 97, 100),
-        (Profile::Opaque, 7, 98, 101),
-    ] {
-        let mut tuple = H264;
-        tuple[3] = id;
-        let window = Window::from_tuple(tuple, 0).unwrap();
-        assert_eq!(window.to_tuple(), tuple);
-        assert_eq!(window.payload_types(), [primary, rtx]);
-        for marker in [0, 0x80] {
-            let mut wire = LIVE;
-            wire[1] = primary | marker;
-            let (position, packet) = window.decode(&wire).unwrap();
-            assert_eq!(packet.header().profile, profile);
-            assert_eq!(packet.header().marker, marker != 0);
-            let mut out = [0xff; LIVE.len()];
-            assert_eq!(window.write(position, &packet, &mut out), Ok(LIVE.len()));
-            assert_eq!(out, wire);
-            wire[1] = rtx | marker;
-            assert_eq!(window.decode(&wire), Err(WireError::PayloadType));
-        }
-    }
-}
-
-#[test]
-fn window_and_packet_reject_unselected_or_malformed_wire() {
-    let mut unknown = H264;
-    unknown[3] = 4;
-    assert_eq!(Window::from_tuple(unknown, 0), Err(WireError::PayloadType));
-    assert_eq!(Profile::from_pt(99), Err(WireError::PayloadType));
-    for (at, value) in [(0, 2), (1, 1), (2, 0), (2, 2), (11, 1), (12, 4)] {
-        let mut tuple = H264;
-        tuple[at] = value;
-        assert_eq!(Window::from_tuple(tuple, 0), Err(WireError::Window));
-    }
-    let window = Window::from_tuple(H264, 1 << 2).unwrap();
-    for (at, value, error) in [
-        (0, 0xa0, WireError::Header),
-        (0, 0x81, WireError::Header),
-        (1, 95, WireError::PayloadType),
-        (1, 104, WireError::PayloadType),
-        (1, 103, WireError::PayloadType),
-        (2, 0, WireError::Window),
-    ] {
-        let mut packet = LIVE;
-        packet[at] = value;
-        assert_eq!(window.decode(&packet), Err(error));
-    }
-    for block in [
-        &[0xbe, 0xde, 0, 1, 0x12, 0xc0, 0, 0][..],
-        &[0x10, 1, 0, 1, 2, 2, 0xc0, 0][..],
-        &[0xbe, 0xde, 0, 2, 0x22, 0xc0, 0, 0][..],
-        &[0xbe, 0xde, 0, 1, 0, 0, 0, 0][..],
-        &[0xbe, 0xde, 0, 2, 0x22, 0xc0, 0, 0, 0x22, 0xc0, 0, 0][..],
-        &[0xbe, 0xde, 0, 2, 0x22, 0xc0, 0, 0, 0, 0, 0, 0][..],
-    ] {
-        let mut bytes = LIVE[..12].to_vec();
-        bytes[0] = 0x90;
-        bytes.extend_from_slice(block);
-        assert_eq!(window.decode(&bytes), Err(WireError::ExtensionLayout));
-    }
+    let image = image.with_target_count(3).unwrap();
+    assert_eq!(
+        route.write(800, &image, &mut out[..32]),
+        Err(WireError::OutputTooSmall)
+    );
+    let len = route.write(800, &image, &mut out).unwrap();
+    let (_, decoded) = route.decode(&out[..len]).unwrap();
+    assert_eq!(decoded.dependencies(), image.dependencies());
+    assert_eq!(decoded.payload(), image.payload());
 }

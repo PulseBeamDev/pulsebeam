@@ -10,7 +10,7 @@ fn sample(position: u64, value: u8) -> OwnedPacket {
             profile: Profile::Opaque,
             position: pulsebeam_core::fabric::canonical::Position::new(position).unwrap(),
             timestamp: 0x01020304,
-            marker: false,
+            marker: true,
         },
         &[],
         vec![value].into(),
@@ -255,9 +255,15 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     tx.activate(now, send, window, spec, None).unwrap();
     assert!(tx.activate(now, send, window, spec, None).is_err());
     let image = sample(position, 42);
-    let mut rtp = [0; 13];
-    assert_eq!(window.write(position, &image, &mut rtp).unwrap(), 13);
-    assert_eq!(rtp, [0x80, 98, 0xff, 0xff, 1, 2, 3, 4, 5, 6, 7, 8, 42]);
+    let mut rtp = [0; 25];
+    assert_eq!(window.write(position, &image, &mut rtp).unwrap(), 25);
+    assert_eq!(
+        rtp,
+        [
+            0x90, 0xe2, 0xff, 0xff, 1, 2, 3, 4, 5, 6, 7, 8, 0xbe, 0xde, 0, 2, 0x16, 0x80, 0, 0, 1,
+            0xff, 0xff, 0, 42
+        ]
+    );
     let sealed = tx.prepare(now, send, position, &image).unwrap();
     let mut attempted = None;
     let Submission::Retry(sealed) = tx.submit(now, sealed, 0, &mut |destination, bytes| {
@@ -275,7 +281,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
             wire.push_back((destination, bytes.to_vec()));
             SocketOutcome::Accepted { bytes: bytes.len() }
         }),
-        Submission::Accepted { bytes: 29 }
+        Submission::Accepted { bytes: 41 }
     ));
     let (_, packet) = wire.pop_front().unwrap();
     let mut collect = |destination, bytes: &[u8]| {
@@ -295,7 +301,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     else {
         panic!("media expected");
     };
-    assert_eq!(opened.position, position);
+    assert_eq!(opened.packet.header().position.get(), position);
     assert_eq!(opened.route, receive);
     assert_eq!(opened.packet.payload(), &[42]);
     assert_eq!(opened.route.spec(), receive_spec);
@@ -465,7 +471,10 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
     assert!(rx_deadline.renew(now, expires));
 
     // Transport-authenticated RTP with a payload type outside the installed window.
-    let wrong_pt = [0x80, 96, 0x80, 0, 1, 2, 3, 4, 0, 0, 0, 1, 0];
+    let wrong_pt = [
+        0x90, 0xe0, 0x80, 0, 1, 2, 3, 4, 0, 0, 0, 1, 0xbe, 0xde, 0, 2, 0x16, 0, 0, 0, 1, 0x80, 0,
+        0, 42,
+    ];
     let first = tx
         .session
         .prepare_media(now, send.route, window.start(), &wrong_pt)
@@ -515,7 +524,7 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
     assert_eq!(feedback, [Feedback::Pli(send)]);
     assert_eq!(request.primary(), send);
     assert_eq!(request.position(), window.start() + 1);
-    let original = sample(request.position(), 42);
+    let original = sample(102, 42);
     let prepared = tx
         .prepare_repair(at, stream, *request, 0, expires, &original)
         .unwrap();
@@ -533,7 +542,11 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
     };
     assert!(opened.repaired);
     assert_eq!(opened.route, receive);
-    assert_eq!(opened.position, request.position());
+    assert_eq!(opened.hop_position, request.position());
+    assert_eq!(
+        opened.packet.header().position.get(),
+        original.header().position.get()
+    );
     assert_eq!(opened.packet.payload(), &[42]);
 
     let held = tx

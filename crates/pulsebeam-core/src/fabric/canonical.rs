@@ -159,6 +159,7 @@ impl<'a> Dependencies<'a> {
 pub struct Budget(u16);
 
 impl Budget {
+    pub const MAX: Self = Self(MAX_UDP_PAYLOAD_BYTES);
     pub fn new(bytes: u16) -> Result<Self, WireError> {
         (512..=MAX_UDP_PAYLOAD_BYTES)
             .contains(&bytes)
@@ -233,8 +234,9 @@ impl Binding {
         budget: Budget,
         packet: Original<'_>,
         tx: Transmission,
-        out: &mut Vec<u8>,
-    ) -> Result<(), WireError> {
+        out: &mut [u8],
+    ) -> Result<usize, WireError> {
+        use bytes::BufMut;
         if packet.profile != self.profile {
             return Err(WireError::PayloadType);
         }
@@ -250,37 +252,38 @@ impl Binding {
         let length = u8::try_from(dd.bytes.len()).map_err(|_| WireError::ExtensionValue)?;
         let words =
             u16::try_from(dd.element_bytes() / 4).map_err(|_| WireError::ExtensionLayout)?;
-        out.clear();
-        out.reserve(size);
-        out.extend([0x90, pt | (u8::from(packet.marker) << 7)]);
-        out.extend(tx.sequence.to_be_bytes());
-        out.extend(packet.timestamp.to_be_bytes());
-        out.extend(ssrc.to_be_bytes());
+        let mut out = out.get_mut(..size).ok_or(WireError::OutputTooSmall)?;
+        out.put_u8(0x90);
+        out.put_u8(pt | (u8::from(packet.marker) << 7));
+        out.put_u16(tx.sequence);
+        out.put_u32(packet.timestamp);
+        out.put_u32(ssrc);
         let two = length > 16;
-        out.extend(if two { [0x10, 0] } else { [0xbe, 0xde] });
-        out.extend(words.to_be_bytes());
+        out.put_u16(if two { 0x1000 } else { 0xbede });
+        out.put_u16(words);
         if two {
-            out.extend([1, 7]);
+            out.put_slice(&[1, 7]);
         } else {
-            out.push(0x16);
+            out.put_u8(0x16);
         }
-        out.extend(packet.position.0);
-        out.push(dd.count);
+        out.put_slice(&packet.position.0);
+        out.put_u8(dd.count);
         if length != 0 {
             if two {
-                out.extend([2, length]);
+                out.put_slice(&[2, length]);
             } else {
-                out.push(0x20 | length.strict_sub(1));
+                out.put_u8(0x20 | length.strict_sub(1));
             }
-            out.extend_from_slice(dd.bytes);
+            out.put_slice(dd.bytes);
         }
-        out.resize(16usize.strict_add(dd.element_bytes()), 0);
+        let body = packet.payload.len().strict_add(if repair { 2 } else { 0 });
+        out.put_bytes(0, out.len().strict_sub(body));
         if let Some(osn) = tx.osn {
-            out.extend(osn.to_be_bytes());
+            out.put_u16(osn);
         }
-        out.extend_from_slice(packet.payload);
-        debug_assert_eq!(out.len(), size);
-        Ok(())
+        out.put_slice(packet.payload);
+        debug_assert!(out.is_empty());
+        Ok(size)
     }
 
     /// Decode after authentication and transport replay checks.

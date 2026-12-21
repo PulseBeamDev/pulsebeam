@@ -498,7 +498,7 @@ impl WanHost {
                     crate::sim_metrics::wan_repair::authenticated(
                         self.id,
                         image.route.descriptor(),
-                        image.position,
+                        image.packet.header().position.get(),
                         &image.packet,
                         image.repaired.then_some(bytes),
                     );
@@ -677,6 +677,7 @@ impl WanHost {
     fn deliver(&mut self, image: wan::Received, arrival: Instant, now: Instant) {
         let spec = image.route.spec();
         let packet = image.packet;
+        let position = packet.header().position.get();
         // The kernel receive timestamp can follow the start of this turn.
         let now = now.max(arrival);
         #[cfg(feature = "sim")]
@@ -684,7 +685,7 @@ impl WanHost {
             crate::sim_metrics::record_wan_rtx(
                 (self.binding().peer.ip(), self.socket.local_addr().ip()),
                 (self.id, image.route),
-                image.position,
+                position,
             );
         }
         let deadline = Instant::from_std(image.expires);
@@ -702,26 +703,26 @@ impl WanHost {
             crate::sim_metrics::observe_wan_parent(
                 (peer_ip, self.socket.local_addr().ip()),
                 (self.id, image.route),
-                image.position,
+                position,
             );
             if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Opaque {
                 crate::sim_metrics::record_wan_live_data(
                     peer_ip,
                     self.socket.local_addr().ip(),
-                    image.position,
+                    position,
                     packet.header().timestamp,
                 );
             }
         }
         if let Some(repair) = &mut route.repair {
-            repair.observe(now.into_std(), image.position, image.expires);
+            repair.observe(now.into_std(), image.hop_position, image.expires);
         }
         if route.domain == InputDomain::Protected {
-            tracing::trace!(target: "pulsebeam_protection", position = image.position, timestamp = packet.header().timestamp, "protected media authenticated");
+            tracing::trace!(target: "pulsebeam_protection", position = position, timestamp = packet.header().timestamp, "protected media authenticated");
         }
         let capture = route
             .timing
-            .and_then(|timing| timing.capture_for(image.position, packet.header().timestamp));
+            .and_then(|timing| timing.capture_for(position, packet.header().timestamp));
         if !route.path.cutoff.is_live() {
             return;
         }
@@ -732,12 +733,7 @@ impl WanHost {
         }
         #[cfg(feature = "sim")]
         if image.repaired && route.domain == InputDomain::Protected {
-            crate::sim_metrics::wan_repair::protected_rtx(
-                self.id,
-                spec.ssrc,
-                image.position,
-                &packet,
-            );
+            crate::sim_metrics::wan_repair::protected_rtx(self.id, spec.ssrc, position, &packet);
         }
         let parent = crate::fabric::Parent {
             domain: route.domain,
@@ -747,8 +743,7 @@ impl WanHost {
             expires: deadline,
             capture,
         };
-        let packet =
-            crate::fabric::Packet::imported(packet, image.position, arrival, parent).into();
+        let packet = crate::fabric::Packet::imported(packet, position, arrival, parent).into();
         if image.repaired
             && route
                 .repair

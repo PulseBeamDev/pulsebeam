@@ -603,9 +603,16 @@ impl WanTx {
         if deadline <= now
             || !self.is_live()
             || !self.covers(position)
-            || (self.rtx
-                && packet.rtp_plaintext_len()
-                    > const { pulsebeam_core::fabric::MAX_GCM_RTP_BYTES - size_of::<u16>() })
+            || packet
+                .dependencies()
+                .and_then(|dd| {
+                    pulsebeam_core::fabric::canonical::Budget::MAX.protected_len(
+                        dd,
+                        packet.payload().len(),
+                        self.rtx,
+                    )
+                })
+                .is_err()
         {
             return false;
         }

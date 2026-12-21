@@ -396,6 +396,8 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
                 }],
                 bytes::Bytes::from_static(b"opaque"),
             )
+            .unwrap()
+            .with_target_count(2)
             .unwrap();
 
             let packet: SharedPacket = Packet::local(packet, position.into(), now).into();

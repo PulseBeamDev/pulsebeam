@@ -25,10 +25,10 @@ fn literal_blocks_and_independent_sequences() {
     );
     assert_eq!(packet.position.get(), 42);
     assert_eq!(packet.dd, Dependencies::new(3, DD).unwrap());
-    let mut out = vec![];
-    BINDING.write(MAX, packet, tx, &mut out).unwrap();
-    assert_eq!(out, IMAGE);
-    BINDING
+    let mut out = [0xff; 1232];
+    let len = BINDING.write(MAX, packet, tx, &mut out).unwrap();
+    assert_eq!(&out[..len], IMAGE);
+    let len = BINDING
         .write(
             MAX,
             Original {
@@ -40,7 +40,7 @@ fn literal_blocks_and_independent_sequences() {
         )
         .unwrap();
     assert_eq!(
-        &out[12..],
+        &out[12..len],
         &[0xbe, 0xde, 0, 2, 0x16, 0, 0, 0, 0, 0, 42, 0, 9]
     );
     assert_eq!(Position::new(1 << 48), None);
@@ -61,12 +61,12 @@ fn literal_blocks_and_independent_sequences() {
             };
             for osn in [None, Some(800)] {
                 let tx = Transmission { sequence: 12, osn };
-                binding.write(MAX, packet, tx, &mut out).unwrap();
+                let len = binding.write(MAX, packet, tx, &mut out).unwrap();
                 assert_eq!(out[1] & 127, if osn.is_some() { rtx } else { pt });
                 if dd.bytes().len() == 17 {
                     assert_eq!(&out[12..18], &[16, 0, 0, 7, 1, 7]);
                 }
-                assert_eq!(binding.decode(MAX, &out), Ok((packet, tx)));
+                assert_eq!(binding.decode(MAX, &out[..len]), Ok((packet, tx)));
             }
         }
     }
