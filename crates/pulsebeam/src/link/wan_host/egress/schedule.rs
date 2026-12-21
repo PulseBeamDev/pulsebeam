@@ -115,16 +115,66 @@ impl<T> Default for Lane<T> {
     }
 }
 
+use pulsebeam_core::fabric::canonical::Priority;
+
 impl<T> Schedule<T> {
-    pub(super) fn push(&mut self, class: Class, key: NonZeroU32, bytes: usize, item: T) -> bool {
-        let lane = &mut self.lanes[class];
-        if lane.packets >= class.capacity() || !(1..=QUANTUM).contains(&bytes) {
+    #[cfg(test)]
+    fn push(&mut self, class: Class, key: NonZeroU32, bytes: usize, item: T) -> bool {
+        self.push_ranked(class, key, bytes, item, |_| Some(Priority::Ordinary))
+    }
+
+    pub(super) fn push_ranked(
+        &mut self,
+        class: Class,
+        key: NonZeroU32,
+        bytes: usize,
+        item: T,
+        priority: impl Fn(&T) -> Option<Priority>,
+    ) -> bool {
+        let Some(incoming) = priority(&item) else {
             return false;
+        };
+        if !(1..=QUANTUM).contains(&bytes) {
+            return false;
+        }
+        let lane = &mut self.lanes[class];
+        let full_flow = lane
+            .flows
+            .get(&key)
+            .is_some_and(|flow| flow.queue.len() >= PACKETS_PER_FLOW);
+        if full_flow || lane.packets >= class.capacity() {
+            // A capped flow can only replace its own work. Re-evaluate every
+            // candidate at pressure time, not with its old admission priority.
+            let mut lowest = Some(incoming);
+            let mut victim = None;
+            for (&id, flow) in &lane.flows {
+                if full_flow && id != key {
+                    continue;
+                }
+                for (index, (_, queued)) in flow.queue.iter().enumerate() {
+                    let rank = priority(queued);
+                    if rank < lowest {
+                        lowest = rank;
+                        victim = Some((id, index));
+                    }
+                }
+            }
+            let Some((id, index)) = victim else {
+                return false;
+            };
+            let Some(flow) = lane.flows.get_mut(&id) else {
+                return false;
+            };
+            if flow.queue.remove(index).is_none() {
+                return false;
+            }
+            lane.packets = lane.packets.strict_sub(1);
+            if flow.queue.is_empty() {
+                lane.flows.remove(&id);
+                lane.active.retain(|active| *active != id);
+            }
         }
         let flow = lane.flows.entry(key).or_default();
-        if flow.queue.len() >= PACKETS_PER_FLOW {
-            return false;
-        }
         if flow.queue.is_empty() {
             lane.active.push_back(key);
         }
@@ -184,6 +234,35 @@ mod tests {
     fn next<T>(schedule: &mut Schedule<T>) -> Option<T> {
         let class = schedule.pick(|_, has_packets| has_packets)?;
         schedule.pop(class)
+    }
+
+    #[test]
+    fn pressure_rechecks_expiration_and_current_selection_before_eviction() {
+        use pulsebeam_core::fabric::canonical::Dependencies;
+        let mut queue = Schedule::default();
+        let key = NonZeroU32::MIN;
+        let dd = Dependencies::new(2, &[0xc0, 0, 0, 0x23, 0]).unwrap();
+        let rank = |mask, expired| {
+            move |&n: &usize| {
+                if n == expired {
+                    None
+                } else if n == 0 {
+                    dd.select(mask).map(|d| d.priority)
+                } else {
+                    Some(Priority::Ordinary)
+                }
+            }
+        };
+        for n in 0..PACKETS_PER_FLOW {
+            assert!(queue.push_ranked(Class::Live, key, 100, n, rank(2, usize::MAX)));
+        }
+        assert!(!queue.push_ranked(Class::Live, key, 100, 98, rank(2, usize::MAX)));
+        assert!(queue.push_ranked(Class::Live, key, 100, 99, rank(1, 1)));
+        assert!(queue.push_ranked(Class::Live, key, 100, 100, rank(1, usize::MAX)));
+        let sent: Vec<_> = std::iter::from_fn(|| next(&mut queue)).collect();
+        assert_eq!(sent.len(), PACKETS_PER_FLOW);
+        assert_eq!(sent.first(), Some(&2));
+        assert!(sent.ends_with(&[99, 100]));
     }
 
     #[test]

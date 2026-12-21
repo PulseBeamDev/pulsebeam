@@ -5,7 +5,7 @@ use super::{Dd, LinkBranch, LinkProjection, Packet, Projection};
 
 impl LinkBranch {
     pub(super) fn transit(&self) -> bool {
-        matches!(self.projection, LinkProjection::Selected(_))
+        matches!(self.projection, LinkProjection::Selected)
     }
 
     pub(super) fn send(&self, now: Instant, packet: &Packet, dd: Option<&Dd>) {
@@ -23,7 +23,7 @@ impl LinkBranch {
                 }
                 Some(Projection::Whole)
             }
-            LinkProjection::Selected(demand) => demand.upstream(now),
+            LinkProjection::Selected => self.tx.request(now),
         };
         let Some(request) = request else { return };
         let Ok(dependencies) = packet.image.dependencies() else {

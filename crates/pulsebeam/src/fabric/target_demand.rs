@@ -98,7 +98,7 @@ pub(crate) struct VersionedUpdate {
 
 /// State of one authorized, directed live route. Replacing the route replaces
 /// this state; renewing, withdrawing or expiring its demand does not.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Demand {
     generation: Option<NonZeroU64>,
     current: Option<(Projection, Instant)>,

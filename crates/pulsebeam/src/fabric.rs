@@ -37,7 +37,7 @@ use crate::{
     link::wan_host::WanTx,
 };
 use subscriber::Subscriber as Grant;
-use target_demand::{Demand, Projection, VersionedUpdate, Viewer};
+use target_demand::{Projection, VersionedUpdate, Viewer};
 
 mod relay;
 pub(crate) mod subscriber;
@@ -487,7 +487,7 @@ impl Source {
         let projection = if tx.is_protected_base() && tx.upstream_binding().is_none() {
             LinkProjection::Base
         } else {
-            LinkProjection::Selected(Demand::default())
+            LinkProjection::Selected
         };
         let branch = LinkBranch {
             source: self.clone(),
@@ -1484,7 +1484,7 @@ enum Change {
 
 enum LinkProjection {
     Base,
-    Selected(Demand),
+    Selected,
 }
 
 struct LinkBranch {
@@ -1700,7 +1700,7 @@ impl Publication {
                         return None;
                     }
                     match &branch.projection {
-                        LinkProjection::Selected(demand) => demand.upstream(now),
+                        LinkProjection::Selected => branch.tx.request(now),
                         _ => Some(Projection::Whole),
                     }
                 }
@@ -1771,10 +1771,10 @@ impl Driver {
             Change::Demand(source, ordinal, update) => {
                 if let Some(Installed::Link(branch)) = self.sources.get_mut(&source)
                     .and_then(|publication| publication.matches.get_mut(&ordinal))
-                    && let LinkProjection::Selected(demand) = &mut branch.projection
+                    && branch.transit()
                     && branch.tx.is_live()
                 {
-                    demand.apply(Instant::now(), branch.tx.expires(), update.generation, update.update);
+                    branch.tx.apply_demand(Instant::now(), update);
                 }
             }
             Change::Sample(source, parent, reply) => {

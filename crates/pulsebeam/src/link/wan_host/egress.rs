@@ -1,6 +1,10 @@
 use std::{fmt, num::NonZeroU64, task::Poll};
 
-use pulsebeam_core::fabric::PacketService;
+use crate::fabric::target_demand::{Demand, Projection, VersionedUpdate};
+use pulsebeam_core::fabric::{
+    PacketService,
+    canonical::{Priority, Selection},
+};
 use pulsebeam_link::{BindError, BindingCutoff, BindingId};
 use pulsebeam_runtime::sync::oneshot;
 
@@ -138,6 +142,15 @@ struct ActiveRtx {
 }
 
 impl Active {
+    fn priority(&self, now: Instant, selection: Selection) -> Option<Priority> {
+        let request = self
+            .parent
+            .as_ref()
+            .map_or(Some(Projection::Whole), |parent| parent.request(now))?;
+        let decision = selection.select(request.mask())?;
+        (decision.priority != Priority::Prune).then_some(decision.priority)
+    }
+
     fn upstream(&self) -> Option<&super::installation::Upstream> {
         self.parent.as_ref()?.upstream()
     }
@@ -219,6 +232,7 @@ enum MediaMode {
 }
 
 struct Blocked {
+    selection: Selection,
     scope: Scope,
     queued_at: Instant,
     prepared: wan::Prepared,
@@ -262,11 +276,20 @@ pub(crate) struct SendParent(std::sync::Arc<Export>);
 
 #[derive(Default)]
 struct Export {
+    demand: arc_swap::ArcSwapOption<Demand>,
     installed: std::sync::OnceLock<(crate::fabric::Source, u64)>,
     upstream: Option<super::installation::Upstream>,
 }
 
 impl SendParent {
+    fn request(&self, now: Instant) -> Option<Projection> {
+        self.0
+            .demand
+            .load()
+            .as_deref()
+            .map_or(Some(Projection::Whole), |demand| demand.upstream(now))
+    }
+
     fn upstream(&self) -> Option<&super::installation::Upstream> {
         self.0.upstream.as_ref()
     }
@@ -523,6 +546,23 @@ impl WanTx {
         Some(self.parent.as_ref()?.upstream()?.cutoff.id())
     }
 
+    pub(crate) fn request(&self, now: Instant) -> Option<Projection> {
+        self.parent
+            .as_ref()
+            .map_or(Some(Projection::Whole), |parent| parent.request(now))
+    }
+
+    // The publication actor is the only writer. The socket owner rechecks this
+    // same installation's latest accepted lease before every submission.
+    pub(crate) fn apply_demand(&self, now: Instant, update: VersionedUpdate) {
+        let Some(parent) = &self.parent else { return };
+        let slot = &parent.0.demand;
+        let mut demand = slot.load().as_deref().copied().unwrap_or_default();
+        if demand.apply(now, self.expires(), update.generation, update.update) {
+            slot.store(Some(demand.into()));
+        }
+    }
+
     pub(crate) fn update_demand(
         &self,
         update: crate::fabric::target_demand::VersionedUpdate,
@@ -531,9 +571,11 @@ impl WanTx {
             return false;
         };
         self.is_live()
-            && gate.0.installed.get().is_some_and(|(source, ordinal)| {
-                source.emission().spatial_targets() && source.update_demand(*ordinal, update)
-            })
+            && gate
+                .0
+                .installed
+                .get()
+                .is_some_and(|(source, ordinal)| source.update_demand(*ordinal, update))
     }
 
     pub(crate) fn bind_publisher(&self, source: &crate::fabric::Source, ordinal: u64) -> bool {
@@ -889,19 +931,24 @@ impl Egress {
         inbox.budget.send_replace(budget);
     }
 
-    fn enqueue(&mut self, class: Class, media: Media) -> bool {
-        let repair = matches!(media.mode, MediaMode::Rtx(_));
-        let Ok(bytes) = media.packet.dependencies().and_then(|dd| {
-            pulsebeam_core::fabric::canonical::Budget::MAX.protected_len(
-                dd,
-                media.packet.payload().len(),
-                repair,
-            )
-        }) else {
+    fn enqueue(&mut self, now: Instant, class: Class, media: Media) -> bool {
+        let Ok(dd) = media.packet.dependencies() else {
             return false;
         };
+        let repair = matches!(media.mode, MediaMode::Rtx(_));
+        let Ok(bytes) = pulsebeam_core::fabric::canonical::Budget::MAX.protected_len(
+            dd,
+            media.packet.payload().len(),
+            repair,
+        ) else {
+            return false;
+        };
+        let routes = &self.routes;
         self.queued
-            .push(class, media.scope.window.ssrc(), bytes, media)
+            .push_ranked(class, media.scope.window.ssrc(), bytes, media, |item| {
+                let route = Self::current_route(routes, now, item.scope)?;
+                route.priority(now, item.packet.dependencies().ok()?.selection())
+            })
     }
 
     fn stage_media(&mut self, now: Instant) {
@@ -932,7 +979,7 @@ impl Egress {
                 } else if route.class != class {
                     continue;
                 }
-                if !self.enqueue(class, media) && class == Class::LowDelay {
+                if !self.enqueue(now, class, media) && class == Class::LowDelay {
                     opus_egress_event("fabric_wan_opus_schedule_full");
                 }
             }
@@ -966,8 +1013,8 @@ impl Egress {
             .min()
     }
 
-    fn scoped_route(&self, scope: Scope) -> Option<&Active> {
-        let active = self.routes.get(&scope.window.ssrc())?;
+    fn scoped_route(routes: &BTreeMap<NonZeroU32, Active>, scope: Scope) -> Option<&Active> {
+        let active = routes.get(&scope.window.ssrc())?;
         (active.cutoff.id() == scope.binding
             && active.route.descriptor() == scope.window
             && active.ready())
@@ -975,7 +1022,15 @@ impl Egress {
     }
 
     fn route(&self, now: Instant, scope: Scope) -> Option<&Active> {
-        let active = self.scoped_route(scope)?;
+        Self::current_route(&self.routes, now, scope)
+    }
+
+    fn current_route(
+        routes: &BTreeMap<NonZeroU32, Active>,
+        now: Instant,
+        scope: Scope,
+    ) -> Option<&Active> {
+        let active = Self::scoped_route(routes, scope)?;
         (now < scope.deadline && now.into_std() < active.expires()).then_some(active)
     }
 
@@ -1070,10 +1125,11 @@ impl Egress {
             }
         }
         for class in Class::ALL {
-            if self.blocked[class]
-                .as_ref()
-                .is_some_and(|blocked| self.route(now, blocked.scope).is_none())
-            {
+            if self.blocked[class].as_ref().is_some_and(|blocked| {
+                self.route(now, blocked.scope)
+                    .and_then(|route| route.priority(now, blocked.selection))
+                    .is_none()
+            }) {
                 self.blocked[class] = None;
             }
         }
@@ -1127,7 +1183,7 @@ impl WanHost {
                 // A downstream loss names only this hop. Consume one repair
                 // opportunity, never translate a cache miss into an upstream NACK.
                 let media = Media::repair(now, scope.binding, deadline, request, sent.packet);
-                self.egress.enqueue(Class::Repair, media);
+                self.egress.enqueue(now, Class::Repair, media);
                 continue;
             }
             let refresh = RefreshRequest {
@@ -1290,7 +1346,7 @@ impl WanHost {
             window,
             deadline,
         };
-        let active = self.egress.scoped_route(scope)?;
+        let active = Egress::scoped_route(&self.egress.routes, scope)?;
         let deadline = deadline.min(Instant::from_std(active.expires()));
         let next = active.protection.as_ref()?.funding(
             now.checked_duration_since(self.origin)?.as_nanos(),
@@ -1333,6 +1389,7 @@ impl WanHost {
                 })
             }) else { break };
             let Blocked {
+                selection,
                 scope,
                 queued_at,
                 prepared,
@@ -1347,6 +1404,13 @@ impl WanHost {
                 let Some(route) = self.egress.route(now, media.scope) else {
                     continue;
                 };
+                let Ok(dd) = media.packet.dependencies() else {
+                    continue;
+                };
+                let selection = dd.selection();
+                if route.priority(now, selection).is_none() {
+                    continue;
+                }
                 let ticket = route.route;
                 let prepared = match media.mode {
                     MediaMode::Live => self.prepare(now, ticket, media.position, &media.packet),
@@ -1387,6 +1451,7 @@ impl WanHost {
                     }
                 };
                 Blocked {
+                    selection,
                     scope: media.scope,
                     queued_at: media.queued_at,
                     prepared,
@@ -1405,7 +1470,9 @@ impl WanHost {
             let Some(active) = self.egress.route(now, scope) else {
                 continue;
             };
-            if prepared.wire_len() > wan::MAX_DATAGRAM_BYTES {
+            if active.priority(now, selection).is_none()
+                || prepared.wire_len() > wan::MAX_DATAGRAM_BYTES
+            {
                 continue;
             }
             let funding = if active.protection.is_some() {
@@ -1475,6 +1542,7 @@ impl WanHost {
                 }
             };
             self.egress.blocked[class] = Some(Blocked {
+                selection,
                 scope,
                 queued_at,
                 prepared,

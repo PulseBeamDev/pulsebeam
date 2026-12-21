@@ -28,7 +28,7 @@ impl Position {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
     Prune,
     ShedFirst,
@@ -46,6 +46,13 @@ pub struct Decision {
 pub struct Dependencies<'a> {
     count: u8,
     bytes: &'a [u8],
+    classification: Classification,
+}
+
+/// Packet-local routing facts retained across pacing without retaining the payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    count: u8,
     classification: Classification,
 }
 
@@ -108,6 +115,28 @@ impl<'a> Dependencies<'a> {
         self.bytes
     }
 
+    pub const fn selection(self) -> Selection {
+        Selection {
+            count: self.count,
+            classification: self.classification,
+        }
+    }
+
+    pub fn select(self, demand: u32) -> Option<Decision> {
+        self.selection().select(demand)
+    }
+
+    fn element_bytes(self) -> usize {
+        match self.bytes.len() {
+            0 => 8,
+            n @ 1..=16 => n.strict_add(9),
+            n => n.strict_add(11),
+        }
+        .next_multiple_of(4)
+    }
+}
+
+impl Selection {
     /// Caller supplies the current authorized branch selection. Zero withdraws it.
     pub fn select(self, demand: u32) -> Option<Decision> {
         if demand == 0 {
@@ -143,15 +172,6 @@ impl<'a> Dependencies<'a> {
         } else {
             Priority::Prune
         })
-    }
-
-    fn element_bytes(self) -> usize {
-        match self.bytes.len() {
-            0 => 8,
-            n @ 1..=16 => n.strict_add(9),
-            n => n.strict_add(11),
-        }
-        .next_multiple_of(4)
     }
 }
 

@@ -66,7 +66,7 @@ async fn ready_pair_with_windows(
             NonZeroU64::MIN,
             wan::Limits {
                 active_windows,
-                epoch_windows: 4,
+                epoch_windows: 4.max(active_windows * 2),
             },
             origin.into_std(),
             origin.into_std(),
@@ -681,6 +681,7 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
         } else {
             now + Duration::from_millis(1)
         };
+        right.poll(turn).unwrap();
         let arrival = turn + Duration::from_micros(10);
         right.deliver(
             wan::Received {
@@ -815,7 +816,10 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
             Header {
                 profile: Profile::H264,
                 marker: true,
-                position: sequence.into(),
+                position: pulsebeam_core::fabric::canonical::Position::new(
+                    (1 << 32) | u64::from(sequence),
+                )
+                .unwrap(),
                 timestamp: 9000,
             },
             &[],
@@ -1047,8 +1051,9 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() {
     use pulsebeam_core::fabric::{Extension, ExtensionKind};
-    let (mut left, mut right, mut control) = ready_pair().await.unwrap();
-    let (mut onward, _terminal, mut output) = ready_pair().await.unwrap();
+    let (mut left, mut right, mut control) = ready_pair_with_windows(3).await.unwrap();
+    // The second and third generations overlap, each with a primary and RTX SSRC.
+    let (mut onward, _terminal, mut output) = ready_pair_with_windows(4).await.unwrap();
     let (outbound, commands, media) = command_channel(onward.id, crate::fabric::Control::new());
     onward.commands = Some(commands);
     onward.egress.inbox = Some(media);
@@ -1082,7 +1087,7 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         )
         .unwrap();
     let mut held: Option<crate::fabric::SharedPacket> = None;
-    for generation in [1, 2] {
+    for generation in [1, 2, 3] {
         let ssrc = NonZeroU32::new(0x0506_0708 + generation).unwrap();
         let window = Window::new(Profile::Av1, start, 1, ssrc, dd.bit()).unwrap();
         let parent = control.reserve_wan_binding(right.id).unwrap();
@@ -1225,6 +1230,15 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
             let mut retired = owner.sample(parent.id());
             crate::fabric::turn(&mut actor);
             assert_eq!(retired.try_recv().unwrap(), None);
+        } else if generation == 3 {
+            use crate::fabric::target_demand::{Update, VersionedUpdate};
+            assert!(writer.update_demand(VersionedUpdate {
+                generation: NonZeroU64::MIN,
+                update: Update::Withdraw,
+            }));
+            crate::fabric::turn(&mut actor);
+            assert!(writer.is_live());
+            assert_eq!(writer.request(now), None);
         }
         onward.drain_media(now);
         let sent = onward.socket.counters().submitted_bytes - submitted;
@@ -1233,7 +1247,7 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
             window: downstream,
         };
         let emitted = onward.egress.emitted(now, &route, position);
-        if generation == 1 {
+        if generation != 2 {
             assert_eq!(sent, 0);
             assert!(emitted.is_none());
         } else {

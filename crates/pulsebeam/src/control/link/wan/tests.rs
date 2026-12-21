@@ -29,13 +29,7 @@ impl WanSourceWindow {
         ManagedService<crate::fabric::Driver>,
     )> {
         let (_, origin, driver) = crate::fabric::Control::fixture(self.publisher.publication);
-        let publisher = origin.create_publisher(
-            self.publisher.emission,
-            Some(self.publisher.incarnation),
-            None,
-            pulsebeam_core::fabric::MAX_GCM_RTP_BYTES,
-            None,
-        )?;
+        let publisher = origin.publisher(self.publisher.emission, None)?;
         let mut outgoing = ManagedService::without_socket(driver);
         let (install, mut receipt) = oneshot::channel();
         let primary = crate::fabric::Packet::local(packet, self.window_start, Instant::now());
@@ -373,7 +367,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         Header {
             profile: Profile::Opaque,
             marker: true,
-            position: 0x18000u32.into(),
+            position: pulsebeam_core::fabric::canonical::Position::new(start).unwrap(),
             timestamp: 0,
         },
         &[],
