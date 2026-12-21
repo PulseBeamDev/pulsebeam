@@ -582,7 +582,9 @@ impl WanHost {
         if pt & 0x7f != window.payload_types()[0] {
             return Some(bytes);
         }
-        let Ok(position) = window.position(sequence) else {
+        // Fault injection only: the clear RTP extension identifies the original
+        // before the network drops it. Admission still requires authenticated SRTP.
+        let Some(position) = sim_metrics::wan_repair::original_position(&bytes) else {
             return Some(bytes);
         };
         match window.profile() {
@@ -600,7 +602,7 @@ impl WanHost {
                         route.domain,
                         position,
                         timestamp,
-                        (label, route.repair.as_ref()?.alias),
+                        (label, route.repair.as_ref()?.alias, sequence),
                     ) =>
             {
                 None
@@ -715,6 +717,7 @@ impl WanHost {
                 (peer_ip, self.socket.local_addr().ip()),
                 (self.id, image.route),
                 position,
+                image.hop_position,
             );
             if image.route.descriptor().profile() == pulsebeam_core::fabric::Profile::Opaque {
                 crate::sim_metrics::record_wan_live_data(

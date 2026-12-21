@@ -159,11 +159,6 @@ impl Window {
         self.emission
     }
 
-    /// Resolve a sequence against the installed window, without ROC inference.
-    pub fn position(self, sequence: u16) -> Result<u64, WireError> {
-        window_bits::position(self.start(), sequence).ok_or(WireError::Window)
-    }
-
     pub const fn contains(self, position: u64) -> bool {
         Self::start_for(position) == self.start()
     }

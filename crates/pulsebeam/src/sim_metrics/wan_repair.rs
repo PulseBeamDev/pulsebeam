@@ -12,12 +12,24 @@ thread_local! {
 
 type Edge = (SocketAddr, SocketAddr);
 
+pub(crate) fn original_position(wire: &[u8]) -> Option<u64> {
+    let packet = pulsebeam_core::packet::RtpPacket::parse(wire).ok()?;
+    let id = packet
+        .extensions()
+        .ok()?
+        .find(|element| element.id() == 1)?;
+    let &[a, b, c, d, e, f, _] = id.value() else {
+        return None;
+    };
+    Some(u64::from_be_bytes([0, 0, a, b, c, d, e, f]))
+}
+
 struct ProtectedProbe {
     edges: [Edge; 2],
     target: Option<ProtectedReport>,
     networks: [Option<NetworkId>; 2],
     blocked: [Option<NonZeroU32>; 2],
-    standby: Option<NonZeroU32>,
+    standby: Option<(NonZeroU32, u16)>,
     repaired: Option<OwnedPacket>,
 }
 
@@ -81,7 +93,7 @@ pub(crate) fn protected_loss(
     domain: crate::fabric::InputDomain,
     position: u64,
     timestamp: u32,
-    pair: (NonZeroU32, NonZeroU32),
+    pair: (NonZeroU32, NonZeroU32, u16),
 ) -> bool {
     use crate::fabric::InputDomain;
     PROTECTED.with_borrow_mut(|probe| {
@@ -110,7 +122,7 @@ pub(crate) fn protected_loss(
         if index == 0 {
             probe.blocked[1] = Some(pair.1);
         } else {
-            probe.standby = Some(pair.0);
+            probe.standby = Some((pair.0, pair.2));
         }
         target.dropped_protected[index] += 1;
         true
@@ -129,13 +141,13 @@ pub(crate) fn block_protected_rtx(edge: Edge, alias: NonZeroU32, timestamp: u32)
     })
 }
 
-pub(crate) fn protected_nack(edge: Edge, primary: NonZeroU32, position: u64) {
+pub(crate) fn protected_nack(edge: Edge, primary: NonZeroU32, index: u64) {
+    let [.., hi, lo] = index.to_be_bytes();
     PROTECTED.with_borrow_mut(|probe| {
         if let Some(probe) = probe
             && edge == probe.edges[1]
-            && probe.standby == Some(primary)
+            && probe.standby == Some((primary, u16::from_be_bytes([hi, lo])))
             && let Some(target) = &mut probe.target
-            && target.position == position
         {
             target.independent_requested = true;
         }
@@ -151,7 +163,7 @@ pub(crate) fn protected_rtx(
     PROTECTED.with_borrow_mut(|probe| {
         if let Some(probe) = probe
             && probe.networks[1] == Some(network)
-            && probe.standby == Some(primary)
+            && probe.standby.is_some_and(|(ssrc, _)| ssrc == primary)
             && let Some(target) = &mut probe.target
             && target.position == position
             && target.independent_requested

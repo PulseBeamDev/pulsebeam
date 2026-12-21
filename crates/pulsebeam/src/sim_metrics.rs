@@ -242,6 +242,8 @@ type WanPrimary = (NetworkId, Staged);
 struct WanLoss {
     edge: (IpAddr, IpAddr),
     output: Option<u64>,
+    parent_index: Option<u64>,
+    downstream_index: Option<u64>,
     downstream: Option<(IpAddr, IpAddr)>,
     primary: Option<WanPrimary>,
     report: WanLossReport,
@@ -301,6 +303,8 @@ fn arm_wan_probe(
         samples.wan_loss = Some(WanLoss {
             edge,
             output: position,
+            parent_index: None,
+            downstream_index: None,
             downstream,
             primary: None,
             report: WanLossReport {
@@ -337,7 +341,12 @@ pub(crate) fn drop_wan_primary(edge: (IpAddr, IpAddr), position: u64) -> bool {
     })
 }
 
-pub(crate) fn observe_wan_parent(edge: (IpAddr, IpAddr), primary: WanPrimary, position: u64) {
+pub(crate) fn observe_wan_parent(
+    edge: (IpAddr, IpAddr),
+    primary: WanPrimary,
+    position: u64,
+    index: u64,
+) {
     SAMPLES.with_borrow_mut(|samples| {
         if let Some(loss) = samples.wan_loss.as_mut()
             && loss.edge == edge
@@ -348,20 +357,22 @@ pub(crate) fn observe_wan_parent(edge: (IpAddr, IpAddr), primary: WanPrimary, po
             && loss.downstream.is_some()
         {
             loss.primary = Some(primary);
+            loss.parent_index = Some(index);
         }
     });
 }
 
-pub(crate) fn evict_wan_payload(edge: (IpAddr, IpAddr), output: u64, parent: u64) -> bool {
+pub(crate) fn evict_wan_payload(edge: (IpAddr, IpAddr), index: u64, parent: u64) -> bool {
     SAMPLES.with_borrow_mut(|samples| {
         if let Some(loss) = samples.wan_loss.as_mut()
             && loss.downstream == Some(edge)
-            && loss.output.is_none_or(|selected| selected == output)
+            && loss.output.is_none_or(|selected| selected == parent)
             && loss.primary.is_some()
             && let Some(report) = &mut loss.report.eviction
         {
             // Select at actual writer submission, after any DD omissions.
-            loss.output = Some(output);
+            loss.output = Some(parent);
+            loss.downstream_index = Some(index);
             loss.report.parent_position = Some(parent);
             report.evicted = true;
             return true;
@@ -387,10 +398,10 @@ pub(crate) fn record_wan_nack(edge: (IpAddr, IpAddr), window: Window, position: 
         if let Some(loss) = samples.wan_loss.as_mut()
             && let Some(eviction) = &mut loss.report.eviction
         {
-            if loss.downstream == Some(edge) && loss.output == Some(position) {
+            if loss.downstream == Some(edge) && loss.downstream_index == Some(position) {
                 eviction.downstream_nacks += 1;
             } else if loss.edge == edge
-                && loss.report.parent_position == Some(position)
+                && loss.parent_index == Some(position)
                 && loss
                     .primary
                     .is_some_and(|(_, primary)| primary.descriptor() == window)
