@@ -176,7 +176,7 @@ pub enum WireError {
     ExtensionProfile,
     #[error("invalid Fabric extension value")]
     ExtensionValue,
-    #[error("packet position or envelope does not match the installed WAN window")]
+    #[error("packet envelope does not match the installed WAN binding")]
     MediaBinding,
     #[error("output buffer too small for Fabric image")]
     OutputTooSmall,

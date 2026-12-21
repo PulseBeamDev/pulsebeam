@@ -12,7 +12,7 @@ type Hop = (SocketAddr, SocketAddr);
 const WINDOW: Duration = Duration::from_millis(350);
 const BODY_BYTES: usize = 256;
 // One topic fragment: sequence and offset, bare RTP, then the GCM tag.
-const UDP_BYTES: usize = BODY_BYTES + size_of::<u64>() + size_of::<u16>() + 12 + 16;
+const UDP_BYTES: usize = BODY_BYTES + size_of::<u64>() + size_of::<u16>() + 12 + 12 + 16;
 
 #[derive(Clone, Copy)]
 enum Delivery {
@@ -242,16 +242,23 @@ impl<'a, const N: usize> World<'a, N> {
         let guard = shaper::observe_directed_udp(move |from, to, bytes| {
             // SRTP leaves the RTP header clear; ignore RTCP and the other
             // datagrams on the same sockets, but do not filter by expected hop.
-            if let [first, pt, a, b, c, d, e, f, _, _, _, _, ..] = bytes
+            if let [first, pt, _, _, c, d, e, f, _, _, _, _, extensions @ ..] = bytes
                 && first >> 6 == 2
                 && !(64..=95).contains(&(pt & 127))
             {
+                // Compare authenticated N, never the independently allocated hop sequence.
+                let position = match extensions {
+                    [0xbe, 0xde, 0, 2, 0x16, a, b, c, d, e, f, 0, ..] => {
+                        Some([*a, *b, *c, *d, *e, *f])
+                    }
+                    _ => None,
+                };
                 capture.borrow_mut().push(Datagram {
                     hop: (from, to),
                     bytes: bytes.len(),
-                    position: u16::from_be_bytes([*a, *b]),
+                    position,
                     timestamp: u32::from_be_bytes([*c, *d, *e, *f]),
-                    single_record: *first == 0x80 && pt & 0x80 != 0,
+                    single_record: *first == 0x90 && *pt == (0x80 | 98) && position.is_some(),
                     at: Instant::now(),
                 });
             }
@@ -355,7 +362,7 @@ impl Drop for DelayedHops {
 struct Datagram {
     hop: Hop,
     bytes: usize,
-    position: u16,
+    position: Option<[u8; 6]>,
     timestamp: u32,
     single_record: bool,
     at: Instant,

@@ -1121,8 +1121,8 @@ async fn protected_boundary_datagrams_reach_only_activated_bindings() {
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() {
     use pulsebeam_core::fabric::{Extension, ExtensionKind};
-    let (mut left, mut right, mut control) = ready_pair_with_bindings(3).await.unwrap();
-    // The second and third generations overlap, each with a primary and RTX SSRC.
+    let (mut left, mut right, mut control) = ready_pair_with_bindings(4).await.unwrap();
+    // The last two generations overlap, each with a primary and RTX SSRC.
     let (mut onward, _terminal, mut output) = ready_pair_with_bindings(4).await.unwrap();
     let (outbound, commands, media) = command_channel(
         onward.id,
@@ -1164,7 +1164,9 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         )
         .unwrap();
     let mut held: Option<crate::fabric::SharedPacket> = None;
-    for generation in [1, 2, 3] {
+    for generation in 0..=3 {
+        use crate::fabric::target_demand::{Projection, Update, VersionedUpdate};
+        use pulsebeam_core::dd::evidence::{DecodeTarget, TargetSet};
         let ssrc = NonZeroU32::new(0x0506_0708 + generation).unwrap();
         let media_binding = MediaBinding::new(Profile::Av1, 1, ssrc, dd.bit()).unwrap();
         let parent = control.reserve_wan_binding(right.id).unwrap();
@@ -1254,22 +1256,34 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         if let Some(stale) = &held {
             assert!(!writer.accepts_live(now, stale.as_ref()));
         }
+        // Target 2 is required in the RFC example. Neither the new relay nor
+        // the rerouted relay has received this fragment's template.
+        assert!(writer.update_demand(VersionedUpdate {
+            generation: NonZeroU64::MIN,
+            update: Update::Lease {
+                projection: Projection::from_targets(TargetSet::single(
+                    DecodeTarget::new(2).unwrap()
+                )),
+                expires: now + crate::fabric::target_demand::MAX_LEASE,
+            },
+        }));
+        crate::fabric::turn(&mut actor);
         let position = start + u64::from(generation);
         let packet = FabricPacket::new(
             Header {
                 profile: Profile::Av1,
-                marker: true,
+                marker: false,
                 position: pulsebeam_core::fabric::canonical::Position::new(position).unwrap(),
                 timestamp: generation * 9000,
             },
             &[Extension {
                 kind: dd,
-                value: &[0xc0, 0, 0],
+                value: &[0, 0, 42, 0x22, 0x60],
             }],
-            vec![1; 1186].into(),
+            vec![1; 1182].into(),
         )
         .unwrap()
-        .with_target_count(1)
+        .with_target_count(3)
         .unwrap();
         assert_eq!(MediaBinding::protected_len(&packet), Ok(1230));
         let prepared = left.prepare(now, sender, &packet).unwrap();
@@ -1307,9 +1321,8 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
             crate::fabric::turn(&mut actor);
             assert_eq!(retired.try_recv().unwrap(), None);
         } else if generation == 3 {
-            use crate::fabric::target_demand::{Update, VersionedUpdate};
             assert!(writer.update_demand(VersionedUpdate {
-                generation: NonZeroU64::MIN,
+                generation: NonZeroU64::new(2).unwrap(),
                 update: Update::Withdraw,
             }));
             crate::fabric::turn(&mut actor);
@@ -1323,12 +1336,15 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
             media_binding: downstream,
         };
         let emitted = onward.egress.emitted_original(now, &route, position);
-        if generation != 2 {
+        if generation == 1 || generation == 3 {
             assert_eq!(sent, 0);
             assert!(emitted.is_none());
         } else {
             assert_eq!(sent, 1230);
             assert!(emitted.unwrap().packet.same_content(&packet));
+            if generation == 0 {
+                parent.fence();
+            }
         }
     }
 }

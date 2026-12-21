@@ -1555,7 +1555,7 @@ async fn prove_weighted(
     feed_a.close().await?;
     let b_only = [(&receiver_b, true)];
     let relay_b = [0, 0, 1, 0, 1];
-    // Observe child withdrawal before the independently expiring WAN windows roll over.
+    // Observe child withdrawal before the independent WAN leases expire.
     tokio::time::sleep(Duration::from_millis(1200)).await;
     world.probe("relay-b", &b_only, relay_b).await?;
 
