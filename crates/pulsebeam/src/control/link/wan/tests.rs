@@ -373,7 +373,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         Header {
             profile: Profile::Opaque,
             marker: true,
-            sequence: 0x18000,
+            position: 0x18000u32.into(),
             timestamp: 0,
         },
         &[],
@@ -677,7 +677,10 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert!(sender_lane.is_ready() && receiver_lane.is_ready());
     let old_packet = OwnedPacket::new(
         Header {
-            sequence: packet.header().sequence + 1,
+            position: pulsebeam_core::fabric::canonical::Position::new(
+                packet.header().position.get() + 1,
+            )
+            .unwrap(),
             ..packet.header()
         },
         &[],

@@ -250,7 +250,7 @@ fn exercise_channel_pressure(described: bool) {
         let image = FabricPacket::new(
             Header {
                 profile: Profile::Opaque,
-                sequence,
+                position: sequence.into(),
                 marker,
                 timestamp,
             },
@@ -473,7 +473,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
                 FabricPacket::new(
                     Header {
                         profile: Profile::Opaque,
-                        sequence: rtp.sequence.into(),
+                        position: u32::from(rtp.sequence).into(),
                         marker: rtp.marker,
                         timestamp: rtp.timestamp,
                     },

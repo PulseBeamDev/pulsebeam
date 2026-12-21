@@ -457,7 +457,7 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
                 Header {
                     profile: Profile::H264,
                     marker: true,
-                    sequence: u32::try_from(position & u64::from(u32::MAX)).unwrap(),
+                    position: pulsebeam_core::fabric::canonical::Position::new(position).unwrap(),
                     timestamp: 9000,
                 },
                 &[Extension {
@@ -833,12 +833,12 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
         .driver
         .stage(now.into_std(), left.binding(), spec, window, None)
         .unwrap();
-    let packet = |sequence, len| {
+    let packet = |sequence: u32, len| {
         FabricPacket::new(
             Header {
                 profile: Profile::H264,
                 marker: true,
-                sequence,
+                position: sequence.into(),
                 timestamp: 9000,
             },
             &[],
@@ -1201,7 +1201,7 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
             Header {
                 profile: Profile::Av1,
                 marker: true,
-                sequence: u32::try_from(position).unwrap(),
+                position: pulsebeam_core::fabric::canonical::Position::new(position).unwrap(),
                 timestamp: generation * 9000,
             },
             &[Extension {

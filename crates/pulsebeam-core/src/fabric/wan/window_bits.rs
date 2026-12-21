@@ -11,11 +11,6 @@ pub(super) fn position(start: u64, sequence: u16) -> Option<u64> {
     (start_for(position) == start).then_some(position)
 }
 
-pub(super) fn low32(position: u64) -> u32 {
-    let [_, _, _, _, a, b, c, d] = position.to_be_bytes();
-    u32::from_be_bytes([a, b, c, d])
-}
-
 pub(super) fn valid_policy(forms: u8, emission: u16) -> bool {
     forms & !3 == 0 && emission & !KNOWN_EXTENSIONS == 0 && (forms != 0 || emission == 0)
 }

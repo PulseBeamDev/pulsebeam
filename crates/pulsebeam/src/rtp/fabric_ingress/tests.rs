@@ -208,7 +208,7 @@ fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
         let image = pulsebeam_core::fabric::OwnedPacket::new(
             pulsebeam_core::fabric::Header {
                 profile: Profile::Opaque,
-                sequence: 3,
+                position: 3u32.into(),
                 timestamp: 48_000,
                 marker: true,
             },

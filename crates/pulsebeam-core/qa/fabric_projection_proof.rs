@@ -11,10 +11,6 @@ fn window_coordinates() {
         window_bits::start_for(full) == expected_start,
         "exact aligned window start"
     );
-    assert!(
-        u64::from(window_bits::low32(full)) == full % 0x1_0000_0000,
-        "exact low sequence bits"
-    );
 
     // The 16-bit sequence repeats twice as slowly as the window advances.
     // A cycle has exactly one congruent coordinate, or none in this half.

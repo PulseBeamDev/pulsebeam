@@ -199,13 +199,6 @@ pub(super) struct Media {
     origin: Option<Origin>,
 }
 
-fn projected(packet: &OwnedPacket, position: u64) -> OwnedPacket {
-    let [.., a, b, c, d] = position.to_be_bytes();
-    packet
-        .clone()
-        .with_position(u32::from_be_bytes([a, b, c, d]), packet.header().timestamp)
-}
-
 impl Media {
     fn repair(
         now: Instant,
@@ -223,7 +216,7 @@ impl Media {
             },
             queued_at: now,
             position,
-            packet: projected(packet, position),
+            packet: packet.clone(),
             mode: MediaMode::Rtx(Box::new(request)),
             origin: None,
         }
@@ -637,7 +630,7 @@ impl WanTx {
                         expires,
                     }),
                     position,
-                    projected(&packet.image, position),
+                    packet.image.clone(),
                 )
             })
     }

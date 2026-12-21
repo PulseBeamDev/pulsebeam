@@ -17,7 +17,7 @@ fn packet(sequence: u32, bytes: &[u8]) -> OwnedPacket {
         Header {
             profile: Profile::H264,
             marker: false,
-            sequence,
+            position: sequence.into(),
             timestamp: 90,
         },
         &[],
@@ -108,7 +108,7 @@ fn write_dd_test_packet(
         Header {
             profile,
             marker: true,
-            sequence,
+            position: sequence.into(),
             timestamp,
         },
         &[Extension {
@@ -420,7 +420,7 @@ fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
             Header {
                 profile: Profile::Av1,
                 marker: true,
-                sequence: u32::try_from(position).unwrap(),
+                position: pulsebeam_core::fabric::canonical::Position::new(position).unwrap(),
                 timestamp: 9000,
             },
             &[Extension {
@@ -477,7 +477,7 @@ fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
     assert_eq!(offer(107, false, MAX_GCM_RTP_BYTES - 20, requested).0, 1);
     let (position, packet) = fixture.take_packet().unwrap();
     assert_eq!(position, 105);
-    assert_eq!(packet.header().sequence, 105);
+    assert_eq!(packet.header().position.get(), 107);
     assert_eq!(Window::protected_len(&packet), Ok(1232));
 
     offer(108, true, 100, requested);

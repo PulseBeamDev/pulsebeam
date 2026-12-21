@@ -572,7 +572,7 @@ async fn one_publication_projects_independent_targets_across_wrap() {
                 Header {
                     profile,
                     marker: !spatial || seq != 101,
-                    sequence: seq,
+                    position: seq.into(),
                     timestamp: timestamp(seq),
                 },
                 &[Extension {
@@ -713,7 +713,7 @@ fn wan_av1_entry_waits_for_the_selected_picture_end() {
             Header {
                 profile: Profile::Av1,
                 marker: index == 1,
-                sequence,
+                position: sequence.into(),
                 timestamp: 9000,
             },
             &[Extension {

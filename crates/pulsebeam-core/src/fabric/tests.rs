@@ -8,11 +8,11 @@ use ExtensionKind::*;
 use Profile::*;
 
 #[test]
-fn source_content_includes_timestamp() {
+fn source_content_includes_timestamp_and_full_position() {
     let header = Header {
         profile: H264,
         marker: true,
-        sequence: 55,
+        position: 55u32.into(),
         timestamp: 99,
     };
     let packet = FabricPacket::new(header, &[], [42]).unwrap();
@@ -26,6 +26,16 @@ fn source_content_includes_timestamp() {
     )
     .unwrap();
     assert!(!packet.same_content(&conflict));
+    let later_cycle = FabricPacket::new(
+        Header {
+            position: canonical::Position::new((1 << 32) + 55).unwrap(),
+            ..header
+        },
+        &[],
+        [42],
+    )
+    .unwrap();
+    assert!(!packet.same_content(&later_cycle));
 }
 
 #[test]
@@ -52,11 +62,11 @@ fn projections_preserve_every_legal_extension_subset() {
         (Av1, 0b1111_1011),
     ] {
         let payload = &[0x65; 22][..];
-        for position in [0xffff_ffff, 0x1_0000_0000, u64::MAX] {
+        for position in [0xffff_ffff, 0x1_0000_0000, (1 << 48) - 1] {
             let header = Header {
                 profile,
                 marker: position % 2 == 0,
-                sequence: u32::try_from(position & u64::from(u32::MAX)).unwrap(),
+                position: crate::fabric::canonical::Position::new(position).unwrap(),
                 timestamp: 0xf234_5678,
             };
             for dd in [16, 17] {
@@ -168,7 +178,7 @@ fn rejects_invalid_source_extension_values_and_duplicate_kinds() {
     let header = Header {
         profile: H264,
         marker: false,
-        sequence: 0,
+        position: 0u32.into(),
         timestamp: 0,
     };
     for (kind, value) in [

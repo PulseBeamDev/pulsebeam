@@ -20,8 +20,8 @@ use super::{
 
 mod window_bits;
 
+use super::canonical::Position;
 pub use window_bits::WINDOW_SPAN;
-use window_bits::low32;
 
 pub const TIMING_REVISION: u8 = 1;
 pub const WINDOW_TUPLE_BYTES: usize = 17;
@@ -97,7 +97,10 @@ impl Window {
         ssrc: NonZeroU32,
         emission: u16,
     ) -> Result<Self, WireError> {
-        if Self::start_for(start) != start || !window_bits::valid_policy(forms, emission) {
+        if Position::new(start).is_none()
+            || Self::start_for(start) != start
+            || !window_bits::valid_policy(forms, emission)
+        {
             return Err(WireError::Window);
         }
         for id in 2..=9 {
@@ -238,7 +241,7 @@ impl Window {
                 header: Header {
                     profile: self.profile,
                     marker: pt & 0x80 != 0,
-                    sequence: low32(position),
+                    position: Position::new(position).ok_or(WireError::Window)?,
                     timestamp: u32::from_be_bytes([*c, *d, *e, *f]),
                 },
                 form,
@@ -269,7 +272,7 @@ impl Window {
     ) -> Result<usize, WireError> {
         let header = packet.header();
         if !self.contains(position)
-            || header.sequence != low32(position)
+            || !self.contains(header.position.get())
             || header.profile != self.profile
         {
             return Err(WireError::Window);
@@ -289,7 +292,7 @@ impl Window {
             .get_mut(..len)
             .and_then(|out| out.split_at_mut_checked(header_len))
             .ok_or(WireError::OutputTooSmall)?;
-        let [_, _, a, b] = header.sequence.to_be_bytes();
+        let [.., a, b] = position.to_be_bytes();
         let [c, d, e, f] = header.timestamp.to_be_bytes();
         let [i, j, k, l] = self.ssrc.get().to_be_bytes();
         let pt = self.payload_types()[0] | (u8::from(header.marker) << 7);

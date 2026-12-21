@@ -6,7 +6,7 @@ fn packet<'a>(profile: Profile, extensions: &[Extension<'a>]) -> FabricPacket<&'
         Header {
             profile,
             marker: true,
-            sequence: 6,
+            position: 6u32.into(),
             timestamp: 7,
         },
         extensions,

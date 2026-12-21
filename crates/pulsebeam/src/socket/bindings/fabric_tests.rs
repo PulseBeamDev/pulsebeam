@@ -62,12 +62,13 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
         )
         .unwrap();
 
+    let position = (1 << 32) | 0x7fff;
     let packet = || {
         FabricPacket::new(
             Header {
                 profile: Profile::Opus,
                 marker: false,
-                sequence: 0x7fff,
+                position: pulsebeam_core::fabric::canonical::Position::new(position).unwrap(),
                 timestamp: 0,
             },
             &[],
@@ -75,7 +76,6 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
         )
         .unwrap()
     };
-    let position = (1 << 32) | 0x7fff;
     let received = |packet,
                     window: pulsebeam_core::fabric::wan::Window,
                     position,
@@ -135,11 +135,11 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
         pulsebeam_core::fabric::wan::Window::new(Profile::Opus, next_start, 0, next_ssrc, 0)
             .unwrap();
 
-    let next_image = |position, sequence| {
+    let next_image = |position| {
         received(
             FabricPacket::new(
                 Header {
-                    sequence,
+                    position: pulsebeam_core::fabric::canonical::Position::new(position).unwrap(),
                     ..packet().header()
                 },
                 &[],
@@ -151,12 +151,12 @@ fn imported_images_retain_their_exact_parent_across_window_rollover() {
             adjacent.clone(),
         )
     };
-    let incoming = next_image(next_start, 0x8000);
+    let incoming = next_image(next_start);
     publisher.publish(incoming);
     crate::fabric::turn(&mut actor);
     assert_eq!(inbox.try_receive().unwrap().packet.position, next_start);
     binding.fence();
-    let following = next_image(next_start + 1, 0x8001);
+    let following = next_image(next_start + 1);
     assert!(!image().live(now));
     assert!(following.live(now));
     publisher.publish(image());

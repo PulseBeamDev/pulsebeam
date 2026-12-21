@@ -228,7 +228,7 @@ async fn prove_regional_lanes() {
         Header {
             profile: Profile::Opaque,
             marker: true,
-            sequence: u32::try_from(window.start()).unwrap(),
+            position: pulsebeam_core::fabric::canonical::Position::new(window.start()).unwrap(),
             timestamp: 1,
         },
         &[],

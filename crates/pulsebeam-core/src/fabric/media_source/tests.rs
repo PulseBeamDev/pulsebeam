@@ -525,7 +525,7 @@ fn authenticated_anchors_and_clock_ambiguity_leave_raw_timestamp_intact() {
     );
     let first = source.admit(now, now, 1, media(false, 0, &[])).unwrap();
     assert!(
-        matches!(first, Admission::Media { sequence: 0x1_0000_0001, packet, .. } if packet.header().sequence == 1)
+        matches!(first, Admission::Media { sequence: 0x1_0000_0001, packet, .. } if packet.header().position.get() == 0x1_0000_0001)
     );
     assert_eq!(source.extended_timestamp(0), Some(0x1_0000_0000));
     let half = 1 << 31;

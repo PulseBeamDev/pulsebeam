@@ -1917,7 +1917,7 @@ async fn prove_stock_video_on_capped_udp(profile: pulsebeam_core::fabric::Profil
                     let header = packet.header();
                     assert_eq!(header.profile, profile);
                     crossed_payloads.push((
-                        header.sequence,
+                        header.position.get(),
                         packet.payload().to_vec(),
                         packet.source_protected_bytes(),
                     ));
@@ -1958,7 +1958,7 @@ async fn prove_stock_video_on_capped_udp(profile: pulsebeam_core::fabric::Profil
             for ((sequence, payload, protected), expected_payload) in
                 crossed_payloads.iter().zip(&probe_payloads)
             {
-                let sequence = u16::try_from(sequence & u32::from(u16::MAX)).unwrap();
+                let sequence = u16::try_from(sequence & u64::from(u16::MAX)).unwrap();
                 assert_eq!(payload, expected_payload);
                 assert_eq!(
                     usize::from(protected.unwrap().get()),
@@ -2851,7 +2851,7 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
                 Header {
                     profile: Profile::H264,
                     marker: *marker,
-                    sequence,
+                    position: sequence.into(),
                     timestamp,
                 },
                 dd.as_slice(),
@@ -3959,7 +3959,7 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
         let image = OwnedPacket::new(
             Header {
                 profile: Profile::H264,
-                sequence,
+                position: sequence.into(),
                 timestamp: 3000 * sequence,
                 marker: true,
             },
@@ -4399,12 +4399,12 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     pair.connect(fixture.receiver());
     let clock_rate = profile.clock_rate();
     let payload = |sequence: u32| [0xf8, 0xff, sequence.to_le_bytes()[0]];
-    let packet = |sequence, timestamp, marker| {
+    let packet = |sequence: u32, timestamp, marker| {
         FabricPacket::new(
             Header {
                 profile,
                 marker,
-                sequence,
+                position: sequence.into(),
                 timestamp,
             },
             &[],

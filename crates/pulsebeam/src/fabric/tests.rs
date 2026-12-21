@@ -100,7 +100,7 @@ fn packet(position: u32, raw: Option<&[u8]>) -> SharedPacket {
             Header {
                 profile: Profile::H264,
                 marker: true,
-                sequence: position,
+                position: position.into(),
                 timestamp: 1000,
             },
             dd.as_slice(),
@@ -387,7 +387,7 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
                 Header {
                     profile: Profile::Av1,
                     marker: true,
-                    sequence: position.into(),
+                    position: u32::from(position).into(),
                     timestamp: u32::from(position) * 3000,
                 },
                 &[Extension {
@@ -964,13 +964,13 @@ async fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
     let publisher = actor
         .create_publisher(Emission::OPAQUE, None, Some(0), limit, None)
         .unwrap();
-    let record = |sequence, bytes: usize| {
+    let record = |sequence: u32, bytes: usize| {
         Packet::local(
             pulsebeam_core::fabric::FabricPacket::new(
                 Header {
                     profile: Profile::Opaque,
                     marker: true,
-                    sequence,
+                    position: sequence.into(),
                     timestamp: 1_000,
                 },
                 &[],

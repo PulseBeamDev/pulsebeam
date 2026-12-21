@@ -12,7 +12,7 @@ fn live_packet_matches_literal_layout_and_uses_installed_position() {
     let header = Header {
         profile: Profile::H264,
         marker: true,
-        sequence: 0x18000,
+        position: 0x18000u32.into(),
         timestamp: 0x0102_0304,
     };
     let packet = FabricPacket::new(header, &[], [0x65, 0x88]).unwrap();
@@ -100,7 +100,7 @@ fn protected_wan_primary_can_grow_within_the_path_envelope() {
         Header {
             profile: Profile::Opus,
             marker: false,
-            sequence: 1,
+            position: 1u32.into(),
             timestamp: 960,
         },
         &[],
@@ -153,7 +153,7 @@ fn check_envelope(profile: Profile, cap: usize) {
         if len > cap {
             assert_eq!(window.decode(&image), Err(WireError::Oversize));
             let header = Header {
-                sequence: 0x18002,
+                position: 0x18002u32.into(),
                 profile,
                 marker: false,
                 timestamp: 0,

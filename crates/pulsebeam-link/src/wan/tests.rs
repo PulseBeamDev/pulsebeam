@@ -5,11 +5,10 @@ use super::*;
 use pulsebeam_core::fabric::{Header, Profile};
 
 fn sample(position: u64, value: u8) -> OwnedPacket {
-    let [a, b, c, d, ..] = position.to_le_bytes();
     OwnedPacket::new(
         Header {
             profile: Profile::Opaque,
-            sequence: u32::from_le_bytes([a, b, c, d]),
+            position: pulsebeam_core::fabric::canonical::Position::new(position).unwrap(),
             timestamp: 0x01020304,
             marker: false,
         },
@@ -149,7 +148,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     let mut wire = Wire::new();
     let window = Window::new(
         Profile::Opaque,
-        (1 << 48) | 0x18000,
+        (1 << 47) | 0x18000,
         1,
         NonZeroU32::new(0x05060708).unwrap(),
         0,

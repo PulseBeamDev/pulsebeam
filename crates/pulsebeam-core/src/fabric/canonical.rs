@@ -7,6 +7,13 @@ use super::Profile;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Position([u8; 6]);
 
+impl From<u32> for Position {
+    fn from(value: u32) -> Self {
+        let [a, b, c, d] = value.to_be_bytes();
+        Self([0, 0, a, b, c, d])
+    }
+}
+
 impl Position {
     pub const fn new(n: u64) -> Option<Self> {
         match n.to_be_bytes() {

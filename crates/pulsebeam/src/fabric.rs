@@ -1975,12 +1975,7 @@ impl Driver {
     ) {
         let source = &slot.source;
         let header = packet.image.header();
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "the image carries the low 32 bits of the extended source position"
-        )]
-        let sequence = packet.position as u32;
-        if !source.is_live() || header.sequence != sequence || !packet.live(now) {
+        if !source.is_live() || header.position.get() != packet.position || !packet.live(now) {
             return;
         }
         let key = source.0.key;

@@ -213,10 +213,10 @@ impl<T: Clone> MediaIdentity<T> {
                 return Err(Rejected::Epoch);
             }
         };
-        if super::canonical::Position::new(sequence).is_none() {
+        let Some(position) = super::canonical::Position::new(sequence) else {
             self.fenced = true;
             return Err(Rejected::Epoch);
-        }
+        };
         // Only an advancing, replay-checked primary carrying media may resume
         // an idle binding. RTX's independent SRTP index proves no primary position.
         let prepared = self
@@ -234,16 +234,11 @@ impl<T: Clone> MediaIdentity<T> {
         let (packet, primary) = match input {
             Input::PrimaryPadding => (None, true),
             Input::Media(copy) => {
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    reason = "RFC #275 carries only the low 32 bits on wire"
-                )]
-                let wire_sequence = sequence as u32;
                 let packet = FabricPacket::pack(
                     Header {
                         profile: self.profile,
                         marker: copy.marker,
-                        sequence: wire_sequence,
+                        position,
                         timestamp: copy.timestamp,
                     },
                     copy.extensions,

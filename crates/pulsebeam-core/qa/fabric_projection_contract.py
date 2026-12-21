@@ -15,7 +15,7 @@ from proof_resources import measure
 
 CLAIMS = {
     "window_coordinates": (
-        ("exact aligned window start", "exact low sequence bits",
+        ("exact aligned window start",
          "exact full position in the selected half-window"),
         ("final position without overflow", "rollover rejected in previous window",
          "rollover admitted in next window"),

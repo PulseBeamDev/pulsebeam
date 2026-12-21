@@ -152,7 +152,7 @@ pub struct Extension<'a> {
 pub struct Header {
     pub profile: Profile,
     pub marker: bool,
-    pub sequence: u32,
+    pub position: canonical::Position,
     pub timestamp: u32,
 }
 
@@ -304,7 +304,7 @@ impl<P: AsRef<[u8]>, E: AsRef<[u8]>> FabricPacket<P, E> {
     pub fn same_content(&self, other: &Self) -> bool {
         self.header.profile == other.header.profile
             && self.header.marker == other.header.marker
-            && self.header.sequence == other.header.sequence
+            && self.header.position == other.header.position
             && self.header.timestamp == other.header.timestamp
             && self.payload() == other.payload()
             && if self.form == other.form {
@@ -325,14 +325,6 @@ impl<P: AsRef<[u8]>, E: AsRef<[u8]>> FabricPacket<P, E> {
             source_protected_bytes: self.source_protected_bytes,
             wan_received_bytes: self.wan_received_bytes,
         }
-    }
-
-    /// Set a packet's position in a new binding without changing its body.
-    #[must_use]
-    pub fn with_position(mut self, sequence: u32, timestamp: u32) -> Self {
-        self.header.sequence = sequence;
-        self.header.timestamp = timestamp;
-        self
     }
 
     /// Set the canonical timestamp on a newly admitted endpoint media image,

@@ -102,11 +102,13 @@ impl DirectDataSource {
         ) else {
             return;
         };
-        let [a, b, c, d, ..] = position.to_le_bytes();
+        let Some(original) = pulsebeam_core::fabric::canonical::Position::new(position) else {
+            return;
+        };
         let Ok(image) = FabricPacket::new(
             Header {
                 profile: Profile::Opaque,
-                sequence: u32::from_le_bytes([a, b, c, d]),
+                position: original,
                 marker: packet.marker,
                 timestamp: packet.timestamp,
             },
