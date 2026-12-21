@@ -84,15 +84,13 @@ PROOFS = {
         ("--harness", "extend_across_wrap", *KANI_FLAGS, *KANI_TARGET, "unwind=4"), KANI_TOOLS,
         ("extend_across_wrap: assertion: extension preserves consecutive coordinates",
          "extend_across_wrap: cover: sequence wrap reached")),
-    "//crates/pulsebeam-core:fabric_projection_bits": Proof("kani", (
-        "crates/pulsebeam-core/qa/fabric_projection_proof.rs",
-        "crates/pulsebeam-core/src/fabric/wan/window_bits.rs"),
-        (*KANI_FLAGS, *KANI_TARGET, "window_coordinates", "window_policy"), KANI_TOOLS,
-        ("window_coordinates: exact aligned window start",
-         "window_coordinates: exact low sequence bits", "window_coordinates: exact full position in the selected half-window",
-         "window_coordinates: final position without overflow", "window_coordinates: rollover rejected in previous window",
-         "window_coordinates: rollover admitted in next window", "window_policy: exact WAN form and registry bit boundaries",
-         "window_policy: all registered IDs allowed by bit gate", "window_policy: hop extension not in emission mask")),
+    "//crates/pulsebeam-core:fabric_selection_bits": Proof("kani", (
+        "crates/pulsebeam-core/qa/fabric_selection_proof.rs",
+        "crates/pulsebeam-core/src/fabric/canonical/selection.rs"),
+        (*KANI_FLAGS, *KANI_TARGET, "branch"), KANI_TOOLS,
+        ("branch: priority and invalid selection match current authorized targets",
+         "branch: whole all-zero vector", "branch: out-of-range mixed selection",
+         "branch: target 31 protected", "branch: carrier withdrawn", "branch: carrier requested")),
     "//crates/pulsebeam-core:media_identity_window_proof": Proof("kani", (
         "crates/pulsebeam-core/qa/media_identity_window_proof.rs",
         "crates/pulsebeam-core/src/fabric/media_source/window.rs",

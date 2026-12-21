@@ -126,7 +126,7 @@ qa_test_gate(
         "//crates/pulsebeam:ticket_ledger_proof",
         "//crates/pulsebeam-auth:grant_projection_proof",
         "//crates/pulsebeam-clock:affine_time_proof",
-        "//crates/pulsebeam-core:fabric_projection_bits",
+        "//crates/pulsebeam-core:fabric_selection_bits",
         "//crates/pulsebeam-core:media_identity_window_proof",
         "//crates/pulsebeam-core:rtp_serial_proof",
         "//crates/pulsebeam-dtls:association_state_proof",

@@ -110,19 +110,19 @@ standalone_kani_test(
 )
 
 standalone_kani_test(
-    name = "fabric_projection_bits",
-    main = "qa/fabric_projection_contract.py",
+    name = "fabric_selection_bits",
+    main = "qa/fabric_selection_contract.py",
     sources = {
-        "harness": "qa/fabric_projection_proof.rs",
-        "window-bits": "src/fabric/wan/window_bits.rs",
+        "harness": "qa/fabric_selection_proof.rs",
+        "selection": "src/fabric/canonical/selection.rs",
     },
     deps = ["//tools:kani_runner"],
 )
 
-# Structural round trips use the full crate; Kani quantifies the shared bit projections.
+# Wire parsing uses the full crate; Kani quantifies packet-local branch decisions.
 test_suite(
-    name = "fabric_projection_proof",
-    tests = [":fabric_projection_bits", ":unit_tests"],
+    name = "fabric_selection_proof",
+    tests = [":fabric_selection_bits", ":unit_tests"],
 )
 
 rust_test(

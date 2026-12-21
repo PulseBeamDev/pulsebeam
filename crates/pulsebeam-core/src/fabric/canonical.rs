@@ -28,39 +28,15 @@ impl Position {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Priority {
-    Prune,
-    ShedFirst,
-    Ordinary,
-    Protect,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Decision {
-    pub priority: Priority,
-    pub invalid_selection: bool,
-}
+mod selection;
+use selection::Classification;
+pub use selection::{Decision, Priority, Selection};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dependencies<'a> {
     count: u8,
     bytes: &'a [u8],
     classification: Classification,
-}
-
-/// Packet-local routing facts retained across pacing without retaining the payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Selection {
-    count: u8,
-    classification: Classification,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Classification {
-    Ordinary,
-    Carrier,
-    Explicit { discardable: u32, protected: u32 },
 }
 
 impl<'a> Dependencies<'a> {
@@ -133,45 +109,6 @@ impl<'a> Dependencies<'a> {
             n => n.strict_add(11),
         }
         .next_multiple_of(4)
-    }
-}
-
-impl Selection {
-    /// Caller supplies the current authorized branch selection. Zero withdraws it.
-    pub fn select(self, demand: u32) -> Option<Decision> {
-        if demand == 0 {
-            return None;
-        }
-        let result = |priority| {
-            Some(Decision {
-                priority,
-                invalid_selection: false,
-            })
-        };
-        let (discardable, protected) = match self.classification {
-            Classification::Carrier => return result(Priority::Protect),
-            Classification::Ordinary => return result(Priority::Ordinary),
-            Classification::Explicit {
-                discardable,
-                protected,
-            } => (discardable, protected),
-        };
-        let whole = demand == u32::MAX;
-        if !whole && demand.checked_shr(u32::from(self.count)).unwrap_or(0) != 0 {
-            return Some(Decision {
-                priority: Priority::Ordinary,
-                invalid_selection: true,
-            });
-        }
-        result(if protected & demand != 0 {
-            Priority::Protect
-        } else if discardable & demand != 0 {
-            Priority::ShedFirst
-        } else if whole {
-            Priority::Ordinary
-        } else {
-            Priority::Prune
-        })
     }
 }
 
