@@ -44,6 +44,7 @@ fn source(positions: u16, anchors: Anchors) -> MediaIdentity<OwnedPacket> {
 
 fn media<'a>(repair: bool, timestamp: u32, extensions: &'a [Extension<'a>]) -> Input<'a> {
     Input::Media(MediaCopy {
+        target_count: None,
         is_repair: repair,
         marker: true,
         timestamp,
@@ -58,6 +59,41 @@ fn dd(value: &[u8]) -> Extension<'_> {
         kind: ExtensionKind::DependencyDescriptor,
         value,
     }
+}
+
+#[test]
+fn verified_target_count_is_stable_and_invalid_vectors_do_not_claim_positions() {
+    let mut source = source(8, Anchors::default());
+    let now = Instant::now();
+    let compact = [dd(&[0, 0, 1])];
+    let explicit = [dd(&[0, 0, 2, 0x20])];
+    let mut offer = |position, extensions: &[Extension<'_>], target_count| {
+        let Input::Media(mut copy) = media(false, 1, extensions) else {
+            unreachable!()
+        };
+        copy.target_count = target_count;
+        let Admission::Media { packet, .. } =
+            source.admit(now, now, position, Input::Media(copy))?
+        else {
+            unreachable!()
+        };
+        Ok(packet
+            .dependencies()
+            .map(crate::fabric::canonical::Dependencies::count))
+    };
+    assert_eq!(offer(1, &compact, None), Ok(Err(WireError::ExtensionValue)));
+    assert_eq!(
+        offer(2, &explicit, Some(2)),
+        Err(Rejected::Wire(WireError::ExtensionValue))
+    );
+    assert_eq!(offer(2, &compact, Some(3)), Ok(Ok(3)));
+    assert_eq!(offer(3, &compact, None), Ok(Ok(3)));
+    assert_eq!(offer(5, &compact, None), Ok(Err(WireError::ExtensionValue)));
+    assert_eq!(offer(6, &compact, None), Ok(Err(WireError::ExtensionValue)));
+    assert_eq!(offer(7, &compact, Some(3)), Ok(Ok(3)));
+    assert_eq!(offer(8, &[], None), Ok(Ok(0)));
+    assert_eq!(offer(9, &compact, Some(2)), Err(Rejected::Conflict));
+    assert_eq!(offer(10, &compact, Some(3)), Err(Rejected::Fenced));
 }
 
 #[test]
@@ -415,6 +451,7 @@ fn padding_identity_and_current_wire_validation_precede_mutation() {
     let now = Instant::now();
     let mut source = source(4, Anchors::default());
     let empty = Input::Media(MediaCopy {
+        target_count: None,
         is_repair: false,
         marker: false,
         timestamp: 25,

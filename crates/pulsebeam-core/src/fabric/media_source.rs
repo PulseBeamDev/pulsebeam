@@ -41,6 +41,8 @@ pub struct Anchors {
 }
 
 pub struct MediaCopy<'a> {
+    /// Verified by the publisher from a structure or a fixed source mapping.
+    pub target_count: Option<u8>,
     pub is_repair: bool,
     pub marker: bool,
     pub timestamp: u32,
@@ -78,6 +80,8 @@ pub enum Rejected {
 /// handle beside the copy evidence so validation cannot consult a later route.
 pub struct MediaIdentity<T> {
     profile: Profile,
+    target_count: Option<u8>,
+    next_described: Option<u64>,
     limits: Limits,
     window: Window,
     last_progress: Option<Instant>,
@@ -134,6 +138,8 @@ impl<T: Clone> MediaIdentity<T> {
         }
         Some(Self {
             profile,
+            target_count: None,
+            next_described: None,
             window: Window {
                 high: anchors.sequence,
                 resume_floor: 0,
@@ -246,6 +252,30 @@ impl<T: Clone> MediaIdentity<T> {
                     copy.extension_width,
                 )
                 .map_err(Rejected::Wire)?;
+                let described = copy
+                    .extensions
+                    .iter()
+                    .any(|ext| ext.kind == ExtensionKind::DependencyDescriptor);
+                // A lost source packet can hide a replacement structure. Do not
+                // lend the previous mapping to an unqualified suffix across a gap.
+                let continuous = self
+                    .target_count
+                    .filter(|_| self.next_described == Some(sequence));
+                let packet = match (described, copy.target_count.or(continuous)) {
+                    (true, Some(count)) => {
+                        let packet = packet.with_target_count(count).map_err(Rejected::Wire)?;
+                        if self.target_count.is_some_and(|previous| previous != count) {
+                            self.fenced = true;
+                            return Err(Rejected::Conflict);
+                        }
+                        packet
+                    }
+                    (false, _) if copy.target_count.is_some() => {
+                        return Err(Rejected::Wire(WireError::ExtensionValue));
+                    }
+                    // Unqualified client copies remain local; they have no peer image.
+                    _ => packet,
+                };
                 (Some(packet), !copy.is_repair)
             }
         };
@@ -279,6 +309,11 @@ impl<T: Clone> MediaIdentity<T> {
         // even though it has no Fabric representation.
         let newer = self.window.high != prepared.high;
         if newer {
+            self.next_described = match &packet {
+                Some(packet) if packet.target_count != 0 => sequence.checked_add(1),
+                None if self.next_described == Some(sequence) => sequence.checked_add(1),
+                _ => None,
+            };
             self.window = prepared;
             self.last_progress = Some(self.last_progress.map_or(arrival, |last| last.max(arrival)));
             let oldest = self.oldest();
@@ -291,6 +326,9 @@ impl<T: Clone> MediaIdentity<T> {
             }
         }
         if let Some(packet) = &packet {
+            if packet.target_count != 0 {
+                self.target_count = Some(packet.target_count);
+            }
             let raw = packet.header().timestamp;
             self.clock = match self.clock {
                 Clock::Unanchored => Clock::Tracking(u64::from(raw)),

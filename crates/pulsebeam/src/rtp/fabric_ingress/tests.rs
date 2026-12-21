@@ -622,6 +622,7 @@ fn endpoint_identity_uses_one_original_across_retry_wrap_and_cutoff() {
             position: Position::LowSequence(sequence),
             protected_bytes: NonZeroU16::new(protected_bytes),
             media: Normalized {
+                target_count: None,
                 payload,
                 marker: true,
                 timestamp: 30,

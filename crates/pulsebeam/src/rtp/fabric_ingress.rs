@@ -564,6 +564,7 @@ struct Wire<'a> {
 }
 
 struct Normalized<'a> {
+    target_count: Option<u8>,
     payload: &'a [u8],
     is_repair: bool,
     marker: bool,
@@ -578,6 +579,7 @@ impl Normalized<'_> {
             Input::PrimaryPadding
         } else {
             Input::Media(MediaCopy {
+                target_count: self.target_count,
                 is_repair: self.is_repair,
                 marker: self.marker,
                 timestamp: self.timestamp,
@@ -621,6 +623,7 @@ fn normalize<'a>(
     if wire.first_csrc.is_some() && !binding.allow_csrc_stripping {
         return Err(DropReason::MixerAttribution);
     }
+    let mut target_count = None;
     let mut seen = 0_u16;
     let mut extensions = ArrayVec::<_, 8>::new();
     for (id, value) in elements {
@@ -640,8 +643,10 @@ fn normalize<'a>(
         if kind == ExtensionKind::DependencyDescriptor {
             kind.validate(profile, value)
                 .map_err(|error| DropReason::Admission(Rejected::Wire(error)))?;
-            pulsebeam_core::dd::evidence::parse_independent(value)
-                .map_err(DropReason::InvalidDependencyDescriptor)?;
+            target_count = pulsebeam_core::dd::evidence::parse_independent(value)
+                .map_err(DropReason::InvalidDependencyDescriptor)?
+                .and_then(|dd| dd.attached_structure)
+                .map(|structure| structure.decode_target_count);
         }
         extensions
             .try_push(Extension { kind, value })
@@ -669,6 +674,7 @@ fn normalize<'a>(
             Ok(Some((
                 wire.header.sequence,
                 Normalized {
+                    target_count: None,
                     payload: &[],
                     is_repair: false,
                     marker: wire.header.marker,
@@ -687,6 +693,7 @@ fn normalize<'a>(
     Ok(Some((
         sequence,
         Normalized {
+            target_count,
             is_repair: wire.is_repair,
             marker: wire.header.marker,
             timestamp: wire.header.timestamp,
