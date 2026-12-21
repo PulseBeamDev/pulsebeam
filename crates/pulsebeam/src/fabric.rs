@@ -1,7 +1,7 @@
 //! In-process Fabric. Each publication service owns its history and match graph.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     io,
     num::{NonZeroU64, NonZeroUsize},
@@ -964,8 +964,8 @@ impl Packet {
         let Some(parent) = &self.parent else {
             return Some(expires);
         };
-        (parent.path.cutoff.is_live()
-            && parent.window.contains(self.position)
+        (self.image.header().position.get() == self.position
+            && parent.path.cutoff.is_live()
             && parent.window.profile() == self.image.header().profile)
             .then(|| expires.min(parent.expires))
     }
@@ -1588,6 +1588,8 @@ impl Installed {
 )]
 struct Fanout {
     source: SourceKey,
+    // Only the first pass may dispatch to a relay. The slot then moves to edge ordering.
+    transit: Option<IngressSlot>,
     packet: SharedPacket,
     projected: u64,
     fills_hole: bool,
@@ -1604,6 +1606,20 @@ impl Fanout {
         budget: &mut usize,
         #[cfg(feature = "sim")] worker: usize,
     ) -> bool {
+        if self.transit.is_some() {
+            for &ordinal in publication
+                .transit_outputs
+                .range((Excluded(self.through), Included(self.frontier)))
+                .take(*budget)
+            {
+                *budget = budget.strict_sub(1);
+                self.through = ordinal;
+                if let Some(Installed::Link(branch)) = publication.matches.get(&ordinal) {
+                    branch.send(Instant::now(), &self.packet, None);
+                }
+            }
+            return *budget > 0 || self.through == self.frontier;
+        }
         for (&ordinal, route) in publication
             .matches
             .range_mut((Excluded(self.through), Included(self.frontier)))
@@ -1613,10 +1629,11 @@ impl Fanout {
             self.through = ordinal;
             let (authority, out) = match route {
                 Installed::Endpoint { authority, out, .. } => (authority, out),
-                Installed::Link(branch) => {
+                Installed::Link(branch) if !branch.transit() => {
                     branch.send(Instant::now(), &self.packet, self.dd.as_deref());
                     continue;
                 }
+                _ => continue,
             };
             if !authority.is_live() {
                 continue;
@@ -1647,6 +1664,8 @@ impl Fanout {
 struct Publication {
     source: Source,
     history: History,
+    admitted: pulsebeam_core::rtp_window::Receipts<64>,
+    transit_outputs: BTreeSet<u64>,
     // The lifecycle index names an exact install, never a second delivery path.
     receivers: BTreeMap<ReceiverKey, u64>,
     matches: BTreeMap<u64, Installed>,
@@ -1657,6 +1676,8 @@ impl Publication {
         Self {
             source,
             history: History::default(),
+            admitted: Default::default(),
+            transit_outputs: BTreeSet::new(),
             receivers: BTreeMap::new(),
             matches: BTreeMap::new(),
         }
@@ -1695,6 +1716,9 @@ impl Publication {
 
     fn remove(&mut self, ordinal: u64, branches: &mut usize) {
         if let Some(route) = self.matches.remove(&ordinal) {
+            if matches!(&route, Installed::Link(branch) if branch.transit()) {
+                self.transit_outputs.remove(&ordinal);
+            }
             if let Some(key) = route.receiver() {
                 self.receivers.remove(&key);
             }
@@ -1811,6 +1835,9 @@ impl Driver {
         if let Some(key) = receiver {
             publication.receivers.insert(key, ordinal);
         }
+        if matches!(&route, Installed::Link(branch) if branch.transit()) {
+            publication.transit_outputs.insert(ordinal);
+        }
         let installed = publication.matches.entry(ordinal).or_insert(route);
         self.branches = self.branches.saturating_add(1);
         self.frontier = ordinal;
@@ -1898,13 +1925,9 @@ impl Driver {
         self.held.remove(&first)
     }
 
-    #[allow(
-        clippy::disallowed_types,
-        reason = "each fanout shares one immutable image and DD snapshot"
-    )]
     fn forward(
         &mut self,
-        Media { slot, mut packet }: Media,
+        Media { slot, packet }: Media,
         now: Instant,
         observed: u64,
         released: bool,
@@ -1918,6 +1941,46 @@ impl Driver {
             .sources
             .entry(key)
             .or_insert_with(|| Publication::new(source.clone()));
+        if !released {
+            // Edge recovery has separate receipts: an expired reorder slot may
+            // still be filled, but no subsequent arrival can reopen transit.
+            if publication.admitted.record(packet.position)
+                && !publication.transit_outputs.is_empty()
+            {
+                self.fanout = Some(Fanout {
+                    source: key,
+                    transit: Some(slot),
+                    projected: packet.position,
+                    packet,
+                    fills_hole: false,
+                    dd: None,
+                    frontier: observed,
+                    through: 0,
+                    gap: false,
+                });
+                return;
+            }
+        }
+        self.edge(Media { slot, packet }, now, observed, released);
+    }
+
+    fn edge(
+        &mut self,
+        Media { slot, mut packet }: Media,
+        now: Instant,
+        observed: u64,
+        released: bool,
+    ) {
+        let source = &slot.source;
+        let key = source.0.key;
+        let Some(publication) = self.sources.get_mut(&key) else {
+            return;
+        };
+        if publication.matches.len() == publication.transit_outputs.len()
+            && (source.is_imported() || source.0.refresh.is_none())
+        {
+            return;
+        }
         let mut frontier = if released {
             observed
         } else {
@@ -2001,15 +2064,16 @@ impl Driver {
             crate::sim_metrics::wan_repair::actor_offer(&packet, 0);
             return;
         };
-        if publication.matches.is_empty() {
+        if publication.matches.len() == publication.transit_outputs.len() {
             return;
         }
         self.fanout = Some(Fanout {
+            transit: None,
             source: publication.source.0.key,
             packet,
             projected,
             fills_hole,
-            dd: dd.map(Arc::new),
+            dd: dd.map(Into::into),
             frontier,
             through: 0,
             gap,
@@ -2017,26 +2081,36 @@ impl Driver {
     }
 
     fn drain_fanout(&mut self, budget: &mut usize) -> bool {
-        let Some(fanout) = self.fanout.as_mut() else {
-            return true;
-        };
-        if self
-            .sources
-            .get_mut(&fanout.source)
-            .is_some_and(|publication| {
-                publication.source.is_live()
-                    && fanout.packet.live(Instant::now())
-                    && !fanout.advance(
-                        publication,
-                        budget,
-                        #[cfg(feature = "sim")]
-                        self.worker,
-                    )
-            })
-        {
-            return false;
+        while let Some(fanout) = self.fanout.as_mut() {
+            if self
+                .sources
+                .get_mut(&fanout.source)
+                .is_some_and(|publication| {
+                    publication.source.is_live()
+                        && fanout.packet.live(Instant::now())
+                        && !fanout.advance(
+                            publication,
+                            budget,
+                            #[cfg(feature = "sim")]
+                            self.worker,
+                        )
+                })
+            {
+                return false;
+            }
+            if let Some(Fanout {
+                transit: Some(slot),
+                packet,
+                frontier,
+                ..
+            }) = self.fanout.take()
+            {
+                let now = Instant::now();
+                if slot.source.is_live() && packet.live(now) {
+                    self.edge(Media { slot, packet }, now, frontier, false);
+                }
+            }
         }
-        self.fanout = None;
         true
     }
 }

@@ -311,6 +311,77 @@ fn encodings_share_one_actor_but_retire_independently() {
     );
 }
 
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn relay_admits_once_in_arrival_order_before_edge_reordering() {
+    use pulsebeam_core::fabric::{FabricPacket, wan::Window};
+    use std::num::{NonZeroU32, NonZeroUsize};
+    let now = Instant::now();
+    let (control, actor, driver) = Control::fixture(publication());
+    let mut service = ManagedService::without_socket(driver);
+    let publisher = actor.publisher(h264(), None).unwrap();
+    let source = publisher.source();
+    let (sink, _viewer) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let _grant = control
+        .try_install(&source, &sink, grant(&source, &sink))
+        .unwrap();
+    let window = Window::new(Profile::H264, 0, 1, NonZeroU32::MIN, 4).unwrap();
+    let (mut wire, peer, template) =
+        crate::link::wan_host::SendFixture::with_capacity(window, now + MAX_AGE, NonZeroUsize::MIN);
+    let install = |service: &mut ManagedService<Driver>, tx: &WanTx| {
+        let (result, mut receipt) = oneshot::channel();
+        source.export(tx.clone(), result);
+        turn(service);
+        assert!(receipt.try_recv().unwrap());
+    };
+    let first = wire.publisher(peer, &template);
+    install(&mut service, &first);
+    let send = |service: &mut ManagedService<Driver>, position: u32| {
+        let image = FabricPacket::new(
+            Header {
+                profile: Profile::H264,
+                marker: false,
+                position: position.into(),
+                timestamp: 7,
+            },
+            &[Extension {
+                kind: ExtensionKind::DependencyDescriptor,
+                value: &[0, 0, 7],
+            }],
+            bytes::Bytes::from_static(&[0x7c, 0x05, 0xaa]),
+        )
+        .unwrap()
+        .with_target_count(1)
+        .unwrap();
+        publisher.publish(Packet::local(image, position.into(), now).into());
+        turn(service);
+    };
+    for n in [100, 102, 101] {
+        send(&mut service, n);
+        assert_eq!(wire.take(), Some(n.into()));
+    }
+    send(&mut service, 103);
+    send(&mut service, 104);
+    assert_eq!(wire.take(), Some(103));
+    first.retire_publisher();
+    let replacement = wire.publisher(peer, &template);
+    install(&mut service, &replacement);
+    for n in [101, 104] {
+        send(&mut service, n);
+        assert_eq!(wire.take(), None);
+    }
+    for (n, expected) in [
+        (10000, Some(10000)),
+        (5904, None),
+        (5905, Some(5905)),
+        (5905, None),
+        (102, None),
+    ] {
+        send(&mut service, n);
+        assert_eq!(wire.take(), expected);
+    }
+    assert_eq!(Instant::now(), now);
+}
+
 #[test]
 fn sibling_demand_prunes_one_shared_egress_without_attachment_translation() {
     use crate::fabric::target_demand::{MAX_LEASE, Projection, Update};
@@ -570,13 +641,16 @@ fn partial_fanout_keeps_its_frontier_and_pending_revoke_across_workers() {
         )
         .unwrap();
     assert!(installed.try_recv().unwrap());
+    assert_eq!(wire.take(), Some(1), "peer dispatch precedes edge ordering");
     tx.retire_publisher();
     let replacement = wire.publisher(peer, &tx);
     let mut replaced = install(replacement.clone());
     let ((old, sink, subscriber), visited) = branches.split_last_mut().unwrap();
-    for (_, _, visited) in &mut *visited {
-        assert_eq!(visited.try_receive().unwrap().packet.position, 1);
+    let (pending, dispatched) = visited.split_last_mut().unwrap();
+    for (_, _, receiver) in dispatched {
+        assert_eq!(receiver.try_receive().unwrap().packet.position, 1);
     }
+    assert!(pending.2.try_receive().is_none());
     assert!(subscriber.try_receive().is_none());
     old.revoke();
     let successor = control
@@ -588,6 +662,7 @@ fn partial_fanout_keeps_its_frontier_and_pending_revoke_across_workers() {
     turn(service.future_mut());
     assert_eq!(successor.install_state(), InstallState::Installed);
     assert!(replaced.try_recv().unwrap());
+    assert_eq!(pending.2.try_receive().unwrap().packet.position, 1);
     let mut adopted = service
         .depart(
             MoveStamp {

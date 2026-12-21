@@ -4,6 +4,10 @@ use pulsebeam_runtime::time::Instant;
 use super::{Dd, LinkBranch, LinkProjection, Packet, Projection};
 
 impl LinkBranch {
+    pub(super) fn transit(&self) -> bool {
+        matches!(self.projection, LinkProjection::Selected(_))
+    }
+
     pub(super) fn send(&self, now: Instant, packet: &Packet, dd: Option<&Dd>) {
         let request = match &self.projection {
             // This is an additional source-only protection arm, never a transit decision.
