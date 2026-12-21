@@ -704,6 +704,24 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         assert!(!refresh.take(0, || false));
         head = first + burst + 1;
     }
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn imported_repairs_retain_their_original_parent_and_deadline() {
+    let (control, actor, driver) = Control::fixture(publication());
+    let publisher = actor
+        .imported_publisher(h264(), NonZeroU64::MIN, None)
+        .unwrap();
+    let source = publisher.source();
+    let install = |sink: &Sink| {
+        control
+            .try_install(&source, sink, grant(&source, sink))
+            .unwrap()
+    };
+    let (sink, mut stable) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let _live = install(&sink);
+    let mut service = ManagedService::without_socket(driver);
+    let head = 100u32;
 
     // An identical window on a replacement binding cannot renew a held image.
     use pulsebeam_core::fabric::wan::Window;
@@ -741,6 +759,28 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         .into()
     };
     let first = link.reserve_wan_binding(association).unwrap();
+    let local = actor.publisher(h264(), None).unwrap();
+    let (local_sink, mut local_inbox) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let _local = control
+        .try_install(
+            &local.source(),
+            &local_sink,
+            grant(&local.source(), &local_sink),
+        )
+        .unwrap();
+    let original: SharedPacket = imported(head - 1, first.clone(), MAX_AGE);
+    local.publish(original.clone());
+    publisher.publish(packet(head - 1, None));
+    turn(&mut service);
+    assert!(local_inbox.try_receive().is_none());
+    assert!(stable.try_receive().is_none());
+
+    publisher.publish(original);
+    turn(&mut service);
+    assert_eq!(
+        stable.try_receive().unwrap().packet.position,
+        u64::from(head - 1)
+    );
     publisher.publish(imported(head + 1, first.clone(), MAX_AGE));
     turn(&mut service);
     assert!(stable.try_receive().is_none());

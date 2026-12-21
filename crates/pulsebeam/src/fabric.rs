@@ -664,6 +664,8 @@ impl Publisher {
 
     pub(crate) fn publish(&self, packet: SharedPacket) {
         if self.source.is_live()
+            && self.source.is_imported() == packet.parent().is_some()
+            && packet.image.header().position.get() == packet.position
             && packet.image.rtp_plaintext_len() <= self.source.0.packet_budget
             && self.source.emission().accepts(&packet.image)
             && let Some(slot) = IngressSlot::acquire(&self.source)
@@ -1974,8 +1976,7 @@ impl Driver {
         released: bool,
     ) {
         let source = &slot.source;
-        let header = packet.image.header();
-        if !source.is_live() || header.position.get() != packet.position || !packet.live(now) {
+        if !source.is_live() || !packet.live(now) {
             return;
         }
         let key = source.0.key;

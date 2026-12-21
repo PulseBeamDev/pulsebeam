@@ -650,18 +650,23 @@ fn wan_av1_entry_waits_for_the_selected_picture_end() {
 
     let publication =
         crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Video, "layers");
-    let (control, actor, driver) = fabric::Control::fixture(publication);
-    let mut service = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
+    let mut control = fabric::Control::new();
+    let mut spawned = control.capture_publication_actor();
     let kind = ExtensionKind::DependencyDescriptor;
-    let publisher = actor
-        .publisher(
-            Emission::new(Profile::Av1, &[kind])
-                .unwrap()
-                .with_required_av1_dd()
-                .unwrap(),
-            None,
-        )
-        .unwrap();
+    let import = fabric::Import::new(
+        &control,
+        publication,
+        Emission::new(Profile::Av1, &[kind])
+            .unwrap()
+            .with_required_av1_dd()
+            .unwrap(),
+        std::num::NonZeroU64::MIN,
+        None,
+    )
+    .unwrap();
+    let publisher = import.publisher();
+    let mut service =
+        pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
     let receiver = ConnectionId::new();
     let (sink, mut sub) = control.subscriber(receiver, None).unwrap();
     let _binding = control
