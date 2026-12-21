@@ -308,6 +308,9 @@ impl WanSource {
         ssrc: NonZeroU32,
     ) -> Result<MediaBinding, pulsebeam_core::fabric::WireError> {
         let emission = self.publisher.emission;
+        if !emission.supports_wan_rtp() {
+            return Err(pulsebeam_core::fabric::WireError::PayloadType);
+        }
         MediaBinding::new(
             emission.profile(),
             self.forms(),
@@ -356,7 +359,8 @@ impl WanSource {
     }
 
     pub(in crate::control) fn matches_data(self, facts: DataTrack) -> bool {
-        Emission::opaque(facts) == Some(self.publisher.emission)
+        self.publisher.emission.supports_wan_rtp()
+            && Emission::opaque(facts) == Some(self.publisher.emission)
     }
 
     pub(in crate::control) fn matches_fact(
@@ -371,7 +375,9 @@ impl WanSource {
                 .iter()
                 .any(|fact| match self.publisher.emission.profile() {
                     Profile::Opaque => {
-                        fact.data_publisher(self.publisher.connection) == Some(self.publisher)
+                        self.publisher.emission.supports_wan_rtp()
+                            && fact.data_publisher(self.publisher.connection)
+                                == Some(self.publisher)
                     }
                     profile => {
                         self.publisher.emission.supports_wan_rtp()
@@ -447,7 +453,7 @@ impl WireWanSource {
                 return None;
             };
             let emission = Emission::opaque(data)?;
-            if emission.wire_profile().1 != self.extensions {
+            if !emission.supports_wan_rtp() || emission.wire_profile().1 != self.extensions {
                 return None;
             }
             emission

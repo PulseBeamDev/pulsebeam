@@ -390,6 +390,22 @@ fn wan_rtp_admission_matrix_distinguishes_whole_stream_and_dd() {
 }
 
 #[test]
+fn client_data_constraints_must_be_representable_on_the_peer() {
+    use pulsebeam_proto::state::DataTrack;
+    let mut facts = DataTrack {
+        clock_rate: 90_000,
+        capture_time: true,
+        ..Default::default()
+    };
+    assert!(Emission::opaque(facts).unwrap().supports_wan_rtp());
+    facts.clock_rate = 48_000;
+    assert!(!Emission::opaque(facts).unwrap().supports_wan_rtp());
+    facts.clock_rate = 90_000;
+    facts.require_capture_time = true;
+    assert!(!Emission::opaque(facts).unwrap().supports_wan_rtp());
+}
+
+#[test]
 fn required_av1_dd_is_not_inferred_from_the_extension_mask() {
     let optional = Emission::new(Profile::Av1, &[ExtensionKind::DependencyDescriptor]).unwrap();
     let required = optional.with_required_av1_dd().unwrap();

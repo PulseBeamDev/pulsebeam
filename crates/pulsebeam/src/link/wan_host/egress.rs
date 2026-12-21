@@ -673,7 +673,13 @@ impl WanTx {
     ) -> bool {
         let expires = self.expires();
         let deadline = deadline.min(expires);
-        if deadline <= now || !self.is_live() || packet.header().position.get() != position {
+        let header = packet.header();
+        if deadline <= now
+            || !self.is_live()
+            || header.position.get() != position
+            || header.profile != self.media_binding.profile()
+            || (header.profile == pulsebeam_core::fabric::Profile::Opaque && !header.marker)
+        {
             return false;
         }
         use pulsebeam_core::fabric::canonical::Repair;

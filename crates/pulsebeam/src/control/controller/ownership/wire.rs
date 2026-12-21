@@ -903,11 +903,10 @@ mod tests {
         );
         let fact = &mut snapshot[0].1.publications[0];
         let opaque = DataTrack {
-            clock_rate: 48_000,
+            clock_rate: 90_000,
             dependency_descriptor: true,
             require_descriptor: true,
             capture_time: true,
-            require_capture_time: true,
             low_delay: true,
             portable_bytes: Some(1058),
             ..Default::default()

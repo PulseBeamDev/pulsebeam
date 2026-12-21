@@ -128,6 +128,8 @@ impl Emission {
 
     pub(crate) fn supports_wan_rtp(self) -> bool {
         self.profile.payload_types().is_ok()
+            && self.clock_rate == self.profile.clock_rate()
+            && !self.require_capture_time
     }
 
     pub(crate) const fn wire_profile(self) -> (u8, u16) {
