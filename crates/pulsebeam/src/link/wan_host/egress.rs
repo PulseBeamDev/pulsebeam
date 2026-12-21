@@ -17,7 +17,6 @@ const BUDGET: usize = 32;
 pub(super) type MediaSenders = Lanes<pulsebeam_queue::Sender<Media>>;
 pub(super) struct MediaInbox {
     lanes: Lanes<pulsebeam_queue::Receiver<Media>>,
-    returns: pulsebeam_queue::Sender<Media>,
     budget: pulsebeam_runtime::sync::watch::Sender<Option<VideoBudget>>,
 }
 
@@ -39,9 +38,8 @@ pub(super) fn media_channels() -> (MediaSenders, MediaInbox, BudgetReader) {
     ] = Class::ALL.map(|class| pulsebeam_queue::bounded(class.inbox_ring_size()));
     let (budget, watch) = pulsebeam_runtime::sync::watch::channel(None);
     (
-        Lanes([low_delay, protected, live, repair.clone()]),
+        Lanes([low_delay, protected, live, repair]),
         MediaInbox {
-            returns: repair,
             lanes: Lanes([low_delay_rx, protected_rx, live_rx, repair_rx]),
             budget,
         },
@@ -129,17 +127,9 @@ struct Active {
 }
 
 // The owning Active fixes both windows, their cutoffs and primary SSRCs.
-// The map key is the projected position. Neither coordinate can be inferred
-// from the other after layer selection.
-#[derive(Clone, Copy)]
-pub(super) struct Origin {
-    pub(super) position: u64,
-    pub(super) expires: Instant,
-}
-
 pub(super) struct Sent {
-    pub(super) origin: Origin,
-    pub(super) packet: Option<OwnedPacket>,
+    pub(super) expires: Instant,
+    pub(super) packet: OwnedPacket,
 }
 
 struct ActiveRtx {
@@ -196,7 +186,7 @@ pub(super) struct Media {
     position: u64,
     packet: OwnedPacket,
     mode: MediaMode,
-    origin: Option<Origin>,
+    repair_deadline: Option<Instant>,
 }
 
 impl Media {
@@ -205,7 +195,7 @@ impl Media {
         binding: BindingId,
         deadline: Instant,
         request: wan::Repair,
-        packet: &OwnedPacket,
+        packet: OwnedPacket,
     ) -> Self {
         let position = request.position();
         Self {
@@ -216,9 +206,9 @@ impl Media {
             },
             queued_at: now,
             position,
-            packet: packet.clone(),
+            packet,
             mode: MediaMode::Rtx(Box::new(request)),
-            origin: None,
+            repair_deadline: None,
         }
     }
 }
@@ -226,29 +216,6 @@ impl Media {
 enum MediaMode {
     Live,
     Rtx(Box<wan::Repair>),
-}
-
-pub(crate) struct PeerRepair {
-    request: wan::Repair,
-    pub(crate) downstream: BindingCutoff,
-    pub(crate) expires: Instant,
-    lane: pulsebeam_queue::Sender<Media>,
-}
-
-impl PeerRepair {
-    pub(crate) fn same_output(&self, other: &Self) -> bool {
-        self.downstream.id() == other.downstream.id() && self.request == other.request
-    }
-
-    pub(crate) fn submit(&self, now: Instant, packet: &OwnedPacket) {
-        let _ = self.lane.try_send(Media::repair(
-            now,
-            self.downstream.id(),
-            self.expires,
-            self.request,
-            packet,
-        ));
-    }
 }
 
 struct Blocked {
@@ -473,7 +440,7 @@ impl SendFixture {
 
     pub(crate) fn take_projection(&mut self) -> Option<(u64, u64)> {
         let media = self.receiver.try_recv().ok()?;
-        Some((media.origin?.position, media.position))
+        Some((media.packet.header().position.get(), media.position))
     }
 
     pub(crate) fn take_packet(&mut self) -> Option<(u64, OwnedPacket)> {
@@ -579,16 +546,7 @@ impl WanTx {
         position: u64,
         packet: OwnedPacket,
     ) -> bool {
-        self.enqueue_live(
-            now,
-            deadline,
-            Some(Origin {
-                position,
-                expires: deadline,
-            }),
-            position,
-            packet,
-        )
+        self.enqueue_live(now, deadline, Some(deadline), position, packet)
     }
 
     pub(crate) fn accepts_live(&self, now: Instant, packet: &crate::fabric::Packet) -> bool {
@@ -625,10 +583,7 @@ impl WanTx {
                 self.enqueue_live(
                     now,
                     deadline,
-                    packet.repair_deadline().map(|expires| Origin {
-                        position: packet.position,
-                        expires,
-                    }),
+                    packet.repair_deadline(),
                     position,
                     packet.image.clone(),
                 )
@@ -639,7 +594,7 @@ impl WanTx {
         &self,
         now: Instant,
         deadline: Instant,
-        origin: Option<Origin>,
+        repair_deadline: Option<Instant>,
         position: u64,
         packet: OwnedPacket,
     ) -> bool {
@@ -666,10 +621,7 @@ impl WanTx {
                 position,
                 packet,
                 mode: MediaMode::Live,
-                origin: origin.map(|mut origin| {
-                    origin.expires = origin.expires.min(expires);
-                    origin
-                }),
+                repair_deadline: repair_deadline.map(|deadline| deadline.min(expires)),
             })
             .is_ok();
         if self.class == Class::LowDelay {
@@ -997,13 +949,7 @@ impl Egress {
         slot.insert(sent);
         self.emitted.push_back((label, scope.binding, position));
         const PAYLOADS: usize = pulsebeam_core::rtp_window::Receipts::<64>::SPAN;
-        const POSITIONS: usize = PAYLOADS * 2;
-        if let Some(index) = self.emitted.len().checked_sub(PAYLOADS + 1)
-            && let Some(&(label, binding, oldest)) = self.emitted.get(index)
-        {
-            self.evict_payload(label, binding, oldest);
-        }
-        if self.emitted.len() > POSITIONS
+        if self.emitted.len() > PAYLOADS
             && let Some((label, binding, oldest)) = self.emitted.pop_front()
             && let Some(history) = self.history(label, binding)
         {
@@ -1023,20 +969,10 @@ impl Egress {
             .as_mut()
     }
 
-    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-    pub(super) fn take_returned_repair(&mut self) -> Option<(u64, OwnedPacket)> {
-        let Lanes([_, _, _, lane]) = &mut self.inbox.as_mut()?.lanes;
-        let returned = lane.try_recv().ok()?;
-        assert!(matches!(returned.mode, MediaMode::Rtx(_)));
-        Some((returned.position, returned.packet))
-    }
-
+    #[cfg(any(test, feature = "sim"))]
     pub(super) fn evict_payload(&mut self, label: NonZeroU32, binding: BindingId, position: u64) {
-        if let Some(sent) = self
-            .history(label, binding)
-            .and_then(|history| history.get_mut(&position))
-        {
-            sent.packet = None;
+        if let Some(history) = self.history(label, binding) {
+            history.remove(&position);
         }
     }
 
@@ -1054,7 +990,7 @@ impl Egress {
             Scope {
                 binding: parent.cutoff.id(),
                 window: parent.window,
-                deadline: sent.origin.expires,
+                deadline: sent.expires,
             },
         )?;
         Some(sent)
@@ -1115,7 +1051,7 @@ impl WanHost {
             let Some(active) = self
                 .egress
                 .routes
-                .get(&window.ssrc())
+                .get_mut(&window.ssrc())
                 .filter(|active| active.route == primary && active.ready())
             else {
                 continue;
@@ -1136,34 +1072,18 @@ impl WanHost {
                 let position = request.position();
                 let Some(sent) = active
                     .history
-                    .as_ref()
-                    .and_then(|history| history.get(&position))
+                    .as_mut()
+                    .and_then(|history| history.remove(&position))
                 else {
                     continue;
                 };
-                let deadline = deadline.min(sent.origin.expires);
+                let deadline = deadline.min(sent.expires);
                 if now >= deadline {
                     continue;
                 }
-                let Some(packet) = &sent.packet else {
-                    if let Some(inbox) = &self.egress.inbox {
-                        let target = crate::fabric::RepairTarget::Peer(PeerRepair {
-                            request,
-                            downstream: active.cutoff.clone(),
-                            expires: deadline,
-                            lane: inbox.returns.clone(),
-                        });
-                        if let Some(upstream) = active.upstream() {
-                            upstream.request(sent.origin.position, target);
-                        } else if let Some(source) =
-                            active.parent.as_ref().and_then(SendParent::source)
-                        {
-                            source.request_repair(sent.origin.position, target);
-                        }
-                    }
-                    continue;
-                };
-                let media = Media::repair(now, scope.binding, deadline, request, packet);
+                // A downstream loss names only this hop. Consume one repair
+                // opportunity, never translate a cache miss into an upstream NACK.
+                let media = Media::repair(now, scope.binding, deadline, request, sent.packet);
                 self.egress.enqueue(Class::Repair, media);
                 continue;
             }
@@ -1427,12 +1347,12 @@ impl WanHost {
                     scope: media.scope,
                     queued_at: media.queued_at,
                     prepared,
-                    primary: media.origin.map(|origin| {
+                    primary: media.repair_deadline.map(|expires| {
                         (
                             media.position,
                             Sent {
-                                packet: Some(media.packet),
-                                origin,
+                                packet: media.packet,
+                                expires,
                             },
                         )
                     }),
@@ -1486,7 +1406,7 @@ impl WanHost {
                     }
                     if let Some((position, sent)) = primary {
                         #[cfg(feature = "sim")]
-                        let parent = sent.origin.position;
+                        let parent = sent.packet.header().position.get();
                         self.egress.remember(scope, position, sent);
                         #[cfg(feature = "sim")]
                         if crate::sim_metrics::evict_wan_payload(

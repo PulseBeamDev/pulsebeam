@@ -80,9 +80,7 @@ pub(crate) use history::{
     DecodeTargetRateContext, DecodeTargetSample, PeerProof, dd_structure, final_spatial,
 };
 use history::{History, Measurement};
-pub(crate) use repair::{
-    Request as RepairRequest, Target as RepairTarget, Waiters as RepairWaiters,
-};
+pub(crate) use repair::{Request as RepairRequest, Waiters as RepairWaiters};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Rejection {
@@ -410,7 +408,7 @@ impl Source {
         self.0.publication
     }
 
-    pub(crate) fn request_repair(&self, position: u64, target: RepairTarget) {
+    pub(crate) fn request_repair(&self, position: u64, target: ViewerRepair) {
         if let Some(RefreshSignal::Endpoint(signal)) = &self.0.refresh
             && let Some(requests) = signal.repairs.as_ref().and_then(Weak::upgrade)
             && self.authorized()

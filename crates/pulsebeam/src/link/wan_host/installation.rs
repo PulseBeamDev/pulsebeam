@@ -101,16 +101,6 @@ impl Upstream {
                 })))
                 .is_ok()
     }
-
-    pub(super) fn request(&self, position: u64, waiter: crate::fabric::RepairTarget) {
-        UpstreamMiss::send(
-            &self.sender,
-            self.input.window,
-            &self.cutoff,
-            position,
-            waiter,
-        );
-    }
 }
 
 /// The same installation gate travels with the packet and its return path.
@@ -166,13 +156,7 @@ impl ReceiveGate {
         if let Some(sender) = &self.sender
             && let Some(position) = repair.miss.scope().source_position()
         {
-            UpstreamMiss::send(
-                sender,
-                window,
-                &self.cutoff,
-                position,
-                crate::fabric::RepairTarget::Viewer(repair),
-            );
+            UpstreamMiss::send(sender, window, &self.cutoff, position, repair);
         }
     }
 }
@@ -285,7 +269,7 @@ impl UpstreamMiss {
         window: Window,
         cutoff: &pulsebeam_link::BindingCutoff,
         position: u64,
-        target: crate::fabric::RepairTarget,
+        target: crate::fabric::ViewerRepair,
     ) {
         if cutoff.is_live() && window.contains(position) {
             let waiter = super::Waiter {

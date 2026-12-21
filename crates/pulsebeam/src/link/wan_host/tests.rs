@@ -524,6 +524,22 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
                 pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
             }
             assert!(!downstream_receive.observed());
+            let other = ParentSend {
+                cutoff: onward_control.reserve_wan_binding(onward.id).unwrap(),
+                window: downstream,
+            };
+            assert!(onward.egress.emitted(now, &other, position).is_none());
+            onward
+                .egress
+                .evict_payload(downstream_label, other.cutoff.id(), position);
+            let sent = onward.egress.emitted(now, &parent, position).unwrap();
+            assert!(sent.packet.same_content(&packet));
+            assert!(
+                onward
+                    .egress
+                    .emitted(sent.expires, &parent, position)
+                    .is_none()
+            );
             assert!(
                 terminal
                     .driver
@@ -588,41 +604,17 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
         right.poll(now).unwrap();
         assert_eq!(right.receives[&ssrc].last_pli, Some(now));
 
-        let sent = onward.egress.emitted(now, &parent, position).unwrap();
-        let deadline = sent.origin.expires;
-        assert_eq!(sent.origin.position, position);
-        assert!(sent.packet.as_ref().unwrap().same_content(&packet));
+        assert!(
+            onward.egress.emitted(now, &parent, position).is_none(),
+            "the first RTX consumes the cached original"
+        );
         assert!(
             onward
                 .egress
                 .emitted(now, &parent, position - (1 << 32))
                 .is_none()
         );
-        let other = ParentSend {
-            cutoff: onward_control.reserve_wan_binding(onward.id).unwrap(),
-            window: downstream,
-        };
-        assert!(onward.egress.emitted(now, &other, position).is_none());
-        onward
-            .egress
-            .evict_payload(downstream_label, other.cutoff.id(), position);
-        assert!(
-            onward
-                .egress
-                .emitted(now, &parent, position)
-                .unwrap()
-                .packet
-                .is_some()
-        );
-        onward
-            .egress
-            .evict_payload(downstream_label, parent.cutoff.id(), position);
-        let evicted = onward.egress.emitted(now, &parent, position).unwrap();
-        assert!(evicted.packet.is_none());
-        assert_eq!(evicted.origin.position, position);
-        assert_eq!(evicted.origin.expires, deadline);
         assert!(onward.egress.emitted(now, &parent, position - 1).is_none());
-        assert!(onward.egress.emitted(deadline, &parent, position).is_none());
 
         // Duplicate misses include a neighbor that was never submitted.
         for _ in 0..2 {
@@ -642,22 +634,11 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
                     )
                     .unwrap()
             );
-            let miss = pulsebeam_runtime::time::timeout(Duration::from_secs(1), async {
-                loop {
-                    onward.socket.readable().await.unwrap();
-                    onward.poll(now).unwrap();
-                    if let Ok(command) = right.commands.as_mut().unwrap().try_recv() {
-                        let Command::NackUpstream(miss) = command else {
-                            panic!("unexpected command")
-                        };
-                        break miss;
-                    }
-                }
-            })
-            .await
-            .unwrap();
-            assert_eq!(miss.position, position);
-            right.coalesce_upstream(now, *miss);
+            pulsebeam_runtime::time::timeout(Duration::from_secs(1), onward.socket.readable())
+                .await
+                .unwrap()
+                .unwrap();
+            onward.poll(now).unwrap();
         }
         assert!(right.commands.as_mut().unwrap().try_recv().is_err());
         let repair = right
@@ -667,8 +648,7 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
             .repair
             .as_mut()
             .unwrap();
-        assert_eq!(repair.waiters.len(), 1);
-        assert_eq!(repair.poll(now.into_std()), Some((0x8002, 0)));
+        assert_eq!(repair.waiters.len(), 0);
         assert_eq!(repair.poll(now.into_std()), None);
 
         let renewed = expires + Duration::from_secs(1);
@@ -711,12 +691,7 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
             arrival,
             turn,
         );
-        if !fenced {
-            let (repaired, returned) = onward.egress.take_returned_repair().unwrap();
-            assert_eq!(repaired, position);
-            assert!(returned.same_content(&packet));
-        }
-        assert!(onward.egress.take_returned_repair().is_none());
+        assert!(right.commands.as_mut().unwrap().try_recv().is_err());
         output.cutoff().fence();
         let repair = right
             .receives
@@ -1259,14 +1234,7 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
             assert!(emitted.is_none());
         } else {
             assert_eq!(sent, 1230);
-            assert!(
-                emitted
-                    .unwrap()
-                    .packet
-                    .as_ref()
-                    .unwrap()
-                    .same_content(&packet)
-            );
+            assert!(emitted.unwrap().packet.same_content(&packet));
         }
     }
 }

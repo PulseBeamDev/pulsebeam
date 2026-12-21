@@ -438,9 +438,7 @@ impl Inbox {
         if let Some(parent) = parent {
             parent.path.request(parent.window, repair);
         } else if let Some(position) = miss.scope().source_position() {
-            authority
-                .source()
-                .request_repair(position, crate::fabric::RepairTarget::Viewer(repair));
+            authority.source().request_repair(position, repair);
         }
     }
 

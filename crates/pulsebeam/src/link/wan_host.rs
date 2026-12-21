@@ -31,9 +31,7 @@ pub(crate) use installation::ReceiveGate;
 mod service;
 #[cfg(test)]
 pub(crate) use egress::{ParentSend, SendFixture};
-pub(crate) use egress::{
-    PeerRepair, PendingTx, RefreshRequest, SendAck, SendParent, SendPolicy, WanTx,
-};
+pub(crate) use egress::{PendingTx, RefreshRequest, SendAck, SendParent, SendPolicy, WanTx};
 use installation::Command;
 pub(crate) use installation::{Commands, ReceiveCommand, RefreshPort, ReturnPath};
 pub(crate) use service::{MAX_EPOCH_WINDOWS, Provisioner, Service};
@@ -119,7 +117,7 @@ struct LiveReceive {
 
 struct Waiter {
     cutoff: pulsebeam_link::BindingCutoff,
-    target: crate::fabric::RepairTarget,
+    target: crate::fabric::ViewerRepair,
 }
 
 impl Waiter {

@@ -1,43 +1,24 @@
+use super::ViewerRepair;
 use super::{Instant, SharedPacket};
-use crate::link::wan_host::PeerRepair;
 use pulsebeam_link::BindingCutoff;
 
-/// A return capability for one actual submission. It never crosses the wire.
-pub(crate) enum Target {
-    Peer(PeerRepair),
-    Viewer(super::ViewerRepair),
-}
-
-impl Target {
+impl ViewerRepair {
     pub(crate) fn live(&self, now: Instant) -> bool {
-        now < self.expires()
-            && match self {
-                Self::Peer(peer) => peer.downstream.is_live(),
-                Self::Viewer(viewer) => viewer.authority.is_live_at(crate::clock::unix_now()),
-            }
+        now < self.expires() && self.authority.is_live_at(crate::clock::unix_now())
     }
 
     fn same_output(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Peer(a), Self::Peer(b)) => a.same_output(b),
-            (Self::Viewer(a), Self::Viewer(b)) => {
-                a.miss == b.miss && a.authority.id() == b.authority.id()
-            }
-            _ => false,
-        }
+        self.miss == other.miss && self.authority.id() == other.authority.id()
     }
 
     pub(crate) fn expires(&self) -> Instant {
-        match self {
-            Self::Peer(peer) => peer.expires,
-            Self::Viewer(viewer) => Instant::from_std(viewer.miss.expires()),
-        }
+        Instant::from_std(self.miss.expires())
     }
 }
 
 pub(crate) struct Request {
     pub position: u64,
-    pub target: Target,
+    pub target: ViewerRepair,
 }
 
 struct Pending {
@@ -106,10 +87,7 @@ impl<const N: usize> Waiters<N> {
                 && pending.upstream.as_ref().map(BindingCutoff::id)
                     == packet.parent().map(|p| p.path.cutoff.id())
             {
-                match &pending.request.target {
-                    Target::Peer(peer) => peer.submit(now, &packet.image),
-                    Target::Viewer(viewer) => viewer.submit(packet),
-                }
+                pending.request.target.submit(packet);
             }
             false
         });
