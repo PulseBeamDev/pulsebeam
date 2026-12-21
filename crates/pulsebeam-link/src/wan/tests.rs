@@ -131,7 +131,7 @@ fn replacement_pin_rejects_retired_credential_before_control_or_media() {
 }
 
 #[test]
-fn exact_window_ack_gates_link_delivery_of_full_position() {
+fn exact_binding_gates_link_delivery_of_full_position() {
     let now = Instant::now();
     let ((mut tx, tx_control), (mut rx, mut rx_control)) = link_pair(
         now,

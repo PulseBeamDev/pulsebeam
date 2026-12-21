@@ -520,7 +520,7 @@ fn only_definite_zero_handoff_retries_the_same_seal() {
 }
 
 #[test]
-fn queued_ciphertext_is_fenced_by_mtu_path_lease_and_window_retirement() {
+fn queued_media_is_fenced_by_mtu_path_lease_and_binding_retirement() {
     let (mut tx, _) = peers();
     let start = Instant::now();
     let expires = start + Duration::from_secs(20);

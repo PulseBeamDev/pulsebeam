@@ -162,7 +162,7 @@ fn authenticated_offer_retries_lost_accept_and_each_direction_proves_its_path() 
 }
 
 #[test]
-fn live_deadline_renewal_keeps_window_without_extending_prepared_packets() {
+fn live_deadline_renewal_keeps_binding_without_extending_prepared_packets() {
     use crate::dtls_srtp::wan::{
         Direction,
         handoff::{Dropped, Submission},
