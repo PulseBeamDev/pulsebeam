@@ -13,7 +13,6 @@ use pulsebeam_core::packet::RtpPacket;
 use crate::dtls_srtp::wan::{
     Direction, MAX_DATAGRAM_BYTES, RTP_TAG_BYTES,
     handoff::{Dropped, PrepareError, Prepared, Submission},
-    index::original_index,
     rtp_header,
     write::Handoff,
 };
@@ -48,16 +47,9 @@ impl Rtx {
 pub struct WindowSpec {
     pub authority: NonZeroU64,
     pub direction: Direction,
-    pub start: u64,
     pub ssrc: NonZeroU32,
     pub purpose: Purpose,
     pub expires: Instant,
-}
-
-impl WindowSpec {
-    pub(super) fn admits(self, sequence: u16) -> Option<u64> {
-        original_index(self.start, sequence)
-    }
 }
 
 #[allow(
@@ -179,7 +171,7 @@ impl Session {
         self.protector
             .as_mut()
             .ok_or(Error::Window)?
-            .install(spec.direction, spec.ssrc, spec.start)
+            .install(spec.direction, spec.ssrc)
             .map_err(Error::Protection)?;
         self.windows.0.insert(
             key,
@@ -208,7 +200,6 @@ impl Session {
             .ok_or(Error::Window)?;
         let deadline = parent.deadline.clone();
         let spec = WindowSpec {
-            start: 0,
             ssrc: alias,
             purpose: Purpose::Rtx(Rtx {
                 primary: primary_spec.ssrc,
@@ -299,7 +290,6 @@ impl Session {
         &mut self,
         now: Instant,
         ticket: WindowTicket,
-        position: u64,
         plaintext: &[u8],
     ) -> Result<Prepared, Error> {
         self.advance(now)?;
@@ -311,9 +301,7 @@ impl Session {
             return Err(Error::Window);
         }
         let header = rtp_header(plaintext, 0).map_err(|err| Error::Protection(err.into()))?;
-        if ticket.spec.ssrc.get() != header.ssrc
-            || ticket.spec.admits(header.sequence) != Some(position)
-        {
+        if ticket.spec.ssrc.get() != header.ssrc {
             return Err(Error::Window);
         }
         self.prepare_packet(now, expires, plaintext)
@@ -326,7 +314,6 @@ impl Session {
         now: Instant,
         repair: WindowTicket,
         request: RepairRequest,
-        repair_sequence: u16,
         original: &[u8],
         expires: Instant,
     ) -> Result<Prepared, Error> {
@@ -339,7 +326,6 @@ impl Session {
             || self
                 .rtx_primary(repair, binding, now)
                 .is_none_or(|(window, _)| window != request.window)
-            || repair.spec.admits(repair_sequence).is_none()
         {
             return Err(Error::Window);
         }
@@ -350,7 +336,11 @@ impl Session {
         let packet = RtpPacket::parse(original).map_err(|_| Error::Window)?;
         if packet.ssrc() != binding.primary.get()
             || packet.payload_type() != binding.primary_pt
-            || request.window.spec.admits(packet.sequence()) != Some(request.position)
+            || self
+                .protector
+                .as_ref()
+                .and_then(|p| p.send.sent_index(binding.primary.get(), packet.sequence()))
+                != Some(request.position)
         {
             return Err(Error::Window);
         }
@@ -358,7 +348,7 @@ impl Session {
             .serialize_rtx(
                 repair.spec.ssrc.get(),
                 binding.repair_pt,
-                repair_sequence,
+                0,
                 MAX_DATAGRAM_BYTES - RTP_TAG_BYTES,
             )
             .ok_or(Error::Window)?;
@@ -403,7 +393,7 @@ impl Session {
         if self.advance(now).is_err() || self.enforce_feedback_deadline(now).is_err() {
             return Submission::Dropped(Dropped::Stale);
         }
-        let Some((ssrc, sequence)) = prepared.route() else {
+        let Some((ssrc, position)) = self.protector.as_ref().and_then(|p| prepared.route(p)) else {
             return Submission::Dropped(Dropped::Stale);
         };
         let Some(ssrc) = NonZeroU32::new(ssrc) else {
@@ -413,9 +403,7 @@ impl Session {
             return Submission::Dropped(Dropped::Stale);
         };
         let ticket = route.ticket;
-        let Some(position) = ticket.spec.admits(sequence) else {
-            return Submission::Dropped(Dropped::Stale);
-        };
+
         if self.active_deadline(ticket, now).is_none() {
             return Submission::Dropped(Dropped::Stale);
         }
@@ -448,6 +436,7 @@ impl Session {
             Handoff::Accepted(write) => {
                 let submission = Submission::Accepted {
                     bytes: write.bytes(),
+                    index: Some(position),
                 };
                 if self.history.accepted(now, commit, write).is_err() {
                     // The socket receipt is still final even if accounting fails.
@@ -492,8 +481,7 @@ impl Session {
             .ok_or(Error::Window)?
             .ticket;
         let expires = self.active_deadline(window, now).ok_or(Error::Window)?;
-        let position = window.spec.admits(header.sequence).ok_or(Error::Window)?;
-        let mut plaintext = self
+        let (position, mut plaintext) = self
             .protector
             .as_mut()
             .ok_or(Error::Window)?
@@ -511,7 +499,11 @@ impl Session {
                 binding.primary_pt,
             )
             .ok_or(Error::Window)?;
-            let position = primary.spec.admits(sequence).ok_or(Error::Window)?;
+            let position = self
+                .protector
+                .as_ref()
+                .and_then(|p| p.receive.received_index(primary.spec.ssrc.get(), sequence))
+                .ok_or(Error::Window)?;
             return Ok(Opened {
                 window: primary,
                 expires,

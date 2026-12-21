@@ -208,16 +208,12 @@ impl Window {
 
     pub fn write<P: AsRef<[u8]>, E: AsRef<[u8]>>(
         self,
-        transmission: u64,
+        sequence: u16,
         packet: &FabricPacket<P, E>,
         output: &mut [u8],
     ) -> Result<usize, WireError> {
-        if !self.contains(transmission) {
-            return Err(WireError::Window);
-        }
-        let [.., a, b] = transmission.to_be_bytes();
         let tx = Transmission {
-            sequence: u16::from_be_bytes([a, b]),
+            sequence,
             osn: None,
         };
         self.binding()

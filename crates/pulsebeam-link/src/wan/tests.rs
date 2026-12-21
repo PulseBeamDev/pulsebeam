@@ -158,7 +158,6 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     let spec = WindowSpec {
         authority: NonZeroU64::MIN,
         direction: Direction::Send,
-        start: window.start(),
         ssrc: window.ssrc(),
         purpose: Purpose::Live,
         expires: now.checked_add(Duration::from_secs(4)).unwrap(),
@@ -248,15 +247,12 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
         ),
         Err(Error::Scope)
     ));
-    assert!(
-        tx.prepare(now, send, position, &sample(position, 42))
-            .is_err()
-    );
+    assert!(tx.prepare(now, send, &sample(position, 42)).is_err());
     tx.activate(now, send, window, spec, None).unwrap();
     assert!(tx.activate(now, send, window, spec, None).is_err());
     let image = sample(position, 42);
     let mut rtp = [0; 25];
-    assert_eq!(window.write(position, &image, &mut rtp).unwrap(), 25);
+    assert_eq!(window.write(u16::MAX, &image, &mut rtp).unwrap(), 25);
     assert_eq!(
         rtp,
         [
@@ -264,7 +260,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
             0xff, 0xff, 0, 42
         ]
     );
-    let sealed = tx.prepare(now, send, position, &image).unwrap();
+    let sealed = tx.prepare(now, send, &image).unwrap();
     let mut attempted = None;
     let Submission::Retry(sealed) = tx.submit(now, sealed, 0, &mut |destination, bytes| {
         attempted = Some((destination, bytes.to_vec()));
@@ -281,7 +277,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
             wire.push_back((destination, bytes.to_vec()));
             SocketOutcome::Accepted { bytes: bytes.len() }
         }),
-        Submission::Accepted { bytes: 41 }
+        Submission::Accepted { bytes: 41, .. }
     ));
     let (_, packet) = wire.pop_front().unwrap();
     let mut collect = |destination, bytes: &[u8]| {
@@ -362,12 +358,7 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     tx.activate(feedback_at, staged, next_window, next_spec, None)
         .unwrap();
     let sealed = tx
-        .prepare(
-            feedback_at,
-            staged,
-            next_position,
-            &sample(next_position, 43),
-        )
+        .prepare(feedback_at, staged, &sample(next_position, 43))
         .unwrap();
     let expected_len = sealed.wire_len();
     let mut mtu_attempts = 0_usize;
@@ -383,13 +374,8 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
     assert!(tx.lease(feedback_at).is_none());
     assert!(tx_control.is_ready());
     assert!(
-        tx.prepare(
-            feedback_at,
-            staged,
-            next_position,
-            &sample(next_position, 43)
-        )
-        .is_err()
+        tx.prepare(feedback_at, staged, &sample(next_position, 43))
+            .is_err()
     );
 
     let binding = Binding {
@@ -417,7 +403,6 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
     let spec = WindowSpec {
         authority: NonZeroU64::MIN,
         direction: Direction::Send,
-        start: window.start(),
         ssrc: window.ssrc(),
         purpose: Purpose::Live,
         expires: now + Duration::from_millis(5),
@@ -477,7 +462,7 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
     ];
     let first = tx
         .session
-        .prepare_media(now, send.route, window.start(), &wrong_pt)
+        .prepare_media(now, send.route, &wrong_pt)
         .unwrap();
     assert!(matches!(
         tx.submit(now, first, 0, &mut capture(&mut wire)),
@@ -498,8 +483,27 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
         at,
         "local refusal cannot erase an authenticated hop receipt"
     );
+    let original = sample(102, 42);
+    let mut indices = Vec::new();
+    for packet in [sample(100, 41), original.clone()] {
+        let prepared = tx.prepare(at, send, &packet).unwrap();
+        let Submission::Accepted {
+            index: Some(index), ..
+        } = tx.submit(at, prepared, 0, &mut capture(&mut wire))
+        else {
+            panic!("expected primary")
+        };
+        let (_, primary) = wire.pop_front().unwrap();
+        assert_eq!(
+            index,
+            u64::from(u16::from_be_bytes([primary[2], primary[3]]))
+        );
+        indices.push(index);
+    }
+    assert_eq!(indices[1], indices[0] + 1);
+    let lost = u16::try_from(indices[1]).unwrap();
     assert!(
-        rx.send_nack(at, receive, (0x8001, 0), &mut capture(&mut wire))
+        rx.send_nack(at, receive, (lost, 0), &mut capture(&mut wire))
             .unwrap()
     );
     let (_, nack) = wire.pop_front().unwrap();
@@ -523,10 +527,9 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
     };
     assert_eq!(feedback, [Feedback::Pli(send)]);
     assert_eq!(request.primary(), send);
-    assert_eq!(request.position(), window.start() + 1);
-    let original = sample(102, 42);
+    assert_eq!(request.position(), indices[1]);
     let prepared = tx
-        .prepare_repair(at, stream, *request, 0, expires, &original)
+        .prepare_repair(at, stream, *request, expires, &original)
         .unwrap();
     assert!(matches!(
         tx.submit(at, prepared, 0, &mut capture(&mut wire)),
@@ -550,7 +553,7 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
     assert_eq!(opened.packet.payload(), &[42]);
 
     let held = tx
-        .prepare_repair(at, stream, *request, 1, expires, &original)
+        .prepare_repair(at, stream, *request, expires, &original)
         .unwrap();
     assert!(tx.retire(send));
     assert!(matches!(
@@ -560,7 +563,7 @@ fn protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary() {
         Submission::Dropped(Dropped::Stale)
     ));
     assert!(matches!(
-        tx.prepare_repair(at, stream, *request, 2, expires, &original),
+        tx.prepare_repair(at, stream, *request, expires, &original),
         Err(Error::Scope)
     ));
 }

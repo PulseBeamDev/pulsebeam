@@ -414,14 +414,19 @@ impl Session {
             if packet.packet_type() == 205 && packet.count() == 11 {
                 let report =
                     Report::parse(packet).map_err(|error| Error::Protection(error.into()))?;
-                let spec = self
-                    .feedback_window(Direction::Send, report.ssrc, now)
+                self.feedback_window(Direction::Send, report.ssrc, now)
                     .ok_or(Error::Window)?;
                 let offset = u16::try_from(report.metrics().len().saturating_sub(1))
                     .map_err(|_| Error::Window)?;
-                let last = report.begin.checked_add(offset).ok_or(Error::Window)?;
-                let base = spec.admits(report.begin).ok_or(Error::Window)?;
-                spec.admits(last).ok_or(Error::Window)?;
+                let sent = &self.protector.as_ref().ok_or(Error::Window)?.send;
+                let base = sent
+                    .sent_index(report.ssrc.get(), report.begin)
+                    .ok_or(Error::Window)?;
+                if sent.sent_index(report.ssrc.get(), report.begin.wrapping_add(offset))
+                    != base.checked_add(u64::from(offset))
+                {
+                    return Err(Error::Window);
+                }
                 let timestamp = pulsebeam_core::rtp_serial::extend_feedback::<32>(
                     report.timestamp,
                     self.history.remote_clock.map(|(_, previous)| previous),
@@ -432,10 +437,12 @@ impl Session {
                 && let Some(ssrc) = NonZeroU32::new(nack.media_ssrc())
                 && let Some(window) = self.live_sender(ssrc, now)
             {
-                for position in nack
-                    .sequences()
-                    .filter_map(|sequence| window.spec().admits(sequence))
-                {
+                for position in nack.sequences().filter_map(|sequence| {
+                    self.protector
+                        .as_ref()?
+                        .send
+                        .sent_index(ssrc.get(), sequence)
+                }) {
                     if !seen.insert((ssrc, Some(position))) {
                         continue;
                     }
@@ -493,9 +500,6 @@ impl Session {
     ) -> Result<bool, Error> {
         let expires = self.feedback_deadline(now, receive)?;
         let spec = receive.spec();
-        if GenericNack::pair_sequences(pair).any(|sequence| spec.admits(sequence).is_none()) {
-            return Err(Error::Window);
-        }
         let bytes = GenericNack::encode(self.reporter()?, spec.ssrc.get(), pair.0, pair.1);
         Ok(self.submit_rtcp(now, expires, &bytes, send))
     }

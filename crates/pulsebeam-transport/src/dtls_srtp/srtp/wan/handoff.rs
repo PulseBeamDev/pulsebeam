@@ -14,6 +14,7 @@ pub use super::write::{Dropped, SocketOutcome};
 pub enum Submission {
     Accepted {
         bytes: usize,
+        index: Option<u64>,
     },
     Retry(Prepared),
     /// No socket attempt; wait for the pacer or fresh congestion feedback.
@@ -34,15 +35,21 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    pub(super) fn route(&self) -> Option<(u32, u16)> {
-        self.route
-            .as_ref()
-            .map(|route| (route.ssrc, route.spent.get()))
+    pub(super) fn route(&self, protector: &Protector) -> Option<(u32, u64)> {
+        let route = self.route.as_ref()?;
+        Some((
+            route.ssrc,
+            route.spent.or_else(|| protector.send.next(route.ssrc))?,
+        ))
     }
 
     /// Exact UDP payload bytes that would be handed to the socket.
     pub fn wire_len(&self) -> usize {
-        self.payload.len()
+        if self.route.as_ref().is_some_and(|r| r.spent.is_none()) {
+            self.payload.len().saturating_add(super::RTP_TAG_BYTES)
+        } else {
+            self.payload.len()
+        }
     }
 }
 
@@ -67,7 +74,14 @@ impl Protector {
         plaintext: &[u8],
     ) -> Result<Prepared, PrepareError> {
         let lease = current_lease(path, now, expires)?;
-        let (payload, route) = self.seal_rtp_with_route(plaintext)?;
+        let ssrc = super::rtp_header(plaintext, 0).map_err(Error::from)?.ssrc;
+        self.crypto
+            .rtp_layout(plaintext.len())
+            .and_then(|layout| layout.check_limit(Some(MAX_DATAGRAM_BYTES)))
+            .map_err(Error::from)?;
+        self.send.next(ssrc).ok_or(Error::Binding)?;
+        let route = SendRoute { ssrc, spent: None };
+        let payload = plaintext.to_vec();
         Ok(Prepared {
             payload,
             route: Some(route),
@@ -100,7 +114,14 @@ impl Protector {
         prepared: Prepared,
         send: impl FnOnce(SocketAddr, &[u8]) -> SocketOutcome,
     ) -> Submission {
-        self.handoff(path, now, prepared, send).into()
+        let index = prepared.route(self).map(|(_, index)| index);
+        match self.handoff(path, now, prepared, send) {
+            Handoff::Accepted(write) => Submission::Accepted {
+                bytes: write.bytes(),
+                index,
+            },
+            other => other.into(),
+        }
     }
 
     pub(super) fn handoff(
@@ -112,12 +133,25 @@ impl Protector {
     ) -> Handoff<Prepared> {
         if !path.advance(now)
             || current_lease(path, now, prepared.expires) != Ok(prepared.lease)
-            || prepared
-                .route()
-                .is_some_and(|(ssrc, _)| !self.send.entries.get(&ssrc).is_some_and(Option::is_some))
+            || prepared.route.as_ref().is_some_and(|route| {
+                !self
+                    .send
+                    .entries
+                    .get(&route.ssrc)
+                    .is_some_and(Option::is_some)
+            })
             || prepared.wire_len() > MAX_DATAGRAM_BYTES
         {
             return Handoff::Dropped(Dropped::Stale);
+        }
+        if let Some(route) = &mut prepared.route
+            && route.spent.is_none()
+        {
+            let Ok((wire, index)) = self.seal_rtp(&mut prepared.payload) else {
+                return Handoff::Dropped(Dropped::Failed);
+            };
+            prepared.payload = wire;
+            route.spent = Some(index);
         }
         let binding = path.binding();
         let outcome = send(binding.peer, &prepared.payload);
@@ -138,6 +172,7 @@ impl From<Handoff<Prepared>> for Submission {
         match value {
             Handoff::Accepted(write) => Self::Accepted {
                 bytes: write.bytes(),
+                index: None,
             },
             Handoff::Retry(prepared) => Self::Retry(prepared),
             Handoff::Dropped(reason) => Self::Dropped(reason),

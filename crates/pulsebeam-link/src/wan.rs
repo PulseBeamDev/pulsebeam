@@ -289,7 +289,7 @@ impl Driver {
     ) -> Result<Staged, Error> {
         let key = (spec.direction, spec.ssrc);
         if matches!(spec.purpose, Purpose::Rtx(_))
-            || (descriptor.ssrc(), descriptor.start()) != (spec.ssrc, spec.start)
+            || descriptor.ssrc() != spec.ssrc
             || self.windows.contains_key(&key)
         {
             return Err(Error::Scope);
@@ -386,7 +386,6 @@ impl Driver {
         now: Instant,
         stream: RepairStream,
         repair: Repair,
-        repair_sequence: u16,
         expires: Instant,
         packet: &OwnedPacket,
     ) -> Result<Prepared, Error> {
@@ -395,9 +394,10 @@ impl Driver {
             return Err(Error::Scope);
         }
         let mut bytes = [0; MAX_DATAGRAM_BYTES];
+        let [.., hi, lo] = repair.position.to_be_bytes();
         let written = primary
             .descriptor
-            .write(repair.position, packet, &mut bytes)?;
+            .write(u16::from_be_bytes([hi, lo]), packet, &mut bytes)?;
         let original = bytes.get(..written).ok_or(WireError::OutputTooSmall)?;
         Ok(self.session.prepare_rtx(
             now,
@@ -406,7 +406,6 @@ impl Driver {
                 window: primary.route,
                 position: repair.position,
             },
-            repair_sequence,
             original,
             expires,
         )?)
@@ -426,7 +425,6 @@ impl Driver {
         &mut self,
         now: Instant,
         staged: Staged,
-        position: u64,
         packet: &OwnedPacket,
     ) -> Result<Prepared, Error> {
         let spec = staged.spec();
@@ -436,10 +434,10 @@ impl Driver {
             return Err(Error::Scope);
         }
         let mut bytes = [0; MAX_DATAGRAM_BYTES];
-        let written = staged.descriptor.write(position, packet, &mut bytes)?;
+        let written = staged.descriptor.write(0, packet, &mut bytes)?;
         let plaintext = bytes.get(..written).ok_or(WireError::OutputTooSmall)?;
         self.session
-            .prepare_media(now, staged.route, position, plaintext)
+            .prepare_media(now, staged.route, plaintext)
             .map_err(Error::from)
     }
 
@@ -515,7 +513,8 @@ impl Driver {
                     .filter(|route| route.route == opened.window)
                     .ok_or(Error::Scope)?;
                 let (sequence, packet) = route.descriptor.decode(&opened.plaintext)?;
-                if route.descriptor.position(sequence)? != opened.position {
+                let [.., hi, lo] = opened.position.to_be_bytes();
+                if sequence.to_be_bytes() != [hi, lo] {
                     return Err(Error::Scope);
                 }
                 Ok(Some(Ingress::Media(Received {

@@ -23,12 +23,8 @@ ASSERTIONS = {
         "SRTCP refuses at or above terminal without taking the buffer",
         "SRTCP increments once on successful reservation only",
     ),
-    "wan_window": (
-        "WAN requires the aligned original-index half and preserves the full index",
-        "WAN spends only the unused position in the correct half",
-        "WAN changes exactly the selected bitmap bit on spend",
-    ),
-    "wan_distinct": ("WAN accepted originals are distinct for one transmit owner",),
+    "wan_counter": ("WAN spends only a 48-bit index", "WAN initial SEQ uses the lower half"),
+    "wan_distinct": ("WAN advances once and never reuses an index",),
     "wan_handoff": (
         "WAN only exact success commits and only definite zero returns the same pending item",
     ),
@@ -38,11 +34,9 @@ COVERS = {
         "SRTCP last permitted success requested", "SRTCP terminal success requested",
         "SRTCP above-terminal success requested", "SRTCP unfunded reservation requested",
     ),
-    "wan_window": (
-        "WAN last original index requested", "WAN lower unused half requested",
-        "WAN wrong half requested", "WAN used position requested", "WAN misaligned start requested",
-    ),
-    "wan_distinct": ("WAN repeat of an accepted original requested", "WAN two accepted originals reached"),
+    "wan_counter": ("WAN last transmission requested", "WAN exhausted transmission requested",
+                    "WAN maximal initial entropy requested"),
+    "wan_distinct": ("WAN rollover requested", "WAN terminal pair requested"),
     "wan_handoff": (
         "WAN exact unmarked write requested", "WAN exact ECT0 write requested",
         "WAN short write requested", "WAN over-counted write requested", "WAN definite zero requested",
@@ -56,14 +50,11 @@ CONTROLS = (
     ("count-refusal", "srtcp_write", 1, "counter",
      "    let buffer = take()?;\n    *packets = next;",
      "    *packets = next;\n    let buffer = take()?;"),
-    ("ignore-window-half", "wan_window", 0, "index", "position & !POSITION_MASK == start",
-     "position & !0xffff == start & !0xffff"),
-    ("do-not-spend", "wan_distinct", 0, "index", "*self.word |= self.mask;", ""),
+    ("allow-exhausted", "wan_counter", 0, "index", "self.next < 0x1_0000", "self.next <= 0x1_0000"),
+    ("do-not-spend", "wan_distinct", 0, "index", "self.next = index.checked_add(1)?;", ""),
     ("accept-short", "wan_handoff", 0, "write", "if bytes == wire_len", "if bytes <= wire_len"),
 )
 FLAGS = ("--exact", "-Z", "unstable-options", "--unwind", "2")
-# Keep the full symbolic 512-word bitmap; avoid bit-blasting every cell.
-ARRAY_FLAGS = ("--cbmc-args", "--arrays-uf-always")
 
 
 def check_case(report, result, binding, harness, expected_failure):
@@ -125,9 +116,8 @@ def main():
         require(binding.matches(), f"{name}: staged proof input does not match")
         output = receipts / f"{name}.json"
         require(not output.exists(), f"{name}: refusing to reuse a report")
-        flags = ARRAY_FLAGS if harness == "wan_window" else ()
         result = measure(
-            [bin_dir / "kani", source, "--harness", harness, *FLAGS, "--export-json", output, *flags],
+            [bin_dir / "kani", source, "--harness", harness, *FLAGS, "--export-json", output],
             role=name, cwd=cwd, env=env,
         )
         record(receipts, name, result)
@@ -144,7 +134,7 @@ def main():
         owner="//crates/pulsebeam-transport:srtp_transmit_index_numeric_proof", engine="kani",
         sources={f"crates/pulsebeam-transport/{path}": digests[key] for key, path in SOURCES.items()}
         | {"crates/pulsebeam-transport/qa/transmit_index_kani.py": sha256(Path(__file__))},
-        features=(*FLAGS, TRIPLE, env["RUSTFLAGS"], "wan_window: " + " ".join(ARRAY_FLAGS)),
+        features=(*FLAGS, TRIPLE, env["RUSTFLAGS"]),
         tools={"kani": "0.68.0", "cbmc": "6.11.0", "rustc": RUSTC, "solver": "cadical"},
         properties=tuple(prop for case in ASSERTIONS for prop in (*ASSERTIONS[case], *COVERS[case]))
         + tuple(f"control {name} fails only: {ASSERTIONS[harness][number]}"
@@ -152,7 +142,7 @@ def main():
     )
     write_receipt(receipts, identity,
                   domain="arbitrary u32 SRTCP counts and typed write results; arbitrary WAN index,"
-                  " sequence, bitmap word, and typed handoff outcomes; pairs under one fixed transmit owner",
+                  " initial entropy, and typed handoff outcomes; pairs under one fixed transmit owner",
                   trust=("pinned Kani compiler and CBMC machine model",
                          "owner tests cover the shipping adapter and path wiring; no traffic or encryption is modeled"),
                   cost=cost)

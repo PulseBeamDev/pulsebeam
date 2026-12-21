@@ -5,7 +5,7 @@ mod srtcp_tx;
 #[path = "write.rs"]
 mod write;
 
-use index::{Position, SlotError, original_index, window_half};
+use index::Counter;
 use write::{Dropped, Handoff, SocketOutcome};
 
 #[kani::proof]
@@ -54,105 +54,45 @@ fn srtcp_write() {
 }
 
 #[kani::proof]
-fn wan_window() {
-    let start: u64 = kani::any();
-    let sequence: u16 = kani::any();
-    let before: u64 = kani::any();
-    let witness: usize = kani::any();
-    kani::assume(witness < 512);
-    let offset = usize::from(sequence) % 32768;
-    let word = offset / 64;
-    let bit = 1u64 << (offset % 64);
-    let mut bitmap = [0; 512];
-    bitmap[word] = before;
-
-    let aligned = start % 32768 == 0;
-    let upper = (start / 32768) % 2 == 1;
-    let same_half = upper == (sequence >= 32768);
-    kani::cover!(
-        start == u64::MAX - 32767 && sequence == u16::MAX,
-        "WAN last original index requested"
-    );
-    kani::cover!(
-        aligned && !upper && same_half && before & bit == 0,
-        "WAN lower unused half requested"
-    );
-    kani::cover!(aligned && !same_half, "WAN wrong half requested");
-    kani::cover!(
-        aligned && same_half && before & bit != 0,
-        "WAN used position requested"
-    );
-    kani::cover!(!aligned, "WAN misaligned start requested");
-    let expected_index = if aligned && same_half {
-        Some(start + u64::from(sequence % 32768))
-    } else {
-        None
-    };
+fn wan_counter() {
+    let next: u64 = kani::any();
+    let random: u16 = kani::any();
+    let mut counter = Counter::at(next);
+    let initial = Counter::new(random).peek();
+    let terminal = 0x1_0000_0000_0000_u64;
+    kani::cover!(next == terminal - 1, "WAN last transmission requested");
+    kani::cover!(next == terminal, "WAN exhausted transmission requested");
+    kani::cover!(random == u16::MAX, "WAN maximal initial entropy requested");
     assert!(
-        window_half(start) == aligned.then_some(upper)
-            && original_index(start, sequence) == expected_index,
-        "WAN requires the aligned original-index half and preserves the full index"
+        counter.spend() == (next < terminal).then_some(next),
+        "WAN spends only a 48-bit index"
     );
-    if let Some(half) = window_half(start) {
-        let expected_spend = same_half && before & bit == 0;
-        let correct = match Position::unused(half, sequence, &mut bitmap) {
-            Ok(slot) => expected_spend && slot.commit().get() == sequence,
-            Err(SlotError::WrongHalf) => !same_half,
-            Err(SlotError::Used) => same_half && before & bit != 0,
-        };
-        assert!(
-            correct,
-            "WAN spends only the unused position in the correct half"
-        );
-        let expected_word = before | if expected_spend { bit } else { 0 };
-        assert!(
-            bitmap[witness] == if witness == word { expected_word } else { 0 },
-            "WAN changes exactly the selected bitmap bit on spend"
-        );
-    }
-}
-
-fn attempt(
-    start: u64,
-    upper: bool,
-    sequence: u16,
-    bitmap: &mut [u64; 512],
-    wire_len: usize,
-    outcome: SocketOutcome,
-) -> Option<u64> {
-    let spent = Position::unused(upper, sequence, bitmap).ok()?.commit();
-    let original = original_index(start, spent.get())?;
-    match write::finish(spent, wire_len, outcome) {
-        Handoff::Accepted(_) => Some(original),
-        Handoff::Retry(_) | Handoff::Dropped(_) => None,
-    }
+    assert!(
+        initial == Some(u64::from(random) % 32768),
+        "WAN initial SEQ uses the lower half"
+    );
 }
 
 #[kani::proof]
 fn wan_distinct() {
-    // One fixed owner and start, no reset or replenishment of the bitmap.
-    let start: u64 = kani::any();
-    let first: u16 = kani::any();
-    let second: u16 = kani::any();
-    let wire_len: usize = kani::any();
-    let Some(upper) = window_half(start) else {
-        return;
-    };
-    let mut bitmap = [0; 512];
-    let outcome = SocketOutcome::Accepted { bytes: wire_len };
-    let a = attempt(start, upper, first, &mut bitmap, wire_len, outcome);
-    let b = attempt(start, upper, second, &mut bitmap, wire_len, outcome);
+    let next: u64 = kani::any();
+    let mut counter = Counter::at(next);
+    let first = counter.spend();
+    let second = counter.spend();
+    kani::cover!(next == 65535, "WAN rollover requested");
     kani::cover!(
-        a.is_some() && first == second,
-        "WAN repeat of an accepted original requested"
+        next == 0x1_0000_0000_0000_u64 - 1,
+        "WAN terminal pair requested"
     );
-    kani::cover!(
-        a.is_some() && b.is_some(),
-        "WAN two accepted originals reached"
-    );
+    let expected = next.wrapping_add(1);
     assert!(
-        a.is_none() || b.is_none() || a != b,
-        "WAN accepted originals are distinct for one transmit owner"
+        second
+            == if first.is_some() && expected < 0x1_0000_0000_0000_u64 {
+                Some(expected)
+            } else {
+                None
+            },
+        "WAN advances once and never reuses an index"
     );
 }
 

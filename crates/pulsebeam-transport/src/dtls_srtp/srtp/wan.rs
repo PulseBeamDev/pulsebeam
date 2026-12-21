@@ -16,11 +16,12 @@ pub mod path;
 pub mod session;
 mod write;
 
-use self::index::{BITMAP_WORDS, Position, SEQUENCE_HALF, SlotError, SpentSequence, window_half};
+use self::index::Counter;
 use super::{
     CryptoProvider, KeyingMaterial, ReplayLimits, RtpHeaderFacts, SrtpError, SrtpLayer,
     SrtpProfile, decrypt_rtp,
 };
+use pulsebeam_core::{rtp_serial::extend_u16, rtp_window::Receipts};
 
 pub const MAX_DATAGRAM_BYTES: usize = pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES as usize;
 const BOOTSTRAP_BYTES: usize = 1200;
@@ -103,7 +104,7 @@ impl From<SrtpError> for Error {
 
 struct SendRoute {
     ssrc: u32,
-    spent: SpentSequence,
+    spent: Option<u64>,
 }
 
 pub struct Protector {
@@ -180,17 +181,12 @@ impl Protector {
         })
     }
 
-    pub fn install(
-        &mut self,
-        direction: Direction,
-        ssrc: NonZeroU32,
-        start: u64,
-    ) -> Result<(), Error> {
+    pub fn install(&mut self, direction: Direction, ssrc: NonZeroU32) -> Result<(), Error> {
         if ssrc.get() > MAX_MEDIA_SSRC {
             return Err(Error::Binding);
         }
         let limits = self.limits;
-        self.windows(direction).install(ssrc, start, limits)
+        self.windows(direction).install(ssrc, direction, limits)
     }
 
     pub fn retire(&mut self, direction: Direction, ssrc: NonZeroU32) {
@@ -204,29 +200,24 @@ impl Protector {
         }
     }
 
-    #[cfg(test)]
-    fn seal_rtp(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
-        self.seal_rtp_with_route(plaintext).map(|(bytes, _)| bytes)
-    }
-
-    fn seal_rtp_with_route(&mut self, plaintext: &[u8]) -> Result<(Vec<u8>, SendRoute), Error> {
+    fn seal_rtp(&mut self, plaintext: &mut [u8]) -> Result<(Vec<u8>, u64), Error> {
         let layout = self
             .crypto
             .rtp_layout(plaintext.len())?
             .check_limit(Some(MAX_DATAGRAM_BYTES))?;
-        let header = rtp_header(plaintext, 0)?;
-        let position = self.send.unused_position(header.ssrc, header.sequence)?;
+        let ssrc = rtp_header(plaintext, 0)?.ssrc;
+        let Some(Stream::Send { counter, .. }) = self.send.active_mut(ssrc) else {
+            return Err(Error::Binding);
+        };
         self.crypto.reserve_output(layout)?;
-        // The nonce is spent when attempting AEAD, regardless of later handoff.
-        let spent = position.commit();
-        let output = self.crypto.seal_rtp(plaintext, u64::from(spent.get()))?;
-        Ok((
-            output,
-            SendRoute {
-                ssrc: header.ssrc,
-                spent,
-            },
-        ))
+        // Spend before AEAD, even if protection or local submission fails.
+        let index = counter.spend().ok_or(Error::Exhausted)?;
+        let [.., hi, lo] = index.to_be_bytes();
+        plaintext
+            .get_mut(2..4)
+            .ok_or(Error::Binding)?
+            .copy_from_slice(&[hi, lo]);
+        Ok((self.crypto.seal_rtp(plaintext, index)?, index))
     }
 
     #[cfg(test)]
@@ -235,21 +226,17 @@ impl Protector {
             return Err(SrtpError::OutputTooLarge.into());
         }
         self.open_parsed_rtp(sealed, &rtp_header(sealed, RTP_TAG_BYTES)?)
+            .map(|(_, clear)| clear)
     }
 
     fn open_parsed_rtp(
         &mut self,
         sealed: &[u8],
         header: &RtpHeaderFacts<'_>,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<(u64, Vec<u8>), Error> {
         self.receive
-            .admit_receive(header.ssrc, header.sequence, || {
-                decrypt_rtp(
-                    &mut self.crypto.rx,
-                    sealed,
-                    header,
-                    u64::from(header.sequence),
-                )
+            .admit_receive(header.ssrc, header.sequence, |index| {
+                decrypt_rtp(&mut self.crypto.rx, sealed, header, index)
             })
     }
 
@@ -293,31 +280,41 @@ impl Protector {
 
 #[derive(Default)]
 struct Windows {
-    entries: BTreeMap<u32, Option<Window>>,
+    entries: BTreeMap<u32, Option<Stream>>,
     active: usize,
 }
 
-struct Window {
-    upper: bool,
-    used: Box<[u64; BITMAP_WORDS]>,
+enum Stream {
+    Send { first: u64, counter: Counter },
+    Receive(Box<Receipts<64>>),
 }
 
 impl Windows {
-    fn install(&mut self, ssrc: NonZeroU32, start: u64, limits: Limits) -> Result<(), Error> {
-        let upper = window_half(start).ok_or(Error::Binding)?;
+    fn install(
+        &mut self,
+        ssrc: NonZeroU32,
+        direction: Direction,
+        limits: Limits,
+    ) -> Result<(), Error> {
         if self.entries.contains_key(&ssrc.get()) {
             return Err(Error::Binding);
         }
         if self.active >= limits.active_windows || self.entries.len() >= limits.epoch_windows {
             return Err(Error::Exhausted);
         }
-        self.entries.insert(
-            ssrc.get(),
-            Some(Window {
-                upper,
-                used: Box::new([0; BITMAP_WORDS]),
-            }),
-        );
+        let stream = match direction {
+            Direction::Send => {
+                let mut random = [0; 2];
+                getrandom::fill(&mut random).map_err(|_| Error::Exhausted)?;
+                let counter = Counter::new(u16::from_be_bytes(random));
+                Stream::Send {
+                    first: counter.peek().ok_or(Error::Exhausted)?,
+                    counter,
+                }
+            }
+            Direction::Receive => Stream::Receive(Box::default()),
+        };
+        self.entries.insert(ssrc.get(), Some(stream));
         self.active = self.active.saturating_add(1);
         Ok(())
     }
@@ -333,28 +330,62 @@ impl Windows {
         }
     }
 
+    fn active_mut(&mut self, ssrc: u32) -> Option<&mut Stream> {
+        self.entries.get_mut(&ssrc)?.as_mut()
+    }
+
+    fn next(&self, ssrc: u32) -> Option<u64> {
+        let Stream::Send { counter, .. } = self.entries.get(&ssrc)?.as_ref()? else {
+            return None;
+        };
+        counter.peek()
+    }
+
+    fn sent_index(&self, ssrc: u32, sequence: u16) -> Option<u64> {
+        let Stream::Send { counter, first } = self.entries.get(&ssrc)?.as_ref()? else {
+            return None;
+        };
+        let highest = counter.peek().unwrap_or(1 << 48).checked_sub(1)?;
+        let index = extend_u16(sequence, highest).ok()?;
+        (*first..=highest).contains(&index).then_some(index)
+    }
+
+    fn received_index(&self, ssrc: u32, sequence: u16) -> Option<u64> {
+        let Stream::Receive(seen) = self.entries.get(&ssrc)?.as_ref()? else {
+            return None;
+        };
+        let index = match seen.highest() {
+            Some(high) => extend_u16(sequence, high).ok()?,
+            None => u64::from(sequence),
+        };
+        (index < 1 << 48).then_some(index)
+    }
+
     fn admit_receive<T>(
         &mut self,
         ssrc: u32,
         sequence: u16,
-        authenticate: impl FnOnce() -> Result<T, SrtpError>,
-    ) -> Result<T, Error> {
-        let position = self.unused_position(ssrc, sequence)?;
-        let result = authenticate()?;
-        position.commit();
-        Ok(result)
+        authenticate: impl FnOnce(u64) -> Result<T, SrtpError>,
+    ) -> Result<(u64, T), Error> {
+        let index = self.received_index(ssrc, sequence).ok_or(Error::Binding)?;
+        let Some(Stream::Receive(seen)) = self.active_mut(ssrc) else {
+            return Err(Error::Binding);
+        };
+        seen.check(index).map_err(|_| SrtpError::Replay)?;
+        let result = authenticate(index)?;
+        if !seen.record(index) {
+            return Err(SrtpError::Replay.into());
+        }
+        Ok((index, result))
     }
 
-    fn unused_position(&mut self, ssrc: u32, sequence: u16) -> Result<Position<'_>, Error> {
-        let window = self
-            .entries
-            .get_mut(&ssrc)
-            .and_then(Option::as_mut)
-            .ok_or(Error::Binding)?;
-        Position::unused(window.upper, sequence, &mut window.used).map_err(|error| match error {
-            SlotError::WrongHalf => Error::Binding,
-            SlotError::Used => SrtpError::Replay.into(),
-        })
+    #[cfg(test)]
+    fn seed(&mut self, ssrc: NonZeroU32, index: u64) {
+        let Some(Stream::Send { counter, first }) = self.active_mut(ssrc.get()) else {
+            panic!("not installed")
+        };
+        *first = index;
+        *counter = Counter::at(index);
     }
 }
 

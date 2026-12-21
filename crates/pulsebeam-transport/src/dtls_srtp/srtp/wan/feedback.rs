@@ -2,7 +2,7 @@ use std::num::NonZeroU32;
 
 use pulsebeam_core::{packet::RtcpPacket, rtcp::ccfb};
 
-use super::{RTCP_TRAILER_BYTES, SEQUENCE_HALF, SrtpError};
+use super::{RTCP_TRAILER_BYTES, SrtpError};
 
 const MAX_PLAINTEXT_BYTES: usize = super::BOOTSTRAP_BYTES - RTCP_TRAILER_BYTES;
 pub const MAX_METRICS: usize = (MAX_PLAINTEXT_BYTES - ccfb::SINGLE_BLOCK_OVERHEAD) / 4 * 2;
@@ -41,13 +41,11 @@ impl<'a> Report<'a> {
     }
 }
 
-pub(super) fn validate(begin: u16, count: usize) -> Result<(), SrtpError> {
+pub(super) fn validate(_begin: u16, count: usize) -> Result<(), SrtpError> {
     if count > MAX_METRICS {
         return Err(SrtpError::OutputTooLarge);
     }
-    if count == 0
-        || usize::from(begin & !SEQUENCE_HALF).saturating_add(count) > usize::from(SEQUENCE_HALF)
-    {
+    if count == 0 {
         return Err(SrtpError::InvalidPacket);
     }
     Ok(())

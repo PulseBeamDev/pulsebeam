@@ -305,7 +305,6 @@ impl Links {
         let spec = pulsebeam_link::wan::WindowSpec {
             authority: source.publisher.incarnation,
             direction: pulsebeam_link::wan::Direction::Send,
-            start: source.window_start,
             ssrc,
             purpose: pulsebeam_link::wan::Purpose::Live,
             expires: expires.into_std(),
@@ -469,7 +468,6 @@ impl Links {
         let spec = pulsebeam_link::wan::WindowSpec {
             authority: input.incarnation,
             direction: pulsebeam_link::wan::Direction::Send,
-            start: window.start(),
             ssrc: expected.ssrc(),
             purpose: pulsebeam_link::wan::Purpose::Live,
             expires: expires.into_std(),

@@ -284,11 +284,10 @@ impl WanHost {
         &mut self,
         now: Instant,
         staged: Staged,
-        position: u64,
         packet: &OwnedPacket,
     ) -> Result<wan::Prepared, Error> {
         self.driver
-            .prepare(now.into_std(), staged, position, packet)
+            .prepare(now.into_std(), staged, packet)
             .map_err(|error| {
                 #[cfg(feature = "sim")]
                 if matches!(error, wan::Error::Wire(_)) && packet.header().profile == pulsebeam_core::fabric::Profile::Opus {

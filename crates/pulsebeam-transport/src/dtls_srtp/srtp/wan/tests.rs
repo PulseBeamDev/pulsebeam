@@ -11,7 +11,6 @@ use pulsebeam_dtls::Role;
 const PROFILE: SrtpProfile = SrtpProfile::AEAD_AES_256_GCM;
 const SSRC: NonZeroU32 = NonZeroU32::new(0x0506_0708).unwrap();
 const REPORTER: NonZeroU32 = NonZeroU32::new(0x0a0b_0c0d).unwrap();
-const UPPER: u64 = 0x18000;
 const LIMITS: Limits = Limits {
     active_windows: 1,
     epoch_windows: 2,
@@ -23,36 +22,48 @@ fn receive_admission_retired_ssrc_keeps_terminal_fence() {
     let next = NonZeroU32::new(11).unwrap();
     let third = NonZeroU32::new(13).unwrap();
     let mut receive = Windows::default();
-    assert_eq!(receive.install(stream, 0, LIMITS), Ok(()));
+    assert_eq!(receive.install(stream, Direction::Receive, LIMITS), Ok(()));
     assert_eq!(
-        receive.admit_receive(stream.get(), 10, || Err::<(), _>(SrtpError::Crypto)),
+        receive.admit_receive(stream.get(), 10, |_| Err::<(), _>(SrtpError::Crypto)),
         Err(Error::Protection(SrtpError::Crypto))
     );
-    assert_eq!(receive.admit_receive(stream.get(), 10, || Ok(())), Ok(()));
     assert_eq!(
-        receive.admit_receive::<()>(stream.get(), 10, || panic!("already committed")),
+        receive.admit_receive(stream.get(), 10, |_| Ok(())),
+        Ok((10, ()))
+    );
+    assert_eq!(
+        receive.admit_receive::<()>(stream.get(), 10, |_| panic!("already committed")),
         Err(Error::Protection(SrtpError::Replay))
     );
-    assert_eq!(receive.install(next, 0, LIMITS), Err(Error::Exhausted));
+    assert_eq!(
+        receive.install(next, Direction::Receive, LIMITS),
+        Err(Error::Exhausted)
+    );
 
     receive.retire(stream);
     receive.retire(stream);
     assert!(matches!(receive.entries.get(&stream.get()), Some(None)));
-    assert_eq!(receive.install(stream, 0, LIMITS), Err(Error::Binding));
-    assert_eq!(receive.install(next, 0, LIMITS), Ok(()));
+    assert_eq!(
+        receive.install(stream, Direction::Receive, LIMITS),
+        Err(Error::Binding)
+    );
+    assert_eq!(receive.install(next, Direction::Receive, LIMITS), Ok(()));
     // A delayed, previously unseen counter is fenced, not just a duplicate.
     for sequence in [9, 10] {
         assert_eq!(
-            receive.admit_receive::<()>(stream.get(), sequence, || panic!("retired stream")),
+            receive.admit_receive::<()>(stream.get(), sequence, |_| panic!("retired stream")),
             Err(Error::Binding)
         );
         assert_eq!(
-            receive.admit_receive(next.get(), sequence, || Ok(())),
-            Ok(())
+            receive.admit_receive(next.get(), sequence, |_| Ok(())),
+            Ok((u64::from(sequence), ()))
         );
     }
     receive.retire(next);
-    assert_eq!(receive.install(third, 0, LIMITS), Err(Error::Exhausted));
+    assert_eq!(
+        receive.install(third, Direction::Receive, LIMITS),
+        Err(Error::Exhausted)
+    );
 }
 
 fn peers() -> (Protector, Protector) {
@@ -93,32 +104,31 @@ fn independent_exporter_vectors_pin_sparse_rtp_and_srtcp_layout() {
     };
     let mut tx = Protector::new(&exporter, PROFILE, true, &provider, limits).unwrap();
     let mut rx = Protector::new(&exporter, PROFILE, false, &provider, limits).unwrap();
-    for (start, ssrc, clear, sealed) in [
+    for (ssrc, clear, sealed) in [
         (
-            0x18000,
             0x05060708,
             "80e6800001020304050607086588",
             "80e68000010203040506070855a76d02cd5fb8dff93ea5248d2172314a2e",
         ),
         (
-            0x18000,
             0x05060709,
             "80e6ffff01020304050607096588",
             "80e6ffff0102030405060709360f7bf195541490de699685029b380a4c76",
         ),
         (
-            0,
             0x0506070a,
             "80e60000000000000506070a50440100000000000000000000000001000000000000",
             "80e60000000000000506070a1161f4d7c677408f1574636335dc5be734015f2eba6de776a72f89aace3ffb745134d527e36e",
         ),
     ] {
         let ssrc = NonZeroU32::new(ssrc).unwrap();
-        tx.install(Direction::Send, ssrc, start).unwrap();
-        rx.install(Direction::Receive, ssrc, start).unwrap();
+        tx.install(Direction::Send, ssrc).unwrap();
+        rx.install(Direction::Receive, ssrc).unwrap();
         let clear = hex(clear);
         let sealed = hex(sealed);
-        assert_eq!(tx.seal_rtp(&clear), Ok(sealed.clone()));
+        tx.send
+            .seed(ssrc, u64::from(u16::from_be_bytes([clear[2], clear[3]])));
+        assert_eq!(tx.seal_rtp(&mut clear.clone()).unwrap().0, sealed);
         assert_eq!(rx.open_rtp(&sealed), Ok(clear));
     }
     let feedback = hex("8bcd00050a0b0c0d05060708000100018000000000000000");
@@ -140,7 +150,8 @@ fn independent_exporter_vectors_pin_sparse_rtp_and_srtcp_layout() {
     {
         use sha2::{Digest, Sha256};
         let ssrc = NonZeroU32::new(0x0506070b).unwrap();
-        tx.install(Direction::Send, ssrc, UPPER).unwrap();
+        tx.install(Direction::Send, ssrc).unwrap();
+        tx.send.seed(ssrc, 0x8000);
         for (seq, len, wire, digest) in [
             (
                 0x8000,
@@ -157,7 +168,7 @@ fn independent_exporter_vectors_pin_sparse_rtp_and_srtcp_layout() {
         ] {
             let mut plain = rtp(seq, ssrc, len);
             plain[1] = 0x66;
-            let sealed = tx.seal_rtp(&plain).unwrap();
+            let sealed = tx.seal_rtp(&mut plain.clone()).unwrap().0;
             assert_eq!(sealed.len(), wire);
             assert_eq!(&Sha256::digest(&sealed)[..], hex(digest));
         }
@@ -165,45 +176,41 @@ fn independent_exporter_vectors_pin_sparse_rtp_and_srtcp_layout() {
 }
 
 #[test]
-fn rtp_rejects_unknown_windows_and_wrong_half_before_authentication() {
+fn rollover_and_late_packets_share_one_authenticated_replay_context() {
     let (mut tx, mut rx) = peers();
-    let upper = rtp(0xffff, SSRC, 14);
-    assert_eq!(tx.seal_rtp(&upper), Err(Error::Binding));
-    tx.install(Direction::Send, SSRC, UPPER).unwrap();
-    assert_eq!(tx.seal_rtp(&rtp(0, SSRC, 14)), Err(Error::Binding));
-    assert_eq!(
-        rx.install(Direction::Receive, SSRC, UPPER + 1),
-        Err(Error::Binding)
-    );
-    let sealed = tx.seal_rtp(&upper).unwrap();
-    assert_eq!(rx.open_rtp(&sealed), Err(Error::Binding));
-    rx.install(Direction::Receive, SSRC, UPPER).unwrap();
-    let mut wrong = sealed.clone();
-    wrong[2] = 0x7f;
-    assert_eq!(rx.open_rtp(&wrong), Err(Error::Binding));
-    wrong[2] = 0xff;
+    assert_eq!(tx.seal_rtp(&mut rtp(0, SSRC, 14)), Err(Error::Binding));
+    tx.install(Direction::Send, SSRC).unwrap();
+    tx.send.seed(SSRC, 65534);
+    let mut seal = || tx.seal_rtp(&mut rtp(0, SSRC, 14)).unwrap().0;
+    let first = seal();
+    let late = seal();
+    let wrapped = seal();
+    assert_eq!(rx.open_rtp(&first), Err(Error::Binding));
+    rx.install(Direction::Receive, SSRC).unwrap();
+    let mut wrong = first.clone();
     wrong[6] ^= 1;
     assert_eq!(rx.open_rtp(&wrong), Err(SrtpError::Crypto.into()));
-    assert_eq!(rx.open_rtp(&sealed), Ok(upper.clone()));
-    assert_eq!(rx.open_rtp(&sealed), Err(SrtpError::Replay.into()));
-    assert_eq!(tx.seal_rtp(&upper), Err(SrtpError::Replay.into()));
-
-    // The first received packet was at the end of the upper half. Accept a
-    // much earlier in-window packet without SRTP rollover inference or a 64-slot limit.
-    let sparse = rtp(0x8000, SSRC, 14);
-    let sealed = tx.seal_rtp(&sparse).unwrap();
-    assert_eq!(rx.open_rtp(&sealed), Ok(sparse));
+    assert_eq!(rx.open_rtp(&first), Ok(rtp(65534, SSRC, 14)));
+    assert_eq!(rx.open_rtp(&wrapped), Ok(rtp(0, SSRC, 14)));
+    assert_eq!(rx.open_rtp(&late), Ok(rtp(65535, SSRC, 14)));
+    assert_eq!(rx.open_rtp(&late), Err(SrtpError::Replay.into()));
+    assert_eq!(tx.send.sent_index(SSRC.get(), 0xffff), Some(65535));
+    assert_eq!(tx.send.sent_index(SSRC.get(), 0), Some(65536));
+    // Half-cycle displacement cannot be authenticated by guessing an ROC.
+    tx.send.seed(SSRC, 65536 + 32768);
+    let (ambiguous, _) = tx.seal_rtp(&mut rtp(0, SSRC, 14)).unwrap();
+    assert_eq!(rx.open_rtp(&ambiguous), Err(Error::Binding));
+    assert_eq!(rx.receive.received_index(SSRC.get(), 0), Some(65536));
 }
 
 #[test]
 fn rtp_protected_envelope_and_epoch_limits_do_not_reuse_ssrcs() {
     let (mut tx, mut rx) = peers();
-    let previous = 0xffff_8000;
-    let rollover = 0x1_0000_0000;
-    tx.install(Direction::Send, SSRC, previous).unwrap();
-    rx.install(Direction::Receive, SSRC, previous).unwrap();
+    tx.install(Direction::Send, SSRC).unwrap();
+    tx.send.seed(SSRC, 65534);
+    rx.install(Direction::Receive, SSRC).unwrap();
     assert_eq!(
-        tx.seal_rtp(&rtp(0xffff, SSRC, 1217)),
+        tx.seal_rtp(&mut rtp(0xffff, SSRC, 1217)),
         Err(SrtpError::OutputTooLarge.into())
     );
     for (sequence, plaintext_bytes, wire_bytes) in [(0xfffe, 1215, 1231), (0xffff, 1216, 1232)] {
@@ -212,7 +219,7 @@ fn rtp_protected_envelope_and_epoch_limits_do_not_reuse_ssrcs() {
         // header, but the envelope still counts every header byte.
         plaintext[0] |= 0x10;
         plaintext[12..20].copy_from_slice(&[0xbe, 0xde, 0, 1, 0x22, 0xc0, 0, 0]);
-        let sealed = tx.seal_rtp(&plaintext).unwrap();
+        let sealed = tx.seal_rtp(&mut plaintext.clone()).unwrap().0;
         assert_eq!(sealed.len(), wire_bytes);
         assert!(40 + 8 + sealed.len() <= 1280);
         assert_eq!(sealed[..20], plaintext[..20]);
@@ -225,26 +232,23 @@ fn rtp_protected_envelope_and_epoch_limits_do_not_reuse_ssrcs() {
         assert_eq!(rx.open_rtp(&sealed), Ok(plaintext));
     }
     let next = SSRC.saturating_add(1);
-    assert_eq!(
-        tx.install(Direction::Send, next, rollover),
-        Err(Error::Exhausted)
-    );
+    assert_eq!(tx.install(Direction::Send, next), Err(Error::Exhausted));
     tx.retire(Direction::Send, SSRC);
-    assert_eq!(
-        tx.install(Direction::Send, SSRC, rollover),
-        Err(Error::Binding)
-    );
-    tx.install(Direction::Send, next, rollover).unwrap();
-    rx.install(Direction::Send, next, rollover).unwrap(); // Other key direction.
-    assert_eq!(tx.seal_rtp(&rtp(0xffff, SSRC, 14)), Err(Error::Binding));
+    assert_eq!(tx.install(Direction::Send, SSRC), Err(Error::Binding));
+    tx.install(Direction::Send, next).unwrap();
+    rx.install(Direction::Send, next).unwrap(); // Other key direction.
+    assert_eq!(tx.seal_rtp(&mut rtp(0xffff, SSRC, 14)), Err(Error::Binding));
     rx.retire(Direction::Receive, SSRC);
-    rx.install(Direction::Receive, next, rollover).unwrap();
-    assert_eq!(tx.seal_rtp(&rtp(0xffff, next, 14)), Err(Error::Binding));
+    rx.install(Direction::Receive, next).unwrap();
+    tx.send.seed(next, 0);
     let first = rtp(0, next, 14);
-    assert_eq!(rx.open_rtp(&tx.seal_rtp(&first).unwrap()), Ok(first));
+    assert_eq!(
+        rx.open_rtp(&tx.seal_rtp(&mut first.clone()).unwrap().0),
+        Ok(first)
+    );
     tx.retire(Direction::Send, next);
     assert_eq!(
-        tx.install(Direction::Send, next.saturating_add(1), rollover + 0x8000),
+        tx.install(Direction::Send, next.saturating_add(1)),
         Err(Error::Exhausted)
     );
 }
@@ -317,12 +321,9 @@ fn feedback_codec_matches_the_wan_vector_and_rejects_invalid_blocks() {
     for begin in [0x7fffu16, 0xffff] {
         let mut crossing = plaintext.clone();
         crossing[12..14].copy_from_slice(&begin.to_be_bytes());
-        assert!(matches!(
-            Report::parse(pulsebeam_core::packet::RtcpPacket::parse(&crossing).unwrap()),
-            Err(SrtpError::InvalidPacket)
-        ));
-        assert!(feedback::validate(begin, 1).is_ok());
-        assert!(feedback::validate(begin, 2).is_err());
+        assert!(
+            Report::parse(pulsebeam_core::packet::RtcpPacket::parse(&crossing).unwrap()).is_ok()
+        );
     }
 }
 
@@ -415,10 +416,10 @@ fn feedback_is_encrypted_authenticated_and_separately_bounded() {
         tx.remote.reporter,
     ] {
         for direction in [Direction::Send, Direction::Receive] {
-            assert_eq!(tx.install(direction, id, 0), Err(Error::Binding));
+            assert_eq!(tx.install(direction, id), Err(Error::Binding));
         }
     }
-    tx.install(Direction::Send, NonZeroU32::new(MAX_MEDIA_SSRC).unwrap(), 0)
+    tx.install(Direction::Send, NonZeroU32::new(MAX_MEDIA_SSRC).unwrap())
         .unwrap();
 }
 
@@ -456,15 +457,19 @@ fn only_definite_zero_handoff_retries_the_same_seal() {
     let now = Instant::now();
     let expires = now + Duration::from_secs(3);
     let mut path = path(now);
-    tx.install(Direction::Send, SSRC, UPPER).unwrap();
-    rx.install(Direction::Receive, SSRC, UPPER).unwrap();
+    tx.install(Direction::Send, SSRC).unwrap();
+    tx.send.seed(SSRC, 0x8000);
+    rx.install(Direction::Receive, SSRC).unwrap();
     let plaintext = rtp(0x8000, SSRC, 1200);
     assert!(matches!(
         tx.prepare_rtp(&path, now, expires, &plaintext),
         Err(PrepareError::Stale)
     ));
     qualify(&mut path, now);
+    let cancelled = tx.prepare_rtp(&path, now, expires, &plaintext).unwrap();
     let pending = tx.prepare_rtp(&path, now, expires, &plaintext).unwrap();
+    drop(cancelled);
+    assert_eq!(tx.send.next(SSRC.get()), Some(0x8000));
     let mut first_image = Vec::new();
     let mut original = None;
     let Submission::Retry(retry) = tx.submit(&mut path, now, pending, |_, bytes| {
@@ -483,9 +488,15 @@ fn only_definite_zero_handoff_retries_the_same_seal() {
             assert_eq!(rx.open_rtp(bytes), Ok(plaintext.clone()));
             SocketOutcome::Accepted { bytes: bytes.len() }
         }),
-        Submission::Accepted { bytes: 1216 }
+        Submission::Accepted {
+            bytes: 1216,
+            index: Some(0x8000)
+        }
     ));
-    assert_eq!(tx.seal_rtp(&plaintext), Err(SrtpError::Replay.into()));
+    assert_eq!(
+        tx.send.next(SSRC.get()),
+        Some(u64::from(u16::from_be_bytes([plaintext[2], plaintext[3]])) + 1)
+    );
     for (seq, outcome, expected) in [
         (0x8001, SocketOutcome::Unknown, Dropped::Uncertain),
         (
@@ -501,7 +512,10 @@ fn only_definite_zero_handoff_retries_the_same_seal() {
                 assert_eq!(Some(bytes.as_ptr()), original);
                 outcome
             }), Submission::Dropped(reason) if reason == expected));
-        assert_eq!(tx.seal_rtp(&plaintext), Err(SrtpError::Replay.into()));
+        assert_eq!(
+            tx.send.next(SSRC.get()),
+            Some(u64::from(u16::from_be_bytes([plaintext[2], plaintext[3]])) + 1)
+        );
     }
 }
 
@@ -512,7 +526,7 @@ fn queued_ciphertext_is_fenced_by_mtu_path_lease_and_window_retirement() {
     let expires = start + Duration::from_secs(20);
     let mut path = path(start);
     qualify(&mut path, start);
-    tx.install(Direction::Send, SSRC, UPPER).unwrap();
+    tx.install(Direction::Send, SSRC).unwrap();
     let stale = tx
         .prepare_rtp(&path, start, expires, &rtp(0x8000, SSRC, 1199))
         .unwrap();

@@ -423,7 +423,6 @@ impl WanHost {
         let spec = WindowSpec {
             authority: input.incarnation,
             direction: Direction::Receive,
-            start: window.start(),
             ssrc: window.ssrc(),
             purpose: Purpose::Live,
             expires: command.deadline.expires(),

@@ -138,7 +138,6 @@ pub(super) struct Sent {
 
 struct ActiveRtx {
     stream: wan::RepairStream,
-    sequence: u16,
 }
 
 impl Active {
@@ -236,7 +235,7 @@ struct Blocked {
     scope: Scope,
     queued_at: Instant,
     prepared: wan::Prepared,
-    primary: Option<(u64, Sent)>,
+    primary: Option<Sent>,
     wait: Wait,
 }
 
@@ -1075,6 +1074,20 @@ impl Egress {
     }
 
     #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
+    pub(super) fn emitted_original(
+        &self,
+        now: Instant,
+        parent: &ParentSend,
+        position: u64,
+    ) -> Option<&Sent> {
+        let history = self.routes.get(&parent.window.ssrc())?.history.as_ref()?;
+        let (&index, _) = history
+            .iter()
+            .find(|(_, sent)| sent.packet.header().position.get() == position)?;
+        self.emitted(now, parent, index)
+    }
+
+    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
     pub(super) fn emitted(
         &self,
         now: Instant,
@@ -1300,10 +1313,7 @@ impl WanHost {
             spec,
             acknowledged.rtx,
         ) {
-            Ok(stream) => stream.map(|stream| ActiveRtx {
-                stream,
-                sequence: 0,
-            }),
+            Ok(stream) => stream.map(|stream| ActiveRtx { stream }),
             Err(error) => {
                 self.driver.retire(route);
                 cutoff.fence();
@@ -1413,7 +1423,7 @@ impl WanHost {
                 }
                 let ticket = route.route;
                 let prepared = match media.mode {
-                    MediaMode::Live => self.prepare(now, ticket, media.position, &media.packet),
+                    MediaMode::Live => self.prepare(now, ticket, &media.packet),
                     MediaMode::Rtx(request) => {
                         if request.primary() != ticket || request.position() != media.position {
                             continue;
@@ -1426,17 +1436,11 @@ impl WanHost {
                         else {
                             continue;
                         };
-                        let sequence = rtx.sequence;
-                        if u64::from(sequence) >= pulsebeam_core::fabric::wan::WINDOW_SPAN {
-                            continue;
-                        }
-                        rtx.sequence = sequence.saturating_add(1);
                         self.driver
                             .prepare_repair(
                                 now.into_std(),
                                 rtx.stream,
                                 *request,
-                                sequence,
                                 media.scope.deadline.into_std(),
                                 &media.packet,
                             )
@@ -1455,14 +1459,9 @@ impl WanHost {
                     scope: media.scope,
                     queued_at: media.queued_at,
                     prepared,
-                    primary: media.repair_deadline.map(|expires| {
-                        (
-                            media.position,
-                            Sent {
-                                packet: media.packet,
-                                expires,
-                            },
-                        )
+                    primary: media.repair_deadline.map(|expires| Sent {
+                        packet: media.packet,
+                        expires,
                     }),
                     wait: Wait::Writable,
                 }
@@ -1506,7 +1505,7 @@ impl WanHost {
                     }
                     (prepared, Wait::Congestion(deadline))
                 }
-                Submission::Accepted { bytes } => {
+                Submission::Accepted { bytes, index } => {
                     #[cfg(feature = "sim")]
                     if class == Class::Protected {
                         crate::sim_metrics::record_routing_counter("fabric_wan_protected_sent");
@@ -1517,7 +1516,7 @@ impl WanHost {
                     if class == Class::LowDelay {
                         opus_egress_event("fabric_wan_opus_sent");
                     }
-                    if let Some((position, sent)) = primary {
+                    if let (Some(sent), Some(position)) = (primary, index) {
                         #[cfg(feature = "sim")]
                         let parent = sent.packet.header().position.get();
                         self.egress.remember(scope, position, sent);

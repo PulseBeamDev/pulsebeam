@@ -19,7 +19,7 @@ fn peer_binding_carries_source_gaps_without_spending_a_hop_sequence() {
         let len = route.write(sequence, &image, &mut out).unwrap();
         assert_eq!(len, 25);
         let (hop, received) = route.decode(&out[..len]).unwrap();
-        assert_eq!(u64::from(hop), sequence);
+        assert_eq!(hop, sequence);
         assert_eq!(received.header(), image.header());
         assert_eq!(received.wan_received_bytes().unwrap().get(), 41);
         assert_eq!(received.payload(), image.payload());

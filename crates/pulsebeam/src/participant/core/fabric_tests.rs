@@ -1486,13 +1486,12 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
         large_positions.push(offer.position);
         assert_eq!(offer.image.payload(), expected);
         let mut image = [0; 1174];
-        assert_eq!(
-            window.write(offer.position, &offer.image, &mut image),
-            Ok(1174)
-        );
+        let sequence = 799 + u16::try_from(large_positions.len()).unwrap();
+        assert_eq!(window.write(sequence, &offer.image, &mut image), Ok(1174));
         assert_eq!(image[0..2], [0x90, 0xe6]);
-        let (position, decoded) = window.decode(&image).unwrap();
-        assert_eq!(u64::from(position), offer.position);
+        let (hop, decoded) = window.decode(&image).unwrap();
+        assert_eq!(hop, sequence);
+        assert_eq!(decoded.header().position.get(), offer.position);
         assert!(decoded.same_content(&offer.image));
     }
     assert_eq!(large_positions, [100, 101]);

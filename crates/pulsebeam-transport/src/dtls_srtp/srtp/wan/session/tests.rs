@@ -185,7 +185,6 @@ fn live_deadline_renewal_keeps_window_without_extending_prepared_packets() {
     let spec = WindowSpec {
         authority: NonZeroU64::MIN,
         direction: Direction::Send,
-        start: 0,
         ssrc: NonZeroU32::MIN,
         purpose: Purpose::Live,
         expires,
@@ -208,7 +207,7 @@ fn live_deadline_renewal_keeps_window_without_extending_prepared_packets() {
     server.activate_window(now, receive).unwrap();
 
     let rtp = |seq| [0x80, 0xe6, 0, seq, 1, 2, 3, 4, 0, 0, 0, 1, 0x65, 0x88];
-    let queued = client.prepare_media(now, send, 1, &rtp(1)).unwrap();
+    let queued = client.prepare_media(now, send, &rtp(1)).unwrap();
     assert!(outbound.renew(now, renewed_until));
     assert!(inbound.renew(now, renewed_until));
     assert!(matches!(
@@ -218,7 +217,7 @@ fn live_deadline_renewal_keeps_window_without_extending_prepared_packets() {
         Submission::Dropped(Dropped::Stale)
     ));
 
-    let packet = client.prepare_media(expires, send, 2, &rtp(2)).unwrap();
+    let packet = client.prepare_media(expires, send, &rtp(2)).unwrap();
     assert!(matches!(
         client.submit_media(expires, packet, &mut wire.send(false)),
         Submission::Accepted { .. }
@@ -240,7 +239,7 @@ fn live_deadline_renewal_keeps_window_without_extending_prepared_packets() {
     assert!(!inbound.renew(shortened_until, renewed_until));
     assert!(!outbound.renew(renewed_until, renewed_until + Duration::from_secs(1)));
     assert!(matches!(
-        client.prepare_media(renewed_until, send, 3, &rtp(3)),
+        client.prepare_media(renewed_until, send, &rtp(3)),
         Err(Error::Window)
     ));
     assert!(matches!(
@@ -277,7 +276,6 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
     wire.deliver(now, &mut client, &mut server);
     let spec = WindowSpec {
         authority: NonZeroU64::MIN,
-        start: 0x18000,
         ssrc: NonZeroU32::new(0x0506_0708).unwrap(),
         direction: Direction::Send,
         purpose: Purpose::Live,
@@ -285,6 +283,7 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
     };
     let send_window = client.stage_window(now, binding(true), spec).unwrap();
     client.activate_window(now, send_window).unwrap();
+    client.protector.as_mut().unwrap().send.seed(spec.ssrc, 0);
     let receive_window = server
         .stage_window(
             now,
@@ -298,11 +297,9 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
     server.activate_window(now, receive_window).unwrap();
     let mut delayed = Vec::new();
     // 1 is a burned but ambiguous submission; 2 was accepted and delayed.
-    for slot in [3u8, 2, 0, 1] {
+    for slot in [0u8, 1, 2, 3] {
         let data = [0x80, 0xe6, 0x80, slot, 1, 2, 3, 4, 5, 6, 7, 8, slot];
-        let prepared = client
-            .prepare_media(now, send_window, spec.start + u64::from(slot), &data)
-            .unwrap();
+        let prepared = client.prepare_media(now, send_window, &data).unwrap();
         let mut sealed = Vec::new();
         let result = client.submit_media(now, prepared, &mut |_, bytes| {
             if slot == 1 {
@@ -312,7 +309,7 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
             SocketOutcome::AcceptedEct0 { bytes: bytes.len() }
         });
         assert_eq!(
-            matches!(result, Submission::Accepted { bytes: 29 }),
+            matches!(result, Submission::Accepted { bytes: 29, .. }),
             slot != 1
         );
         if slot == 2 {
@@ -333,21 +330,17 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
         .unwrap();
     let reported = &client.history.send.observations().feedback;
     assert_eq!(reported.iter().filter(|entry| entry.received).count(), 2);
-    assert!(
-        reported
-            .iter()
-            .all(|entry| entry.packet.0 != spec.start + 1)
-    );
+    assert!(reported.iter().all(|entry| entry.packet.0 != 1));
     assert!(client.ecn_marking_allowed());
     assert!(
         reported
             .iter()
-            .any(|entry| entry.packet.0 == spec.start + 3 && entry.ecn == Some(Ecn::Ce))
+            .any(|entry| entry.packet.0 == 3 && entry.ecn == Some(Ecn::Ce))
     );
     assert!(
         reported
             .iter()
-            .any(|entry| entry.packet.0 == spec.start && entry.ecn == Some(Ecn::Ect0))
+            .any(|entry| entry.packet.0 == 0 && entry.ecn == Some(Ecn::Ect0))
     );
     assert!(
         client
@@ -363,7 +356,7 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
         .unwrap();
     let loss = &client.history.send.observations().synthetic;
     assert_eq!(loss.len(), 1);
-    assert_eq!(loss[0].packet.0, spec.start + 2);
+    assert_eq!(loss[0].packet.0, 2);
     assert_eq!(loss[0].transport_bytes, 29);
     assert_eq!(client.history.send.observations().bytes_in_flight, 0);
 
@@ -377,7 +370,7 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
         .unwrap();
     let observations = &client.history.send.observations().feedback;
     assert_eq!(observations.len(), 1);
-    assert_eq!(observations[0].packet.0, spec.start + 2);
+    assert_eq!(observations[0].packet.0, 2);
     assert!(observations[0].recovered);
     assert!(
         !client.ecn_marking_allowed(),
@@ -389,15 +382,13 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
     let mut at = recovery_at;
     for slot in [4u8, 5, 6] {
         let data = [0x80, 0xe6, 0x80, slot, 1, 2, 3, 4, 5, 6, 7, 8, slot];
-        let prepared = client
-            .prepare_media(at, send_window, spec.start + u64::from(slot), &data)
-            .unwrap();
+        let prepared = client.prepare_media(at, send_window, &data).unwrap();
         assert!(matches!(
             client.submit_media(at, prepared, &mut |_, bytes| {
                 server.open_media(at, binding(false), bytes).unwrap();
                 SocketOutcome::Accepted { bytes: bytes.len() }
             }),
-            Submission::Accepted { bytes: 29 }
+            Submission::Accepted { bytes: 29, .. }
         ));
         at += Duration::from_millis(10);
         reports.push(feedback_wire(&mut server, at));
@@ -420,7 +411,7 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
             assert!(client.send_budget(at).is_none());
         } else {
             assert_eq!(received.len(), 1);
-            assert_eq!(received[0].packet.0, spec.start + slot);
+            assert_eq!(received[0].packet.0, slot);
             assert_eq!(received[0].recovered, slot == 5);
             assert!(client.send_budget(at).is_some());
         }
@@ -442,7 +433,6 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
         .prepare_media(
             after_idle,
             send_window,
-            spec.start + 7,
             &[0x80, 0xe6, 0x80, 7, 1, 2, 3, 4, 5, 6, 7, 8, 7],
         )
         .unwrap();
@@ -487,14 +477,12 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
     wire.deliver(now, &mut client, &mut server);
     let spec = WindowSpec {
         authority: NonZeroU64::MIN,
-        start: 0x18000,
         ssrc: NonZeroU32::new(0x0506_0708).unwrap(),
         direction: Direction::Send,
         purpose: Purpose::Live,
         expires: now + Duration::from_secs(2),
     };
     let rtx_spec = WindowSpec {
-        start: 0,
         ssrc: NonZeroU32::new(0x0506_0709).unwrap(),
         purpose: Purpose::Rtx(Rtx {
             primary: spec.ssrc,
@@ -530,7 +518,24 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
             ..rtx_spec
         },
     );
-    let original = |sequence| [0x80, 0xe6, 0x80, sequence, 1, 2, 3, 4, 5, 6, 7, 8, sequence];
+    client.protector.as_mut().unwrap().send.seed(spec.ssrc, 800);
+    let original = |sequence| {
+        [
+            0x80,
+            0xe6,
+            3,
+            sequence + 32,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            sequence,
+        ]
+    };
     let reorder = Duration::from_millis(10);
     let mut holes = NackSchedule::new(Timing {
         reorder,
@@ -539,9 +544,9 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
     });
     let mut highest = None;
     for sequence in [0_u8, 1, 2] {
-        let position = spec.start + u64::from(sequence);
+        let position = 800 + u64::from(sequence);
         let prepared = client
-            .prepare_media(now, primary_tx, position, &original(sequence))
+            .prepare_media(now, primary_tx, &original(sequence))
             .unwrap();
         assert!(matches!(
             client.submit_media(now, prepared, &mut |_, bytes| {
@@ -566,10 +571,7 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
         nack.extend_from_slice(bytes);
         SocketOutcome::Accepted { bytes: bytes.len() }
     };
-    assert!(matches!(
-        server.send_nack(at, primary_rx, (0x7fff, 1), &mut capture),
-        Err(Error::Window)
-    ));
+    assert_eq!(pair, (801, 0));
     assert!(
         server
             .send_nack(at, primary_rx, pair, &mut capture)
@@ -584,7 +586,7 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
         *request,
         RepairRequest {
             window: primary_tx,
-            position: spec.start + 1
+            position: 801
         }
     );
     assert!(client.receive_feedback(at, binding(true), &nack).is_err());
@@ -617,11 +619,11 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
         .unwrap();
 
     assert!(matches!(
-        client.prepare_rtx(at, repair_tx, *request, 0, &original(2), spec.expires),
+        client.prepare_rtx(at, repair_tx, *request, &original(2), spec.expires),
         Err(Error::Window)
     ));
     let prepared = client
-        .prepare_rtx(at, repair_tx, *request, 0, &original(1), spec.expires)
+        .prepare_rtx(at, repair_tx, *request, &original(1), spec.expires)
         .unwrap();
     let mut repair_wire = Vec::new();
     assert!(matches!(
@@ -647,7 +649,7 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
 
     let expires = at + Duration::from_millis(1);
     let expired = client
-        .prepare_rtx(at, repair_tx, *request, 1, &original(1), expires)
+        .prepare_rtx(at, repair_tx, *request, &original(1), expires)
         .unwrap();
     assert!(matches!(
         client.submit_media(expires, expired, &mut |_, _| panic!(
@@ -656,7 +658,7 @@ fn srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions() {
         Submission::Dropped(Dropped::Stale)
     ));
     let held = client
-        .prepare_rtx(expires, repair_tx, *request, 2, &original(1), spec.expires)
+        .prepare_rtx(expires, repair_tx, *request, &original(1), spec.expires)
         .unwrap();
     assert!(client.retire_window(primary_tx));
     assert!(
@@ -696,7 +698,6 @@ fn feedback_timeout_tracks_only_authorized_send_windows() {
         let mut install = |label, expires, send| {
             let spec = WindowSpec {
                 authority: NonZeroU64::MIN,
-                start: 0x18000,
                 ssrc: NonZeroU32::new(u32::from(label)).unwrap(),
                 direction: Direction::Send,
                 purpose: Purpose::Live,
@@ -706,9 +707,7 @@ fn feedback_timeout_tracks_only_authorized_send_windows() {
             client.activate_window(now, ticket).unwrap();
             if send {
                 let data = [0x80, 0xe6, 0x80, 0, 1, 2, 3, 4, 0, 0, 0, label, 1];
-                let prepared = client
-                    .prepare_media(now, ticket, spec.start, &data)
-                    .unwrap();
+                let prepared = client.prepare_media(now, ticket, &data).unwrap();
                 assert!(matches!(
                     client.submit_media(now, prepared, &mut |_, bytes| {
                         SocketOutcome::Accepted { bytes: bytes.len() }
@@ -762,20 +761,15 @@ fn exercise_windows(client: &mut Session, server: &mut Session, now: Instant) {
     }
 
     let mut windows = Vec::new();
-    for (start, sequence, id) in [
-        (0x18000, 0xffff, 0x05060708),
-        (0x20000, 0, 0x05060709),
-        (0x18000, 0xfffd, 0x0506070a),
-    ] {
+    for (sequence, id) in [(0xffff, 0x05060708), (0, 0x05060709), (0xfffd, 0x0506070a)] {
         let spec = WindowSpec {
             authority: NonZeroU64::MIN,
             direction: Direction::Send,
-            start,
             ssrc: NonZeroU32::new(id).unwrap(),
             purpose: Purpose::Live,
             expires: now.checked_add(Duration::from_secs(30)).unwrap(),
         };
-        let position = (start & !0xffff) | u64::from(sequence);
+        let position = u64::from(sequence);
         let send = client.stage_window(now, binding(true), spec).unwrap();
         let receive = server
             .stage_window(
@@ -788,9 +782,15 @@ fn exercise_windows(client: &mut Session, server: &mut Session, now: Instant) {
             )
             .unwrap();
         assert_eq!(client.stage_window(now, binding(true), spec).unwrap(), send);
+        client
+            .protector
+            .as_mut()
+            .unwrap()
+            .send
+            .seed(spec.ssrc, position);
         let clear = rtp(id, sequence);
         assert!(matches!(
-            client.prepare_media(now, send, position, &clear),
+            client.prepare_media(now, send, &clear),
             Err(Error::Window)
         ));
         assert!(matches!(
@@ -798,14 +798,14 @@ fn exercise_windows(client: &mut Session, server: &mut Session, now: Instant) {
             Err(Error::Window)
         ));
         client.activate_window(now, send).unwrap();
-        let prepared = client.prepare_media(now, send, position, &clear).unwrap();
+        let prepared = client.prepare_media(now, send, &clear).unwrap();
         let mut wire = Vec::new();
         assert!(matches!(
             client.submit_media(now, prepared, &mut |_, bytes| {
                 wire.extend_from_slice(bytes);
                 SocketOutcome::Accepted { bytes: bytes.len() }
             }),
-            Submission::Accepted { bytes: 30 }
+            Submission::Accepted { bytes: 30, .. }
         ));
         assert!(matches!(
             server.open_media(now, binding(false), &wire),
@@ -849,7 +849,7 @@ fn exercise_windows(client: &mut Session, server: &mut Session, now: Instant) {
         (0x8003, SocketOutcome::WouldBlock),
     ] {
         let prepared = client
-            .prepare_media(now, windows[0], 0x10000 | u64::from(seq), &rtp(ssrc, seq))
+            .prepare_media(now, windows[0], &rtp(ssrc, seq))
             .unwrap();
         let result = client.submit_media(now, prepared, &mut |_, _| outcome);
         assert_eq!(client.history.send.observations().bytes_in_flight, 90);
@@ -859,7 +859,7 @@ fn exercise_windows(client: &mut Session, server: &mut Session, now: Instant) {
                 client.submit_media(accepted_at, retry, &mut |_, bytes| {
                     SocketOutcome::Accepted { bytes: bytes.len() }
                 }),
-                Submission::Accepted { bytes: 30 }
+                Submission::Accepted { bytes: 30, .. }
             ));
         }
     }
@@ -868,7 +868,7 @@ fn exercise_windows(client: &mut Session, server: &mut Session, now: Instant) {
     let now = accepted_at;
     let old = windows[0];
     let earlier = rtp(old.spec().ssrc.get(), 0x8004);
-    let queued = client.prepare_media(now, old, 0x18004, &earlier).unwrap();
+    let queued = client.prepare_media(now, old, &earlier).unwrap();
     assert!(client.retire_window(old));
     assert!(matches!(
         client.submit_media(now, queued, &mut |_, _| panic!(
@@ -882,9 +882,9 @@ fn exercise_windows(client: &mut Session, server: &mut Session, now: Instant) {
     ));
     let next = windows[1];
     let now = now.checked_add(Duration::from_millis(20)).unwrap();
-    let mut full = rtp(next.spec().ssrc.get(), 2).to_vec();
+    let mut full = rtp(next.spec().ssrc.get(), 1).to_vec();
     full.resize(1200, 0x61);
-    let prepared = client.prepare_media(now, next, 0x20002, &full).unwrap();
+    let prepared = client.prepare_media(now, next, &full).unwrap();
     assert!(matches!(
         client.submit_media(now, prepared, &mut |_, payload| {
             assert_eq!(
@@ -898,10 +898,10 @@ fn exercise_windows(client: &mut Session, server: &mut Session, now: Instant) {
                 bytes: payload.len(),
             }
         }),
-        Submission::Accepted { bytes: 1216 }
+        Submission::Accepted { bytes: 1216, .. }
     ));
     let queued = client
-        .prepare_media(now, next, 0x20001, &rtp(next.spec().ssrc.get(), 1))
+        .prepare_media(now, next, &rtp(next.spec().ssrc.get(), 1))
         .unwrap();
     let changed = Binding {
         generation: NonZeroU64::MIN.saturating_add(1),

@@ -148,7 +148,6 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
                 WindowSpec {
                     authority: NonZeroU64::MIN,
                     direction: Direction::Send,
-                    start: window.start(),
                     ssrc: window.ssrc(),
                     purpose: Purpose::Live,
                     expires: deadline.into_std(),
@@ -378,7 +377,6 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
         let spec = WindowSpec {
             authority,
             direction: Direction::Send,
-            start,
             ssrc,
             purpose: Purpose::Live,
             expires: expires.into_std(),
@@ -486,11 +484,14 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
                 .is_some()
         );
         assert_eq!(downstream_receive.last_observed(), None);
-        let prepared = left.prepare(now, sender, position, &packet).unwrap();
-        assert!(matches!(
-            submit_paced(&mut left, &mut now, prepared).await,
-            Submission::Accepted { .. }
-        ));
+        let prepared = left.prepare(now, sender, &packet).unwrap();
+        let Submission::Accepted {
+            index: Some(upstream_index),
+            ..
+        } = submit_paced(&mut left, &mut now, prepared).await
+        else {
+            panic!("expected upstream primary")
+        };
         pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
             .await
             .unwrap()
@@ -507,48 +508,49 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
             cutoff: output.cutoff(),
             window: downstream,
         };
-        assert!(onward.egress.emitted(now, &parent, position).is_none());
+        assert!(
+            onward
+                .egress
+                .emitted_original(now, &parent, position)
+                .is_none()
+        );
         let primary = terminal.receives[&downstream_label].window;
-        pulsebeam_runtime::time::timeout(Duration::from_millis(500), async {
+        let lost = pulsebeam_runtime::time::timeout(Duration::from_millis(500), async {
             // Drop B's actual primary before C can authenticate it.
-            loop {
+            let lost = loop {
                 let at = Instant::now();
                 onward.poll(at).unwrap();
                 if let Ok(batch) = terminal.socket.try_recv_batch()
-                    && batch.iter().any(|datagram| {
+                    && let Some(datagram) = batch.iter().find(|datagram| {
                         datagram.payload.len() == protected_len
                             && datagram.payload.get(8..12)
                                 == Some(downstream_label.get().to_be_bytes().as_slice())
                     })
                 {
-                    break;
+                    break u16::from_be_bytes([datagram.payload[2], datagram.payload[3]]);
                 }
                 pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
-            }
+            };
+            let hop = u64::from(lost);
             assert!(!downstream_receive.observed());
             let other = ParentSend {
                 cutoff: onward_control.reserve_wan_binding(onward.id).unwrap(),
                 window: downstream,
             };
-            assert!(onward.egress.emitted(now, &other, position).is_none());
+            assert!(onward.egress.emitted(now, &other, hop).is_none());
             onward
                 .egress
-                .evict_payload(downstream_label, other.cutoff.id(), position);
-            let sent = onward.egress.emitted(now, &parent, position).unwrap();
+                .evict_payload(downstream_label, other.cutoff.id(), hop);
+            let sent = onward.egress.emitted(now, &parent, hop).unwrap();
             assert!(sent.packet.same_content(&packet));
-            assert!(
-                onward
-                    .egress
-                    .emitted(sent.expires, &parent, position)
-                    .is_none()
-            );
+            assert!(onward.egress.emitted(sent.expires, &parent, hop).is_none());
             assert!(
                 terminal
                     .driver
                     .send_nack(
                         Instant::now().into_std(),
                         primary,
-                        (0x8002, 0),
+                        (lost, 0),
                         &mut |destination, bytes| send(
                             &mut terminal.socket,
                             destination,
@@ -563,7 +565,7 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
                 onward.poll(at).unwrap();
                 terminal.poll(at).unwrap();
                 if downstream_receive.observed() {
-                    break;
+                    break lost;
                 }
                 pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
             }
@@ -578,7 +580,7 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
                 .as_ref()
                 .unwrap()
                 .bounds,
-            Some((position, position))
+            Some((u64::from(lost), u64::from(lost)))
         );
         let send_pli = |host: &mut WanHost, at: Instant| {
             assert!(
@@ -607,7 +609,10 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
         assert_eq!(right.receives[&ssrc].last_pli, Some(now));
 
         assert!(
-            onward.egress.emitted(now, &parent, position).is_none(),
+            onward
+                .egress
+                .emitted(now, &parent, u64::from(lost))
+                .is_none(),
             "the first RTX consumes the cached original"
         );
         assert!(
@@ -626,7 +631,7 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
                     .send_nack(
                         now.into_std(),
                         primary,
-                        (0x8001, 1),
+                        (lost.wrapping_sub(1), 1),
                         &mut |destination, bytes| send(
                             &mut terminal.socket,
                             destination,
@@ -676,7 +681,7 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
                 .unwrap();
             assert_eq!(repair.poll(later.into_std()), None);
             assert_eq!(repair.schedule.next_deadline(), None);
-            assert!(!repair.waiters.authorized(later, position));
+            assert!(!repair.waiters.authorized(later, upstream_index));
             later
         } else {
             now + Duration::from_millis(1)
@@ -687,7 +692,7 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
             wan::Received {
                 route: right.receives[&ssrc].window,
                 expires: expires.into_std(),
-                hop_position: position,
+                hop_position: upstream_index,
                 repaired: true,
                 packet: packet.clone(),
             },
@@ -708,7 +713,12 @@ async fn warm_receive_relays_authenticated_media_without_a_local_subscriber() {
         right.poll(later.max(arrival)).unwrap();
         assert_eq!(right.receives[&ssrc].last_pli, Some(now));
         inbound.fence();
-        assert!(onward.egress.emitted(now, &parent, position).is_none());
+        assert!(
+            onward
+                .egress
+                .emitted_original(now, &parent, position)
+                .is_none()
+        );
         assert!(!output.is_live());
         right.poll(expires).unwrap();
         assert!(right.receives.is_empty());
@@ -802,7 +812,6 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
     let spec = WindowSpec {
         authority: input.incarnation,
         direction: Direction::Send,
-        start,
         ssrc,
         purpose: Purpose::Live,
         expires: expires.into_std(),
@@ -827,18 +836,18 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
         )
     };
     assert!(
-        left.prepare(now, sender, start, &packet(0x18000, 1187).unwrap())
+        left.prepare(now, sender, &packet(0x18000, 1187).unwrap())
             .is_err()
     );
     left.driver
         .activate(now.into_std(), sender, window, spec, None)
         .unwrap();
     let early = left
-        .prepare(now, sender, start, &packet(0x18000, 1187).unwrap())
+        .prepare(now, sender, &packet(0x18000, 1187).unwrap())
         .unwrap();
     assert!(matches!(
         submit_paced(&mut left, &mut now, early).await,
-        Submission::Accepted { bytes: 1227 }
+        Submission::Accepted { bytes: 1227, .. }
     ));
     pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
         .await
@@ -870,12 +879,12 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
         let original = packet(sequence, payload).unwrap();
         assert_eq!(Window::protected_len(&original), Ok(sealed_len));
         assert!(sealed_len + 40 + 8 <= 1280);
-        let prepared = left.prepare(now, sender, position, &original).unwrap();
+        let prepared = left.prepare(now, sender, &original).unwrap();
         assert_eq!(prepared.wire_len(), sealed_len);
         let submitted = left.socket.counters().submitted_bytes;
         let received = right.socket.counters().received_bytes;
         assert!(
-            matches!(submit_paced(&mut left, &mut now, prepared).await, Submission::Accepted { bytes } if bytes == sealed_len)
+            matches!(submit_paced(&mut left, &mut now, prepared).await, Submission::Accepted { bytes, .. } if bytes == sealed_len)
         );
         pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
             .await
@@ -907,7 +916,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
         Window::protected_len(&oversize),
         Err(pulsebeam_core::fabric::WireError::Oversize)
     );
-    assert!(left.prepare(now, sender, start + 3, &oversize).is_err());
+    assert!(left.prepare(now, sender, &oversize).is_err());
     assert_eq!(
         right.socket.local_addr().ip(),
         std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
@@ -915,7 +924,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
     assert_eq!(wan::MAX_DATAGRAM_BYTES + 40 + 8, 1280);
     // The only authenticated primary is the last segment of one GRO message.
     let original = packet(0x18003, 800).unwrap();
-    let frame = left.prepare(now, sender, start + 3, &original).unwrap();
+    let frame = left.prepare(now, sender, &original).unwrap();
     let stride = frame.wire_len();
     assert!(matches!(
         submit_paced(&mut left, &mut now, frame).await,
@@ -978,7 +987,6 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
         },
     );
     let next_spec = WindowSpec {
-        start: next_start,
         ssrc: next_ssrc,
         ..spec
     };
@@ -987,7 +995,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
         .stage(now.into_std(), left.binding(), next_spec, next_window, None)
         .unwrap();
     assert!(
-        left.prepare(now, next, next_start, &packet(0x20000, 16).unwrap())
+        left.prepare(now, next, &packet(0x20000, 16).unwrap())
             .is_err()
     );
 
@@ -1001,9 +1009,9 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
         (next, next_window, next_start, 0x20000),
         (sender, window, next_start - 129, 0x1ff7f),
     ];
-    for (route, _, position, sequence) in positions {
+    for (route, _, _, sequence) in positions {
         let frame = left
-            .prepare(now, route, position, &packet(sequence, 16).unwrap())
+            .prepare(now, route, &packet(sequence, 16).unwrap())
             .unwrap();
         assert!(matches!(
             submit_paced(&mut left, &mut now, frame).await,
@@ -1028,7 +1036,7 @@ async fn protected_boundary_datagrams_reach_only_activated_publication_windows()
     right.poll(now).unwrap();
     assert_eq!(right.receives[&next_ssrc].last_pli, Some(now));
     let queued_old = left
-        .prepare(now, sender, start + 4, &packet(0x18004, 16).unwrap())
+        .prepare(now, sender, &packet(0x18004, 16).unwrap())
         .unwrap();
     assert!(matches!(
         submit_paced(&mut left, &mut now, queued_old).await,
@@ -1123,7 +1131,6 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         let spec = WindowSpec {
             authority: input.incarnation,
             direction: Direction::Send,
-            start,
             ssrc,
             purpose: Purpose::Live,
             expires: expires.into_std(),
@@ -1196,10 +1203,10 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
         .with_target_count(1)
         .unwrap();
         assert_eq!(Window::protected_len(&packet), Ok(1230));
-        let prepared = left.prepare(now, sender, position, &packet).unwrap();
+        let prepared = left.prepare(now, sender, &packet).unwrap();
         assert!(matches!(
             submit_paced(&mut left, &mut now, prepared).await,
-            Submission::Accepted { bytes: 1230 }
+            Submission::Accepted { bytes: 1230, .. }
         ));
         pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
             .await
@@ -1246,7 +1253,7 @@ async fn av1_transit_at_full_budget_fences_queued_media_on_parent_replacement() 
             cutoff,
             window: downstream,
         };
-        let emitted = onward.egress.emitted(now, &route, position);
+        let emitted = onward.egress.emitted_original(now, &route, position);
         if generation != 2 {
             assert_eq!(sent, 0);
             assert!(emitted.is_none());
