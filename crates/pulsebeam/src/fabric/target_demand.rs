@@ -9,10 +9,7 @@ pub(crate) const MAX_LEASE: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Projection {
     Whole,
-    Targets {
-        context: ProjectionContext,
-        targets: TargetSet,
-    },
+    Targets { targets: TargetSet },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,22 +53,29 @@ impl Projection {
     }
 
     pub(crate) fn targets(context: ProjectionContext, targets: TargetSet) -> Option<Self> {
-        (targets.mask() & !context.active_targets == 0)
-            .then_some(Self::Targets { context, targets })
+        (targets.mask() & !context.active_targets == 0).then(|| Self::from_targets(targets))
+    }
+
+    pub(crate) fn from_targets(targets: TargetSet) -> Self {
+        if targets.mask() == u32::MAX {
+            Self::Whole
+        } else {
+            Self::Targets { targets }
+        }
+    }
+
+    pub(crate) fn mask(self) -> u32 {
+        match self {
+            Self::Whole => u32::MAX,
+            Self::Targets { targets } => targets.mask(),
+        }
     }
 
     pub(crate) fn union(self, other: Self) -> Self {
         match (self, other) {
-            (
-                Self::Targets { context, targets },
-                Self::Targets {
-                    context: other_context,
-                    targets: other_targets,
-                },
-            ) if context == other_context => Self::Targets {
-                context,
-                targets: targets.union(other_targets),
-            },
+            (Self::Targets { targets: a }, Self::Targets { targets: b }) => {
+                Self::from_targets(a.union(b))
+            }
             _ => Self::Whole,
         }
     }
@@ -173,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn unions_only_comparable_evidence_and_respects_whole_demand() {
+    fn unions_masks_independently_of_viewer_attachment_history() {
         let context = ProjectionContext {
             attachment: 1,
             active_targets: 0b111,
@@ -189,7 +193,7 @@ mod tests {
         };
         assert_eq!(
             base.union(make(replacement, 0b001).unwrap()),
-            Projection::Whole
+            make(context, 0b101).unwrap()
         );
         assert_eq!(make(context, 0b1000), None);
     }

@@ -36,7 +36,6 @@ use crate::{
     entity::{ConnectionId, PublicationKey},
     link::wan_host::WanTx,
 };
-use relay::SendProjection;
 use subscriber::Subscriber as Grant;
 use target_demand::{Demand, Projection, VersionedUpdate, Viewer};
 
@@ -77,7 +76,7 @@ mod repair;
 #[cfg(test)]
 pub(crate) use history::spatial_filtered_marker;
 pub(crate) use history::{
-    DecodeTargetRateContext, DecodeTargetSample, PeerProof, dd_structure, final_spatial,
+    DecodeTargetRateContext, DecodeTargetSample, dd_structure, final_spatial,
 };
 use history::{History, Measurement};
 pub(crate) use repair::{Request as RepairRequest, Waiters as RepairWaiters};
@@ -487,10 +486,8 @@ impl Source {
         };
         let projection = if tx.is_protected_base() && tx.upstream_binding().is_none() {
             LinkProjection::Base
-        } else if self.emission().spatial_targets() {
-            LinkProjection::Selected(Demand::default(), SendProjection::default())
         } else {
-            LinkProjection::Whole
+            LinkProjection::Selected(Demand::default())
         };
         let branch = LinkBranch {
             source: self.clone(),
@@ -1486,9 +1483,8 @@ enum Change {
 }
 
 enum LinkProjection {
-    Whole,
     Base,
-    Selected(Demand, SendProjection),
+    Selected(Demand),
 }
 
 struct LinkBranch {
@@ -1496,52 +1492,6 @@ struct LinkBranch {
     projection: LinkProjection,
     tx: WanTx,
     result: Option<oneshot::Sender<bool>>,
-}
-
-impl LinkBranch {
-    fn send(&mut self, now: Instant, packet: &SharedPacket, proof: &PeerProof) {
-        let tx = &self.tx;
-        match &mut self.projection {
-            LinkProjection::Whole => {
-                let _sent = tx.send_live(now, packet, packet.position);
-                #[cfg(feature = "sim")]
-                if _sent && let Some(parent) = packet.parent() {
-                    crate::sim_metrics::wan_repair::admitted(packet, parent.ingress.association, 1);
-                }
-            }
-            LinkProjection::Base => {
-                let PeerProof::Base(frame, position) = proof else {
-                    return;
-                };
-                if frame.is_contradicted() || !tx.accepts_live(now, packet) {
-                    return;
-                }
-                #[cfg(feature = "sim")]
-                if packet.image.header().marker {
-                    crate::sim_metrics::wan_repair::select_protected_base(
-                        packet.position,
-                        *position,
-                        packet.image.header().timestamp,
-                    );
-                }
-                tx.send_live(now, packet, *position);
-            }
-            LinkProjection::Selected(demand, projection) => {
-                let _omitted = projection.project(
-                    now,
-                    tx,
-                    demand.live(now),
-                    packet,
-                    proof,
-                    |image, position| tx.send_live(now, image, position),
-                );
-                #[cfg(feature = "sim")]
-                if _omitted > 0 && packet.parent().is_some() {
-                    crate::sim_metrics::record_routing_counter("fabric_wan_relay_projected_runs");
-                }
-            }
-        }
-    }
 }
 
 impl Drop for LinkBranch {
@@ -1642,7 +1592,6 @@ struct Fanout {
     projected: u64,
     fills_hole: bool,
     dd: Option<Arc<Dd>>,
-    peer: Option<PeerProof>,
     frontier: u64,
     through: u64,
     gap: bool,
@@ -1665,18 +1614,7 @@ impl Fanout {
             let (authority, out) = match route {
                 Installed::Endpoint { authority, out, .. } => (authority, out),
                 Installed::Link(branch) => {
-                    if self.fills_hole && !matches!(branch.projection, LinkProjection::Whole) {
-                        continue;
-                    }
-                    let proof = self.peer.get_or_insert_with(|| {
-                        if self.fills_hole {
-                            return PeerProof::Unknown;
-                        }
-                        publication
-                            .history
-                            .peer_proof(&self.packet, self.dd.as_deref())
-                    });
-                    branch.send(Instant::now(), &self.packet, proof);
+                    branch.send(Instant::now(), &self.packet, self.dd.as_deref());
                     continue;
                 }
             };
@@ -1741,9 +1679,7 @@ impl Publication {
                         return None;
                     }
                     match &branch.projection {
-                        LinkProjection::Selected(demand, projection) => demand
-                            .upstream(now)
-                            .map(|request| projection.upstream(request)),
+                        LinkProjection::Selected(demand) => demand.upstream(now),
                         _ => Some(Projection::Whole),
                     }
                 }
@@ -1811,7 +1747,7 @@ impl Driver {
             Change::Demand(source, ordinal, update) => {
                 if let Some(Installed::Link(branch)) = self.sources.get_mut(&source)
                     .and_then(|publication| publication.matches.get_mut(&ordinal))
-                    && let LinkProjection::Selected(demand, _) = &mut branch.projection
+                    && let LinkProjection::Selected(demand) = &mut branch.projection
                     && branch.tx.is_live()
                 {
                     demand.apply(Instant::now(), branch.tx.expires(), update.generation, update.update);
@@ -2074,7 +2010,6 @@ impl Driver {
             projected,
             fills_hole,
             dd: dd.map(Arc::new),
-            peer: None,
             frontier,
             through: 0,
             gap,

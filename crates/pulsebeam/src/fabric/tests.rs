@@ -312,7 +312,7 @@ fn encodings_share_one_actor_but_retire_independently() {
 }
 
 #[test]
-fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacement() {
+fn sibling_demand_prunes_one_shared_egress_without_attachment_translation() {
     use crate::fabric::target_demand::{MAX_LEASE, Projection, Update};
     use pulsebeam_core::{
         dd::{
@@ -382,6 +382,8 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
                 ..Default::default()
             };
             let mut raw = [0; MAX_DD_LEN];
+            let mut descriptor = descriptor;
+            descriptor.fields.set_custom_dtis(!attach);
             let len = writer.write(&descriptor, &mut raw).unwrap();
             let packet = FabricPacket::new(
                 Header {
@@ -480,20 +482,20 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
     ingest(&mut service, 102, 5, false, true);
     assert_eq!(wire.take(), None);
     ingest(&mut service, 103, 5, false, false);
-    assert_eq!(wire.take_projection(), Some((103, 102)));
+    assert_eq!(wire.take_projection(), Some((103, 103)));
 
     ingest(&mut service, 104, 5, true, false);
     ingest(&mut service, 105, 5, false, true);
-    assert_eq!(wire.take(), Some(103));
+    assert_eq!(wire.take(), Some(104));
     assert_eq!(wire.take(), None, "a repeated template preserves demand");
 
     ingest(&mut service, 106, 8, true, false);
     ingest(&mut service, 107, 8, false, true);
-    assert_eq!(wire.take_projection(), Some((106, 104)));
+    assert_eq!(wire.take_projection(), Some((106, 106)));
     assert_eq!(
         wire.take(),
-        Some(105),
-        "old attachment cannot filter a new structure"
+        None,
+        "an explicit vector needs no template history"
     );
 
     let changed = viewer(104, 0);
@@ -517,7 +519,7 @@ fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacem
     });
     replacement.update_demand(lease(1, changed));
     ingest(&mut service, 110, 8, false, true);
-    assert_eq!(wire.take(), Some(110));
+    assert_eq!(wire.take(), None, "withdrawal stops the branch");
     assert_eq!(wire.take(), None);
 }
 

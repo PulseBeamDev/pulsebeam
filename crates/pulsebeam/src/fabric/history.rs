@@ -1,6 +1,6 @@
 use pulsebeam_core::{
-    dd::evidence::{FrameProof, FrameStatus, Frames, ProjectionEvidence, Qualified, SourceContext},
-    fabric::{ExtensionKind, Profile, wan::Window},
+    dd::evidence::{FrameStatus, Frames, Qualified, SourceContext},
+    fabric::{ExtensionKind, Profile},
     rtp_window::Receipts,
 };
 
@@ -23,124 +23,6 @@ pub(crate) fn observe_descriptor(
         let status = frames.observe(position, &dd);
         (dd, status)
     }))
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) enum PeerProof {
-    #[default]
-    Unknown,
-    Base(FrameProof, u64),
-    Enhancement(FrameProof),
-    Attachment,
-    Targets(ProjectionEvidence, FrameProof),
-}
-
-impl PeerProof {
-    fn classify(
-        profile: Profile,
-        context: &SourceContext,
-        dd: &Qualified,
-        number: u64,
-        position: u64,
-        proof: impl FnOnce() -> Option<FrameProof>,
-    ) -> Self {
-        if profile == Profile::H264 {
-            let descriptor = &dd.descriptor;
-            if descriptor.spatial_id() != 0 {
-                return Self::Unknown;
-            }
-            if descriptor.temporal_id() == 0 {
-                return proof().map_or(Self::Unknown, |frame| Self::Base(frame, position));
-            }
-            if descriptor.attached_structure.is_none()
-                && descriptor.active_decode_targets.is_none()
-                && excludes_temporal_base(context, dd)
-            {
-                return proof().map_or(Self::Unknown, Self::Enhancement);
-            }
-        } else if dd.descriptor.attached_structure.is_some() {
-            return Self::Attachment;
-        } else if let Some(targets) = ProjectionEvidence::new(dd, FrameStatus::Resolved(number))
-            && let Some(proof) = proof()
-        {
-            return Self::Targets(targets, proof);
-        }
-        Self::Unknown
-    }
-}
-
-#[derive(Default)]
-struct BaseProjection {
-    through: Option<u64>,
-    positions: crate::rtp::fabric_egress::Compaction,
-    pending: std::collections::VecDeque<FrameProof>,
-}
-
-impl BaseProjection {
-    // Both protection arms must agree even if one is installed mid-run or
-    // refuses an earlier packet. Never project across a gap or SSRC window.
-    fn observe(&mut self, position: u64, proof: &mut PeerProof) {
-        let new_window = self
-            .through
-            .is_none_or(|last| Window::start_for(last) != Window::start_for(position));
-        if new_window {
-            self.positions = Default::default();
-        }
-        if new_window || self.through.and_then(|last| last.checked_add(1)) != Some(position) {
-            self.pending.clear();
-        }
-        self.through = Some(position);
-        if let PeerProof::Enhancement(frame) = proof {
-            if self.pending.len() == super::REORDER_PACKETS {
-                self.pending.pop_front();
-            }
-            self.pending.push_back(frame.clone());
-            return;
-        }
-        if let PeerProof::Base(_, output) = proof {
-            let run = self
-                .pending
-                .iter()
-                .rev()
-                .take_while(|frame| !frame.is_contradicted())
-                .count();
-            if let Some(next) = self.positions.skip(run)
-                && let Some(projected) = next.project(position)
-            {
-                self.positions = next;
-                *output = projected;
-            } else {
-                *proof = PeerProof::Unknown;
-            }
-        }
-        self.pending.clear();
-    }
-}
-
-fn excludes_temporal_base(context: &SourceContext, qualified: &Qualified) -> bool {
-    let descriptor = &qualified.descriptor;
-    let Some(structure) = context.structure_for(qualified) else {
-        return false;
-    };
-    if structure.spatial_layer_count() != 1 {
-        return false;
-    }
-    use pulsebeam_core::dd::DecodeTargetIndication::NotPresent;
-    // Use template membership, not the numeric target index, to identify a base target.
-    (0..usize::from(structure.decode_target_count)).any(|target| {
-        qualified.active_targets & (1 << target) != 0
-            && descriptor.frame_dependencies.dtis.get(target) == Some(&NotPresent)
-            && structure.templates.iter().any(|template| {
-                template.temporal_id == 0
-                    && template
-                        .dtis
-                        .get(target)
-                        .is_some_and(|dti| *dti != NotPresent)
-            })
-            && structure.templates.iter().all(|template| {
-                template.temporal_id == 0 || template.dtis.get(target) == Some(&NotPresent)
-            })
-    })
 }
 
 pub(crate) fn dd_structure(
@@ -388,11 +270,6 @@ impl History {
         }
     }
 
-    pub(super) fn peer_proof(&mut self, packet: &Packet, dd: Option<&Dd>) -> PeerProof {
-        self.input(packet.domain())
-            .peer_proof(packet.image.header().profile, packet.position, dd)
-    }
-
     pub(super) fn observe(
         &mut self,
         packet: &mut super::SharedPacket,
@@ -449,27 +326,9 @@ struct Input {
     context: SourceContext,
     frames: Frames,
     pending: Measurement,
-    base: BaseProjection,
 }
 
 impl Input {
-    fn peer_proof(&mut self, profile: Profile, position: u64, dd: Option<&Dd>) -> PeerProof {
-        let mut proof = dd.map_or(PeerProof::Unknown, |dd| {
-            PeerProof::classify(
-                profile,
-                &self.context,
-                &dd.qualified,
-                dd.frame,
-                position,
-                || Some(dd.proof.clone()),
-            )
-        });
-        if profile == Profile::H264 {
-            self.base.observe(position, &mut proof);
-        }
-        proof
-    }
-
     fn expected(&self, packet: &Packet, initial: Option<u16>) -> Option<u64> {
         self.seen
             .highest()

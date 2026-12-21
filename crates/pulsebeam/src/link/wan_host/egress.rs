@@ -572,19 +572,14 @@ impl WanTx {
             }
     }
 
-    pub(crate) fn send_live(
-        &self,
-        now: Instant,
-        packet: &crate::fabric::Packet,
-        position: u64,
-    ) -> bool {
+    pub(crate) fn send_live(&self, now: Instant, packet: &crate::fabric::Packet) -> bool {
         self.accepts_live(now, packet)
             && packet.live_deadline().is_some_and(|deadline| {
                 self.enqueue_live(
                     now,
                     deadline,
                     packet.repair_deadline(),
-                    position,
+                    packet.position,
                     packet.image.clone(),
                 )
             })

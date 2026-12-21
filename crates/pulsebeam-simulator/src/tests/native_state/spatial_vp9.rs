@@ -494,7 +494,7 @@ pub(in crate::tests) async fn receive(
         } => {
             if prove_relay_projection {
                 let counter =
-                    || pulsebeam::sim_metrics::routing_counter("fabric_wan_relay_projected_runs");
+                    || pulsebeam::sim_metrics::routing_counter("fabric_wan_relay_pruned_packets");
                 let before = counter();
                 let wait = Duration::from_secs(8);
                 expect_height(

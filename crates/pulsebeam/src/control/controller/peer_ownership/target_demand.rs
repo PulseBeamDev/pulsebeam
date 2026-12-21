@@ -1,6 +1,6 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
-use pulsebeam_core::dd::evidence::{ProjectionContext, TargetSet};
+use pulsebeam_core::dd::evidence::TargetSet;
 use pulsebeam_link::{LinkTime, PeerControl};
 use pulsebeam_runtime::time::{Duration, Instant};
 
@@ -8,7 +8,7 @@ use crate::fabric::target_demand::{MAX_LEASE, Projection, Update};
 
 // A separate control record, never an ownership claim or a repair request.
 const TAG: [u8; 2] = [1, 0x19];
-const SIZE: usize = 40;
+const SIZE: usize = 28;
 const BUDGET_TAG: [u8; 2] = [1, 0x1a];
 const BUDGET_SIZE: usize = 28;
 const BUDGET_TTL_MS: u16 = 450;
@@ -137,21 +137,13 @@ impl Demand {
         {
             return None;
         }
-        let (attachment, active, mask) = match self.projection {
-            Some(Projection::Targets { context, targets }) => {
-                Projection::targets(context, targets)?;
-                (context.attachment, context.active_targets, targets.mask())
-            }
-            _ => (0, 0, 0),
-        };
+        let mask = self.projection.map_or(0, Projection::mask);
         let mut bytes = Vec::with_capacity(SIZE);
         bytes.extend(TAG);
         bytes.extend(self.label.get().to_be_bytes());
         bytes.extend(self.incarnation.get().to_be_bytes());
         bytes.extend(self.generation.get().to_be_bytes());
         bytes.extend(self.ttl_ms.to_be_bytes());
-        bytes.extend(attachment.to_be_bytes());
-        bytes.extend(active.to_be_bytes());
         bytes.extend(mask.to_be_bytes());
         Some(bytes.into_boxed_slice())
     }
@@ -167,21 +159,11 @@ impl Demand {
         if Duration::from_millis(u64::from(ttl_ms)) > MAX_LEASE {
             return None;
         }
-        let attachment = u64::from_be_bytes(bytes.get(24..32)?.try_into().ok()?);
-        let active_targets = u32::from_be_bytes(bytes.get(32..36)?.try_into().ok()?);
-        let mask = u32::from_be_bytes(bytes.get(36..40)?.try_into().ok()?);
-        let projection = match (ttl_ms, attachment, active_targets, mask) {
-            (0, 0, 0, 0) => None,
-            (0, ..) => return None,
-            (_, 0, 0, 0) => Some(Projection::Whole),
-            _ => Some(Projection::targets(
-                ProjectionContext {
-                    attachment,
-                    active_targets,
-                },
-                TargetSet::new(mask)?,
-            )?),
-        };
+        let mask = u32::from_be_bytes(bytes.get(24..28)?.try_into().ok()?);
+        let projection = TargetSet::new(mask).map(Projection::from_targets);
+        if projection.is_some() != (ttl_ms != 0) {
+            return None;
+        }
         Some(Self {
             label,
             incarnation,
@@ -244,13 +226,9 @@ mod tests {
             ..withdraw
         };
         let targets = Demand {
-            projection: Projection::targets(
-                ProjectionContext {
-                    attachment: 0,
-                    active_targets: 0b111,
-                },
-                TargetSet::new(0b101).unwrap(),
-            ),
+            projection: Some(Projection::from_targets(
+                TargetSet::new(0x8000_0005).unwrap(),
+            )),
             ..whole
         };
         for update in [withdraw, whole, targets] {
@@ -262,7 +240,7 @@ mod tests {
         invalid[22..24].fill(0);
         assert_eq!(Demand::decode(&invalid), None);
         let mut invalid = targets.encode().unwrap();
-        invalid[39] = 0b1001;
+        invalid[24..].fill(0);
         assert_eq!(Demand::decode(&invalid), None);
         let now = Instant::now();
         let route_expires = now + Duration::from_millis(100);

@@ -1,5 +1,5 @@
-use crate::fabric::{MAX_AGE, Packet, SharedPacket, spatial_filtered_marker};
-use pulsebeam_core::dd::evidence::{FrameStatus, Frames, Qualified};
+use crate::fabric::{Packet, spatial_filtered_marker};
+use pulsebeam_core::dd::evidence::Qualified;
 use pulsebeam_core::{
     dd::DependencyDescriptorWriter,
     fabric::{FabricPacket, Header},
@@ -169,11 +169,11 @@ fn protection_requires_qualified_h264_base_packets() {
     assert_eq!(primary.take(), Some(100));
     assert_eq!(standby.take(), None);
     offer(&mut service, 103, false, false);
-    assert_eq!(standby.take(), Some(101));
+    assert_eq!(standby.take(), Some(103));
     offer(&mut service, 104, false, true);
     offer(&mut service, 105, false, false);
-    assert_eq!(standby.take(), Some(102));
-    assert_eq!(primary.take(), Some(101));
+    assert_eq!(standby.take(), Some(105));
+    assert_eq!(primary.take(), Some(103));
     assert_eq!(
         primary.take(),
         None,
@@ -184,13 +184,13 @@ fn protection_requires_qualified_h264_base_packets() {
     first.retire_publisher();
     install(&mut service, primary.protected(peer, &first));
     offer(&mut service, 107, false, false);
-    assert_eq!(primary.take(), Some(103));
-    assert_eq!(standby.take(), Some(103));
+    assert_eq!(primary.take(), Some(107));
+    assert_eq!(standby.take(), Some(107));
     publisher.publish(Packet::local(packet(108, b"no DD"), 108, now).into());
     turn(&mut service);
     offer(&mut service, 109, true, false);
-    assert_eq!(primary.take(), Some(105));
-    assert_eq!(standby.take(), Some(105));
+    assert_eq!(primary.take(), Some(109));
+    assert_eq!(standby.take(), Some(109));
 }
 
 #[test]
@@ -361,165 +361,6 @@ fn vp9_picture_marker_follows_the_highest_retained_spatial_frame() {
             }
         }
     }
-}
-
-#[test]
-fn wan_projection_compacts_only_proved_skips_at_any_legal_carrier_size() {
-    use crate::fabric::PeerProof;
-    use crate::{
-        fabric::{relay::SendProjection, target_demand::Projection},
-        link::wan_host::SendFixture,
-    };
-    use pulsebeam_core::{
-        dd::{
-            DecodeTargetIndication::NotPresent, DependencyDescriptor, FrameDependencyTemplate,
-            evidence::TargetSet,
-        },
-        fabric::{Extension, MAX_GCM_RTP_BYTES, wan::Window},
-    };
-    use std::num::{NonZeroU32, NonZeroUsize};
-    let now = Instant::now();
-    let dd = ExtensionKind::DependencyDescriptor;
-    let window = Window::new(Profile::Av1, 0, 1, NonZeroU32::MIN, dd.bit()).unwrap();
-    let (mut fixture, _, tx) =
-        SendFixture::with_capacity(window, now + MAX_AGE, NonZeroUsize::new(4).unwrap());
-    let mut qualified = Qualified {
-        descriptor: DependencyDescriptor {
-            start_of_frame: true,
-            end_of_frame: true,
-            frame_number: 10,
-            frame_dependencies: FrameDependencyTemplate {
-                dtis: [NotPresent].into_iter().collect(),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        active_targets: 1,
-        structure_origin: 90,
-        structure_sequence: 91,
-        target_chains: Default::default(),
-    };
-    let mut frames = Frames::default();
-    let status = frames.observe(91, &qualified);
-    let proof = PeerProof::Targets(
-        pulsebeam_core::dd::evidence::ProjectionEvidence::new(&qualified, status).unwrap(),
-        frames.proof(10, qualified.structure_origin).unwrap(),
-    );
-    let demand = |attachment| {
-        Projection::targets(
-            pulsebeam_core::dd::evidence::ProjectionContext {
-                active_targets: 1,
-                attachment,
-            },
-            TargetSet::new(1).unwrap(),
-        )
-    };
-    let requested = demand(91);
-    let mut projection = SendProjection::default();
-    let held: bytes::Bytes = vec![1; 100].into();
-    let mut offer = |position, excluded: bool, length, requested| {
-        let packet = FabricPacket::new(
-            Header {
-                profile: Profile::Av1,
-                marker: true,
-                position: pulsebeam_core::fabric::canonical::Position::new(position).unwrap(),
-                timestamp: 9000,
-            },
-            &[Extension {
-                kind: dd,
-                value: &[0xc0, 0, 0],
-            }],
-            if position == 103 {
-                held.clone()
-            } else {
-                vec![1; length].into()
-            },
-        )
-        .unwrap()
-        .with_target_count(1)
-        .unwrap();
-        let packet: SharedPacket = Packet::local(packet, position, now).into();
-        let mut enqueued = 0;
-        let omitted = projection.project(
-            now,
-            &tx,
-            requested,
-            &packet,
-            if position == 91 {
-                &PeerProof::Attachment
-            } else if excluded {
-                &proof
-            } else {
-                &PeerProof::Unknown
-            },
-            |packet, output| {
-                let sent = tx.send_live(now, packet, output);
-                enqueued += usize::from(sent);
-                sent
-            },
-        );
-        (omitted, enqueued)
-    };
-    offer(91, false, 100, None);
-    assert_eq!(fixture.take(), Some(91));
-    offer(100, false, 100, requested);
-    offer(101, true, 100, requested);
-    offer(101, true, 100, requested);
-    assert_eq!(fixture.take(), Some(100));
-    assert_eq!(fixture.take(), None);
-    assert_eq!(offer(102, false, 100, requested).0, 1);
-    assert_eq!(fixture.take(), Some(101));
-
-    offer(103, true, 100, requested);
-    assert_eq!(offer(105, false, 100, requested).0, 0);
-    let (position, packet) = fixture.take_packet().unwrap();
-    assert_eq!(position, 102);
-    assert_eq!(held.as_ptr(), packet.payload().as_ptr());
-    assert_eq!(fixture.take(), Some(104));
-
-    offer(106, true, 100, requested);
-    assert_eq!(offer(107, false, MAX_GCM_RTP_BYTES - 28, requested).0, 1);
-    let (position, packet) = fixture.take_packet().unwrap();
-    assert_eq!(position, 105);
-    assert_eq!(packet.header().position.get(), 107);
-    assert_eq!(Window::protected_len(&packet), Ok(1232));
-
-    offer(108, true, 100, requested);
-    assert_eq!(offer(109, false, 100, None).0, 0);
-    assert_eq!(fixture.take(), Some(106));
-    assert_eq!(fixture.take(), Some(107));
-    assert_eq!(fixture.take(), None);
-
-    for position in 110..114 {
-        assert_eq!(offer(position, false, 100, requested).1, 1);
-    }
-    offer(114, true, 100, requested);
-    assert_eq!(offer(115, false, 100, requested), (0, 0));
-    for position in 110..114 {
-        assert_eq!(fixture.take(), Some(position - 2));
-    }
-    offer(116, false, 100, requested);
-    assert_eq!(fixture.take(), Some(114));
-
-    offer(117, true, 100, requested);
-    assert_eq!(offer(118, false, 100, demand(91)).0, 1);
-    assert_eq!(fixture.take(), Some(115));
-    assert_eq!(fixture.take(), None);
-
-    offer(119, true, 100, demand(91));
-    assert_eq!(offer(120, false, 100, demand(92)).0, 0);
-    assert_eq!(fixture.take(), Some(116));
-    assert_eq!(fixture.take(), Some(117));
-
-    offer(121, true, 100, demand(91));
-    qualified.descriptor.start_of_frame = false;
-    assert_eq!(
-        frames.observe_late(90, &qualified),
-        FrameStatus::Contradictory(10)
-    );
-    assert_eq!(offer(122, false, 100, demand(91)).0, 0);
-    assert_eq!(fixture.take(), Some(118));
-    assert_eq!(fixture.take(), Some(119));
 }
 
 #[test]
