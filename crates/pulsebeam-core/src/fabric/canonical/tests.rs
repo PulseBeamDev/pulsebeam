@@ -8,10 +8,9 @@ const BINDING: Binding = Binding {
 };
 const MAX: Budget = Budget(1232);
 const DD: &[u8] = &[0xc0, 0, 42, 0x22, 0x60];
-const IMAGE: &[u8] = &[
-    0x90, 0xe1, 3, 32, 0, 0, 0, 1, 0, 0, 0, 7, 0xbe, 0xde, 0, 4, 0x16, 0, 0, 0, 0, 0, 42, 3, 0x24,
-    0xc0, 0, 42, 0x22, 0x60, 0, 0, 9,
-];
+#[path = "vectors.rs"]
+mod vectors;
+use vectors::{BARE, IMAGE, LONG, RTX};
 
 #[test]
 fn literal_blocks_and_independent_sequences() {
@@ -39,10 +38,25 @@ fn literal_blocks_and_independent_sequences() {
             &mut out,
         )
         .unwrap();
+    assert_eq!(&out[..len], BARE);
+    let (repair, rtx) = BINDING.decode(MAX, RTX).unwrap();
+    assert_eq!(packet, repair);
     assert_eq!(
-        &out[12..len],
-        &[0xbe, 0xde, 0, 2, 0x16, 0, 0, 0, 0, 0, 42, 0, 9]
+        rtx,
+        Transmission {
+            sequence: 12,
+            osn: Some(800)
+        }
     );
+    let len = BINDING.write(MAX, repair, rtx, &mut out).unwrap();
+    assert_eq!(&out[..len], RTX);
+    let (middle, hop) = BINDING.decode(MAX, LONG).unwrap();
+    assert!(!middle.marker);
+    assert_eq!(middle.position.get(), (1 << 48) - 1);
+    assert_eq!(middle.dd.bytes().len(), 17);
+    assert_eq!(middle.dd.select(2).unwrap().priority, Prune);
+    let len = BINDING.write(MAX, middle, hop, &mut out).unwrap();
+    assert_eq!(&out[..len], LONG);
     assert_eq!(Position::new(1 << 48), None);
     for (pt, rtx) in [(96, 99), (97, 100), (98, 101), (102, 103)] {
         let profile = Profile::from_pt(pt).unwrap();
@@ -97,6 +111,18 @@ fn invalid_envelope_does_not_produce_an_original() {
         let mut image = IMAGE.to_vec();
         image[offset] = value;
         assert!(BINDING.decode(MAX, &image).is_err(), "{offset} {value}");
+    }
+    for element in [&IMAGE[16..24], &IMAGE[24..32]] {
+        let mut duplicate = IMAGE.to_vec();
+        duplicate[15] = 6;
+        duplicate.splice(32..32, element.iter().copied());
+        assert_eq!(
+            BINDING.decode(MAX, &duplicate),
+            Err(WireError::ExtensionLayout)
+        );
+    }
+    for end in [32, 33, 34] {
+        assert!(BINDING.decode(MAX, &RTX[..end]).is_err());
     }
     let mut image = IMAGE.to_vec();
     image[30] = 0x30;

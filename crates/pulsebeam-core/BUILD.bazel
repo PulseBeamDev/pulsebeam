@@ -6,7 +6,7 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_clippy_tes
 
 package(default_visibility = ["//visibility:public"])
 filegroup(name = "workflow_inputs", srcs = glob(["*.md", "docs/**/*.md", "scripts/*.sh"], allow_empty = True))
-exports_files(["Cargo.toml"])
+exports_files(["Cargo.toml", "src/fabric/canonical/vectors.rs"])
 exports_files(["src/packet.rs"], visibility = ["//crates/pulsebeam-transport:__pkg__"])
 exports_files(["src/rtp_serial.rs"], visibility = ["//tools:__pkg__"])
 exports_files(["src/auth/projection.rs"], visibility = ["//crates/pulsebeam-auth:__pkg__"])

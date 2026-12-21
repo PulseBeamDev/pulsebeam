@@ -4,6 +4,31 @@ use super::*;
 
 use pulsebeam_core::fabric::{Header, Profile};
 
+#[path = "../../../pulsebeam-core/src/fabric/canonical/vectors.rs"]
+mod vectors;
+
+#[test]
+fn peer_binding_reprojects_rfc_originals_without_a_source_cursor() {
+    use pulsebeam_core::fabric::canonical::Binding as WireBinding;
+    let route = MediaBinding::new(Profile::Av1, 1, NonZeroU32::new(7).unwrap(), 4).unwrap();
+    let pair = WireBinding {
+        profile: Profile::Av1,
+        primary: 7,
+        repair: Some(8),
+    };
+    let (repair, tx) = pair.decode(PacketBudget::MAX, vectors::RTX).unwrap();
+    for wire in [vectors::LONG, vectors::BARE, vectors::IMAGE] {
+        let (sequence, image) = route.decode(wire).unwrap();
+        let mut output = [0; 64];
+        let n = route.write(sequence, &image, &mut output).unwrap();
+        assert_eq!(&output[..n], wire);
+        if wire == vectors::IMAGE {
+            assert_eq!(Some(sequence), tx.osn);
+            assert_eq!(image.original().unwrap(), repair);
+        }
+    }
+}
+
 fn sample(position: u64, value: u8) -> OwnedPacket {
     OwnedPacket::new(
         Header {
