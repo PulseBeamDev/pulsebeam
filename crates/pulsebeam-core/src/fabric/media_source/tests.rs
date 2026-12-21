@@ -61,6 +61,32 @@ fn dd(value: &[u8]) -> Extension<'_> {
 }
 
 #[test]
+fn exhausted_original_position_ends_the_incarnation() {
+    let now = Instant::now();
+    let last = (1u64 << 48) - 1;
+    for overflow in [
+        Position::AuthenticatedPrimary(last + 1),
+        Position::LowSequence(0),
+        Position::CanonicalSequence(0),
+    ] {
+        let mut ledger = source(16, Anchors::default());
+        let copy = || media(false, 500, &[]);
+        assert!(matches!(
+            ledger.accept(now, now, Position::AuthenticatedPrimary(last), copy()),
+            Ok(Admission::Media {sequence, first:true, ..}) if sequence == last
+        ));
+        assert!(matches!(
+            ledger.accept(now, now, overflow, copy()),
+            Err(Rejected::Epoch)
+        ));
+        assert!(matches!(
+            ledger.admit(now, now, 0, copy()),
+            Err(Rejected::Fenced)
+        ));
+    }
+}
+
+#[test]
 fn authenticated_primary_resumes_idle_without_reopening_old_positions() {
     let mut identity = source(8, Anchors::default());
     let now = Instant::now();

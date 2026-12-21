@@ -125,7 +125,11 @@ impl<T: Clone> MediaIdentity<T> {
     }
 
     pub fn new(profile: Profile, anchors: Anchors, limits: Limits) -> Option<Self> {
-        if limits.positions.get() > MAX_POSITIONS {
+        if limits.positions.get() > MAX_POSITIONS
+            || anchors
+                .sequence
+                .is_some_and(|n| super::canonical::Position::new(n).is_none())
+        {
             return None;
         }
         Some(Self {
@@ -209,6 +213,10 @@ impl<T: Clone> MediaIdentity<T> {
                 return Err(Rejected::Epoch);
             }
         };
+        if super::canonical::Position::new(sequence).is_none() {
+            self.fenced = true;
+            return Err(Rejected::Epoch);
+        }
         // Only an advancing, replay-checked primary carrying media may resume
         // an idle binding. RTX's independent SRTP index proves no primary position.
         let prepared = self
