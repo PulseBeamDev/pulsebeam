@@ -129,6 +129,31 @@ fn protected_limits_include_both_extension_headers_and_osn() {
     assert_eq!(MAX.protected_len(short, 1180, true), Ok(1230));
     assert_eq!(MAX.protected_len(long, 1180, false), Ok(1232));
     assert!(MAX.protected_len(long, 1180, true).is_err());
+    for budget in [Budget::new(512).unwrap(), MAX] {
+        let exact = usize::from(budget.0) - 52;
+        assert_eq!(
+            budget.admit(long, exact, Repair::Optional),
+            Ok(Sizes {
+                primary: usize::from(budget.0),
+                repair: None
+            })
+        );
+        assert_eq!(
+            budget.admit(long, exact, Repair::Required),
+            Err(WireError::Oversize)
+        );
+        assert_eq!(
+            budget.admit(long, exact + 1, Repair::Optional),
+            Err(WireError::Oversize)
+        );
+        assert_eq!(
+            budget
+                .admit(long, exact - 2, Repair::Required)
+                .unwrap()
+                .repair,
+            Some(usize::from(budget.0))
+        );
+    }
     assert_eq!(
         Budget::new(512).unwrap().protected_len(
             Dependencies::new(1, &[0xff; 255]).unwrap(),

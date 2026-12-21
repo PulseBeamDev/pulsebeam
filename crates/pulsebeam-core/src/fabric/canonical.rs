@@ -158,6 +158,19 @@ impl<'a> Dependencies<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget(u16);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Repair {
+    Disabled,
+    Optional,
+    Required,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Sizes {
+    pub primary: usize,
+    pub repair: Option<usize>,
+}
+
 impl Budget {
     pub const MAX: Self = Self(MAX_UDP_PAYLOAD_BYTES);
     pub fn new(bytes: u16) -> Result<Self, WireError> {
@@ -176,7 +189,22 @@ impl Budget {
             .ok_or(WireError::Oversize)
     }
 
-    /// Can be checked before allocating an original position.
+    /// Decide admission and cache eligibility before allocating an original position.
+    pub fn admit(
+        self,
+        dd: Dependencies<'_>,
+        payload: usize,
+        repair: Repair,
+    ) -> Result<Sizes, WireError> {
+        let primary = self.protected_len(dd, payload, false)?;
+        let repair = match repair {
+            Repair::Disabled => None,
+            Repair::Required => Some(self.protected_len(dd, payload, true)?),
+            Repair::Optional => self.protected_len(dd, payload, true).ok(),
+        };
+        Ok(Sizes { primary, repair })
+    }
+
     pub fn protected_len(
         self,
         dd: Dependencies<'_>,

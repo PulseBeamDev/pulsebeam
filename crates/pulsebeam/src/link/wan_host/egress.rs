@@ -392,6 +392,46 @@ pub(crate) struct SendFixture {
     receiver: pulsebeam_queue::Receiver<Media>,
 }
 
+#[test]
+fn only_required_repair_can_block_an_exact_fit_primary() {
+    use pulsebeam_core::fabric::{FabricPacket, Header, Profile};
+    let now = Instant::now();
+    let expires = now + crate::fabric::MAX_AGE;
+    let window = Window::new(Profile::H264, 0, 0, NonZeroU32::MIN, 0).unwrap();
+    let (mut fixture, _, mut tx) = SendFixture::new(window, expires);
+    tx.rtx = true;
+    let packet = |len| {
+        FabricPacket::new(
+            Header {
+                profile: Profile::H264,
+                marker: false,
+                position: 100u32.into(),
+                timestamp: 42,
+            },
+            &[],
+            bytes::Bytes::from(vec![1; len]),
+        )
+        .unwrap()
+    };
+    assert!(!tx.enqueue_live(now, expires, Some(expires), 100, packet(1193)));
+    assert!(tx.enqueue_live(now, expires, Some(expires), 100, packet(1192)));
+    assert!(
+        fixture
+            .receiver
+            .try_recv()
+            .unwrap()
+            .repair_deadline
+            .is_none()
+    );
+    tx.class = Class::Protected;
+    assert!(!tx.enqueue_live(now, expires, Some(expires), 100, packet(1192)));
+    assert!(tx.enqueue_live(now, expires, Some(expires), 100, packet(1190)));
+    assert_eq!(
+        fixture.receiver.try_recv().unwrap().repair_deadline,
+        Some(expires)
+    );
+}
+
 #[cfg(test)]
 impl SendFixture {
     pub(crate) fn new(window: Window, expires: Instant) -> (Self, NetworkId, WanTx) {
@@ -595,22 +635,24 @@ impl WanTx {
     ) -> bool {
         let expires = self.expires();
         let deadline = deadline.min(expires);
-        if deadline <= now
-            || !self.is_live()
-            || !self.covers(position)
-            || packet
-                .dependencies()
-                .and_then(|dd| {
-                    pulsebeam_core::fabric::canonical::Budget::MAX.protected_len(
-                        dd,
-                        packet.payload().len(),
-                        self.rtx,
-                    )
-                })
-                .is_err()
-        {
+        if deadline <= now || !self.is_live() || !self.covers(position) {
             return false;
         }
+        use pulsebeam_core::fabric::canonical::{Budget, Repair};
+        let policy = if !self.rtx {
+            Repair::Disabled
+        } else if self.is_protected_base() {
+            Repair::Required
+        } else {
+            Repair::Optional
+        };
+        let Ok(sizes) = packet
+            .dependencies()
+            .and_then(|dd| Budget::MAX.admit(dd, packet.payload().len(), policy))
+        else {
+            return false;
+        };
+        let repair_deadline = repair_deadline.filter(|_| sizes.repair.is_some());
         let queued = self
             .sender
             .try_send(Media {
@@ -848,19 +890,18 @@ impl Egress {
     }
 
     fn enqueue(&mut self, class: Class, media: Media) -> bool {
-        let extra = match media.mode {
-            MediaMode::Live => 0,
-            MediaMode::Rtx(_) => size_of::<u16>(),
-        };
-        let Ok(bytes) = Window::protected_len(&media.packet) else {
+        let repair = matches!(media.mode, MediaMode::Rtx(_));
+        let Ok(bytes) = media.packet.dependencies().and_then(|dd| {
+            pulsebeam_core::fabric::canonical::Budget::MAX.protected_len(
+                dd,
+                media.packet.payload().len(),
+                repair,
+            )
+        }) else {
             return false;
         };
-        self.queued.push(
-            class,
-            media.scope.window.ssrc(),
-            bytes.saturating_add(extra),
-            media,
-        )
+        self.queued
+            .push(class, media.scope.window.ssrc(), bytes, media)
     }
 
     fn stage_media(&mut self, now: Instant) {
@@ -1364,6 +1405,9 @@ impl WanHost {
             let Some(active) = self.egress.route(now, scope) else {
                 continue;
             };
+            if prepared.wire_len() > wan::MAX_DATAGRAM_BYTES {
+                continue;
+            }
             let funding = if active.protection.is_some() {
                 let Some(funding) = self.protection_funding(
                     now,
