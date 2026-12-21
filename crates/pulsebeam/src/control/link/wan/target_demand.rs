@@ -14,6 +14,7 @@ use crate::fabric::target_demand::{LEASE_MS, Projection};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(150);
 const SAMPLE_LIFETIME: Duration = Duration::from_millis(350);
+const RENEW_AFTER: Duration = Duration::from_millis(LEASE_MS as u64 / 2);
 
 type Receipt = oneshot::Receiver<Option<Projection>>;
 
@@ -21,6 +22,7 @@ type Receipt = oneshot::Receiver<Option<Projection>>;
 pub(super) struct ProjectionTx {
     next: Option<Instant>,
     generation: u64,
+    last_sent: Option<(Option<Projection>, Instant)>,
     // A share may arrive one refresh behind. Never extend its originating lease.
     budget_until: [Option<Instant>; 2],
     sample: Option<Sample>,
@@ -110,12 +112,20 @@ impl ProjectionTx {
         projection: Option<Projection>,
         send: impl FnOnce(NonZeroU64, Option<Projection>) -> bool,
     ) -> bool {
+        // Each binding owns its own aggregate. Only a live lease needs renewal.
+        if let Some((previous, sent)) = self.last_sent
+            && projection == previous
+            && (projection.is_none() || now.saturating_duration_since(sent) < RENEW_AFTER)
+        {
+            return true;
+        }
         let Some(generation) = self.generation.checked_add(1).and_then(NonZeroU64::new) else {
             return false;
         };
         if !send(generation, projection) {
             return false;
         }
+        self.last_sent = Some((projection, now));
         self.generation = generation.get();
         self.budget_until = if matches!(projection, Some(Projection::Targets { .. })) {
             [
@@ -164,8 +174,8 @@ mod tests {
         let budget = |n| NonZeroU64::new(n).unwrap();
 
         sample(&mut tx, 1, union);
-        sample(&mut tx, 2, union);
-        sample(&mut tx, 3, base);
+        sample(&mut tx, 2, base);
+        sample(&mut tx, 3, union);
         let now = origin + SAMPLE_INTERVAL * 2;
         assert_eq!(tx.take_budget(budget(1), now), None, "two samples behind");
         assert_eq!(
@@ -189,9 +199,35 @@ mod tests {
             tx.take_budget(budget(7), origin + SAMPLE_INTERVAL * 6)
                 .is_some()
         );
-        sample(&mut tx, 8, base);
+        sample(&mut tx, 8, union);
         let expired = origin + SAMPLE_INTERVAL * 7 + Duration::from_millis(u64::from(LEASE_MS));
         assert_eq!(tx.take_budget(budget(8), expired), None, "late reply");
+    }
+
+    #[test]
+    fn equivalent_viewers_do_not_advance_the_binding_generation() {
+        use pulsebeam_core::dd::evidence::TargetSet;
+        let now = Instant::now();
+        let mut tx = ProjectionTx::default();
+        let target = |mask| Projection::from_targets(TargetSet::new(mask).unwrap());
+        let both = target(1).union(target(4));
+        let mut sent = Vec::new();
+        let mut send = |generation: NonZeroU64, demand: Option<Projection>| {
+            sent.push((generation.get(), demand.map(Projection::mask)));
+            true
+        };
+        assert!(tx.send_update(now, Some(both), &mut send));
+        for _ in 0..64 {
+            assert!(tx.send_update(
+                now + SAMPLE_INTERVAL,
+                Some(both.union(target(1))),
+                &mut send
+            ));
+        }
+        assert!(tx.send_update(now + RENEW_AFTER, Some(both), &mut send));
+        assert!(tx.send_update(now + RENEW_AFTER, None, &mut send));
+        assert!(tx.send_update(now + RENEW_AFTER * 3, None, &mut send));
+        assert_eq!(sent, [(1, Some(5)), (2, Some(5)), (3, None)]);
     }
 
     #[test]

@@ -194,7 +194,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn budget_is_a_distinct_bounded_window_response() {
+    fn budget_is_a_distinct_bounded_binding_response() {
         let budget = Budget {
             label: NonZeroU32::MIN,
             incarnation: NonZeroU64::MIN,

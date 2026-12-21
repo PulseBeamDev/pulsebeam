@@ -755,6 +755,7 @@ py_test(
     args = [
         "$(rootpath :unit_tests)",
         "control::link::wan::target_demand::tests::samples_refresh_and_withdraw_without_accepting_stale_budget",
+        "control::link::wan::target_demand::tests::equivalent_viewers_do_not_advance_the_binding_generation",
         "fabric::tests::sibling_demand_prunes_one_shared_egress_without_attachment_translation",
         "fabric::tests::relay_admits_once_in_arrival_order_before_edge_reordering",
         "fabric::target_demand::tests::refresh_extends_only_the_current_generation_and_replay_cannot_change_it",
