@@ -404,10 +404,23 @@ impl Input {
             *frontier = (*frontier).min(range.frontier);
             return Ok((None, true));
         }
+        // An imported SDK record can start with its suffix. Reserve the same
+        // bounded prefix as the SCTP timeline, without guessing the first N,
+        // delaying the first arrival or inferring any hop loss.
+        let missing = missing.or_else(|| {
+            (high.is_none()
+                && packet.remote()
+                && packet.parent().is_none()
+                && packet.image.header().profile == Profile::Opaque
+                && position != 0)
+                .then(|| position.saturating_sub(super::REORDER_PACKETS as u64)..position)
+        });
         if let Some(missing) = missing {
             let expires = match packet.parent() {
                 Some(_) => packet.repair_deadline(),
-                None if origin.initial_sequence.is_some() => packet.live_deadline(),
+                None if packet.remote() || origin.initial_sequence.is_some() => {
+                    packet.live_deadline()
+                }
                 _ => None,
             };
             if let Some(expires) = expires {

@@ -995,6 +995,64 @@ async fn relay_admits_once_in_arrival_order_before_edge_reordering() {
 }
 
 #[test]
+fn member_data_accepts_a_reordered_first_prefix_only_for_the_original_audience() {
+    let key = crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Data, "topic");
+    let (_control, actor, _driver) = Control::fixture(key);
+    let source = actor
+        .imported_publisher(Emission::OPAQUE, NonZeroU64::MIN, None)
+        .unwrap();
+    let mut history = History::default();
+    let start = Instant::now();
+    let mut observe = |n: u32, at: Instant, audience| {
+        let image = OwnedPacket::new(
+            Header {
+                position: n.into(),
+                marker: true,
+                timestamp: 42,
+                profile: Profile::Opaque,
+            },
+            &[],
+            bytes::Bytes::from_static(b"fragment"),
+        )
+        .unwrap();
+        let mut original = Packet::local(image, n.into(), at);
+        original.remote = true;
+        let mut frontier = Frontier {
+            issued: audience,
+            applied: audience,
+            member: None,
+        };
+        let (projected, _, fill) = history
+            .observe(
+                &mut original.into(),
+                &mut frontier,
+                false,
+                &source.origin().0,
+                at,
+            )
+            .ok()?;
+        Some((projected, fill, frontier.issued, frontier.applied))
+    };
+    let later = start + REORDER_WAIT;
+    assert_eq!(observe(65_536, start, 1), Some((65_536, false, 1, 1)));
+    assert_eq!(observe(65_535, later, 2), Some((65_535, true, 1, 1)));
+    assert_eq!(observe(65_535, later, 2), None);
+    assert_eq!(
+        observe(65_535 - u32::try_from(REORDER_PACKETS).unwrap(), later, 2),
+        None
+    );
+    assert_eq!(observe(65_534, start + MAX_AGE, 2), None);
+
+    // An ordinary gap after the first record also remembers its own frontier.
+    let next = start + MAX_AGE;
+    assert_eq!(observe(65_538, next, 2), Some((65_538, false, 2, 2)));
+    assert_eq!(
+        observe(65_537, next + REORDER_WAIT, 3),
+        Some((65_537, true, 2, 2))
+    );
+}
+
+#[test]
 fn portable_data_keeps_the_inner_record_boundary_across_transit_and_local_fanout() {
     check_datagram_fanout(false);
     check_datagram_fanout(true);
