@@ -256,6 +256,26 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
             deliveries: tx.clone(),
         };
         assert!(cutoff.is_import());
+        let mut owners = crate::cluster::fabric::edge::ImportOwners::default();
+        let profile = packet.header().profile;
+        let refused = owners.install(&cutoff, profile, Some, |_| None::<()>);
+        assert_eq!(refused, None);
+        let incarnation = owners
+            .install(&cutoff, profile, Some, |value| Some(*value))
+            .unwrap();
+        assert_eq!(
+            owners.install(
+                &cutoff,
+                profile,
+                |_| panic!("second owner"),
+                |value| Some(*value)
+            ),
+            Some(incarnation)
+        );
+        assert_eq!(
+            owners.install(&cutoff, Profile::Opus, |_| panic!(), |_| Some(())),
+            None
+        );
         assert!(!cutoff.attach_import(Profile::Opus, receiver()));
         assert!(cutoff.attach_import(packet.header().profile, receiver()));
         assert!(!cutoff.attach_import(packet.header().profile, receiver()));
@@ -283,6 +303,11 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
         }
         assert!(!registration.is_live());
         assert!(!cutoff.is_live());
+        owners.uninstall(id);
+        assert_eq!(
+            owners.install(&cutoff, profile, |_| panic!("retired supply"), |_| Some(())),
+            None
+        );
         assert!(rx.try_recv().is_err());
         assert!(left.router(one).unwrap().demands().upstream(id).is_none());
         assert_eq!(

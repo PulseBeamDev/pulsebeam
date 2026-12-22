@@ -168,6 +168,8 @@ type ImportSlot = std::sync::Arc<Import>;
 
 struct Import {
     supply: SupplyKey,
+    // Anchor to the first member-wide installation, even if that viewer leaves.
+    incarnation: NonZeroU64,
     endpoint: std::sync::OnceLock<Box<dyn super::provision::Endpoint + Send + Sync>>,
 }
 
@@ -192,6 +194,61 @@ pub(crate) struct PictureRequest {
 impl PictureRequest {
     pub(crate) fn current(self) -> Option<(OutputCutoff, Need)> {
         (self.cutoff.is_live() && (self.authorized)()).then_some((self.cutoff, self.need))
+    }
+}
+
+/// One logical router's endpoint actors. A supply can outlive its first
+/// subscriber. Keep only a weak reference to that supply, never a viewer.
+pub struct ImportOwners<T> {
+    active: BTreeMap<PublicationId, (std::sync::Weak<Import>, T)>,
+}
+
+impl<T> Default for ImportOwners<T> {
+    fn default() -> Self {
+        Self {
+            active: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T> ImportOwners<T> {
+    /// Run on Uninstall. A delayed event cannot release a live replacement.
+    pub fn uninstall(&mut self, id: PublicationId) {
+        if self
+            .active
+            .get(&id)
+            .is_some_and(|(slot, _)| slot.strong_count() == 0)
+        {
+            self.active.remove(&id);
+        }
+    }
+
+    /// Run on Install. Start the actor lazily and commit it only after the
+    /// first output has been admitted. Never share across logical routers.
+    pub fn install<R>(
+        &mut self,
+        cutoff: &OutputCutoff,
+        profile: Profile,
+        create: impl FnOnce(NonZeroU64) -> Option<T>,
+        install: impl FnOnce(&T) -> Option<R>,
+    ) -> Option<R> {
+        let (slot, expected) = cutoff.import.as_ref()?;
+        if profile != *expected || !cutoff.is_live() {
+            return None;
+        }
+        let incarnation = slot.upgrade()?.incarnation;
+        let id = cutoff.publication;
+        self.uninstall(id);
+        if let Some((installed, owner)) = self.active.get(&id) {
+            if !slot.ptr_eq(installed) {
+                return None;
+            }
+            return install(owner);
+        }
+        let owner = create(incarnation)?;
+        let result = install(&owner)?;
+        self.active.insert(id, (slot.clone(), owner));
+        Some(result)
     }
 }
 
@@ -593,7 +650,7 @@ impl Edge {
         });
         for (&id, consumers) in &mut self.consumers {
             let supply = demands.supply_key(id);
-            let mut installed = false;
+            let mut first = None;
             for consumer in consumers.values_mut() {
                 let changed = consumer.supply != supply;
                 consumer.supply = supply;
@@ -609,12 +666,14 @@ impl Edge {
                         choice.installed = NonZeroU64::new(demands.installations.install());
                         emit(Change::Install(choice.delivery));
                     }
-                    installed |= choice.installed.is_some();
+                    first = first.or(choice.installed);
                 }
             }
-            if !installed {
+            let Some(incarnation) = first else {
                 self.imports.remove(&id);
-            } else if let Some(supply) = supply
+                continue;
+            };
+            if let Some(supply) = supply
                 && matches!(
                     demands.upstream(id),
                     Some((super::declaration::Source::Remote(_), _))
@@ -623,6 +682,7 @@ impl Edge {
                 self.imports.entry(id).or_insert_with(|| {
                     ImportSlot::new(Import {
                         supply,
+                        incarnation,
                         endpoint: Default::default(),
                     })
                 });

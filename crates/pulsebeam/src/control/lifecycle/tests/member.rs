@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     cluster::fabric::{
-        edge::{Change, Grant},
+        edge::{Change, Grant, ImportOwners},
         interest::Selector,
         provision::{Event, Id},
         routing::{Input, Output},
@@ -145,8 +145,7 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
     let id = meta.id.publication_id();
     let mut control = Control::new();
     let mut launched = control.capture_publication_actor();
-    let imported = Import::new(&control, meta.id, emission, NonZeroU64::MIN, None).unwrap();
-    let mut driver = launched.try_recv().unwrap();
+    let imports = std::cell::RefCell::new(ImportOwners::default());
     let connections = [ConnectionId::new(), ConnectionId::new()];
     let [(a, mut first), (b, mut second)] =
         connections.map(|connection| control.subscriber(connection, None).unwrap());
@@ -172,16 +171,25 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
                 Change::Unavailable(ticket) if ticket.handle == observer => visible.set(false),
                 Change::Install(d) => {
                     let cutoff = leaf.router(high).unwrap().edge().cutoff(d).unwrap();
-                    let grant = Subscriber::for_output(TrackKind::Audio, cutoff);
+                    let grant = Subscriber::for_output(TrackKind::Audio, cutoff.clone());
                     let sink = if d.target.connection == connections[0] {
                         &a
                     } else {
                         &b
                     };
-                    control
-                        .try_install(imported.publisher().origin(), sink, grant)
+                    imports
+                        .borrow_mut()
+                        .install(
+                            &cutoff,
+                            emission.profile(),
+                            |incarnation| {
+                                Import::new(&control, meta.id, emission, incarnation, None)
+                            },
+                            |owner| control.try_install(owner.publisher().origin(), sink, grant),
+                        )
                         .unwrap();
                 }
+                Change::Uninstall(d) => imports.borrow_mut().uninstall(d.selected.publication),
                 Change::Incomplete(_) => panic!("unexpected incomplete view"),
                 _ => {}
             },
@@ -225,6 +233,7 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         }
         assert_eq!(mask.get(), 0);
         assert!(leaf.router(high).unwrap().demands().upstream(id).is_none());
+        assert!(launched.try_recv().is_err());
         send(1);
         let handles = [NonZeroU64::new(2).unwrap(), NonZeroU64::new(3).unwrap()];
         for (handle, connection) in handles.into_iter().zip(connections) {
@@ -242,6 +251,8 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
             progress.notified().await;
         }
         let initial = leaf.router(high).unwrap().region().session(1).unwrap();
+        let mut driver = launched.try_recv().unwrap();
+        assert!(launched.try_recv().is_err());
         send(2);
         driver.wait_import().await;
         let mut service = ManagedService::without_socket(driver);
@@ -256,13 +267,16 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
             delivery.authority
         };
         let held = receive(&mut first, 2);
-        receive(&mut second, 2);
+        let sibling = receive(&mut second, 2);
+        assert!(held.source().same_installation(sibling.source()));
         while copies.get() == 0 {
             progress.notified().await;
         }
         assert_eq!(copies.get(), 1);
         let ticket = leaf.disable(2, 1, emit).unwrap();
         assert!(!held.is_live() && !visible.get());
+        assert!(!held.source().is_live());
+        drop(service);
         while mask.get() != 0 {
             progress.notified().await;
         }
@@ -278,19 +292,27 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         );
         send(2);
         send(3);
-        pulsebeam_runtime::select! {
-            result=&mut service=>panic!("subscriber worker stopped: {result:?}"),
-            ready=first.readable()=>assert!(ready),
-        }
+        let mut driver = launched.try_recv().unwrap();
+        assert!(launched.try_recv().is_err());
+        driver.wait_import().await;
+        let mut service = ManagedService::without_socket(driver);
+        crate::fabric::turn(&mut service);
         let one = receive(&mut first, 3);
         let two = receive(&mut second, 3);
+        assert_ne!(held.source().incarnation(), one.source().incarnation());
+        assert!(!held.source().same_installation(one.source()));
+        imports.borrow_mut().uninstall(id);
+        assert!(one.source().is_live());
+        assert!(one.source().same_installation(two.source()));
         leaf.submit(2, Input::Release(handles[0]), emit).unwrap();
         assert!(!one.is_live() && two.is_live());
+        assert!(two.source().is_live());
         leaf.submit(2, Input::Release(handles[1]), emit).unwrap();
         while mask.get() != 0 {
             progress.notified().await;
         }
         assert!(!two.is_live() && visible.get());
+        assert!(!two.source().is_live());
         assert!(leaf.router(high).unwrap().demands().upstream(id).is_none());
         leaf.submit(2, Input::Release(observer), emit).unwrap();
         while leaf
