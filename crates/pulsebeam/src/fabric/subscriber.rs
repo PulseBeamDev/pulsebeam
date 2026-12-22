@@ -1,9 +1,9 @@
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
-    sync::atomic::Ordering,
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 
-use crate::entity::{ConnectionId, PublicationKey};
+use crate::{
+    cluster::fabric::edge::{OutputCutoff, OutputLifetime},
+    entity::{ConnectionId, PublicationKey, TrackKind},
+};
 
 /// The exact lifetime of one authorized interest. A resident match may borrow
 /// this authority, but it cannot extend it or grant it to a successor.
@@ -31,38 +31,48 @@ impl From<ConnectionId> for Target {
 
 struct Interest {
     target: Target,
-    publication: PublicationKey,
-    #[allow(
-        clippy::disallowed_types,
-        reason = "one independent, irreversible bit; no packet-path writes"
-    )]
-    closed: std::sync::atomic::AtomicBool,
+    kind: TrackKind,
+    cutoff: OutputCutoff,
+    #[cfg(any(test, feature = "transport-conformance"))]
+    _fixture_owner: Option<OutputLifetime>,
 }
 
 impl std::fmt::Debug for Interest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Interest")
             .field(&self.target)
-            .field(&self.publication)
+            .field(&PublicationKey::new(self.kind, self.cutoff.publication()))
             .finish()
     }
 }
 
 impl Subscriber {
     #[cfg(any(test, feature = "transport-conformance"))]
+    #[allow(
+        clippy::disallowed_types,
+        reason = "standalone fixture has no controller to retain its installation"
+    )]
     pub(crate) fn new(connection: ConnectionId, publication: PublicationKey) -> Self {
-        Self::for_target(connection.into(), publication)
+        let owner = OutputLifetime::default();
+        Self(std::sync::Arc::new(Interest {
+            target: connection.into(),
+            kind: publication.kind(),
+            cutoff: owner.cutoff(publication.publication_id()),
+            _fixture_owner: Some(owner),
+        }))
     }
 
     #[allow(
         clippy::disallowed_types,
-        reason = "allocates one immutable identity and one independent cutoff bit on subscribe"
+        reason = "the exact immutable grant is shared by all of its encoding matches"
     )]
-    fn for_target(target: Target, publication: PublicationKey) -> Self {
+    pub(crate) fn for_output(target: Target, kind: TrackKind, cutoff: OutputCutoff) -> Self {
         Self(std::sync::Arc::new(Interest {
             target,
-            publication,
-            closed: std::sync::atomic::AtomicBool::new(false),
+            kind,
+            cutoff,
+            #[cfg(any(test, feature = "transport-conformance"))]
+            _fixture_owner: None,
         }))
     }
 
@@ -83,21 +93,22 @@ impl Subscriber {
     }
 
     pub(crate) fn publication(&self) -> PublicationKey {
-        self.0.publication
-    }
-
-    fn close(&self) {
-        self.0.closed.store(true, Ordering::Release);
+        PublicationKey::new(self.0.kind, self.0.cutoff.publication())
     }
 
     pub(crate) fn is_live(&self) -> bool {
-        !self.0.closed.load(Ordering::Acquire)
+        self.0.cutoff.is_live()
     }
+}
+
+struct Installed {
+    _lifetime: OutputLifetime,
+    subscriber: Subscriber,
 }
 
 #[derive(Default)]
 pub(crate) struct Interests {
-    active: HashMap<PublicationKey, BTreeMap<Target, Subscriber>>,
+    active: HashMap<PublicationKey, BTreeMap<Target, Installed>>,
 }
 
 pub(crate) struct Change {
@@ -110,7 +121,7 @@ impl Interests {
         self.active
             .get(&publication)
             .into_iter()
-            .flat_map(|grants| grants.values())
+            .flat_map(|grants| grants.values().map(|entry| &entry.subscriber))
     }
 
     pub(crate) fn has_viewers(&self, publication: PublicationKey) -> bool {
@@ -119,7 +130,13 @@ impl Interests {
 
     #[cfg(test)]
     pub(crate) fn get(&self, publication: PublicationKey, target: Target) -> Option<Subscriber> {
-        self.active.get(&publication)?.get(&target).cloned()
+        Some(
+            self.active
+                .get(&publication)?
+                .get(&target)?
+                .subscriber
+                .clone(),
+        )
     }
 
     pub(crate) fn replace(
@@ -140,18 +157,23 @@ impl Interests {
         let previous = self.active.entry(publication).or_default();
         let closed = previous
             .extract_if(range, |connection, _| !authorized.contains(connection))
-            .map(|(_, subscriber)| {
-                subscriber.close();
-                subscriber
-            })
+            .map(|(_, installed)| installed.subscriber)
             .collect();
         let opened = authorized
             .iter()
             .filter_map(|&target| match previous.entry(target) {
                 Entry::Occupied(_) => None,
                 Entry::Vacant(entry) => {
-                    let subscriber = Subscriber::for_target(target, publication);
-                    entry.insert(subscriber.clone());
+                    let lifetime = OutputLifetime::default();
+                    let subscriber = Subscriber::for_output(
+                        target,
+                        publication.kind(),
+                        lifetime.cutoff(publication.publication_id()),
+                    );
+                    entry.insert(Installed {
+                        _lifetime: lifetime,
+                        subscriber: subscriber.clone(),
+                    });
                     Some(subscriber)
                 }
             })

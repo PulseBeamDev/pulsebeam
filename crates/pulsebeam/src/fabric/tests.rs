@@ -114,6 +114,118 @@ fn packet(position: u32, raw: Option<&[u8]>) -> SharedPacket {
 }
 
 #[test]
+fn losing_subscription_owner_fences_final_write_without_explicit_release() {
+    let key = publication();
+    let (control, actor, mut driver) = Control::fixture(key);
+    let publisher = actor.publisher(h264(), None).unwrap();
+    let connection = ConnectionId::new();
+    let (sink, _receiver) = control.subscriber(connection, None).unwrap();
+    let mut interests = subscriber::Interests::default();
+    let grant = interests
+        .replace(key, &[connection.into()].into())
+        .opened
+        .pop()
+        .unwrap();
+    let authority = control
+        .try_install(publisher.origin(), &sink, grant)
+        .unwrap();
+    driver.apply_changes();
+    let permit = WritePermit {
+        authority,
+        parent: None,
+        expires: None,
+    };
+    assert!(permit.is_live());
+    drop(interests);
+    assert!(
+        !permit.is_live(),
+        "queued write outlived its subscription owner"
+    );
+}
+
+#[test]
+fn changing_fabric_selection_fences_installed_matches_and_queued_writes() {
+    use crate::cluster::fabric::{
+        edge::{Change, Grant as Subscription, Target},
+        interest::Selector,
+        routing::{Input, Output, Recipient, Routing},
+    };
+    let key = publication();
+    let id = key.publication_id();
+    let mut router = Routing::isolated(vec!["room".into()], 1, 1);
+    let handle = NonZeroU64::MIN;
+    let target = Target {
+        consumer: handle,
+        output: handle,
+    };
+    let subscription = Subscription::subscribe(
+        Selector::new("room".into(), "camera".into(), Some(id)).unwrap(),
+        target,
+        1,
+        |_| true,
+    );
+    let _ = router.submit(Input::Acquire(handle, subscription)).unwrap();
+    let updates = router
+        .submit(Input::Publish {
+            id,
+            namespace: "room".into(),
+            key: "camera".into(),
+            profile: Profile::H264,
+        })
+        .unwrap();
+    let (control, actor, driver) = Control::fixture(key);
+    let publisher = actor.publisher(h264(), None).unwrap();
+    let mut service = ManagedService::without_socket(driver);
+    let connection = ConnectionId::new();
+    let (sink, mut receiver) = control.subscriber(connection, None).unwrap();
+    let Some(Output::Local(Change::Available(ticket))) = updates.0.first() else {
+        panic!("{updates:?}")
+    };
+    let ticket = *ticket;
+    let install = |router: &mut Routing, position| {
+        let delivery = router.edge().active(target, ticket).unwrap();
+        let cutoff = router.edge().cutoff(delivery).unwrap();
+        let grant = Grant::for_output(connection.into(), key.kind(), cutoff);
+        let authority = control
+            .try_install(publisher.origin(), &sink, grant)
+            .unwrap();
+        let original = packet(position, None);
+        let _ = router
+            .originate(
+                id,
+                original.image.original().unwrap(),
+                |recipient, admitted| {
+                    assert!(matches!(recipient, Recipient::Local(current) if current == delivery));
+                    assert_eq!(admitted, original.image.original().unwrap());
+                    publisher.publish(original.clone());
+                },
+            )
+            .unwrap();
+        WritePermit {
+            authority,
+            parent: None,
+            expires: None,
+        }
+    };
+    let old = install(&mut router, 1);
+    turn(&mut service);
+    let queued = receiver.try_receive().unwrap();
+    assert!(old.is_live());
+    let _ = router.submit(Input::Select(ticket, 0)).unwrap();
+    assert!(!old.is_live());
+    assert!(!queued.authority.is_live());
+    assert!(router.edge().active(target, ticket).is_none());
+    let _ = router.submit(Input::Select(ticket, 1)).unwrap();
+    let fresh = install(&mut router, 2);
+    turn(&mut service);
+    assert!(fresh.is_live());
+    assert_eq!(receiver.try_receive().unwrap().packet.position, 2);
+    assert!(!old.is_live());
+    let _ = router.submit(Input::Release(handle)).unwrap();
+    assert!(!fresh.is_live());
+}
+
+#[test]
 fn imported_refresh_follows_the_granted_source_not_its_packet_profile() {
     let publication =
         crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Data, "source");

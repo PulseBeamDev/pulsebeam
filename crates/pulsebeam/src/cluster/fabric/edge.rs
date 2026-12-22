@@ -121,22 +121,47 @@ pub struct Delivery {
 /// A worker may retain this cutoff with its installed output. It does not
 /// replace endpoint authorization or keep the output alive.
 #[derive(Clone, Debug)]
-pub struct OutputCutoff(std::sync::Weak<()>);
+pub struct OutputCutoff {
+    publication: PublicationId,
+    lifetime: std::sync::Weak<()>,
+}
 
 impl OutputCutoff {
+    pub fn publication(&self) -> PublicationId {
+        self.publication
+    }
+
     pub fn is_live(&self) -> bool {
-        self.0.strong_count() != 0
+        self.lifetime.strong_count() != 0
+    }
+}
+
+/// Only the installing owner holds the strong reference. Dropping the
+/// installation fences every worker, even on teardown without a release.
+#[derive(Default)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "sole strong owner of an output lifetime; workers hold only weak cutoffs"
+)]
+pub(crate) struct OutputLifetime(std::sync::Arc<()>);
+
+impl OutputLifetime {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "issue a weak cutoff at installation, not on packet delivery"
+    )]
+    pub(crate) fn cutoff(&self, publication: PublicationId) -> OutputCutoff {
+        OutputCutoff {
+            publication,
+            lifetime: std::sync::Arc::downgrade(&self.0),
+        }
     }
 }
 
 struct Choice {
     delivery: Delivery,
     refreshed: bool,
-    #[allow(
-        clippy::disallowed_types,
-        reason = "sole strong owner of the immutable output lifetime; workers hold only weak cutoffs"
-    )]
-    lifetime: OnceCell<std::sync::Arc<()>>,
+    lifetime: OnceCell<OutputLifetime>,
 }
 
 impl Choice {
@@ -148,14 +173,10 @@ impl Choice {
         }
     }
 
-    #[allow(
-        clippy::disallowed_types,
-        reason = "allocate once on installation, not on packet delivery"
-    )]
     fn cutoff(&self) -> OutputCutoff {
-        OutputCutoff(std::sync::Arc::downgrade(
-            self.lifetime.get_or_init(|| std::sync::Arc::new(())),
-        ))
+        self.lifetime
+            .get_or_init(OutputLifetime::default)
+            .cutoff(self.delivery.selected.publication)
     }
 }
 
@@ -415,16 +436,20 @@ impl Edge {
     }
 
     fn choice(&self, target: Target, ticket: Match) -> Option<&Choice> {
-        let choice = self
+        let consumer = self
             .consumers
             .get(&ticket.publication)?
-            .get(&target.consumer)?
-            .choices
-            .get(&target.output)?;
-        (choice.delivery.selected == ticket && self.resolve(ticket).is_some()).then_some(choice)
+            .get(&target.consumer)?;
+        consumer.supply?;
+        let choice = consumer.choices.get(&target.output)?;
+        (choice.delivery.selection != 0
+            && choice.delivery.selected == ticket
+            && self.resolve(ticket).is_some())
+        .then_some(choice)
     }
 
-    pub(super) fn active(&self, target: Target, ticket: Match) -> Option<Delivery> {
+    /// Resolve an authorized output for installation before the first packet.
+    pub fn active(&self, target: Target, ticket: Match) -> Option<Delivery> {
         Some(self.choice(target, ticket)?.delivery)
     }
 
