@@ -424,7 +424,9 @@ impl Routing {
         let changes =
             self.demands
                 .reconcile(&self.declarations, local, &mut self.sessions, self.repair);
-        self.edge.bind(&self.demands);
+        self.edge.bind(&self.demands, |change| {
+            updates.0.push(Output::Local(change));
+        });
         // A publisher outlives its last child, including while a failed
         // session has no replacement. Do not admit an old original again.
         self.admission.retain(|&id, _| {

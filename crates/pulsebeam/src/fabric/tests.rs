@@ -178,12 +178,16 @@ fn changing_fabric_selection_fences_installed_matches_and_queued_writes() {
     let mut service = ManagedService::without_socket(driver);
     let connection = ConnectionId::new();
     let (sink, mut receiver) = control.subscriber(connection, None).unwrap();
-    let Some(Output::Local(Change::Available(ticket))) = updates.0.first() else {
+    let [
+        Output::Local(Change::Available(ticket)),
+        Output::Local(Change::Install(first)),
+        Output::Publisher(_, 1),
+    ] = updates.0.as_slice()
+    else {
         panic!("{updates:?}")
     };
     let ticket = *ticket;
-    let install = |router: &mut Routing, position| {
-        let delivery = router.edge().active(target, ticket).unwrap();
+    let install = |router: &mut Routing, delivery, position| {
         let cutoff = router.edge().cutoff(delivery).unwrap();
         let grant = Grant::for_output(connection.into(), key.kind(), cutoff);
         let authority = control
@@ -207,16 +211,26 @@ fn changing_fabric_selection_fences_installed_matches_and_queued_writes() {
             expires: None,
         }
     };
-    let old = install(&mut router, 1);
+    let old = install(&mut router, *first, 1);
     turn(&mut service);
     let queued = receiver.try_receive().unwrap();
     assert!(old.is_live());
-    let _ = router.submit(Input::Select(ticket, 0)).unwrap();
+    let paused = router.submit(Input::Select(ticket, 0)).unwrap();
+    assert!(matches!(paused.0.as_slice(), [
+        Output::Local(Change::Uninstall(d)), Output::Publisher(_, 0)
+    ] if d == first));
     assert!(!old.is_live());
     assert!(!queued.authority.is_live());
     assert!(router.edge().active(target, ticket).is_none());
-    let _ = router.submit(Input::Select(ticket, 1)).unwrap();
-    let fresh = install(&mut router, 2);
+    let resumed = router.submit(Input::Select(ticket, 1)).unwrap();
+    let [
+        Output::Local(Change::Install(next)),
+        Output::Publisher(_, 1),
+    ] = resumed.0.as_slice()
+    else {
+        panic!("{resumed:?}")
+    };
+    let fresh = install(&mut router, *next, 2);
     turn(&mut service);
     assert!(fresh.is_live());
     assert_eq!(receiver.try_receive().unwrap().packet.position, 2);

@@ -481,12 +481,14 @@ mod tests {
             let updates = router.submit(name.publish(p, profile).unwrap()).unwrap();
             let [
                 Output::Local(Change::Available(ticket)),
+                Output::Local(Change::Install(delivery)),
                 Output::Publisher(pub_id, 1),
             ] = updates.0.as_slice()
             else {
                 panic!("{updates:?}")
             };
             assert_eq!(*pub_id, id);
+            assert_eq!(delivery.selected, *ticket);
             let publication = router.edge().resolve(*ticket).unwrap();
             assert_eq!(publication.key, "Alice/video/Main");
             assert!(SourceName::resolve(other, publication).is_none());

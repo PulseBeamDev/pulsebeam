@@ -450,6 +450,8 @@ impl Host {
                         emit(local, event);
                     }
                 }
+                Event::Control(Output::Local(Change::Install(delivery)))
+                    if !self.owner(local)?.borrow().edge().current(delivery) => {}
                 Event::Control(Output::Local(Change::Available(ticket)))
                     if self.owner(local)?.borrow().edge().resolve(ticket).is_none() => {}
                 other => emit(local, other),

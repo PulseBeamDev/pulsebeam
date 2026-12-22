@@ -714,9 +714,12 @@ async fn stalled_sender_reports_replace_one_receive_binding_and_preserve_admissi
     assert!(!ring.nodes[&A].edge().current(held));
     assert!(installed.is_live());
     assert!(ring.nodes[&B].edge().current(continuing));
-    assert!(
-        matches!(updates.0.as_slice(),[Output::Record(key,Body::Demand(d))] if *key==parent && d.primary_ssrc==after.primary && d.selection==1)
-    );
+    assert!(matches!(updates.0.as_slice(),[
+            Output::Local(Change::Uninstall(old)),
+            Output::Local(Change::Install(new)),
+            Output::Record(key,Body::Demand(d))
+        ] if *old == held && ring.nodes[&A].edge().current(*new) && new.target == old.target && new.selected == old.selected
+            && *key==parent && d.primary_ssrc==after.primary && d.selection==1));
     ring.enqueue(A, updates);
     ring.drain(0);
     let (_, again) = send(&mut ring, after.primary);

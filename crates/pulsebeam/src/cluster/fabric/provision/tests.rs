@@ -295,6 +295,8 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
                     host.submit(leaf, Input::Release(viewer), &mut emit)
                         .unwrap();
                     released = true;
+                } else if let Event::Control(Output::Local(Change::Install(_))) = event {
+                    panic!("nested release left a stale installation in the outer queue");
                 } else {
                     emit(owner, event);
                 }

@@ -158,9 +158,14 @@ fn overlap_resolves_one_choice_per_output_and_one_admission_per_consumer() {
         .edge()
         .cutoff(*sent.iter().find(|d| d.target == b).unwrap())
         .unwrap();
-    let _ = router.apply(Input::Select(first, 1)).unwrap();
+    assert!(router.apply(Input::Select(first, 1)).unwrap().0.is_empty());
     assert!(installed.is_live());
-    let _ = router.apply(Input::Select(first, 16)).unwrap();
+    let changes = router.apply(Input::Select(first, 16)).unwrap();
+    assert!(matches!(changes.0.as_slice(), [
+        Output::Local(Change::Uninstall(old)),
+        Output::Local(Change::Install(new)),
+        Output::Publisher(P,26),
+    ] if *old == held && new.selected == first && new.selection == 16 && router.edge().current(*new)));
     assert!(!router.edge().current(held));
     assert!(!installed.is_live());
     assert!(sibling.is_live());
@@ -213,7 +218,7 @@ fn revocation_fences_queued_work_and_reacquisition_cannot_restore_old_authority(
     let changes = router.apply(Input::Reauthorize).unwrap();
     assert!(!queued.is_live());
     assert!(
-        matches!(changes.0.as_slice(),[Output::Local(Change::Revoked(t)),Output::Publisher(P,1)] if *t==old)
+        matches!(changes.0.as_slice(),[Output::Local(Change::Revoked(t)),Output::Local(Change::Uninstall(d)),Output::Publisher(P,1)] if *t==old && *d==held)
     );
     assert_eq!(mask(&router, P), 1);
     let _ = router.apply(Input::Release(FIRST)).unwrap();
@@ -265,7 +270,9 @@ fn temporary_absence_preserves_selection_and_history_and_refuses_untracked_match
     let _ = router.apply(Input::Select(first, 2)).unwrap();
     let held = deliver(&router, 42)[0];
     let changes = router.apply(declare(P, 1, false)).unwrap();
-    assert!(matches!(changes.0.as_slice(),[Output::Local(Change::Unavailable(m))] if *m==first));
+    assert!(
+        matches!(changes.0.as_slice(),[Output::Local(Change::Unavailable(m)),Output::Local(Change::Uninstall(d))] if *m==first && *d==held)
+    );
     assert!(!router.edge().current(held));
     let overflow = router.apply(declare(Q, 2, true)).unwrap();
     assert!(matches!(
@@ -295,14 +302,16 @@ fn grant_revocation_skips_revoked_fallback_and_preserves_continuing_output() {
     assert!(matches!(updates.0.as_slice(), [
         Output::Local(Change::Revoked(a)),
         Output::Local(Change::Revoked(b)),
+        Output::Local(Change::Uninstall(old)),
+        Output::Local(Change::Install(new)),
         Output::Publisher(P,4)
-    ] if (*a,*b)==(first,second)));
+    ] if (*a,*b)==(first,second) && *old == held && new.selected == continuing));
     assert!(!router.edge().current(held));
     assert!(deliver(&router, 42).is_empty());
     assert_eq!(deliver(&router, 43)[0].selected, continuing);
     let future = router.apply(publish(Q)).unwrap();
     assert!(matches!(future.0.as_slice(), [
-        Output::Local(Change::Available(t)),Output::Publisher(Q,4)
+        Output::Local(Change::Available(t)),Output::Local(Change::Install(_)),Output::Publisher(Q,4)
     ] if t.handle == third));
     let _ = router.apply(subscribe(FIRST, TARGET, 1)).unwrap();
     let _ = router.apply(subscribe(SECOND, TARGET, 2)).unwrap();
@@ -357,6 +366,7 @@ fn scoped_handle_projects_all_filters_atomically_and_enumerates_overlap_once() {
         Output::Handoff(2, Handoff::Interest(b)),
         Output::Local(Change::Available(ticket)),
         Output::Local(Change::LocalComplete(SECOND)),
+        Output::Local(Change::Install(installed)),
         Output::Publisher(P, 2),
     ] = added.0.as_slice()
     else {
@@ -373,11 +383,13 @@ fn scoped_handle_projects_all_filters_atomically_and_enumerates_overlap_once() {
     let [
         Output::Handoff(2, Handoff::Interest(x)),
         Output::Handoff(2, Handoff::Interest(y)),
+        Output::Local(Change::Uninstall(removed_output)),
         Output::Publisher(P, 0),
     ] = removed.0.as_slice()
     else {
         panic!("{removed:?}")
     };
+    assert_eq!(installed, removed_output);
     assert_eq!(
         *x,
         crate::cluster::fabric::Interest {

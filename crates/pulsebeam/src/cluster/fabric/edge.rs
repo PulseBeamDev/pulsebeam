@@ -103,6 +103,8 @@ pub struct Match {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Change {
     Available(Match),
+    Install(Delivery),
+    Uninstall(Delivery),
     Unavailable(Match),
     Retired(Match),
     Revoked(Match),
@@ -161,6 +163,7 @@ impl OutputLifetime {
 struct Choice {
     delivery: Delivery,
     refreshed: bool,
+    installed: bool,
     lifetime: OnceCell<OutputLifetime>,
 }
 
@@ -169,7 +172,15 @@ impl Choice {
         Self {
             delivery,
             refreshed: true,
+            installed: false,
             lifetime: OnceCell::new(),
+        }
+    }
+
+    fn uninstall(&mut self, emit: &mut impl FnMut(Change)) {
+        self.lifetime.take();
+        if std::mem::take(&mut self.installed) {
+            emit(Change::Uninstall(self.delivery));
         }
     }
 
@@ -389,6 +400,7 @@ impl Edge {
                     if choice.delivery.selected != delivery.selected
                         || choice.delivery.selection != delivery.selection
                     {
+                        choice.uninstall(&mut emit);
                         *choice = Choice::new(delivery);
                     }
                     choice.refreshed = true;
@@ -397,24 +409,33 @@ impl Edge {
         }
         self.consumers.retain(|&p, consumers| {
             consumers.retain(|&id, consumer| {
-                consumer
-                    .choices
-                    .retain(|_, choice| std::mem::take(&mut choice.refreshed));
+                consumer.choices.retain(|_, choice| {
+                    if std::mem::take(&mut choice.refreshed) {
+                        return true;
+                    }
+                    choice.uninstall(&mut emit);
+                    false
+                });
                 retained.contains(&(p, id))
             });
             !consumers.is_empty()
         });
     }
 
-    pub(super) fn bind(&mut self, demands: &Demands) {
+    pub(super) fn bind(&mut self, demands: &Demands, mut emit: impl FnMut(Change)) {
         for (&id, consumers) in &mut self.consumers {
             let supply = demands.supply_key(id);
             for consumer in consumers.values_mut() {
-                if consumer.supply != supply {
-                    consumer.supply = supply;
-                    for choice in consumer.choices.values_mut() {
+                let changed = consumer.supply != supply;
+                consumer.supply = supply;
+                for choice in consumer.choices.values_mut() {
+                    if changed {
+                        choice.uninstall(&mut emit);
                         choice.delivery.revision = self.generation;
-                        choice.lifetime.take();
+                    }
+                    if !choice.installed && supply.is_some() && choice.delivery.selection != 0 {
+                        choice.installed = true;
+                        emit(Change::Install(choice.delivery));
                     }
                 }
             }
@@ -440,12 +461,9 @@ impl Edge {
             .consumers
             .get(&ticket.publication)?
             .get(&target.consumer)?;
-        consumer.supply?;
         let choice = consumer.choices.get(&target.output)?;
-        (choice.delivery.selection != 0
-            && choice.delivery.selected == ticket
-            && self.resolve(ticket).is_some())
-        .then_some(choice)
+        (choice.installed && choice.delivery.selected == ticket && self.resolve(ticket).is_some())
+            .then_some(choice)
     }
 
     /// Resolve an authorized output for installation before the first packet.

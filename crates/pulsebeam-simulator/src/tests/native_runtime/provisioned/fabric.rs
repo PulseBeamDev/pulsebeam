@@ -116,6 +116,7 @@ async fn exercise(
     let visible = Cell::new(false);
     let revoked = Cell::new(false);
     let delivered = RefCell::new(Vec::new());
+    let installed = Cell::new(None);
     let cutoffs = RefCell::new(Vec::new());
     let observed = RefCell::new(Vec::new());
     let channel = PrimaryRtp::new(
@@ -166,14 +167,21 @@ async fn exercise(
                         .map(|r| (key, r.ssrc, r.index, r.status)),
                 );
             }
+            Event::Control(Output::Local(Change::Install(d))) => {
+                assert_eq!((d.selected.handle, d.selected.publication), (viewer, other));
+                assert!(installed.replace(Some(d)).is_none());
+                cutoffs
+                    .borrow_mut()
+                    .push(host.router(id).unwrap().edge().cutoff(d).unwrap());
+            }
+            Event::Control(Output::Local(Change::Uninstall(d))) => {
+                assert_eq!(installed.take(), Some(d));
+                assert!(!cutoffs.borrow().last().unwrap().is_live());
+            }
             Event::Control(Output::Local(_)) => (),
             Event::Delivery(d, image) => {
+                assert_eq!(installed.get(), Some(d));
                 let packet = image.original().unwrap();
-                if matches!(packet.position.get(), 2 | 4) {
-                    cutoffs
-                        .borrow_mut()
-                        .push(host.router(id).unwrap().edge().cutoff(d).unwrap());
-                }
                 // Only N=5 crossed as RTX. Account for its OSN and tag even
                 // though the endpoint sees the normalized primary payload.
                 assert_eq!(
@@ -478,6 +486,8 @@ async fn exercise(
             assert!(revoked.get());
         }
         assert!(!cutoffs.borrow()[1].is_live());
+        assert!(installed.get().is_none());
+        assert_eq!(cutoffs.borrow().len(), 2);
         while mask.get() != 0 {
             progress.notified().await;
         }
