@@ -1,12 +1,16 @@
+#[cfg(not(feature = "sim"))]
 use anyhow::{Context, Result, ensure};
 use rustls::{
-    CertificateError, DigitallySignedStruct, Error, RootCertStore, SignatureScheme,
+    CertificateError, DigitallySignedStruct, Error, SignatureScheme,
     client::{
         WebPkiServerVerifier,
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     },
-    pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
+    pki_types::{CertificateDer, ServerName, UnixTime},
 };
+#[cfg(not(feature = "sim"))]
+use rustls::{RootCertStore, pki_types::pem::PemObject};
+#[cfg(not(feature = "sim"))]
 use tonic::transport::{ClientTlsConfig, Endpoint};
 
 #[allow(
@@ -14,9 +18,9 @@ use tonic::transport::{ClientTlsConfig, Endpoint};
     reason = "immutable verifier shared only by TLS control connections"
 )]
 #[derive(Debug)]
-struct PinnedLeaf {
-    webpki: std::sync::Arc<WebPkiServerVerifier>,
-    expected_leaf: Box<[u8]>,
+pub(super) struct PinnedLeaf {
+    pub(super) webpki: std::sync::Arc<WebPkiServerVerifier>,
+    pub(super) expected_leaf: Box<[u8]>,
 }
 
 impl ServerCertVerifier for PinnedLeaf {
@@ -60,6 +64,7 @@ impl ServerCertVerifier for PinnedLeaf {
     }
 }
 
+#[cfg(not(feature = "sim"))]
 #[allow(
     clippy::disallowed_types,
     reason = "rustls and tonic own TLS control verifiers through Arc"

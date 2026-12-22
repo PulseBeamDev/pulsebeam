@@ -11,6 +11,7 @@ pub(crate) mod handoff;
 mod hierarchy;
 mod identity;
 pub(crate) mod mesh;
+mod pinned_tls;
 #[cfg(not(feature = "sim"))]
 pub(crate) mod regional;
 

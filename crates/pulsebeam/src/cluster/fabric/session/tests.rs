@@ -1,0 +1,233 @@
+use super::*;
+use crate::cluster::fabric::{Demand, Links};
+use pulsebeam_runtime::{
+    net::tcp::{self, TcpListener},
+    time::timeout,
+};
+use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
+use rustls::pki_types::PrivatePkcs8KeyDer;
+
+fn neighbors(
+    remote: SocketAddr,
+    wrong_client: bool,
+    wrong_server: bool,
+) -> Result<(Neighbor, Neighbor)> {
+    let mut ca = CertificateParams::default();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let key = KeyPair::generate()?;
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.self_signed(&key)?.der().clone())?;
+    let issuer = Issuer::from_params(&ca, key);
+    let issue = |usage| -> Result<_> {
+        let key = KeyPair::generate()?;
+        let mut params = CertificateParams::new(vec!["neighbor.test".into()])?;
+        params.extended_key_usages.push(usage);
+        let cert = params.signed_by(&key, &issuer)?;
+        Ok((
+            cert.der().clone(),
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        ))
+    };
+    let (a, ak) = issue(ExtendedKeyUsagePurpose::ClientAuth)?;
+    let (b, bk) = issue(ExtendedKeyUsagePurpose::ServerAuth)?;
+    let client = Router {
+        id: NonZeroU64::new(10).context("nonzero fixture")?,
+        udp_port: NonZeroU16::new(5000).context("nonzero fixture")?,
+    };
+    let server = Router {
+        id: NonZeroU64::new(20).context("nonzero fixture")?,
+        udp_port: NonZeroU16::new(5001).context("nonzero fixture")?,
+    };
+    let policy = Policy {
+        local: client,
+        peer: server,
+        remote,
+        ceiling: Budget::MAX,
+        setup: Duration::from_secs(3),
+        idle: Duration::from_secs(1),
+        silence: Duration::from_secs(5),
+    };
+    let name = ServerName::try_from("neighbor.test")?;
+    let dial = Identity {
+        chain: vec![a.clone()],
+        key: ak,
+        roots: roots.clone(),
+        peer_leaf: if wrong_server {
+            issue(ExtendedKeyUsagePurpose::ServerAuth)?.0
+        } else {
+            b.clone()
+        },
+    };
+    let listen = Identity {
+        chain: vec![b],
+        key: bk,
+        roots,
+        peer_leaf: if wrong_client {
+            issue(ExtendedKeyUsagePurpose::ClientAuth)?.0
+        } else {
+            a
+        },
+    };
+    Ok((
+        Neighbor::new(policy, dial, name.clone())?,
+        Neighbor::new(
+            Policy {
+                local: server,
+                peer: client,
+                ..policy
+            },
+            listen,
+            name,
+        )?,
+    ))
+}
+
+async fn pair(
+    listener: &TcpListener,
+    client: &Neighbor,
+    server: &Neighbor,
+) -> (Result<Session>, Result<Session>) {
+    pulsebeam_runtime::join!(client.dial(), async {
+        let (tcp, _) = listener.accept().await?;
+        server.accept(tcp, Instant::now()).await
+    })
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn fresh_mutual_tls_binds_one_export_and_transfers_ordered_frames() {
+    let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client, server) = neighbors(addr, false, false).unwrap();
+    assert_eq!(
+        exporter_context(client.policy.local, server.policy.local),
+        [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 20, 0x13, 0x88, 0x13, 0x89, 0, 7
+        ]
+    );
+    let mut previous = [0; 56];
+    for _ in 0..2 {
+        let (a, b) = pair(&listener, &client, &server).await;
+        let (mut a, mut b) = (a.unwrap(), b.unwrap());
+        assert!(client.dial().await.is_err());
+        assert_eq!(a.remote_udp().port(), 5001);
+        assert_eq!(b.remote_udp().port(), 5000);
+        assert!(a.stream.get_ref().0.nodelay().unwrap() && b.stream.get_ref().0.nodelay().unwrap());
+        let mut x = [0; 56];
+        let mut y = [0; 56];
+        a.export_srtp(&mut x).unwrap();
+        b.export_srtp(&mut y).unwrap();
+        assert!(x == y && x != previous);
+        assert!(a.export_srtp(&mut x).is_err());
+        previous = x;
+        let records = [
+            Body::Links(Links {
+                owner: 10,
+                incarnation: 1,
+                serial: 1,
+                ..Default::default()
+            }),
+            Body::Demand(Demand {
+                declaration_id: 1,
+                selection: 1,
+                primary_ssrc: 2,
+                rtx_ssrc: 3,
+            }),
+        ];
+        let (send, rx) = mpsc::channel(2);
+        let (_keep, other) = mpsc::channel(1);
+        for body in &records {
+            send.try_send(body.clone()).unwrap();
+        }
+        let mut received = Vec::new();
+        timeout(Duration::from_secs(2),async {
+            pulsebeam_runtime::select! {
+                result = a.run(rx, |_| Ok(())) => result.unwrap(),
+                result = b.run(other, |body| {received.push(body); if received.len()==2 {anyhow::bail!("done")} Ok(())}) => assert_eq!(result.unwrap_err().to_string(),"done"),
+            }
+        }).await.unwrap();
+        assert_eq!(received, records);
+    }
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn setup_deadline_survives_tls_and_partial_hello() {
+    let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
+    let (client, server) = neighbors(listener.local_addr().unwrap(), false, false).unwrap();
+    let Role::Listen(acceptor) = &server.role else {
+        panic!("expected listener")
+    };
+    let start = Instant::now();
+    let dial = client.dial();
+    pulsebeam_runtime::pin!(dial);
+    let mut tls = pulsebeam_runtime::select! {
+        _ = &mut dial => panic!("activated without peer Hello"),
+        tls = async {
+            let (tcp,_) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut incoming = Inbound::new(client.policy.local.id,client.policy.local.udp_port,Budget::MAX);
+            read_frame(&mut tls,&mut incoming).await.unwrap();
+            tls
+        } => tls,
+    };
+    pulsebeam_runtime::time::pause();
+    let due = start.checked_add(client.policy.setup).unwrap();
+    pulsebeam_runtime::time::advance(
+        due.saturating_duration_since(Instant::now())
+            .checked_div(2)
+            .unwrap(),
+    )
+    .await;
+    tls.write_all(b"\0\0\0\x0a\x0a").await.unwrap();
+    tls.flush().await.unwrap();
+    let Err(error) = dial.await else {
+        panic!("accepted partial Hello")
+    };
+    assert!(error.to_string().contains("setup expired"));
+    assert!(Instant::now() <= due.checked_add(Duration::from_millis(10)).unwrap());
+    assert_eq!(client.slot.available_permits(), 1);
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn outbound_alive_and_inbound_partial_frame_do_not_renew_silence() {
+    let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
+    let (client, server) = neighbors(listener.local_addr().unwrap(), false, false).unwrap();
+    let (a, b) = pair(&listener, &client, &server).await;
+    let a = a.unwrap();
+    let mut b = b.unwrap();
+    let due = a.activated.checked_add(a.policy.silence).unwrap();
+    let (_keep, rx) = mpsc::channel(1);
+    pulsebeam_runtime::time::pause();
+    b.stream.write_all(b"\0\0\0\x02\x12").await.unwrap();
+    b.stream.flush().await.unwrap();
+    let err = a
+        .run(rx, |_| panic!("applied incomplete record"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("control silence"));
+    assert!(
+        Instant::now() >= due
+            && Instant::now() <= due.checked_add(Duration::from_millis(2)).unwrap()
+    );
+    pulsebeam_runtime::time::resume();
+    assert!(matches!(
+        read_frame(&mut b.stream, &mut b.inbound).await.unwrap(),
+        Body::Alive(_)
+    ));
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn same_ca_wrong_leaf_and_wrong_hello_cannot_activate_both_ends() {
+    let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
+    for (wrong_client, wrong_server) in [(true, false), (false, true), (false, false)] {
+        let (client, mut server) =
+            neighbors(listener.local_addr().unwrap(), wrong_client, wrong_server).unwrap();
+        if !wrong_client && !wrong_server {
+            server.policy.peer.udp_port = NonZeroU16::MIN;
+        }
+        let (a, b) = pair(&listener, &client, &server).await;
+        assert!(b.is_err());
+        if wrong_client || wrong_server {
+            assert!(a.is_err());
+        }
+    }
+}

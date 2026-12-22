@@ -5,6 +5,8 @@ use std::num::{NonZeroU16, NonZeroU64};
 use prost::Message;
 use pulsebeam_core::fabric::canonical::Budget;
 
+pub mod session;
+
 mod wire {
     tonic::include_proto!("pulsebeam.fabric.v0");
 }
@@ -122,6 +124,10 @@ impl Inbound {
         let Some(body) = decode(input)? else {
             return Ok(None);
         };
+        self.accept(body).map(Some)
+    }
+
+    fn accept(&mut self, body: Body) -> Result<Body, Error> {
         match (self.expected, &body) {
             (Some((peer, port, ceiling)), Body::Hello(hello))
                 if hello.node == peer.get()
@@ -134,7 +140,7 @@ impl Inbound {
             (Some(_), _) | (None, Body::Hello(_)) => return Err(Error::InvalidHello),
             (None, _) => {}
         }
-        Ok(Some(body))
+        Ok(body)
     }
 }
 
@@ -149,13 +155,18 @@ fn decode(input: &mut &[u8]) -> Result<Option<Body>, Error> {
     let Some((bytes, tail)) = rest.split_at_checked(len) else {
         return Ok(None);
     };
+    let body = decode_body(bytes)?;
+    *input = tail;
+    Ok(Some(body))
+}
+
+fn decode_body(bytes: &[u8]) -> Result<Body, Error> {
     let body = wire::Envelope::decode(bytes)
         .map_err(|_| Error::Protobuf)?
         .body
         .ok_or(Error::MissingBody)?;
     validate(&body)?;
-    *input = tail;
-    Ok(Some(body))
+    Ok(body)
 }
 
 #[cfg(test)]

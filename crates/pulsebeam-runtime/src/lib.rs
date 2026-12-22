@@ -29,7 +29,9 @@ pub use tokio::{join, main, pin, select, signal, test, try_join};
 
 /// Async I/O operations used at integration boundaries.
 pub mod io {
-    pub use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
+    pub use tokio::io::{
+        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, split,
+    };
 }
 
 /// Implementation detail required by the reexported harness macros.

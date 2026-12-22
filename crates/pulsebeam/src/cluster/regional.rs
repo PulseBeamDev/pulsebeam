@@ -4,7 +4,7 @@
 use super::admission::BootSession;
 
 mod boot;
-mod pinned_tls;
+use super::pinned_tls;
 
 use std::{
     net::SocketAddrV6,
