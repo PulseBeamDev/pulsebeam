@@ -9,6 +9,7 @@ use pulsebeam_core::packet::RtcpCompound;
 
 mod app;
 mod capability;
+pub mod fabric;
 mod feedback;
 pub mod handoff;
 mod index;
