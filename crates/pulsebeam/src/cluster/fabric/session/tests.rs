@@ -304,6 +304,7 @@ async fn loopback_link(low: Id, high: Id) -> Result<Link> {
             udp_port: NonZeroU16::new(udp.local_addr()?.port()).context("nonzero fixture value")?,
             cost: 1,
             qualified_payload: 1232,
+            egress: NonZeroU64::new(u64::from(udp.local_addr()?.port())).context("egress")?,
             qualified_bps: rate,
         })
     };

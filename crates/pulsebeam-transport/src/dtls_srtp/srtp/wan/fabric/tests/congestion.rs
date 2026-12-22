@@ -65,6 +65,66 @@ fn an_unreported_source_stops_despite_overlapping_healthy_sibling_feedback() {
 }
 
 #[test]
+fn replicated_media_and_reports_share_ip_debt_across_association_replacement() {
+    let start = Instant::now();
+    let path = Egress::new(std::num::NonZeroU64::new(400_000_000).unwrap(), Budget::MAX);
+    let branch = || {
+        let (tx, _, a, _) = pair(start, true);
+        (tx.with_egress(path.clone()), a.primary)
+    };
+    let (mut left, a) = branch();
+    let (mut right, b) = branch();
+    let mut reporter = association(Role::Server, Budget::MAX).with_egress(path.clone());
+    let mut waiting = association(Role::Server, Budget::MAX).with_egress(path.clone());
+    let now = Instant::now() + Duration::from_millis(100);
+    let packet = original(&[1; 1180]);
+    let first = left.submit_primary(now, a, packet).unwrap().unwrap();
+    let second = right.submit_primary(now, b, packet).unwrap().unwrap();
+    let (mut replacement, c) = branch();
+    assert!(
+        replacement
+            .submit_primary(now, c, packet)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(replacement.pressure(c), Some(Pressure::Pacing));
+    let report = reporter.poll_control(now, 0).unwrap().packet.unwrap();
+    let bytes = first.bytes.len() + second.bytes.len() + report.bytes.len() + 3 * 48;
+    let ready = now + Duration::from_nanos(((bytes - 2 * 1280) * 20) as u64);
+    assert!(ready > now);
+    assert_eq!(waiting.control_deadline(now), Some(ready));
+    assert!(
+        waiting
+            .poll_control(ready - Duration::from_nanos(1), 0)
+            .unwrap()
+            .packet
+            .is_none()
+    );
+    assert_eq!(
+        waiting
+            .poll_control(ready, 0)
+            .unwrap()
+            .packet
+            .unwrap()
+            .index,
+        0
+    );
+    let (mut isolated, _, binding, _) = pair(start, true);
+    assert!(
+        isolated
+            .submit_primary(now, binding.primary, packet)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        replacement
+            .submit_primary(now + Duration::from_millis(1), c, packet)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
 fn primary_and_one_shot_repair_share_path_debt_without_spending_refused_indices() {
     let now = Instant::now();
     let (mut tx, mut rx, a, _) = pair(now, true);

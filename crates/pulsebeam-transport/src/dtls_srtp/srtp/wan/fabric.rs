@@ -16,7 +16,7 @@ mod breaker;
 mod collection;
 pub use breaker::Trip;
 mod congestion;
-pub use congestion::Pressure;
+pub use congestion::{Egress, Pressure};
 mod correlation;
 mod history;
 mod picture;
@@ -139,7 +139,7 @@ impl Association {
                 peer.is_ipv6(),
             )?,
             pictures: picture::Pictures::default(),
-            history: history::History::new(reporting, limits.packet_budget.bytes(), peer.is_ipv6()),
+            history: history::History::new(reporting, limits.packet_budget, peer.is_ipv6()),
             collection: collection::Collection::new(activated, reporting),
             cname,
             role,

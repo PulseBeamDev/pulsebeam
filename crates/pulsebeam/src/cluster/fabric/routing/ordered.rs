@@ -109,8 +109,9 @@ impl Routing {
     ) -> anyhow::Result<()> {
         let policy = session.policy();
         let peer = policy.peer.id.get();
-        let association =
-            session.association(limits.active_ssrcs, limits.epoch_ssrcs, limits.reporting)?;
+        let association = session
+            .association(limits.active_ssrcs, limits.epoch_ssrcs, limits.reporting)?
+            .with_egress(limits.egress);
         let (writer, output, mut closed) = Writer::new(limit);
         let (key, updates) = {
             let mut router = owner.borrow_mut();

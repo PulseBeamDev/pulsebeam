@@ -3,7 +3,10 @@
 //! affect the originating SSRC's rate and feedback circuit breaker.
 use super::{Association, Datagram, Error, Original, Reporting};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, VecDeque},
+    num::NonZeroU64,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -15,6 +18,60 @@ pub enum Pressure {
     Stopped,
 }
 
+fn cost(bps: u64, size: usize) -> Duration {
+    let ns = (size as u128)
+        .saturating_mul(8_000_000_000)
+        .div_ceil(u128::from(bps.max(1)));
+    Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
+}
+
+/// One physical egress on the member's routing service. Keep debt through
+/// handshake replacement, including attempts rejected by the socket.
+#[derive(Clone)]
+pub struct Egress {
+    next: Rc<Cell<Option<Instant>>>,
+    bps: NonZeroU64,
+    burst: Duration,
+}
+impl Egress {
+    pub fn new(bps: NonZeroU64, ceiling: pulsebeam_core::fabric::canonical::Budget) -> Self {
+        Self {
+            next: Rc::default(),
+            bps,
+            burst: cost(bps.get(), ceiling.bytes().saturating_add(48)).saturating_mul(2),
+        }
+    }
+    // Permit one scheduled compound beyond the media burst. While that
+    // debt drains neither media nor another report can take its place.
+    pub(super) fn ready(&self, now: Instant) -> Instant {
+        self.next
+            .get()
+            .and_then(|next| next.checked_sub(self.burst))
+            .unwrap_or(now)
+            .max(now)
+    }
+    fn finish(&self, now: Instant, bytes: usize) -> Option<Instant> {
+        self.next
+            .get()
+            .unwrap_or(now)
+            .max(now)
+            .checked_add(cost(self.bps.get(), bytes))
+    }
+    pub(super) fn report(&self, now: Instant, bytes: usize) -> Result<(), Error> {
+        self.next
+            .set(Some(self.finish(now, bytes).ok_or(Error::Exhausted)?));
+        Ok(())
+    }
+    fn media(&self, now: Instant, bytes: usize) -> Result<(), Pressure> {
+        let next = self.finish(now, bytes).ok_or(Pressure::Pacing)?;
+        if next.saturating_duration_since(now) > self.burst {
+            return Err(Pressure::Pacing);
+        }
+        self.next.set(Some(next));
+        Ok(())
+    }
+}
+
 // Time debt permits two full datagrams back to back, not an idle-time burst.
 #[derive(Default)]
 struct Pacer {
@@ -22,12 +79,7 @@ struct Pacer {
 }
 impl Pacer {
     fn reserve(&self, now: Instant, bps: u64, bytes: usize, mtu: usize) -> Option<Instant> {
-        let cost = |size: usize| {
-            let ns = (size as u128)
-                .saturating_mul(8_000_000_000)
-                .div_ceil(u128::from(bps.max(1)));
-            Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
-        };
+        let cost = |size| cost(bps, size);
         let next = self.next.unwrap_or(now).max(now).checked_add(cost(bytes))?;
         (next.saturating_duration_since(now) <= cost(mtu).saturating_mul(2)).then_some(next)
     }
@@ -96,19 +148,25 @@ impl Flow {
 pub(super) struct Governor {
     flows: BTreeMap<u32, Flow>,
     path: Pacer,
+    pub(super) egress: Egress,
     policy: Reporting,
-    headers: usize,
+    pub(super) headers: usize,
     mtu: usize,
 }
 impl Governor {
-    pub(super) fn new(policy: Reporting, ceiling: usize, ipv6: bool) -> Self {
+    pub(super) fn new(
+        policy: Reporting,
+        ceiling: pulsebeam_core::fabric::canonical::Budget,
+        ipv6: bool,
+    ) -> Self {
         let headers = if ipv6 { 48 } else { 28 };
         Self {
             policy,
             headers,
-            mtu: ceiling.saturating_add(headers),
+            mtu: ceiling.bytes().saturating_add(headers),
             flows: BTreeMap::new(),
             path: Pacer::default(),
+            egress: Egress::new(policy.session_bps, ceiling),
         }
     }
     pub(super) fn retire(&mut self, id: u32) {
@@ -161,6 +219,7 @@ impl Governor {
                 self.mtu,
             )
             .ok_or(Pressure::Backoff)?;
+        self.egress.media(now, bytes)?;
         flow.recent.push_back(now);
         flow.pacer.next = Some(source);
         self.path.next = Some(path);
@@ -169,6 +228,11 @@ impl Governor {
 }
 
 impl Association {
+    pub fn with_egress(mut self, egress: Egress) -> Self {
+        self.history.governor.egress = egress;
+        self
+    }
+
     pub(super) fn reserve_media(
         &mut self,
         now: Instant,

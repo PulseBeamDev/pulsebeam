@@ -41,7 +41,11 @@ pub(super) struct History {
 }
 
 impl History {
-    pub(super) fn new(policy: super::Reporting, ceiling: usize, ipv6: bool) -> Self {
+    pub(super) fn new(
+        policy: super::Reporting,
+        ceiling: pulsebeam_core::fabric::canonical::Budget,
+        ipv6: bool,
+    ) -> Self {
         Self {
             retention: policy.max_age,
             governor: super::congestion::Governor::new(policy, ceiling, ipv6),

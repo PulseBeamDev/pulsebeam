@@ -10,6 +10,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use pulsebeam_core::identity::NodeId;
+use pulsebeam_transport::dtls_srtp::wan::fabric::Egress;
 use rustls::{
     pki_types::{CertificateDer, ServerName},
     server::ParsedCertificate,
@@ -71,6 +72,8 @@ pub struct End {
     #[serde(default)]
     pub cost: u16,
     pub qualified_payload: u16,
+    /// Same ID for all directions sharing a physical egress on this member.
+    pub egress: NonZeroU64,
     pub qualified_bps: NonZeroU64,
 }
 
@@ -155,6 +158,7 @@ impl Regional {
 }
 
 pub struct Plan {
+    egress: BTreeMap<(NodeId, NonZeroU64), Egress>,
     routers: BTreeMap<Id, Router>,
     regions: BTreeMap<NonZeroU64, Regional>,
     links: BTreeMap<(Id, Id), Link>,
@@ -209,6 +213,7 @@ impl Manifest {
             );
         }
         let mut links = BTreeMap::new();
+        let mut capacities = BTreeMap::new();
         let mut tcp = BTreeSet::new();
         let mut udp = BTreeSet::new();
         let required = self.normal_bps.max(self.failover_bps);
@@ -239,7 +244,17 @@ impl Manifest {
                 link.session_bps >= required,
                 "insufficient normal or failover bandwidth"
             );
-            for end in link.ends {
+            for (member, end) in [(left.member, a), (right.member, b)] {
+                let (capacity, remaining) = capacities
+                    .entry((member, end.egress))
+                    .or_insert_with(|| (end.qualified_bps, end.qualified_bps.get()));
+                ensure!(
+                    *capacity == end.qualified_bps,
+                    "conflicting Fabric egress capacity"
+                );
+                *remaining = remaining
+                    .checked_sub(link.session_bps.get())
+                    .context("oversubscribed Fabric egress")?;
                 ensure!(
                     valid_endpoint(end.tcp)
                         && tcp.insert(end.tcp)
@@ -310,6 +325,10 @@ impl Manifest {
             "disconnected Fabric regions"
         );
         Ok(Plan {
+            egress: capacities
+                .into_iter()
+                .map(|(key, (rate, _))| (key, Egress::new(rate, budget)))
+                .collect(),
             routers,
             regions,
             links,
@@ -335,7 +354,7 @@ impl Adjacency {
     ) -> Result<()> {
         self.neighbor
             .maintain(self.local, async |session| {
-                serve(session, self.limits).await
+                serve(session, self.limits.clone()).await
             })
             .await
     }
@@ -392,6 +411,11 @@ impl Plan {
             local: a.tcp,
             neighbor: Neighbor::new(policy, identity, ServerName::try_from(peer.name.clone())?)?,
             limits: SessionLimits {
+                egress: self
+                    .egress
+                    .get(&(own.member, a.egress))
+                    .context("unconfigured egress")?
+                    .clone(),
                 cost: a.cost,
                 active_ssrcs: link.active_ssrcs.get(),
                 epoch_ssrcs: link.epoch_ssrcs.get(),

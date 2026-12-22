@@ -367,7 +367,14 @@ impl Schedule {
 }
 
 impl Association {
+    fn egress_ready(&self, now: Instant) -> Instant {
+        self.history.governor.egress.ready(now)
+    }
     pub fn control_deadline(&self, now: Instant) -> Option<Instant> {
+        self.scheduled_deadline(now)
+            .map(|at| at.max(self.egress_ready(now)))
+    }
+    fn scheduled_deadline(&self, now: Instant) -> Option<Instant> {
         let next = self
             .collection
             .next(now)
@@ -388,6 +395,26 @@ impl Association {
     /// Recompute the deadline after each call and whenever feedback becomes pending.
     /// One call never grants permission to flush a second split.
     pub fn poll_control(&mut self, now: Instant, ntp: u64) -> Result<Batch, Error> {
+        if self.egress_ready(now) > now {
+            return Ok(Batch {
+                packet: None,
+                complete: 0,
+                prefix: 0,
+            });
+        }
+        let batch = self.scheduled_control(now, ntp)?;
+        if let Some(packet) = &batch.packet {
+            self.history.governor.egress.report(
+                now,
+                packet
+                    .bytes
+                    .len()
+                    .saturating_add(self.history.governor.headers),
+            )?;
+        }
+        Ok(batch)
+    }
+    fn scheduled_control(&mut self, now: Instant, ntp: u64) -> Result<Batch, Error> {
         self.history.expire(now);
         let mut batch = Batch {
             packet: None,

@@ -131,8 +131,9 @@ pub enum Error {
     UnauthorizedNamespace,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct SessionLimits {
+    pub egress: pulsebeam_transport::dtls_srtp::wan::fabric::Egress,
     pub reporting: Reporting,
     pub cost: u16,
     pub active_ssrcs: usize,

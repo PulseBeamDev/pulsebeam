@@ -36,6 +36,7 @@ fn manifest() -> (Manifest, rcgen::KeyPair) {
         udp_port: NonZeroU16::new(udp).unwrap(),
         cost: 0,
         qualified_payload: 1232,
+        egress: NonZeroU64::MIN,
         qualified_bps: bps,
     };
     let link = Link {
@@ -219,6 +220,27 @@ fn member_projects_and_forwards_across_two_boundaries_in_both_directions() {
         );
         assert_eq!(delivered, [1u32.into(), 2u32.into()]);
     }
+}
+
+#[test]
+fn shared_egress_reserves_the_sum_across_gateway_routers() {
+    let (mut config, _) = manifest();
+    let (neighbor, _) = router(NodeId::new(), 4, 2);
+    config.routers.push(neighbor);
+    let mut link = config.links[0];
+    link.ends[0].router = id(3);
+    link.ends[1].router = id(4);
+    for end in &mut link.ends {
+        end.tcp.set_port(end.tcp.port() + 10);
+        end.udp_port = NonZeroU16::new(end.udp_port.get() + 10).unwrap();
+    }
+    config.links.push(link);
+    assert!(config.clone().validate().is_err());
+    let both = NonZeroU64::new(200_000_000).unwrap();
+    config.links[1].ends[0].qualified_bps = both;
+    assert!(config.clone().validate().is_err());
+    config.links[0].ends[1].qualified_bps = both;
+    assert!(config.validate().is_ok());
 }
 
 #[test]
