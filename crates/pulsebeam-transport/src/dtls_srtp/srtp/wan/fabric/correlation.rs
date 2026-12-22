@@ -94,9 +94,6 @@ impl Association {
         let leading = packets.next().ok_or(INVALID)?.map_err(|_| INVALID)?;
         let sender = leading.sender_ssrc().map_err(|_| INVALID)?;
         let reporter = sender == self.role.opposite().reporter();
-        if reporter && self.last_snapshot.is_some_and(|last| index <= last) {
-            return Err(SrtpError::Replay.into());
-        }
         let mut reports = Reports::new();
         let mut pictures = Vec::new();
         let sr = leading.sender_report().map_err(|_| INVALID)?;
@@ -117,6 +114,12 @@ impl Association {
             if reports.insert(block.ssrc, snapshot).is_some() {
                 return Err(INVALID.into());
             }
+        }
+        // Empty reporter RRs carry independent commands, not lift snapshots.
+        // Reordering them must neither move the anchor nor lose a distinct PLI/FIR.
+        let ordered = reporter && !reports.is_empty();
+        if ordered && self.last_snapshot.is_some_and(|last| index <= last) {
+            return Err(SrtpError::Replay.into());
         }
         let mut cname = false;
         let mut feedback = Vec::new();
@@ -180,7 +183,7 @@ impl Association {
                 .then_some(id)
         });
         // Commit as a unit, even when all referenced payloads have already expired.
-        if reporter {
+        if ordered {
             for (ssrc, snapshot) in reports {
                 if let Some(snapshot) = snapshot
                     && let Some(Stream::Send { anchor, .. }) = self.send.active_mut(ssrc)
@@ -191,7 +194,7 @@ impl Association {
             self.last_snapshot = Some(index);
         }
         Ok(Control {
-            pictures: self.incoming_pictures(pictures),
+            pictures: self.incoming_pictures(index, pictures),
             observations: self.history.apply(now, &feedback),
             index,
             bytes,

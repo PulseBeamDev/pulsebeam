@@ -27,7 +27,7 @@ struct Command {
 
 #[derive(Default)]
 pub(super) struct Pictures {
-    incoming: BTreeMap<u32, u8>,
+    incoming: BTreeMap<u32, (u32, u8)>,
     commands: BTreeMap<Picture, Command>,
     queue: BTreeSet<(Instant, Picture)>,
     pub(super) rtt: Option<Duration>,
@@ -49,7 +49,11 @@ impl Pictures {
 }
 
 impl Association {
-    pub(super) fn incoming_pictures(&mut self, commands: Vec<(u32, Option<u8>)>) -> Vec<Picture> {
+    pub(super) fn incoming_pictures(
+        &mut self,
+        index: u32,
+        commands: Vec<(u32, Option<u8>)>,
+    ) -> Vec<Picture> {
         let mut out = Vec::new();
         for (primary, sequence) in commands {
             if self.role.owns(primary)
@@ -61,7 +65,12 @@ impl Association {
                 continue;
             }
             let need = if let Some(n) = sequence {
-                if self.pictures.incoming.insert(primary, n) == Some(n) {
+                let previous = self.pictures.incoming.get(&primary).copied();
+                if previous.is_some_and(|(last, _)| index <= last) {
+                    continue;
+                }
+                self.pictures.incoming.insert(primary, (index, n));
+                if previous.is_some_and(|(_, sequence)| sequence == n) {
                     continue;
                 }
                 Need::Refresh

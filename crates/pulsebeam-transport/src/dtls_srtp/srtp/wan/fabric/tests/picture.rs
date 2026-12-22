@@ -65,6 +65,35 @@ fn one_shot_commands_wrap_and_suppress_from_send_not_enqueue() {
 }
 
 #[test]
+fn reordered_picture_commands_do_not_supersede_snapshots_or_each_other() {
+    let (mut tx, mut rx) = pair();
+    let now = Instant::now();
+    let id = rx.reporter();
+    let mut seal = |sequence| {
+        let mut bytes = rx.receiver_compound(id, &[]).unwrap();
+        match sequence {
+            None => bytes.extend(rtcp::pli(id, FIR.primary)),
+            Some(n) => bytes.extend(rtcp::fir(id, FIR.primary, n)),
+        }
+        rx.seal_rtcp(&bytes).unwrap().bytes
+    };
+    let oldest = seal(Some(254));
+    let loss = seal(None);
+    let refresh = seal(Some(255));
+    let mut open = |wire: &[u8]| tx.open_rtcp(now, tx.peer(), wire).map(|c| c.pictures);
+    assert_eq!(open(&refresh).unwrap(), [FIR]);
+    assert_eq!(open(&loss).unwrap(), [PLI]);
+    assert!(open(&oldest).unwrap().is_empty());
+    assert!(matches!(
+        open(&loss),
+        Err(Error::Protection(SrtpError::Replay))
+    ));
+    assert!(open(&seal(Some(255))).unwrap().is_empty());
+    assert_eq!(open(&seal(Some(0))).unwrap(), [FIR]);
+    assert_eq!(tx.last_snapshot, None);
+}
+
+#[test]
 fn duplicate_commands_retired_targets_and_non_video_do_not_propagate() {
     let (mut tx, mut rx) = pair();
     let now = Instant::now();
