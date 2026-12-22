@@ -162,6 +162,7 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
     let (mut config, _) = manifest();
     config.routers = [1, 2, 3].map(|n| router(member, n, n).0).to_vec();
     config.links.clear();
+    config.interests = NonZeroUsize::new(8).unwrap();
     config.gateways = vec![[id(1), id(2)], [id(2), id(3)]];
     let setup = MemberConfig {
         roster: config,
@@ -191,6 +192,8 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         let selector = Selector::new("allowed".into(), "**".into(), None).unwrap();
         let observer = NonZeroU64::MIN;
         let viewer = NonZeroU64::new(2).unwrap();
+        let later = NonZeroU64::new(3).unwrap();
+        let late_join = NonZeroU64::new(4).unwrap();
         let target = Target {
             consumer: viewer,
             output: viewer,
@@ -212,12 +215,15 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         let packet = image(1);
         let mask = std::cell::Cell::new(0);
         let visible = std::cell::Cell::new(false);
+        let subscribe =
+            |output| Grant::subscribe(selector.clone(), Target { output, ..target }, 1, |_| true);
         let mut delivered = Vec::new();
         let mut emit = |owner, event: Event<'_>| match event {
             Event::Control(Output::Publisher(p, m)) => {
                 assert_eq!((owner, p), (origin, publication));
                 mask.set(m);
             }
+            Event::Control(Output::Local(_)) if owner == origin => {}
             Event::Control(Output::Local(change)) => {
                 assert_eq!(owner, leaf);
                 match change {
@@ -227,10 +233,24 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
                     _ => {}
                 }
             }
+            Event::Delivery(_, _) if owner == origin => {
+                // A join downstream during this callback starts with the next original.
+                host.submit(
+                    leaf,
+                    Input::Acquire(late_join, subscribe(late_join)),
+                    |_, _| {},
+                )
+                .unwrap();
+            }
             Event::Delivery(delivery, actual) => {
-                assert_eq!((owner, delivery.target), (leaf, target));
+                assert_eq!((owner, delivery.target.consumer), (leaf, viewer));
                 assert_eq!(actual.payload, packet.payload());
-                delivered.push(actual.position);
+                delivered.push((delivery.target.output, actual.position));
+                if actual.position == 1u32.into() {
+                    // The other output was eligible at admission. Revoke it while
+                    // the same packet is waiting behind the first callback.
+                    host.submit(leaf, Input::Release(later), |_, _| {}).unwrap();
+                }
             }
             other => panic!("{other:?}"),
         };
@@ -253,14 +273,16 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         .unwrap();
         assert!(visible.get());
         assert_eq!(mask.get(), 0);
-        host.submit(
-            leaf,
-            Input::Acquire(viewer, Grant::subscribe(selector, target, 1, |_| true)),
-            &mut emit,
-        )
-        .unwrap();
+        host.submit(leaf, Input::Acquire(viewer, subscribe(viewer)), &mut emit)
+            .unwrap();
+        host.submit(leaf, Input::Acquire(later, subscribe(later)), &mut emit)
+            .unwrap();
+        host.submit(origin, Input::Acquire(viewer, subscribe(viewer)), &mut emit)
+            .unwrap();
         assert_eq!(mask.get(), 1);
         host.originate(origin, publication, &packet, &mut emit)
+            .unwrap();
+        host.submit(origin, Input::Release(viewer), &mut emit)
             .unwrap();
         assert!(host.attachment(origin, leaf, false, &mut emit).is_err());
         host.attachment(origin, 2, false, &mut emit).unwrap();
@@ -272,6 +294,8 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         host.originate(origin, publication, &packet, &mut emit)
             .unwrap();
         host.originate(origin, publication, &image(2), &mut emit)
+            .unwrap();
+        host.submit(leaf, Input::Release(late_join), &mut emit)
             .unwrap();
         host.submit(leaf, Input::Release(viewer), &mut emit)
             .unwrap();
@@ -286,7 +310,14 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
                 .supply(publication)
                 .is_none()
         );
-        assert_eq!(delivered, [1u32.into(), 2u32.into()]);
+        assert_eq!(
+            delivered,
+            [
+                (viewer, 1u32.into()),
+                (viewer, 2u32.into()),
+                (late_join, 2u32.into())
+            ]
+        );
     }
 }
 

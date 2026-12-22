@@ -448,27 +448,37 @@ impl Host {
         queue: &mut Pending,
         emit: &mut impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
-        let mut pending: VecDeque<_> = recipients.into_iter().map(|r| (local, r)).collect();
-        while let Some((from, recipient)) = pending.pop_front() {
-            match recipient {
-                Recipient::Local(delivery) => emit(from, Event::Delivery(delivery, packet)),
-                Recipient::Handoff {
-                    key,
-                    declaration_id,
-                } => {
-                    let to = key.remote;
-                    if self.owner(from)?.borrow().handoff(to) != Some(key) {
-                        continue;
-                    }
-                    let mut target = self.owner(to)?.borrow_mut();
-                    let Some(incoming) = target.handoff(from) else {
-                        continue;
-                    };
-                    let updates = target.import(id, incoming, declaration_id, packet, |r, _| {
-                        pending.push_back((to, r));
-                    })?;
-                    enqueue(queue, to, updates);
-                }
+        // Finish admission across gateways before any callback can add
+        // recipients. A callback can still revoke a later delivery.
+        let mut pending: Vec<_> = recipients.into_iter().map(|r| (local, r)).collect();
+        let mut next = 0;
+        while let Some(&(from, recipient)) = pending.get(next) {
+            next = next.strict_add(1);
+            let Recipient::Handoff {
+                key,
+                declaration_id,
+            } = recipient
+            else {
+                continue;
+            };
+            if !recipient.current(&self.owner(from)?.borrow(), id, packet.dd) {
+                continue;
+            }
+            let to = key.remote;
+            let mut target = self.owner(to)?.borrow_mut();
+            let Some(incoming) = target.handoff(from) else {
+                continue;
+            };
+            let updates = target.import(id, incoming, declaration_id, packet, |r, _| {
+                pending.push((to, r));
+            })?;
+            enqueue(queue, to, updates);
+        }
+        for (from, recipient) in pending {
+            if let Recipient::Local(delivery) = recipient
+                && recipient.current(&self.owner(from)?.borrow(), id, packet.dd)
+            {
+                emit(from, Event::Delivery(delivery, packet));
             }
         }
         Ok(())

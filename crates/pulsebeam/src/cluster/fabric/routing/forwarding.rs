@@ -5,7 +5,7 @@ use super::super::demand::forwarding::{Context, Destination};
 use super::{
     Arrival, Error, HandoffKey, Output, Port, PublicationId, Routing, Updates, edge::Delivery,
 };
-use pulsebeam_core::fabric::canonical::{Original, Priority};
+use pulsebeam_core::fabric::canonical::{Dependencies, Original, Priority};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Recipient {
@@ -27,9 +27,12 @@ impl Media {
     }
 
     pub fn deliver(mut self, router: &Routing, mut submit: impl FnMut(Recipient, Original<'_>)) {
+        let id = self.arrival.id;
         if let Some((packet, recipients)) = self.take_current(router) {
             for recipient in recipients {
-                submit(recipient, packet);
+                if recipient.current(router, id, packet.dd) {
+                    submit(recipient, packet);
+                }
             }
         }
     }
@@ -39,8 +42,18 @@ impl Media {
         router: &Routing,
     ) -> Option<(Original<'_>, Vec<Recipient>)> {
         let packet = self.arrival.current(&router.demands, router.budget)?;
-        let mut recipients = std::mem::take(&mut self.recipients);
-        recipients.retain(|&recipient| match recipient {
+        Some((packet, std::mem::take(&mut self.recipients)))
+    }
+}
+
+impl Recipient {
+    pub(in crate::cluster::fabric) fn current(
+        self,
+        router: &Routing,
+        id: PublicationId,
+        dd: Dependencies<'_>,
+    ) -> bool {
+        match self {
             Recipient::Local(delivery) => router.edge.current(delivery),
             Recipient::Handoff {
                 key,
@@ -49,17 +62,15 @@ impl Media {
                 router.handoff(key.remote) == Some(key)
                     && router
                         .demands
-                        .child(self.arrival.id, Port::Handoff(key.remote))
+                        .child(id, Port::Handoff(key.remote))
                         .is_some_and(|child| {
                             child.declaration_id == declaration_id
-                                && packet
-                                    .dd
+                                && dd
                                     .select(child.selection)
                                     .is_some_and(|d| d.priority != Priority::Prune)
                         })
             }
-        });
-        Some((packet, recipients))
+        }
     }
 }
 
