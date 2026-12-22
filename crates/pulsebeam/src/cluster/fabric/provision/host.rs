@@ -10,12 +10,13 @@ use crate::cluster::fabric::{
 };
 use anyhow::{Context, ensure};
 use pulsebeam_core::fabric::canonical::Original;
-use pulsebeam_runtime::sync::watch;
+use pulsebeam_runtime::sync::{CancellationToken, FuturesUnordered, watch};
 use std::{
     cell::{Cell, Ref, RefCell},
     collections::{BTreeMap, VecDeque},
     num::{NonZeroU16, NonZeroU64},
 };
+use tokio_stream::StreamExt;
 
 mod rotation;
 
@@ -24,6 +25,7 @@ pub enum Event<'a> {
     Control(Output),
     Delivery(Delivery, Original<'a>),
     Failure(Error),
+    Stopped { remote: u64, error: anyhow::Error },
 }
 
 /// An operator verification for an earlier outage cannot clear a later one.
@@ -48,6 +50,7 @@ struct Link {
     state: watch::Sender<State>,
 }
 pub struct Host {
+    started: Cell<bool>,
     withdrawal_serial: Cell<u64>,
     authority: RefCell<rotation::Authority>,
     routers: BTreeMap<u64, RefCell<Routing>>,
@@ -131,6 +134,7 @@ impl Plan {
         Ok(Host {
             routers,
             links,
+            started: Cell::new(false),
             withdrawal_serial: Cell::new(0),
             authority: RefCell::new(rotation::Authority::new(self)),
             _boot: boot,
@@ -246,7 +250,30 @@ impl Host {
         Ok(())
     }
 
-    pub async fn maintain(
+    /// One pinned driver per committed member. Dropping it drops every TLS
+    /// and UDP driver and its routing lease before the boot can be released.
+    pub async fn run(
+        &self,
+        limit: NonZeroU16,
+        shutdown: CancellationToken,
+        emit: impl FnMut(u64, Event<'_>),
+    ) -> anyhow::Result<()> {
+        ensure!(!self.started.replace(true), "Fabric member already started");
+        let sink = RefCell::new(emit);
+        let mut sessions = FuturesUnordered::new();
+        for (local, remote) in self.neighbors() {
+            sessions.push(self.maintain(local, remote, limit, |owner, event| {
+                (sink.borrow_mut())(owner, event);
+            }));
+        }
+        pulsebeam_runtime::select! {
+            biased;
+            ()=shutdown.cancelled()=>Ok(()),
+            Some(result)=sessions.next(),if !sessions.is_empty()=>result,
+        }
+    }
+
+    async fn maintain(
         &self,
         local: u64,
         remote: u64,
@@ -282,7 +309,13 @@ impl Host {
             pulsebeam_runtime::select! {
                 biased;
                 changed=state.changed()=>changed?,
-                result=run=>return result,
+                result=run=>{
+                    // Transport retries are owned by Neighbor. A terminal failure
+                    // stays isolated until an operator changes this link's state.
+                    let error=result.err().unwrap_or_else(||anyhow::anyhow!("Fabric session driver stopped"));
+                    emit(local,Event::Stopped{remote,error});
+                    state.changed().await?;
+                },
             }
         }
     }

@@ -1,4 +1,5 @@
 use super::*;
+mod member;
 use crate::cluster::fabric::{Demand, Links};
 use pulsebeam_runtime::{
     net::tcp::{self, TcpListener},
@@ -291,6 +292,13 @@ use crate::cluster::identity::Identity as Boot;
 use std::num::{NonZeroU32, NonZeroUsize};
 
 async fn loopback_link(low: Id, high: Id) -> Result<Link> {
+    Ok(reserve_link(low, high).await?.0)
+}
+
+async fn reserve_link(
+    low: Id,
+    high: Id,
+) -> Result<(Link, [TcpListener; 2], [std::net::UdpSocket; 2])> {
     use std::net::UdpSocket;
     let listener = tcp::bind("[::1]:0".parse()?).await?;
     let left = UdpSocket::bind("[::1]:0")?;
@@ -323,9 +331,7 @@ async fn loopback_link(low: Id, high: Id) -> Result<Link> {
         active_ssrcs: NonZeroUsize::new(2).context("nonzero fixture value")?,
         epoch_ssrcs: NonZeroUsize::new(4).context("nonzero fixture value")?,
     };
-    drop((listener, left, right));
-
-    Ok(link)
+    Ok((link, [local, listener], [left, right]))
 }
 
 fn loopback_manifest(
@@ -1189,8 +1195,8 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
     let limit = NonZeroU16::new(32).unwrap();
     timeout(Duration::from_secs(3), async {
         pulsebeam_runtime::select! {
-            result=left.maintain(a,b,limit,emit)=>panic!("dialer stopped: {result:?}"),
-            result=right.maintain(b,a,limit,emit)=>panic!("listener stopped: {result:?}"),
+            result=left.run(limit,pulsebeam_runtime::sync::CancellationToken::new(),emit)=>panic!("dialer stopped: {result:?}"),
+            result=right.run(limit,pulsebeam_runtime::sync::CancellationToken::new(),emit)=>panic!("listener stopped: {result:?}"),
             ()=scenario=>{}
         }
     })
