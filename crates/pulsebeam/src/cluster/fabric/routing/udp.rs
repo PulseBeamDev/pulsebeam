@@ -153,6 +153,18 @@ impl Endpoint {
                         continue;
                     };
                     if let Some(arrival) = router.demands.arrival(key, datagram, router.budget) {
+                        #[cfg(feature = "sim")]
+                        if arrival.transmission.osn.is_none()
+                            && let Some(original) = arrival.current(&router.demands, router.budget)
+                            && original.profile == pulsebeam_core::fabric::Profile::Opaque
+                        {
+                            crate::sim_metrics::record_wan_live_data(
+                                packet.source.ip(),
+                                local.ip(),
+                                original.position.get(),
+                                original.timestamp,
+                            );
+                        }
                         arrivals.push(arrival);
                     }
                 }

@@ -112,6 +112,8 @@ impl PublishingEdge for Origin {
     fn publisher_activity(&self, active: bool) {
         let active = active && self.publisher.is_live() && self.active();
         if self.demanded.swap(active, Ordering::Relaxed) != active {
+            #[cfg(feature = "sim")]
+            crate::sim_metrics::publisher_activity(self.publisher.publication(), active);
             self.authority.publisher_activity(active);
         }
     }

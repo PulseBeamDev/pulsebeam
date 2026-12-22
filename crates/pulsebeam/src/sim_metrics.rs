@@ -106,6 +106,7 @@ struct Samples {
     direct: Option<DirectWindow>,
     fabric_udp_submission_peak: usize,
     wan_opus_wire_peak: usize,
+    active_publishers: std::collections::HashSet<String>,
     wan_live_data: HashMap<(IpAddr, IpAddr), (u64, u64, u32)>,
     wan_loss: Option<WanLoss>,
     wan_sends: HashMap<String, Vec<(bool, pulsebeam_link::BindingCutoff)>>,
@@ -259,6 +260,20 @@ pub(crate) fn record_wan_send(
         outputs.retain(|(_, previous)| previous.is_live());
         outputs.push((publisher, cutoff));
     });
+}
+
+pub(crate) fn publisher_activity(publication: crate::entity::PublicationId, active: bool) {
+    SAMPLES.with_borrow_mut(|samples| {
+        if active {
+            samples.active_publishers.insert(publication.to_string());
+        } else {
+            samples.active_publishers.remove(&publication.to_string());
+        }
+    });
+}
+
+pub fn publisher_requested(publication: &str) -> bool {
+    SAMPLES.with_borrow(|samples| samples.active_publishers.contains(publication))
 }
 
 pub fn wan_sends_retired(publication: &str) -> bool {

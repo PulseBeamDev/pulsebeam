@@ -1843,7 +1843,23 @@ fn prove_provisioned_cluster(
     }
     .hosts(ips.iter().copied().chain([client_ip]))?;
 
-    let identities = install_provisioned_nodes(&mut sim, root.path(), &ips, edges, seed)?;
+    let identities = if repair == RepairProof::None
+        && matches!(
+            mode,
+            core_ffi::DataDelivery::Reliable | core_ffi::DataDelivery::Unreliable
+        ) {
+        anyhow::ensure!(nodes == 2 && edges == [(0, 1)]);
+        fabric::install_pair(
+            &mut sim,
+            root.path(),
+            [publisher_ip, viewer_ip],
+            seed,
+            "provisioned-stage",
+        )?
+        .to_vec()
+    } else {
+        install_provisioned_nodes(&mut sim, root.path(), &ips, edges, seed)?
+    };
     let left_id = identities[0];
     let right_id = identities[identities.len() - 1];
     let witness = Arc::new(Mutex::new(None));
@@ -2124,7 +2140,11 @@ async fn prove_payload(
         };
         let relays = usize::from(matches!(data_repair, Some(DataRepair::Eviction { .. })));
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !pulsebeam::sim_metrics::wan_sends_ready(&pub_id, relays) {
+            let ready = || match data_repair {
+                None => pulsebeam::sim_metrics::publisher_requested(&pub_id),
+                Some(_) => pulsebeam::sim_metrics::wan_sends_ready(&pub_id, relays),
+            };
+            while !ready() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

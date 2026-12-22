@@ -35,7 +35,7 @@ pub(super) fn install_pair(
     ips: [IpAddr; 2],
     seed: u64,
     room: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<[(super::NodeId, NonZeroU64); 2]> {
     use pulsebeam::cluster::{MembershipOptions, ReceiptPeer};
     use pulsebeam_core::auth::{ApiSigningKey, DEVELOPMENT_PROJECT_ID};
 
@@ -108,7 +108,7 @@ pub(super) fn install_pair(
             }
         })?;
     }
-    Ok(())
+    Ok(slots)
 }
 
 #[test]
