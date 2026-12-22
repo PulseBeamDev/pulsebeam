@@ -34,7 +34,10 @@ use pulsebeam_runtime::{
     time::Instant,
 };
 
-use crate::cluster::fabric::routing::{PublisherPicture, PublishingEdge};
+use crate::cluster::fabric::{
+    edge::Audience,
+    routing::{PublisherPicture, PublishingEdge},
+};
 use crate::{
     control::native::handoff::ExecutionGuard,
     entity::{ConnectionId, PublicationKey},
@@ -258,13 +261,13 @@ impl Control {
             available: AtomicUsize::new(PUBLICATION_RING.get()),
         });
         let lifecycle = Arc::new(LifecycleSender {
+            ingress,
             queue,
             dirty: Arc::new(AtomicBool::new(false)),
             scope: scope.clone(),
         });
         let actor = PublicationActor {
             publication,
-            ingress,
             lifecycle,
         };
         let driver = Driver {
@@ -447,6 +450,26 @@ impl Source {
     }
 }
 
+impl crate::cluster::fabric::provision::Endpoint for Source {
+    fn worker(&self) -> &crate::cluster::fabric::provision::Worker {
+        self.worker()
+    }
+
+    fn deliver(&self, image: OwnedPacket, arrival: Instant, audience: Audience) {
+        if let Some(lifecycle) = self.0.lifecycle.upgrade()
+            && let Some(slot) = IngressSlot::acquire(self)
+        {
+            let position = image.header().position.get();
+            let packet = Packet::local(image, position, arrival).into();
+            let _ = lifecycle.ingress.try_send(Ingress::Media(Media {
+                slot,
+                packet,
+                audience: Some(audience),
+            }));
+        }
+    }
+}
+
 impl PublishingEdge for Source {
     fn publisher_picture(&self, command: PublisherPicture) -> bool {
         let Some(RefreshSignal::Endpoint(signal)) = &self.0.refresh else {
@@ -582,7 +605,6 @@ impl Source {
 #[derive(Clone)]
 pub(crate) struct PublicationActor {
     publication: PublicationKey,
-    ingress: Sender<Ingress>,
     lifecycle: Arc<LifecycleSender>,
 }
 
@@ -758,10 +780,11 @@ impl Publisher {
         if self.source.accepts(&packet.image)
             && let Some(slot) = IngressSlot::acquire(&self.source)
         {
-            let _ = self
-                .actor
-                .ingress
-                .try_send(Ingress::Media(Media { slot, packet }));
+            let _ = self.actor.lifecycle.ingress.try_send(Ingress::Media(Media {
+                slot,
+                packet,
+                audience: None,
+            }));
         }
     }
 
@@ -770,7 +793,7 @@ impl Publisher {
             return;
         }
         if let Some(slot) = IngressSlot::acquire(&self.source) {
-            let _ = self.actor.ingress.try_send(Ingress::Padding {
+            let _ = self.actor.lifecycle.ingress.try_send(Ingress::Padding {
                 slot,
                 position,
                 arrival,
@@ -1576,11 +1599,13 @@ enum Ingress {
 }
 
 struct Media {
+    audience: Option<Audience>,
     slot: IngressSlot,
     packet: SharedPacket,
 }
 
 struct LifecycleSender {
+    ingress: Sender<Ingress>,
     queue: Sender<Change>,
     #[allow(clippy::disallowed_types, reason = "exact queue overflow cleanup hint")]
     dirty: Arc<AtomicBool>,
@@ -1751,6 +1776,7 @@ enum Pass {
     reason = "one immutable image and DD snapshot across bounded fanout turns"
 )]
 struct Fanout {
+    audience: Option<Audience>,
     source: SourceKey,
     pass: Pass,
     selection: Option<Selection>,
@@ -1808,14 +1834,20 @@ impl Fanout {
             let (authority, out) = match route {
                 Installed::Endpoint { authority, out, .. } => (authority, out),
                 Installed::Link(branch)
-                    if !branch.transit() && branch.id.get() <= self.frontier.issued =>
+                    if self.audience.is_none()
+                        && !branch.transit()
+                        && branch.id.get() <= self.frontier.issued =>
                 {
                     branch.send(Instant::now(), &self.packet, self.dd.as_deref());
                     continue;
                 }
                 _ => continue,
             };
-            if authority.id().get() > self.frontier.issued
+            if self
+                .audience
+                .as_ref()
+                .is_some_and(|a| !a.includes(authority.grant().cutoff()))
+                || authority.id().get() > self.frontier.issued
                 || !authority.is_live_at(unix_now)
                 || !authority.grant().allows(self.selection)
             {
@@ -2107,15 +2139,13 @@ impl Driver {
         self.held.remove(&first)
     }
 
-    fn forward(
-        &mut self,
-        Media { slot, packet }: Media,
-        now: Instant,
-        observed: Frontier,
-        released: bool,
-    ) {
-        let source = &slot.source;
-        if !source.authorized() || !packet.live(now) {
+    fn forward(&mut self, media: Media, now: Instant, observed: Frontier, released: bool) {
+        let source = &media.slot.source;
+        let packet = &media.packet;
+        if !source.authorized()
+            || !packet.live(now)
+            || media.audience.is_some() != source.worker().assigned().is_some()
+        {
             return;
         }
         let key = source.0.key;
@@ -2124,7 +2154,7 @@ impl Driver {
             .entry(key)
             .or_insert_with(|| Publication::new(source.clone()));
         let selection = packet.selection();
-        if !released {
+        if !released && media.audience.is_none() {
             // Edge recovery has separate receipts: an expired reorder slot may
             // still be filled, but no subsequent arrival can reopen transit.
             let admitted = selection.is_some() && publication.admitted.record(packet.position);
@@ -2133,15 +2163,16 @@ impl Driver {
                 && !publication.transit_outputs.is_empty()
                 && publication.matches.len() == publication.transit_outputs.len()
             {
-                crate::sim_metrics::wan_repair::actor_offer(&packet, 0);
+                crate::sim_metrics::wan_repair::actor_offer(packet, 0);
             }
             if admitted && !publication.transit_outputs.is_empty() {
                 self.fanout = Some(Fanout {
+                    audience: None,
                     source: key,
-                    pass: Pass::Transit(slot),
+                    pass: Pass::Transit(media.slot),
                     selection,
                     projected: packet.position,
-                    packet,
+                    packet: media.packet,
                     fills_hole: false,
                     dd: None,
                     frontier: observed,
@@ -2151,12 +2182,16 @@ impl Driver {
                 return;
             }
         }
-        self.edge(Media { slot, packet }, selection, now, observed, released);
+        self.edge(media, selection, now, observed, released);
     }
 
     fn edge(
         &mut self,
-        Media { slot, mut packet }: Media,
+        Media {
+            slot,
+            mut packet,
+            mut audience,
+        }: Media,
         selection: Option<Selection>,
         now: Instant,
         observed: Frontier,
@@ -2221,7 +2256,11 @@ impl Driver {
                     self.held.insert(
                         coordinate,
                         Held {
-                            ingress: Media { slot, packet },
+                            ingress: Media {
+                                slot,
+                                packet,
+                                audience,
+                            },
                             frontier,
                             deadline,
                         },
@@ -2230,6 +2269,7 @@ impl Driver {
                         return;
                     };
                     packet = first.ingress.packet;
+                    audience = first.ingress.audience;
                     if !packet.live(now) {
                         return;
                     }
@@ -2289,7 +2329,8 @@ impl Driver {
                 .ok()
                 .map(Dependencies::selection)
         });
-        let pass = if !publication.transit_outputs.is_empty()
+        let pass = if audience.is_none()
+            && !publication.transit_outputs.is_empty()
             && let Some(image) = qualified
             && publication.admitted.record(packet.position)
         {
@@ -2307,6 +2348,7 @@ impl Driver {
         };
 
         self.fanout = Some(Fanout {
+            audience,
             pass,
             selection,
             source: publication.source.0.key,
@@ -2348,7 +2390,17 @@ impl Driver {
             {
                 let now = Instant::now();
                 if slot.source.authorized() && packet.live(now) {
-                    self.edge(Media { slot, packet }, selection, now, frontier, false);
+                    self.edge(
+                        Media {
+                            slot,
+                            packet,
+                            audience: None,
+                        },
+                        selection,
+                        now,
+                        frontier,
+                        false,
+                    );
                 }
             }
         }

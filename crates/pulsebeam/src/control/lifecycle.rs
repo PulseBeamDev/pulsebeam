@@ -151,8 +151,8 @@ impl crate::cluster::fabric::routing::PublishingEdge for LocalRtpSource {
 }
 
 impl crate::cluster::fabric::provision::OriginAuthority for LocalRtpSource {
-    fn worker(&self) -> Option<&crate::cluster::fabric::provision::Worker> {
-        Some(self.capability.worker())
+    fn endpoint(&self) -> Option<&dyn crate::cluster::fabric::provision::Endpoint> {
+        Some(&self.capability)
     }
 
     fn declaration(&self) -> Option<crate::cluster::fabric::routing::Input<'static>> {
@@ -1822,7 +1822,7 @@ mod tests {
         };
         assert!(anchor(&lifecycle).is_none());
         let meta = lifecycle.topology.track(identity).unwrap().meta().clone();
-        let (_fabric, actor, _driver) = crate::fabric::Control::fixture(meta.id);
+        let (fabric, actor, service) = crate::fabric::Control::fixture(meta.id);
         let encoding = RtpSourceEncoding {
             primary: 1_u32.into(),
             rid: None,
@@ -1935,38 +1935,49 @@ mod tests {
             );
         };
         send(1);
-        let target = crate::cluster::fabric::edge::Target::from(ConnectionId::new());
-        let viewer = Grant::subscribe(
-            Selector::new(namespace, "**".into(), None).unwrap(),
-            target,
-            1,
-            |_| true,
-        );
-        host.submit(
-            1,
-            Input::Acquire(NonZeroU64::new(2).unwrap(), viewer),
-            |_, _| {},
-        )
-        .unwrap();
+        let subscribe = |n| {
+            let connection = ConnectionId::new();
+            let (sink, inbox) = fabric.subscriber(connection, None).unwrap();
+            let viewer = Grant::subscribe(
+                Selector::new(namespace.clone(), "**".into(), None).unwrap(),
+                connection.into(),
+                1,
+                |_| true,
+            );
+            let mut installed = None;
+            host.submit(
+                1,
+                Input::Acquire(NonZeroU64::new(n).unwrap(), viewer),
+                |_, event| {
+                    if let Event::Control(Output::Local(Change::Install(delivery))) = event {
+                        let cutoff = host.router(local).unwrap().edge().cutoff(delivery).unwrap();
+                        let grant = crate::fabric::subscriber::Subscriber::for_output(
+                            TrackKind::Audio,
+                            cutoff,
+                        );
+                        installed = fabric.try_install(audio.origin(), &sink, grant);
+                    }
+                },
+            )
+            .unwrap();
+            (inbox, installed.unwrap())
+        };
+        let (mut early, first) = subscribe(2);
         send(1);
         send(2);
+        let (mut late, second) = subscribe(3);
+        send(3);
+        let mut service = pulsebeam_runtime::rt::ManagedService::without_socket(service);
+        crate::fabric::turn(&mut service);
+        assert!(first.is_live() && second.is_live());
+        assert_eq!(audio.origin().available_ingress(), available);
         let stop = CancellationToken::new();
-        let mut delivered = Vec::new();
         let mut retired = Vec::new();
         let mut cleared = false;
         let driver = host.run(
             std::num::NonZeroU16::MIN,
             stop.clone(),
             |_, event| match event {
-                Event::Delivery(output, image) => {
-                    assert_eq!(output.target, target);
-                    assert_eq!(image.payload(), b"voice");
-                    delivered.push(image.header().timestamp);
-                    send(3);
-                    lifecycle
-                        .unpublish(endpoint(1, 1), identity.publication_id, &registry)
-                        .unwrap();
-                }
                 Event::Control(Output::Local(Change::Retired(ticket))) => {
                     retired.push(ticket.handle.get());
                 }
@@ -1979,11 +1990,43 @@ mod tests {
             },
         );
         let (result, ()) = pulsebeam_runtime::join!(driver, async {
-            pulsebeam_runtime::time::sleep(std::time::Duration::from_millis(1)).await;
+            let settle = || pulsebeam_runtime::time::sleep(std::time::Duration::from_millis(1));
+            settle().await;
+            assert_eq!(audio.origin().available_ingress(), available - 2);
+            crate::fabric::turn(&mut service);
+            let read = |inbox: &mut crate::fabric::Subscriber,
+                        authority: &crate::fabric::Match,
+                        n: u32| {
+                let delivery = inbox.try_receive().unwrap();
+                assert_eq!(delivery.authority.id(), authority.id());
+                assert_eq!(delivery.packet.image.payload(), b"voice");
+                assert_eq!(delivery.packet.image.header().timestamp, n);
+                assert!(delivery.authority.is_live());
+            };
+            read(&mut early, &first, 2);
+            read(&mut early, &first, 3);
+            read(&mut late, &second, 3);
+            assert!(early.try_receive().is_none() && late.try_receive().is_none());
+            send(4);
+            settle().await;
+            assert_eq!(audio.origin().available_ingress(), available - 1);
+            host.submit(1, Input::Release(NonZeroU64::new(3).unwrap()), |_, _| {})
+                .unwrap();
+            assert!(!second.is_live());
+            crate::fabric::turn(&mut service);
+            read(&mut early, &first, 4);
+            assert!(late.try_receive().is_none());
+            send(5);
+            lifecycle
+                .unpublish(endpoint(1, 1), identity.publication_id, &registry)
+                .unwrap();
+            settle().await;
+            crate::fabric::turn(&mut service);
+            assert!(!first.is_live() && !second.is_live());
+            assert!(early.try_receive().is_none() && late.try_receive().is_none());
             stop.cancel();
         });
         result.unwrap();
-        assert_eq!(delivered, [2]);
         retired.sort_unstable();
         assert_eq!(retired, [1, 2]);
         assert!(cleared);

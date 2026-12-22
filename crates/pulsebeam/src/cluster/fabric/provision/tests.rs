@@ -341,7 +341,14 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         // A client fragment is not an opaque Fabric datagram. Refuse it
         // before either branch spends the position of the next valid image.
         assert!(matches!(
-            host.originate_at(u64::MAX, origin, &publisher, &image(1, false), &mut emit),
+            host.originate_at(
+                u64::MAX,
+                origin,
+                &publisher,
+                &image(1, false),
+                None,
+                &mut emit
+            ),
             Err(crate::cluster::fabric::routing::Error::InvalidPacket(
                 pulsebeam_core::fabric::WireError::Header
             ))
@@ -359,15 +366,25 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
                 Err(Refusal::Invalid(expected))
             );
         }
-        host.originate_at(idle, origin, &publisher, &image(0, true), |_, event| {
-            panic!("pre-join {event:?}")
-        })
+        host.originate_at(
+            idle,
+            origin,
+            &publisher,
+            &image(0, true),
+            None,
+            |_, event| panic!("pre-join {event:?}"),
+        )
         .unwrap();
-        host.originate_at(u64::MAX, origin, &publisher, &image(0, true), |_, event| {
-            panic!("duplicate {event:?}")
-        })
+        host.originate_at(
+            u64::MAX,
+            origin,
+            &publisher,
+            &image(0, true),
+            None,
+            |_, event| panic!("duplicate {event:?}"),
+        )
         .unwrap();
-        host.originate_at(u64::MAX, origin, &publisher, &packet, &mut emit)
+        host.originate_at(u64::MAX, origin, &publisher, &packet, None, &mut emit)
             .unwrap();
         host.submit(origin, Input::Release(viewer), &mut emit)
             .unwrap();
@@ -378,10 +395,10 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         host.attachment(origin, 2, true, &mut emit).unwrap();
         assert!(visible.get());
         assert_eq!(mask.get(), 1);
-        host.originate_at(u64::MAX, origin, &publisher, &packet, &mut emit)
+        host.originate_at(u64::MAX, origin, &publisher, &packet, None, &mut emit)
             .unwrap();
         let second = image(2, true);
-        host.originate_at(u64::MAX, origin, &publisher, &second, &mut emit)
+        host.originate_at(u64::MAX, origin, &publisher, &second, None, &mut emit)
             .unwrap();
         host.submit(leaf, Input::Release(late_join), &mut emit)
             .unwrap();

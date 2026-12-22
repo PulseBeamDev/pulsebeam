@@ -20,7 +20,7 @@ use std::{
 use tokio_stream::StreamExt;
 
 mod ingress;
-pub use ingress::{Ingress, MAX_AGE, OriginAuthority, Refusal, Worker};
+pub use ingress::{Endpoint, Ingress, MAX_AGE, OriginAuthority, Refusal, Worker};
 mod rotation;
 
 #[derive(Debug)]
@@ -499,6 +499,7 @@ impl Host {
         local: u64,
         publisher: &PublisherCutoff,
         image: &OwnedPacket,
+        endpoint: Option<(&dyn Endpoint, pulsebeam_runtime::time::Instant)>,
         mut emit: impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
         let mut packet = image.original().map_err(Error::InvalidPacket)?;
@@ -518,14 +519,29 @@ impl Host {
             let image = image
                 .canonical_image(packet.timestamp)
                 .map_err(Error::InvalidPacket)?;
-            self.forward(
-                frontier,
-                (local, publisher.publication()),
-                &image,
-                recipients,
-                &mut queue,
-                &mut emit,
-            )?;
+            if let Some((endpoint, arrival)) = endpoint {
+                let audience = crate::cluster::fabric::edge::Audience::capture(
+                    self.owner(local)?.borrow().edge(),
+                    recipients.iter().filter_map(|recipient| match recipient {
+                        Recipient::Local(delivery) => Some(*delivery),
+                        Recipient::Handoff { .. } => None,
+                    }),
+                );
+                recipients.retain(|r| !matches!(r, Recipient::Local(_)));
+                if let Some(audience) = audience {
+                    endpoint.deliver(image.clone(), arrival, audience);
+                }
+            }
+            if !recipients.is_empty() {
+                self.forward(
+                    frontier,
+                    (local, publisher.publication()),
+                    &image,
+                    recipients,
+                    &mut queue,
+                    &mut emit,
+                )?;
+            }
         }
         self.flush(queue, &mut emit)
     }

@@ -49,11 +49,21 @@ impl Worker {
     }
 }
 
+pub trait Endpoint {
+    fn worker(&self) -> &Worker;
+    fn deliver(
+        &self,
+        image: OwnedPacket,
+        arrival: Instant,
+        audience: crate::cluster::fabric::edge::Audience,
+    );
+}
+
 pub trait OriginAuthority: PublishingEdge + Send + Sync + 'static {
     /// The issuing endpoint owns the immutable name as well as the packet grant.
     fn declaration(&self) -> Option<Input<'static>>;
     fn can_publish(&self, publication: PublicationId, profile: Profile) -> bool;
-    fn worker(&self) -> Option<&Worker> {
+    fn endpoint(&self) -> Option<&dyn Endpoint> {
         None
     }
     fn accepts_image(&self, _: &OwnedPacket) -> bool {
@@ -217,7 +227,7 @@ impl Host {
         }
         let local = local.0.get();
         let authority = Shared::new(authority);
-        let worker = authority.worker();
+        let worker = authority.endpoint().map(Endpoint::worker);
         let (updates, origin) = {
             let mut router = self.owner(local)?.borrow_mut();
             if worker.is_some_and(|w| w.claimed.swap(true, Ordering::AcqRel)) {
@@ -301,6 +311,10 @@ impl Host {
                         origin.local,
                         &origin.publisher,
                         &pending.image,
+                        origin
+                            .authority
+                            .endpoint()
+                            .map(|endpoint| (endpoint, pending.arrival)),
                         &mut emit,
                     )
                 {

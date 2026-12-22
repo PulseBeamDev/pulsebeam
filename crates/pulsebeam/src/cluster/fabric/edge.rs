@@ -132,6 +132,32 @@ pub struct Delivery {
     revision: u64,
 }
 
+/// Exact installations selected for one admitted original. Queuing a fanout
+/// must neither keep them live nor let a replacement inherit their packet.
+pub struct Audience(BTreeMap<Target, std::sync::Weak<()>>);
+
+impl Audience {
+    pub(super) fn capture(edge: &Edge, deliveries: impl Iterator<Item = Delivery>) -> Option<Self> {
+        let mut selected = BTreeMap::new();
+        for delivery in deliveries {
+            let Some(choice) = edge.choice(delivery.target, delivery.selected.publication) else {
+                continue;
+            };
+            if choice.delivery == delivery
+                && let Some(lifetime) = choice.lifetime.get()
+            {
+                selected.insert(delivery.target, lifetime.weak());
+            }
+        }
+        (!selected.is_empty()).then_some(Self(selected))
+    }
+    pub fn includes(&self, cutoff: &OutputCutoff) -> bool {
+        self.0
+            .get(&cutoff.target)
+            .is_some_and(|lifetime| lifetime.ptr_eq(&cutoff.lifetime))
+    }
+}
+
 /// A worker may retain this cutoff with its installed output. It does not
 /// replace endpoint authorization or keep the output alive.
 #[derive(Clone, Debug)]
