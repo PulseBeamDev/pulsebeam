@@ -141,6 +141,7 @@ pub struct Declarations {
     selected: BTreeMap<PublicationId, Supply>,
     outputs: BTreeMap<(Port, PublicationId), Declare>,
     issued: BTreeMap<Port, u64>,
+    live_ids: BTreeMap<(Port, u64), PublicationId>,
 }
 
 impl Declarations {
@@ -152,6 +153,7 @@ impl Declarations {
             selected: BTreeMap::new(),
             outputs: BTreeMap::new(),
             issued: BTreeMap::new(),
+            live_ids: BTreeMap::new(),
         }
     }
 
@@ -167,6 +169,17 @@ impl Declarations {
     pub fn exported(&self, port: Port, id: PublicationId) -> Option<&Declare> {
         self.outputs.get(&(port, id))
     }
+    pub(super) fn input_live(&self, id: PublicationId, source: Source, serial: u64) -> bool {
+        self.inputs
+            .get(&(id, source))
+            .is_some_and(|d| d.declaration_id == serial)
+    }
+
+    pub(super) fn issued(&self, port: Port, serial: u64) -> Option<(PublicationId, &Declare)> {
+        let &id = self.live_ids.get(&(port, serial))?;
+        Some((id, self.exported(port, id)?))
+    }
+
     pub fn greatest_issued(&self, port: Port) -> u64 {
         self.issued.get(&port).copied().unwrap_or_default()
     }
@@ -343,6 +356,10 @@ impl Declarations {
             changes.0.push((port, record.clone()));
         }
         self.issued = issued;
+        self.live_ids = desired
+            .iter()
+            .map(|(&(port, id), record)| ((port, record.declaration_id), id))
+            .collect();
         self.outputs = desired;
         self.selected = selected;
         Ok(changes)

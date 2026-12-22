@@ -1,0 +1,291 @@
+//! Receiver-driven bindings. Only live declaration directions can contribute
+//! to a publication's aggregate. Local handoffs never allocate SSRCs.
+
+use super::{
+    Declare, Demand, PublicationId,
+    declaration::{Declarations, Source},
+    interest::Port,
+    topology::SessionKey,
+};
+use pulsebeam_core::fabric::{Profile, canonical::Binding};
+use pulsebeam_transport::dtls_srtp::wan::{Direction, Error as MediaError, fabric::Association};
+use std::{borrow::BorrowMut, collections::BTreeMap};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Invalid(Port),
+    Missing(SessionKey),
+    Media(SessionKey, MediaError),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Change {
+    Publisher(PublicationId, u32),
+    Handoff {
+        remote: u64,
+        declaration_id: u64,
+        selection: u32,
+    },
+    Peer(SessionKey, Demand),
+}
+
+#[derive(Default, Debug)]
+#[must_use = "retire failed sessions and deliver changes in order"]
+pub struct Changes {
+    pub ordered: Vec<Change>,
+    pub failures: Vec<Error>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Request {
+    pub declaration_id: u64,
+    pub selection: u32,
+    pub binding: Option<Binding>,
+}
+
+impl Request {
+    fn change(self, id: PublicationId, source: Source) -> Change {
+        let Self {
+            selection,
+            declaration_id,
+            binding,
+        } = self;
+        match source {
+            Source::Registration => Change::Publisher(id, selection),
+            Source::Remote(Port::Handoff(remote)) => Change::Handoff {
+                remote,
+                declaration_id,
+                selection,
+            },
+            Source::Remote(Port::Peer(key)) => Change::Peer(
+                key,
+                Demand {
+                    declaration_id,
+                    selection,
+                    primary_ssrc: binding.map_or(0, |b| b.primary),
+                    rtx_ssrc: binding.and_then(|b| b.repair).unwrap_or_default(),
+                },
+            ),
+        }
+    }
+}
+
+fn profile(record: &Declare, port: Port) -> Result<Profile, Error> {
+    let pt = u8::try_from(record.primary_pt).map_err(|_| Error::Invalid(port))?;
+    Profile::from_pt(pt).map_err(|_| Error::Invalid(port))
+}
+
+#[derive(Default)]
+pub struct Demands {
+    children: BTreeMap<(PublicationId, Port), Request>,
+    upstream: BTreeMap<PublicationId, (Source, Request)>,
+}
+
+impl Demands {
+    pub fn upstream(&self, id: PublicationId) -> Option<(Source, Request)> {
+        self.upstream.get(&id).copied()
+    }
+    pub fn child(&self, id: PublicationId, port: Port) -> Option<Request> {
+        self.children.get(&(id, port)).copied()
+    }
+
+    fn live(
+        declarations: &Declarations,
+        port: Port,
+        serial: u64,
+    ) -> Result<Option<(PublicationId, &Declare)>, Error> {
+        if serial == 0 || serial > declarations.greatest_issued(port) {
+            return Err(Error::Invalid(port));
+        }
+        Ok(declarations.issued(port, serial))
+    }
+
+    pub fn handoff(
+        &mut self,
+        declarations: &Declarations,
+        remote: u64,
+        serial: u64,
+        selection: u32,
+    ) -> Result<(), Error> {
+        let port = Port::Handoff(remote);
+        let Some((id, _)) = Self::live(declarations, port, serial)? else {
+            return Ok(());
+        };
+        if selection == 0 {
+            self.children.remove(&(id, port));
+        } else {
+            self.children.insert(
+                (id, port),
+                Request {
+                    declaration_id: serial,
+                    selection,
+                    binding: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// On a protocol or protection error the caller must close this session.
+    /// A retired ID takes precedence over all mapping checks.
+    pub fn receive(
+        &mut self,
+        declarations: &Declarations,
+        key: SessionKey,
+        association: &mut Association,
+        demand: Demand,
+    ) -> Result<(), Error> {
+        let port = Port::Peer(key);
+        let Demand {
+            declaration_id,
+            selection,
+            primary_ssrc,
+            rtx_ssrc,
+        } = demand;
+        let Some((id, record)) = Self::live(declarations, port, declaration_id)? else {
+            return Ok(());
+        };
+        if selection == 0 && (primary_ssrc != 0 || rtx_ssrc != 0) {
+            return Err(Error::Invalid(port));
+        }
+        let repair = (rtx_ssrc != 0).then_some(rtx_ssrc);
+        if let Some(old) = self.children.get_mut(&(id, port))
+            && old.declaration_id == declaration_id
+            && old
+                .binding
+                .is_some_and(|b| b.primary == primary_ssrc && b.repair == repair)
+        {
+            old.selection = selection;
+            return Ok(());
+        }
+        if let Some(old) = self.children.remove(&(id, port)).and_then(|r| r.binding) {
+            association.retire(old.primary);
+        }
+        if selection != 0 {
+            let binding = Binding {
+                primary: primary_ssrc,
+                repair,
+                profile: profile(record, port)?,
+            };
+            association
+                .install(Direction::Send, binding)
+                .map_err(|e| Error::Media(key, e))?;
+            self.children.insert(
+                (id, port),
+                Request {
+                    declaration_id,
+                    selection,
+                    binding: Some(binding),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Reconcile after each ordered declaration or request transition. `local`
+    /// contains only authorized selections after resolving overlapping handles.
+    pub fn reconcile<A: BorrowMut<Association>>(
+        &mut self,
+        declarations: &Declarations,
+        local: impl IntoIterator<Item = (PublicationId, u32)>,
+        sessions: &mut BTreeMap<SessionKey, A>,
+        repair: bool,
+    ) -> Changes {
+        let mut changes = Changes::default();
+        let mut desired = BTreeMap::<PublicationId, u32>::new();
+        for (id, selection) in local {
+            if selection != 0 && declarations.supply(id).is_some_and(|s| s.local_match) {
+                *desired.entry(id).or_default() |= selection;
+            }
+        }
+        self.children.retain(|&(id, port), request| {
+            if declarations
+                .exported(port, id)
+                .is_some_and(|d| d.declaration_id == request.declaration_id)
+            {
+                *desired.entry(id).or_default() |= request.selection;
+                return true;
+            }
+            if let Port::Peer(key) = port
+                && let Some(binding) = request.binding
+                && let Some(media) = sessions.get_mut(&key)
+            {
+                media.borrow_mut().retire(binding.primary);
+            }
+            false
+        });
+        // Stop every obsolete path first, including when allocation of its
+        // replacement will fail. Never revive a mapping on a retired source.
+        self.upstream.retain(|&id, (source, request)| {
+            if desired.contains_key(&id)
+                && declarations.supply(id).is_some_and(|s| {
+                    s.source == *source && s.record.declaration_id == request.declaration_id
+                })
+            {
+                return true;
+            }
+            if let Source::Remote(Port::Peer(key)) = *source
+                && let Some(binding) = request.binding
+                && let Some(media) = sessions.get_mut(&key)
+            {
+                media.borrow_mut().retire(binding.primary);
+            }
+            if *source == Source::Registration
+                || declarations.input_live(id, *source, request.declaration_id)
+            {
+                changes.ordered.push(
+                    Request {
+                        selection: 0,
+                        binding: None,
+                        ..*request
+                    }
+                    .change(id, *source),
+                );
+            }
+            false
+        });
+        for (id, selection) in desired {
+            let Some(supply) = declarations.supply(id) else {
+                continue;
+            };
+            let source = supply.source;
+            if let Some((_, request)) = self.upstream.get_mut(&id) {
+                if request.selection != selection {
+                    request.selection = selection;
+                    changes.ordered.push(request.change(id, source));
+                }
+                continue;
+            }
+            let binding = if let Source::Remote(Port::Peer(key)) = source {
+                let installed = profile(&supply.record, Port::Peer(key)).and_then(|profile| {
+                    sessions
+                        .get_mut(&key)
+                        .ok_or(Error::Missing(key))?
+                        .borrow_mut()
+                        .allocate(profile, repair)
+                        .map_err(|e| Error::Media(key, e))
+                });
+                match installed {
+                    Ok(binding) => Some(binding),
+                    Err(error) => {
+                        changes.failures.push(error);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let request = Request {
+                declaration_id: supply.record.declaration_id,
+                selection,
+                binding,
+            };
+            self.upstream.insert(id, (source, request));
+            changes.ordered.push(request.change(id, source));
+        }
+        changes
+    }
+}

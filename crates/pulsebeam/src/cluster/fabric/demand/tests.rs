@@ -1,0 +1,448 @@
+use super::*;
+use crate::cluster::fabric::{
+    Interest, Links,
+    interest::{Interests, Selector},
+    topology::{Region, Roster},
+};
+use pulsebeam_core::fabric::canonical::{Budget, Dependencies, Original};
+use pulsebeam_transport::dtls_srtp::wan::{Limits, fabric::Role};
+use std::num::{NonZeroU64, NonZeroUsize};
+
+const P: PublicationId =
+    PublicationId::from_bytes(0x019a01bd1e2770008000000000000001_u128.to_be_bytes());
+fn association(role: Role) -> Association {
+    Association::new(
+        &[17; 56],
+        role,
+        "127.0.0.1:8000".parse().unwrap(),
+        Limits {
+            active_bindings: 2,
+            epoch_bindings: 12,
+            packet_budget: Budget::MAX,
+        },
+    )
+    .unwrap()
+}
+fn links(owner: u64, neighbor: Vec<u64>) -> Links {
+    Links {
+        owner,
+        neighbor,
+        serial: 1,
+        incarnation: 1,
+        ..Default::default()
+    }
+}
+fn interest(owner: u64) -> Interest {
+    Interest {
+        owner,
+        namespace_id: "a".into(),
+        expression: "**".into(),
+        present: true,
+        ..Default::default()
+    }
+}
+fn imported() -> Declare {
+    Declare {
+        origin: 1,
+        ingress: 0,
+        declaration_id: 1,
+        publication_id: P.as_bytes().to_vec(),
+        namespace_id: "a".into(),
+        key: "mic".into(),
+        primary_pt: 96,
+        present: true,
+    }
+}
+fn single(changes: Changes) -> Change {
+    assert!(changes.failures.is_empty());
+    let [one] = changes.ordered.try_into().unwrap();
+    one
+}
+fn peer(changes: Changes, key: SessionKey) -> Demand {
+    let Change::Peer(actual, demand) = single(changes) else {
+        panic!("expected peer")
+    };
+    assert_eq!(actual, key);
+    demand
+}
+fn unchanged(changes: Changes) {
+    assert!(changes.ordered.is_empty() && changes.failures.is_empty());
+}
+fn selector() -> Selector {
+    Selector::new("a".into(), "**".into(), None).unwrap()
+}
+
+#[test]
+fn shared_route_installs_before_first_packet_and_last_release_keeps_discovery() {
+    let roster = Roster::new(&[1, 2, 3], &[(1, 2), (2, 3)], &[]).unwrap();
+    let mut region = Region::new(roster, 2, NonZeroU64::MIN).unwrap();
+    let (parent, _) = region.activate(1, 1).unwrap();
+    let (child, _) = region.activate(3, 1).unwrap();
+    for key in [parent, child] {
+        assert!(
+            region
+                .receive(key, links(key.peer(), vec![2]))
+                .unwrap()
+                .changed
+        );
+    }
+    let mut sessions = BTreeMap::from([
+        (parent, association(Role::Server)),
+        (child, association(Role::Client)),
+    ]);
+    let mut origin = association(Role::Client);
+    let mut interests = Interests::new(NonZeroUsize::new(3).unwrap());
+    let _ = interests
+        .acquire(&mut region, NonZeroU64::MIN, selector())
+        .unwrap();
+    let _ = interests
+        .receive(&mut region, Port::Peer(child), interest(3))
+        .unwrap();
+    let mut declarations = Declarations::new(NonZeroUsize::MIN);
+    assert_eq!(
+        declarations
+            .receive(&mut region, &interests, Port::Peer(parent), imported())
+            .unwrap()
+            .0,
+        [(Port::Peer(child), imported())]
+    );
+    let mut demands = Demands::default();
+    unchanged(demands.reconcile(&declarations, [], &mut sessions, true));
+    let downstream = Demand {
+        declaration_id: 1,
+        primary_ssrc: 0x8000_0010,
+        rtx_ssrc: 0x8000_0011,
+        selection: 4,
+    };
+    demands
+        .receive(
+            &declarations,
+            child,
+            sessions.get_mut(&child).unwrap(),
+            downstream,
+        )
+        .unwrap();
+    let first = peer(
+        demands.reconcile(&declarations, [(P, 1), (P, 1)], &mut sessions, true),
+        parent,
+    );
+    assert_eq!(first.selection, 5);
+    let binding = demands.upstream(P).unwrap().1.binding.unwrap();
+    assert_eq!(
+        (binding.primary, binding.repair),
+        (first.primary_ssrc, Some(first.rtx_ssrc))
+    );
+    origin.install(Direction::Send, binding).unwrap();
+    let packet = Original {
+        position: 42_u32.into(),
+        profile: Profile::Opus,
+        marker: true,
+        timestamp: 123,
+        dd: Dependencies::NONE,
+        payload: b"hello",
+    };
+    let sealed = origin.seal_rtp(binding.primary, packet, None).unwrap();
+    let rx = sessions.get_mut(&parent).unwrap();
+    let opened = rx.open_rtp(rx.peer(), &sealed.bytes).unwrap();
+    assert_eq!(
+        binding
+            .decode(Budget::MAX, &opened.bytes)
+            .unwrap()
+            .0
+            .payload,
+        packet.payload
+    );
+    unchanged(demands.reconcile(&declarations, [(P, 5)], &mut sessions, true));
+    assert_eq!(
+        peer(
+            demands.reconcile(&declarations, [], &mut sessions, true),
+            parent
+        ),
+        Demand {
+            selection: 4,
+            ..first
+        }
+    );
+    let zero = Demand {
+        declaration_id: 1,
+        ..Default::default()
+    };
+    let late = origin.seal_rtp(binding.primary, packet, None).unwrap();
+    demands
+        .receive(
+            &declarations,
+            child,
+            sessions.get_mut(&child).unwrap(),
+            zero,
+        )
+        .unwrap();
+    assert_eq!(
+        peer(
+            demands.reconcile(&declarations, [], &mut sessions, true),
+            parent
+        ),
+        zero
+    );
+    let rx = sessions.get_mut(&parent).unwrap();
+    assert!(rx.open_rtp(rx.peer(), &late.bytes).is_err());
+    assert!(demands.upstream(P).is_none());
+    assert!(demands.child(P, Port::Peer(child)).is_none());
+    assert_eq!(declarations.available().count(), 1);
+    assert!(declarations.exported(Port::Peer(child), P).is_some());
+    let fresh = peer(
+        demands.reconcile(&declarations, [(P, 1)], &mut sessions, true),
+        parent,
+    );
+    assert_ne!(first.primary_ssrc, fresh.primary_ssrc);
+    assert_ne!(first.rtx_ssrc, fresh.rtx_ssrc);
+    let _ = declarations
+        .receive(
+            &mut region,
+            &interests,
+            Port::Peer(parent),
+            Declare {
+                present: false,
+                ..imported()
+            },
+        )
+        .unwrap();
+    unchanged(demands.reconcile(&declarations, [(P, 1)], &mut sessions, true));
+    assert!(demands.upstream(P).is_none());
+    // A crossed request against the withdrawn declaration is stale, even
+    // though its SSRCs would be illegal to reuse on a live declaration.
+    demands
+        .receive(
+            &declarations,
+            child,
+            sessions.get_mut(&child).unwrap(),
+            downstream,
+        )
+        .unwrap();
+    assert!(demands.child(P, Port::Peer(child)).is_none());
+    for declaration_id in [0, 2] {
+        assert_eq!(
+            demands.receive(
+                &declarations,
+                child,
+                sessions.get_mut(&child).unwrap(),
+                Demand {
+                    declaration_id,
+                    ..downstream
+                }
+            ),
+            Err(Error::Invalid(Port::Peer(child)))
+        );
+    }
+}
+
+#[test]
+fn cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media() {
+    let roster = Roster::new(&[1, 2, 3], &[(1, 2), (2, 3), (1, 3)], &[]).unwrap();
+    let mut region = Region::new(roster, 3, NonZeroU64::MIN).unwrap();
+    let (direct, _) = region.activate(1, 1).unwrap();
+    let (via, _) = region.activate(2, 1).unwrap();
+    let mut sessions = BTreeMap::from([
+        (direct, association(Role::Server)),
+        (via, association(Role::Server)),
+    ]);
+    let mut interests = Interests::new(NonZeroUsize::MIN);
+    let mut declarations = Declarations::new(NonZeroUsize::new(2).unwrap());
+    let _ = interests
+        .acquire(&mut region, NonZeroU64::MIN, selector())
+        .unwrap();
+    for (key, neighbors) in [(direct, vec![2, 3]), (via, vec![1, 3])] {
+        assert!(
+            region
+                .receive(
+                    key,
+                    Links {
+                        cost: vec![1, 1],
+                        ..links(key.peer(), neighbors)
+                    }
+                )
+                .unwrap()
+                .changed
+        );
+        let _ = interests.reconcile(&mut region);
+        let _ = declarations
+            .receive(&mut region, &interests, Port::Peer(key), imported())
+            .unwrap();
+    }
+    let mut demands = Demands::default();
+    let first = peer(
+        demands.reconcile(&declarations, [(P, 5)], &mut sessions, true),
+        direct,
+    );
+    let mut origin = association(Role::Client);
+    origin
+        .install(
+            Direction::Send,
+            demands.upstream(P).unwrap().1.binding.unwrap(),
+        )
+        .unwrap();
+    let packet = Original {
+        position: 42_u32.into(),
+        profile: Profile::Opus,
+        marker: true,
+        timestamp: 123,
+        dd: Dependencies::NONE,
+        payload: b"in flight",
+    };
+    let delayed = origin.seal_rtp(first.primary_ssrc, packet, None).unwrap();
+    for (cost, old, new) in [(10, direct, via), (1, via, direct)] {
+        assert!(region.costs(&[(1, cost)]).unwrap().changed);
+        let _ = interests.reconcile(&mut region);
+        let _ = declarations.reconcile(&mut region, &interests).unwrap();
+        let changes = demands.reconcile(&declarations, [(P, 5)], &mut sessions, true);
+        assert!(changes.failures.is_empty());
+        let [Change::Peer(stopped, zero), Change::Peer(started, fresh)] =
+            changes.ordered.as_slice()
+        else {
+            panic!("expected ordered replacement")
+        };
+        assert_eq!((*stopped, *started), (old, new));
+        assert_eq!(
+            *zero,
+            Demand {
+                declaration_id: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(fresh.selection, 5);
+        assert_eq!(
+            demands.upstream(P).unwrap().0,
+            Source::Remote(Port::Peer(new))
+        );
+        if new == direct {
+            assert_ne!(first.primary_ssrc, fresh.primary_ssrc);
+            assert_ne!(first.rtx_ssrc, fresh.rtx_ssrc);
+        }
+        let rx = sessions.get_mut(&direct).unwrap();
+        assert!(rx.open_rtp(rx.peer(), &delayed.bytes).is_err());
+    }
+}
+
+#[test]
+fn live_demand_replaces_a_complete_pair_at_capacity_and_rejects_reuse() {
+    let mut region = Region::new(
+        Roster::new(&[1, 2], &[(1, 2)], &[]).unwrap(),
+        2,
+        NonZeroU64::MIN,
+    )
+    .unwrap();
+    let (child, _) = region.activate(1, 1).unwrap();
+    assert!(region.receive(child, links(1, vec![2])).unwrap().changed);
+    let mut interests = Interests::new(NonZeroUsize::MIN);
+    let _ = interests
+        .receive(&mut region, Port::Peer(child), interest(1))
+        .unwrap();
+    let mut declarations = Declarations::new(NonZeroUsize::MIN);
+    let _ = declarations
+        .publish(
+            &mut region,
+            &interests,
+            P,
+            "a".into(),
+            "mic".into(),
+            Profile::Opus,
+        )
+        .unwrap();
+    let mut media = association(Role::Server);
+    let mut demands = Demands::default();
+    let install = Demand {
+        declaration_id: 1,
+        primary_ssrc: 0x12345678,
+        rtx_ssrc: 0x12345679,
+        selection: 4,
+    };
+    let select = Demand {
+        selection: 5,
+        ..install
+    };
+    let replace = Demand {
+        primary_ssrc: 0x23456789,
+        rtx_ssrc: 0x2345678a,
+        ..select
+    };
+    for demand in [install, select, replace] {
+        demands
+            .receive(&declarations, child, &mut media, demand)
+            .unwrap();
+        let branch = demands.child(P, Port::Peer(child)).unwrap();
+        assert_eq!(branch.selection, demand.selection);
+        assert_eq!(branch.binding.unwrap().primary, demand.primary_ssrc);
+    }
+    demands
+        .receive(
+            &declarations,
+            child,
+            &mut media,
+            Demand {
+                declaration_id: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(demands.child(P, Port::Peer(child)).is_none());
+    assert_eq!(
+        demands.receive(&declarations, child, &mut media, install),
+        Err(Error::Media(child, MediaError::Binding))
+    );
+}
+
+#[test]
+fn local_and_gateway_contributions_reach_publisher_without_media_bindings() {
+    use crate::cluster::fabric::topology::Attachment;
+    let pair = Attachment {
+        local: 1,
+        remote: 2,
+        boundary: NonZeroU64::MIN,
+    };
+    let mut region =
+        Region::new(Roster::new(&[1], &[], &[pair]).unwrap(), 1, NonZeroU64::MIN).unwrap();
+    assert!(region.attachments(vec![2]).unwrap().changed);
+    let mut interests = Interests::new(NonZeroUsize::new(2).unwrap());
+    let _ = interests
+        .acquire(&mut region, NonZeroU64::MIN, selector())
+        .unwrap();
+    let _ = interests
+        .receive(&mut region, Port::Handoff(2), interest(2))
+        .unwrap();
+    let mut declarations = Declarations::new(NonZeroUsize::MIN);
+    let _ = declarations
+        .publish(
+            &mut region,
+            &interests,
+            P,
+            "a".into(),
+            "mic".into(),
+            Profile::Opus,
+        )
+        .unwrap();
+    let mut demands = Demands::default();
+    let mut sessions = BTreeMap::<SessionKey, Association>::new();
+    demands.handoff(&declarations, 2, 1, 4).unwrap();
+    assert_eq!(
+        single(demands.reconcile(&declarations, [(P, 1)], &mut sessions, true)),
+        Change::Publisher(P, 5)
+    );
+    assert!(
+        demands
+            .child(P, Port::Handoff(2))
+            .unwrap()
+            .binding
+            .is_none()
+    );
+    assert!(region.attachments(vec![]).unwrap().changed);
+    let _ = interests.reconcile(&mut region);
+    let _ = declarations.reconcile(&mut region, &interests).unwrap();
+    assert_eq!(
+        single(demands.reconcile(&declarations, [(P, 1)], &mut sessions, true)),
+        Change::Publisher(P, 1)
+    );
+    assert_eq!(
+        single(demands.reconcile(&declarations, [], &mut sessions, true)),
+        Change::Publisher(P, 0)
+    );
+    unchanged(demands.reconcile(&declarations, [], &mut sessions, true));
+}
