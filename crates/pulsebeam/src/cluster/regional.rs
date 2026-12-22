@@ -169,7 +169,7 @@ impl SessionSlot {
             (Self::Boot(slot), Some(binding)) => {
                 slot.send(BootSession {
                     peer: binding.peer,
-                    media_leaf: binding.media_leaf,
+                    boot_id: binding.boot_id,
                     #[cfg(all(test, not(feature = "sim")))]
                     session: binding.session,
                     control,
@@ -272,12 +272,56 @@ impl Adjacency {
         Self::open_pinned(config, initiator, Handshake::Exact(binding)).await
     }
 
+    pub(crate) async fn open_ownership(
+        config: RegionalControlConfig,
+        peer: &super::ReceiptPeer,
+        enrolled: Option<&super::admission::LocalBoot>,
+    ) -> anyhow::Result<Self> {
+        use sha3::{Digest, Sha3_256};
+        let mut owners = [
+            (peer.local.0, peer.receipt_key.public_key()),
+            (peer.remote.0, peer.peer_receipt_key),
+        ];
+        owners.sort_unstable_by_key(|(id, _)| *id);
+        let mut scope = Sha3_256::new();
+        scope.update(b"pulsebeam-ownership-pair\0");
+        scope.update(peer.authority_epoch);
+        for (node, key) in owners {
+            scope.update(node.as_bytes());
+            scope.update(key.as_bytes());
+        }
+        let roster = scope.finalize().into();
+        if let Some(local) = enrolled {
+            return Self::open_enrolled(
+                config,
+                local.member,
+                peer.remote.0,
+                peer.authority_epoch,
+                local.boot_id,
+                roster,
+            )
+            .await;
+        }
+        let binding = Binding::with_regions(
+            (&config.region, &config.region),
+            Some(&roster),
+            (peer.local, config.role),
+            (peer.remote, config.peer_role),
+        )?;
+        Self::open_pinned(
+            config,
+            peer.local.0 < peer.remote.0,
+            Handshake::Exact(binding),
+        )
+        .await
+    }
+
     pub(crate) async fn open_boot(
         config: RegionalControlConfig,
         local: super::mesh::Member,
         peer: NodeId,
         epoch: [u8; 16],
-        media_leaf: pulsebeam_link::wan::Fingerprint,
+        boot_id: [u8; 32],
         tree: &RegionTree,
     ) -> anyhow::Result<Self> {
         use anyhow::Context;
@@ -290,6 +334,17 @@ impl Adjacency {
                 && slot.roles == (config.role, config.peer_role),
             "regional enrollment does not match local adjacency scope"
         );
+        Self::open_enrolled(config, local, peer, epoch, boot_id, *tree.fingerprint()).await
+    }
+
+    async fn open_enrolled(
+        config: RegionalControlConfig,
+        local: super::mesh::Member,
+        peer: NodeId,
+        epoch: [u8; 16],
+        boot_id: [u8; 32],
+        roster: [u8; 32],
+    ) -> anyhow::Result<Self> {
         let dial = local.node < peer;
         let (initiator, responder) = if dial {
             (local.node, peer)
@@ -299,13 +354,13 @@ impl Adjacency {
         let handshake = Handshake::Boot(BootMode {
             scope: boot::Scope {
                 epoch,
-                roster: *tree.fingerprint(),
+                roster,
                 initiator,
                 responder,
             },
             local: boot::Boot {
                 generation: local.generation,
-                media_leaf,
+                boot_id,
             },
         });
         Self::open_pinned(config, dial, handshake).await
@@ -1117,15 +1172,11 @@ mod tests {
             };
             let dial_boot = boot::Boot {
                 generation: NonZeroU64::new(5).unwrap(),
-                media_leaf: pulsebeam_link::wan::LocalIdentity::generate()
-                    .unwrap()
-                    .fingerprint(),
+                boot_id: [5; 32],
             };
             let listen_boot = boot::Boot {
                 generation: NonZeroU64::new(7).unwrap(),
-                media_leaf: pulsebeam_link::wan::LocalIdentity::generate()
-                    .unwrap()
-                    .fingerprint(),
+                boot_id: [7; 32],
             };
             let listener = NeighborListener::bind(
                 "[::1]:0".parse().unwrap(),
@@ -1204,10 +1255,10 @@ mod tests {
             let mut on_dialer = connected.recv().await.unwrap();
             assert_eq!(on_listener.peer.node, scope.initiator);
             assert_eq!(on_listener.peer.generation, dial_boot.generation);
-            assert_eq!(on_listener.media_leaf, dial_boot.media_leaf);
+            assert_eq!(on_listener.boot_id, dial_boot.boot_id);
             assert_eq!(on_dialer.peer.node, scope.responder);
             assert_eq!(on_dialer.peer.generation, listen_boot.generation);
-            assert_eq!(on_dialer.media_leaf, listen_boot.media_leaf);
+            assert_eq!(on_dialer.boot_id, listen_boot.boot_id);
             assert_eq!(on_dialer.session, on_listener.session);
             assert!(on_dialer.control.try_send(Box::from([4]), live).is_ok());
             assert_eq!(on_listener.control.recv().await.unwrap().as_ref(), [4]);
@@ -1220,9 +1271,9 @@ mod tests {
             let mut next_on_listener = accepted.recv().await.unwrap();
             let next_on_dialer = connected.recv().await.unwrap();
             assert_eq!(next_on_listener.peer, on_listener.peer);
-            assert_eq!(next_on_listener.media_leaf, on_listener.media_leaf);
+            assert_eq!(next_on_listener.boot_id, on_listener.boot_id);
             assert_eq!(next_on_dialer.peer, on_dialer.peer);
-            assert_eq!(next_on_dialer.media_leaf, on_dialer.media_leaf);
+            assert_eq!(next_on_dialer.boot_id, on_dialer.boot_id);
             assert_eq!(next_on_listener.session, next_on_dialer.session);
             assert_ne!(next_on_dialer.session, on_dialer.session);
             assert_eq!(

@@ -3,7 +3,6 @@
 use std::num::NonZeroU64;
 
 use pulsebeam_core::identity::NodeId;
-use pulsebeam_link::wan::Fingerprint;
 use sha3::{Digest, Sha3_256};
 
 use crate::cluster::mesh::Member;
@@ -40,13 +39,13 @@ impl Scope {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Boot {
     pub(super) generation: NonZeroU64,
-    pub(super) media_leaf: Fingerprint,
+    pub(super) boot_id: [u8; 32],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Binding {
     pub(super) peer: Member,
-    pub(super) media_leaf: Fingerprint,
+    pub(super) boot_id: [u8; 32],
     pub(super) session: DigestBytes,
 }
 
@@ -123,7 +122,7 @@ fn bind(peer: NodeId, remote: Boot, offer: DigestBytes, reply: &[u8]) -> Binding
             node: peer,
             generation: remote.generation,
         },
-        media_leaf: remote.media_leaf,
+        boot_id: remote.boot_id,
         session: hash(&[b"pulsebeam-regional-session-v2\0", &offer, reply]),
     }
 }
@@ -133,7 +132,7 @@ fn encode(tag: &[u8], echo: DigestBytes, boot: Boot, challenge: Challenge) -> Ve
     frame.extend_from_slice(tag);
     frame.extend_from_slice(&echo);
     frame.extend_from_slice(&boot.generation.get().to_be_bytes());
-    frame.extend_from_slice(&boot.media_leaf.to_bytes());
+    frame.extend_from_slice(&boot.boot_id);
     frame.extend_from_slice(&challenge);
     frame
 }
@@ -149,7 +148,7 @@ fn decode(tag: &[u8], frame: &[u8]) -> Option<(DigestBytes, Boot)> {
         *echo,
         Boot {
             generation: NonZeroU64::new(u64::from_be_bytes(*generation))?,
-            media_leaf: Fingerprint::from_bytes(*pin),
+            boot_id: *pin,
         },
     ))
 }
@@ -169,7 +168,7 @@ mod tests {
     fn boot(generation: u64, pin: u8) -> Boot {
         Boot {
             generation: NonZeroU64::new(generation).unwrap(),
-            media_leaf: Fingerprint::from_bytes([pin; 32]),
+            boot_id: [pin; 32],
         }
     }
 
@@ -198,7 +197,7 @@ mod tests {
                 generation: second.generation
             }
         );
-        assert_eq!(outbound.media_leaf, second.media_leaf);
+        assert_eq!(outbound.boot_id, second.boot_id);
         assert_eq!(
             inbound.peer,
             Member {
@@ -206,7 +205,7 @@ mod tests {
                 generation: first.generation
             }
         );
-        assert_eq!(inbound.media_leaf, first.media_leaf);
+        assert_eq!(inbound.boot_id, first.boot_id);
         assert_eq!(outbound.session, inbound.session);
     }
 

@@ -37,6 +37,101 @@ async fn regional_control_is_ready_before_pinned_wan_media_delivery() {
         .expect("regional control and pinned WAN delivery deadline");
 }
 
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn admitted_ownership_boot_fences_the_old_lane_even_if_the_new_lane_closed() {
+    use cluster::{admission::BootSession, fabric::session::fixture::loopback_pair};
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let [local, remote] = loopback_pair(
+        dirs.each_ref().map(tempfile::TempDir::path),
+        "test".into(),
+        NonZeroUsize::new(2).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    let node = remote.boot().node_id();
+    let first = NonZeroU64::new(remote.boot().generation()).unwrap();
+    let next = first.checked_add(1).unwrap();
+    let peer = ReceiptPeer {
+        local: (
+            local.boot().node_id(),
+            NonZeroU64::new(local.boot().generation()).unwrap(),
+        ),
+        remote: (node, first),
+        authority_epoch: EPOCH,
+        receipt_key: ApiSigningKey::from_seed([1; 32]),
+        peer_receipt_key: ApiSigningKey::from_seed([2; 32]).public_key(),
+    };
+    let boot = local
+        .boot()
+        .enroll_fixture(dirs[0].path(), EPOCH, peer.remote)
+        .unwrap();
+    let mut roster = [(peer, ())];
+    roster[0].0.authority_epoch = [3; 16];
+    assert!(boot.check_ownership(&roster).is_err());
+    roster[0].0.authority_epoch = EPOCH;
+    boot.check_ownership(&roster).unwrap();
+    let [(peer, ())] = roster;
+    let (tx, candidates) = mpsc::channel(4);
+    let (proofs, mut admissions) = mpsc::channel(4);
+    let offer = |generation, pin| {
+        let (control, stream) =
+            pulsebeam_link::StreamControl::new_authenticated(NonZeroUsize::new(32 * 1024).unwrap());
+        assert!(
+            tx.try_send(BootSession {
+                peer: mesh::Member { node, generation },
+                boot_id: [pin; 32],
+                session: [pin; 32],
+                control
+            })
+            .is_ok()
+        );
+        stream
+    };
+    let _old = offer(first, 1);
+    drop(offer(next, 2));
+    let _stale = offer(first, 1);
+    let _current = offer(next, 2);
+    drop(tx);
+    boot.admit_sessions(candidates, proofs, None, CancellationToken::new())
+        .await
+        .unwrap();
+
+    let mut actor = actor(Some(local.registrar().unwrap()));
+    actor.set_links(LinkControl::new().unwrap(), Instant::now());
+    actor.add_ownership_peer(peer, None).unwrap();
+    let sibling = actor
+        .open_ownership_peer(NodeId::new(), first, None)
+        .unwrap();
+    let now = Instant::now();
+    actor
+        .admit_ownership_boot(admissions.try_recv().unwrap(), now)
+        .unwrap();
+    actor.drive_provisioned_peers(now);
+    actor.drive_provisioned_peers(now + transfer::RETRY);
+    let old = actor.peer_ownership.active_session(node, first).unwrap();
+    assert!(actor.peer_ownership.media_route(old).is_none());
+
+    let later = now + REOPEN;
+    actor
+        .admit_ownership_boot(admissions.try_recv().unwrap(), later)
+        .unwrap();
+    assert!(actor.peer_ownership.session_origin(old).is_err());
+    assert!(actor.peer_ownership.active_session(node, next).is_none());
+    let Some(Authority::Provisioned(trust)) = &actor.receipt_trust else {
+        panic!("missing trust")
+    };
+    assert_eq!(trust.pinned_origins().collect::<Vec<_>>(), [(node, next)]);
+    actor
+        .admit_ownership_boot(admissions.try_recv().unwrap(), later)
+        .unwrap();
+    assert!(admissions.try_recv().is_err());
+    actor.drive_provisioned_peers(later);
+    actor.drive_provisioned_peers(later + transfer::RETRY);
+    assert!(actor.peer_ownership.active_session(node, next).is_some());
+    assert!(actor.peer_ownership.session_origin(sibling).is_ok());
+}
+
 async fn prove_regional_lanes() {
     let origin = Instant::now();
     let root = tempfile::tempdir().unwrap();
@@ -101,7 +196,7 @@ async fn prove_regional_lanes() {
         control_addr,
     );
     let stop = CancellationToken::new();
-    let mut actors = [actor(), actor()];
+    let mut actors = [actor(None), actor(None)];
     let [edge, router] = &mut actors;
     edge.set_links(LinkControl::new().unwrap(), origin);
     router.set_links(LinkControl::new().unwrap(), origin);
@@ -135,10 +230,10 @@ async fn prove_regional_lanes() {
         assert_eq!(member.node_id(), boot.member.node);
         assert_eq!(member.generation(), boot.member.generation.get());
         assert_eq!(boot.member.generation, generation);
-        let pin = boot.media.fingerprint();
+        let identity = pulsebeam_link::wan::LocalIdentity::generate().unwrap();
+        let pin = identity.fingerprint();
         media_pins.push(pin);
-        let credentials =
-            MediaCredentials::new(spec.transport, boot.media.clone(), nodes[i], nodes[other]);
+        let credentials = MediaCredentials::new(spec.transport, identity, nodes[i], nodes[other]);
         spec.local.1 = boot.member.generation;
         actor
             .add_enrolled_ownership_peer(
@@ -172,7 +267,7 @@ async fn prove_regional_lanes() {
     // Open the listener before starting either control driver.
     let mut drivers = Vec::new();
     for (config, member, remote, pin, candidate) in adjacencies {
-        let adjacency = Adjacency::open_boot(config, member, remote, EPOCH, pin, &tree)
+        let adjacency = Adjacency::open_boot(config, member, remote, EPOCH, pin.to_bytes(), &tree)
             .await
             .unwrap();
         drivers.push((adjacency, candidate));
@@ -298,13 +393,13 @@ pub(crate) fn issue_control_identities(root: &Path, dirs: [&Path; 2]) {
     }
 }
 
-fn actor() -> ControllerActor {
+fn actor(publishers: Option<cluster::fabric::provision::Registrar>) -> ControllerActor {
     let (command_tx, _commands) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
     ControllerActor::new(
         pulsebeam_runtime::rand::seeded_rng(50),
         vec![command_tx],
         vec![],
-        None,
+        publishers,
     )
 }
 

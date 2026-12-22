@@ -35,14 +35,14 @@ fn regional_boot_model_owner_table() {
         let floor = Floor {
             generation,
             source: Source::Direct {
-                media_leaf: (pin != 0).then_some([pin; 32]),
+                boot_id: (pin != 0).then_some([pin; 32]),
             },
         };
         for new in [1, 2] {
             for next_pin in [1, 2] {
                 let incoming = Observation {
                     generation: new,
-                    media_leaf: Some([next_pin; 32]),
+                    boot_id: Some([next_pin; 32]),
                 };
                 let result = match decide(Some(floor), incoming) {
                     Decision::Reject => 0,
@@ -50,7 +50,7 @@ fn regional_boot_model_owner_table() {
                     Decision::Write(updated) => {
                         assert_eq!(updated.generation, new);
                         assert!(
-                            matches!(updated.source, Source::Direct { media_leaf: Some(p) } if p == [next_pin; 32])
+                            matches!(updated.source, Source::Direct { boot_id: Some(p) } if p == [next_pin; 32])
                         );
                         2
                     }
@@ -101,7 +101,7 @@ async fn regional_boot_delayed_delivery_survives_reopen() {
             StreamControl::new_authenticated(NonZeroUsize::new(REGIONAL_FRAME_BYTES).unwrap());
         let boot = BootSession {
             peer: member,
-            media_leaf: Fingerprint::from_bytes([pin; 32]),
+            boot_id: [pin; 32],
             session: [pin; 32],
             control,
         };

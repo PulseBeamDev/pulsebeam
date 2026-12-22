@@ -29,11 +29,106 @@ use crate::socket::driver::SocketService;
 #[cfg(not(feature = "sim"))]
 type OwnershipPort = crate::cluster::RegionalControlConfig;
 #[cfg(feature = "sim")]
-type OwnershipPort = pulsebeam_runtime::sync::mpsc::Receiver<pulsebeam_link::PeerControl>;
+pub enum OwnershipPort {
+    Exact(pulsebeam_runtime::sync::mpsc::Receiver<pulsebeam_link::PeerControl>),
+    Enrolled(
+        pulsebeam_runtime::sync::mpsc::Receiver<(SimRegionalBoot, pulsebeam_link::PeerControl)>,
+    ),
+}
 
 struct BoundMember<'a> {
     host: &'a crate::cluster::fabric::provision::Host,
     peers: Vec<(crate::cluster::ReceiptPeer, OwnershipPort)>,
+    enrollment: Option<crate::cluster::admission::LocalBoot>,
+}
+
+impl BoundMember<'_> {
+    fn validate(&self) -> Result<()> {
+        let boot = self.host.boot();
+        anyhow::ensure!(
+            self.peers.len() <= crate::cluster::MAX_PROVISIONED_PEERS
+                && self
+                    .peers
+                    .iter()
+                    .all(|(spec, _)| spec.local.0 == boot.node_id()
+                        && spec.local.1.get() == boot.generation()),
+            "ownership roster does not match the committed Fabric boot"
+        );
+        if let Some(enrollment) = &self.enrollment {
+            enrollment.check_ownership(&self.peers)?;
+        }
+        Ok(())
+    }
+
+    async fn start_ownership(
+        self,
+        controller: &mut ControllerActor,
+        tasks: &mut JoinSet<Result<()>>,
+        origin: pulsebeam_runtime::time::Instant,
+        shutdown: &CancellationToken,
+        #[cfg(feature = "sim")] report: &mut Option<
+            pulsebeam_runtime::sync::oneshot::Sender<SimRegionalBoot>,
+        >,
+    ) -> Result<()> {
+        use pulsebeam_runtime::sync::mpsc;
+        #[cfg(feature = "sim")]
+        let _ = origin;
+        let admissions = if let Some(boot) = self.enrollment {
+            #[cfg(feature = "sim")]
+            if let Some(report) = report.take() {
+                let _ = report.send(SimRegionalBoot {
+                    generation: boot.member.generation,
+                    boot_id: boot.boot_id,
+                });
+            }
+            let (tx, rx) = mpsc::channel(self.peers.len());
+            Some((boot, tx, rx))
+        } else {
+            None
+        };
+        for (spec, port) in self.peers {
+            #[cfg(not(feature = "sim"))]
+            let sessions = {
+                let adjacency = crate::cluster::regional::Adjacency::open_ownership(
+                    port,
+                    &spec,
+                    admissions.as_ref().map(|(boot, _, _)| boot),
+                )
+                .await
+                .context("initializing ownership control")?;
+                if let Some((_, tx, _)) = &admissions {
+                    tasks.spawn(adjacency.run_boot(origin, tx.clone(), shutdown.child_token()));
+                    None
+                } else {
+                    let (tx, rx) = mpsc::channel(1);
+                    tasks.spawn(adjacency.run(origin, tx, shutdown.child_token()));
+                    Some(rx)
+                }
+            };
+            #[cfg(feature = "sim")]
+            let sessions = match (port, &admissions) {
+                (OwnershipPort::Exact(sessions), None) => Some(sessions),
+                (OwnershipPort::Enrolled(sessions), Some((_, tx, _))) => {
+                    tasks.spawn(run_sim_enrolled_sessions(
+                        spec.remote.0,
+                        sessions,
+                        tx.clone(),
+                        shutdown.child_token(),
+                    ));
+                    None
+                }
+                _ => anyhow::bail!("simulated ownership port does not match enrollment"),
+            };
+            controller.add_ownership_peer(spec, sessions)?;
+        }
+        if let Some((boot, tx, rx)) = admissions {
+            drop(tx);
+            let (admitted, results) = mpsc::channel(rx.max_capacity());
+            controller.set_regional_boot_admissions(results)?;
+            tasks.spawn(boot.admit_sessions(rx, admitted, None, shutdown.child_token()));
+        }
+        Ok(())
+    }
 }
 
 /// Defines how a service listener is acquired.
@@ -64,7 +159,7 @@ pub enum IceTcpConfig {
 #[derive(Clone, Copy)]
 pub struct SimRegionalBoot {
     pub generation: std::num::NonZeroU64,
-    pub media_leaf: pulsebeam_link::wan::Fingerprint,
+    pub boot_id: [u8; 32],
 }
 
 #[cfg(feature = "sim")]
@@ -553,9 +648,10 @@ impl NodeBuilder {
         relay_node: Option<crate::log::RelayNode>,
         member: Option<BoundMember<'_>>,
     ) -> Result<()> {
-        let (member_host, ownership) = member.map_or((None, Vec::new()), |member| {
-            (Some(member.host), member.peers)
-        });
+        let member_host = member.as_ref().map(|member| member.host);
+        if let Some(bound) = &member {
+            bound.validate()?;
+        }
         let publishers = member_host
             .map(|host| {
                 anyhow::ensure!(
@@ -563,15 +659,6 @@ impl NodeBuilder {
                         && self.enrolled_boot.is_none()
                         && self.region_tree.is_none(),
                     "a Fabric member cannot also use WAN media links"
-                );
-                let boot = host.boot();
-                anyhow::ensure!(
-                    ownership.len() <= crate::cluster::MAX_PROVISIONED_PEERS
-                        && ownership
-                            .iter()
-                            .all(|(spec, _)| spec.local.0 == boot.node_id()
-                                && spec.local.1.get() == boot.generation()),
-                    "ownership roster does not match the committed Fabric boot"
                 );
                 host.registrar()
                     .map_err(|error| anyhow::anyhow!("Fabric application edge: {error:?}"))
@@ -776,21 +863,14 @@ impl NodeBuilder {
         if let Some(node) = relay_node {
             controller.set_link_node(node);
         }
-        for (spec, port) in ownership {
-            #[cfg(not(feature = "sim"))]
-            let sessions = {
-                let adjacency = crate::cluster::regional::Adjacency::open(
-                    port, spec.local, spec.remote, None,
-                )
-                .await
-                .context("initializing ownership control")?;
-                let (sender, receiver) = pulsebeam_runtime::sync::mpsc::channel(1);
-                control_tasks.spawn(adjacency.run(clock_origin, sender, shutdown.child_token()));
-                receiver
-            };
-            #[cfg(feature = "sim")]
-            let sessions = port;
-            controller.add_ownership_peer(spec, sessions)?;
+        #[cfg(feature = "sim")]
+        let mut sim_regional_boot = self.sim_regional_boot;
+        if let Some(bound) = member {
+            bound.start_ownership(
+                &mut controller, &mut control_tasks, clock_origin, &shutdown,
+                #[cfg(feature = "sim")]
+                &mut sim_regional_boot,
+            ).await?;
         }
         let mut link_ids = workers..usize::MAX;
         let member = |(node, generation)| crate::cluster::mesh::Member { node, generation };
@@ -807,13 +887,15 @@ impl NodeBuilder {
         let mut sim_enrolled_ports = self.sim_enrolled_ports;
         if let Some((boot, enrolled)) = self.enrolled_boot {
             use crate::cluster::admission::{DiscoveryBroker, MediaCredentials};
+            let media = pulsebeam_link::wan::LocalIdentity::generate()
+                .map_err(|error| anyhow::anyhow!("generating regional DTLS credential: {error:?}"))?;
             #[cfg(not(feature = "sim"))]
             use crate::cluster::{mesh::LinkCost, regional::Adjacency};
             #[cfg(feature = "sim")]
-            if let Some(report) = self.sim_regional_boot {
+            if let Some(report) = sim_regional_boot {
                 let _ = report.send(SimRegionalBoot {
                     generation: boot.member.generation,
-                    media_leaf: boot.media.fingerprint(),
+                    boot_id: media.fingerprint().to_bytes(),
                 });
             }
             let tree = self.region_tree.as_ref().context("boot admission requires a region tree")?;
@@ -832,7 +914,7 @@ impl NodeBuilder {
                 let (cost, adjacency) = {
                     let config = peer.regional_control.take().context("enrolled adjacency requires regional TLS")?;
                     let cost = LinkCost::Fixed(config.link_cost);
-                    let adjacency = Adjacency::open_boot(config, boot.member, peer.remote.0, peer.authority_epoch, boot.media.fingerprint(), tree)
+                    let adjacency = Adjacency::open_boot(config, boot.member, peer.remote.0, peer.authority_epoch, media.fingerprint().to_bytes(), tree)
                         .await.context("initializing enrolled regional control adjacency")?;
                     (cost, adjacency)
                 };
@@ -849,7 +931,7 @@ impl NodeBuilder {
                     &mut executor, link_ids.next().context("Link identity exhausted")?, &fabric,
                     peer.listen, clock_origin, peer.protected_egress_bps, shutdown.child_token(),
                 ).await.context("starting enrolled Fabric WAN UDP")?;
-                let credentials = MediaCredentials::new(peer.transport, boot.media.clone(), boot.member.node, peer.remote.0);
+                let credentials = MediaCredentials::new(peer.transport, media.clone(), boot.member.node, peer.remote.0);
                 if scope.is_border() {
                     controller.add_enrolled_border(peer.remote.0, credentials, provisioner)?;
                 } else {
@@ -1089,7 +1171,7 @@ async fn run_sim_enrolled_sessions(
                 node: remote,
                 generation: boot.generation,
             },
-            media_leaf: boot.media_leaf,
+            boot_id: boot.boot_id,
             control,
         };
         pulsebeam_runtime::select! {

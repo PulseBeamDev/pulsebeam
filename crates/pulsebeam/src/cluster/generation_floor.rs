@@ -9,7 +9,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use pulsebeam_link::wan::Fingerprint;
 use pulsebeam_membership::NodeId;
 use serde::{Deserialize, Serialize};
 
@@ -46,14 +45,19 @@ struct DiskFloor {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum DiskSource {
-    Direct { media_leaf: Option<[u8; 32]> },
+    Direct {
+        // Preserve the existing serialized floor: a restart must never
+        // forget the exact identifier already committed for this generation.
+        #[serde(rename = "media_leaf")]
+        boot_id: Option<[u8; 32]>,
+    },
     Discovery,
 }
 
 impl From<DiskFloor> for Floor {
     fn from(floor: DiskFloor) -> Self {
         let source = match floor.source {
-            DiskSource::Direct { media_leaf } => Source::Direct { media_leaf },
+            DiskSource::Direct { boot_id } => Source::Direct { boot_id },
             DiskSource::Discovery => Source::Discovery,
         };
         Self {
@@ -68,7 +72,7 @@ impl TryFrom<Floor> for DiskFloor {
 
     fn try_from(floor: Floor) -> Result<Self> {
         let source = match floor.source {
-            Source::Direct { media_leaf } => DiskSource::Direct { media_leaf },
+            Source::Direct { boot_id } => DiskSource::Direct { boot_id },
             Source::Discovery => DiskSource::Discovery,
         };
         let generation =
@@ -110,7 +114,7 @@ impl Store {
                         node,
                         DiskFloor {
                             generation,
-                            source: DiskSource::Direct { media_leaf: None },
+                            source: DiskSource::Direct { boot_id: None },
                         },
                     )
                 })
@@ -180,6 +184,11 @@ impl Store {
         })
     }
 
+    #[cfg(not(all(test, feature = "cluster-tests")))]
+    pub(super) fn epoch(&self) -> [u8; 16] {
+        self.epoch
+    }
+
     pub(super) fn check_slots(
         &self,
         direct: impl IntoIterator<Item = (NodeId, NonZeroU64)>,
@@ -212,23 +221,23 @@ impl Store {
         &mut self,
         peer: NodeId,
         generation: NonZeroU64,
-        media_leaf: Fingerprint,
+        boot_id: [u8; 32],
     ) -> Result<bool> {
-        self.admit_with_sync(peer, generation, media_leaf, File::sync_all)
+        self.admit_with_sync(peer, generation, boot_id, File::sync_all)
     }
 
     fn admit_with_sync(
         &mut self,
         peer: NodeId,
         generation: NonZeroU64,
-        media_leaf: Fingerprint,
+        boot_id: [u8; 32],
         sync: impl Fn(&File) -> std::io::Result<()>,
     ) -> Result<bool> {
         self.advance(
             peer,
             Observation {
                 generation: generation.get(),
-                media_leaf: Some(media_leaf.to_bytes()),
+                boot_id: Some(boot_id),
             },
             sync,
         )
@@ -239,7 +248,7 @@ impl Store {
             proof.origin.node,
             Observation {
                 generation: proof.origin.generation.get(),
-                media_leaf: None,
+                boot_id: None,
             },
             File::sync_all,
         )
@@ -306,8 +315,8 @@ mod tests {
         NonZeroU64::new(value).unwrap_or(NonZeroU64::MIN)
     }
 
-    fn pin(byte: u8) -> Fingerprint {
-        Fingerprint::from_bytes([byte; 32])
+    fn pin(byte: u8) -> [u8; 32] {
+        [byte; 32]
     }
 
     #[test]
@@ -362,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn discovered_floor_is_durable_and_cannot_admit_a_media_pin() {
+    fn discovered_floor_is_durable_and_cannot_admit_a_direct_boot() {
         use crate::cluster::{
             boot_announcement::{Announcement, Scope},
             mesh::Member,

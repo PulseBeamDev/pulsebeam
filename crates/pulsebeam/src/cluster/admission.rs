@@ -2,11 +2,11 @@ use anyhow::{Context, Result};
 #[cfg(not(all(test, feature = "cluster-tests")))]
 use std::net::SocketAddr;
 
+use pulsebeam_link::PeerControl;
 #[cfg(not(all(test, feature = "cluster-tests")))]
-use pulsebeam_link::{NetworkPeer, wan};
 use pulsebeam_link::{
-    PeerControl,
-    wan::{Fingerprint, LocalIdentity},
+    NetworkPeer,
+    wan::{self, Fingerprint, LocalIdentity},
 };
 use pulsebeam_membership::NodeId;
 use pulsebeam_runtime::{
@@ -18,7 +18,7 @@ use super::{boot_announcement::VerifiedBoot, generation_floor::Store, mesh::Memb
 
 pub(crate) struct LocalBoot {
     pub(crate) member: Member,
-    pub(crate) media: LocalIdentity,
+    pub(crate) boot_id: [u8; 32],
     store: Store,
 }
 
@@ -61,14 +61,30 @@ impl MediaCredentials {
 
 impl LocalBoot {
     pub(super) fn new(member: Member, store: Store) -> Result<Self> {
-        let media = LocalIdentity::generate().map_err(|error| {
-            anyhow::anyhow!("generating ephemeral regional DTLS credential: {error:?}")
-        })?;
+        let mut boot_id = [0; 32];
+        rustls::crypto::aws_lc_rs::default_provider()
+            .secure_random
+            .fill(&mut boot_id)
+            .map_err(|_| anyhow::anyhow!("generating local ownership boot identity"))?;
         Ok(Self {
             member,
-            media,
+            boot_id,
             store,
         })
+    }
+
+    #[cfg(not(all(test, feature = "cluster-tests")))]
+    pub(crate) fn check_ownership<T>(&self, peers: &[(super::ReceiptPeer, T)]) -> Result<()> {
+        anyhow::ensure!(
+            !peers.is_empty()
+                && peers.iter().all(|(peer, _)| {
+                    peer.local == (self.member.node, self.member.generation)
+                        && peer.authority_epoch == self.store.epoch()
+                }),
+            "ownership enrollment does not match local boot and epoch"
+        );
+        self.store
+            .check_slots(peers.iter().map(|(peer, _)| peer.remote), [])
     }
 
     pub(crate) async fn admit_sessions(
@@ -84,7 +100,7 @@ impl LocalBoot {
 
 pub(crate) struct BootSession {
     pub(crate) peer: Member,
-    pub(crate) media_leaf: Fingerprint,
+    pub(crate) boot_id: [u8; 32],
     #[cfg(all(test, not(feature = "sim")))]
     pub(crate) session: [u8; 32],
     pub(crate) control: PeerControl,
@@ -192,7 +208,7 @@ async fn run(
         // Even if the lane closed while queued, remember an authenticated newer
         // boot. Its predecessor must not become eligible again after a connect flap.
         let peer = candidate.peer;
-        let pin = candidate.media_leaf;
+        let pin = candidate.boot_id;
         let (next, allowed) = task::spawn_blocking(move || {
             let permitted = store.admit(peer.node, peer.generation, pin);
             (store, permitted)
@@ -330,7 +346,7 @@ mod tests {
                     node,
                     generation: NonZeroU64::new(generation).unwrap(),
                 },
-                media_leaf: Fingerprint::from_bytes([pin; 32]),
+                boot_id: [pin; 32],
                 #[cfg(not(feature = "sim"))]
                 session: [pin; 32],
                 control,
@@ -381,13 +397,7 @@ mod tests {
         let (reconnect, _stream) = candidate(5, 5);
         tx.send(reconnect).await.ok().unwrap();
         drop(tx);
-        let accepted_pin = accepted
-            .recv()
-            .await
-            .unwrap()
-            .into_session()
-            .media_leaf
-            .to_bytes();
+        let accepted_pin = accepted.recv().await.unwrap().into_session().boot_id;
         assert_eq!(accepted_pin, [5; 32]);
         broker.await.unwrap().unwrap();
         assert!(accepted.recv().await.is_none());

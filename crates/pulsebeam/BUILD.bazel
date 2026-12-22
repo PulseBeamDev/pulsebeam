@@ -904,6 +904,7 @@ rust_test(
         "link::wan_host::tests::",
         "wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_close",
         "regional_control_is_ready_before_pinned_wan_media_delivery",
+        "admitted_ownership_boot_fences_the_old_lane_even_if_the_new_lane_closed",
         "control::lifecycle::tests::member::",
         "remote_member_opus_reaches_native_receivers_before_and_after_session_replacement",
         "remote_member_data_keeps_the_channel_across_session_replacement",

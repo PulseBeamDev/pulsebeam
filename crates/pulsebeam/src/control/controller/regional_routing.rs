@@ -192,7 +192,6 @@ pub(super) struct Routing {
     epoch: Instant,
     borders: BTreeMap<Member, Border>,
     enrolled_borders: BTreeMap<NodeId, EnrolledBorder>,
-    admitted_boots: Option<mpsc::Receiver<AdmittedBoot>>,
     discovery: Option<discovery::Discovery>,
     discovery_inbox: VecDeque<(Link, Box<[u8]>)>,
     inbox: VecDeque<(Link, Box<[u8]>)>,
@@ -697,7 +696,6 @@ impl ControllerActor {
             reads,
             borders: BTreeMap::new(),
             enrolled_borders: BTreeMap::new(),
-            admitted_boots: None,
             discovery: None,
             discovery_inbox: VecDeque::new(),
             inbox: VecDeque::new(),
@@ -828,15 +826,12 @@ impl ControllerActor {
         &mut self,
         admitted: mpsc::Receiver<AdmittedBoot>,
     ) -> anyhow::Result<()> {
-        let routing = self
-            .regional_routing
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("boot admission requires a region tree"))?;
         anyhow::ensure!(
-            routing.admitted_boots.is_none(),
-            "regional boot admission is already wired"
+            self.admitted_boots.is_none()
+                && (self.regional_routing.is_some() || self.lifecycle.member().is_some()),
+            "boot admission requires a single enrolled owner"
         );
-        routing.admitted_boots = Some(admitted);
+        self.admitted_boots = Some(admitted);
         Ok(())
     }
 
@@ -887,7 +882,9 @@ impl ControllerActor {
             }
             _ => None,
         };
-        let transport = slot.transport.pin(boot.media_leaf);
+        let transport = slot
+            .transport
+            .pin(pulsebeam_link::wan::Fingerprint::from_bytes(boot.boot_id));
         let host = slot.host.clone();
         let needs_media = routing
             .borders
@@ -913,10 +910,7 @@ impl ControllerActor {
 
     pub(super) fn drive_regional_boots(&mut self, now: Instant) {
         for _ in 0..ADMISSION_QUANTUM {
-            let Some(routing) = &mut self.regional_routing else {
-                break;
-            };
-            let Some(boot) = routing
+            let Some(boot) = self
                 .admitted_boots
                 .as_mut()
                 .and_then(|rx| rx.try_recv().ok())
@@ -924,10 +918,15 @@ impl ControllerActor {
                 break;
             };
             let peer = boot.peer();
-            if !routing.admit_boot(peer) {
-                continue;
-            }
-            let installed = if routing.enrolled_borders.contains_key(&peer.node) {
+            let border = if let Some(routing) = &mut self.regional_routing {
+                if !routing.admit_boot(peer) {
+                    continue;
+                }
+                routing.enrolled_borders.contains_key(&peer.node)
+            } else {
+                false
+            };
+            let installed = if border {
                 self.admit_border_boot(boot.into_session())
             } else {
                 self.admit_ownership_boot(boot, now)

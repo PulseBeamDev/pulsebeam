@@ -89,6 +89,23 @@ impl MemberBoot {
     pub fn generation(&self) -> u64 {
         self.0.generation
     }
+
+    #[cfg(all(test, not(any(feature = "sim", feature = "cluster-tests"))))]
+    pub(crate) fn enroll_fixture(
+        &self,
+        directory: &std::path::Path,
+        epoch: [u8; 16],
+        remote: (pulsebeam_membership::NodeId, std::num::NonZeroU64),
+    ) -> Result<admission::LocalBoot> {
+        generation_floor::Store::enroll(directory, &self.0, epoch, [remote], [])?;
+        admission::LocalBoot::new(
+            mesh::Member {
+                node: self.node_id(),
+                generation: self.generation().try_into()?,
+            },
+            generation_floor::Store::open(directory, &self.0, epoch)?,
+        )
+    }
 }
 
 pub(crate) struct Service {
@@ -346,7 +363,7 @@ mod tests {
     }
 
     #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-    async fn enrolled_startup_rotates_media_leaf_without_reprovisioning() {
+    async fn enrolled_startup_rotates_boot_identity_without_reprovisioning() {
         use declarations::Role;
         use pulsebeam_core::auth::ApiSigningKey;
         use pulsebeam_membership::NodeId;
@@ -415,7 +432,7 @@ mod tests {
         let (first, member) = Service::start(options.clone()).await.unwrap();
         let first_boot = first.boot.as_ref().unwrap();
         let prior = first_boot.member;
-        let old_leaf = first_boot.media.fingerprint();
+        let old_id = first_boot.boot_id;
         assert_eq!(prior.node, local);
         assert!(options.clone().enroll_regional_boots().await.is_err());
         assert_eq!(member.node_id(), prior.node);
@@ -427,7 +444,7 @@ mod tests {
         let current = restarted.boot.as_ref().unwrap();
         assert_eq!(current.member.node, local);
         assert_eq!(current.member.generation.get(), prior.generation.get() + 1);
-        assert_ne!(current.media.fingerprint(), old_leaf);
+        assert_ne!(current.boot_id, old_id);
         restarted.finish().await.unwrap();
     }
 

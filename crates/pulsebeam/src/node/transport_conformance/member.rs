@@ -89,6 +89,7 @@ async fn exercise() -> Result<()> {
         BoundMember {
             host: &origin,
             peers: vec![],
+            enrollment: None,
         },
         stop.clone(),
     )
@@ -204,7 +205,14 @@ async fn exercise() -> Result<()> {
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn ownership_peers_admit_sdk_clients_and_exchange_fabric_data() -> Result<()> {
     pulsebeam_runtime::task::LocalSet::new()
-        .run_until(exchange())
+        .run_until(exchange(false))
+        .await
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn enrolled_ownership_survives_independent_fabric_replacement() -> Result<()> {
+    pulsebeam_runtime::task::LocalSet::new()
+        .run_until(exchange(true))
         .await
 }
 
@@ -219,7 +227,7 @@ fn observed(
     PublicationId::try_from_bytes(record.publication_id.as_slice().try_into().ok()?).ok()
 }
 
-async fn exchange() -> Result<()> {
+async fn exchange(enrolled: bool) -> Result<()> {
     use crate::cluster::{ReceiptPeer, fabric::provision::Host as MemberHost};
     use crate::control::controller::peer_ownership::provisioned::tests::{
         control_ports, issue_control_identities,
@@ -263,12 +271,13 @@ async fn exchange() -> Result<()> {
         BoundMember {
             host,
             peers: vec![(spec, port)],
+            enrollment: None,
         }
     };
-    let first_member = member(
+    let mut first_member = member(
         &hosts[0], first_port, first_id, second_id, &keys[0], &keys[1],
     );
-    let second_member = member(
+    let mut second_member = member(
         &hosts[1],
         second_port,
         second_id,
@@ -276,6 +285,18 @@ async fn exchange() -> Result<()> {
         &keys[1],
         &keys[0],
     );
+    if enrolled {
+        first_member.enrollment = Some(
+            hosts[0]
+                .boot()
+                .enroll_fixture(paths[0], [4; 16], second_id)?,
+        );
+        second_member.enrollment = Some(
+            hosts[1]
+                .boot()
+                .enroll_fixture(paths[1], [4; 16], first_id)?,
+        );
+    }
     let stop = CancellationToken::new();
     let (first, addr_a, control_a, node_a) = bind_sdk(first_member, stop.clone()).await?;
     let (second, addr_b, control_b, node_b) = bind_sdk(second_member, stop.clone()).await?;
@@ -338,8 +359,15 @@ async fn exchange() -> Result<()> {
             data_a,
             data_b,
         };
-        data.exchange().await?;
         let reverse = observed(&*low()?, 2).context("missing reverse declaration")?;
+        // Receiver installation is local. A packet captured before Demand
+        // reaches its publisher must not be replayed to the new receiver.
+        while low()?.demands().upstream(id).is_none()
+            || high()?.demands().upstream(reverse).is_none()
+        {
+            pulsebeam_runtime::task::yield_now().await;
+        }
+        data.exchange().await?;
         let idle =
             || {
                 let a = low()?;
@@ -348,10 +376,6 @@ async fn exchange() -> Result<()> {
                     a.demands().upstream(p).is_none() && b.demands().upstream(p).is_none()
                 }))
             };
-        let old = low()?
-            .region()
-            .session(2)
-            .context("missing Fabric session")?;
         let active = || {
             high()
                 .ok()?
@@ -378,23 +402,29 @@ async fn exchange() -> Result<()> {
             received(&data.data_b.receiver, &data.sender_a, BOTH)
         )?;
         data.data_b.receiver.close().await?;
-        let ticket = hosts[0].disable(1, 2, fabric_event)?;
-        while high()?.region().session(1).is_some() {
-            pulsebeam_runtime::task::yield_now().await;
+        for round in 0..2 {
+            let old = low()?
+                .region()
+                .session(2)
+                .context("missing Fabric session")?;
+            let ticket = hosts[0].disable(1, 2, fabric_event)?;
+            while high()?.region().session(1).is_some() {
+                pulsebeam_runtime::task::yield_now().await;
+            }
+            ensure!(idle()?);
+            ensure!(
+                matches!(left.ownership_ready().await, Ok(true))
+                    && matches!(right.ownership_ready().await, Ok(true))
+            );
+            hosts[0].restore(ticket, 1232, 1232, fabric_event)?;
+            while low()?.demands().upstream(id).is_none() {
+                pulsebeam_runtime::task::yield_now().await;
+            }
+            ensure!(low()?.region().session(2).is_some_and(|key| key != old));
+            let probe = format!("replacement session, continuing output {round}").into_bytes();
+            data.data_a.sender.send(probe.clone()).await?;
+            received(&fanout, &data.sender_a, &probe).await?;
         }
-        ensure!(idle()?);
-        ensure!(
-            matches!(left.ownership_ready().await, Ok(true))
-                && matches!(right.ownership_ready().await, Ok(true))
-        );
-        hosts[0].restore(ticket, 1232, 1232, fabric_event)?;
-        while low()?.demands().upstream(id).is_none() {
-            pulsebeam_runtime::task::yield_now().await;
-        }
-        ensure!(low()?.region().session(2).is_some_and(|key| key != old));
-        const AGAIN: &[u8] = b"replacement session, continuing output";
-        data.data_a.sender.send(AGAIN.to_vec()).await?;
-        received(&fanout, &data.sender_a, AGAIN).await?;
         pulsebeam_runtime::try_join!(data.data_a.receiver.close(), fanout.close())?;
         while !idle()? || low()?.declarations().supply(reverse).is_some() {
             pulsebeam_runtime::task::yield_now().await;

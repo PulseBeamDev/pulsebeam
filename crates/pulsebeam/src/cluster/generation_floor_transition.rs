@@ -6,7 +6,7 @@ use vstd::prelude::*;
 verus! {
 #[derive(Clone, Copy)]
 pub enum Source {
-    Direct { media_leaf: Option<[u8; 32]> },
+    Direct { boot_id: Option<[u8; 32]> },
     Discovery,
 }
 
@@ -19,7 +19,7 @@ pub struct Floor {
 #[derive(Clone, Copy)]
 pub struct Observation {
     pub generation: u64,
-    pub media_leaf: Option<[u8; 32]>,
+    pub boot_id: Option<[u8; 32]>,
 }
 
 pub enum Decision {
@@ -33,18 +33,18 @@ pub open spec fn pins_match(pin: [u8; 32], candidate: [u8; 32]) -> bool {
 }
 
 pub open spec fn reuse(prior: Option<Floor>, incoming: Observation) -> bool {
-    prior is Some && prior->Some_0.generation == incoming.generation && match (prior->Some_0.source, incoming.media_leaf) {
+    prior is Some && prior->Some_0.generation == incoming.generation && match (prior->Some_0.source, incoming.boot_id) {
         (Source::Discovery, None) => true,
-        (Source::Direct { media_leaf: Some(pin) }, Some(candidate)) => pins_match(pin, candidate),
+        (Source::Direct { boot_id: Some(pin) }, Some(candidate)) => pins_match(pin, candidate),
         _ => false,
     }
 }
 
 pub open spec fn advance(prior: Option<Floor>, incoming: Observation) -> bool {
-    prior is Some && match (prior->Some_0.source, incoming.media_leaf) {
+    prior is Some && match (prior->Some_0.source, incoming.boot_id) {
         (Source::Discovery, None) => prior->Some_0.generation < incoming.generation,
-        (Source::Direct { media_leaf: None }, Some(_)) => prior->Some_0.generation <= incoming.generation,
-        (Source::Direct { media_leaf: Some(pin) }, Some(candidate)) =>
+        (Source::Direct { boot_id: None }, Some(_)) => prior->Some_0.generation <= incoming.generation,
+        (Source::Direct { boot_id: Some(pin) }, Some(candidate)) =>
             prior->Some_0.generation < incoming.generation && !pins_match(pin, candidate),
         _ => false,
     }
@@ -53,8 +53,8 @@ pub open spec fn advance(prior: Option<Floor>, incoming: Observation) -> bool {
 pub open spec fn next_floor(incoming: Observation) -> Floor {
     Floor {
         generation: incoming.generation,
-        source: if incoming.media_leaf is Some {
-            Source::Direct { media_leaf: incoming.media_leaf }
+        source: if incoming.boot_id is Some {
+            Source::Direct { boot_id: incoming.boot_id }
         } else {
             Source::Discovery
         },
@@ -72,7 +72,7 @@ pub fn decide(prior: Option<Floor>, incoming: Observation) -> (decision: Decisio
         return Decision::Reject;
     }
     let generation = incoming.generation;
-    match (old.source, incoming.media_leaf) {
+    match (old.source, incoming.boot_id) {
         (Source::Discovery, None) => {
             if generation == old.generation {
                 Decision::Reuse
@@ -80,7 +80,7 @@ pub fn decide(prior: Option<Floor>, incoming: Observation) -> (decision: Decisio
                 Decision::Write(Floor { generation, source: Source::Discovery })
             }
         }
-        (Source::Direct { media_leaf: prior_pin }, Some(pin)) => {
+        (Source::Direct { boot_id: prior_pin }, Some(pin)) => {
             if let Some(prior) = prior_pin {
                 if generation == old.generation {
                     return if prior == pin { Decision::Reuse } else { Decision::Reject };
@@ -89,7 +89,7 @@ pub fn decide(prior: Option<Floor>, incoming: Observation) -> (decision: Decisio
                     return Decision::Reject;
                 }
             }
-            Decision::Write(Floor { generation, source: Source::Direct { media_leaf: Some(pin) } })
+            Decision::Write(Floor { generation, source: Source::Direct { boot_id: Some(pin) } })
         }
         _ => Decision::Reject,
     }

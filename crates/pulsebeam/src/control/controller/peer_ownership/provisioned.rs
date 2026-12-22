@@ -67,6 +67,7 @@ enum Transport {
     #[cfg(test)]
     CatalogFixture,
     Ownership(mpsc::Receiver<PeerControl>),
+    Admitted(Option<PeerControl>),
     Wan(WanHost),
     Regional {
         port: ControlPort,
@@ -124,6 +125,11 @@ impl Transport {
             Self::Ownership(sessions) => sessions
                 .try_recv()
                 .ok()
+                .filter(PeerControl::is_ready)
+                .map(|lane| (None, lane))
+                .ok_or(LinkError::Closed),
+            Self::Admitted(lane) => lane
+                .take()
                 .filter(PeerControl::is_ready)
                 .map(|lane| (None, lane))
                 .ok_or(LinkError::Closed),
@@ -1530,7 +1536,7 @@ impl ControllerActor {
     pub(crate) fn add_ownership_peer(
         &mut self,
         spec: ReceiptPeer,
-        sessions: mpsc::Receiver<PeerControl>,
+        sessions: Option<mpsc::Receiver<PeerControl>>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.lifecycle
@@ -1539,7 +1545,11 @@ impl ControllerActor {
                 .is_some(),
             "ownership peer has no provisioned Fabric origin"
         );
-        self.register_receipt_peer(spec, Transport::Ownership(sessions), None)
+        let transport = match sessions {
+            Some(sessions) => Transport::Ownership(sessions),
+            None => Transport::Admitted(None),
+        };
+        self.register_receipt_peer(spec, transport, None)
     }
 
     fn register_provisioned_peer<T>(
@@ -1631,11 +1641,15 @@ impl ControllerActor {
             .iter_mut()
             .find(|peer| peer.remote.0 == boot.peer.node)
             .ok_or_else(|| anyhow::anyhow!("admitted boot has no ownership slot"))?;
-        let Transport::Regional { port, media } = &mut peer.transport else {
-            anyhow::bail!("admitted ownership boot requires regional control");
-        };
-        let ControlSessions::Enrolled { lane, credentials } = &mut port.sessions else {
-            anyhow::bail!("admitted ownership boot requires an enrolled slot");
+        let (lane, carrier) = match &mut peer.transport {
+            Transport::Admitted(lane) => (lane, None),
+            Transport::Regional { port, media } => {
+                let ControlSessions::Enrolled { lane, credentials } = &mut port.sessions else {
+                    anyhow::bail!("admitted ownership boot requires an enrolled slot");
+                };
+                (lane, Some((credentials, media)))
+            }
+            _ => anyhow::bail!("admitted ownership boot requires an enrolled slot"),
         };
         let generation = boot.peer.generation;
         if generation < peer.remote.1 {
@@ -1658,7 +1672,10 @@ impl ControllerActor {
             peer.last_stream = 0;
             superseded = peer.association.take();
         }
-        media.peer = Some(credentials.pin(boot.media_leaf));
+        if let Some((credentials, media)) = carrier {
+            media.peer =
+                Some(credentials.pin(pulsebeam_link::wan::Fingerprint::from_bytes(boot.boot_id)));
+        }
         *lane = boot.control.is_ready().then_some(boot.control);
         peer.next_step = now;
         if let Some(old) = superseded {
