@@ -105,7 +105,8 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
                 assert_eq!((owner, p), (1, id));
                 mask.set(bits);
             }
-            Event::Delivery(delivery, actual) => {
+            Event::Delivery(delivery, image) => {
+                let actual = image.original().unwrap();
                 assert_eq!(delivery.selected.publication, id);
                 let expected = qualified(u32::try_from(actual.position.get()).unwrap());
                 assert_eq!(actual, expected.original().unwrap());

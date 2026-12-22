@@ -206,7 +206,10 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
                     marker,
                     timestamp: 4,
                 },
-                &[],
+                &[pulsebeam_core::fabric::Extension {
+                    kind: pulsebeam_core::fabric::ExtensionKind::AbsoluteCaptureTime,
+                    value: &[1; 8],
+                }],
                 b"first".as_slice(),
             )
             .unwrap()
@@ -219,6 +222,7 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
             |output| Grant::subscribe(selector.clone(), Target { output, ..target }, 1, |_| true);
         let mut delivered = Vec::new();
         let mut timestamps = Vec::new();
+        let mut held = Vec::new();
         let mut emit = |owner, event: Event<'_>| match event {
             Event::Control(Output::Publisher(p, m)) => {
                 assert_eq!((owner, p), (origin, publication));
@@ -235,7 +239,8 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
                 }
             }
             Event::Delivery(_, actual) if owner == origin => {
-                timestamps.push(actual.timestamp);
+                timestamps.push(actual.header().timestamp);
+                held.push(actual.clone());
                 // A join downstream during this callback starts with the next original.
                 host.submit(
                     leaf,
@@ -246,10 +251,12 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
             }
             Event::Delivery(delivery, actual) => {
                 assert_eq!((owner, delivery.target.consumer), (leaf, viewer));
-                assert_eq!(actual.payload, packet.payload());
-                timestamps.push(actual.timestamp);
-                delivered.push((delivery.target.output, actual.position));
-                if actual.position == 1u32.into() {
+                assert_eq!(actual.payload(), packet.payload());
+                assert!(actual.wan_received_bytes().is_none());
+                timestamps.push(actual.header().timestamp);
+                delivered.push((delivery.target.output, actual.header().position));
+                held.push(actual.clone());
+                if actual.header().position == 1u32.into() {
                     // The other output was eligible at admission. Revoke it while
                     // the same packet is waiting behind the first callback.
                     host.submit(leaf, Input::Release(later), |_, _| {}).unwrap();
@@ -352,7 +359,8 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         assert_eq!(mask.get(), 1);
         host.originate(origin, publication, &packet, &mut emit)
             .unwrap();
-        host.originate(origin, publication, &image(2, true), &mut emit)
+        let second = image(2, true);
+        host.originate(origin, publication, &second, &mut emit)
             .unwrap();
         host.submit(leaf, Input::Release(late_join), &mut emit)
             .unwrap();
@@ -369,6 +377,11 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
                 .supply(publication)
                 .is_none()
         );
+        assert_eq!(held[0].payload().as_ptr(), held[1].payload().as_ptr());
+        assert_eq!(held[2].payload().as_ptr(), held[3].payload().as_ptr());
+        assert_eq!(held[2].payload().as_ptr(), second.payload().as_ptr());
+        assert_eq!(second.extensions().count(), 1);
+        assert!(held.iter().all(|image| image.extensions().next().is_none()));
         assert_eq!(timestamps[0], timestamps[1]);
         assert_eq!(timestamps[2], timestamps[3]);
         assert_eq!(

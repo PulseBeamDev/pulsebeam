@@ -825,21 +825,7 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             payload: b"event",
             ..packet
         };
-        let image = |original: Original<'_>| {
-            use pulsebeam_core::fabric::{FabricPacket, Header};
-            FabricPacket::new(
-                Header {
-                    profile: original.profile,
-                    marker: original.marker,
-                    position: original.position,
-                    timestamp: original.timestamp,
-                },
-                &[],
-                original.payload,
-            )
-            .unwrap()
-            .copy_payload()
-        };
+        let image = |original: Original<'_>| original.copy_packet().unwrap();
         let emit = |owner, event: Event<'_>| {
             match event {
                 Event::Control(Output::Publisher(id, mask)) if id == sent => {
@@ -876,7 +862,12 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                         copies.borrow_mut().push((owner, item.ssrc, item.index));
                     }
                 }
-                Event::Delivery(delivery, actual) => {
+                Event::Delivery(delivery, image) => {
+                    let actual = image.original().unwrap();
+                    assert_eq!(
+                        usize::from(image.wan_received_bytes().unwrap().get()),
+                        Budget::MAX.packet_len(actual, false).unwrap()
+                    );
                     assert_eq!(delivery.target, target);
                     let (expected, id) = if owner == a {
                         (reply, back)

@@ -26,10 +26,10 @@ impl Media {
         self.arrival.id
     }
 
-    pub fn deliver(mut self, router: &Routing, mut submit: impl FnMut(Recipient, Original<'_>)) {
+    pub fn deliver(self, router: &Routing, mut submit: impl FnMut(Recipient, Original<'_>)) {
         let id = self.arrival.id;
-        if let Some((packet, recipients)) = self.take_current(router) {
-            for recipient in recipients {
+        if let Some(packet) = self.arrival.current(&router.demands, router.budget) {
+            for recipient in self.recipients {
                 if recipient.current(router, id, packet.dd) {
                     submit(recipient, packet);
                 }
@@ -37,12 +37,12 @@ impl Media {
         }
     }
 
-    pub(in crate::cluster::fabric) fn take_current(
-        &mut self,
+    pub(in crate::cluster::fabric) fn into_current(
+        self,
         router: &Routing,
-    ) -> Option<(Original<'_>, Vec<Recipient>)> {
-        let packet = self.arrival.current(&router.demands, router.budget)?;
-        Some((packet, std::mem::take(&mut self.recipients)))
+    ) -> Option<(pulsebeam_core::fabric::OwnedPacket, Vec<Recipient>)> {
+        let packet = self.arrival.into_image(&router.demands, router.budget)?;
+        Some((packet, self.recipients))
     }
 }
 

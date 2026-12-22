@@ -11,7 +11,7 @@ use crate::cluster::fabric::{
 };
 use anyhow::{Context, ensure};
 use pulsebeam_core::fabric::{
-    Profile,
+    OwnedPacket, Profile,
     canonical::{Dependencies, Original, Position},
 };
 use pulsebeam_runtime::sync::{CancellationToken, FuturesUnordered, watch};
@@ -27,7 +27,7 @@ mod rotation;
 #[derive(Debug)]
 pub enum Event<'a> {
     Control(Output),
-    Delivery(Delivery, Original<'a>),
+    Delivery(Delivery, &'a OwnedPacket),
     Failure(Error),
     Stopped {
         remote: u64,
@@ -431,11 +431,11 @@ impl Host {
                 return Ok(());
             };
             match event {
-                Event::Control(Output::Media(mut media)) => {
+                Event::Control(Output::Media(media)) => {
                     let id = media.publication();
-                    let current = media.take_current(&self.owner(local)?.borrow());
-                    if let Some((packet, recipients)) = current {
-                        self.forward((local, id), packet, recipients, &mut queue, emit)?;
+                    let current = media.into_current(&self.owner(local)?.borrow());
+                    if let Some((image, recipients)) = current {
+                        self.forward((local, id), &image, recipients, &mut queue, emit)?;
                     }
                 }
                 Event::Control(Output::Publisher(id, selection)) => {
@@ -461,13 +461,14 @@ impl Host {
         &self,
         local: u64,
         id: PublicationId,
-        image: &pulsebeam_core::fabric::OwnedPacket,
+        image: &OwnedPacket,
         emit: impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
         self.publish(
             local,
             id,
             image.original().map_err(Error::InvalidPacket)?,
+            Some(image),
             emit,
         )
     }
@@ -493,6 +494,7 @@ impl Host {
                 dd: Dependencies::NONE,
                 payload: datagram,
             },
+            None,
             emit,
         )
     }
@@ -502,6 +504,7 @@ impl Host {
         local: u64,
         id: PublicationId,
         mut packet: Original<'_>,
+        source: Option<&OwnedPacket>,
         mut emit: impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
         let mut recipients = Vec::new();
@@ -514,7 +517,14 @@ impl Host {
                 })?;
         let mut queue = Pending::default();
         enqueue(&mut queue, local, updates);
-        self.forward((local, id), packet, recipients, &mut queue, &mut emit)?;
+        if !recipients.is_empty() {
+            let image = match source {
+                Some(image) => image.canonical_image(packet.timestamp),
+                None => packet.copy_packet(),
+            }
+            .map_err(Error::InvalidPacket)?;
+            self.forward((local, id), &image, recipients, &mut queue, &mut emit)?;
+        }
         self.flush(queue, &mut emit)
     }
 
@@ -523,11 +533,12 @@ impl Host {
     fn forward(
         &self,
         (local, id): (u64, PublicationId),
-        packet: Original<'_>,
+        image: &OwnedPacket,
         recipients: Vec<Recipient>,
         queue: &mut Pending,
         emit: &mut impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
+        let packet = image.original().map_err(Error::InvalidPacket)?;
         // Finish admission across gateways before any callback can add
         // recipients. A callback can still revoke a later delivery.
         let mut pending: Vec<_> = recipients.into_iter().map(|r| (local, r)).collect();
@@ -558,7 +569,7 @@ impl Host {
             if let Recipient::Local(delivery) = recipient
                 && recipient.current(&self.owner(from)?.borrow(), id, packet.dd)
             {
-                emit(from, Event::Delivery(delivery, packet));
+                emit(from, Event::Delivery(delivery, image));
             }
         }
         Ok(())

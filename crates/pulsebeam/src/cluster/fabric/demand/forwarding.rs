@@ -39,19 +39,35 @@ impl std::fmt::Debug for Arrival {
     }
 }
 impl Arrival {
+    fn binding(&self, demands: &Demands) -> Option<super::Binding> {
+        let (source, request) = demands.upstream(self.id)?;
+        if source != Source::Remote(Port::Peer(self.key)) {
+            return None;
+        }
+        request.binding
+    }
+
     pub(in crate::cluster::fabric) fn current(
         &self,
         demands: &Demands,
         budget: Budget,
     ) -> Option<Original<'_>> {
-        let (source, request) = demands.upstream(self.id)?;
-        if source != Source::Remote(Port::Peer(self.key)) {
-            return None;
-        }
         Some(
-            request
-                .binding?
+            self.binding(demands)?
                 .decode(budget, &self.datagram.bytes)
+                .ok()?
+                .0,
+        )
+    }
+
+    pub(in crate::cluster::fabric) fn into_image(
+        self,
+        demands: &Demands,
+        budget: Budget,
+    ) -> Option<pulsebeam_core::fabric::OwnedPacket> {
+        Some(
+            self.binding(demands)?
+                .decode_owned(budget, self.datagram.bytes.into())
                 .ok()?
                 .0,
         )

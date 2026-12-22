@@ -166,7 +166,16 @@ async fn exercise(
                 );
             }
             Event::Control(Output::Local(_)) => (),
-            Event::Delivery(d, packet) => {
+            Event::Delivery(d, image) => {
+                let packet = image.original().unwrap();
+                // Only N=5 crossed as RTX. Account for its OSN and tag even
+                // though the endpoint sees the normalized primary payload.
+                assert_eq!(
+                    usize::from(image.wan_received_bytes().unwrap().get()),
+                    pulsebeam_core::fabric::canonical::Budget::MAX
+                        .packet_len(packet, packet.position.get() == 5)
+                        .unwrap()
+                );
                 assert_eq!(d.selected.publication, other);
                 assert_eq!(packet.profile, peer.profile);
                 assert!(packet.marker);
