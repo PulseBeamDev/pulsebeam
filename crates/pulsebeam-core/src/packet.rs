@@ -2,7 +2,7 @@ use std::{fmt, ops::Range};
 
 const MAX_RTP_CSRC: usize = 15;
 const MAX_RTP_EXTENSION_BYTES: usize = 16 * 1024;
-const MAX_RTCP_PACKET_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_RTCP_PACKET_BYTES: usize = 64 * 1024;
 const MAX_RTCP_REPORT_BLOCKS: usize = 256;
 const MAX_RTCP_COMPOUND_BYTES: usize = MAX_RTCP_PACKET_BYTES * MAX_RTCP_REPORT_BLOCKS;
 

@@ -174,35 +174,126 @@ pub fn encode(
     count: usize,
     metrics: impl Iterator<Item = (usize, Status)>,
 ) -> Result<Vec<u8>, PacketError> {
-    if count > MAX_METRICS {
-        return Err(PacketError::TooManyItems);
+    let mut packet = Encoder::new(sender_ssrc);
+    packet.push(ssrc, begin, count, metrics)?;
+    packet.finish(timestamp)
+}
+
+/// One FMT 11 packet. Each block is padded independently of the others.
+pub struct Encoder {
+    bytes: Vec<u8>,
+}
+
+impl Encoder {
+    pub fn new(sender_ssrc: u32) -> Self {
+        let mut bytes = vec![0x8b, 205, 0, 0];
+        bytes.extend(sender_ssrc.to_be_bytes());
+        Self { bytes }
     }
-    let size = SINGLE_BLOCK_OVERHEAD.saturating_add(count.next_multiple_of(2).saturating_mul(2));
-    let words =
-        u16::try_from((size / 4).saturating_sub(1)).map_err(|_| PacketError::InvalidLength)?;
-    let count = u16::try_from(count).map_err(|_| PacketError::TooManyItems)?;
-    let mut bytes = Vec::with_capacity(size);
-    bytes.extend([0x8b, 205]);
-    bytes.extend(words.to_be_bytes());
-    bytes.extend(sender_ssrc.to_be_bytes());
-    bytes.extend(ssrc.to_be_bytes());
-    bytes.extend(begin.to_be_bytes());
-    bytes.extend(count.to_be_bytes());
-    bytes.resize(size.saturating_sub(4), 0);
-    let (slots, _) = bytes
-        .get_mut(16..)
-        .ok_or(PacketError::InvalidLength)?
-        .as_chunks_mut::<2>();
-    for (index, metric) in metrics {
-        if index >= usize::from(count) {
+
+    pub fn push(
+        &mut self,
+        ssrc: u32,
+        begin: u16,
+        count: usize,
+        metrics: impl Iterator<Item = (usize, Status)>,
+    ) -> Result<(), PacketError> {
+        if count > MAX_METRICS {
+            return Err(PacketError::TooManyItems);
+        }
+        let size = self
+            .bytes
+            .len()
+            .saturating_add(8)
+            .saturating_add(count.next_multiple_of(2).saturating_mul(2));
+        if size.saturating_add(4) > crate::packet::MAX_RTCP_PACKET_BYTES {
             return Err(PacketError::InvalidLength);
         }
-        let slot = slots.get_mut(index).ok_or(PacketError::InvalidLength)?;
-        if *slot != [0, 0] {
-            return Err(PacketError::InvalidValue);
+        // Length in words minus one, including the trailing report timestamp.
+        let words = u16::try_from(size / 4).map_err(|_| PacketError::InvalidLength)?;
+        let count = u16::try_from(count).map_err(|_| PacketError::TooManyItems)?;
+        let previous = self.bytes.len();
+        self.bytes.extend(ssrc.to_be_bytes());
+        self.bytes.extend(begin.to_be_bytes());
+        self.bytes.extend(count.to_be_bytes());
+        let start = self.bytes.len();
+        self.bytes.resize(size, 0);
+        let slots = self
+            .bytes
+            .get_mut(start..)
+            .ok_or(PacketError::InvalidLength)?
+            .as_chunks_mut::<2>()
+            .0;
+        for (index, metric) in metrics {
+            let result = slots
+                .get_mut(index)
+                .filter(|_| index < usize::from(count))
+                .ok_or(PacketError::InvalidLength)
+                .and_then(|slot| {
+                    if *slot != [0, 0] {
+                        return Err(PacketError::InvalidValue);
+                    }
+                    *slot = metric.encode()?.to_be_bytes();
+                    Ok(())
+                });
+            if let Err(error) = result {
+                self.bytes.truncate(previous);
+                return Err(error);
+            }
         }
-        *slot = metric.encode()?.to_be_bytes();
+        self.bytes
+            .get_mut(2..4)
+            .ok_or(PacketError::InvalidLength)?
+            .copy_from_slice(&words.to_be_bytes());
+        Ok(())
     }
-    bytes.extend(timestamp.to_be_bytes());
-    Ok(bytes)
+
+    pub fn finish(mut self, timestamp: u32) -> Result<Vec<u8>, PacketError> {
+        if self.bytes.len() == 8 {
+            return Err(PacketError::InvalidLength);
+        }
+        self.bytes.extend(timestamp.to_be_bytes());
+        Ok(self.bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_counts_exclude_padding_and_failed_blocks_leave_no_bytes() {
+        let mut encoder = Encoder::new(17);
+        let status = Status::Received {
+            ecn: 3,
+            arrival_offset: ArrivalOffset::Ticks(7),
+        };
+        for count in 0..4 {
+            encoder
+                .push(42, 65535, count, (0..count).map(|i| (i, status)))
+                .unwrap();
+            assert!(
+                encoder
+                    .push(7, 0, 1, [(0, status), (1, status)].into_iter())
+                    .is_err()
+            );
+        }
+        let bytes = encoder.finish(88).unwrap();
+        assert_eq!(bytes.len(), 12 + 4 * 8 + 4 + 4 + 8);
+        let packet = crate::packet::RtcpCompound::parse(&bytes)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let report = Report::parse(packet).unwrap();
+        assert_eq!(
+            (report.sender_ssrc, report.timestamp, report.status_count),
+            (17, 88, 6)
+        );
+        assert_eq!(report.blocks().count(), 4);
+        for (count, block) in report.blocks().enumerate() {
+            assert_eq!((block.ssrc, block.begin_sequence), (42, 65535));
+            assert_eq!(block.statuses().collect::<Vec<_>>(), vec![status; count]);
+        }
+    }
 }

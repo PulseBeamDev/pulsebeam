@@ -810,6 +810,11 @@ impl ReportBlock {
     pub fn receiver_report(self, receiver_ssrc: u32) -> Vec<u8> {
         let mut packet = vec![0x81, 201, 0, 7];
         packet.extend_from_slice(&receiver_ssrc.to_be_bytes());
+        self.append(&mut packet);
+        packet
+    }
+
+    fn append(self, packet: &mut Vec<u8>) {
         packet.extend_from_slice(&self.ssrc.to_be_bytes());
         packet.push(self.fraction_lost);
         let [_, high, middle, low] = self
@@ -825,8 +830,17 @@ impl ReportBlock {
         ] {
             packet.extend_from_slice(&word.to_be_bytes());
         }
-        packet
     }
+}
+
+pub fn receiver_report(ssrc: u32, blocks: &[ReportBlock]) -> Option<Vec<u8>> {
+    let count = u8::try_from(blocks.len()).ok().filter(|n| *n <= 31)?;
+    let mut packet = vec![0x80 | count, 201, 0, count.checked_mul(6)?.checked_add(1)?];
+    packet.extend(ssrc.to_be_bytes());
+    for block in blocks {
+        block.append(&mut packet);
+    }
+    Some(packet)
 }
 
 pub fn pli(receiver_ssrc: u32, source_ssrc: u32) -> [u8; 12] {
