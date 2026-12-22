@@ -217,13 +217,17 @@ fn provisioned_wan_opaque_audio_preserves_samples() -> anyhow::Result<()> {
 }
 
 #[test]
-fn regional_wan_layered_opaque_matches_vp9() -> anyhow::Result<()> {
-    let run = |custom| {
+fn regional_wan_layered_opaque_repair_is_hop_local() -> anyhow::Result<()> {
+    let run = |position| {
         let (result, mut trace) = tokio::sync::oneshot::channel();
-        prove_provisioned_lite(LiteCase::Layered(custom, result))?;
+        prove_provisioned_lite(LiteCase::Layered(position, result))?;
         anyhow::Ok(trace.try_recv()?)
     };
-    paired::compare(run(false)?, run(true)?);
+    let miss = run(None)?;
+    let hit = run(Some(
+        miss.dropped_offset.context("missing evicted position")?,
+    ))?;
+    paired::compare_before_loss(&miss, &hit);
     Ok(())
 }
 
@@ -235,7 +239,7 @@ fn regional_wan_layered_opaque_to_native_sctp() -> anyhow::Result<()> {
 enum LiteCase {
     OpaqueAudio,
     NativePackets,
-    Layered(bool, tokio::sync::oneshot::Sender<paired::Trace>),
+    Layered(Option<u64>, tokio::sync::oneshot::Sender<paired::Trace>),
     Whole(Capture),
     Projected(Graph),
 }
@@ -324,12 +328,12 @@ fn prove_provisioned_lite(case: LiteCase) -> anyhow::Result<()> {
                 .await?;
                 viewer.close().await?;
             }
-            LiteCase::Layered(custom, result) => {
+            LiteCase::Layered(position, result) => {
                 let trace = Box::pin(paired::exchange(
                     path.context("regional video")?,
                     &publish.token,
                     &receive.token,
-                    custom,
+                    paired::SourceCase::Regional(position),
                 ))
                 .await?;
                 result

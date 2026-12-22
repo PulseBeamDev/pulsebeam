@@ -22,7 +22,7 @@ fn layered_opaque_matches_vp9() {
     compare(run(false), run(true));
 }
 
-pub(in crate::tests) fn compare(stock: Trace, custom: Trace) {
+fn compare(stock: Trace, custom: Trace) {
     assert_eq!(stock.wire.len(), custom.wire.len());
     for (hop, (a, b)) in stock.wire.iter().zip(&custom.wire).enumerate() {
         for (i, (left, right)) in a.writes.iter().zip(&b.writes).enumerate() {
@@ -44,8 +44,37 @@ pub(in crate::tests) fn compare(stock: Trace, custom: Trace) {
     assert_eq!(stock.refresh, custom.refresh);
 }
 
+pub(in crate::tests) enum SourceCase {
+    Local(bool),
+    // First evict a selected original. Then drop that same position with the cache intact.
+    Regional(Option<u64>),
+}
+
+pub(in crate::tests) fn compare_before_loss(miss: &Trace, hit: &Trace) {
+    assert_eq!(miss.dropped_offset, hit.dropped_offset);
+    assert_eq!(miss.pictures[..30], hit.pictures[..30]);
+    assert_eq!(miss.probe_ticks, hit.probe_ticks);
+    let ticks = hit.probe_ticks.expect("original capture position");
+    assert!(
+        hit.pictures.iter().any(|picture| picture.1 == ticks),
+        "repaired picture {ticks} was not decoded"
+    );
+    assert!(
+        !miss.pictures.iter().any(|picture| picture.1 == ticks),
+        "incomplete picture {ticks} was decoded"
+    );
+    let cutoff = miss.pictures[29].0;
+    assert_eq!(miss.wire.len(), hit.wire.len());
+    for (a, b) in miss.wire.iter().zip(&hit.wire) {
+        let prefix = |wire: &Wire| wire.writes.partition_point(|w| w.0 <= cutoff);
+        assert_eq!(a.writes[..prefix(a)], b.writes[..prefix(b)]);
+    }
+}
+
 #[derive(Default)]
 pub(in crate::tests) struct Trace {
+    pub(in crate::tests) dropped_offset: Option<u64>,
+    probe_ticks: Option<u32>,
     wire: Vec<Wire>,
     arrivals: Vec<(std::time::Instant, u64)>,
     pictures: Vec<(Instant, u32, u8)>,
@@ -352,8 +381,12 @@ pub(in crate::tests) async fn exchange(
     path: Path,
     publisher: &str,
     viewer: &str,
-    custom: bool,
+    case: SourceCase,
 ) -> Result<Trace> {
+    let (custom, repair_offset) = match case {
+        SourceCase::Local(custom) => (custom, None),
+        SourceCase::Regional(position) => (true, position),
+    };
     // Installation starts the refresh debounce, so match discovery as well as media.
     let [_, egress] = path.endpoints;
     let edge = egress.edge;
@@ -492,6 +525,7 @@ pub(in crate::tests) async fn exchange(
         Decoder::Vp9(super::super::whole_video::NativeDecoder::new("VP9")?)
     };
     let mut trace = Trace::default();
+    let mut anchor = None;
     let mut ordered = Ordered::new(sink);
     let mut assembler = Pictures::new(sink);
     let receive = async {
@@ -609,12 +643,23 @@ pub(in crate::tests) async fn exchange(
                         if trace.pictures.len() == 30
                             && let Some([(from, relay), (_, to)]) = eviction
                         {
-                            pulsebeam::sim_metrics::arm_wan_eviction(
-                                from.ip(),
-                                relay.ip(),
-                                to.ip(),
-                                None,
-                            );
+                            // Each fresh publication starts in its own original position space.
+                            let (count, high, _) =
+                                pulsebeam::sim_metrics::wan_live_data(relay.ip(), to.ip());
+                            ensure!(count > 0);
+                            anchor = Some(high);
+                            if let Some(offset) = repair_offset {
+                                let position =
+                                    high.checked_add(offset).context("probe overflow")?;
+                                pulsebeam::sim_metrics::arm_wan_loss(relay.ip(), to.ip(), position);
+                            } else {
+                                pulsebeam::sim_metrics::arm_wan_eviction(
+                                    from.ip(),
+                                    relay.ip(),
+                                    to.ip(),
+                                    None,
+                                );
+                            }
                         }
                         if trace.pictures.len() == 14 {
                             rx.bindings_mut()?.request_refresh(sink)?;
@@ -645,19 +690,32 @@ pub(in crate::tests) async fn exchange(
     shaper::remove_directed_link(edge, destination);
     if regional {
         let loss = pulsebeam::sim_metrics::take_wan_loss().context("missing relay eviction")?;
-        ensure!(
-            loss.dropped.is_some()
-                && loss
-                    .parent_position
-                    .is_some_and(|p| loss.repaired.contains(&p))
-                && loss.eviction.as_ref().is_some_and(|e| e.evicted
-                    && e.downstream_nacks > 0
-                    && e.downstream_rtx == 1
-                    && e.coalesced_misses > 0
-                    && e.parent_nacks == 1
-                    && !e.premature_parent_nack),
-            "missing exact parent repair: {loss:?}"
-        );
+        let dropped = loss
+            .dropped
+            .with_context(|| format!("missing relay loss: {loss:?} anchor={anchor:?}"))?;
+        trace.dropped_offset = dropped.checked_sub(anchor.context("missing loss anchor")?);
+        ensure!(loss.parent_position == Some(dropped));
+        // The Fabric timestamp is the datagram admission time. Locate the
+        // application picture by original position on the client uplink.
+        trace.probe_ticks = wire.borrow()[0].source_ticks(dropped);
+        if let Some(offset) = repair_offset {
+            ensure!(
+                trace.dropped_offset == Some(offset)
+                    && loss.repaired.len() == 1
+                    && loss.repaired.contains(&dropped),
+                "missing exact hop-local repair: {loss:?}"
+            );
+        } else {
+            ensure!(
+                loss.repaired.is_empty()
+                    && loss.eviction.as_ref().is_some_and(|e| e.evicted
+                        && e.downstream_nacks > 0
+                        && e.downstream_rtx == 0
+                        && e.parent_nacks == 0
+                        && !e.premature_parent_nack),
+                "cache miss escaped the relay: {loss:?}"
+            );
+        }
     }
     trace.feedback = reports.take();
     trace.wire = wire.take();
@@ -667,6 +725,15 @@ pub(in crate::tests) async fn exchange(
     };
     for (index, relay) in relays.iter().enumerate() {
         ensure!(!relay.writes.is_empty());
+        let expected = usize::from(repair_offset.is_some() && index + 1 == relays.len());
+        ensure!(
+            relay.writes.iter().filter(|w| w.5 != 0).count() == expected,
+            "unexpected repair count at hop {index}"
+        );
+        ensure!(
+            relay.writes.iter().all(|w| w.4),
+            "incomplete DATA at hop {index}"
+        );
         ensure!(
             trace
                 .feedback
@@ -682,17 +749,6 @@ pub(in crate::tests) async fn exchange(
             "missing PLI on hop {index}"
         );
     }
-    if let Some(pair) = relays.last_chunk::<2>() {
-        for relay in pair {
-            let mut repairs = relay.writes.iter().filter(|write| write.5 == 1);
-            let ticks = repairs.next().context("no relay RTX")?.3;
-            ensure!(repairs.next().is_none());
-            ensure!(
-                trace.pictures.iter().any(|picture| picture.1 == ticks),
-                "repaired picture {ticks} did not decode"
-            );
-        }
-    }
     ensure!(
         uplink.writes.len() > downlink.writes.len()
             && !rtx.writes.is_empty()
@@ -704,17 +760,31 @@ pub(in crate::tests) async fn exchange(
             })
             && !trace.refresh.is_empty()
             && if regional {
-                !trace.gaps.is_empty() && !trace.expired.is_empty()
+                // A lost original can remove a whole picture. A released gap
+                // invalidates the assembler immediately, without an expiry.
+                trace.pictures.len() > 30
+                    && !trace.gaps.is_empty()
+                    && (repair_offset.is_some()
+                        || trace.gaps.iter().any(|(at, _)| {
+                            *at >= trace.pictures[29].0
+                                && trace.pictures.iter().any(|(decoded, ..)| decoded > at)
+                        }))
             } else {
                 rtx.writes.len() == 1 && trace.expired.len() == 1
             },
-        "primary {}/{}, RTX {}, feedback {}, expiry {:?}, gaps {:?}",
+        "primary {}/{}, RTX {}, feedback {}, expiry {:?}, gaps {:?}, probe {:?}, entry {:?}, client loss {:?}",
         uplink.writes.len(),
         downlink.writes.len(),
         rtx.writes.len(),
         trace.refresh.len(),
         trace.expired,
-        trace.gaps
+        trace.gaps,
+        repair_offset,
+        trace.pictures.get(29),
+        downlink.writes.get(24).map(|lost| (
+            lost,
+            trace.arrivals.iter().any(|a| a.1 == u64::from(lost.2))
+        ))
     );
     let stats = shaper::directed_stats(edge, destination);
     ensure!(stats.admitted_udp_bytes > 0 && stats.dropped_loss > 0);

@@ -44,6 +44,18 @@ pub(in crate::tests) struct Wire {
 }
 
 impl Wire {
+    // A short capture of a single source primary, not a relay's projected sequence.
+    pub(in crate::tests) fn source_ticks(&self, position: u64) -> Option<u32> {
+        let [(_, first)] = self.streams.as_slice() else {
+            return None;
+        };
+        let [lo, hi, ..] = position.to_le_bytes();
+        let offset = u16::from_le_bytes([lo, hi]).wrapping_sub(*first);
+        let mut matches = self.writes.iter().filter(|write| write.2 == offset);
+        let ticks = matches.next()?.3;
+        matches.next().is_none().then_some(ticks)
+    }
+
     pub(in crate::tests) fn record(&mut self, bytes: &[u8]) {
         let sequence = u16::from_be_bytes(bytes[2..4].try_into().unwrap());
         let timestamp = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
