@@ -113,14 +113,34 @@ certificate_der = "{}"
     assert!(host.registrar().is_ok());
     assert!(host.neighbors().next().is_none());
     drop(host);
-    let transit: MemberConfig =
-        toml::from_str(&document.replace("edge = true", "edge = false")).unwrap();
-    let host = transit
-        .start(MemberBoot(Identity::allocate(dir.path()).unwrap()))
-        .await
+    let deployment = format!(
+        "transit_member = '{}'\n[fabric]\n{}",
+        router.member,
+        document.replace("[roster", "[fabric.roster")
+    );
+    let parse = |input: &str| toml::from_str::<crate::cluster::Deployment>(input).unwrap();
+    assert!(parse(&deployment).prepare().await.is_err());
+    let transit = deployment.replace("edge = true", "edge = false");
+    assert!(
+        parse(&format!("boot_admission = true\n{transit}"))
+            .prepare()
+            .await
+            .is_err()
+    );
+    assert!(
+        toml::from_str::<crate::cluster::Deployment>(&format!("adjacency = []\n{transit}"))
+            .is_err()
+    );
+    let ready = parse(&transit).prepare().await.unwrap();
+    let active = ready
+        .activate(MemberBoot(Identity::allocate(dir.path()).unwrap()))
         .unwrap();
-    assert!(host.router(id(u64::MAX)).is_some());
-    assert!(matches!(host.registrar(), Err(Error::PublisherDenied)));
+    assert!(active.peers.is_empty());
+    assert!(active.host.router(id(u64::MAX)).is_some());
+    assert!(matches!(
+        active.host.registrar(),
+        Err(Error::PublisherDenied)
+    ));
     assert!(toml::from_str::<MemberConfig>(&format!("{document}media_pin = 'legacy'")).is_err());
 }
 

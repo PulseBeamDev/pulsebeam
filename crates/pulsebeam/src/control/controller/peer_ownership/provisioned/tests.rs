@@ -49,7 +49,8 @@ pub(crate) async fn ownership_members(
         (ReceiptPeer, cluster::OwnershipTls),
     ); 2],
 > {
-    use cluster::{BootPolicy, Startup, fabric::session::fixture::loopback_config};
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use cluster::{Startup, fabric::session::fixture::loopback_config};
     let [(a, first), (b, second)] =
         loopback_config(dirs, namespace, NonZeroUsize::new(8).unwrap(), false).await?;
     // Provision the next startup, never inject the fixture's live boot.
@@ -66,20 +67,108 @@ pub(crate) async fn ownership_members(
     let start = async |i: usize, config: cluster::fabric::provision::MemberConfig| {
         let receipt_key_file = dirs[i].join("issuer.key");
         std::fs::write(&receipt_key_file, keys[i].to_secret_string())?;
-        let ownership = cluster::OwnershipConfig {
-            local_node: slots[i].0,
-            local_generation: slots[i].1,
-            authority_epoch: EPOCH,
-            receipt_key_file,
-            peers: vec![cluster::OwnershipPeer {
-                node: slots[1 - i].0,
-                generation: slots[1 - i].1,
-                receipt_key: keys[1 - i].public_key(),
-                tls: ports[i].clone(),
-            }],
-        };
-        let (peer, tls) = ownership.load(&config.roster)?.pop().unwrap();
-        let prepared = config.prepare(peer.local.0).await?;
+        let input = &config.credentials[0];
+        let tls = &ports[i];
+        let mut document = format!(
+            r#"
+boot_admission = {enrolled}
+[ownership]
+local_node = "{}"
+local_generation = {}
+authority_epoch = "09090909090909090909090909090909"
+receipt_key_file = {receipt_key_file:?}
+[[ownership.peers]]
+node = "{}"
+generation = {}
+receipt_key = "{}"
+[ownership.peers.tls]
+listen = "{}"
+endpoint = "{}"
+peer_name = {:?}
+certificate_pem = {:?}
+private_key_pem = {:?}
+peer_ca_pem = {:?}
+peer_certificate_der = {:?}
+[[fabric.credentials]]
+router = "{}"
+certificate_pem = {:?}
+private_key_pem = {:?}
+peer_ca_pem = {:?}
+[fabric.roster]
+ceiling = 1232
+namespaces = {:?}
+normal_bps = 100000000
+failover_bps = 100000000
+interests = 8
+declarations = 2
+repair = true
+gateways = []
+"#,
+            slots[i].0,
+            slots[i].1,
+            slots[1 - i].0,
+            slots[1 - i].1,
+            keys[1 - i].public_key(),
+            tls.listen,
+            tls.endpoint,
+            tls.peer_name,
+            tls.certificate_pem,
+            tls.private_key_pem,
+            tls.peer_ca_pem,
+            tls.peer_certificate_der,
+            input.router.0,
+            input.certificate_pem,
+            input.private_key_pem,
+            input.peer_ca_pem,
+            config.roster.namespaces
+        );
+        for r in &config.roster.routers {
+            document.push_str(&format!(
+                r#"
+[[fabric.roster.routers]]
+id = "{}"
+member = "{}"
+edge = true
+region = 1
+name = {:?}
+certificate_der = "{}"
+"#,
+                r.id.0,
+                r.member,
+                r.name,
+                URL_SAFE_NO_PAD.encode(&r.certificate_der)
+            ));
+        }
+        document.push_str(
+            r#"
+[[fabric.roster.links]]
+session_bps = 100000000
+feedback_ms = 40
+feedback_age_ms = 1000
+setup_ms = 3000
+active_ssrcs = 2
+epoch_ssrcs = 4
+"#,
+        );
+        for end in config.roster.links[0].ends {
+            document.push_str(&format!(
+                r#"
+[[fabric.roster.links.ends]]
+router = "{}"
+tcp = "{}"
+udp_port = {}
+qualified_payload = 1232
+egress = 1
+qualified_bps = 100000000
+"#,
+                end.router.0, end.tcp, end.udp_port
+            ));
+        }
+        let config: cluster::Deployment = toml::from_str(&document)?;
+        let mut ambiguous = config.clone();
+        ambiguous.transit_member = Some(slots[i].0);
+        assert!(ambiguous.prepare().await.is_err());
+        let prepared = config.prepare().await?;
         let listen = std::net::UdpSocket::bind("[::1]:0")?.local_addr()?;
         let startup = Startup {
             cluster_id: REGION.into(),
@@ -87,23 +176,14 @@ pub(crate) async fn ownership_members(
             advertise: listen,
             seeds: vec![],
             data_dir: dirs[i].to_owned(),
-            boot: if enrolled {
-                BootPolicy::Enrolled {
-                    local: peer.local,
-                    epoch: peer.authority_epoch,
-                    direct: vec![peer.remote],
-                    discovered: vec![],
-                }
-            } else {
-                BootPolicy::Fixed(peer.local)
-            },
+            boot: prepared.boot.clone(),
         };
         if enrolled {
             startup.clone().enroll().await?;
             if i == 0 {
                 // A later incarnation must work with the original enrollment.
                 let (service, boot) = startup.clone().start().await?;
-                assert_eq!(boot.generation(), peer.local.1.get());
+                assert_eq!(boot.generation(), slots[i].1.get());
                 service.finish().await?;
                 drop(boot);
             }
@@ -111,10 +191,10 @@ pub(crate) async fn ownership_members(
         let (service, boot) = startup.start().await?;
         assert_eq!(
             boot.generation(),
-            peer.local.1.get() + u64::from(enrolled && i == 0)
+            slots[i].1.get() + u64::from(enrolled && i == 0)
         );
-        let host = prepared.activate(boot)?;
-        anyhow::Ok((service, host, (peer, tls)))
+        let mut active = prepared.activate(boot)?;
+        anyhow::Ok((service, active.host, active.peers.pop().unwrap()))
     };
     Ok([start(0, a).await?, start(1, b).await?])
 }

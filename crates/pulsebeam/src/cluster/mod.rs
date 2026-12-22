@@ -21,8 +21,8 @@ pub(crate) const REGIONAL_FRAME_BYTES: usize =
 
 pub(crate) use config::MAX_PROVISIONED_PEERS;
 pub use config::{
-    EnrolledPeer, Options, OwnershipConfig, OwnershipPeer, OwnershipTls, ProvisionedPeer,
-    ReceiptPeer, RegionalControlConfig, ServerConfig, Topology,
+    Deployment, EnrolledPeer, Options, OwnershipConfig, OwnershipPeer, OwnershipTls,
+    ProvisionedPeer, ReceiptPeer, RegionalControlConfig, ServerConfig, Topology,
 };
 #[cfg(not(all(test, feature = "cluster-tests")))]
 pub(crate) use hierarchy::MAX_CATALOG_MEMBERS;
@@ -44,6 +44,7 @@ type Slot = (pulsebeam_membership::NodeId, NonZeroU64);
 #[derive(Clone)]
 pub(crate) enum BootPolicy {
     Local,
+    Transit(pulsebeam_membership::NodeId),
     Fixed(Slot),
     Enrolled {
         local: Slot,
@@ -123,6 +124,91 @@ pub(crate) struct Service {
     #[cfg(all(test, feature = "cluster-tests"))]
     observations: pulsebeam_membership::Handle,
     pub(crate) boot: Option<admission::LocalBoot>,
+}
+
+/// Preflight must finish before allocating the next durable incarnation.
+pub struct PreparedDeployment {
+    pub(crate) boot: BootPolicy,
+    fabric: fabric::provision::PreparedMember,
+    peers: Vec<(ReceiptPeer, OwnershipTls)>,
+}
+
+pub struct ActiveDeployment {
+    pub host: fabric::provision::Host,
+    pub peers: Vec<(ReceiptPeer, OwnershipTls)>,
+}
+
+impl PreparedDeployment {
+    pub fn activate(self, boot: MemberBoot) -> Result<ActiveDeployment> {
+        let member = boot.node_id();
+        let generation = boot.generation();
+        let permitted = match self.boot {
+            BootPolicy::Local => false,
+            BootPolicy::Transit(id) => member == id,
+            BootPolicy::Fixed((id, exact)) => member == id && generation == exact.get(),
+            BootPolicy::Enrolled {
+                local: (id, minimum),
+                ..
+            } => member == id && generation >= minimum.get(),
+        };
+        anyhow::ensure!(
+            permitted,
+            "deployment does not match committed membership boot"
+        );
+        Ok(ActiveDeployment {
+            host: self.fabric.activate(boot)?,
+            peers: self.peers,
+        })
+    }
+}
+
+impl Deployment {
+    pub async fn prepare(self) -> Result<PreparedDeployment> {
+        pulsebeam_runtime::task::spawn_blocking(move || self.preflight())
+            .await
+            .context("deployment provisioning worker failed")?
+    }
+
+    fn preflight(self) -> Result<PreparedDeployment> {
+        let (member, boot, peers) = match (self.ownership, self.transit_member) {
+            (Some(owner), None) => {
+                let member = owner.local_node;
+                let peers = owner.load(&self.fabric.roster)?;
+                let (first, _) = peers.first().context("missing ownership peer")?;
+                let boot = if self.boot_admission {
+                    BootPolicy::Enrolled {
+                        local: first.local,
+                        epoch: first.authority_epoch,
+                        direct: peers.iter().map(|(peer, _)| peer.remote).collect(),
+                        discovered: Vec::new(),
+                    }
+                } else {
+                    BootPolicy::Fixed(first.local)
+                };
+                (member, boot, peers)
+            }
+            (None, Some(member)) => {
+                anyhow::ensure!(
+                    !self.boot_admission
+                        && !self
+                            .fabric
+                            .roster
+                            .routers
+                            .iter()
+                            .any(|r| r.member == member && r.edge),
+                    "transit member cannot have application or receipt authority"
+                );
+                (member, BootPolicy::Transit(member), Vec::new())
+            }
+            _ => anyhow::bail!("Fabric requires either ownership or a transit member"),
+        };
+        let fabric = self.fabric.preflight(member)?;
+        Ok(PreparedDeployment {
+            boot,
+            fabric,
+            peers,
+        })
+    }
 }
 
 impl Options {
@@ -205,6 +291,9 @@ impl Startup {
         let (identity, boot) = pulsebeam_runtime::task::spawn_blocking(move || -> Result<_> {
             let identity = match self.boot {
                 BootPolicy::Local => identity::Identity::allocate(&self.data_dir)?,
+                BootPolicy::Transit(member) => {
+                    identity::Identity::allocate_enrolled(&self.data_dir, member)?
+                }
                 BootPolicy::Fixed(expected) => {
                     identity::Identity::allocate_provisioned(&self.data_dir, expected)?
                 }

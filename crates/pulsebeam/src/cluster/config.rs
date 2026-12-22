@@ -21,9 +21,20 @@ use super::{
 
 pub(crate) const MAX_PROVISIONED_PEERS: usize = 16;
 
+/// Static provisioning, independent of the membership lease and gossip.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Deployment {
+    pub fabric: super::fabric::provision::MemberConfig,
+    pub ownership: Option<OwnershipConfig>,
+    pub transit_member: Option<NodeId>,
+    #[serde(default)]
+    pub boot_admission: bool,
+}
+
 /// A single receipt issuer and its directly authenticated peers. Membership
 /// generations are exact for fixed deployments and minima for enrolled ones.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnershipConfig {
     pub local_node: NodeId,
@@ -34,7 +45,7 @@ pub struct OwnershipConfig {
     pub peers: Vec<OwnershipPeer>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnershipPeer {
     pub node: NodeId,

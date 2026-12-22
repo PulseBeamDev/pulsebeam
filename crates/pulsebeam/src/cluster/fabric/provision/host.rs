@@ -126,13 +126,15 @@ impl MemberConfig {
     /// Validate before allocating a fixed generation. A bad key must not
     /// consume the only generation that the other endpoint accepts.
     pub async fn prepare(self, member: NodeId) -> anyhow::Result<PreparedMember> {
-        pulsebeam_runtime::task::spawn_blocking(move || {
-            let plan = self.roster.validate()?;
-            let links = plan.prepare(member, &self.credentials)?;
-            Ok(PreparedMember { plan, links })
-        })
-        .await
-        .context("Fabric provisioning worker failed")?
+        pulsebeam_runtime::task::spawn_blocking(move || self.preflight(member))
+            .await
+            .context("Fabric provisioning worker failed")?
+    }
+
+    pub(crate) fn preflight(self, member: NodeId) -> anyhow::Result<PreparedMember> {
+        let plan = self.roster.validate()?;
+        let links = plan.prepare(member, &self.credentials)?;
+        Ok(PreparedMember { plan, links })
     }
 
     pub async fn start(self, boot: MemberBoot) -> anyhow::Result<Host> {
