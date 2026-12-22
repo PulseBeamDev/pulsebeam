@@ -154,7 +154,7 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         edge::{Change, Target},
         routing::Output,
     };
-    use pulsebeam_core::fabric::canonical::{Dependencies, Original};
+    use pulsebeam_core::fabric::{FabricPacket, Header};
     let dir = tempfile::tempdir().unwrap();
     let member = crate::cluster::identity::Identity::allocate(dir.path())
         .unwrap()
@@ -195,14 +195,21 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
             consumer: viewer,
             output: viewer,
         };
-        let packet = Original {
-            profile: Profile::Opaque,
-            position: 1u32.into(),
-            marker: true,
-            timestamp: 4,
-            dd: Dependencies::NONE,
-            payload: b"first",
+        let image = |position: u32| {
+            FabricPacket::new(
+                Header {
+                    profile: Profile::Opaque,
+                    position: position.into(),
+                    marker: true,
+                    timestamp: 4,
+                },
+                &[],
+                b"first".as_slice(),
+            )
+            .unwrap()
+            .copy_payload()
         };
+        let packet = image(1);
         let mask = std::cell::Cell::new(0);
         let visible = std::cell::Cell::new(false);
         let mut delivered = Vec::new();
@@ -222,7 +229,7 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
             }
             Event::Delivery(delivery, actual) => {
                 assert_eq!((owner, delivery.target), (leaf, target));
-                assert_eq!(actual.payload, packet.payload);
+                assert_eq!(actual.payload, packet.payload());
                 delivered.push(actual.position);
             }
             other => panic!("{other:?}"),
@@ -233,7 +240,7 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
                 id: publication,
                 namespace: "allowed".into(),
                 key: "events/x".into(),
-                profile: packet.profile,
+                profile: packet.header().profile,
             },
             &mut emit,
         )
@@ -253,7 +260,7 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         )
         .unwrap();
         assert_eq!(mask.get(), 1);
-        host.originate(origin, publication, packet, &mut emit)
+        host.originate(origin, publication, &packet, &mut emit)
             .unwrap();
         assert!(host.attachment(origin, leaf, false, &mut emit).is_err());
         host.attachment(origin, 2, false, &mut emit).unwrap();
@@ -262,18 +269,10 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         host.attachment(origin, 2, true, &mut emit).unwrap();
         assert!(visible.get());
         assert_eq!(mask.get(), 1);
-        host.originate(origin, publication, packet, &mut emit)
+        host.originate(origin, publication, &packet, &mut emit)
             .unwrap();
-        host.originate(
-            origin,
-            publication,
-            Original {
-                position: 2u32.into(),
-                ..packet
-            },
-            &mut emit,
-        )
-        .unwrap();
+        host.originate(origin, publication, &image(2), &mut emit)
+            .unwrap();
         host.submit(leaf, Input::Release(viewer), &mut emit)
             .unwrap();
         assert!(visible.get());

@@ -128,6 +128,7 @@ pub enum Error {
     Demand(demand::Error),
     UnexpectedRecord,
     InvalidSelection,
+    InvalidPacket(pulsebeam_core::fabric::WireError),
     UnauthorizedNamespace,
 }
 

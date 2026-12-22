@@ -942,6 +942,21 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
         payload: b"event",
         ..packet
     };
+    let image = |original: Original<'_>| {
+        use pulsebeam_core::fabric::{FabricPacket, Header};
+        FabricPacket::new(
+            Header {
+                profile: original.profile,
+                marker: original.marker,
+                position: original.position,
+                timestamp: original.timestamp,
+            },
+            &[],
+            original.payload,
+        )
+        .unwrap()
+        .copy_payload()
+    };
     let emit = |owner, event: Event<'_>| {
         match event {
             Event::Control(Output::Publisher(id, mask)) if id == sent => {
@@ -1027,8 +1042,8 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             progress.notified().await;
         }
         let session = left.router(low).unwrap().region().session(b).unwrap();
-        left.originate(a, sent, packet, emit).unwrap();
-        right.originate(c, back, reply, emit).unwrap();
+        left.originate(a, sent, &image(packet), emit).unwrap();
+        right.originate(c, back, &image(reply), emit).unwrap();
         while arrivals.borrow().len() < 3 || copies.borrow().len() < 2 {
             progress.notified().await;
         }
@@ -1055,7 +1070,7 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             position: 2u32.into(),
             ..packet
         };
-        left.originate(a, sent, during, emit).unwrap();
+        left.originate(a, sent, &image(during), emit).unwrap();
         while arrivals.borrow().len() < 4 {
             progress.notified().await;
         }
@@ -1069,7 +1084,7 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             position: 3u32.into(),
             ..packet
         };
-        left.originate(a, sent, after, emit).unwrap();
+        left.originate(a, sent, &image(after), emit).unwrap();
         while arrivals.borrow().len() < 6 || copies.borrow().len() < 4 {
             progress.notified().await;
         }
@@ -1142,12 +1157,12 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
         }
         let renewed = left.router(low).unwrap().region().session(b).unwrap();
         assert_ne!(restored, renewed);
-        left.originate(a, sent, after, emit).unwrap();
+        left.originate(a, sent, &image(after), emit).unwrap();
         let fresh = Original {
             position: 4u32.into(),
             ..packet
         };
-        left.originate(a, sent, fresh, emit).unwrap();
+        left.originate(a, sent, &image(fresh), emit).unwrap();
         while arrivals.borrow().len() < 8 || copies.borrow().len() < 6 {
             progress.notified().await;
         }

@@ -9,10 +9,7 @@ use crate::cluster::{
         routing::{Input, Output},
     },
 };
-use pulsebeam_core::fabric::{
-    Profile,
-    canonical::{Dependencies, Original},
-};
+use pulsebeam_core::fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile};
 use pulsebeam_runtime::{
     sync::{CancellationToken, Notify},
     time::timeout,
@@ -55,17 +52,34 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
     let right = setup(joining).start(MemberBoot(c)).await.unwrap();
     let id = PublicationId::mint();
     let handle = NonZeroU64::MIN;
-    let packet = Original {
-        profile: Profile::Opus,
-        position: 1u32.into(),
-        timestamp: 48000,
-        marker: true,
-        dd: Dependencies::NONE,
-        payload: b"live",
+    let image = |position: u32| {
+        let descriptor = if position == 2 {
+            &[0xc0, 0, 42, 0x22, 0x60]
+        } else {
+            &[0xc0, 0, 43, 0x27, 0xe0]
+        };
+        FabricPacket::new(
+            Header {
+                profile: Profile::Av1,
+                position: position.into(),
+                timestamp: 90000,
+                marker: true,
+            },
+            &[Extension {
+                kind: ExtensionKind::DependencyDescriptor,
+                value: descriptor,
+            }],
+            b"live".as_slice(),
+        )
+        .unwrap()
+        .copy_payload()
     };
+    let qualified = |position| image(position).with_target_count(3).unwrap();
+    let packet = qualified(1);
     let mask = Cell::new(0);
     let failures = Cell::new(0);
     let received = RefCell::new(Vec::new());
+    let copies = RefCell::new(Vec::new());
     let progress = Notify::new();
     let emit = |owner, event: Event<'_>| {
         match event {
@@ -83,16 +97,21 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
             }
             Event::Delivery(delivery, actual) => {
                 assert_eq!(delivery.selected.publication, id);
-                assert_eq!(
-                    actual,
-                    Original {
-                        position: actual.position,
-                        ..packet
-                    }
-                );
+                let expected = qualified(u32::try_from(actual.position.get()).unwrap());
+                assert_eq!(actual, expected.original().unwrap());
                 received.borrow_mut().push((owner, actual.position));
             }
-            Event::Control(Output::Local(_) | Output::Observed(..)) => {}
+            Event::Control(Output::Observed(key, items)) => {
+                assert_eq!(owner, 1);
+                for item in items {
+                    assert!(matches!(
+                        item.status,
+                        pulsebeam_core::rtcp::ccfb::Status::Received { .. }
+                    ));
+                    copies.borrow_mut().push(key.peer());
+                }
+            }
+            Event::Control(Output::Local(_)) => {}
             other => panic!("{other:?}"),
         }
         progress.notify_one();
@@ -104,7 +123,7 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
                 id,
                 namespace: "a".into(),
                 key: "live".into(),
-                profile: packet.profile,
+                profile: packet.header().profile,
             },
             emit,
         )
@@ -134,11 +153,15 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
         assert!(origin.run(limit, stop.clone(), emit).await.is_err());
         let continuing = origin.router(root).unwrap().region().session(2).unwrap();
         drop(blocked);
-        origin.originate(1, id, packet, emit).unwrap();
+        assert!(matches!(
+            origin.originate(1, id, &image(1), emit),
+            Err(crate::cluster::fabric::routing::Error::InvalidPacket(_))
+        ));
+        origin.originate(1, id, &packet, emit).unwrap();
         while received.borrow().is_empty() {
             progress.notified().await;
         }
-        assert_eq!(*received.borrow(), [(2, packet.position)]);
+        assert_eq!(*received.borrow(), [(2, packet.header().position)]);
         assert_eq!(failures.get(), 1);
         assert!(origin.router(root).unwrap().region().session(3).is_none());
         let ticket = origin.disable(1, 3, emit).unwrap();
@@ -146,19 +169,20 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
         while mask.get() != 3 {
             progress.notified().await;
         }
-        let next = Original {
-            position: 2u32.into(),
-            ..packet
-        };
-        origin.originate(1, id, next, emit).unwrap();
-        while received.borrow().len() < 3 {
+        // The second original belongs to target 0 only. The next is shared.
+        origin.originate(1, id, &qualified(2), emit).unwrap();
+        while received.borrow().len() < 2 {
             progress.notified().await;
         }
-        received.borrow_mut()[1..].sort_unstable();
-        assert_eq!(
-            received.borrow()[1..],
-            [(2, next.position), (3, next.position)]
-        );
+        assert_eq!(received.borrow()[1], (2, 2u32.into()));
+        origin.originate(1, id, &qualified(3), emit).unwrap();
+        while received.borrow().len() < 4 || copies.borrow().len() < 4 {
+            progress.notified().await;
+        }
+        copies.borrow_mut().sort_unstable();
+        assert_eq!(*copies.borrow(), [2, 2, 2, 3]);
+        received.borrow_mut()[2..].sort_unstable();
+        assert_eq!(received.borrow()[2..], [(2, 3u32.into()), (3, 3u32.into())]);
         right.submit(3, Input::Release(handle), emit).unwrap();
         while mask.get() != 1 {
             progress.notified().await;

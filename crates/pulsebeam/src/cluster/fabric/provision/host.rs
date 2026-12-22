@@ -423,9 +423,10 @@ impl Host {
         &self,
         local: u64,
         id: PublicationId,
-        packet: Original<'_>,
+        image: &pulsebeam_core::fabric::OwnedPacket,
         mut emit: impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
+        let packet = image.original().map_err(Error::InvalidPacket)?;
         let mut recipients = Vec::new();
         let updates = self
             .owner(local)?
