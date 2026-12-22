@@ -202,7 +202,7 @@ impl TrackLifecycle {
         let connection = meta.connection_id;
         registry
             .get_incarnation(meta.origin, connection)
-            .filter(|owner| owner.scope.joined_room() == Some(meta.room))?;
+            .filter(|owner| owner.can_publish(&track, std::time::SystemTime::now()))?;
         let identity = self.topology.publish(track)?;
         crate::log::publication_event(
             identity.room_id.project,
@@ -247,7 +247,7 @@ impl TrackLifecycle {
         capability: crate::fabric::Source,
         registry: &RoomRegistry,
     ) -> Option<TrackLifecycleOutcome> {
-        registry.get_incarnation(meta.origin, meta.connection_id)?;
+        let owner = registry.get_incarnation(meta.origin, meta.connection_id)?;
         let incarnation = capability.incarnation();
         let emission = capability.emission();
         use crate::entity::TrackKind;
@@ -268,7 +268,7 @@ impl TrackLifecycle {
                         .is_none_or(|id| id == incarnation)
             }
         };
-        if track.meta().connection_id != meta.connection_id
+        if !owner.can_publish(track, std::time::SystemTime::now())
             || self.ingress.contains_key(&identity)
             || !compatible
             || capability.is_imported()
@@ -641,7 +641,9 @@ impl TrackLifecycle {
         }
         let meta = source.meta();
         let publisher = registry.get_incarnation(meta.origin, meta.connection_id)?;
-        (publisher.scope.joined_room() == Some(room_id)).then_some(source)
+        publisher
+            .can_publish(source, std::time::SystemTime::now())
+            .then_some(source)
     }
 
     pub(super) fn network_publisher(
@@ -832,12 +834,13 @@ impl TrackLifecycle {
             kind,
             track_id,
         )?;
+        let now = std::time::SystemTime::now();
         source_selection::select(sources.map(|track| {
             let identity = TrackAncestry::from_track(track);
             let routed = self.ingress.contains_key(&identity);
             let scope = match local {
                 Some(local) => source_selection::Scope::Local {
-                    current_connection: track.meta().connection_id == local.connection_id,
+                    current_connection: local.can_publish(track, now),
                 },
                 None => source_selection::Scope::Remote {
                     visible: self.routed_visible(identity, subscriber),
@@ -877,7 +880,9 @@ impl TrackLifecycle {
                 .then_some(source);
         }
         let publisher = registry.get_incarnation(meta.origin, meta.connection_id)?;
-        (publisher.scope.joined_room() == Some(source_room)).then_some(source)
+        publisher
+            .can_publish(source, std::time::SystemTime::now())
+            .then_some(source)
     }
 
     #[cfg(test)]

@@ -909,7 +909,72 @@ async fn exact_subscriptions_revoke_only_denied_grants_and_never_reopen_them() {
     actor
         .lifecycle
         .reconcile(TrackAncestry::from_track(&sources[1]), &actor.core.registry);
-    let restored = actor.lifecycle.viewers(sources[1].id()).next().unwrap();
+    let restored = actor
+        .lifecycle
+        .viewers(sources[1].id())
+        .next()
+        .unwrap()
+        .clone();
     assert!(restored.is_live() && !restored.same_grant(&second));
     assert!(!second.is_live());
+
+    // Publisher authority can narrow while the worker still owns the track.
+    let mut writer = actor
+        .core
+        .registry
+        .get_incarnation(publisher, connection)
+        .unwrap()
+        .authorization
+        .clone();
+    writer.permissions = permissions(
+        vec![Action::Publish],
+        None,
+        Some(GrantKind::Audio),
+        Some("mic"),
+    );
+    writer.revision += 1;
+    actor
+        .core
+        .registry
+        .update_authorization(&publisher, connection, writer);
+    for (track, allowed) in [
+        (&sources[0], true),
+        (&sources[1], false),
+        (&sources[2], true),
+        (&sources[3], false),
+    ] {
+        let meta = track.meta();
+        let registry = &actor.core.registry;
+        let lifecycle = &actor.lifecycle;
+        let endpoint = EndpointKey {
+            room: meta.room,
+            participant: meta.origin,
+        };
+        assert_eq!(
+            lifecycle
+                .network_source(meta.room, meta.id, registry)
+                .is_some(),
+            allowed
+        );
+        assert_eq!(
+            lifecycle
+                .current_named_source(endpoint, track.kind(), meta.track_id.unwrap(), registry)
+                .is_some(),
+            allowed
+        );
+        assert_eq!(
+            lifecycle
+                .source_for_connection(meta.room, connection_id(3), meta.id, registry)
+                .is_some(),
+            allowed
+        );
+    }
+    let removed = actor
+        .lifecycle
+        .reconcile(TrackAncestry::from_track(&sources[1]), &actor.core.registry);
+    assert!(
+        matches!(removed.operations.as_slice(), [TrackLifecycleOperation::Revoke(grant, _)] if grant.same_grant(&restored))
+    );
+    assert!(!restored.is_live());
+    assert!(actor.lifecycle.is_current_fabric_grant(&first));
 }

@@ -938,7 +938,9 @@ impl ControllerActor {
                     endpoint.participant,
                     meta.connection_id,
                 ) {
-                    if let Some(mut fact) = PublicationFact::from_track(track) {
+                    if meta.can_publish(track, wall_now)
+                        && let Some(mut fact) = PublicationFact::from_track(track)
+                    {
                         if matches!(track, crate::track::Track::Data(_)) {
                             fact.fabric_data_source = self
                                 .lifecycle

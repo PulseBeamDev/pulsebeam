@@ -35,8 +35,10 @@ impl Fixture {
 
     fn with_pending(pending: bool) -> Self {
         let now = Instant::now();
-        let wall = UNIX_EPOCH + Duration::from_secs(100);
-        let (mut actor, room, publisher, _owner) = regional_origin_publisher(now, wall, 110);
+        let issued = crate::clock::unix_now();
+        let wall = UNIX_EPOCH + Duration::from_secs(issued);
+        let (mut actor, room, publisher, _owner) =
+            regional_origin_publisher(now, wall, issued + 10);
         let [local, direct, relay] = std::array::from_fn(|_| Issuer {
             node: NodeId::new(),
             incarnation: NonZeroU64::MIN,
@@ -74,7 +76,7 @@ impl Fixture {
             actor.receipt_trust.as_deref_mut().unwrap(),
             endpoint,
             claim,
-            100,
+            issued,
         )
         .unwrap();
         let tree: RegionTree = serde_json::from_value(serde_json::json!({
@@ -123,8 +125,8 @@ impl Fixture {
             border: None,
             attempt: 0,
             expires: now + TTL,
-            issued_ms: 100_000,
-            wall_expiry_ms: 103_000,
+            issued_ms: issued * 1000,
+            wall_expiry_ms: (issued + 3) * 1000,
             permit_deadline: accepted_deadline,
             protection: None,
         };
@@ -233,7 +235,7 @@ fn regional_origin_retains_only_installed_authority_during_view_refresh() {
     for branch in f.leases.inner.values_mut() {
         branch.expires = later_deadline;
         branch.permit_deadline = later_deadline;
-        branch.wall_expiry_ms = 104_000;
+        branch.wall_expiry_ms = branch.issued_ms + 4000;
     }
     f.step(now, wall);
     assert!(
@@ -274,7 +276,7 @@ fn regional_origin_fences_ineligible_and_changed_grants_during_view_refresh() {
                     &endpoint.participant,
                     source.publisher.connection,
                     authorization_lease(
-                        101,
+                        f.wall.duration_since(UNIX_EPOCH).unwrap().as_secs() + 1,
                         f.wall,
                         f.now,
                         "stage",

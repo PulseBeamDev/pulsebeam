@@ -24,6 +24,24 @@ pub struct ParticipantMeta {
 }
 
 impl ParticipantMeta {
+    /// The endpoint can retain a track while its worker drains a revoked resource.
+    pub(super) fn can_publish(
+        &self,
+        track: &crate::track::Track,
+        now: std::time::SystemTime,
+    ) -> bool {
+        let meta = track.meta();
+        self.connection_id == meta.connection_id
+            && self.participant_id == meta.origin
+            && self.scope.joined_room() == Some(meta.room)
+            && !self.authorization.is_expired_at(now)
+            && self.authorization.permissions().allows_source(
+                pulsebeam_core::auth::grants::Action::Publish,
+                None,
+                track,
+            )
+    }
+
     pub(super) fn is_native(&self) -> bool {
         self.profile == SignalingProtocol::State
     }
