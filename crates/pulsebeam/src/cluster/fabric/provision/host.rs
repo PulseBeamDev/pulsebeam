@@ -21,8 +21,8 @@ use tokio_stream::StreamExt;
 
 mod ingress;
 pub use ingress::{
-    Endpoint, Ingress, InterestLease, MAX_AGE, OriginAuthority, Refusal, Registrar, Registration,
-    Worker,
+    Endpoint, Ingress, InterestLease, LocalSubscription, MAX_AGE, OriginAuthority, Refusal,
+    Registrar, Registration, Worker,
 };
 mod rotation;
 

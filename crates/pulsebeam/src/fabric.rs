@@ -323,11 +323,33 @@ impl Control {
     /// Control resolves the grant to these exact capabilities. `None` refuses
     /// lifecycle admission; the driver resolves admitted requests, including
     /// duplicate, stale and over-limit refusal.
+    pub(crate) fn try_install(&self, source: &Source, sink: &Sink, grant: Grant) -> Option<Match> {
+        self.enqueue_install(source, sink, grant, None)
+    }
+
+    pub(crate) fn try_install_member(
+        &self,
+        source: &Source,
+        sink: &Sink,
+        attempt: Box<subscriber::Attempt>,
+    ) -> Option<Match> {
+        if !source.worker().claimed() || source.is_imported() {
+            return None;
+        }
+        self.enqueue_install(source, sink, attempt.grant().clone(), Some(attempt))
+    }
+
     #[allow(
         clippy::disallowed_types,
         reason = "one shared cutoff for the exact install"
     )]
-    pub(crate) fn try_install(&self, source: &Source, sink: &Sink, grant: Grant) -> Option<Match> {
+    fn enqueue_install(
+        &self,
+        source: &Source,
+        sink: &Sink,
+        grant: Grant,
+        attempt: Option<Box<subscriber::Attempt>>,
+    ) -> Option<Match> {
         let fabric = &self.fabric;
         let now = crate::clock::unix_now();
         if !Arc::ptr_eq(fabric, &source.0.gate.fabric)
@@ -338,7 +360,7 @@ impl Control {
             || !sink.is_live()
             || !source.grant_current(now)
             || !sink.state.grant_current(now)
-            || (source.worker().claimed() && grant.cutoff().demand().is_none())
+            || (source.worker().claimed() && attempt.is_none() && grant.cutoff().demand().is_none())
             || !grant.is_live()
         {
             return None;
@@ -361,6 +383,7 @@ impl Control {
                 receiver_worker: self.preferred,
                 authority: authority.clone(),
                 out: sink.out.clone(),
+                attempt,
             }))
             .ok()?;
         // Demand can already be live before the first worker poll. Publish
@@ -1413,6 +1436,14 @@ impl Match {
         self.0.state.load(Ordering::Acquire) == InstallState::Installed as u8 && self.owners_live()
     }
 
+    fn refuse_reservation(&self) {
+        if self.transition(InstallState::Pending, InstallState::Refused)
+            && let Some(lifecycle) = self.0.lifecycle.upgrade()
+        {
+            lifecycle.retire(Change::RetireMatch(self.clone()));
+        }
+    }
+
     pub(crate) fn revoke(&self) {
         let previous = self
             .0
@@ -1420,11 +1451,9 @@ impl Match {
             .swap(InstallState::Revoked as u8, Ordering::AcqRel);
         if previous == InstallState::Pending as u8 || previous == InstallState::Installed as u8 {
             self.0.sink.changed();
-        }
-        if previous == InstallState::Installed as u8
-            && let Some(lifecycle) = self.0.lifecycle.upgrade()
-        {
-            lifecycle.retire(Change::RetireMatch(self.clone()));
+            if let Some(lifecycle) = self.0.lifecycle.upgrade() {
+                lifecycle.retire(Change::RetireMatch(self.clone()));
+            }
         }
     }
 
@@ -1722,6 +1751,7 @@ enum Installed {
         receiver_worker: usize,
         authority: Match,
         out: Sender<Delivery>,
+        attempt: Option<Box<subscriber::Attempt>>,
     },
     Link(Box<LinkBranch>),
 }
@@ -1760,6 +1790,18 @@ impl Installed {
         }
     }
 
+    fn resident(&self) -> bool {
+        match self {
+            Self::Endpoint { authority, .. } => {
+                matches!(
+                    authority.install_state(),
+                    InstallState::Pending | InstallState::Installed
+                ) && authority.owners_live()
+            }
+            Self::Link(_) => self.is_live(),
+        }
+    }
+
     fn pending(&self) -> bool {
         match self {
             Self::Endpoint { authority, .. } => {
@@ -1772,7 +1814,14 @@ impl Installed {
 
     fn activate(&mut self, ordinal: u64) -> bool {
         match self {
-            Self::Endpoint { authority, .. } => {
+            Self::Endpoint {
+                authority, attempt, ..
+            } => {
+                // Reserve the branch and fanout ordinal before the member
+                // can wake a publisher. A full actor must not create Demand.
+                if let Some(attempt) = attempt.take() {
+                    return attempt.submit(authority.clone());
+                }
                 if !authority.attach_import()
                     || !authority.transition(InstallState::Pending, InstallState::Installed)
                 {
@@ -2110,7 +2159,7 @@ impl Driver {
             if publication
                 .matches
                 .get(&ordinal)
-                .is_some_and(Installed::is_live)
+                .is_some_and(Installed::resident)
             {
                 return;
             }
@@ -2183,7 +2232,7 @@ impl Driver {
                 .range((Excluded(through), Included(end)))
                 .next()
             {
-                if !route.is_live() {
+                if !route.resident() {
                     publication.remove(ordinal, &mut self.branches);
                 }
                 if ordinal < end {

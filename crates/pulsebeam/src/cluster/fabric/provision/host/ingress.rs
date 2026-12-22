@@ -245,50 +245,81 @@ impl Entry {
     }
 }
 
-struct LocalOutput {
+/// Only a prepared receiver can commit this request. Neither the endpoint
+/// mailbox nor the member queue owns the publisher or subscriber lifetime.
+#[must_use]
+pub struct LocalSubscription {
+    registrar: Registrar,
+    handle: NonZeroU64,
+    lease: Weak<()>,
     publisher: Weak<Entry>,
-    install: Box<dyn FnOnce(OutputCutoff) + Send>,
+    target: Target,
 }
 
-impl Registration {
-    /// The publisher request precedes this request on the same FIFO. A
-    /// replacement with an identical name cannot inherit its subscribers.
-    pub fn subscribe_local(
-        &self,
-        handle: NonZeroU64,
-        target: Target,
-        install: impl FnOnce(OutputCutoff) + Send + 'static,
-    ) -> Result<InterestLease, Refusal> {
+impl LocalSubscription {
+    pub fn submit(
+        self,
+        worker: &Worker,
+        install: impl FnOnce(OutputCutoff) -> bool + Send + 'static,
+    ) -> Result<(), Refusal> {
         let Some(Input::Publish {
             id,
             namespace,
             key,
             profile,
-        }) = self.0.authority.declaration()
+        }) = self.publisher.upgrade().and_then(|entry| {
+            std::ptr::eq(entry.authority.endpoint()?.worker(), worker)
+                .then(|| entry.authority.declaration())?
+        })
         else {
             return Err(Refusal::Inactive);
         };
+        if self.lease.strong_count() == 0 {
+            return Err(Refusal::Inactive);
+        }
         let selector = Selector::new(namespace, key, Some(id)).map_err(|_| Refusal::Inactive)?;
-        let owner = Shared::downgrade(&self.0);
-        let local = self.1.local.0.get();
-        self.1.acquire_inner(
-            handle,
-            move |_| {
-                Ok(Grant::subscribe(
-                    selector,
-                    target,
-                    u32::MAX,
-                    move |publication| {
-                        publication.origin == local
+        let owner = self.publisher;
+        let local = self.registrar.local;
+        self.registrar.enqueue(Request::Acquire {
+            handle: self.handle,
+            lease: self.lease,
+            local,
+            publisher: Some(owner.clone()),
+            authorize: Box::new(move |_| {
+                Ok(
+                    Grant::subscribe(selector, self.target, u32::MAX, move |publication| {
+                        publication.origin == local.0.get()
                             && publication.profile == profile
                             && owner.upgrade().is_some_and(|entry| entry.active())
-                    },
-                ))
-            },
-            Some(LocalOutput {
-                publisher: Shared::downgrade(&self.0),
-                install: Box::new(install),
+                    })
+                    .with_local(install),
+                )
             }),
+        })
+    }
+}
+
+impl Registration {
+    pub fn prepare_local(
+        &self,
+        handle: NonZeroU64,
+        target: Target,
+    ) -> (InterestLease, LocalSubscription) {
+        let lifetime = OutputLifetime::default();
+        let subscription = LocalSubscription {
+            registrar: self.1.clone(),
+            handle,
+            lease: lifetime.weak(),
+            publisher: Shared::downgrade(&self.0),
+            target,
+        };
+        (
+            InterestLease {
+                handle,
+                registrar: self.1.clone(),
+                lifetime: Some(lifetime),
+            },
+            subscription,
         )
     }
 
@@ -309,7 +340,7 @@ enum Request {
         handle: NonZeroU64,
         lease: Weak<()>,
         authorize: Authorize,
-        install: Option<LocalOutput>,
+        publisher: Option<Weak<Entry>>,
     },
     Select {
         local: Id,
@@ -364,18 +395,9 @@ impl Registrar {
         handle: NonZeroU64,
         authorize: impl FnOnce(InterestScope<'_>) -> Result<Grant, interest::Error> + Send + 'static,
     ) -> Result<InterestLease, Refusal> {
-        self.acquire_inner(handle, authorize, None)
-    }
-
-    fn acquire_inner(
-        &self,
-        handle: NonZeroU64,
-        authorize: impl FnOnce(InterestScope<'_>) -> Result<Grant, interest::Error> + Send + 'static,
-        install: Option<LocalOutput>,
-    ) -> Result<InterestLease, Refusal> {
         let lifetime = OutputLifetime::default();
         self.enqueue(Request::Acquire {
-            install,
+            publisher: None,
             local: self.local,
             handle,
             lease: lifetime.weak(),
@@ -535,16 +557,15 @@ impl Host {
                 handle,
                 lease,
                 authorize,
-                mut install,
+                publisher,
             } => {
                 if lease.strong_count() == 0 {
                     return;
                 }
                 // Never announce a local interest for a refused or already
                 // withdrawn registration, not even for one routing turn.
-                if install.as_ref().is_some_and(|request| {
+                if publisher.as_ref().is_some_and(|request| {
                     !request
-                        .publisher
                         .upgrade()
                         .is_some_and(|publisher| publisher.active())
                 }) {
@@ -571,28 +592,24 @@ impl Host {
                     return;
                 }
                 let local = local.0.get();
+                let mut installed = false;
                 let result = self.submit(local, Input::Acquire(handle, grant), |owner, event| {
-                    if owner == local
+                    if publisher.is_some()
+                        && local == owner
                         && let Event::Control(super::Output::Local(super::Change::Install(
                             delivery,
                         ))) = &event
                         && delivery.selected.handle == handle
-                        && let Some(install) = install.take()
                     {
-                        let cutoff = self
-                            .owner(local)
-                            .ok()
-                            .and_then(|router| router.borrow().edge().cutoff(*delivery));
-                        if let Some(cutoff) = cutoff {
-                            (install.install)(cutoff);
-                        }
-                        return;
+                        installed = true;
+                    } else {
+                        emit(owner, event);
                     }
-                    emit(owner, event);
                 });
                 if let Err(error) = result {
                     emit(local, Event::InterestRefused { handle, error });
-                } else if install.is_some()
+                } else if publisher.is_some()
+                    && !installed
                     && self
                         .owner(local)
                         .is_ok_and(|router| router.borrow().edge().owns_lease(handle, &lease))

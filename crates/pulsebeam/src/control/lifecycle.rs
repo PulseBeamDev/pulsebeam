@@ -1311,20 +1311,17 @@ impl TrackLifecycle {
             return;
         }
         if let Some((registration, interests, registry)) = routed {
-            if let Some(endpoint) = registry.control(grant.connection()).cloned() {
-                let source = source.capability.clone();
-                if interests
-                    .route_local(registration, grant, move |grant| {
-                        endpoint.offer(crate::socket::participants::EndpointChange::install(
-                            grant,
-                            source,
-                            selected_encoding,
-                        ));
-                    })
-                    .is_none()
-                {
-                    tracing::warn!("member subscription admission refused");
-                }
+            if let Some(endpoint) = registry.control(grant.connection())
+                && let Some(attempt) = interests.route_local(registration, grant)
+            {
+                endpoint.offer(crate::socket::participants::EndpointChange::Install {
+                    grant: grant.clone(),
+                    source: source.capability.clone(),
+                    input: crate::participant::DirectInput::Member(
+                        selected_encoding,
+                        Box::new(attempt),
+                    ),
+                });
             }
             return;
         }

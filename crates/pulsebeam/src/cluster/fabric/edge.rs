@@ -64,7 +64,7 @@ impl Publication {
     }
 }
 
-type InstallImport = Box<dyn Fn(&Edge, OutputCutoff) -> bool>;
+type InstallOutput = Box<dyn Fn(&Edge, OutputCutoff) -> bool>;
 
 /// The endpoint authorizes the selector before installation. Its predicate
 /// additionally authorizes each present or future match for this operation.
@@ -72,12 +72,23 @@ pub struct Grant {
     pub(super) selectors: std::rc::Rc<[Selector]>,
     output: Option<(Target, u32)>,
     permits: Box<dyn Fn(&Publication) -> bool>,
-    import: Option<InstallImport>,
+    install: Option<InstallOutput>,
     lease: Option<std::sync::Weak<()>>,
 }
 impl Grant {
     pub(super) fn leased(mut self, lease: std::sync::Weak<()>) -> Self {
         self.lease = Some(lease);
+        self
+    }
+
+    pub(super) fn with_local(
+        mut self,
+        install: impl FnOnce(OutputCutoff) -> bool + 'static,
+    ) -> Self {
+        let once = std::cell::Cell::new(Some(install));
+        self.install = Some(Box::new(move |_, cutoff| {
+            !cutoff.is_import() && once.take().is_some_and(|install| install(cutoff))
+        }));
         self
     }
 
@@ -89,7 +100,7 @@ impl Grant {
         create: impl Fn(NonZeroU64) -> Option<T> + 'static,
         install: impl Fn(&T, OutputCutoff) -> bool + 'static,
     ) -> Result<Self, super::interest::Error> {
-        if self.import.is_some()
+        if self.install.is_some()
             || self.output.is_none()
             || !matches!(&*self.selectors, [selector] if selector.identifies(expected.id, &expected.namespace, &expected.key))
         {
@@ -101,7 +112,7 @@ impl Grant {
         let permits = self.permits;
         let profile = expected.profile;
         self.permits = Box::new(move |p| p == &expected && permits(p));
-        self.import = Some(Box::new(move |edge, cutoff| {
+        self.install = Some(Box::new(move |edge, cutoff| {
             edge.install_import(&cutoff, profile, &create, |actor| {
                 install(actor, cutoff.clone()).then_some(())
             })
@@ -129,7 +140,7 @@ impl Grant {
             selectors: selectors.into_iter().collect(),
             output,
             permits: Box::new(permits),
-            import: None,
+            install: None,
             lease: None,
         })
     }
@@ -139,7 +150,7 @@ impl Grant {
             selectors: [selector].into(),
             output: None,
             permits: Box::new(visible),
-            import: None,
+            install: None,
             lease: None,
         }
     }
@@ -153,7 +164,7 @@ impl Grant {
             selectors: [selector].into(),
             output: Some((target, selection)),
             permits: Box::new(deliver),
-            import: None,
+            install: None,
             lease: None,
         }
     }
@@ -793,7 +804,7 @@ impl Edge {
 
     pub(super) fn admit(&self, delivery: Delivery) -> Option<bool> {
         let grant = &self.handles.get(&delivery.selected.handle)?.grant;
-        let Some(install) = &grant.import else {
+        let Some(install) = &grant.install else {
             return self.current(delivery).then_some(true);
         };
         let cutoff = self.cutoff(delivery)?;

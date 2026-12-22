@@ -333,6 +333,10 @@ pub(crate) struct EndpointTurn {
 }
 
 pub(crate) enum DirectInput {
+    Member(
+        Option<crate::fabric::RtpSourceEncoding>,
+        Box<crate::fabric::subscriber::Attempt>,
+    ),
     Local(Option<crate::fabric::RtpSourceEncoding>),
     Link,
 }
@@ -973,9 +977,10 @@ impl Connection {
             return false;
         }
         let emission = source.emission();
-        let (selected_encoding, projected_link) = match input {
-            DirectInput::Local(encoding) => (encoding, false),
-            DirectInput::Link => (None, emission.selects_dd_encoding()),
+        let (selected_encoding, projected_link, attempt) = match input {
+            DirectInput::Local(encoding) => (encoding, false, None),
+            DirectInput::Link => (None, emission.selects_dd_encoding(), None),
+            DirectInput::Member(encoding, attempt) => (encoding, false, Some(attempt)),
         };
         let publication = grant.publication();
         let receiver = grant.target().receiver;
@@ -1063,7 +1068,14 @@ impl Connection {
         let Some(inbox) = &mut self.direct_rtp else {
             return false;
         };
-        let Some(authority) = control.try_install(source, &inbox.sink, grant) else {
+        let authority = match attempt {
+            Some(attempt) if attempt.grant().same_grant(&grant) => {
+                control.try_install_member(source, &inbox.sink, attempt)
+            }
+            Some(_) => None,
+            None => control.try_install(source, &inbox.sink, grant),
+        };
+        let Some(authority) = authority else {
             return false;
         };
         inbox.install(super::direct_rtp::Binding {

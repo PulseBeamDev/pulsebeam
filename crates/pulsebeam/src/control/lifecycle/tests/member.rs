@@ -235,11 +235,11 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
         if !viewer_first {
             subscribe(&mut lifecycle, 1);
         }
-        assert!(changes.changes().next().is_none());
         let lifetime = lifecycle.lifetime(meta.id);
         assert_eq!(activity(&mut publisher_inbox, meta.id, lifetime), None);
         let stop = CancellationToken::new();
         let refused = Cell::new(0);
+        let output_refused = Cell::new(0);
         let denied = Cell::new(false);
         let enumerated = Cell::new(None);
         let run = host.run(NonZeroU16::MIN, stop.clone(), |_, event| match event {
@@ -263,24 +263,59 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
                     ),
                 ..
             } => refused.set(refused.get() + 1),
+            Event::InterestRefused {
+                error:
+                    crate::cluster::fabric::routing::Error::Interest(
+                        crate::cluster::fabric::interest::Error::OutputRefused,
+                    ),
+                ..
+            } => output_refused.set(output_refused.get() + 1),
             other => panic!("{other:?}"),
         });
         pulsebeam_runtime::pin!(run);
         assert!(futures_lite::future::poll_once(&mut run).await.is_none());
-        let Some(EndpointChange::Install { grant, source, .. }) = changes.changes().next() else {
-            panic!("missing member install")
+        // Holding the endpoint mailbox cannot start the publisher.
+        assert_eq!(activity(&mut publisher_inbox, meta.id, lifetime), None);
+        assert!(
+            host.router(local)
+                .unwrap()
+                .demands()
+                .upstream(meta.id.publication_id())
+                .is_none()
+        );
+        let (sink, mut inbox) = fabric.subscriber(viewer, None).unwrap();
+        let prepare = |changes: &mut crate::socket::endpoint::Inbox| {
+            let Some(EndpointChange::Install {
+                grant,
+                source,
+                input: crate::participant::DirectInput::Member(None, attempt),
+            }) = changes.changes().next()
+            else {
+                panic!("missing member preparation");
+            };
+            assert!(changes.changes().next().is_none());
+            assert!(attempt.grant().same_grant(&grant));
+            assert_eq!(grant.cutoff().demand(), None);
+            assert!(fabric.try_install(&source, &sink, grant.clone()).is_none());
+            (grant, fabric.try_install_member(&source, &sink, attempt))
         };
-        assert!(changes.changes().next().is_none());
+        let (grant, authority) = prepare(&mut changes);
+        let authority = authority.unwrap();
+        assert!(!authority.is_live());
+        assert!(futures_lite::future::poll_once(&mut run).await.is_none());
+        assert_eq!(activity(&mut publisher_inbox, meta.id, lifetime), None);
+        let mut service = ManagedService::without_socket(driver);
+        crate::fabric::turn(&mut service);
+        assert!(!authority.is_live());
+        assert!(futures_lite::future::poll_once(&mut run).await.is_none());
+        assert!(authority.is_live());
         assert_eq!(
             activity(&mut publisher_inbox, meta.id, lifetime),
             Some(true)
         );
         assert_eq!(grant.cutoff().demand(), Some(u32::MAX));
         assert!(lifecycle.is_current_fabric_grant(&grant));
-        let (sink, mut inbox) = fabric.subscriber(viewer, None).unwrap();
-        let authority = fabric.try_install(&source, &sink, grant).unwrap();
-        let mut service = ManagedService::without_socket(driver);
-        crate::fabric::turn(&mut service);
+        // No publication turn between admission and the first eligible packet.
         let image = FabricPacket::new(
             Header {
                 position: 1u32.into(),
@@ -351,7 +386,13 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
             drop(canceled);
         }
         subscribe(&mut lifecycle, 2);
-        let full = lifecycle.fabric_subscribers.get(meta.id, other).unwrap();
+        let (full, declined) = prepare(&mut changes);
+        let declined = declined.unwrap();
+        crate::fabric::turn(&mut service);
+        assert_eq!(
+            declined.install_state(),
+            crate::fabric::InstallState::Refused
+        );
         assert!(!full.is_live());
         assert!(futures_lite::future::poll_once(&mut run).await.is_none());
         assert_eq!(refused.get(), 0);
@@ -367,25 +408,27 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
             meta.id.publication_id()
         );
         subscribe(&mut lifecycle, 2);
-        let pending = lifecycle.fabric_subscribers.get(meta.id, other).unwrap();
+        let (pending, candidate) = prepare(&mut changes);
+        let candidate = candidate.unwrap();
+        crate::fabric::turn(&mut service);
         assert!(!pending.same_grant(&full));
-        assert!(
-            fabric
-                .try_install(&source, &sink, pending.clone())
-                .is_none()
-        );
         assert!(futures_lite::future::poll_once(&mut run).await.is_none());
         assert_eq!(refused.get(), 1);
         assert!(!pending.is_live() && authority.is_live());
+        assert_eq!(
+            candidate.install_state(),
+            crate::fabric::InstallState::Refused
+        );
         assert_eq!(lifecycle.viewers(meta.id).count(), 1);
         assert!(changes.changes().next().is_none());
         drop(observers);
         assert!(host.router(local).unwrap().edge().resolve(ticket).is_none());
         subscribe(&mut lifecycle, 2);
+        let (retry, reinstalled) = prepare(&mut changes);
+        let reinstalled = reinstalled.unwrap();
+        crate::fabric::turn(&mut service);
         assert!(futures_lite::future::poll_once(&mut run).await.is_none());
-        let Some(EndpointChange::Install { grant: retry, .. }) = changes.changes().next() else {
-            panic!("fresh admission missing")
-        };
+        assert!(reinstalled.is_live());
         assert!(retry.is_live() && !retry.same_grant(&pending));
         assert!(!pending.is_live() && !full.is_live());
         lifecycle
@@ -416,25 +459,59 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
             activity(&mut publisher_inbox, meta.id, lifetime),
             Some(false)
         );
+        // The publisher reserved an ordinal but the endpoint closed before
+        // the member could activate it. No positive activity may escape.
         subscribe(&mut lifecycle, 1);
+        let (revoked, reservation) = prepare(&mut changes);
+        let reservation = reservation.unwrap();
+        crate::fabric::turn(&mut service);
+        assert_eq!(
+            reservation.install_state(),
+            crate::fabric::InstallState::Pending
+        );
+        reservation.revoke();
+        assert!(futures_lite::future::poll_once(&mut run).await.is_none());
+        assert_eq!(output_refused.get(), 1);
+        assert!(!revoked.is_live());
+        assert_eq!(activity(&mut publisher_inbox, meta.id, lifetime), None);
+        assert!(
+            host.router(local)
+                .unwrap()
+                .demands()
+                .upstream(meta.id.publication_id())
+                .is_none()
+        );
+
+        // Release before the member turn cancels even a reserved output.
+        subscribe(&mut lifecycle, 1);
+        let (released, canceled) = prepare(&mut changes);
+        let canceled = canceled.unwrap();
+        crate::fabric::turn(&mut service);
+        lifecycle
+            .unsubscribe_owned(room, viewer, 1, &registry)
+            .unwrap();
+        assert!(futures_lite::future::poll_once(&mut run).await.is_none());
+        assert!(!released.is_live());
+        assert_eq!(
+            canceled.install_state(),
+            crate::fabric::InstallState::Refused
+        );
+        assert_eq!(activity(&mut publisher_inbox, meta.id, lifetime), None);
+        subscribe(&mut lifecycle, 1);
+        let (queued, waiting) = prepare(&mut changes);
+        let waiting = waiting.unwrap();
+        crate::fabric::turn(&mut service);
         assert!(futures_lite::future::poll_once(&mut run).await.is_none());
         assert_eq!(
             activity(&mut publisher_inbox, meta.id, lifetime),
             Some(true)
         );
-        let Some(EndpointChange::Install {
-            grant: queued,
-            source,
-            ..
-        }) = changes.changes().next()
-        else {
-            panic!("missing queued installation");
-        };
         assert!(queued.is_live());
         stop.cancel();
         run.await.unwrap();
         assert!(!queued.is_live());
-        assert!(fabric.try_install(&source, &sink, queued).is_none());
+        crate::fabric::turn(&mut service);
+        assert!(!waiting.is_live());
         assert!(
             host.router(local)
                 .unwrap()

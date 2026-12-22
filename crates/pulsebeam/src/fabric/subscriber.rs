@@ -1,4 +1,4 @@
-use crate::cluster::fabric::provision::{InterestLease, Registration};
+use crate::cluster::fabric::provision::{InterestLease, LocalSubscription, Registration};
 use std::{
     cell::{Cell, OnceCell},
     collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
@@ -36,27 +36,67 @@ enum Admission {
 
 // The queue owns the attempt, not the controller's authorization. A full
 // inbox, failed routing transition or canceled driver drops the callback.
-struct Attempt {
-    grant: Subscriber,
+pub(crate) struct Attempt {
+    pending: Pending,
+    subscription: LocalSubscription,
 }
 
 impl Attempt {
-    fn install(self, cutoff: OutputCutoff, install: impl FnOnce(Subscriber)) {
-        let grant = &self.grant;
-        if grant.is_live()
-            && cutoff.is_live()
-            && cutoff.target() == grant.target()
-            && cutoff.publication() == grant.publication().publication_id()
-            && grant.0.routed.set(Admission::Installed(cutoff)).is_ok()
-        {
-            install(grant.clone());
-        }
+    pub(crate) fn grant(&self) -> &Subscriber {
+        &self.pending.grant
+    }
+
+    pub(super) fn submit(self, authority: super::Match) -> bool {
+        let Self {
+            mut pending,
+            subscription,
+        } = self;
+        pending.reserved = Some(authority.clone());
+        subscription
+            .submit(authority.source().worker(), move |cutoff| {
+                pending.install(cutoff)
+            })
+            .is_ok()
     }
 }
 
-impl Drop for Attempt {
+struct Pending {
+    grant: Subscriber,
+    reserved: Option<super::Match>,
+}
+
+impl Pending {
+    fn install(mut self, cutoff: OutputCutoff) -> bool {
+        use super::InstallState;
+        let Some(authority) = &self.reserved else {
+            return false;
+        };
+        if authority.install_state() != InstallState::Pending
+            || !authority.grants_current(crate::clock::unix_now())
+            || !cutoff.is_live()
+            || cutoff.target() != self.grant.target()
+            || cutoff.publication() != self.grant.publication().publication_id()
+            || self
+                .grant
+                .0
+                .routed
+                .set(Admission::Installed(cutoff))
+                .is_err()
+            || !authority.transition(InstallState::Pending, InstallState::Installed)
+        {
+            return false;
+        }
+        self.reserved = None;
+        true
+    }
+}
+
+impl Drop for Pending {
     fn drop(&mut self) {
         self.grant.0.routed.get_or_init(|| Admission::Refused);
+        if let Some(authority) = &self.reserved {
+            authority.refuse_reservation();
+        }
     }
 }
 
@@ -169,8 +209,7 @@ impl Interests {
         &self,
         registration: &Registration,
         grant: &Subscriber,
-        install: impl FnOnce(Subscriber) + Send + 'static,
-    ) -> Option<()> {
+    ) -> Option<Attempt> {
         let entry = self
             .active
             .get(&grant.publication())?
@@ -178,17 +217,17 @@ impl Interests {
         if !entry.subscriber.same_grant(grant) || entry.member.get().is_some() {
             return None;
         }
-        let attempt = Attempt {
-            grant: grant.clone(),
-        };
         let handle = NonZeroU64::new(self.next_handle.get().checked_add(1)?)?;
         self.next_handle.set(handle.get());
-        let lease = registration
-            .subscribe_local(handle, grant.target(), move |cutoff| {
-                attempt.install(cutoff, install);
-            })
-            .ok()?;
-        entry.member.set(lease).ok()
+        let (lease, subscription) = registration.prepare_local(handle, grant.target());
+        entry.member.set(lease).ok()?;
+        Some(Attempt {
+            pending: Pending {
+                grant: grant.clone(),
+                reserved: None,
+            },
+            subscription,
+        })
     }
 
     pub(crate) fn viewers(&self, publication: PublicationKey) -> impl Iterator<Item = &Subscriber> {
@@ -232,7 +271,7 @@ impl Interests {
         let previous = self.active.entry(publication).or_default();
         let closed = previous
             .extract_if(range, |connection, entry| {
-                !authorized.contains(connection) || entry.subscriber.refused()
+                !authorized.contains(connection) || !entry.subscriber.is_live()
             })
             // A refused output never reached the writer and needs no receipt.
             .filter_map(|(_, installed)| {
