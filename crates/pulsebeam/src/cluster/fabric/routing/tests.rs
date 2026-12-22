@@ -91,6 +91,7 @@ impl Ring {
                         NonZeroUsize::new(8).unwrap(),
                         Budget::MAX,
                         false,
+                        Transit::new(vec!["a".into()]).unwrap(),
                     ),
                 )
             })

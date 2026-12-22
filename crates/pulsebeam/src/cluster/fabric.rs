@@ -9,6 +9,7 @@ pub mod declaration;
 pub mod demand;
 pub mod edge;
 pub mod interest;
+pub mod provision;
 pub mod routing;
 pub mod session;
 pub mod topology;
@@ -71,9 +72,12 @@ impl Links {
     }
 }
 
+fn valid_namespace(namespace: &str) -> bool {
+    (1..=128).contains(&namespace.len()) && !namespace.contains('\0')
+}
+
 fn valid_name(namespace: &str, key: &str, expression: bool) -> bool {
-    (1..=128).contains(&namespace.len())
-        && !namespace.contains('\0')
+    valid_namespace(namespace)
         && (1..=1024).contains(&key.len())
         && !key.contains('\0')
         && key.split('/').all(|part| {

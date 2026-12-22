@@ -48,6 +48,10 @@ impl Selector {
         })
     }
 
+    pub(super) fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
     pub fn matches(&self, publication: &Declare) -> bool {
         self.namespace == publication.namespace_id
             && self

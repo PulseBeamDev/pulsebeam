@@ -317,6 +317,7 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
                 NonZeroUsize::MIN,
                 Budget::MAX,
                 true,
+                crate::cluster::fabric::provision::Transit::new(vec!["a".into()]).unwrap(),
             ))
         };
         let home = router(&origin);

@@ -1,0 +1,177 @@
+use super::*;
+use crate::cluster::fabric::{
+    edge::Grant,
+    interest::Selector,
+    routing::{Error, Input},
+};
+use pulsebeam_core::{fabric::Profile, identity::PublicationId};
+use rustls::{RootCertStore, pki_types::PrivatePkcs8KeyDer};
+
+fn id(n: u64) -> Id {
+    Id(NonZeroU64::new(n).unwrap())
+}
+fn router(member: NodeId, n: u64, region: u64) -> (Router, rcgen::KeyPair) {
+    let name = format!("router-{n}.test");
+    let cert = rcgen::generate_simple_self_signed(vec![name.clone()]).unwrap();
+    (
+        Router {
+            id: id(n),
+            member,
+            region: NonZeroU64::new(region).unwrap(),
+            name,
+            certificate_der: cert.cert.der().clone(),
+        },
+        cert.signing_key,
+    )
+}
+fn manifest() -> (Manifest, rcgen::KeyPair) {
+    let (low, key) = router(NodeId::new(), 1, 1);
+    let gateway = NodeId::new();
+    let (high, _) = router(gateway, u64::MAX, 1);
+    let (other, _) = router(gateway, 3, 2);
+    let bps = NonZeroU64::new(1_000_000).unwrap();
+    let end = |router, tcp: &str, udp| End {
+        router,
+        tcp: tcp.parse().unwrap(),
+        udp_port: NonZeroU16::new(udp).unwrap(),
+        cost: 0,
+        qualified_payload: 1232,
+        qualified_bps: bps,
+    };
+    let link = Link {
+        ends: [
+            end(low.id, "[::1]:3000", 5000),
+            end(high.id, "[::1]:3001", 5001),
+        ],
+        session_bps: bps,
+        setup_ms: default_silence(),
+        idle_ms: default_idle(),
+        silence_ms: default_silence(),
+        active_ssrcs: NonZeroUsize::new(4).unwrap(),
+        epoch_ssrcs: NonZeroUsize::new(8).unwrap(),
+    };
+    (
+        Manifest {
+            ceiling: 1232,
+            namespaces: vec!["allowed".into()],
+            gateways: vec![[high.id, other.id]],
+            routers: vec![low, high, other],
+            links: vec![link],
+            normal_bps: NonZeroU64::new(500_000).unwrap(),
+            failover_bps: bps,
+            interests: NonZeroUsize::new(4).unwrap(),
+            declarations: NonZeroUsize::new(2).unwrap(),
+            repair: true,
+        },
+        key,
+    )
+}
+#[test]
+fn high_bit_router_ids_are_not_membership_ids_and_gateway_tables_are_independent() {
+    let (config, key) = manifest();
+    let low = &config.routers[0];
+    let high = &config.routers[1];
+    let identity = || {
+        let mut roots = RootCertStore::empty();
+        roots.add(high.certificate_der.clone()).unwrap();
+        session::Identity {
+            chain: vec![low.certificate_der.clone()],
+            key: PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            roots,
+            peer_leaf: high.certificate_der.clone(),
+        }
+    };
+    let plan = config.clone().validate().unwrap();
+    let max: Id = serde_json::from_str("\"18446744073709551615\"").unwrap();
+    assert!(serde_json::from_str::<Id>("\"0\"").is_err());
+    let adjacency = plan.adjacency(id(1), max, identity()).unwrap();
+    assert_eq!(adjacency.local, config.links[0].ends[0].tcp);
+    assert_eq!(adjacency.limits.cost, config.links[0].ends[0].cost);
+    assert!(plan.adjacency(id(1), id(3), identity()).is_err());
+    assert!(plan.adjacency(max, id(1), identity()).is_err());
+    let generation = NonZeroU64::new(17).unwrap();
+    assert!(plan.start(max, low.member, generation).is_err());
+    let mut a = plan.start(max, high.member, generation).unwrap();
+    let b = plan.start(id(3), high.member, generation).unwrap();
+    let _ = a.apply(Input::Attachments(vec![3])).unwrap();
+    assert_eq!(a.region().local().owner, u64::MAX);
+    assert_eq!(a.region().local().incarnation, 17);
+    assert_eq!(b.region().local().serial, 1);
+    assert!(b.region().local().attachment.is_empty());
+}
+
+#[test]
+fn invalid_rosters_and_underprovisioned_paths_fail_before_use() {
+    let (config, _) = manifest();
+    let reject = |change: fn(&mut Manifest)| {
+        let mut candidate = config.clone();
+        change(&mut candidate);
+        assert!(candidate.validate().is_err());
+    };
+    reject(|c| c.ceiling = 511);
+    reject(|c| c.namespaces.clear());
+    reject(|c| c.namespaces.push("allowed".into()));
+    reject(|c| c.routers[2].id = id(1));
+    reject(|c| c.routers[1].name = "other.test".into());
+    reject(|c| c.routers[1].certificate_der = c.routers[0].certificate_der.clone());
+    reject(|c| c.routers[2].member = NodeId::new());
+    reject(|c| c.gateways.clear());
+    reject(|c| c.gateways.push(c.gateways[0]));
+    reject(|c| c.links[0].ends[1].router = id(3));
+    reject(|c| c.links[0].ends[1].tcp = c.links[0].ends[0].tcp);
+    reject(|c| c.links[0].ends[1].udp_port = c.links[0].ends[0].udp_port);
+    reject(|c| c.links[0].ends[1].qualified_payload = 1231);
+    reject(|c| c.links[0].ends[0].qualified_bps = c.normal_bps);
+    reject(|c| c.links[0].session_bps = c.normal_bps);
+    reject(|c| c.links[0].idle_ms = c.links[0].silence_ms);
+    reject(|c| c.links[0].epoch_ssrcs = NonZeroUsize::MIN);
+}
+
+#[test]
+fn transit_scope_is_checked_before_local_or_handoff_installation() {
+    let (config, _) = manifest();
+    let host = config.routers[2].member;
+    let plan = config.validate().unwrap();
+    let mut router = plan.start(id(3), host, NonZeroU64::MIN).unwrap();
+    let selector = Selector::new("Allowed".into(), "**".into(), None).unwrap();
+    let grant = Grant::observe(selector, |_| true);
+    assert!(matches!(
+        router.apply(Input::Acquire(NonZeroU64::MIN, grant)),
+        Err(Error::UnauthorizedNamespace)
+    ));
+    let publication = PublicationId::mint();
+    assert!(matches!(
+        router.apply(Input::Publish {
+            id: publication,
+            namespace: "other".into(),
+            key: "x".into(),
+            profile: Profile::Opus
+        }),
+        Err(Error::UnauthorizedNamespace)
+    ));
+    let _ = router.apply(Input::Attachments(vec![u64::MAX])).unwrap();
+    let key = router.handoff(u64::MAX).unwrap();
+    let interest = super::super::Interest {
+        owner: u64::MAX,
+        namespace_id: "other".into(),
+        expression: "**".into(),
+        present: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        router.apply(Input::Handoff(
+            key,
+            super::super::routing::Handoff::Interest(interest)
+        )),
+        Err(Error::UnauthorizedNamespace)
+    ));
+    let _ = router
+        .apply(Input::Publish {
+            id: publication,
+            namespace: "allowed".into(),
+            key: "x".into(),
+            profile: Profile::Opus,
+        })
+        .unwrap();
+    assert!(router.declarations().supply(publication).is_none());
+}

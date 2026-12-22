@@ -8,6 +8,7 @@ use super::{
     demand::{self, Demands},
     edge::{self, Edge, Grant},
     interest::{self, Interests, Port},
+    provision::Transit,
     session::Session,
     topology::{self, Region, SessionKey},
 };
@@ -106,6 +107,7 @@ pub enum Error {
     Demand(demand::Error),
     UnexpectedRecord,
     InvalidSelection,
+    UnauthorizedNamespace,
 }
 
 #[derive(Clone, Copy)]
@@ -140,15 +142,17 @@ pub struct Routing {
     handoffs: BTreeMap<u64, HandoffKey>,
     budget: Budget,
     repair: bool,
+    transit: Transit,
 }
 
 impl Routing {
-    pub fn new(
+    pub(super) fn new(
         region: Region,
         interests: NonZeroUsize,
         declarations: NonZeroUsize,
         budget: Budget,
         repair: bool,
+        transit: Transit,
     ) -> Self {
         Self {
             region,
@@ -160,6 +164,7 @@ impl Routing {
             handoffs: BTreeMap::new(),
             budget,
             repair,
+            transit,
         }
     }
     pub fn edge(&self) -> &Edge {
@@ -320,6 +325,18 @@ impl Routing {
             && self.handoff(key.remote) != Some(*key)
         {
             return Ok(updates);
+        }
+        let namespace = match &input {
+            Input::Publish { namespace, .. } => Some(namespace.as_str()),
+            Input::Acquire(_, grant) => Some(grant.selector.namespace()),
+            Input::Record(_, Body::Interest(record))
+            | Input::Handoff(_, Handoff::Interest(record)) => Some(record.namespace_id.as_str()),
+            Input::Record(_, Body::Declare(record))
+            | Input::Handoff(_, Handoff::Declare(record)) => Some(record.namespace_id.as_str()),
+            _ => None,
+        };
+        if namespace.is_some_and(|name| !self.transit.permits(name)) {
+            return Err(Error::UnauthorizedNamespace);
         }
         match input {
             Input::Record(key, Body::Links(links)) => {

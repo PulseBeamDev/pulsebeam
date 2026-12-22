@@ -25,6 +25,7 @@ fn router(handles: usize) -> Routing {
         NonZeroUsize::new(2).unwrap(),
         Budget::MAX,
         false,
+        crate::cluster::fabric::provision::Transit::new(vec!["room".into()]).unwrap(),
     )
 }
 fn publish(id: PublicationId) -> Input<'static> {
@@ -226,6 +227,7 @@ fn temporary_absence_preserves_selection_and_history_and_refuses_untracked_match
         NonZeroUsize::MIN,
         Budget::MAX,
         false,
+        crate::cluster::fabric::provision::Transit::new(vec!["room".into()]).unwrap(),
     );
     let _ = router.apply(Input::Attachments(vec![2])).unwrap();
     let port = router.handoff(2).unwrap();
