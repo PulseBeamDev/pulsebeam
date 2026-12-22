@@ -167,6 +167,7 @@ impl Regional {
 }
 
 pub struct Plan {
+    ordered_limit: NonZeroU16,
     routers: BTreeMap<Id, Router>,
     edges: BTreeMap<NodeId, Id>,
     regions: BTreeMap<NonZeroU64, Regional>,
@@ -364,7 +365,22 @@ impl Manifest {
             visited.len() == regions.len(),
             "disconnected Fabric regions"
         );
+        // Activation must enqueue the regional Links database and all
+        // projected interests and declarations before the writer can run.
+        // A new peer cannot receive Demand until it has sent a Declare.
+        let members = regions
+            .values()
+            .map(|region| region.members.len())
+            .max()
+            .context("empty Fabric")?;
+        let replay = members
+            .saturating_add(self.interests.get())
+            .saturating_add(self.declarations.get());
+        let ordered_limit = NonZeroU16::try_from(
+            u16::try_from(replay).context("Fabric replay exceeds ordered queue")?,
+        )?;
         Ok(Plan {
+            ordered_limit,
             routers,
             edges,
             regions,

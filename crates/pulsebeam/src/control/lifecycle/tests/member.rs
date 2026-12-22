@@ -16,11 +16,7 @@ use pulsebeam_runtime::{
     sync::{CancellationToken, Notify},
     time::{Instant, timeout},
 };
-use std::{
-    cell::Cell,
-    num::{NonZeroU16, NonZeroU64},
-    time::Duration,
-};
+use std::{cell::Cell, num::NonZeroU64, time::Duration};
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn canceled_and_refused_registrations_never_install_or_use_direct_ingress() {
@@ -85,9 +81,7 @@ async fn canceled_and_refused_registrations_never_install_or_use_direct_ingress(
         assert_eq!(audio.origin().available_ingress(), before);
     }
     drop(lease);
-    let driver = host.run(NonZeroU16::MIN, CancellationToken::new(), |_, e| {
-        panic!("{e:?}")
-    });
+    let driver = host.run(CancellationToken::new(), |_, e| panic!("{e:?}"));
     pulsebeam_runtime::pin!(driver);
     assert!(futures_lite::future::poll_once(&mut driver).await.is_none());
     assert!(pending.origin().worker().assigned().is_none());
@@ -242,7 +236,7 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
         let output_refused = Cell::new(0);
         let denied = Cell::new(false);
         let enumerated = Cell::new(None);
-        let run = host.run(NonZeroU16::MIN, stop.clone(), |_, event| match event {
+        let run = host.run(stop.clone(), |_, event| match event {
             Event::Control(Output::Local(Change::Available(ticket)))
                 if ticket.handle == NonZeroU64::MAX =>
             {
@@ -870,11 +864,10 @@ async fn committed_audio_reaches_every_admitted_subscriber_over_one_protected_ho
     };
     let stop = CancellationToken::new();
     // Reconnect must queue Links and replay the retained Interest together.
-    let limit = NonZeroU16::new(8).unwrap();
     timeout(Duration::from_secs(8), async {
         pulsebeam_runtime::select! {
-            result=origin.run(limit,stop.clone(),emit)=>panic!("origin stopped: {result:?}"),
-            result=leaf.run(limit,stop.clone(),emit)=>panic!("leaf stopped: {result:?}"),
+            result=origin.run(stop.clone(),emit)=>panic!("origin stopped: {result:?}"),
+            result=leaf.run(stop.clone(),emit)=>panic!("leaf stopped: {result:?}"),
             ()=scenario=>{}
         }
     })

@@ -1201,11 +1201,10 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             );
             assert!(left.router(low).unwrap().region().session(b).is_none());
         };
-        let limit = NonZeroU16::new(32).unwrap();
         timeout(Duration::from_secs(3), async {
         pulsebeam_runtime::select! {
-            result=left.run(limit,pulsebeam_runtime::sync::CancellationToken::new(),emit)=>panic!("dialer stopped: {result:?}"),
-            result=right.run(limit,pulsebeam_runtime::sync::CancellationToken::new(),emit)=>panic!("listener stopped: {result:?}"),
+            result=left.run(pulsebeam_runtime::sync::CancellationToken::new(),emit)=>panic!("dialer stopped: {result:?}"),
+            result=right.run(pulsebeam_runtime::sync::CancellationToken::new(),emit)=>panic!("listener stopped: {result:?}"),
             ()=scenario=>{}
         }
     })

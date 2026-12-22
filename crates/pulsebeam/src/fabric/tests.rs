@@ -600,7 +600,7 @@ async fn remote_member_shares_one_actor_across_outputs_and_fences_replaced_suppl
         port.offer(image, Instant::now()).unwrap();
     };
     let stop = CancellationToken::new();
-    let driver = host.run(std::num::NonZeroU16::MIN, stop.clone(), |_, event| {
+    let driver = host.run(stop.clone(), |_, event| {
         panic!("unexpected duplicate or failure: {event:?}")
     });
     let (result, ()) = pulsebeam_runtime::join!(driver, async {

@@ -64,6 +64,7 @@ struct Link {
     state: watch::Sender<State>,
 }
 pub struct Host {
+    ordered_limit: NonZeroU16,
     ingress: ingress::Queue,
     started: Cell<bool>,
     withdrawal_serial: Cell<u64>,
@@ -179,6 +180,7 @@ impl Plan {
             ensure!(updates.0.is_empty(), "unexpected Fabric startup output");
         }
         Ok(Host {
+            ordered_limit: self.ordered_limit,
             ingress,
             routers,
             links,
@@ -307,7 +309,6 @@ impl Host {
     /// and UDP driver and its routing lease before the boot can be released.
     pub async fn run(
         &self,
-        limit: NonZeroU16,
         shutdown: CancellationToken,
         emit: impl FnMut(u64, Event<'_>),
     ) -> anyhow::Result<()> {
@@ -348,7 +349,7 @@ impl Host {
         }
         let mut sessions = FuturesUnordered::new();
         for (local, remote) in self.neighbors() {
-            sessions.push(self.maintain(local, remote, limit, |owner, event| {
+            sessions.push(self.maintain(local, remote, |owner, event| {
                 (sink.borrow_mut())(owner, event);
             }));
         }
@@ -365,7 +366,6 @@ impl Host {
         &self,
         local: u64,
         remote: u64,
-        limit: NonZeroU16,
         mut emit: impl FnMut(u64, Event<'_>),
     ) -> anyhow::Result<()> {
         let router = self.routers.get(&local).context("unknown local router")?;
@@ -386,7 +386,7 @@ impl Host {
                 state.changed().await?;
                 continue;
             };
-            let run = Routing::maintain(router, &adjacency, limit, |result| {
+            let run = Routing::maintain(router, &adjacency, self.ordered_limit, |result| {
                 if let Err(error) = result.and_then(|updates| self.drain(local, updates, &mut emit))
                 {
                     emit(local, Event::Failure(error));

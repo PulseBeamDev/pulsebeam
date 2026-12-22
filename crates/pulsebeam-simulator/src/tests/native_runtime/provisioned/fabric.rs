@@ -20,7 +20,7 @@ use pulsebeam_sim_net::{Path, elapsed, set_pair, set_path};
 use std::{
     cell::{Cell, RefCell},
     net::IpAddr,
-    num::{NonZeroU16, NonZeroU64, NonZeroUsize},
+    num::{NonZeroU64, NonZeroUsize},
     rc::Rc,
     time::Duration,
 };
@@ -602,7 +602,7 @@ async fn exercise(
         anyhow::Ok(())
     };
     tokio::select! {
-        result = host.run(NonZeroU16::new(32).unwrap(), CancellationToken::new(), emit) => anyhow::bail!("Fabric driver stopped: {result:?}"),
+        result = host.run(CancellationToken::new(), emit) => anyhow::bail!("Fabric driver stopped: {result:?}"),
         result = scenario => result,
     }
 }

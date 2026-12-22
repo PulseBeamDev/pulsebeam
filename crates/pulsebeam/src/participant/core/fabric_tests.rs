@@ -1156,10 +1156,9 @@ async fn exercise_member_data_match(
         }
     };
     let stop = CancellationToken::new();
-    let limit = NonZeroU16::new(8).unwrap();
     pulsebeam_runtime::select! {
-        result=origin.run(limit,stop.clone(),emit)=>panic!("origin stopped: {result:?}"),
-        result=leaf.run(limit,stop.clone(),emit)=>panic!("leaf stopped: {result:?}"),
+        result=origin.run(stop.clone(),emit)=>panic!("origin stopped: {result:?}"),
+        result=leaf.run(stop.clone(),emit)=>panic!("leaf stopped: {result:?}"),
         ()=scenario=>{}
     }
 }
@@ -3568,10 +3567,9 @@ async fn exercise_remote_rtp(
         }
     };
     let stop = CancellationToken::new();
-    let limit = NonZeroU16::new(8).unwrap();
     pulsebeam_runtime::select! {
-        result=origin.run(limit,stop.clone(),emit)=>panic!("origin stopped: {result:?}"),
-        result=leaf.run(limit,stop.clone(),emit)=>panic!("leaf stopped: {result:?}"),
+        result=origin.run(stop.clone(),emit)=>panic!("origin stopped: {result:?}"),
+        result=leaf.run(stop.clone(),emit)=>panic!("leaf stopped: {result:?}"),
         ()=scenario=>{}
     }
 }
@@ -3715,7 +3713,7 @@ async fn exercise_native_opus(route: AudioPath) {
         );
         let stop = CancellationToken::new();
         let demand = std::cell::Cell::new(0);
-        let run = host.run(NonZeroU16::MIN, stop.clone(), |_, event| match event {
+        let run = host.run(stop.clone(), |_, event| match event {
             Event::Control(Output::Publisher(id, mask)) => {
                 assert_eq!(id, publication.publication_id());
                 demand.set(mask);

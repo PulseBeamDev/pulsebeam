@@ -2047,9 +2047,7 @@ mod tests {
             crate::fabric::turn(&mut service);
             assert!(inbox.try_receive().is_none());
             let stop = CancellationToken::new();
-            let driver = host.run(std::num::NonZeroU16::MIN, stop.clone(), |_, event| {
-                panic!("{event:?}")
-            });
+            let driver = host.run(stop.clone(), |_, event| panic!("{event:?}"));
             let (result, ()) = pulsebeam_runtime::join!(driver, async {
                 pulsebeam_runtime::time::sleep(std::time::Duration::from_millis(1)).await;
                 crate::fabric::turn(&mut service);
@@ -2382,21 +2380,17 @@ mod tests {
         let stop = CancellationToken::new();
         let mut retired = Vec::new();
         let mut cleared = false;
-        let driver = host.run(
-            std::num::NonZeroU16::MIN,
-            stop.clone(),
-            |_, event| match event {
-                Event::Control(Output::Local(Change::Retired(ticket))) => {
-                    retired.push(ticket.handle.get());
-                }
-                Event::Control(Output::Local(Change::Uninstall(_))) => {}
-                Event::Control(Output::Publisher(id, 0)) => {
-                    assert_eq!(id, meta.id.publication_id());
-                    cleared = true;
-                }
-                other => panic!("{other:?}"),
-            },
-        );
+        let driver = host.run(stop.clone(), |_, event| match event {
+            Event::Control(Output::Local(Change::Retired(ticket))) => {
+                retired.push(ticket.handle.get());
+            }
+            Event::Control(Output::Local(Change::Uninstall(_))) => {}
+            Event::Control(Output::Publisher(id, 0)) => {
+                assert_eq!(id, meta.id.publication_id());
+                cleared = true;
+            }
+            other => panic!("{other:?}"),
+        });
         let (result, ()) = pulsebeam_runtime::join!(driver, async {
             let settle = || pulsebeam_runtime::time::sleep(std::time::Duration::from_millis(1));
             settle().await;

@@ -547,7 +547,7 @@ async fn interest_leases_fence_held_work_and_release_despite_a_full_controller_q
     let installed = RefCell::new(None);
     let refused = Cell::new(false);
     let stop = CancellationToken::new();
-    let driver = host.run(NonZeroU16::MIN, stop.clone(), |_, event| match event {
+    let driver = host.run(stop.clone(), |_, event| match event {
         Event::Control(Output::Local(Change::Available(t))) => ticket.set(Some(t)),
         Event::Control(Output::Local(Change::Install(d))) => {
             *installed.borrow_mut() = host.router(local).unwrap().edge().cutoff(d);
@@ -668,7 +668,7 @@ async fn dropped_ports_withdraw_silent_and_queued_publishers_despite_full_ingres
     let stop = CancellationToken::new();
     let mut retired = Vec::new();
     let mut cleared = Vec::new();
-    let driver = host.run(NonZeroU16::MIN, stop.clone(), |_, event| match event {
+    let driver = host.run(stop.clone(), |_, event| match event {
         Event::Control(Output::Local(Change::Retired(ticket))) => retired.push(ticket.publication),
         Event::Control(Output::Local(Change::Uninstall(_))) => {}
         Event::Control(Output::Publisher(p, 0)) => cleared.push(p),
@@ -814,7 +814,7 @@ async fn worker_ingress_rechecks_queued_authority_and_age_before_admission() {
     assert_eq!(port.offer(packet(9), Instant::now()), Err(Refusal::Full));
     let stop = CancellationToken::new();
     let mut delivered = Vec::new();
-    let driver = host.run(NonZeroU16::MIN, stop.clone(), |_, event| {
+    let driver = host.run(stop.clone(), |_, event| {
         let Event::Delivery(_, packet) = event else {
             panic!("{event:?}")
         };
@@ -856,6 +856,24 @@ fn shared_egress_reserves_the_sum_across_gateway_routers() {
     assert!(config.clone().validate().is_err());
     config.links[0].ends[1].qualified_bps = both;
     assert!(config.validate().is_ok());
+}
+
+#[test]
+fn ordered_queue_fits_the_largest_regional_replay_before_the_first_write() {
+    let (mut config, _) = manifest();
+    assert_eq!(
+        config.clone().validate().unwrap().ordered_limit.get(),
+        2 + 4 + 2
+    );
+    config.interests = NonZeroUsize::new(65_531).unwrap();
+    assert_eq!(
+        config.clone().validate().unwrap().ordered_limit,
+        NonZeroU16::MAX
+    );
+    config.declarations = NonZeroUsize::new(3).unwrap();
+    assert!(config.clone().validate().is_err());
+    config.declarations = NonZeroUsize::MAX;
+    assert!(config.validate().is_err());
 }
 
 #[test]

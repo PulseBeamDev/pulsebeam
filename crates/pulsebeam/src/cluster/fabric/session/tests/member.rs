@@ -16,7 +16,7 @@ use pulsebeam_runtime::{
 };
 use std::{
     cell::{Cell, RefCell},
-    num::{NonZeroU16, NonZeroU64},
+    num::NonZeroU64,
     time::Duration,
 };
 
@@ -170,12 +170,11 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
         .unwrap();
     }
     let stop = CancellationToken::new();
-    let limit = NonZeroU16::new(32).unwrap();
     let scenario = async {
         while mask.get() != 1 || failures.get() == 0 {
             progress.notified().await;
         }
-        assert!(origin.run(limit, stop.clone(), emit).await.is_err());
+        assert!(origin.run(stop.clone(), emit).await.is_err());
         let continuing = origin.router(root).unwrap().region().session(2).unwrap();
         drop(blocked);
         assert!(matches!(
@@ -315,9 +314,9 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
     };
     timeout(Duration::from_secs(3), async {
         let (a, b, c, ()) = pulsebeam_runtime::join!(
-            origin.run(limit, stop.clone(), emit),
-            left.run(limit, stop.clone(), emit),
-            right.run(limit, stop.clone(), emit),
+            origin.run(stop.clone(), emit),
+            left.run(stop.clone(), emit),
+            right.run(stop.clone(), emit),
             scenario
         );
         a.unwrap();
