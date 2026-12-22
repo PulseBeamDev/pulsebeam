@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 
+pub(crate) use crate::cluster::fabric::edge::Target;
 use crate::{
     cluster::fabric::edge::{OutputCutoff, OutputLifetime},
     entity::{ConnectionId, PublicationKey, TrackKind},
@@ -14,23 +15,7 @@ use crate::{
 )]
 pub(crate) struct Subscriber(std::sync::Arc<Interest>);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Target {
-    pub(crate) connection: ConnectionId,
-    pub(crate) receiver: Option<u64>,
-}
-
-impl From<ConnectionId> for Target {
-    fn from(connection: ConnectionId) -> Self {
-        Self {
-            connection,
-            receiver: None,
-        }
-    }
-}
-
 struct Interest {
-    target: Target,
     kind: TrackKind,
     cutoff: OutputCutoff,
     #[cfg(any(test, feature = "transport-conformance"))]
@@ -40,7 +25,7 @@ struct Interest {
 impl std::fmt::Debug for Interest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Interest")
-            .field(&self.target)
+            .field(&self.cutoff.target())
             .field(&PublicationKey::new(self.kind, self.cutoff.publication()))
             .finish()
     }
@@ -55,9 +40,8 @@ impl Subscriber {
     pub(crate) fn new(connection: ConnectionId, publication: PublicationKey) -> Self {
         let owner = OutputLifetime::default();
         Self(std::sync::Arc::new(Interest {
-            target: connection.into(),
             kind: publication.kind(),
-            cutoff: owner.cutoff(publication.publication_id(), u32::MAX),
+            cutoff: owner.cutoff(publication.publication_id(), connection.into(), u32::MAX),
             _fixture_owner: Some(owner),
         }))
     }
@@ -66,9 +50,8 @@ impl Subscriber {
         clippy::disallowed_types,
         reason = "the exact immutable grant is shared by all of its encoding matches"
     )]
-    pub(crate) fn for_output(target: Target, kind: TrackKind, cutoff: OutputCutoff) -> Self {
+    pub(crate) fn for_output(kind: TrackKind, cutoff: OutputCutoff) -> Self {
         Self(std::sync::Arc::new(Interest {
-            target,
             kind,
             cutoff,
             #[cfg(any(test, feature = "transport-conformance"))]
@@ -77,7 +60,7 @@ impl Subscriber {
     }
 
     pub(crate) fn target(&self) -> Target {
-        self.0.target
+        self.0.cutoff.target()
     }
 
     pub(crate) fn connection(&self) -> ConnectionId {
@@ -173,9 +156,8 @@ impl Interests {
                 Entry::Vacant(entry) => {
                     let lifetime = OutputLifetime::default();
                     let subscriber = Subscriber::for_output(
-                        target,
                         publication.kind(),
-                        lifetime.cutoff(publication.publication_id(), u32::MAX),
+                        lifetime.cutoff(publication.publication_id(), target, u32::MAX),
                     );
                     entry.insert(Installed {
                         _lifetime: lifetime,

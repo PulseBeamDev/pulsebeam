@@ -13,6 +13,7 @@ use pulsebeam_core::{
         Profile,
         canonical::{Original, Priority, Selection},
     },
+    identity::ConnectionId,
     rtp_window::Receipts,
 };
 use std::{
@@ -26,8 +27,17 @@ mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Target {
-    pub consumer: NonZeroU64,
-    pub output: NonZeroU64,
+    pub connection: ConnectionId,
+    pub receiver: Option<u64>,
+}
+
+impl From<ConnectionId> for Target {
+    fn from(connection: ConnectionId) -> Self {
+        Self {
+            connection,
+            receiver: None,
+        }
+    }
 }
 
 /// Stable edge metadata. Route changes and declaration IDs do not constitute
@@ -125,11 +135,16 @@ pub struct Delivery {
 #[derive(Clone, Debug)]
 pub struct OutputCutoff {
     publication: PublicationId,
+    target: Target,
     lifetime: std::sync::Weak<()>,
     selection: u32,
 }
 
 impl OutputCutoff {
+    pub fn target(&self) -> Target {
+        self.target
+    }
+
     pub fn publication(&self) -> PublicationId {
         self.publication
     }
@@ -163,9 +178,15 @@ impl OutputLifetime {
         clippy::disallowed_types,
         reason = "issue a weak cutoff at installation, not on packet delivery"
     )]
-    pub(crate) fn cutoff(&self, publication: PublicationId, selection: u32) -> OutputCutoff {
+    pub(crate) fn cutoff(
+        &self,
+        publication: PublicationId,
+        target: Target,
+        selection: u32,
+    ) -> OutputCutoff {
         OutputCutoff {
             publication,
+            target,
             lifetime: std::sync::Arc::downgrade(&self.0),
             selection,
         }
@@ -197,9 +218,11 @@ impl Choice {
     }
 
     fn cutoff(&self) -> OutputCutoff {
-        self.lifetime
-            .get_or_init(OutputLifetime::default)
-            .cutoff(self.delivery.selected.publication, self.delivery.selection)
+        self.lifetime.get_or_init(OutputLifetime::default).cutoff(
+            self.delivery.selected.publication,
+            self.delivery.target,
+            self.delivery.selection,
+        )
     }
 }
 
@@ -219,7 +242,7 @@ struct Handle {
 #[derive(Default)]
 struct Consumer {
     admitted: RefCell<Receipts<64>>,
-    choices: BTreeMap<NonZeroU64, Choice>,
+    choices: BTreeMap<Option<u64>, Choice>,
     supply: Option<SupplyKey>,
 }
 
@@ -230,7 +253,7 @@ pub struct Edge {
     generation: u64,
     handles: BTreeMap<NonZeroU64, Handle>,
     acquisition_order: Vec<NonZeroU64>,
-    consumers: BTreeMap<PublicationId, BTreeMap<NonZeroU64, Consumer>>,
+    consumers: BTreeMap<PublicationId, BTreeMap<ConnectionId, Consumer>>,
 }
 
 impl Edge {
@@ -387,12 +410,12 @@ impl Edge {
                 continue;
             };
             for (&p, known) in &handle.known {
-                retained.insert((p, target.consumer));
+                retained.insert((p, target.connection));
                 let consumer = self
                     .consumers
                     .entry(p)
                     .or_default()
-                    .entry(target.consumer)
+                    .entry(target.connection)
                     .or_default();
                 if !known.available {
                     continue;
@@ -406,7 +429,7 @@ impl Edge {
                 // Earliest authorized handle wins, including on reappearance.
                 let choice = consumer
                     .choices
-                    .entry(target.output)
+                    .entry(target.receiver)
                     .or_insert_with(|| Choice::new(delivery));
                 if !choice.refreshed {
                     if choice.delivery.selected != delivery.selected
@@ -472,8 +495,8 @@ impl Edge {
         let consumer = self
             .consumers
             .get(&ticket.publication)?
-            .get(&target.consumer)?;
-        let choice = consumer.choices.get(&target.output)?;
+            .get(&target.connection)?;
+        let choice = consumer.choices.get(&target.receiver)?;
         (choice.installed && choice.delivery.selected == ticket && self.resolve(ticket).is_some())
             .then_some(choice)
     }

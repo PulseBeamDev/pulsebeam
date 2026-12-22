@@ -195,8 +195,8 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         let later = NonZeroU64::new(3).unwrap();
         let late_join = NonZeroU64::new(4).unwrap();
         let target = Target {
-            consumer: viewer,
-            output: viewer,
+            connection: pulsebeam_core::identity::ConnectionId::new(),
+            receiver: Some(viewer.get()),
         };
         let image = |position: u32, marker| {
             FabricPacket::new(
@@ -218,8 +218,17 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         let packet = image(1, true);
         let mask = std::cell::Cell::new(0);
         let visible = std::cell::Cell::new(false);
-        let subscribe =
-            |output| Grant::subscribe(selector.clone(), Target { output, ..target }, 1, |_| true);
+        let subscribe = |output: NonZeroU64| {
+            Grant::subscribe(
+                selector.clone(),
+                Target {
+                    receiver: Some(output.get()),
+                    ..target
+                },
+                1,
+                |_| true,
+            )
+        };
         let mut delivered = Vec::new();
         let mut timestamps = Vec::new();
         let mut held = Vec::new();
@@ -250,11 +259,14 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
                 .unwrap();
             }
             Event::Delivery(delivery, actual) => {
-                assert_eq!((owner, delivery.target.consumer), (leaf, viewer));
+                assert_eq!(
+                    (owner, delivery.target.connection),
+                    (leaf, target.connection)
+                );
                 assert_eq!(actual.payload(), packet.payload());
                 assert!(actual.wan_received_bytes().is_none());
                 timestamps.push(actual.header().timestamp);
-                delivered.push((delivery.target.output, actual.header().position));
+                delivered.push((delivery.target.receiver.unwrap(), actual.header().position));
                 held.push(actual.clone());
                 if actual.header().position == 1u32.into() {
                     // The other output was eligible at admission. Revoke it while
@@ -389,9 +401,9 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         assert_eq!(
             delivered,
             [
-                (viewer, 1u32.into()),
-                (viewer, 2u32.into()),
-                (late_join, 2u32.into())
+                (viewer.get(), 1u32.into()),
+                (viewer.get(), 2u32.into()),
+                (late_join.get(), 2u32.into())
             ]
         );
     }

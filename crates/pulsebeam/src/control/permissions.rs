@@ -424,8 +424,8 @@ mod tests {
         );
         let live = policy.clone();
         let target = Target {
-            consumer: NonZeroU64::MIN,
-            output: NonZeroU64::MAX,
+            connection: crate::entity::ConnectionId::new(),
+            receiver: Some(NonZeroU64::MAX.get()),
         };
         let grant = selector
             .pattern()
@@ -561,8 +561,8 @@ mod tests {
             ..Default::default()
         };
         let target = Target {
-            consumer: NonZeroU64::MIN,
-            output: NonZeroU64::MIN,
+            connection: crate::entity::ConnectionId::new(),
+            receiver: Some(NonZeroU64::MIN.get()),
         };
         let subscription = || {
             pattern
@@ -674,8 +674,8 @@ mod tests {
         .unwrap();
         let handle = NonZeroU64::MIN;
         let target = Target {
-            consumer: handle,
-            output: handle,
+            connection: crate::entity::ConnectionId::new(),
+            receiver: Some(handle.get()),
         };
         let pattern = TrackPattern::default();
         let subscription = |router: &Routing| {

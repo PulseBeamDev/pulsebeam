@@ -4,19 +4,14 @@ use super::super::{
     interest::Selector,
 };
 use super::*;
+const TARGET: Target = Target {
+    connection: pulsebeam_core::identity::ConnectionId::from_bytes(
+        0x019a01bd1e2770008000000000000001_u128.to_be_bytes(),
+    ),
+    receiver: Some(VIEWER.get()),
+};
 fn subscribe(selector: Selector) -> Input<'static> {
-    Input::Acquire(
-        VIEWER,
-        Grant::subscribe(
-            selector,
-            Target {
-                consumer: VIEWER,
-                output: VIEWER,
-            },
-            1,
-            |_| true,
-        ),
-    )
+    Input::Acquire(VIEWER, Grant::subscribe(selector, TARGET, 1, |_| true))
 }
 use pulsebeam_core::fabric::canonical::Budget;
 use pulsebeam_runtime::rand::{RngCore, seeded_rng};
@@ -385,17 +380,7 @@ impl Ring {
         panic!("missing sender report")
     }
     fn picture(&mut self, id: u64, need: Need) {
-        self.apply(
-            id,
-            Input::Picture(
-                Target {
-                    consumer: VIEWER,
-                    output: VIEWER,
-                },
-                self.viewers[&id],
-                need,
-            ),
-        );
+        self.apply(id, Input::Picture(TARGET, self.viewers[&id], need));
     }
     fn pending(&self, from: u64, need: Need) -> bool {
         let node = &self.nodes[&from];
@@ -658,15 +643,7 @@ async fn stalled_sender_reports_replace_one_receive_binding_and_preserve_admissi
     let branch = binding(&ring, B);
     let queued = |id| {
         let edge = ring.nodes[&id].edge();
-        let delivery = edge
-            .active(
-                Target {
-                    consumer: VIEWER,
-                    output: VIEWER,
-                },
-                ring.viewers[&id],
-            )
-            .unwrap();
+        let delivery = edge.active(TARGET, ring.viewers[&id]).unwrap();
         (delivery, edge.cutoff(delivery).unwrap())
     };
     let (held, retired) = queued(A);

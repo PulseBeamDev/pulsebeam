@@ -112,6 +112,12 @@ async fn exercise(
     let other = peer.key.publication_id();
     let observer = NonZeroU64::MIN;
     let viewer = NonZeroU64::new(2).unwrap();
+    let target = Target {
+        connection: pulsebeam_core::identity::ConnectionId::from_bytes(
+            0x019a01bd1e2770008000000000000001_u128.to_be_bytes(),
+        ),
+        receiver: Some(viewer.get()),
+    };
     let mask = Cell::new(0);
     let visible = Cell::new(false);
     let revoked = Cell::new(false);
@@ -169,6 +175,7 @@ async fn exercise(
             }
             Event::Control(Output::Local(Change::Install(d))) => {
                 assert_eq!((d.selected.handle, d.selected.publication), (viewer, other));
+                assert_eq!(d.target, target);
                 assert!(installed.replace(Some(d)).is_none());
                 cutoffs
                     .borrow_mut()
@@ -371,10 +378,7 @@ async fn exercise(
                     TrackScope::Room(room),
                     Some(peer.key),
                     &grants,
-                    Target {
-                        consumer: viewer,
-                        output: viewer,
-                    },
+                    target,
                     1,
                     move |name, key| grant.get() && permits(name, key),
                 )

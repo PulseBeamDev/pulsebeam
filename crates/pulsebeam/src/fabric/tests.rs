@@ -154,10 +154,8 @@ fn changing_fabric_selection_fences_installed_matches_and_queued_writes() {
     let id = key.publication_id();
     let mut router = Routing::isolated(vec!["room".into()], 1, 1);
     let handle = NonZeroU64::MIN;
-    let target = Target {
-        consumer: handle,
-        output: handle,
-    };
+    let connection = ConnectionId::new();
+    let target = Target::from(connection);
     let subscription = Subscription::subscribe(
         Selector::new("room".into(), "camera".into(), Some(id)).unwrap(),
         target,
@@ -176,7 +174,6 @@ fn changing_fabric_selection_fences_installed_matches_and_queued_writes() {
     let (control, actor, driver) = Control::fixture(key);
     let publisher = actor.publisher(h264(), None).unwrap();
     let mut service = ManagedService::without_socket(driver);
-    let connection = ConnectionId::new();
     let (sink, mut receiver) = control.subscriber(connection, None).unwrap();
     let [
         Output::Local(Change::Available(ticket)),
@@ -189,7 +186,7 @@ fn changing_fabric_selection_fences_installed_matches_and_queued_writes() {
     let ticket = *ticket;
     let install = |router: &mut Routing, delivery, position| {
         let cutoff = router.edge().cutoff(delivery).unwrap();
-        let grant = Grant::for_output(connection.into(), key.kind(), cutoff);
+        let grant = Grant::for_output(key.kind(), cutoff);
         let authority = control
             .try_install(publisher.origin(), &sink, grant)
             .unwrap();
@@ -260,15 +257,18 @@ fn shared_actor_offers_only_the_originals_selected_for_each_fabric_output() {
     let (control, actor, driver) = Control::fixture(key);
     let publisher = actor.publisher(h264(), None).unwrap();
     let mut service = ManagedService::without_socket(driver);
-    let connection = ConnectionId::new();
+    let connection =
+        ConnectionId::from_bytes(0x019a01bd1e2770008000000000000001_u128.to_be_bytes());
+    let other = ConnectionId::from_bytes(0x019a01bd1e2870008000000000000001_u128.to_be_bytes());
+    let (wrong_sink, _other_receiver) = control.subscriber(other, None).unwrap();
     let (sink, mut receiver) = control.subscriber(connection, None).unwrap();
     for mask in [1u32, 2] {
         let output = NonZeroU64::new(mask.into()).unwrap();
         let subscription = Subscription::subscribe(
             Selector::new("room".into(), "camera".into(), Some(id)).unwrap(),
             Target {
-                consumer: NonZeroU64::MIN,
-                output,
+                connection,
+                receiver: Some(output.get()),
             },
             mask,
             |_| true,
@@ -282,13 +282,12 @@ fn shared_actor_offers_only_the_originals_selected_for_each_fabric_output() {
                 _ => None,
             })
             .unwrap();
-        let grant = Grant::for_output(
-            subscriber::Target {
-                connection,
-                receiver: Some(output.get()),
-            },
-            key.kind(),
-            router.edge().cutoff(delivery).unwrap(),
+        let grant = Grant::for_output(key.kind(), router.edge().cutoff(delivery).unwrap());
+        assert_eq!(grant.target(), delivery.target);
+        assert!(
+            control
+                .try_install(publisher.origin(), &wrong_sink, grant.clone())
+                .is_none()
         );
         control
             .try_install(publisher.origin(), &sink, grant)
@@ -311,7 +310,7 @@ fn shared_actor_offers_only_the_originals_selected_for_each_fabric_output() {
                 let Recipient::Local(d) = recipient else {
                     panic!()
                 };
-                selected.push(d.target.output.get());
+                selected.push(d.target.receiver.unwrap());
             })
             .unwrap();
         assert_eq!(selected, expected);

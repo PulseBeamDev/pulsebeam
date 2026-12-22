@@ -14,8 +14,12 @@ const Q: PublicationId =
 const FIRST: NonZeroU64 = NonZeroU64::MAX;
 const SECOND: NonZeroU64 = NonZeroU64::MIN;
 const TARGET: Target = Target {
-    consumer: FIRST,
-    output: FIRST,
+    connection: ConnectionId::from_bytes(0x019a01bd1e2770008000000000000001_u128.to_be_bytes()),
+    receiver: Some(FIRST.get()),
+};
+const OTHER: Target = Target {
+    connection: ConnectionId::from_bytes(0x019a01bd1e2870008000000000000001_u128.to_be_bytes()),
+    ..TARGET
 };
 fn router(handles: usize) -> Routing {
     Routing::isolated(vec!["room".into()], handles, 2)
@@ -134,22 +138,21 @@ fn overlap_resolves_one_choice_per_output_and_one_admission_per_consumer() {
     );
     assert_eq!(mask(&router, P), 1);
     let b = Target {
-        output: SECOND,
-        ..TARGET
-    };
-    let c = Target {
-        consumer: SECOND,
+        receiver: Some(SECOND.get()),
         ..TARGET
     };
     let _ = router
         .apply(subscribe(NonZeroU64::new(2).unwrap(), b, 2))
         .unwrap();
     let _ = router
-        .apply(subscribe(NonZeroU64::new(3).unwrap(), c, 8))
+        .apply(subscribe(NonZeroU64::new(3).unwrap(), OTHER, 8))
         .unwrap();
     assert_eq!(mask(&router, P), 11);
     let sent = deliver(&router, 42);
     assert_eq!(sent.len(), 3);
+    for d in &sent {
+        assert_eq!(router.edge().cutoff(*d).unwrap().target(), d.target);
+    }
     let held = *sent.iter().find(|d| d.target == TARGET).unwrap();
     assert_eq!(held.selected, first);
     assert!(router.edge().current(held));
@@ -196,6 +199,42 @@ fn overlap_resolves_one_choice_per_output_and_one_admission_per_consumer() {
 }
 
 #[test]
+fn output_identity_keeps_connection_incarnations_and_optional_references_distinct() {
+    let mut router = router(3);
+    let _ = router.apply(publish(P)).unwrap();
+    let whole = Target::from(TARGET.connection);
+    let zero = Target {
+        receiver: Some(0),
+        ..whole
+    };
+    let other = Target {
+        receiver: Some(0),
+        ..OTHER
+    };
+    let third = NonZeroU64::new(3).unwrap();
+    for (handle, target) in [(FIRST, whole), (SECOND, zero), (third, other)] {
+        let _ = router.apply(subscribe(handle, target, 1)).unwrap();
+    }
+    let sent = deliver(&router, 1);
+    assert_eq!(
+        sent.iter().map(|d| d.target).collect::<Vec<_>>(),
+        [whole, zero, other]
+    );
+    let installed = sent
+        .iter()
+        .map(|d| router.edge().cutoff(*d).unwrap())
+        .collect::<Vec<_>>();
+    let _ = router.apply(Input::Release(SECOND)).unwrap();
+    assert!(installed[0].is_live());
+    assert!(!installed[1].is_live());
+    assert!(installed[2].is_live());
+    let _ = router.apply(subscribe(SECOND, zero, 1)).unwrap();
+    assert!(deliver(&router, 1).is_empty());
+    assert_eq!(deliver(&router, 2).len(), 3);
+    assert!(!installed[1].is_live());
+}
+
+#[test]
 fn revocation_fences_queued_work_and_reacquisition_cannot_restore_old_authority() {
     let mut router = router(2);
     let _ = router.apply(publish(P)).unwrap();
@@ -203,16 +242,7 @@ fn revocation_fences_queued_work_and_reacquisition_cannot_restore_old_authority(
     let policy = allowed.clone();
     let grant = Grant::subscribe(selector(None), TARGET, 4, move |_| policy.get());
     let old = available(router.apply(Input::Acquire(FIRST, grant)).unwrap());
-    let _ = router
-        .apply(subscribe(
-            SECOND,
-            Target {
-                consumer: SECOND,
-                ..TARGET
-            },
-            1,
-        ))
-        .unwrap();
+    let _ = router.apply(subscribe(SECOND, OTHER, 1)).unwrap();
     let sent = deliver(&router, 42);
     let held = *sent.iter().find(|d| d.target == TARGET).unwrap();
     let queued = router.edge().cutoff(held).unwrap();

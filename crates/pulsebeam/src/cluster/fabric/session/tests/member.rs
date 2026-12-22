@@ -142,8 +142,8 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
     for (host, owner, selection) in [(&left, 2, 1), (&right, 3, 2)] {
         let selector = Selector::new("a".into(), "live".into(), Some(id)).unwrap();
         let target = Target {
-            consumer: handle,
-            output: handle,
+            connection: pulsebeam_core::identity::ConnectionId::new(),
+            receiver: Some(handle.get()),
         };
         host.submit(
             owner,

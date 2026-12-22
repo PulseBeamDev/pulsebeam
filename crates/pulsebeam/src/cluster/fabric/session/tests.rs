@@ -458,8 +458,10 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
                     .is_none()
             );
             let target = Target {
-                consumer: viewer,
-                output: viewer,
+                connection: pulsebeam_core::identity::ConnectionId::from_bytes(
+                    0x019a01bd1e2770008000000000000001_u128.to_be_bytes(),
+                ),
+                receiver: Some(viewer.get()),
             };
             local(Input::Acquire(
                 viewer,
@@ -583,8 +585,10 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
             deliver(receive().await, 7);
             let other = NonZeroU64::new(3).unwrap();
             let second_target = Target {
-                consumer: other,
-                output: viewer,
+                connection: pulsebeam_core::identity::ConnectionId::from_bytes(
+                    0x019a01bd1e2870008000000000000001_u128.to_be_bytes(),
+                ),
+                ..target
             };
             let join = || {
                 local(Input::Acquire(
@@ -805,8 +809,8 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
         let observer = NonZeroU64::MIN;
         let viewer = NonZeroU64::new(2).unwrap();
         let target = Target {
-            consumer: viewer,
-            output: viewer,
+            connection: pulsebeam_core::identity::ConnectionId::new(),
+            receiver: Some(viewer.get()),
         };
         let packet = Original {
             profile,
