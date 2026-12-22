@@ -11,7 +11,10 @@ use pulsebeam_runtime::{
     sync::{Notify, mpsc},
     time::Instant,
 };
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    sync::{OnceLock, Weak, atomic::Ordering},
+};
 
 #[allow(
     clippy::disallowed_types,
@@ -22,10 +25,37 @@ type SharedOrigin = Shared<Origin>;
 
 pub const MAX_AGE: std::time::Duration = std::time::Duration::from_millis(120);
 
+/// A publishing endpoint can be assigned once. Neither a closed queue nor a
+/// retired registration can redirect its packets into another publication.
+#[derive(Default)]
+pub struct Worker {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "serialize registration attempts before routing changes"
+    )]
+    claimed: std::sync::atomic::AtomicBool,
+    port: OnceLock<Weak<Ingress>>,
+}
+
+impl Worker {
+    pub fn assigned(&self) -> Option<&Weak<Ingress>> {
+        self.port.get()
+    }
+
+    pub fn recheck(&self) {
+        if let Some(port) = self.assigned().and_then(Weak::upgrade) {
+            port.origin.withdrawals.notify_one();
+        }
+    }
+}
+
 pub trait OriginAuthority: PublishingEdge + Send + Sync + 'static {
     /// The issuing endpoint owns the immutable name as well as the packet grant.
     fn declaration(&self) -> Option<Input<'static>>;
     fn can_publish(&self, publication: PublicationId, profile: Profile) -> bool;
+    fn worker(&self) -> Option<&Worker> {
+        None
+    }
     fn accepts_image(&self, _: &OwnedPacket) -> bool {
         true
     }
@@ -35,7 +65,7 @@ struct Origin {
     local: u64,
     publisher: PublisherCutoff,
     profile: Profile,
-    authority: Box<dyn OriginAuthority>,
+    authority: Shared<dyn OriginAuthority>,
     withdrawals: Shared<Notify>,
 }
 
@@ -48,13 +78,15 @@ impl Drop for Origin {
 }
 
 impl PublishingEdge for Origin {
+    fn active(&self) -> bool {
+        self.authority
+            .can_publish(self.publisher.publication(), self.profile)
+    }
     fn publisher_picture(&self, command: PublisherPicture) -> bool {
         command.is_live()
             && self.publisher.is_live()
             && self.publisher.publication() == command.publication()
-            && self
-                .authority
-                .can_publish(command.publication(), self.profile)
+            && self.active()
             && self.authority.publisher_picture(command)
     }
 }
@@ -73,9 +105,7 @@ impl Pending {
             && now.duration_since(self.arrival) < MAX_AGE
             && origin.publisher.is_live()
             && self.image.header().profile == origin.profile
-            && origin
-                .authority
-                .can_publish(origin.publisher.publication(), origin.profile)
+            && origin.active()
             && origin.authority.accepts_image(&self.image)
     }
 }
@@ -177,7 +207,7 @@ impl Host {
         local: Id,
         authority: impl OriginAuthority,
         mut emit: impl FnMut(u64, Event<'_>),
-    ) -> Result<Ingress, Error> {
+    ) -> Result<Shared<Ingress>, Error> {
         let input = authority.declaration().ok_or(Error::PublisherDenied)?;
         let Input::Publish { id, profile, .. } = input else {
             return Err(Error::UnexpectedRecord);
@@ -186,16 +216,25 @@ impl Host {
             return Err(Error::PublisherDenied);
         }
         let local = local.0.get();
+        let authority = Shared::new(authority);
+        let worker = authority.worker();
         let (updates, origin) = {
             let mut router = self.owner(local)?.borrow_mut();
-            let updates = router.submit(input)?;
+            if worker.is_some_and(|w| w.claimed.swap(true, Ordering::AcqRel)) {
+                return Err(Error::PublisherDenied);
+            }
+            let updates = router.submit(input).inspect_err(|_| {
+                if let Some(worker) = worker {
+                    worker.claimed.store(false, Ordering::Release);
+                }
+            })?;
             let declarations = router.declarations();
             let publisher = declarations.publisher(id).ok_or(Error::PublisherDenied)?;
             let origin = SharedOrigin::new(Origin {
                 local,
                 publisher,
                 profile,
-                authority: Box::new(authority),
+                authority: authority.clone(),
                 withdrawals: self.ingress.withdrawals.clone(),
             });
             declarations
@@ -203,13 +242,24 @@ impl Host {
                 .ok_or(Error::PublisherDenied)?;
             (updates, origin)
         };
-        self.drain(local, updates, &mut emit)?;
-        Ok(Ingress {
+        let ingress = Shared::new(Ingress {
             installations: self.ingress.installations.clone(),
             origin,
             budget: self.ingress.budget,
             sender: self.ingress.sender.clone(),
-        })
+        });
+        if let Some(worker) = worker {
+            worker
+                .port
+                .set(Shared::downgrade(&ingress))
+                .map_err(|_| Error::PublisherDenied)?;
+            // A concurrent fence before assignment could not wake this member.
+            if !ingress.origin.active() {
+                worker.recheck();
+            }
+        }
+        self.drain(local, updates, &mut emit)?;
+        Ok(ingress)
     }
 
     fn withdraw_abandoned(&self, mut emit: impl FnMut(u64, Event<'_>)) {

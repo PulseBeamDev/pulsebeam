@@ -151,6 +151,10 @@ impl crate::cluster::fabric::routing::PublishingEdge for LocalRtpSource {
 }
 
 impl crate::cluster::fabric::provision::OriginAuthority for LocalRtpSource {
+    fn worker(&self) -> Option<&crate::cluster::fabric::provision::Worker> {
+        Some(self.capability.worker())
+    }
+
     fn declaration(&self) -> Option<crate::cluster::fabric::routing::Input<'static>> {
         self.name?
             .publish(self.capability.publication(), self.capability.profile())
@@ -1777,6 +1781,10 @@ mod tests {
         )
         .unwrap();
         assert!(first.origin().authorized());
+        drop(initial);
+        let available = first.origin().available_ingress();
+        first.padding(1, pulsebeam_runtime::time::Instant::now());
+        assert_eq!(first.origin().available_ingress(), available);
         assert!(!old.take(0, || false));
         let (next, mut current) = endpoint();
         let (_port, replacement) = publish(next.source());
@@ -1869,6 +1877,14 @@ mod tests {
         );
         host.submit(1, Input::Acquire(NonZeroU64::MIN, observer), |_, _| {})
             .unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let denied = isolated(other.path(), room(2).fabric_namespace())
+            .await
+            .unwrap();
+        assert!(matches!(
+            denied.publish(local, source.clone(), |_, _| panic!("wrong namespace")),
+            Err(Error::UnauthorizedNamespace)
+        ));
         let mut visible = false;
         let port = host
             .publish(local, source.clone(), |_, event| {
@@ -1884,6 +1900,12 @@ mod tests {
             })
             .unwrap();
         assert!(visible);
+        assert!(matches!(
+            host.publish(local, source.clone(), |_, _| panic!(
+                "worker already assigned"
+            )),
+            Err(Error::PublisherDenied)
+        ));
         assert!(
             host.router(local)
                 .unwrap()
@@ -1891,17 +1913,87 @@ mod tests {
                 .upstream(meta.id.publication_id())
                 .is_none()
         );
-        drop(audio);
+        use pulsebeam_core::fabric::{FabricPacket, Header};
+        use pulsebeam_runtime::{sync::CancellationToken, time::Instant};
+        let available = audio.origin().available_ingress();
+        let send = |n: u32| {
+            let image = FabricPacket::new(
+                Header {
+                    position: n.into(),
+                    profile: Profile::Opus,
+                    marker: true,
+                    timestamp: n,
+                },
+                &[],
+                b"voice".as_slice(),
+            )
+            .unwrap()
+            .copy_payload();
+            audio.publish_rtp(
+                crate::fabric::Packet::local(image, n.into(), Instant::now()).into(),
+                1,
+            );
+        };
+        send(1);
+        let target = crate::cluster::fabric::edge::Target::from(ConnectionId::new());
+        let viewer = Grant::subscribe(
+            Selector::new(namespace, "**".into(), None).unwrap(),
+            target,
+            1,
+            |_| true,
+        );
+        host.submit(
+            1,
+            Input::Acquire(NonZeroU64::new(2).unwrap(), viewer),
+            |_, _| {},
+        )
+        .unwrap();
+        send(1);
+        send(2);
+        let stop = CancellationToken::new();
+        let mut delivered = Vec::new();
+        let mut retired = Vec::new();
+        let mut cleared = false;
+        let driver = host.run(
+            std::num::NonZeroU16::MIN,
+            stop.clone(),
+            |_, event| match event {
+                Event::Delivery(output, image) => {
+                    assert_eq!(output.target, target);
+                    assert_eq!(image.payload(), b"voice");
+                    delivered.push(image.header().timestamp);
+                    send(3);
+                    lifecycle
+                        .unpublish(endpoint(1, 1), identity.publication_id, &registry)
+                        .unwrap();
+                }
+                Event::Control(Output::Local(Change::Retired(ticket))) => {
+                    retired.push(ticket.handle.get());
+                }
+                Event::Control(Output::Local(Change::Uninstall(_))) => {}
+                Event::Control(Output::Publisher(id, 0)) => {
+                    assert_eq!(id, meta.id.publication_id());
+                    cleared = true;
+                }
+                other => panic!("{other:?}"),
+            },
+        );
+        let (result, ()) = pulsebeam_runtime::join!(driver, async {
+            pulsebeam_runtime::time::sleep(std::time::Duration::from_millis(1)).await;
+            stop.cancel();
+        });
+        result.unwrap();
+        assert_eq!(delivered, [2]);
+        retired.sort_unstable();
+        assert_eq!(retired, [1, 2]);
+        assert!(cleared);
+        assert!(!port.registration().is_live());
         assert!(anchor(&lifecycle).is_none());
-        host.submit(1, Input::Unpublish(port.registration().clone()), |_, _| {})
-            .unwrap();
+        assert_eq!(audio.origin().available_ingress(), available);
         assert!(matches!(
             host.publish(local, source, |_, _| panic!("retired worker")),
             Err(Error::PublisherDenied)
         ));
-        lifecycle
-            .unpublish(endpoint(1, 1), identity.publication_id, &registry)
-            .unwrap();
         assert!(lifecycle.local_rtp_sources.is_empty());
         assert!(anchor(&lifecycle).is_none());
     }

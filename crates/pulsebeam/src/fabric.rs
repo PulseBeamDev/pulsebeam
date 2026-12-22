@@ -371,6 +371,7 @@ impl Control {
 pub(crate) struct Source(Arc<Origin>);
 
 struct Origin {
+    worker: crate::cluster::fabric::provision::Worker,
     key: SourceKey,
     #[allow(
         clippy::disallowed_types,
@@ -430,6 +431,10 @@ impl Source {
 }
 
 impl Source {
+    pub(crate) fn worker(&self) -> &crate::cluster::fabric::provision::Worker {
+        &self.0.worker
+    }
+
     pub(crate) fn can_publish(
         &self,
         publication: pulsebeam_core::identity::PublicationId,
@@ -516,10 +521,11 @@ impl Source {
     /// The controller can withdraw an encoding before the endpoint worker
     /// drops its publisher. Only the first cutoff owes the actor retirement.
     pub(crate) fn fence(&self) {
-        if self.0.gate.close()
-            && let Some(lifecycle) = self.0.lifecycle.upgrade()
-        {
-            lifecycle.retire(Change::RetireSource(self.0.key));
+        if self.0.gate.close() {
+            self.worker().recheck();
+            if let Some(lifecycle) = self.0.lifecycle.upgrade() {
+                lifecycle.retire(Change::RetireSource(self.0.key));
+            }
         }
     }
 
@@ -703,6 +709,7 @@ impl PublicationActor {
             ),
             actor: self.clone(),
             source: Source(Arc::new(Origin {
+                worker: Default::default(),
                 key: scope.gate.fabric.allocate()?,
                 exports: AtomicUsize::new(0),
                 publication: self.publication,
@@ -737,9 +744,18 @@ impl Publisher {
     }
 
     pub(crate) fn publish(&self, packet: SharedPacket) {
-        if self.source.is_imported() == packet.parent().is_some()
-            && packet.image.header().position.get() == packet.position
-            && self.source.accepts(&packet.image)
+        if self.source.is_imported() != packet.parent().is_some()
+            || packet.image.header().position.get() != packet.position
+        {
+            return;
+        }
+        if let Some(member) = self.source.worker().assigned() {
+            if let Some(port) = member.upgrade() {
+                let _ = port.offer(packet.image.clone(), packet.arrival);
+            }
+            return;
+        }
+        if self.source.accepts(&packet.image)
             && let Some(slot) = IngressSlot::acquire(&self.source)
         {
             let _ = self
@@ -750,6 +766,9 @@ impl Publisher {
     }
 
     pub(crate) fn padding(&self, position: u64, arrival: Instant) {
+        if self.source.worker().assigned().is_some() {
+            return;
+        }
         if let Some(slot) = IngressSlot::acquire(&self.source) {
             let _ = self.actor.ingress.try_send(Ingress::Padding {
                 slot,

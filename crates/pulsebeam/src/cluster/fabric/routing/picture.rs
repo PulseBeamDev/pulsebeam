@@ -54,6 +54,9 @@ pub struct PublisherPicture {
 /// The publishing edge must check the exact publication and recheck the
 /// command's lifetime if it defers action to the client's worker.
 pub trait PublishingEdge {
+    fn active(&self) -> bool {
+        true
+    }
     fn publisher_picture(&self, command: PublisherPicture) -> bool;
 }
 

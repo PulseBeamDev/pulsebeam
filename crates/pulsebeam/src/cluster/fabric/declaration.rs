@@ -229,10 +229,15 @@ impl Declarations {
     pub(super) fn abandoned(&self) -> impl Iterator<Item = PublisherCutoff> + '_ {
         self.inputs.iter().filter_map(|(&(id, _), entry)| {
             let owner = entry.publisher.as_ref()?;
-            (owner.feedback.get()?.strong_count() == 0).then(|| PublisherCutoff {
-                id,
-                lifetime: owner.lifetime.weak(),
-            })
+            owner
+                .feedback
+                .get()?
+                .upgrade()
+                .is_none_or(|edge| !edge.active())
+                .then(|| PublisherCutoff {
+                    id,
+                    lifetime: owner.lifetime.weak(),
+                })
         })
     }
 
