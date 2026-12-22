@@ -101,7 +101,10 @@ impl PublishingEdge for Origin {
     }
 }
 
+pub(in crate::cluster::fabric::provision) type Completion =
+    Box<dyn FnOnce(OwnedPacket, crate::cluster::fabric::edge::Audience) + Send>;
 struct Pending {
+    complete: Option<Completion>,
     frontier: u64,
     origin: std::sync::Weak<Origin>,
     image: OwnedPacket,
@@ -168,8 +171,23 @@ impl Ingress {
     }
 
     pub fn offer(&self, image: OwnedPacket, arrival: Instant) -> Result<(), Refusal> {
+        self.offer_at(self.frontier(), image, arrival, None)
+    }
+
+    pub(crate) fn frontier(&self) -> u64 {
+        self.installations.current()
+    }
+
+    pub(crate) fn offer_at(
+        &self,
+        frontier: u64,
+        image: OwnedPacket,
+        arrival: Instant,
+        complete: Option<Completion>,
+    ) -> Result<(), Refusal> {
         let pending = Pending {
-            frontier: self.installations.current(),
+            complete,
+            frontier,
             origin: SharedOrigin::downgrade(&self.origin),
             image,
             arrival,
@@ -314,7 +332,7 @@ impl Host {
                         origin
                             .authority
                             .endpoint()
-                            .map(|endpoint| (endpoint, pending.arrival)),
+                            .map(|endpoint| (endpoint, pending.arrival, pending.complete)),
                         &mut emit,
                     )
                 {

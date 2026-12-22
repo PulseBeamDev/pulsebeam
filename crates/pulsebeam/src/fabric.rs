@@ -779,15 +779,24 @@ impl Publisher {
         {
             return;
         }
-        if let Some(member) = self.source.worker().assigned() {
-            if let Some(port) = member.upgrade() {
+        let member = if let Some(member) = self.source.worker().assigned() {
+            let Some(port) = member.upgrade() else {
+                return;
+            };
+            // A client DD has no Fabric target count until source history
+            // resolves it. Keep this encoding in order even on bare packets.
+            if !self.source.emission().carries_video_dd() {
                 let _ = port.offer(packet.image.clone(), packet.arrival);
+                return;
             }
-            return;
-        }
+            Some(port.frontier())
+        } else {
+            None
+        };
         if self.source.accepts(&packet.image)
-            && let Some(slot) = IngressSlot::acquire(&self.source)
+            && let Some(mut slot) = IngressSlot::acquire(&self.source)
         {
+            slot.member = member;
             let _ = self.actor.lifecycle.ingress.try_send(Ingress::Media(Media {
                 slot,
                 packet,
@@ -797,7 +806,12 @@ impl Publisher {
     }
 
     pub(crate) fn padding(&self, position: u64, arrival: Instant) {
-        if self.source.worker().assigned().is_some() {
+        if let Some(member) = self.source.worker().assigned()
+            && (!self.source.emission().carries_video_dd()
+                || !member
+                    .upgrade()
+                    .is_some_and(|port| port.registration().is_live()))
+        {
             return;
         }
         if let Some(slot) = IngressSlot::acquire(&self.source) {
@@ -1582,6 +1596,7 @@ impl PublicationScope {
 }
 
 struct IngressSlot {
+    member: Option<u64>,
     source: Source,
     issued: u64,
 }
@@ -1598,6 +1613,7 @@ impl IngressSlot {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .ok()?;
         Some(Self {
+            member: None,
             issued: source.0.gate.fabric.next.load(Ordering::Relaxed),
             source: source.clone(),
         })
@@ -1616,6 +1632,7 @@ impl Drop for IngressSlot {
 
 enum Ingress {
     Media(Media),
+    Admitted(IngressSlot, Box<Fanout>),
     Padding {
         slot: IngressSlot,
         position: u64,
@@ -1779,6 +1796,7 @@ impl Installed {
 // other, including when a repair inherits the limits of an earlier gap.
 #[derive(Clone, Copy, Debug)]
 struct Frontier {
+    member: Option<u64>,
     issued: u64,
     applied: u64,
 }
@@ -1786,6 +1804,7 @@ struct Frontier {
 impl Frontier {
     fn min(self, other: Self) -> Self {
         Self {
+            member: self.member.map(|n| n.min(other.member.unwrap_or(0))),
             issued: self.issued.min(other.issued),
             applied: self.applied.min(other.applied),
         }
@@ -1817,6 +1836,32 @@ struct Fanout {
 }
 
 impl Fanout {
+    // Return the proved local packet only to the audience admitted by the member.
+    // A second trip through source history would consume the same N twice.
+    fn route(mut self, source: &Source, cut: u64, image: OwnedPacket) {
+        let Some(port) = source.worker().assigned().and_then(Weak::upgrade) else {
+            return;
+        };
+        let source = source.clone();
+        let arrival = self.packet.arrival;
+        let complete = move |image: OwnedPacket, audience: Audience| {
+            let Some(lifecycle) = source.0.lifecycle.upgrade() else {
+                return;
+            };
+            let Some(slot) = IngressSlot::acquire(&source) else {
+                return;
+            };
+            if source.emission().datagram_limit().is_none() {
+                SharedPacket::make_mut(&mut self.packet).image = image;
+            }
+            self.audience = Some(audience);
+            let _ = lifecycle
+                .ingress
+                .try_send(Ingress::Admitted(slot, Box::new(self)));
+        };
+        let _ = port.offer_at(cut, image, arrival, Some(Box::new(complete)));
+    }
+
     fn advance(
         &mut self,
         publication: &mut Publication,
@@ -2173,7 +2218,8 @@ impl Driver {
         if !source.authorized()
             || !packet.live(now)
             || (!source.is_imported()
-                && media.audience.is_some() != source.worker().assigned().is_some())
+                && (media.audience.is_some() || media.slot.member.is_some())
+                    != source.worker().assigned().is_some())
             || packet.remote() != source.is_imported()
         {
             return;
@@ -2184,7 +2230,7 @@ impl Driver {
             .entry(key)
             .or_insert_with(|| Publication::new(source.clone()));
         let selection = packet.selection();
-        if !released && media.audience.is_none() {
+        if !released && media.audience.is_none() && media.slot.member.is_none() {
             // Edge recovery has separate receipts: an expired reorder slot may
             // still be filled, but no subsequent arrival can reopen transit.
             let admitted = selection.is_some() && publication.admitted.record(packet.position);
@@ -2222,7 +2268,7 @@ impl Driver {
             mut packet,
             mut audience,
         }: Media,
-        selection: Option<Selection>,
+        mut selection: Option<Selection>,
         now: Instant,
         observed: Frontier,
         released: bool,
@@ -2232,7 +2278,8 @@ impl Driver {
         let Some(publication) = self.sources.get_mut(&key) else {
             return;
         };
-        if publication.matches.len() == publication.transit_outputs.len()
+        if slot.member.is_none()
+            && publication.matches.len() == publication.transit_outputs.len()
             && (source.is_imported() || (source.0.refresh.is_none() && selection.is_some()))
         {
             return;
@@ -2299,6 +2346,7 @@ impl Driver {
                         return;
                     };
                     packet = first.ingress.packet;
+                    selection = packet.selection();
                     audience = first.ingress.audience;
                     if !packet.live(now) {
                         return;
@@ -2322,14 +2370,15 @@ impl Driver {
             };
             let original =
                 std::mem::replace(&mut SharedPacket::make_mut(&mut packet).image, client);
-            if needs_proof {
+            if needs_proof || frontier.member.is_some() {
                 datagram = Some(original);
             }
         }
+        let export_proof = frontier.member.is_some() || !publication.matches.is_empty();
         let Ok((projected, dd, fills_hole)) = publication.history.observe(
             &mut packet,
             &mut frontier,
-            !publication.matches.is_empty(),
+            export_proof,
             &publication.source.0,
             now,
         ) else {
@@ -2345,6 +2394,7 @@ impl Driver {
                 .ok()
                 .and_then(|count| {
                     datagram
+                        .take()
                         .unwrap_or_else(|| packet.image.clone())
                         .with_target_count(count)
                         .ok()
@@ -2359,7 +2409,20 @@ impl Driver {
                 .ok()
                 .map(Dependencies::selection)
         });
-        let pass = if audience.is_none()
+
+        let mut member = None;
+        let pass = if let Some(cut) = frontier.member {
+            let image = if needs_proof {
+                let Some(image) = qualified else {
+                    return;
+                };
+                image
+            } else {
+                datagram.unwrap_or_else(|| packet.image.clone())
+            };
+            member = Some((cut, image));
+            Pass::Edge
+        } else if audience.is_none()
             && !publication.transit_outputs.is_empty()
             && let Some(image) = qualified
             && publication.admitted.record(packet.position)
@@ -2377,7 +2440,7 @@ impl Driver {
             Pass::Edge
         };
 
-        self.fanout = Some(Fanout {
+        let fanout = Fanout {
             audience,
             pass,
             selection,
@@ -2389,7 +2452,12 @@ impl Driver {
             frontier,
             through: 0,
             gap,
-        });
+        };
+        if let Some((cut, image)) = member {
+            fanout.route(&publication.source, cut, image);
+        } else {
+            self.fanout = Some(fanout);
+        }
     }
 
     fn drain_fanout(&mut self, budget: &mut usize) -> bool {
@@ -2481,10 +2549,16 @@ impl Service for Driver {
                 match ingress {
                     Ingress::Media(media) => {
                         let frontier = Frontier {
+                            member: media.slot.member,
                             issued: media.slot.issued,
                             applied: observed,
                         };
                         self.forward(media, now, frontier, false);
+                    }
+                    Ingress::Admitted(slot, fanout) => {
+                        if slot.source.authorized() && fanout.packet.live(now) {
+                            self.fanout = Some(*fanout);
+                        }
                     }
                     Ingress::Padding {
                         slot,

@@ -1937,6 +1937,7 @@ fn bounded_visits_and_exact_cutoffs_survive_full_lifecycle_and_branch_capacity()
         panic!("expected media");
     };
     let frontier = Frontier {
+        member: input.slot.member,
         issued: input.slot.issued,
         applied: driver.frontier,
     };

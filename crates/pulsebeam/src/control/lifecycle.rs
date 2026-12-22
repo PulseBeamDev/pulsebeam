@@ -1696,6 +1696,117 @@ mod tests {
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn member_qualifies_client_descriptors_before_routing_video_and_data() {
+        use crate::cluster::fabric::{
+            edge::{Change, Grant as Subscription},
+            interest::Selector,
+            provision::{Event, Id, tests::isolated},
+            routing::{Input, Output},
+        };
+        use pulsebeam_core::fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile};
+        use pulsebeam_runtime::{rt::ManagedService, sync::CancellationToken, time::Instant};
+        use std::num::NonZeroU64;
+        let layered = Emission::opaque(pulsebeam_proto::state::DataTrack {
+            clock_rate: 90_000,
+            dependency_descriptor: true,
+            require_descriptor: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let video = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
+        for (kind, emission) in [(TrackKind::Video, video), (TrackKind::Data, layered)] {
+            let directory = tempfile::tempdir().unwrap();
+            let namespace = room(1).fabric_namespace();
+            let host = isolated(directory.path(), namespace.clone()).await.unwrap();
+            let local = Id(NonZeroU64::MIN);
+            let track = track(kind, 1, 1, "described");
+            let (control, actor, driver) = crate::fabric::Control::fixture(track.id());
+            let publisher = actor.publisher(emission, None).unwrap();
+            let _port = host
+                .publish(
+                    local,
+                    LocalRtpSource {
+                        encoding: RtpSourceEncoding {
+                            primary: 42u32.into(),
+                            rid: None,
+                            payload_type: 96_u8.into(),
+                        },
+                        name: super::super::topology::named_track(&track)
+                            .map(|t| t.in_project(room(1).project)),
+                        capability: publisher.source(),
+                    },
+                    |_, _| {},
+                )
+                .unwrap();
+            let send = |n: u32, value: &[u8]| {
+                let image = FabricPacket::new(
+                    Header {
+                        position: n.into(),
+                        profile: emission.profile(),
+                        marker: true,
+                        timestamp: 77,
+                    },
+                    &[Extension {
+                        kind: ExtensionKind::DependencyDescriptor,
+                        value,
+                    }],
+                    bytes::Bytes::from_static(b"frame"),
+                )
+                .unwrap();
+                assert!(image.original().is_err());
+                publisher.publish_rtp(
+                    crate::fabric::Packet::local(image, n.into(), Instant::now()).into(),
+                    42,
+                );
+            };
+            // This idle carrier establishes the source context. A viewer that
+            // joins before qualification must not inherit its media.
+            send(1, &[0xc0, 0, 10, 0x80, 0, 0x3b, 0x40, 0]);
+            let connection = ConnectionId::new();
+            let (sink, mut inbox) = control.subscriber(connection, None).unwrap();
+            let subscription = Subscription::subscribe(
+                Selector::new(namespace, "**".into(), None).unwrap(),
+                connection.into(),
+                1,
+                |_| true,
+            );
+            host.submit(
+                1,
+                Input::Acquire(NonZeroU64::MIN, subscription),
+                |_, event| {
+                    if let Event::Control(Output::Local(Change::Install(delivery))) = event {
+                        let cutoff = host.router(local).unwrap().edge().cutoff(delivery).unwrap();
+                        control
+                            .try_install(publisher.origin(), &sink, Grant::for_output(kind, cutoff))
+                            .unwrap();
+                    }
+                },
+            )
+            .unwrap();
+            send(3, &[0xc0, 0, 11]);
+            publisher.padding(2, Instant::now());
+            let mut service = ManagedService::without_socket(driver);
+            crate::fabric::turn(&mut service);
+            assert!(inbox.try_receive().is_none());
+            let stop = CancellationToken::new();
+            let driver = host.run(std::num::NonZeroU16::MIN, stop.clone(), |_, event| {
+                panic!("{event:?}")
+            });
+            let (result, ()) = pulsebeam_runtime::join!(driver, async {
+                pulsebeam_runtime::time::sleep(std::time::Duration::from_millis(1)).await;
+                crate::fabric::turn(&mut service);
+                let received = inbox.try_receive().unwrap();
+                assert_eq!(received.packet.position, 3);
+                assert_eq!(received.packet.image.payload(), b"frame");
+                assert!(received.dd.is_some());
+                assert!(inbox.try_receive().is_none());
+                stop.cancel();
+            });
+            result.unwrap();
+        }
+    }
+
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn member_routes_picture_commands_only_to_the_registered_endpoint() {
         use crate::cluster::fabric::routing::Need;
         use crate::cluster::fabric::{

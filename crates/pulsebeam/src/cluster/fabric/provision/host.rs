@@ -506,7 +506,11 @@ impl Host {
         local: u64,
         publisher: &PublisherCutoff,
         image: &OwnedPacket,
-        endpoint: Option<(&dyn Endpoint, pulsebeam_runtime::time::Instant)>,
+        endpoint: Option<(
+            &dyn Endpoint,
+            pulsebeam_runtime::time::Instant,
+            Option<ingress::Completion>,
+        )>,
         mut emit: impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
         let mut packet = image.original().map_err(Error::InvalidPacket)?;
@@ -526,7 +530,12 @@ impl Host {
             let image = image
                 .canonical_image(packet.timestamp)
                 .map_err(Error::InvalidPacket)?;
-            if let Some((endpoint, arrival)) = endpoint {
+            let arrival = endpoint
+                .as_ref()
+                .map_or_else(pulsebeam_runtime::time::Instant::now, |(_, arrival, _)| {
+                    *arrival
+                });
+            if let Some((endpoint, _, complete)) = endpoint {
                 let audience = crate::cluster::fabric::edge::Audience::capture(
                     self.owner(local)?.borrow().edge(),
                     recipients.iter().filter_map(|recipient| match recipient {
@@ -536,18 +545,16 @@ impl Host {
                 );
                 recipients.retain(|r| !matches!(r, Recipient::Local(_)));
                 if let Some(audience) = audience {
-                    endpoint.deliver(image.clone(), arrival, audience);
+                    if let Some(complete) = complete {
+                        complete(image.clone(), audience);
+                    } else {
+                        endpoint.deliver(image.clone(), arrival, audience);
+                    }
                 }
             }
             if !recipients.is_empty() {
                 self.forward(
-                    (
-                        frontier,
-                        endpoint
-                            .map_or_else(pulsebeam_runtime::time::Instant::now, |(_, arrival)| {
-                                arrival
-                            }),
-                    ),
+                    (frontier, arrival),
                     (local, publisher.publication()),
                     &image,
                     recipients,
