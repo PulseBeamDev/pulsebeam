@@ -217,6 +217,82 @@ fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
 }
 
 #[test]
+fn expired_endpoint_grants_do_not_queue_media_for_a_future_renewal() {
+    use crate::control::native::handoff;
+    use pulsebeam_core::auth::AuthorizationExpiry;
+    let expired = AuthorizationExpiry::from_unix_seconds(0);
+    let valid = AuthorizationExpiry::from_unix_seconds(crate::clock::unix_now() + 3600);
+    let endpoint = || {
+        let (tx, rx) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
+        let (controller, endpoint) = handoff::pair(ConnectionId::new(), tx, valid);
+        let owner = EndpointOwner {
+            grant: EndpointGrant::Renewable(endpoint.execution_guard()),
+            wake: Waker::noop().clone(),
+        };
+        (controller, owner, (rx, endpoint))
+    };
+    let (publishing, owner, _publisher_lifetime) = endpoint();
+    let (receiving, viewer, _viewer_lifetime) = endpoint();
+    let mut control = Control::new();
+    let mut spawned = control.capture_publication_actor();
+    let (port, _requests) = PublisherPort::pair(owner);
+    let actor = control
+        .publication_actor(publication(), Some(port))
+        .unwrap();
+    let mut driver = ManagedService::without_socket(spawned.try_recv().unwrap());
+    let publisher = actor.publisher(h264(), None).unwrap();
+    let source = publisher.source();
+    let (sink, mut inbox) = control
+        .subscriber(ConnectionId::new(), Some(viewer))
+        .unwrap();
+    let (sibling, mut other) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let held = control
+        .try_install(&source, &sink, grant(&source, &sink))
+        .unwrap();
+    let _other = control
+        .try_install(&source, &sibling, grant(&source, &sibling))
+        .unwrap();
+    turn(&mut driver);
+
+    publishing.replace_grant(2, expired);
+    let free = source.available_ingress();
+    publisher.publish(packet(10, None));
+    publisher.padding(11, Instant::now());
+    assert_eq!(source.available_ingress(), free);
+    publishing.replace_grant(3, valid);
+    turn(&mut driver);
+    assert!(inbox.try_receive().is_none() && other.try_receive().is_none());
+
+    let (late, _late_inbox) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let pending = control
+        .try_install(&source, &late, grant(&source, &late))
+        .unwrap();
+    publisher.publish(packet(12, None));
+    publishing.replace_grant(4, expired);
+    turn(&mut driver);
+    assert!(inbox.try_receive().is_none() && other.try_receive().is_none());
+    publishing.replace_grant(5, valid);
+    assert_eq!(pending.install_state(), InstallState::Refused);
+
+    receiving.replace_grant(2, expired);
+    assert!(!held.is_live_at(crate::clock::unix_now()));
+    assert!(
+        control
+            .try_install(&source, &sink, grant(&source, &sink))
+            .is_none()
+    );
+    publisher.publish(packet(13, None));
+    turn(&mut driver);
+    assert_eq!(other.try_receive().unwrap().packet.position, 13);
+    receiving.replace_grant(3, valid);
+    assert!(inbox.try_receive().is_none());
+    publisher.publish(packet(14, None));
+    turn(&mut driver);
+    assert_eq!(inbox.try_receive().unwrap().packet.position, 14);
+    assert_eq!(other.try_receive().unwrap().packet.position, 14);
+}
+
+#[test]
 fn encodings_share_one_actor_but_retire_independently() {
     let mut control = Control::new();
     let mut spawned = control.capture_publication_actor();

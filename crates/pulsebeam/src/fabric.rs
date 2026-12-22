@@ -320,12 +320,15 @@ impl Control {
     )]
     pub(crate) fn try_install(&self, source: &Source, sink: &Sink, grant: Grant) -> Option<Match> {
         let fabric = &self.fabric;
+        let now = crate::clock::unix_now();
         if !Arc::ptr_eq(fabric, &source.0.gate.fabric)
             || !Arc::ptr_eq(fabric, &sink.state.gate.fabric)
             || source.0.publication != grant.publication()
             || sink.connection != grant.connection()
             || !source.is_live()
             || !sink.is_live()
+            || !source.grant_current(now)
+            || !sink.state.grant_current(now)
             || !grant.is_live()
         {
             return None;
@@ -658,8 +661,7 @@ impl Publisher {
     }
 
     pub(crate) fn publish(&self, packet: SharedPacket) {
-        if self.source.is_live()
-            && self.source.is_imported() == packet.parent().is_some()
+        if self.source.is_imported() == packet.parent().is_some()
             && packet.image.header().position.get() == packet.position
             && packet.image.rtp_plaintext_len() <= self.source.0.packet_budget
             && self.source.emission().accepts(&packet.image)
@@ -673,9 +675,7 @@ impl Publisher {
     }
 
     pub(crate) fn padding(&self, position: u64, arrival: Instant) {
-        if self.source.is_live()
-            && let Some(slot) = IngressSlot::acquire(&self.source)
-        {
+        if let Some(slot) = IngressSlot::acquire(&self.source) {
             let _ = self.actor.ingress.try_send(Ingress::Padding {
                 slot,
                 position,
@@ -718,7 +718,7 @@ impl RefreshDemand {
     pub(crate) fn live_at(&self, now: Instant) -> bool {
         match self {
             Self::Peer(request) => request.live_at(now),
-            Self::Viewer(viewer) => viewer.is_live(),
+            Self::Viewer(viewer) => viewer.is_live_at(crate::clock::unix_now()),
         }
     }
 }
@@ -1008,6 +1008,12 @@ struct SinkState {
 }
 
 impl SinkState {
+    fn grant_current(&self, unix_now: u64) -> bool {
+        self.endpoint
+            .as_ref()
+            .is_none_or(|endpoint| endpoint.grant.current(unix_now))
+    }
+
     fn changed(&self) {
         if let Some(endpoint) = &self.endpoint
             && !self.dirty.swap(true, Ordering::Release)
@@ -1098,7 +1104,7 @@ impl EndpointGrant {
             Self::Fixed(expiry) => *expiry,
             Self::Renewable(guard) => guard.expiry(),
         };
-        !expiry.is_expired_at(unix_now)
+        !self.stopped() && !expiry.is_expired_at(unix_now)
     }
 }
 
@@ -1111,8 +1117,10 @@ pub(crate) struct WritePermit {
 
 impl WritePermit {
     pub(crate) fn is_live(&self) -> bool {
-        self.authority.is_live()
-            && self.grants_current()
+        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        self.authority.is_live_at(now.as_secs())
             && self
                 .parent
                 .as_ref()
@@ -1120,22 +1128,6 @@ impl WritePermit {
             && self
                 .expires
                 .is_none_or(|deadline| Instant::now().into_std() < deadline)
-    }
-
-    fn grants_current(&self) -> bool {
-        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
-            return false;
-        };
-        self.authority.source().grant_current(now.as_secs())
-            && self
-                .authority
-                .0
-                .sink
-                .endpoint
-                .as_ref()
-                .is_none_or(|endpoint| {
-                    !endpoint.grant.stopped() && endpoint.grant.current(now.as_secs())
-                })
     }
 }
 
@@ -1180,7 +1172,11 @@ impl Match {
     }
 
     pub(crate) fn is_live_at(&self, unix_now: u64) -> bool {
-        self.is_live() && self.source().grant_current(unix_now)
+        self.is_live() && self.grants_current(unix_now)
+    }
+
+    fn grants_current(&self, unix_now: u64) -> bool {
+        self.source().grant_current(unix_now) && self.0.sink.grant_current(unix_now)
     }
 
     pub(crate) fn covers(&self, source: &Source, grant: &Grant) -> bool {
@@ -1274,7 +1270,9 @@ pub(crate) struct ViewerRepair {
 
 impl ViewerRepair {
     pub(crate) fn submit(&self, packet: &SharedPacket) {
-        if self.miss.scope().source_position() == Some(packet.position) {
+        if self.miss.scope().source_position() == Some(packet.position)
+            && self.authority.is_live_at(crate::clock::unix_now())
+        {
             let _ = self.sink.out.try_send(Delivery {
                 #[cfg(feature = "sim")]
                 publication_worker: None,
@@ -1407,6 +1405,9 @@ struct IngressSlot {
 
 impl IngressSlot {
     fn acquire(source: &Source) -> Option<Self> {
+        if !source.authorized() {
+            return None;
+        }
         source
             .0
             .scope
@@ -1554,7 +1555,8 @@ impl Installed {
     fn pending(&self) -> bool {
         match self {
             Self::Endpoint { authority, .. } => {
-                authority.owners_live() && authority.install_state() == InstallState::Pending
+                authority.install_state() == InstallState::Pending
+                    && authority.grants_current(crate::clock::unix_now())
             }
             Self::Link(_) => self.is_live(),
         }
@@ -1633,6 +1635,7 @@ impl Fanout {
             self.pass = Pass::Edge;
             self.through = 0;
         }
+        let unix_now = crate::clock::unix_now();
         for (&ordinal, route) in publication
             .matches
             .range_mut((Excluded(self.through), Included(self.frontier)))
@@ -1648,7 +1651,7 @@ impl Fanout {
                 }
                 _ => continue,
             };
-            if !authority.is_live() {
+            if !authority.is_live_at(unix_now) {
                 continue;
             }
             if self.gap {
@@ -1946,7 +1949,7 @@ impl Driver {
         released: bool,
     ) {
         let source = &slot.source;
-        if !source.is_live() || !packet.live(now) {
+        if !source.authorized() || !packet.live(now) {
             return;
         }
         let key = source.0.key;
@@ -2135,7 +2138,7 @@ impl Driver {
             }) = self.fanout.take()
             {
                 let now = Instant::now();
-                if slot.source.is_live() && packet.live(now) {
+                if slot.source.authorized() && packet.live(now) {
                     self.edge(Media { slot, packet }, now, frontier, false);
                 }
             }
@@ -2192,7 +2195,7 @@ impl Service for Driver {
                         arrival,
                     } => {
                         let source = &slot.source;
-                        if source.is_live()
+                        if source.authorized()
                             && now >= arrival
                             && now.saturating_duration_since(arrival) < MAX_AGE
                         {
