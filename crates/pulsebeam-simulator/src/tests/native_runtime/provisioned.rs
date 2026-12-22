@@ -2747,7 +2747,7 @@ async fn prove_wan_opus_repair(
                     if wan_repair::is_repaired_opus(&payload) {
                         let matching = stock_opus_fixture().iter().cycle().take(submitted)
                             .filter(|input| input.payload == payload).count();
-                        anyhow::ensure!(matching == 1 && !observed, "ambiguous or duplicate repaired Opus output");
+                        anyhow::ensure!(matching == 1 && !observed, "ambiguous or duplicate repaired Opus output: matched={matching}, observed={observed}, edge={armed:?}, report={:?}", wan_repair::report());
                         observed = true;
                     }
                     if armed.is_none() && payload != original.payload {
@@ -2759,12 +2759,13 @@ async fn prove_wan_opus_repair(
                         && let Some(late_offers) = report.late_original_offers
                     {
                         let first = report.dropped_repair.ok_or_else(|| anyhow::anyhow!("missing first repair fault"))?;
-                        let replacement = report.opened_repair.ok_or_else(|| anyhow::anyhow!("replacement repair did not authenticate"))?;
-                        anyhow::ensure!(replacement.0 == first.0 && replacement.0 != report.live && replacement.1 > first.1, "repair must advance on its negotiated RTX SSRC: {report:?}");
+                        let repaired = report.opened_repair.ok_or_else(|| anyhow::anyhow!("next repair did not authenticate"))?;
+                        anyhow::ensure!(first.0 < report.position && report.lost_attempts == 1 && report.repair_attempts == 1, "expected one RTX for each distinct primary: {report:?}");
+                        anyhow::ensure!(repaired.0 == first.1 && repaired.0 != report.live && (1..32768).contains(&repaired.1.wrapping_sub(first.2)), "repair must advance on its negotiated RTX SSRC: {report:?}");
                         anyhow::ensure!(report.late_original_matches == Some(true), "repair changed the source image: {report:?}");
                         anyhow::ensure!(
                             report.repaired_timestamp == Some(report.live_wire_timestamp),
-                            "replacement repair changed canonical RTP timestamp: {report:?}"
+                            "repair changed canonical RTP timestamp: {report:?}"
                         );
                         anyhow::ensure!(report.repair_offers == 1 && late_offers == 0, "exact repair must queue once without delivering a late duplicate at {armed:?}: {report:?}");
                         let Some(edge) = edges.next() else { break; };

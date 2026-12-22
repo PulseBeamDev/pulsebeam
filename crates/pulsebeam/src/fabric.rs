@@ -1960,10 +1960,16 @@ impl Driver {
         if !released {
             // Edge recovery has separate receipts: an expired reorder slot may
             // still be filled, but no subsequent arrival can reopen transit.
-            if packet.image.dependencies().is_ok()
-                && publication.admitted.record(packet.position)
+            let admitted =
+                packet.image.dependencies().is_ok() && publication.admitted.record(packet.position);
+            #[cfg(feature = "sim")]
+            if !admitted
                 && !publication.transit_outputs.is_empty()
+                && publication.matches.len() == publication.transit_outputs.len()
             {
+                crate::sim_metrics::wan_repair::actor_offer(&packet, 0);
+            }
+            if admitted && !publication.transit_outputs.is_empty() {
                 self.fanout = Some(Fanout {
                     source: key,
                     pass: Pass::Transit(slot),

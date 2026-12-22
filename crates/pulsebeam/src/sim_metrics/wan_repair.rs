@@ -180,7 +180,15 @@ struct Probe {
     after: Option<u64>,
     profile: Profile,
     lose_first_repair: bool,
+    lost: Option<Lost>,
     target: Option<Target>,
+}
+
+struct Lost {
+    position: u64,
+    timestamp: u32,
+    rtx: (NonZeroU32, u16),
+    attempts: usize,
 }
 
 struct Target {
@@ -198,7 +206,9 @@ pub struct Report {
     pub live: NonZeroU32,
     pub live_wire_timestamp: u32,
     pub repaired_timestamp: Option<u32>,
-    pub dropped_repair: Option<(NonZeroU32, u16)>,
+    pub dropped_repair: Option<(u64, NonZeroU32, u16)>,
+    pub lost_attempts: usize,
+    pub repair_attempts: usize,
     pub opened_repair: Option<(NonZeroU32, u16)>,
     pub late_original_matches: Option<bool>,
     pub repair_offers: usize,
@@ -230,6 +240,7 @@ fn arm_probe(
             after,
             profile,
             lose_first_repair,
+            lost: None,
             target: None,
         });
     });
@@ -247,7 +258,15 @@ pub fn is_repaired_opus(payload: &[u8]) -> bool {
 }
 
 pub fn report() -> Option<Report> {
-    PROBE.with_borrow(|probe| Some(probe.as_ref()?.target.as_ref()?.report.clone()))
+    PROBE.with_borrow(|probe| {
+        let probe = probe.as_ref()?;
+        let mut report = probe.target.as_ref()?.report.clone();
+        if let Some(lost) = &probe.lost {
+            report.dropped_repair = Some((lost.position, lost.rtx.0, lost.rtx.1));
+            report.lost_attempts = lost.attempts;
+        }
+        Some(report)
+    })
 }
 
 pub(crate) fn active(from: SocketAddr, to: SocketAddr) -> bool {
@@ -258,23 +277,32 @@ pub(crate) fn active(from: SocketAddr, to: SocketAddr) -> bool {
     })
 }
 
-// The network may reorder the two attempts. Identify the first at the
-// writer, then consume the fault on that exact datagram at the receiver.
+// The Opus fixture advances its timestamp for each primary. Count on the
+// sending side so network loss cannot hide a duplicate response.
 pub(crate) fn submitted(from: SocketAddr, to: SocketAddr, bytes: &[u8]) {
     PROBE.with_borrow_mut(|probe| {
-        let Some(target) = probe
-            .as_mut()
-            .filter(|probe| probe.lose_first_repair && probe.from == from && probe.to == to)
-            .and_then(|probe| probe.target.as_mut())
-            .filter(|target| target.first_rtx.is_none())
-        else {
+        let Some(probe) = probe.as_mut().filter(|p| p.from == from && p.to == to) else {
             return;
         };
-        if let [0x80 | 0x90, _, hi, lo, t0, t1, t2, t3, a, b, c, d, ..] = bytes
-            && u32::from_be_bytes([*a, *b, *c, *d]) == target.alias.get()
-            && u32::from_be_bytes([*t0, *t1, *t2, *t3]) == target.report.live_wire_timestamp
+        let [0x80 | 0x90, _, hi, lo, t0, t1, t2, t3, a, b, c, d, ..] = bytes else {
+            return;
+        };
+        let alias = u32::from_be_bytes([*a, *b, *c, *d]);
+        let timestamp = u32::from_be_bytes([*t0, *t1, *t2, *t3]);
+        if let Some(lost) = &mut probe.lost
+            && lost.rtx.0.get() == alias
+            && lost.timestamp == timestamp
         {
-            target.first_rtx = Some(u16::from_be_bytes([*hi, *lo]));
+            lost.attempts = lost.attempts.saturating_add(1);
+        }
+        if let Some(target) = &mut probe.target
+            && alias == target.alias.get()
+            && timestamp == target.report.live_wire_timestamp
+        {
+            target.report.repair_attempts = target.report.repair_attempts.saturating_add(1);
+            target
+                .first_rtx
+                .get_or_insert_with(|| u16::from_be_bytes([*hi, *lo]));
         }
     });
 }
@@ -286,22 +314,32 @@ pub(crate) fn drop_first_rtx(
     timestamp: u32,
 ) -> bool {
     PROBE.with_borrow_mut(|probe| {
-        let Some(target) = probe
+        let Some(probe) = probe
             .as_mut()
-            .filter(|probe| probe.lose_first_repair)
-            .and_then(|probe| probe.target.as_mut())
+            .filter(|p| p.lose_first_repair && p.lost.is_none())
         else {
+            return false;
+        };
+        let Some(target) = &probe.target else {
             return false;
         };
         if target.association != association
             || target.alias != alias
             || target.report.live_wire_timestamp != timestamp
             || target.first_rtx != Some(sequence)
-            || target.report.dropped_repair.is_some()
         {
             return false;
         }
-        target.report.dropped_repair = Some((alias, sequence));
+        // A lost response ends this request. Exercise a fresh gap on the same
+        // binding rather than expecting another RTX for this primary.
+        probe.lost = Some(Lost {
+            position: target.report.position,
+            timestamp,
+            rtx: (alias, sequence),
+            attempts: target.report.repair_attempts,
+        });
+        probe.after = Some(target.report.position);
+        probe.target = None;
         true
     })
 }
@@ -336,6 +374,8 @@ pub(crate) fn filter(
                     live_wire_timestamp: wire_timestamp,
                     repaired_timestamp: None,
                     dropped_repair: None,
+                    lost_attempts: 0,
+                    repair_attempts: 0,
                     opened_repair: None,
                     late_original_matches: None,
                     repair_offers: 0,
@@ -399,9 +439,6 @@ pub(crate) fn release_original(association: NetworkId) -> Option<(Box<[u8]>, Opt
     PROBE.with_borrow_mut(|probe| {
         let probe = probe.as_mut()?;
         let target = probe.target.as_mut()?;
-        if probe.lose_first_repair {
-            target.report.dropped_repair?;
-        }
         target
             .report
             .opened_repair
@@ -499,7 +536,13 @@ pub(crate) fn admitted(packet: &crate::fabric::Packet, association: NetworkId, e
             target.report.repair_admitted = true;
             target.report.repair_offers = target.report.repair_offers.saturating_add(enqueued);
         } else if target.report.late_original_matches.is_some() {
-            target.report.late_original_offers = Some(enqueued);
+            target.report.late_original_offers = Some(
+                target
+                    .report
+                    .late_original_offers
+                    .unwrap_or(0)
+                    .saturating_add(enqueued),
+            );
         }
     });
 }
