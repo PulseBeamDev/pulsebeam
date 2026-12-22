@@ -278,6 +278,27 @@ impl Host {
     ) -> anyhow::Result<()> {
         ensure!(!self.started.replace(true), "Fabric member already started");
         let sink = RefCell::new(emit);
+        let mut feedback = FuturesUnordered::new();
+        for (&local, router) in &self.routers {
+            let mut requests = router
+                .borrow_mut()
+                .take_picture_requests()
+                .context("picture driver already started")?;
+            let sink = &sink;
+            feedback.push(async move {
+                while let Some(request) = requests.recv().await {
+                    if let Some((cutoff, need)) = request.current()
+                        && let Err(error) =
+                            self.submit(local, Input::Picture(&cutoff, need), |owner, event| {
+                                (sink.borrow_mut())(owner, event);
+                            })
+                    {
+                        (sink.borrow_mut())(local, Event::Failure(error));
+                    }
+                }
+                anyhow::bail!("Fabric picture driver stopped")
+            });
+        }
         let mut sessions = FuturesUnordered::new();
         for (local, remote) in self.neighbors() {
             sessions.push(self.maintain(local, remote, limit, |owner, event| {
@@ -288,6 +309,7 @@ impl Host {
             biased;
             ()=shutdown.cancelled()=>Ok(()),
             Some(result)=sessions.next(),if !sessions.is_empty()=>result,
+            Some(result)=feedback.next(),if !feedback.is_empty()=>result,
         }
     }
 

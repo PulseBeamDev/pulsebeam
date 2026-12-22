@@ -16,6 +16,8 @@ use pulsebeam_core::{
     identity::ConnectionId,
     rtp_window::Receipts,
 };
+use pulsebeam_runtime::sync::mpsc;
+use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
 use std::{
     cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -137,7 +139,20 @@ pub struct OutputCutoff {
     publication: PublicationId,
     target: Target,
     lifetime: std::sync::Weak<()>,
-    demand: Option<u32>,
+    route: Option<(u32, mpsc::WeakSender<PictureRequest>)>,
+}
+
+/// Queue only the request and its authority, never a selected upstream or SSRC.
+pub(crate) struct PictureRequest {
+    cutoff: OutputCutoff,
+    need: Need,
+    authorized: Box<dyn FnOnce() -> bool + Send>,
+}
+
+impl PictureRequest {
+    pub(crate) fn current(self) -> Option<(OutputCutoff, Need)> {
+        (self.cutoff.is_live() && (self.authorized)()).then_some((self.cutoff, self.need))
+    }
 }
 
 impl OutputCutoff {
@@ -156,11 +171,33 @@ impl OutputCutoff {
     /// Direct endpoint installations have no routed Demand. A whole-stream
     /// Demand is still a routed output, not a direct encoder attachment.
     pub fn demand(&self) -> Option<u32> {
-        self.demand
+        self.route.as_ref().map(|(mask, _)| *mask)
+    }
+
+    pub fn request_picture(
+        &self,
+        need: Need,
+        authorized: impl FnOnce() -> bool + Send + 'static,
+    ) -> bool {
+        let Some((_, sender)) = &self.route else {
+            return false;
+        };
+        self.is_live()
+            && sender.upgrade().is_some_and(|sender| {
+                let Ok(slot) = sender.try_reserve() else {
+                    return false;
+                };
+                slot.send(PictureRequest {
+                    cutoff: self.clone(),
+                    need,
+                    authorized: Box::new(authorized),
+                });
+                true
+            })
     }
 
     pub(crate) fn allows(&self, facts: Option<Selection>) -> bool {
-        self.demand
+        self.demand()
             .is_none_or(|mask| facts.is_some_and(|s| selected(s, mask)))
     }
 }
@@ -193,13 +230,13 @@ impl OutputLifetime {
         &self,
         publication: PublicationId,
         target: Target,
-        demand: Option<u32>,
+        route: Option<(u32, mpsc::WeakSender<PictureRequest>)>,
     ) -> OutputCutoff {
         OutputCutoff {
             publication,
             target,
             lifetime: self.weak(),
-            demand,
+            route,
         }
     }
 }
@@ -228,11 +265,11 @@ impl Choice {
         }
     }
 
-    fn cutoff(&self) -> OutputCutoff {
+    fn cutoff(&self, sender: &mpsc::Sender<PictureRequest>) -> OutputCutoff {
         self.lifetime.get_or_init(OutputLifetime::default).cutoff(
             self.delivery.selected.publication,
             self.delivery.target,
-            Some(self.delivery.selection),
+            Some((self.delivery.selection, sender.downgrade())),
         )
     }
 }
@@ -258,6 +295,7 @@ struct Consumer {
 }
 
 pub struct Edge {
+    pictures: mpsc::Sender<PictureRequest>,
     // One retained match per declaration slot per handle. Disappearance
     // cannot free a continuing subscription's duplicate history.
     limit: NonZeroUsize,
@@ -268,8 +306,9 @@ pub struct Edge {
 }
 
 impl Edge {
-    pub(super) fn new(limit: NonZeroUsize) -> Self {
+    pub(super) fn new(limit: NonZeroUsize, pictures: mpsc::Sender<PictureRequest>) -> Self {
         Self {
+            pictures,
             limit,
             generation: 0,
             handles: BTreeMap::new(),
@@ -528,7 +567,7 @@ impl Edge {
 
     pub fn cutoff(&self, delivery: Delivery) -> Option<OutputCutoff> {
         let choice = self.choice(delivery.target, delivery.selected.publication)?;
-        (choice.delivery == delivery).then(|| choice.cutoff())
+        (choice.delivery == delivery).then(|| choice.cutoff(&self.pictures))
     }
     pub fn current(&self, delivery: Delivery) -> bool {
         let target = delivery.target;

@@ -156,6 +156,7 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
     let handle = NonZeroU64::MIN;
     let connection = ConnectionId::new();
     let target = Target::from(connection);
+    let mut requests = router.take_picture_requests().unwrap();
     let subscription = Subscription::subscribe(
         Selector::new("room".into(), "camera".into(), Some(id)).unwrap(),
         target,
@@ -217,6 +218,7 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
         !refresh.take(0, || false),
         "join requested a publication-wide refresh"
     );
+    assert!(requests.try_recv().is_err());
     assert!(queued.authority.request_refresh());
     let paused = router.submit(Input::Select(ticket, 0)).unwrap();
     assert!(matches!(paused.0.as_slice(), [
@@ -225,6 +227,7 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
     assert!(!old.is_live());
     assert!(!queued.authority.is_live());
     assert!(!refresh.take(0, || false), "withdrawn request escaped");
+    assert!(requests.try_recv().unwrap().current().is_none());
     assert!(router.edge().active(target, ticket).is_none());
     let resumed = router.submit(Input::Select(ticket, u32::MAX)).unwrap();
     let [
@@ -244,18 +247,11 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
     let received = receiver.try_receive().unwrap();
     assert_eq!(received.packet.position, 2);
     use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
-    fn feedback(authority: &Match) -> Input<'_> {
-        Input::Picture(authority.grant().cutoff(), Need::Loss)
-    }
+    assert!(!queued.authority.request_loss());
+    assert!(received.authority.request_loss());
+    let (cutoff, need) = requests.try_recv().unwrap().current().unwrap();
     assert!(
-        router
-            .submit(feedback(&queued.authority))
-            .unwrap()
-            .0
-            .is_empty()
-    );
-    assert!(
-        matches!(router.submit(feedback(&received.authority)).unwrap().0.as_slice(),
+        matches!(router.submit(Input::Picture(&cutoff, need)).unwrap().0.as_slice(),
         [Output::Picture(p, Need::Loss)] if *p == id)
     );
     // A skipped original is not evidence that a picture was lost on this output.
@@ -266,9 +262,27 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
     turn(&mut service);
     assert_eq!(receiver.try_receive().unwrap().packet.position, 4);
     assert!(!refresh.take(0, || false));
+    assert!(requests.try_recv().is_err());
     assert!(received.authority.request_refresh());
-    assert!(refresh.take(0, || false));
-    assert!(!refresh.take(0, || false));
+    assert!(
+        !refresh.take(0, || false),
+        "routed request bypassed the Fabric owner"
+    );
+    let (cutoff, need) = requests.try_recv().unwrap().current().unwrap();
+    assert!(
+        matches!(router.submit(Input::Picture(&cutoff, need)).unwrap().0.as_slice(),
+        [Output::Picture(p, Need::Refresh)] if *p == id)
+    );
+    assert!(received.authority.request_loss());
+    assert!(received.authority.request_refresh());
+    assert!(
+        !received.authority.request_loss(),
+        "full feedback queue accepted work"
+    );
+    received.authority.revoke();
+    assert!(cutoff.is_live());
+    assert!(requests.try_recv().unwrap().current().is_none());
+    assert!(requests.try_recv().unwrap().current().is_none());
     assert!(!old.is_live());
     let _ = router.submit(Input::Release(handle)).unwrap();
     assert!(!fresh.is_live());

@@ -965,7 +965,13 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             // only contributor. The local viewer still holds the same binding.
             picture(c, &drained, Need::Refresh);
             right.attachment(b, c, false, emit).unwrap();
-            picture(b, local_output.borrow().as_ref().unwrap(), Need::Loss);
+            assert!(
+                local_output
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .request_picture(Need::Loss, || true)
+            );
             while (forward.get(), reverse.get()) != (1, 0) {
                 progress.notified().await;
             }
@@ -999,8 +1005,14 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             assert!(!drained.is_live());
             assert!(restored.is_live());
             picture(c, &drained, Need::Refresh);
-            picture(c, &restored, Need::Refresh);
-            picture(b, local_output.borrow().as_ref().unwrap(), Need::Refresh);
+            assert!(restored.request_picture(Need::Refresh, || true));
+            assert!(
+                local_output
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .request_picture(Need::Refresh, || true)
+            );
             if profile.is_video() {
                 while pictures.borrow().len() < 2 {
                     progress.notified().await;
@@ -1106,8 +1118,14 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             assert!(gateway_output.borrow().as_ref().unwrap().is_live());
             // A retired viewing ticket cannot request a picture on the new
             // association. The replacement must accept its own first FIR.
-            picture(c, &restored, Need::Loss);
-            picture(c, gateway_output.borrow().as_ref().unwrap(), Need::Refresh);
+            assert!(!restored.request_picture(Need::Loss, || true));
+            assert!(
+                gateway_output
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .request_picture(Need::Refresh, || true)
+            );
             if profile.is_video() {
                 while pictures.borrow().len() < 3 {
                     progress.notified().await;

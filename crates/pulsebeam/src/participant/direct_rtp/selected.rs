@@ -292,7 +292,7 @@ pub(super) fn deliver(
         }
         if desired.is_none() || !entry.push(delivery) {
             pictures.remove(&sender);
-            authority.request_refresh();
+            authority.request_loss();
             return None;
         }
     } else {
@@ -316,7 +316,7 @@ pub(super) fn deliver(
         }
         let Some(dd) = dd.filter(|dd| dd.qualified.structure_origin == active.origin) else {
             active.branch.lose_context();
-            authority.request_refresh();
+            authority.request_loss();
             return None;
         };
         let image = delivery.packet.image.as_view();

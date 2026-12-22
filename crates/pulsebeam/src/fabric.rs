@@ -1203,6 +1203,23 @@ impl Match {
     }
 
     pub(crate) fn request_refresh(&self) -> bool {
+        self.request_picture(pulsebeam_transport::dtls_srtp::wan::fabric::Need::Refresh)
+    }
+
+    pub(crate) fn request_loss(&self) -> bool {
+        self.request_picture(pulsebeam_transport::dtls_srtp::wan::fabric::Need::Loss)
+    }
+
+    fn request_picture(&self, need: pulsebeam_transport::dtls_srtp::wan::fabric::Need) -> bool {
+        let cutoff = self.grant().cutoff();
+        if cutoff.demand().is_some() {
+            if !self.profile().is_video() || !self.is_live_at(crate::clock::unix_now()) {
+                return false;
+            }
+            let authority = self.clone();
+            return cutoff
+                .request_picture(need, move || authority.is_live_at(crate::clock::unix_now()));
+        }
         let refresh = match &self.0.source.0.refresh {
             Some(RefreshSignal::Endpoint(endpoint)) => endpoint,
             Some(RefreshSignal::Link(port)) => return port.request(self),

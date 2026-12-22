@@ -163,6 +163,7 @@ impl<E: FnMut(Result<Updates, Error>)> Drop for Lease<'_, E> {
 }
 
 pub struct Routing {
+    picture_requests: Option<pulsebeam_runtime::sync::mpsc::Receiver<edge::PictureRequest>>,
     region: Region,
     interests: Interests,
     edge: Edge,
@@ -205,10 +206,15 @@ impl Routing {
         repair: bool,
         transit: Transit,
     ) -> Self {
+        // Reserve room for both command kinds per admitted handle, with a
+        // hard cap independent of the wildcard match product.
+        let capacity = interests.get().saturating_mul(2).min(65_536);
+        let (sender, requests) = pulsebeam_runtime::sync::mpsc::channel(capacity);
         Self {
+            picture_requests: Some(requests),
             region,
             interests: Interests::new(interests),
-            edge: Edge::new(declarations),
+            edge: Edge::new(declarations, sender),
             declarations: Declarations::new(declarations),
             demands: Demands::default(),
             admission: BTreeMap::new(),
@@ -228,6 +234,12 @@ impl Routing {
 
     pub fn interest_capacity(&self) -> usize {
         self.interests.capacity()
+    }
+
+    pub(crate) fn take_picture_requests(
+        &mut self,
+    ) -> Option<pulsebeam_runtime::sync::mpsc::Receiver<edge::PictureRequest>> {
+        self.picture_requests.take()
     }
 
     pub fn edge(&self) -> &Edge {
