@@ -761,20 +761,19 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
         let members = boots.each_ref().map(|b| b.node_id);
         drop(boots);
         let start = async |i: usize| {
-            use crate::cluster::{BootPolicy, Startup};
+            use crate::cluster::{BootPolicy, MembershipOptions};
             let listen = std::net::UdpSocket::bind("[::1]:0")
                 .unwrap()
                 .local_addr()
                 .unwrap();
-            let (membership, boot) = Startup {
+            let (membership, boot) = MembershipOptions {
                 cluster_id: "fabric-member".into(),
                 listen,
                 advertise: listen,
                 seeds: vec![],
                 data_dir: dirs[i].path().to_owned(),
-                boot: BootPolicy::Fixed((members[i], NonZeroU64::new(2).unwrap())),
             }
-            .start()
+            .start(BootPolicy::Fixed((members[i], NonZeroU64::new(2).unwrap())))
             .await
             .unwrap();
             assert_eq!(boot.node_id(), members[i]);

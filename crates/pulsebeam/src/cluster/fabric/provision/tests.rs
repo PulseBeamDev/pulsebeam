@@ -132,9 +132,22 @@ certificate_der = "{}"
             .is_err()
     );
     let ready = parse(&transit).prepare().await.unwrap();
-    let active = ready
-        .activate(MemberBoot(Identity::allocate(dir.path()).unwrap()))
+    let listen = std::net::UdpSocket::bind("[::1]:0")
+        .unwrap()
+        .local_addr()
         .unwrap();
+    let active = ready
+        .start(crate::cluster::MembershipOptions {
+            cluster_id: "transit".into(),
+            listen,
+            advertise: listen,
+            seeds: vec![],
+            data_dir: dir.path().to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(active.host.boot().generation(), 2);
+    active.membership.finish().await.unwrap();
     assert!(active.peers.is_empty());
     assert!(active.host.router(id(u64::MAX)).is_some());
     assert!(matches!(

@@ -46,7 +46,7 @@ use std::{net::SocketAddr, num::NonZeroU64, path::PathBuf};
 type Slot = (pulsebeam_membership::NodeId, NonZeroU64);
 
 #[derive(Clone)]
-pub(crate) enum BootPolicy {
+enum BootPolicy {
     Local,
     Transit(pulsebeam_membership::NodeId),
     Fixed(Slot),
@@ -60,13 +60,12 @@ pub(crate) enum BootPolicy {
 
 /// Membership owns the durable incarnation, not the transport or its credentials.
 #[derive(Clone)]
-pub(crate) struct Startup {
-    pub(crate) cluster_id: String,
-    pub(crate) listen: SocketAddr,
-    pub(crate) advertise: SocketAddr,
-    pub(crate) seeds: Vec<SocketAddr>,
-    pub(crate) data_dir: PathBuf,
-    pub(crate) boot: BootPolicy,
+pub struct MembershipOptions {
+    pub cluster_id: String,
+    pub listen: SocketAddr,
+    pub advertise: SocketAddr,
+    pub seeds: Vec<SocketAddr>,
+    pub data_dir: PathBuf,
 }
 
 // Keep the identity lease with the socket, including cancelled startup. Field
@@ -122,7 +121,7 @@ impl MemberBoot {
     }
 }
 
-pub(crate) struct Service {
+pub struct Service {
     shutdown: CancellationToken,
     task: Option<JoinHandle<Result<()>>>,
     #[cfg(all(test, feature = "cluster-tests"))]
@@ -132,34 +131,27 @@ pub(crate) struct Service {
 
 /// Preflight must finish before allocating the next durable incarnation.
 pub struct PreparedDeployment {
-    pub(crate) boot: BootPolicy,
+    boot: BootPolicy,
     fabric: fabric::provision::PreparedMember,
     peers: Vec<(ReceiptPeer, OwnershipChannel)>,
 }
 
 pub struct ActiveDeployment {
+    pub membership: Service,
     pub host: fabric::provision::Host,
     pub peers: Vec<(ReceiptPeer, OwnershipChannel)>,
 }
 
 impl PreparedDeployment {
-    pub fn activate(self, boot: MemberBoot) -> Result<ActiveDeployment> {
-        let member = boot.node_id();
-        let generation = boot.generation();
-        let permitted = match self.boot {
-            BootPolicy::Local => false,
-            BootPolicy::Transit(id) => member == id,
-            BootPolicy::Fixed((id, exact)) => member == id && generation == exact.get(),
-            BootPolicy::Enrolled {
-                local: (id, minimum),
-                ..
-            } => member == id && generation >= minimum.get(),
-        };
-        anyhow::ensure!(
-            permitted,
-            "deployment does not match committed membership boot"
-        );
+    pub async fn enroll(&self, data_dir: PathBuf) -> Result<()> {
+        self.boot.clone().enroll(data_dir).await
+    }
+
+    pub async fn start(self, options: MembershipOptions) -> Result<ActiveDeployment> {
+        self.fabric.check_gossip(options.listen)?;
+        let (membership, boot) = options.start(self.boot).await?;
         Ok(ActiveDeployment {
+            membership,
             host: self.fabric.activate(boot)?,
             peers: self.peers,
         })
@@ -244,7 +236,7 @@ impl Options {
             .collect()
     }
 
-    fn startup(self) -> Result<Startup> {
+    fn startup(self) -> Result<(MembershipOptions, BootPolicy)> {
         self.validate_topology()?;
         #[cfg(feature = "sim")]
         anyhow::ensure!(
@@ -265,45 +257,78 @@ impl Options {
                 .first()
                 .map_or(BootPolicy::Local, |first| BootPolicy::Fixed(first.local))
         };
-        Ok(Startup {
-            cluster_id: self.cluster_id,
-            listen: self.listen,
-            advertise: self.advertise,
-            seeds: self.seeds,
-            data_dir: self.data_dir,
+        Ok((
+            MembershipOptions {
+                cluster_id: self.cluster_id,
+                listen: self.listen,
+                advertise: self.advertise,
+                seeds: self.seeds,
+                data_dir: self.data_dir,
+            },
             boot,
-        })
+        ))
     }
 
     /// Create initial admission floors while offline. Never replaces existing floors.
     pub async fn enroll_regional_boots(self) -> Result<()> {
-        self.startup()?.enroll().await
+        let (membership, boot) = self.startup()?;
+        boot.enroll(membership.data_dir).await
     }
 }
 
-impl Startup {
-    pub(crate) async fn enroll(self) -> Result<()> {
+impl BootPolicy {
+    async fn enroll(self, data_dir: PathBuf) -> Result<()> {
+        anyhow::ensure!(
+            !data_dir.as_os_str().is_empty(),
+            "missing membership data directory"
+        );
         let BootPolicy::Enrolled {
             local,
             epoch,
             direct,
             discovered,
-        } = self.boot
+        } = self
         else {
             anyhow::bail!("enrollment requires cluster.boot_admission = true");
         };
         pulsebeam_runtime::task::spawn_blocking(move || {
-            let identity = identity::Identity::lock_enrolled(&self.data_dir, local.0)?;
-            generation_floor::Store::enroll(&self.data_dir, &identity, epoch, direct, discovered)?;
+            let identity = identity::Identity::lock_enrolled(&data_dir, local.0)?;
+            generation_floor::Store::enroll(&data_dir, &identity, epoch, direct, discovered)?;
             Ok(())
         })
         .await
         .context("regional enrollment worker failed")?
     }
+}
 
-    pub(crate) async fn start(self) -> Result<(Service, MemberBoot)> {
+impl MembershipOptions {
+    async fn start(self, policy: BootPolicy) -> Result<(Service, MemberBoot)> {
+        anyhow::ensure!(
+            !self.data_dir.as_os_str().is_empty(),
+            "missing membership data directory"
+        );
+        #[cfg(feature = "sim")]
+        anyhow::ensure!(
+            self.seeds.is_empty(),
+            "simulated membership cannot contact gossip seeds"
+        );
+        Config::validate_network(&self.cluster_id, self.listen, self.advertise, &self.seeds)?;
+        // A bind refusal must not burn an exact, already provisioned generation.
+        #[cfg(not(feature = "sim"))]
+        let socket: Box<dyn Socket> = Box::new(
+            UdpSocket::open(self.listen)
+                .await
+                .context("binding gossip UDP")?,
+        );
+        #[cfg(feature = "sim")]
+        let socket = chitchat::transport::Transport::open(
+            &chitchat::transport::ChannelTransport::default(),
+            self.listen,
+        )
+        .await?;
+
         let (identity, boot) = pulsebeam_runtime::task::spawn_blocking(move || -> Result<_> {
-            let identity = match self.boot {
+            let identity = match policy {
                 BootPolicy::Local => identity::Identity::allocate(&self.data_dir)?,
                 BootPolicy::Transit(member) => {
                     identity::Identity::allocate_enrolled(&self.data_dir, member)?
@@ -340,18 +365,6 @@ impl Startup {
         })
         .await
         .context("membership identity worker failed")??;
-        #[cfg(not(feature = "sim"))]
-        let socket: Box<dyn Socket> = Box::new(
-            UdpSocket::open(self.listen)
-                .await
-                .context("binding gossip UDP")?,
-        );
-        #[cfg(feature = "sim")]
-        let socket = chitchat::transport::Transport::open(
-            &chitchat::transport::ChannelTransport::default(),
-            self.listen,
-        )
-        .await?;
         let config = Config {
             cluster_id: self.cluster_id,
             incarnation: Incarnation {
@@ -368,8 +381,9 @@ impl Startup {
 }
 
 impl Service {
-    pub async fn start(options: Options) -> Result<(Self, MemberBoot)> {
-        options.startup()?.start().await
+    pub(crate) async fn start(options: Options) -> Result<(Self, MemberBoot)> {
+        let (membership, boot) = options.startup()?;
+        membership.start(boot).await
     }
 
     async fn start_bound(

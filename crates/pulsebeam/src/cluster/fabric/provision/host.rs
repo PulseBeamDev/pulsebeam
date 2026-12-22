@@ -143,6 +143,21 @@ impl MemberConfig {
 }
 
 impl PreparedMember {
+    pub(in crate::cluster) fn check_gossip(
+        &self,
+        listen: std::net::SocketAddr,
+    ) -> anyhow::Result<()> {
+        for prepared in self.links.values().flat_map(|neighbors| neighbors.values()) {
+            let end = prepared.link.ends[0];
+            let udp = std::net::SocketAddr::new(end.tcp.ip(), end.udp_port.get());
+            ensure!(
+                !crate::cluster::config::listeners_overlap(listen, udp),
+                "membership and Fabric UDP listeners overlap"
+            );
+        }
+        Ok(())
+    }
+
     pub fn activate(self, boot: MemberBoot) -> anyhow::Result<Host> {
         let member = boot.node_id();
         let incarnation =

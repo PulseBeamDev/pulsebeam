@@ -26,44 +26,57 @@ pub struct Config {
 }
 
 impl Config {
-    fn validate(&self) -> Result<()> {
+    /// Check resolved endpoints before the host commits a durable incarnation.
+    pub fn validate_network(
+        cluster_id: &str,
+        listen: SocketAddr,
+        advertise: SocketAddr,
+        seeds: &[SocketAddr],
+    ) -> Result<()> {
         ensure!(
-            !self.cluster_id.trim().is_empty()
-                && self.cluster_id.len() <= 128
-                && !self.cluster_id.chars().any(char::is_control),
+            !cluster_id.trim().is_empty()
+                && cluster_id.len() <= 128
+                && !cluster_id.chars().any(char::is_control),
             "cluster ID must contain 1..128 bytes without control characters"
         );
+        ensure!(
+            view::usable_address(advertise),
+            "invalid gossip advertised address"
+        );
+        ensure!(
+            listen.port() != 0
+                && !listen.ip().is_multicast()
+                && !matches!(listen.ip(), std::net::IpAddr::V4(ip) if ip.is_broadcast()),
+            "invalid gossip listen address"
+        );
+        ensure!(
+            listen.is_ipv4() == advertise.is_ipv4()
+                && seeds.iter().all(|addr| addr.is_ipv4() == listen.is_ipv4()),
+            "gossip listen, advertise and seed addresses must use the same IP family"
+        );
+        ensure!(
+            listen.port() == advertise.port(),
+            "gossip listen and advertised ports differ"
+        );
+        ensure!(
+            seeds.iter().all(|addr| view::usable_address(*addr)),
+            "invalid gossip seed address"
+        );
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        Self::validate_network(
+            &self.cluster_id,
+            self.listen_addr,
+            self.incarnation.gossip_advertise_addr,
+            &self.seeds,
+        )?;
         ensure!(
             self.incarnation.generation_id > 0,
             "membership generation must be positive"
         );
         let _: NodeId = self.incarnation.node_id.to_string().parse()?;
-        ensure!(
-            view::usable_address(self.incarnation.gossip_advertise_addr),
-            "invalid gossip advertised address"
-        );
-        ensure!(
-            self.listen_addr.port() != 0
-                && !self.listen_addr.ip().is_multicast()
-                && !matches!(self.listen_addr.ip(), std::net::IpAddr::V4(ip) if ip.is_broadcast()),
-            "invalid gossip listen address"
-        );
-        ensure!(
-            self.listen_addr.is_ipv4() == self.incarnation.gossip_advertise_addr.is_ipv4()
-                && self
-                    .seeds
-                    .iter()
-                    .all(|addr| addr.is_ipv4() == self.listen_addr.is_ipv4()),
-            "gossip listen, advertise and seed addresses must use the same IP family"
-        );
-        ensure!(
-            self.listen_addr.port() == self.incarnation.gossip_advertise_addr.port(),
-            "gossip listen and advertised ports differ"
-        );
-        ensure!(
-            self.seeds.iter().all(|addr| view::usable_address(*addr)),
-            "invalid gossip seed address"
-        );
         view::validate_metadata(&self.metadata)
     }
 }

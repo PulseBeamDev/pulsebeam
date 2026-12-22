@@ -249,7 +249,7 @@ impl RegionalControlConfig {
     }
 }
 
-fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+pub(super) fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
     a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
 }
 

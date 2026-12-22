@@ -50,7 +50,9 @@ pub(crate) async fn ownership_members(
     ); 2],
 > {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use cluster::{Startup, fabric::session::fixture::loopback_config};
+    use cluster::{MembershipOptions, fabric::session::fixture::loopback_config};
+    let gossip_a = std::net::UdpSocket::bind("[::1]:0")?;
+    let gossip_b = std::net::UdpSocket::bind("[::1]:0")?;
     let [(a, first), (b, second)] =
         loopback_config(dirs, namespace, NonZeroUsize::new(8).unwrap(), false).await?;
     // Provision the next startup, never inject the fixture's live boot.
@@ -64,7 +66,9 @@ pub(crate) async fn ownership_members(
         )
     });
     let keys = [11, 12].map(|n| ApiSigningKey::from_seed([n; 32]));
-    let start = async |i: usize, config: cluster::fabric::provision::MemberConfig| {
+    let start = async |i: usize,
+                       config: cluster::fabric::provision::MemberConfig,
+                       reserved: std::net::UdpSocket| {
         let receipt_key_file = dirs[i].join("issuer.key");
         std::fs::write(&receipt_key_file, keys[i].to_secret_string())?;
         let input = &config.credentials[0];
@@ -173,35 +177,55 @@ qualified_bps = 100000000
             .tls
             .private_key_pem = ports[1 - i].private_key_pem.clone();
         assert!(broken.prepare().await.is_err());
-        let prepared = config.prepare().await?;
-        let listen = std::net::UdpSocket::bind("[::1]:0")?.local_addr()?;
-        let startup = Startup {
+        let listen = reserved.local_addr()?;
+        let options = MembershipOptions {
             cluster_id: REGION.into(),
             listen,
             advertise: listen,
             seeds: vec![],
             data_dir: dirs[i].to_owned(),
-            boot: prepared.boot.clone(),
         };
+        let prepared = config.clone().prepare().await?;
         if enrolled {
-            startup.clone().enroll().await?;
-            if i == 0 {
-                // A later incarnation must work with the original enrollment.
-                let (service, boot) = startup.clone().start().await?;
-                assert_eq!(boot.generation(), slots[i].1.get());
-                service.finish().await?;
-                drop(boot);
+            prepared.enroll(options.data_dir.clone()).await?;
+        } else {
+            assert!(prepared.enroll(options.data_dir.clone()).await.is_err());
+            let end = config.fabric.roster.links[0].ends[i];
+            let udp = SocketAddr::new(end.tcp.ip(), end.udp_port.get());
+            for (listen, advertise, expected) in [
+                (udp, udp, "membership and Fabric UDP listeners overlap"),
+                (
+                    listen,
+                    "[::]:1".parse()?,
+                    "invalid gossip advertised address",
+                ),
+                (listen, listen, "binding gossip UDP"),
+            ] {
+                let bad = MembershipOptions {
+                    listen,
+                    advertise,
+                    ..options.clone()
+                };
+                let result = config.clone().prepare().await?.start(bad).await;
+                assert_eq!(result.err().unwrap().to_string(), expected);
             }
         }
-        let (service, boot) = startup.start().await?;
+        drop(reserved);
+        if enrolled && i == 0 {
+            // A later incarnation must work with the original enrollment.
+            let first = config.prepare().await?.start(options.clone()).await?;
+            assert_eq!(first.host.boot().generation(), slots[i].1.get());
+            first.membership.finish().await?;
+            drop(first.host);
+        }
+        let mut active = prepared.start(options).await?;
         assert_eq!(
-            boot.generation(),
+            active.host.boot().generation(),
             slots[i].1.get() + u64::from(enrolled && i == 0)
         );
-        let mut active = prepared.activate(boot)?;
-        anyhow::Ok((service, active.host, active.peers.pop().unwrap()))
+        anyhow::Ok((active.membership, active.host, active.peers.pop().unwrap()))
     };
-    Ok([start(0, a).await?, start(1, b).await?])
+    Ok([start(0, a, gossip_a).await?, start(1, b, gossip_b).await?])
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
