@@ -186,6 +186,13 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
         panic!("{updates:?}")
     };
     let ticket = *ticket;
+    use crate::cluster::fabric::provision::OriginAuthority;
+    assert!(publisher.origin().permits(id, &packet(1, None).image));
+    assert!(
+        !publisher
+            .origin()
+            .permits(publication().publication_id(), &packet(1, None).image)
+    );
     let registration = router.declarations().publisher(id).unwrap();
     let install = |router: &mut Routing, delivery, position| {
         let cutoff = router.edge().cutoff(delivery).unwrap();
@@ -297,6 +304,8 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
         !refresh.take(0, || false),
         "retired contributor woke the publisher"
     );
+    publisher.fence();
+    assert!(!publisher.origin().permits(id, &packet(5, None).image));
 }
 
 #[test]

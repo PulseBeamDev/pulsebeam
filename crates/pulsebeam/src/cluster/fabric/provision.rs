@@ -26,7 +26,7 @@ use std::{
 mod credentials;
 mod host;
 pub use credentials::{Credentials, Loaded};
-pub use host::{Event, Host, MemberConfig, Withdrawal};
+pub use host::{Event, Host, Ingress, MAX_AGE, MemberConfig, OriginAuthority, Refusal, Withdrawal};
 #[cfg(test)]
 mod tests;
 

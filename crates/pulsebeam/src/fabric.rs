@@ -99,7 +99,7 @@ pub(crate) enum Rejection {
 const PUBLICATION_RING: NonZeroUsize = ring_for(32, 1);
 pub(crate) const MAX_BRANCHES: usize = 64;
 pub(crate) const LOCAL_POSITIONS: u16 = 64;
-pub(crate) const MAX_AGE: std::time::Duration = std::time::Duration::from_millis(120);
+pub(crate) use crate::cluster::fabric::provision::MAX_AGE;
 pub(crate) const MAX_REPAIR_LIFETIME: std::time::Duration = std::time::Duration::from_secs(2);
 pub(crate) const REORDER_WAIT: std::time::Duration = std::time::Duration::from_millis(40);
 const REORDER_PACKETS: usize = PUBLICATION_RING.get() - 1;
@@ -429,6 +429,19 @@ impl Source {
     }
 }
 
+impl crate::cluster::fabric::provision::OriginAuthority for Source {
+    fn permits(
+        &self,
+        publication: pulsebeam_core::identity::PublicationId,
+        image: &OwnedPacket,
+    ) -> bool {
+        !self.is_imported()
+            && self.publication().publication_id() == publication
+            && self.authorized()
+            && self.accepts(image)
+    }
+}
+
 impl PublishingEdge for Source {
     fn publisher_picture(&self, command: PublisherPicture) -> bool {
         let Some(RefreshSignal::Endpoint(signal)) = &self.0.refresh else {
@@ -449,6 +462,23 @@ impl Source {
         self.authorized()
             && self.emission().peer_refresh
             && signal.request(RefreshDemand::Peer(request))
+    }
+
+    fn accepts(&self, image: &OwnedPacket) -> bool {
+        match self.emission().datagram_limit() {
+            Some(limit) => {
+                image.header().profile == Profile::Opaque
+                    && image.header().marker
+                    && image.extensions().map(|ext| ext.kind).eq(self
+                        .emission()
+                        .selects_dd_encoding()
+                        .then_some(pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor))
+                    && image.payload().len() <= usize::from(limit).min(self.0.packet_budget)
+            }
+            None => {
+                image.rtp_plaintext_len() <= self.0.packet_budget && self.emission().accepts(image)
+            }
+        }
     }
 
     pub(crate) fn profile(&self) -> Profile {
@@ -704,23 +734,7 @@ impl Publisher {
     pub(crate) fn publish(&self, packet: SharedPacket) {
         if self.source.is_imported() == packet.parent().is_some()
             && packet.image.header().position.get() == packet.position
-            && match self.source.emission().datagram_limit() {
-                Some(limit) => {
-                    packet.image.header().profile == Profile::Opaque
-                        && packet.image.header().marker
-                        && packet.image.extensions().map(|ext| ext.kind).eq(self
-                            .source
-                            .emission()
-                            .selects_dd_encoding()
-                            .then_some(pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor))
-                        && packet.image.payload().len()
-                            <= usize::from(limit).min(self.source.0.packet_budget)
-                }
-                None => {
-                    packet.image.rtp_plaintext_len() <= self.source.0.packet_budget
-                        && self.source.emission().accepts(&packet.image)
-                }
-            }
+            && self.source.accepts(&packet.image)
             && let Some(slot) = IngressSlot::acquire(&self.source)
         {
             let _ = self

@@ -1,0 +1,166 @@
+//! Only the member driver mutates routing. An endpoint can offer immutable
+//! originals, never choose a router or registration on a per-packet basis.
+use super::{Event, Host, Id, OwnedPacket, PublicationId, PublisherCutoff};
+use crate::cluster::fabric::Budget;
+use pulsebeam_runtime::{sync::mpsc, time::Instant};
+use std::cell::Cell;
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "one shared immutable grant per publisher, not per packet"
+)]
+type SharedOrigin = std::sync::Arc<Origin>;
+
+pub const MAX_AGE: std::time::Duration = std::time::Duration::from_millis(120);
+
+pub trait OriginAuthority: Send + Sync + 'static {
+    fn permits(&self, publication: PublicationId, image: &OwnedPacket) -> bool;
+}
+
+struct Origin {
+    local: u64,
+    publisher: PublisherCutoff,
+    authority: Box<dyn OriginAuthority>,
+}
+
+struct Pending {
+    origin: SharedOrigin,
+    image: OwnedPacket,
+    arrival: Instant,
+}
+
+impl Pending {
+    fn current(&self) -> bool {
+        let now = Instant::now();
+        now >= self.arrival
+            && now.duration_since(self.arrival) < MAX_AGE
+            && self.origin.publisher.is_live()
+            && self
+                .origin
+                .authority
+                .permits(self.origin.publisher.publication(), &self.image)
+    }
+}
+
+pub struct Ingress {
+    origin: SharedOrigin,
+    budget: Budget,
+    sender: mpsc::Sender<Pending>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Refusal {
+    Inactive,
+    Invalid(pulsebeam_core::fabric::WireError),
+    Full,
+}
+
+impl Ingress {
+    /// A complete application datagram, not an inner RTP fragment.
+    /// The routing owner stamps its own clock after admission.
+    pub fn offer_datagram(
+        &self,
+        position: pulsebeam_core::fabric::canonical::Position,
+        payload: &[u8],
+        arrival: Instant,
+    ) -> Result<(), Refusal> {
+        use pulsebeam_core::fabric::{
+            Profile,
+            canonical::{Dependencies, Original},
+        };
+        let packet = Original {
+            position,
+            profile: Profile::Opaque,
+            marker: true,
+            timestamp: 0,
+            dd: Dependencies::NONE,
+            payload,
+        };
+        self.budget
+            .packet_len(packet, false)
+            .map_err(Refusal::Invalid)?;
+        self.offer(packet.copy_packet().map_err(Refusal::Invalid)?, arrival)
+    }
+
+    pub fn offer(&self, image: OwnedPacket, arrival: Instant) -> Result<(), Refusal> {
+        let pending = Pending {
+            origin: self.origin.clone(),
+            image,
+            arrival,
+        };
+        if !pending.current() {
+            return Err(Refusal::Inactive);
+        }
+        let original = pending.image.original().map_err(Refusal::Invalid)?;
+        self.budget
+            .packet_len(original, false)
+            .map_err(Refusal::Invalid)?;
+        self.sender.try_send(pending).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => Refusal::Full,
+            mpsc::error::TrySendError::Closed(_) => Refusal::Inactive,
+        })
+    }
+}
+
+pub(super) struct Queue {
+    budget: Budget,
+    sender: mpsc::Sender<Pending>,
+    receiver: Cell<Option<mpsc::Receiver<Pending>>>,
+}
+
+impl Queue {
+    pub(super) fn new(budget: Budget, declarations: usize) -> Self {
+        let (sender, receiver) = mpsc::channel(declarations.saturating_mul(8).min(4096));
+        Self {
+            budget,
+            sender,
+            receiver: Cell::new(Some(receiver)),
+        }
+    }
+}
+
+impl Host {
+    pub fn ingress(
+        &self,
+        local: Id,
+        publisher: PublisherCutoff,
+        authority: impl OriginAuthority,
+    ) -> Option<Ingress> {
+        if !self.router(local)?.declarations().owns(&publisher) || self.ingress.sender.is_closed() {
+            return None;
+        }
+        Some(Ingress {
+            origin: SharedOrigin::new(Origin {
+                local: local.0.get(),
+                publisher,
+                authority: Box::new(authority),
+            }),
+            budget: self.ingress.budget,
+            sender: self.ingress.sender.clone(),
+        })
+    }
+
+    pub(super) fn drive_ingress(
+        &self,
+        mut emit: impl FnMut(u64, Event<'_>),
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>>> {
+        let mut receiver = self
+            .ingress
+            .receiver
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Fabric ingress already started"))?;
+        Ok(async move {
+            while let Some(pending) = receiver.recv().await {
+                if pending.current() {
+                    let origin = &pending.origin;
+                    if let Err(error) =
+                        self.originate(origin.local, &origin.publisher, &pending.image, &mut emit)
+                    {
+                        emit(origin.local, Event::Failure(error));
+                    }
+                }
+            }
+            anyhow::bail!("Fabric ingress stopped")
+        })
+    }
+}

@@ -2,7 +2,7 @@ use super::{NATIVE_RUNTIME_SEED, cluster_dir, reserve_subnet, run_sim_or_timeout
 use pulsebeam::cluster::fabric::{
     edge::{Change, Target},
     interest::Port,
-    provision::{Event, Host, Id},
+    provision::{Event, Host, Id, Ingress, OriginAuthority},
     routing::{Input, Need, Output, PublisherPicture},
     session::fixture::simulated_pair,
 };
@@ -95,6 +95,16 @@ fn duplex(profiles: [(TrackKind, Profile); 2]) -> anyhow::Result<()> {
     }
     run_sim_or_timeout(&mut sim, Duration::from_secs(10))
         .map_err(|e| anyhow::anyhow!("Fabric duplex: {e}"))
+}
+
+impl OriginAuthority for Publication {
+    fn permits(
+        &self,
+        publication: PublicationId,
+        image: &pulsebeam_core::fabric::OwnedPacket,
+    ) -> bool {
+        self.key.publication_id() == publication && self.profile == image.header().profile
+    }
 }
 
 async fn exercise(
@@ -290,7 +300,7 @@ async fn exercise(
         }
     };
     let original_times = [const { std::cell::OnceCell::new() }; 2];
-    let send = |publisher: &_, n: u32| {
+    let send = |publisher: &Ingress, n: u32| {
         if source.profile == Profile::Opaque {
             let mut datagram = Vec::with_capacity(channel.wire_budget());
             let mut write = |timestamp, marker, payload: &[u8]| {
@@ -336,7 +346,8 @@ async fn exercise(
                     .unwrap();
                 assert_eq!(step, message::SendStep::Admitted { marker: n != 5 });
             }
-            host.originate_datagram(local, publisher, n.into(), &datagram, emit)
+            publisher
+                .offer_datagram(n.into(), &datagram, tokio::time::Instant::now())
                 .unwrap();
             return;
         }
@@ -352,7 +363,9 @@ async fn exercise(
         )
         .unwrap()
         .copy_payload();
-        host.originate(local, publisher, &packet, emit).unwrap();
+        publisher
+            .offer(packet, tokio::time::Instant::now())
+            .unwrap();
     };
     let router = || host.router(id).unwrap();
     let session = || router().region().session(remote).unwrap();
@@ -381,6 +394,7 @@ async fn exercise(
         let permits = move |name, key| name == peer.name && key == peer.key;
         submit(source.name.publish(source.key, source.profile).unwrap());
         let publisher = router().declarations().publisher(own).unwrap();
+        let publisher = host.ingress(id, publisher, source).unwrap();
         let send = |n| send(&publisher, n);
         let discovery = TrackPattern::default()
             .observe(

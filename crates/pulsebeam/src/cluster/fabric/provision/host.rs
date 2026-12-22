@@ -10,10 +10,7 @@ use crate::cluster::fabric::{
     routing::{Error, Handoff, Input, Output, Recipient, Updates},
 };
 use anyhow::{Context, ensure};
-use pulsebeam_core::fabric::{
-    OwnedPacket, Profile,
-    canonical::{Dependencies, Original, Position},
-};
+use pulsebeam_core::fabric::OwnedPacket;
 use pulsebeam_runtime::sync::{CancellationToken, FuturesUnordered, watch};
 use std::{
     cell::{Cell, Ref, RefCell},
@@ -22,6 +19,8 @@ use std::{
 };
 use tokio_stream::StreamExt;
 
+mod ingress;
+pub use ingress::{Ingress, MAX_AGE, OriginAuthority, Refusal};
 mod rotation;
 
 #[derive(Debug)]
@@ -58,6 +57,7 @@ struct Link {
     state: watch::Sender<State>,
 }
 pub struct Host {
+    ingress: ingress::Queue,
     started: Cell<bool>,
     withdrawal_serial: Cell<u64>,
     authority: RefCell<rotation::Authority>,
@@ -150,6 +150,7 @@ impl Plan {
             ensure!(updates.0.is_empty(), "unexpected Fabric startup output");
         }
         Ok(Host {
+            ingress: ingress::Queue::new(self.budget, self.declarations.get()),
             routers,
             links,
             started: Cell::new(false),
@@ -278,6 +279,7 @@ impl Host {
     ) -> anyhow::Result<()> {
         ensure!(!self.started.replace(true), "Fabric member already started");
         let sink = RefCell::new(emit);
+        let ingress = self.drive_ingress(|owner, event| (sink.borrow_mut())(owner, event))?;
         let mut feedback = FuturesUnordered::new();
         for (&local, router) in &self.routers {
             let mut requests = router
@@ -310,6 +312,7 @@ impl Host {
             ()=shutdown.cancelled()=>Ok(()),
             Some(result)=sessions.next(),if !sessions.is_empty()=>result,
             Some(result)=feedback.next(),if !feedback.is_empty()=>result,
+            result=ingress=>result,
         }
     }
 
@@ -482,56 +485,14 @@ impl Host {
         }
     }
 
-    pub fn originate(
+    pub(in crate::cluster::fabric) fn originate(
         &self,
         local: u64,
         publisher: &PublisherCutoff,
         image: &OwnedPacket,
-        emit: impl FnMut(u64, Event<'_>),
-    ) -> Result<(), Error> {
-        self.publish(
-            local,
-            publisher,
-            image.original().map_err(Error::InvalidPacket)?,
-            Some(image),
-            emit,
-        )
-    }
-
-    /// A complete application datagram, not the payload of its inner RTP packet.
-    /// The publishing router stamps its own clock after admission.
-    pub fn originate_datagram(
-        &self,
-        local: u64,
-        publisher: &PublisherCutoff,
-        position: Position,
-        datagram: &[u8],
-        emit: impl FnMut(u64, Event<'_>),
-    ) -> Result<(), Error> {
-        self.publish(
-            local,
-            publisher,
-            Original {
-                position,
-                profile: Profile::Opaque,
-                marker: true,
-                timestamp: 0,
-                dd: Dependencies::NONE,
-                payload: datagram,
-            },
-            None,
-            emit,
-        )
-    }
-
-    fn publish(
-        &self,
-        local: u64,
-        publisher: &PublisherCutoff,
-        mut packet: Original<'_>,
-        source: Option<&OwnedPacket>,
         mut emit: impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
+        let mut packet = image.original().map_err(Error::InvalidPacket)?;
         let mut recipients = Vec::new();
         let updates = self.owner(local)?.borrow_mut().originate(
             publisher,
@@ -544,11 +505,9 @@ impl Host {
         let mut queue = Pending::default();
         enqueue(&mut queue, local, updates);
         if !recipients.is_empty() {
-            let image = match source {
-                Some(image) => image.canonical_image(packet.timestamp),
-                None => packet.copy_packet(),
-            }
-            .map_err(Error::InvalidPacket)?;
+            let image = image
+                .canonical_image(packet.timestamp)
+                .map_err(Error::InvalidPacket)?;
             self.forward(
                 (local, publisher.publication()),
                 &image,
