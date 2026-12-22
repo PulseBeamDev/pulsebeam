@@ -140,6 +140,17 @@ impl Receiver {
             compact: (sr.ntp_seconds() << 16) | (sr.ntp_fraction() >> 16),
         });
     }
+    pub(super) fn rtt(&self, now: Instant, block: ReportBlock) -> Option<Duration> {
+        let last = self.last.as_ref()?;
+        if last.compact == 0 || block.last_sender_report != last.compact {
+            return None;
+        }
+        let nanos =
+            u64::from(block.delay_since_last_sender_report).saturating_mul(1_000_000_000) / 65536;
+        now.checked_duration_since(last.at)?
+            .checked_sub(Duration::from_nanos(nanos))
+            .filter(|rtt| !rtt.is_zero())
+    }
     pub(super) fn forget(&mut self, reporter: u32) {
         self.baselines.remove(&reporter);
     }

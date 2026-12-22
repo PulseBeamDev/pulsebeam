@@ -13,6 +13,7 @@ pub struct Control {
     /// Validated wire positions. Only observations carry fresh accounting credit.
     pub feedback: Vec<Feedback>,
     pub observations: Vec<super::Observation>,
+    pub pictures: Vec<super::Picture>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -83,7 +84,7 @@ impl Association {
         now: std::time::Instant,
         index: u32,
         bytes: &[u8],
-    ) -> Result<Vec<Feedback>, Error> {
+    ) -> Result<(Vec<Feedback>, Vec<super::Picture>), Error> {
         const INVALID: SrtpError = SrtpError::InvalidPacket;
         let mut packets = RtcpCompound::parse(bytes).map_err(|_| INVALID)?;
         let leading = packets.next().ok_or(INVALID)?.map_err(|_| INVALID)?;
@@ -93,6 +94,8 @@ impl Association {
             return Err(SrtpError::Replay.into());
         }
         let mut reports = Reports::new();
+        let mut rtt = None;
+        let mut pictures = Vec::new();
         let sr = leading.sender_report().map_err(|_| INVALID)?;
         if let Some(rr) = leading.receiver_report().map_err(|_| INVALID)? {
             if reporter {
@@ -100,6 +103,14 @@ impl Association {
                     let snapshot = self
                         .snapshot(block.ssrc, block.highest_sequence)
                         .map_err(|_| INVALID)?;
+                    if snapshot.is_some()
+                        && let Some(sample) = self
+                            .receivers
+                            .get(&block.ssrc)
+                            .and_then(|r| r.rtt(now, block))
+                    {
+                        rtt = Some(sample);
+                    }
                     if reports.insert(block.ssrc, snapshot).is_some() {
                         return Err(INVALID.into());
                     }
@@ -121,6 +132,17 @@ impl Association {
                 });
             }
             if let Some(item) = packet.feedback().map_err(|_| INVALID)? {
+                match &item {
+                    FeedbackPacket::Pli(_) | FeedbackPacket::Fir(_)
+                        if !reporter || packet.sender_ssrc().map_err(|_| INVALID)? != sender =>
+                    {
+                        return Err(INVALID.into());
+                    }
+                    FeedbackPacket::Pli(pli) => pictures.push((pli.media_ssrc(), None)),
+                    FeedbackPacket::Fir(fir) => pictures
+                        .extend(fir.entries().map(|e| (e.ssrc(), Some(e.sequence_number())))),
+                    _ => {}
+                }
                 self.expand(&reports, sender, item, &mut feedback)
                     .map_err(|_| INVALID)?;
             }
@@ -144,7 +166,10 @@ impl Association {
             }
             self.last_snapshot = Some(index);
         }
-        Ok(feedback)
+        if let Some(sample) = rtt {
+            self.pictures.rtt = Some(sample);
+        }
+        Ok((feedback, self.incoming_pictures(pictures)))
     }
 
     fn expand(

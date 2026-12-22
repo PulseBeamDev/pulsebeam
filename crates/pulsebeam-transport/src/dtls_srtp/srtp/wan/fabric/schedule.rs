@@ -299,7 +299,13 @@ impl Schedule {
 
 impl Association {
     pub fn control_deadline(&self, now: Instant) -> Option<Instant> {
-        let next = self.collection.next(now).map(|(at, _)| at);
+        let next = self
+            .collection
+            .next(now)
+            .map(|(at, _)| at)
+            .into_iter()
+            .chain(self.pictures.next().map(|(at, _)| at))
+            .min();
         if next.is_some_and(|at| at <= now) {
             return self.schedule.next(now, true).map(|(at, _)| at);
         }
@@ -320,7 +326,11 @@ impl Association {
             prefix: 0,
         };
         let due = self.collection.next(now).filter(|(at, _)| *at <= now);
-        let feedback = due.is_some();
+        let picture = self
+            .pictures
+            .next()
+            .filter(|(time, _)| *time <= now && due.is_none_or(|(at, _)| *time < at));
+        let feedback = picture.is_some() || due.is_some();
         let reporter = self.reporter();
         let previous = self
             .schedule
@@ -336,7 +346,11 @@ impl Association {
             return Ok(batch);
         };
         if id == self.reporter() && feedback {
-            let result = self.emit_feedback(now, ntp, due.and_then(|(_, nack)| nack));
+            let result = if let Some((_, request)) = picture {
+                self.seal_picture(now, request)
+            } else {
+                self.emit_feedback(now, ntp, due.and_then(|(_, nack)| nack))
+            };
             if let Ok(Batch {
                 packet: Some(packet),
                 ..

@@ -875,6 +875,14 @@ fn report_header(ssrc: u32, sender: Option<SenderInfo>, blocks: &[ReportBlock]) 
     Some(packet)
 }
 
+pub fn fir(reporter: u32, primary: u32, sequence: u8) -> [u8; 20] {
+    let [a, b, c, d] = reporter.to_be_bytes();
+    let [e, f, g, h] = primary.to_be_bytes();
+    [
+        0x84, 206, 0, 4, a, b, c, d, 0, 0, 0, 0, e, f, g, h, sequence, 0, 0, 0,
+    ]
+}
+
 pub fn pli(receiver_ssrc: u32, source_ssrc: u32) -> [u8; 12] {
     let mut packet = [0_u8; 12];
     packet[..4].copy_from_slice(&[0x81, 206, 0, 2]);

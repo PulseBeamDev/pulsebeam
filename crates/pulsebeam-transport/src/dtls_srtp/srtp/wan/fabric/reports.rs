@@ -22,7 +22,11 @@ pub struct Batch {
 }
 
 impl Association {
-    fn receiver_compound(&self, reporter: u32, blocks: &[ReportBlock]) -> Result<Vec<u8>, Error> {
+    pub(super) fn receiver_compound(
+        &self,
+        reporter: u32,
+        blocks: &[ReportBlock],
+    ) -> Result<Vec<u8>, Error> {
         let mut packet = rtcp::receiver_report(reporter, blocks).ok_or(SrtpError::InvalidPacket)?;
         rtcp::append_cname(&mut packet, reporter, &self.cname).ok_or(SrtpError::InvalidPacket)?;
         Ok(packet)

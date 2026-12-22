@@ -15,7 +15,9 @@ use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroU32};
 mod collection;
 mod correlation;
 mod history;
+mod picture;
 pub use history::Observation;
+pub use picture::{Need, Picture};
 mod reports;
 mod schedule;
 mod statistics;
@@ -56,6 +58,7 @@ impl Role {
 pub struct Association {
     schedule: schedule::Schedule,
     history: history::History,
+    pictures: picture::Pictures,
     collection: collection::Collection,
     role: Role,
     peer: SocketAddr,
@@ -129,6 +132,7 @@ impl Association {
                 role.reporter(),
                 peer.is_ipv6(),
             )?,
+            pictures: picture::Pictures::default(),
             history: history::History::new(reporting.max_age),
             collection: collection::Collection::new(activated, reporting),
             cname,
@@ -259,6 +263,7 @@ impl Association {
         let Some(binding) = self.bindings.remove(&primary) else {
             return;
         };
+        self.pictures.retire(primary);
         let direction = if self.role.owns(primary) {
             Direction::Receive
         } else {
@@ -473,9 +478,10 @@ impl Association {
             .ok_or(Error::Exhausted)?;
         self.source_exhausted = index == u32::MAX;
         let index = index & 0x7fff_ffff;
-        let feedback = self.correlate(now, index, &bytes)?;
+        let (feedback, pictures) = self.correlate(now, index, &bytes)?;
         self.schedule.observe(sealed.len());
         Ok(Control {
+            pictures,
             observations: self.history.apply(now, &feedback),
             index,
             bytes,
