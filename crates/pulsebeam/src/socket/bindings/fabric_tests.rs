@@ -229,7 +229,7 @@ pub(crate) struct DirectRtpFixture {
     grants: crate::fabric::subscriber::Interests,
     publication: PublicationKey,
     source: crate::fabric::Source,
-    selected_encoding: Option<crate::fabric::RtpSourceEncoding>,
+    encoding: crate::fabric::RtpSourceEncoding,
 }
 
 impl DirectRtpFixture {
@@ -262,7 +262,7 @@ impl DirectRtpFixture {
             },
             crate::keys::PublicationLifetime(1)
         ));
-        let (source, emission, encoding) = loop {
+        let (source, encoding) = loop {
             match origin
                 .execution
                 .events
@@ -275,7 +275,7 @@ impl DirectRtpFixture {
                     source,
                 } => {
                     assert_eq!(meta.id, publication);
-                    break (source.clone(), source.emission(), encoding);
+                    break (source, encoding);
                 }
                 _ => continue,
             }
@@ -290,11 +290,7 @@ impl DirectRtpFixture {
             grants: Default::default(),
             publication,
             source,
-            selected_encoding: (matches!(
-                emission.profile(),
-                Profile::H264 | Profile::Av1 | Profile::Vp9
-            ) && emission.selects_dd_encoding())
-            .then_some(encoding),
+            encoding,
         }
     }
 
@@ -338,6 +334,31 @@ impl DirectRtpFixture {
         ));
     }
 
+    pub(crate) fn install_member(
+        &mut self,
+        registrar: crate::cluster::fabric::provision::Registrar,
+        track: crate::track::Track,
+        reports: impl IntoIterator<Item = EndpointEvent>,
+    ) -> crate::control::lifecycle::TrackLifecycle {
+        let (lifecycle, mut changes) =
+            crate::control::lifecycle::TrackLifecycle::fixture_member_subscriptions(
+                registrar,
+                track,
+                self.encoding,
+                self.source.clone(),
+                self.receiver(),
+                reports,
+            );
+        for change in changes.changes() {
+            assert!(self.execution.registry.change(
+                self.receiver,
+                change,
+                &mut self.execution.events
+            ));
+        }
+        lifecycle
+    }
+
     pub(crate) fn set_receivers(&mut self, references: &[Option<u64>]) {
         use crate::fabric::subscriber::Target;
         let connection = self.receiver().connection_id;
@@ -354,7 +375,14 @@ impl DirectRtpFixture {
                 .fence_writer(grant.connection(), WriterFence::Revoke(grant, None));
         }
         for grant in change.opened {
-            let selected_encoding = grant.target().receiver.and(self.selected_encoding);
+            let emission = self.source.emission();
+            let selected_encoding = (grant.target().receiver.is_some()
+                && matches!(
+                    emission.profile(),
+                    Profile::H264 | Profile::Av1 | Profile::Vp9
+                )
+                && emission.selects_dd_encoding())
+            .then_some(self.encoding);
             self.execution.registry.change(
                 connection,
                 EndpointChange::install(grant, self.source.clone(), selected_encoding),

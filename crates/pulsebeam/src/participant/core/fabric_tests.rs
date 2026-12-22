@@ -3039,6 +3039,15 @@ async fn flush_direct_video(
     path: &mut crate::socket::bindings::DirectRtpFixture,
     sequence: u32,
 ) {
+    flush_publication(tx, path, sequence, async |_| {}).await;
+}
+
+async fn flush_publication(
+    tx: &mut Pair,
+    path: &mut crate::socket::bindings::DirectRtpFixture,
+    sequence: u32,
+    mut route: impl AsyncFnMut(Instant),
+) {
     let before = path.available_ingress();
     for _ in 0..20 {
         let (sender, mut sink) = path.origin.with_sink();
@@ -3046,6 +3055,7 @@ async fn flush_direct_video(
         let start = tx.clock.monotonic;
         tx.clock.monotonic += Duration::from_nanos(1);
         tx.enqueue_peer(sender);
+        route(tx.clock.monotonic).await;
         let turn = sender.turn(start, &mut sink);
         for (remote, bytes) in turn.udp.into_control() {
             let received = Receive::new(Protocol::Udp, tx.local, remote, &bytes).unwrap();
@@ -3054,6 +3064,7 @@ async fn flush_direct_video(
                 .unwrap();
         }
         tx.clock.monotonic += Duration::from_millis(1);
+        route(tx.clock.monotonic).await;
         if path.available_ingress() < before {
             pulsebeam_runtime::time::sleep_until(tx.clock.monotonic).await;
             return;
@@ -3079,6 +3090,55 @@ fn submit_direct_video(
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
+    exercise_native_opus(false).await;
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn member_opus_first_packet_reaches_both_prepared_native_receivers() {
+    exercise_native_opus(true).await;
+}
+
+fn receive_native_opus(
+    rx: &mut Pair,
+    path: &mut crate::socket::bindings::DirectRtpFixture,
+    sequence: u32,
+) {
+    rx.clock.monotonic = rx.clock.monotonic.max(Instant::now());
+    path.receiver().drain_direct_rtp(rx.clock.monotonic);
+    let ssrcs = if sequence == 100 {
+        &[7, 8][..]
+    } else {
+        &[8][..]
+    };
+    for _ in ssrcs {
+        let admitted = (0..16)
+            .find_map(|_| {
+                rx.step(path.receiver(), None);
+                path.handoff()
+            })
+            .expect("exact Native RTC handoff");
+        if sequence == 101 {
+            path.prove_scoped_tcp_cutoff(admitted, Some(SECOND_RESOURCE));
+        } else {
+            submit_direct_video(rx, path, admitted);
+        }
+    }
+    let mut actual: Vec<_> = rx
+        .received
+        .drain(..)
+        .map(|packet| {
+            assert_eq!(
+                packet.payload.as_ref(),
+                [0xff, 0x00, sequence.to_le_bytes()[0]]
+            );
+            *packet.header.ssrc
+        })
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(actual, if sequence == 101 { &[] } else { ssrcs });
+}
+
+async fn exercise_native_opus(member: bool) {
     use crate::control::native::fixture::audio_receiver_parameters;
     use crate::socket::bindings::{DirectRtpFixture, DirectRtpOrigin};
     use str0m::media::{Direction, MediaKind};
@@ -3150,6 +3210,61 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
         matches!(fabric_observation(&mut control, path.receiver(), Some(&source)), Some(pulsebeam_proto::state::control_result::Outcome::Waiting(binding)) if binding.binding_id == FIRST_RESOURCE && binding.publication_id == publication.as_str())
     );
     let expected = [Some(FIRST_RESOURCE), Some(SECOND_RESOURCE)];
+    if member {
+        use crate::cluster::fabric::{
+            provision::{Event, Id, tests::isolated},
+            routing::Output,
+        };
+        use pulsebeam_runtime::sync::CancellationToken;
+        let dir = tempfile::tempdir().unwrap();
+        let host = isolated(dir.path(), source.meta().room.fabric_namespace())
+            .await
+            .unwrap();
+        let local = Id(NonZeroU64::MIN);
+        let lifecycle =
+            path.install_member(host.registrar(local).unwrap(), source.clone(), reports);
+        let stop = CancellationToken::new();
+        let demand = std::cell::Cell::new(0);
+        let run = host.run(NonZeroU16::MIN, stop.clone(), |_, event| match event {
+            Event::Control(Output::Publisher(id, mask)) => {
+                assert_eq!(id, publication.publication_id());
+                demand.set(mask);
+            }
+            Event::Control(Output::Local(_)) => {}
+            other => panic!("{other:?}"),
+        });
+        pulsebeam_runtime::pin!(run);
+        assert!(futures_lite::future::poll_once(&mut run).await.is_none());
+        assert_eq!(demand.get(), 0);
+        path.drive_fabric();
+        assert!(path.receiver().settle_direct_installs().next().is_none());
+        assert!(futures_lite::future::poll_once(&mut run).await.is_none());
+        assert_eq!(demand.get(), u32::MAX);
+        // The endpoint has not polled the confirmations yet.
+        write_direct_video(&mut tx, tx_mid, tx_pt, 100, None);
+        flush_publication(&mut tx, &mut path, 100, async |time| {
+            pulsebeam_runtime::time::sleep_until(time).await;
+            assert!(futures_lite::future::poll_once(&mut run).await.is_none());
+        })
+        .await;
+        path.drive_fabric();
+        let installed = path
+            .receiver()
+            .settle_direct_installs()
+            .map(|m| {
+                assert!(m.is_live());
+                m.grant().target().receiver
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(installed, expected);
+        receive_native_opus(&mut rx, &mut path, 100);
+        drop(lifecycle);
+        assert!(futures_lite::future::poll_once(&mut run).await.is_none());
+        assert_eq!(demand.get(), 0);
+        stop.cancel();
+        run.await.unwrap();
+        return;
+    }
     path.set_receivers(&expected);
     assert!(path.receiver().settle_direct_installs().next().is_none());
     path.drive_fabric();
@@ -3182,39 +3297,7 @@ async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
     for sequence in [100, 101, 102] {
         publish_direct_video(&mut tx, &mut path, tx_mid, tx_pt, sequence, None).await;
         path.drive_fabric();
-        rx.clock.monotonic = rx.clock.monotonic.max(Instant::now());
-        path.receiver().drain_direct_rtp(rx.clock.monotonic);
-        let ssrcs = if sequence == 100 {
-            &[7, 8][..]
-        } else {
-            &[8][..]
-        };
-        for _ in ssrcs {
-            let admitted = (0..16)
-                .find_map(|_| {
-                    rx.step(path.receiver(), None);
-                    path.handoff()
-                })
-                .expect("exact Native RTC handoff");
-            if sequence == 101 {
-                path.prove_scoped_tcp_cutoff(admitted, Some(SECOND_RESOURCE));
-            } else {
-                submit_direct_video(&mut rx, &mut path, admitted);
-            }
-        }
-        let mut actual: Vec<_> = rx
-            .received
-            .drain(..)
-            .map(|packet| {
-                assert_eq!(
-                    packet.payload.as_ref(),
-                    [0xff, 0x00, sequence.to_le_bytes()[0]]
-                );
-                *packet.header.ssrc
-            })
-            .collect();
-        actual.sort_unstable();
-        assert_eq!(actual, if sequence == 101 { &[] } else { ssrcs });
+        receive_native_opus(&mut rx, &mut path, sequence);
         if sequence == 100 {
             path.set_receivers(&[Some(SECOND_RESOURCE)]);
         }

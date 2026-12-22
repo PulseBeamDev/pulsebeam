@@ -1405,6 +1405,55 @@ mod tests {
     #[cfg(not(feature = "sim"))]
     mod member;
 
+    impl TrackLifecycle {
+        pub(crate) fn fixture_member_subscriptions(
+            registrar: crate::cluster::fabric::provision::Registrar,
+            track: Track,
+            encoding: RtpSourceEncoding,
+            source: crate::fabric::Source,
+            receiver: &crate::participant::Connection,
+            reports: impl IntoIterator<Item = crate::socket::events::EndpointEvent>,
+        ) -> (Self, crate::socket::endpoint::Inbox) {
+            use crate::socket::events::EndpointEvent;
+            let mut registry = RoomRegistry::new();
+            let meta = track.meta().clone();
+            for (slot, participant, connection, profile) in [
+                (1, meta.origin, meta.connection_id, SignalingProtocol::Whip),
+                (
+                    2,
+                    receiver.participant_id,
+                    receiver.connection_id,
+                    SignalingProtocol::State,
+                ),
+            ] {
+                registry
+                    .commit_candidate(
+                        participant,
+                        meta.room,
+                        crate::SocketBinding::new(SocketId::new(0), slot),
+                        connection,
+                        profile,
+                    )
+                    .unwrap();
+            }
+            let inbox = registry.capture(receiver.connection_id);
+            let mut lifecycle = Self::with_publishers(Some(registrar));
+            lifecycle.publish(track, &registry).unwrap();
+            lifecycle
+                .set_local_rtp_source_ready(&meta, encoding, source, &registry)
+                .unwrap();
+            for report in reports {
+                if let EndpointEvent::OwnedSubscriptionSet { request } = report {
+                    let outcome = lifecycle
+                        .set_owned_subscription(receiver.connection_id, request, &registry)
+                        .unwrap();
+                    assert!(outcome.operations.is_empty());
+                }
+            }
+            (lifecycle, inbox)
+        }
+    }
+
     fn room(seed: u8) -> ProjectRoomKey {
         let name = match seed {
             1 => "lifecycle-1",
