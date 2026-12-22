@@ -325,27 +325,29 @@ async fn exchange(enrolled: bool) -> Result<()> {
         )?;
         let sender_a = a.snapshot().participant_id.context("missing A")?;
         let sender_b = b.snapshot().participant_id.context("missing B")?;
-        let observer = NonZeroU64::MAX;
-        let interest = Selector::new(
-            format!("{}/{ROOM}", *DEVELOPMENT_PROJECT_ID),
-            "*/data/*".into(),
-            None,
-        )
-        .map_err(|e| anyhow!("DATA selector: {e:?}"))?;
-        hosts[1]
-            .submit(
-                2,
-                Input::Acquire(observer, Grant::observe(interest, |p| p.origin == 1)),
-                fabric_event,
-            )
-            .map_err(|e| anyhow!("observation: {e:?}"))?;
-        let data_a = DataLeg::open(&a, &sender_b, TOPIC, DataDelivery::Latest)?;
-        let id = loop {
-            if let Some(id) = observed(&*high()?, 1) {
-                break id;
-            }
-            pulsebeam_runtime::task::yield_now().await;
+        let observer = b.room(ROOM.into())?.watch(Default::default())?;
+        let discovered = |sender: &str| {
+            observer.state().page.is_some_and(|page| {
+                page.participants().iter().any(|participant| {
+                    participant.id == sender
+                        && participant
+                            .publications
+                            .iter()
+                            .filter(|p| p.track_id == TOPIC)
+                            .count()
+                            == 1
+                })
+            })
         };
+        while observer.state().page.is_none() {
+            pulsebeam_runtime::time::sleep(Duration::from_millis(10)).await;
+        }
+        ensure!(!discovered(&sender_a));
+        let data_a = DataLeg::open(&a, &sender_b, TOPIC, DataDelivery::Latest)?;
+        while !discovered(&sender_a) {
+            pulsebeam_runtime::time::sleep(Duration::from_millis(10)).await;
+        }
+        let id = observed(&*high()?, 1).context("SDK watch without a declaration")?;
         ensure!(
             high()?.demands().upstream(id).is_none() && low()?.demands().upstream(id).is_none()
         );
@@ -416,6 +418,13 @@ async fn exchange(enrolled: bool) -> Result<()> {
                 matches!(left.ownership_ready().await, Ok(true))
                     && matches!(right.ownership_ready().await, Ok(true))
             );
+            if round == 0 {
+                // Ownership still knows this publisher. It must not make a
+                // disconnected declaration appear in the next local view.
+                while discovered(&data.sender_a) {
+                    pulsebeam_runtime::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
             hosts[0].restore(ticket, 1232, 1232, fabric_event)?;
             while low()?.demands().upstream(id).is_none() {
                 pulsebeam_runtime::task::yield_now().await;
@@ -430,11 +439,13 @@ async fn exchange(enrolled: bool) -> Result<()> {
             pulsebeam_runtime::task::yield_now().await;
         }
         ensure!(high()?.declarations().supply(id).is_some());
-        hosts[1]
-            .submit(2, Input::Release(observer), fabric_event)
-            .map_err(|e| anyhow!("observer release: {e:?}"))?;
+        while !discovered(&data.sender_a) {
+            pulsebeam_runtime::time::sleep(Duration::from_millis(10)).await;
+        }
+        ensure!(idle()?);
+        observer.close();
         while high()?.declarations().supply(id).is_some() {
-            pulsebeam_runtime::task::yield_now().await;
+            pulsebeam_runtime::time::sleep(Duration::from_millis(10)).await;
         }
         anyhow::Ok(())
     };

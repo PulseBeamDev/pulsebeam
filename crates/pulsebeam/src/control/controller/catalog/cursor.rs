@@ -189,6 +189,9 @@ fn coverage(cut: &CatalogCut) -> [u8; 32] {
     let local = cut.coverage.local;
     hash.update(local.presence.to_be_bytes());
     hash.update(local.publications.to_be_bytes());
+    if let Some(revision) = cut.member {
+        hash.update(revision.to_be_bytes());
+    }
     for ((peer, boot), revision) in &cut.coverage.peers {
         hash.update(peer.as_bytes());
         hash.update(boot.get().to_be_bytes());

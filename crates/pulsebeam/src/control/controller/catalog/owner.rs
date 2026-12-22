@@ -18,6 +18,7 @@ pub(in crate::control::controller) struct Revision {
 pub(in crate::control::controller) struct RoomQuery<'a> {
     scope: ReadScope,
     local: LocalRead<'a>,
+    member: Option<&'a super::member::View>,
 }
 
 struct LocalRead<'a> {
@@ -27,6 +28,10 @@ struct LocalRead<'a> {
 }
 
 impl<'a> RoomQuery<'a> {
+    pub(super) fn include(&mut self, view: &'a super::member::View) {
+        self.member = Some(view);
+    }
+
     pub(in crate::control::controller) fn authorized(
         controller: &'a ControllerActor,
         scope: ReadScope,
@@ -35,6 +40,7 @@ impl<'a> RoomQuery<'a> {
         Ok(Self {
             scope,
             local: LocalRead::authorized(controller, scope.room, permissions)?,
+            member: None,
         })
     }
 }
@@ -105,9 +111,48 @@ impl RoomRead for RoomQuery<'_> {
         self.local.revision()
     }
     fn next(&self, after: Option<&str>) -> Result<ReadStep, wire::FailureCode> {
-        self.local
-            .next(after)
-            .map(|row| row.map_or(ReadStep::Exhausted, ReadStep::Row))
+        let local = self.local.next(after)?;
+        if let Some((canonical, publications)) = self.member.and_then(|view| view.next(after))
+            && local
+                .as_ref()
+                .is_none_or(|row| canonical < row.canonical.as_str())
+        {
+            let room = self.scope.room;
+            let mut tracks = Vec::new();
+            for publication in publications {
+                // Neither ownership metadata alone nor a declaration with the
+                // wrong origin, PT or key is sufficient to expose a track.
+                let Some(track) = self
+                    .local
+                    .controller
+                    .lifecycle
+                    .declared_source(room, publication)
+                else {
+                    continue;
+                };
+                if self.local.permissions.allows_source_at_room(
+                    Action::Discover,
+                    room.room.as_str(),
+                    Some(canonical),
+                    track,
+                ) {
+                    if tracks.len() >= limits::MAX_TRACKS_PER_PARTICIPANT {
+                        return Err(wire::FailureCode::CapacityExceeded);
+                    }
+                    tracks.push(
+                        crate::control::native::track_descriptor(track)
+                            .ok_or(wire::FailureCode::InternalFailure)?,
+                    );
+                }
+            }
+            let entry = (!tracks.is_empty())
+                .then(|| participant_entry(room.room.as_str(), canonical, tracks));
+            return Ok(ReadStep::Row(Candidate {
+                canonical: canonical.to_owned(),
+                entry,
+            }));
+        }
+        Ok(local.map_or(ReadStep::Exhausted, ReadStep::Row))
     }
 }
 
@@ -233,12 +278,24 @@ fn catalog_entry(
     if !presence && tracks.is_empty() {
         return Ok(None);
     }
+    Ok(Some(participant_entry(
+        literal,
+        participant.as_str(),
+        tracks,
+    )))
+}
+
+fn participant_entry(
+    literal: &str,
+    participant: &str,
+    mut tracks: Vec<wire::Track>,
+) -> wire::CatalogParticipantEntry {
     tracks.sort_by(|left, right| left.publication_id.cmp(&right.publication_id));
-    Ok(Some(wire::CatalogParticipantEntry {
+    wire::CatalogParticipantEntry {
         participant: Some(wire::Participant {
-            participant_id: participant.as_str().to_owned(),
+            participant_id: participant.to_owned(),
             room_id: literal.to_owned(),
         }),
         tracks,
-    }))
+    }
 }

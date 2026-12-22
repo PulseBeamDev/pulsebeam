@@ -336,6 +336,12 @@ pub(crate) struct Change {
 }
 
 impl Interests {
+    pub(crate) fn next_handle(&self) -> Option<NonZeroU64> {
+        let handle = NonZeroU64::new(self.next_handle.get().checked_add(1)?)?;
+        self.next_handle.set(handle.get());
+        Some(handle)
+    }
+
     fn reserve<T>(
         &self,
         grant: &Subscriber,
@@ -348,9 +354,7 @@ impl Interests {
         if !entry.subscriber.same_grant(grant) || entry.member.get().is_some() {
             return None;
         }
-        let handle = NonZeroU64::new(self.next_handle.get().checked_add(1)?)?;
-        self.next_handle.set(handle.get());
-        let (lease, subscription) = prepare(handle);
+        let (lease, subscription) = prepare(self.next_handle()?);
         entry.member.set(lease).ok()?;
         Some(subscription)
     }

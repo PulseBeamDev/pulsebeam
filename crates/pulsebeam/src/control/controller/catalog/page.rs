@@ -7,7 +7,7 @@ use wire::{
     datagram::{MAX_CATALOG_ROWS, MAX_CONTROL_BYTES},
 };
 
-const QUERY_SLOTS: usize = 8;
+pub(super) const QUERY_SLOTS: usize = 8;
 
 pub(super) struct Query {
     pub(super) request: wire::ControlCatalogRequest,

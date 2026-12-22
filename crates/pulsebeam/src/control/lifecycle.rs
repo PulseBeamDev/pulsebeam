@@ -452,6 +452,33 @@ impl TrackLifecycle {
         self.publishers.as_ref()
     }
 
+    pub(super) fn member_interest(
+        &self,
+    ) -> Option<(
+        crate::cluster::fabric::provision::InterestLease,
+        crate::cluster::fabric::provision::PreparedInterest,
+    )> {
+        Some(
+            self.member()?
+                .prepare(self.fabric_subscribers.next_handle()?),
+        )
+    }
+
+    pub(super) fn declared_source(
+        &self,
+        room: ProjectRoomKey,
+        publication: &crate::cluster::fabric::edge::Publication,
+    ) -> Option<&Track> {
+        let name = crate::entity::SourceName::resolve(room, publication)?;
+        let key = PublicationKey::new(name.kind, publication.id);
+        let track = self.source_exact(room, key)?;
+        (self
+            .direct_source(track)?
+            .publication(track)?
+            .eq(publication))
+        .then_some(track)
+    }
+
     pub(super) fn publish_ingress(
         &mut self,
         track: Track,

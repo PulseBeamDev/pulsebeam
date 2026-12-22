@@ -11,6 +11,7 @@ use std::{
 use neighbor::client;
 
 mod cursor;
+mod member;
 pub(super) mod neighbor;
 pub(super) mod owner;
 mod page;
@@ -32,6 +33,7 @@ struct CatalogCut {
     connection: ConnectionId,
     authorization: u64,
     coverage: responders::Cut,
+    member: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -133,6 +135,7 @@ impl Watch {
 #[derive(Default)]
 pub(super) struct CatalogRuntime {
     watches: BTreeMap<WatchKey, Watch>,
+    member: member::Observations,
     page_cursors: Option<cursor::Codec>,
     stamp: (u64, u64),
     reconcile_at: Option<Instant>,
@@ -146,6 +149,10 @@ pub(super) struct CatalogRuntime {
 }
 
 fn expected_responders(controller: &ControllerActor) -> Vec<responders::Peer> {
+    if controller.lifecycle.member().is_some() {
+        // Ownership peers do not serve Fabric discovery.
+        return Vec::new();
+    }
     if let Some(routing) = &controller.regional_routing {
         return routing
             .catalog_coverage_members()
@@ -293,7 +300,12 @@ pub(super) fn reject_query(
 }
 
 impl CatalogRuntime {
+    pub(super) fn revoke_observations(&mut self, connection: ConnectionId) {
+        self.member.remove(connection);
+    }
+
     pub(super) fn remove_connection(&mut self, connection: ConnectionId) {
+        self.member.remove(connection);
         let keys: Vec<_> = self
             .watches
             .range((connection, 0)..=(connection, u64::MAX))
@@ -473,6 +485,7 @@ impl CatalogRuntime {
         observations: &[responders::Observation<'_>],
     ) {
         let now = Instant::now();
+        self.member.expire(now);
         if self.watches.is_empty() {
             self.reconcile_at = None;
         } else if self.reconcile_at.is_none_or(|deadline| now >= deadline) {
@@ -570,7 +583,7 @@ impl CatalogRuntime {
             viewer: key.0,
             authorization: lease.revision,
         };
-        let local = owner::RoomQuery::authorized(controller, read_scope, lease.permissions())?;
+        let mut local = owner::RoomQuery::authorized(controller, read_scope, lease.permissions())?;
         let now = Instant::now();
         if now.duration_since(watch.page.started) >= RECONCILE_INTERVAL {
             return Err(wire::FailureCode::ResourceGone);
@@ -600,6 +613,28 @@ impl CatalogRuntime {
             }
             watch.interest = Some(read_scope);
         }
+        let reader = controller
+            .lifecycle
+            .member()
+            .map(|_| self.member.observe(controller, read_scope, lease, now))
+            .transpose()?;
+        let state = reader.as_ref().map(|reader| reader.borrow());
+        let member = match state.as_deref() {
+            None => None,
+            Some(member::State::Pending) => {
+                // The router processes registrations on a separate turn. Do
+                // not busy-poll an empty cut or call it a completed page.
+                self.reconcile_at = now.checked_add(super::MAINTENANCE_INTERVAL);
+                return Ok(());
+            }
+            Some(member::State::Incomplete) => {
+                return self.coverage_unavailable(controller, key, watch);
+            }
+            Some(member::State::Ready(view)) => {
+                local.include(view);
+                Some(view.revision)
+            }
+        };
         if controller
             .regional_routing
             .as_ref()
@@ -631,6 +666,7 @@ impl CatalogRuntime {
             connection: key.0,
             authorization: lease.revision,
             coverage: responders.cut().clone(),
+            member,
         };
         let partial = cut.coverage.partial();
         if let Some(resume) = &watch.page.resume {

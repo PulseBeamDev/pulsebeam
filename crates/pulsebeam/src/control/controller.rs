@@ -2289,6 +2289,7 @@ impl ControllerActor {
             .then_some((lease.authority.project_id, lease.authority.token_id));
         let previous_deadline = previous.deadline();
         self.observe_native_authorization(connection_id, &lease)?;
+        self.catalog.revoke_observations(connection_id);
         self.authorization_expiries
             .remove(&AuthorizationExpiryWork {
                 deadline: previous_deadline,

@@ -121,6 +121,39 @@ fn enumeration_ends_before_future_matches_and_never_discloses_denied_publication
 }
 
 #[test]
+fn observer_cuts_advance_only_for_visible_changes_and_close_on_release() {
+    let mut router = router(2);
+    let (writer, mut reader) = pulsebeam_runtime::sync::watch::channel(None);
+    let visible = Rc::new(Cell::new(true));
+    let permission = visible.clone();
+    let grant = Grant::observe(selector(None), move |p| p.id == P && permission.get()).with_view(
+        move |revision, publications| {
+            writer.send_replace(Some((
+                revision.unwrap(),
+                publications.map(|p| p.id).collect::<Vec<_>>(),
+            )));
+        },
+    );
+    let _ = router.apply(Input::Acquire(FIRST, grant)).unwrap();
+    let (initial, empty) = reader.borrow_and_update().clone().unwrap();
+    assert!(empty.is_empty());
+    let _ = router.apply(publish(Q)).unwrap();
+    assert!(!reader.has_changed().unwrap());
+    let _ = router.apply(publish(P)).unwrap();
+    let (next, contents) = reader.borrow_and_update().clone().unwrap();
+    assert!(next > initial);
+    assert_eq!(contents, [P]);
+    assert_eq!(mask(&router, P), 0);
+    visible.set(false);
+    let _ = router.apply(Input::Reauthorize).unwrap();
+    let (revoked, empty) = reader.borrow_and_update().clone().unwrap();
+    assert!(revoked > next);
+    assert!(empty.is_empty());
+    let _ = router.apply(Input::Release(FIRST)).unwrap();
+    assert!(reader.has_changed().is_err());
+}
+
+#[test]
 fn overlap_resolves_one_choice_per_output_and_one_admission_per_consumer() {
     let mut router = router(4);
     let updates = router.apply(subscribe(FIRST, TARGET, 1)).unwrap();

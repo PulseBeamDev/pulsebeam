@@ -65,6 +65,7 @@ impl Publication {
     }
 }
 
+type ProjectView = Box<dyn Fn(Option<u64>, &mut dyn Iterator<Item = &Publication>)>;
 type InstallOutput = Box<dyn Fn(&Edge, OutputCutoff) -> bool>;
 
 /// The endpoint authorizes the selector before installation. Its predicate
@@ -74,11 +75,21 @@ pub struct Grant {
     output: Option<(Target, u32)>,
     permits: Box<dyn Fn(&Publication) -> bool>,
     install: Option<InstallOutput>,
+    project: Option<ProjectView>,
     lease: Option<std::sync::Weak<()>>,
 }
 impl Grant {
     pub(super) fn leased(mut self, lease: std::sync::Weak<()>) -> Self {
         self.lease = Some(lease);
+        self
+    }
+
+    /// Publish a coalescible, authorized local cut, never a partial enumeration.
+    pub(crate) fn with_view(
+        mut self,
+        project: impl Fn(Option<u64>, &mut dyn Iterator<Item = &Publication>) + 'static,
+    ) -> Self {
+        self.project = Some(Box::new(project));
         self
     }
 
@@ -140,6 +151,7 @@ impl Grant {
         (!selectors.is_empty()).then(|| Self {
             selectors: selectors.into_iter().collect(),
             output,
+            project: None,
             permits: Box::new(permits),
             install: None,
             lease: None,
@@ -150,6 +162,7 @@ impl Grant {
         Self {
             selectors: [selector].into(),
             output: None,
+            project: None,
             permits: Box::new(visible),
             install: None,
             lease: None,
@@ -164,6 +177,7 @@ impl Grant {
         Self {
             selectors: [selector].into(),
             output: Some((target, selection)),
+            project: None,
             permits: Box::new(deliver),
             install: None,
             lease: None,
@@ -665,6 +679,7 @@ impl Edge {
                 continue;
             };
             let grant = &handle.grant;
+            let previous = handle.known.len();
             handle.known.retain(|&p, known| {
                 if retired == Some(p) {
                     emit(Change::Retired(known.ticket));
@@ -680,7 +695,9 @@ impl Edge {
                 }
                 known.available || grant.output.is_some()
             });
-            let mut incomplete = revision.is_none() && grant.output.is_some();
+            let mut changed = handle.known.len() != previous;
+            let mut incomplete =
+                revision.is_none() && (grant.output.is_some() || grant.project.is_some());
             for record in declarations
                 .available()
                 .filter(|d| grant.selectors.iter().any(|selector| selector.matches(d)))
@@ -724,7 +741,20 @@ impl Edge {
                 });
                 known.ticket = ticket;
                 known.available = true;
+                changed = true;
                 emit(Change::Available(ticket));
+            }
+            if (changed || handle.initial || incomplete != handle.incomplete)
+                && let Some(project) = &grant.project
+            {
+                project(
+                    (!incomplete).then_some(self.generation),
+                    &mut handle
+                        .known
+                        .values()
+                        .filter(|known| !incomplete && known.available)
+                        .map(|known| &known.publication),
+                );
             }
             if handle.initial || incomplete != handle.incomplete {
                 emit(if incomplete {
