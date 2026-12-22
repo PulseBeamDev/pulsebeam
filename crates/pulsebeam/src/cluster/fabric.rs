@@ -8,6 +8,7 @@ use pulsebeam_core::{fabric::canonical::Budget, identity::PublicationId};
 pub mod declaration;
 pub mod demand;
 pub mod interest;
+pub mod routing;
 pub mod session;
 pub mod topology;
 
