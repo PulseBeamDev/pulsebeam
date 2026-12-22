@@ -47,7 +47,7 @@ pub enum Input<'a> {
     },
     Unpublish(PublicationId),
     Select(edge::Match, u32),
-    Picture(edge::Target, edge::Match, Need),
+    Picture(&'a edge::OutputCutoff, Need),
     /// Recheck individual matches without changing the authorized interest scope.
     Reauthorize,
     /// Cancel all operations of a withdrawn grant before resolving overlaps.
@@ -640,8 +640,8 @@ impl Routing {
                     return Err(Error::InvalidSelection);
                 }
             }
-            Input::Picture(target, ticket, need) => {
-                self.local_picture(target, ticket, need, &mut updates);
+            Input::Picture(cutoff, need) => {
+                self.local_picture(cutoff, need, &mut updates);
                 return Ok(updates);
             }
             Input::Handoff(

@@ -79,8 +79,8 @@ impl Subscriber {
         PublicationKey::new(self.0.kind, self.0.cutoff.publication())
     }
 
-    pub(super) fn direct(&self) -> bool {
-        self.0.cutoff.demand().is_none()
+    pub(crate) fn cutoff(&self) -> &OutputCutoff {
+        &self.0.cutoff
     }
 
     pub(super) fn allows(

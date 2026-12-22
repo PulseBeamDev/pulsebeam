@@ -803,8 +803,8 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
         let arrivals = RefCell::new(Vec::new());
         let copies = RefCell::new(Vec::new());
         let pictures = RefCell::new(Vec::new());
-        let local_ticket = Cell::new(None);
-        let gateway_ticket = Cell::new(None);
+        let local_output = RefCell::new(None);
+        let gateway_output = RefCell::new(None);
         let progress = Notify::new();
         let observer = NonZeroU64::MIN;
         let viewer = NonZeroU64::new(2).unwrap();
@@ -845,11 +845,13 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                     pictures.borrow_mut().push(need);
                 }
                 Event::Control(Output::Local(change)) => match change {
-                    Change::Available(ticket) if ticket.handle == viewer && owner == b => {
-                        local_ticket.set(Some(ticket));
+                    Change::Install(d) if owner == b => {
+                        *local_output.borrow_mut() =
+                            Some(right.router(high).unwrap().edge().cutoff(d).unwrap());
                     }
-                    Change::Available(ticket) if ticket.handle == viewer && owner == c => {
-                        gateway_ticket.set(Some(ticket));
+                    Change::Install(d) if owner == c => {
+                        *gateway_output.borrow_mut() =
+                            Some(right.router(gateway).unwrap().edge().cutoff(d).unwrap());
                     }
                     Change::Available(ticket) if ticket.handle == observer => visible.set(true),
                     Change::Unavailable(ticket) if ticket.handle == observer => visible.set(false),
@@ -953,17 +955,17 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             assert_eq!(copies.borrow().len(), 2);
             assert_eq!(copies.borrow()[0].0, a);
             assert_eq!(copies.borrow()[1].0, b);
-            let picture = |owner, ticket, need| {
+            let picture = |owner, cutoff: &crate::cluster::fabric::edge::OutputCutoff, need| {
                 right
-                    .submit(owner, Input::Picture(target, ticket, need), emit)
+                    .submit(owner, Input::Picture(cutoff, need), emit)
                     .unwrap();
             };
-            let drained = gateway_ticket.get().unwrap();
+            let drained = gateway_output.borrow().clone().unwrap();
             // No scheduler turn between queueing the FIR and removing its
             // only contributor. The local viewer still holds the same binding.
-            picture(c, drained, Need::Refresh);
+            picture(c, &drained, Need::Refresh);
             right.attachment(b, c, false, emit).unwrap();
-            picture(b, local_ticket.get().unwrap(), Need::Loss);
+            picture(b, local_output.borrow().as_ref().unwrap(), Need::Loss);
             while (forward.get(), reverse.get()) != (1, 0) {
                 progress.notified().await;
             }
@@ -993,11 +995,12 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                 position: 3u32.into(),
                 ..packet
             };
-            let restored_ticket = gateway_ticket.get().unwrap();
-            assert_ne!(drained, restored_ticket);
-            picture(c, drained, Need::Refresh);
-            picture(c, restored_ticket, Need::Refresh);
-            picture(b, local_ticket.get().unwrap(), Need::Refresh);
+            let restored = gateway_output.borrow().clone().unwrap();
+            assert!(!drained.is_live());
+            assert!(restored.is_live());
+            picture(c, &drained, Need::Refresh);
+            picture(c, &restored, Need::Refresh);
+            picture(b, local_output.borrow().as_ref().unwrap(), Need::Refresh);
             if profile.is_video() {
                 while pictures.borrow().len() < 2 {
                     progress.notified().await;
@@ -1048,8 +1051,8 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             while (forward.get(), reverse.get()) != (3, 1) {
                 progress.notified().await;
             }
-            let restored = left.router(low).unwrap().region().session(b).unwrap();
-            assert_ne!(session, restored);
+            let restored_session = left.router(low).unwrap().region().session(b).unwrap();
+            assert_ne!(session, restored_session);
             assert_eq!(left.router(low).unwrap().region().local().cost, [73]);
             left.submit(a, Input::Costs(&[(b, 28)]), emit).unwrap();
             let old_material = files[0].load().unwrap();
@@ -1087,7 +1090,7 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                 progress.notified().await;
             }
             let renewed = left.router(low).unwrap().region().session(b).unwrap();
-            assert_ne!(restored, renewed);
+            assert_ne!(restored_session, renewed);
             assert_eq!(left.router(low).unwrap().region().local().cost, [28]);
             assert_eq!(
                 right
@@ -1099,11 +1102,12 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                     .cost,
                 [28]
             );
-            assert_ne!(gateway_ticket.get().unwrap(), restored_ticket);
+            assert!(!restored.is_live());
+            assert!(gateway_output.borrow().as_ref().unwrap().is_live());
             // A retired viewing ticket cannot request a picture on the new
             // association. The replacement must accept its own first FIR.
-            picture(c, restored_ticket, Need::Loss);
-            picture(c, gateway_ticket.get().unwrap(), Need::Refresh);
+            picture(c, &restored, Need::Loss);
+            picture(c, gateway_output.borrow().as_ref().unwrap(), Need::Refresh);
             if profile.is_video() {
                 while pictures.borrow().len() < 3 {
                     progress.notified().await;

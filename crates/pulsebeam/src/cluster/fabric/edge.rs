@@ -185,6 +185,10 @@ impl OutputLifetime {
         clippy::disallowed_types,
         reason = "issue a weak cutoff at installation, not on packet delivery"
     )]
+    fn weak(&self) -> std::sync::Weak<()> {
+        std::sync::Arc::downgrade(&self.0)
+    }
+
     pub(crate) fn cutoff(
         &self,
         publication: PublicationId,
@@ -194,7 +198,7 @@ impl OutputLifetime {
         OutputCutoff {
             publication,
             target,
-            lifetime: std::sync::Arc::downgrade(&self.0),
+            lifetime: self.weak(),
             demand,
         }
     }
@@ -498,23 +502,32 @@ impl Edge {
         })
     }
 
-    fn choice(&self, target: Target, ticket: Match) -> Option<&Choice> {
-        let consumer = self
-            .consumers
-            .get(&ticket.publication)?
-            .get(&target.connection)?;
+    fn choice(&self, target: Target, publication: PublicationId) -> Option<&Choice> {
+        let consumer = self.consumers.get(&publication)?.get(&target.connection)?;
         let choice = consumer.choices.get(&target.receiver)?;
-        (choice.installed && choice.delivery.selected == ticket && self.resolve(ticket).is_some())
-            .then_some(choice)
+        (choice.installed && self.resolve(choice.delivery.selected).is_some()).then_some(choice)
+    }
+
+    /// A discovery ticket survives receive-binding replacement. Feedback
+    /// deferred by a worker must still belong to the actual installation.
+    pub(super) fn installed(&self, cutoff: &OutputCutoff) -> Option<Delivery> {
+        let choice = self.choice(cutoff.target, cutoff.publication)?;
+        choice
+            .lifetime
+            .get()?
+            .weak()
+            .ptr_eq(&cutoff.lifetime)
+            .then_some(choice.delivery)
     }
 
     /// Resolve an authorized output for installation before the first packet.
     pub fn active(&self, target: Target, ticket: Match) -> Option<Delivery> {
-        Some(self.choice(target, ticket)?.delivery)
+        let delivery = self.choice(target, ticket.publication)?.delivery;
+        (delivery.selected == ticket).then_some(delivery)
     }
 
     pub fn cutoff(&self, delivery: Delivery) -> Option<OutputCutoff> {
-        let choice = self.choice(delivery.target, delivery.selected)?;
+        let choice = self.choice(delivery.target, delivery.selected.publication)?;
         (choice.delivery == delivery).then(|| choice.cutoff())
     }
     pub fn current(&self, delivery: Delivery) -> bool {

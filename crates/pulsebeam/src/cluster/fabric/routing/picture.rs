@@ -26,9 +26,9 @@ struct Pending {
 impl Pending {
     fn live(&mut self, edge: &Edge, demands: &Demands) -> bool {
         self.contributors.retain(|&who| match who {
-            Contributor::Local(target, ticket) => edge
-                .active(target, ticket)
-                .is_some_and(|d| d.selection != 0),
+            // Once accepted, a selection-only change on the same binding
+            // must not discard the command or reset its suppression window.
+            Contributor::Local(target, ticket) => edge.active(target, ticket).is_some(),
             Contributor::Child {
                 port,
                 serial,
@@ -85,20 +85,15 @@ impl Pictures {
 impl Routing {
     pub(super) fn local_picture(
         &mut self,
-        target: edge::Target,
-        ticket: edge::Match,
+        cutoff: &edge::OutputCutoff,
         need: Need,
         updates: &mut Updates,
     ) {
-        if self
-            .edge
-            .active(target, ticket)
-            .is_some_and(|d| d.selection != 0)
-        {
+        if let Some(delivery) = self.edge.installed(cutoff) {
             self.route_picture(
-                ticket.publication,
+                delivery.selected.publication,
                 need,
-                Contributor::Local(target, ticket),
+                Contributor::Local(delivery.target, delivery.selected),
                 updates,
             );
         }

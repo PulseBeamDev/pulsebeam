@@ -379,8 +379,14 @@ impl Ring {
         }
         panic!("missing sender report")
     }
+    fn output(&self, id: u64) -> edge::OutputCutoff {
+        let edge = self.nodes[&id].edge();
+        edge.cutoff(edge.active(TARGET, self.viewers[&id]).unwrap())
+            .unwrap()
+    }
     fn picture(&mut self, id: u64, need: Need) {
-        self.apply(id, Input::Picture(TARGET, self.viewers[&id], need));
+        let cutoff = self.output(id);
+        self.apply(id, Input::Picture(&cutoff, need));
     }
     fn pending(&self, from: u64, need: Need) -> bool {
         let node = &self.nodes[&from];
@@ -702,6 +708,12 @@ async fn stalled_sender_reports_replace_one_receive_binding_and_preserve_admissi
             && *key==parent && d.primary_ssrc==after.primary && d.selection==1));
     ring.enqueue(A, updates);
     ring.drain(0);
+    ring.apply(A, Input::Picture(&retired, Need::Loss));
+    assert!(!ring.pending(A, Need::Loss));
+    ring.apply(A, Input::Picture(&installed, Need::Loss));
+    assert!(!ring.pending(A, Need::Loss), "another router's live output");
+    ring.apply(A, Input::Picture(&replacement, Need::Loss));
+    assert!(ring.pending(A, Need::Loss));
     let (_, again) = send(&mut ring, after.primary);
     let relay = ring.nodes.get_mut(&A).unwrap();
     assert!(relay.open(parent, addr, &late.bytes).is_none());
@@ -745,8 +757,13 @@ async fn only_continuing_contributors_drive_one_upstream_picture_command() {
     assert!(!ring.pending(A, Need::Refresh));
     ring.picture(A, Need::Loss);
     assert!(ring.pending(A, Need::Loss));
+    let before = ring.output(A);
+    ring.apply(A, Input::Select(ring.viewers[&A], 2));
+    assert!(ring.pending(A, Need::Loss));
+    let current = ring.output(A);
     ring.apply(A, Input::Release(VIEWER));
-    ring.picture(A, Need::Loss);
+    ring.apply(A, Input::Picture(&before, Need::Loss));
+    ring.apply(A, Input::Picture(&current, Need::Loss));
     assert!(!ring.pending(A, Need::Loss));
     pulsebeam_runtime::time::advance(std::time::Duration::from_secs(2)).await;
     assert!(!ring.pending(A, Need::Refresh));

@@ -1199,7 +1199,7 @@ impl Match {
     // A routed viewer does not know the publisher aggregate. Neither a join,
     // a replacement binding nor an omitted original establishes picture loss.
     pub(crate) fn request_direct_entry(&self) -> bool {
-        self.grant().direct() && self.request_refresh()
+        self.grant().cutoff().demand().is_none() && self.request_refresh()
     }
 
     pub(crate) fn request_refresh(&self) -> bool {

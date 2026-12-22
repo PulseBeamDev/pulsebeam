@@ -243,6 +243,21 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
     );
     let received = receiver.try_receive().unwrap();
     assert_eq!(received.packet.position, 2);
+    use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
+    fn feedback(authority: &Match) -> Input<'_> {
+        Input::Picture(authority.grant().cutoff(), Need::Loss)
+    }
+    assert!(
+        router
+            .submit(feedback(&queued.authority))
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert!(
+        matches!(router.submit(feedback(&received.authority)).unwrap().0.as_slice(),
+        [Output::Picture(p, Need::Loss)] if *p == id)
+    );
     // A skipped original is not evidence that a picture was lost on this output.
     publisher.publish(packet(4, None));
     turn(&mut service);
