@@ -13,7 +13,9 @@ use pulsebeam_core::fabric::{
 use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroU32};
 
 mod correlation;
+mod reports;
 pub use correlation::{Control, Feedback};
+pub use reports::{Batch, Metrics};
 
 #[cfg(test)]
 mod tests;
@@ -53,6 +55,7 @@ pub struct Association {
     received: u64,
     received_reports: u32,
     last_snapshot: Option<u32>,
+    cname: [u8; 16],
     source_exhausted: bool,
     bindings: BTreeMap<u32, Binding>,
 }
@@ -94,7 +97,17 @@ impl Association {
             },
             0,
         )?;
+        let mut cname = [0; 16];
+        getrandom::fill(&mut cname).map_err(|_| Error::Exhausted)?;
+        // Opaque printable CNAME, independent of the membership and certificate identities.
+        for byte in &mut cname {
+            *byte = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                .get(usize::from(*byte & 63))
+                .copied()
+                .ok_or(Error::Exhausted)?;
+        }
         Ok(Self {
+            cname,
             role,
             peer,
             limits,
@@ -312,7 +325,7 @@ impl Association {
         }
     }
 
-    pub fn seal_rtcp(&mut self, compound: &[u8]) -> Result<Datagram, Error> {
+    fn seal_rtcp(&mut self, compound: &[u8]) -> Result<Datagram, Error> {
         if self.exhausted() {
             return Err(Error::Exhausted);
         }

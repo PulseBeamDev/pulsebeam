@@ -160,7 +160,14 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
         Profile,
         canonical::{Binding, Dependencies, Original, Position},
     };
-    use pulsebeam_transport::dtls_srtp::wan::Direction;
+    use pulsebeam_core::rtcp::{
+        ReportBlock,
+        ccfb::{ArrivalOffset, Status},
+    };
+    use pulsebeam_transport::dtls_srtp::wan::{
+        Direction,
+        fabric::{Feedback, Metrics},
+    };
     use std::net::UdpSocket;
 
     let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
@@ -202,19 +209,23 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
                             };
                             receiver.install(Direction::Receive, binding).unwrap();
                             sender.install(Direction::Send, binding).unwrap();
-                            let peer = sender.peer();
-                            let transmit = |bytes: &[u8]| {
-                                assert_eq!(src.send_to(bytes, peer).unwrap(), bytes.len());
+                            assert_eq!(sender.peer(), dst.local_addr().unwrap());
+                            assert_eq!(receiver.peer(), src.local_addr().unwrap());
+                            let transmit = |src: &UdpSocket, dst: &UdpSocket, bytes: &[u8]| {
+                                assert_eq!(
+                                    src.send_to(bytes, dst.local_addr().unwrap()).unwrap(),
+                                    bytes.len()
+                                );
                                 let mut buffer = [0; 1232];
                                 let (len, from) = dst.recv_from(&mut buffer).unwrap();
                                 assert_eq!(from, src.local_addr().unwrap());
                                 (from, buffer.get(..len).unwrap().to_vec())
                             };
                             if let Some((rtp, rtcp)) = previous.take() {
-                                let (from, wire) = transmit(&rtp);
+                                let (from, wire) = transmit(src, dst, &rtp);
                                 assert!(receiver.open_rtp(from, &wire).is_err());
-                                let (from, wire) = transmit(&rtcp);
-                                assert!(receiver.open_rtcp(from, &wire).is_err());
+                                let (from, wire) = transmit(dst, src, &rtcp);
+                                assert!(sender.open_rtcp(from, &wire).is_err());
                             }
                             let original = Original {
                                 position: Position::new(8).unwrap(),
@@ -225,7 +236,7 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
                                 payload: b"voice",
                             };
                             let rtp = sender.seal_rtp(binding.primary, original, None).unwrap();
-                            let (from, wire) = transmit(&rtp.bytes);
+                            let (from, wire) = transmit(src, dst, &rtp.bytes);
                             let clear = receiver.open_rtp(from, &wire).unwrap();
                             assert_eq!(clear.index, rtp.index);
                             assert_eq!(
@@ -233,21 +244,44 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
                                 original
                             );
                             assert!(receiver.open_rtp(from, &wire).is_err());
-                            let id = sender.reporter().to_be_bytes();
-                            let report = [
-                                [0x80, 201, 0, 1],
-                                id,
-                                [0x81, 202, 0, 2],
-                                id,
-                                [1, 1, b'x', 0],
-                            ]
-                            .concat();
-                            let rtcp = sender.seal_rtcp(&report).unwrap();
-                            let (from, wire) = transmit(&rtcp.bytes);
-                            let clear = receiver.open_rtcp(from, &wire).unwrap();
+                            let status = Status::Received {
+                                ecn: 0,
+                                arrival_offset: ArrivalOffset::Ticks(1),
+                            };
+                            let report = ReportBlock {
+                                ssrc: binding.primary,
+                                highest_sequence: 0,
+                                jitter: 0,
+                                fraction_lost: 0,
+                                cumulative_lost: 0,
+                                last_sender_report: 0,
+                                delay_since_last_sender_report: 0,
+                            };
+                            let rtcp = receiver
+                                .seal_metrics(
+                                    42,
+                                    &[Metrics {
+                                        report,
+                                        first: rtp.index,
+                                        statuses: &[status],
+                                    }],
+                                )
+                                .unwrap()
+                                .packet
+                                .unwrap();
+                            let (from, wire) = transmit(dst, src, &rtcp.bytes);
+                            let clear = sender.open_rtcp(from, &wire).unwrap();
                             assert_eq!(clear.index, 0);
-                            assert_eq!(clear.bytes, report);
-                            assert!(receiver.open_rtcp(from, &wire).is_err());
+                            assert_eq!(
+                                clear.feedback,
+                                [Feedback::Metric {
+                                    ssrc: binding.primary,
+                                    index: rtp.index,
+                                    timestamp: 42,
+                                    status
+                                }]
+                            );
+                            assert!(sender.open_rtcp(from, &wire).is_err());
                             *previous = Some((rtp.bytes, rtcp.bytes));
                         };
                     let [forward, reverse] = &mut old;
