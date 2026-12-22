@@ -4,6 +4,7 @@ pub(crate) mod admission;
 pub(crate) mod boot_announcement;
 mod config;
 pub(crate) mod declarations;
+pub mod fabric;
 mod generation_floor;
 mod generation_floor_transition;
 pub(crate) mod handoff;

@@ -1,0 +1,61 @@
+// Wire contract: rfcs/fabric.xml section 14.
+syntax = "proto3";
+package pulsebeam.fabric.v0;
+
+message Envelope {
+  oneof body {
+    Hello hello = 1;
+    Alive alive = 2;
+    Links links = 3;
+    Interest interest = 4;
+    Declare declare = 5;
+    Demand demand = 6;
+  }
+}
+
+message Hello {
+  uint32 version = 1;
+  uint64 node = 2;
+  uint32 udp_port = 3;
+  uint32 receive_limit = 4;
+}
+
+message Alive {}
+
+message Links {
+  uint64 owner = 1;
+  uint64 incarnation = 2;
+  uint64 serial = 3;
+  repeated uint64 neighbor = 4;
+  repeated uint32 cost = 5;
+  reserved 6;
+  repeated uint64 attachment = 7;
+}
+
+message Interest {
+  uint64 owner = 1;
+  string namespace_id = 2;
+  string expression = 3;
+  bytes publication_id = 4;
+  bool present = 5;
+  reserved 6;
+}
+
+message Declare {
+  uint64 declaration_id = 1;
+  uint64 origin = 2;
+  bytes publication_id = 3;
+  string namespace_id = 4;
+  string key = 5;
+  uint32 primary_pt = 6;
+  bool present = 7;
+  reserved 8;
+  uint64 ingress = 9;
+}
+
+message Demand {
+  uint64 declaration_id = 1;
+  fixed32 primary_ssrc = 2;
+  fixed32 rtx_ssrc = 3;
+  fixed32 selection = 4;
+}

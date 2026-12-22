@@ -39,7 +39,7 @@ cargo_build_script(
     rustc_flags = ["-Dwarnings"],
     aliases = aliases(build = True),
     deps = all_crate_deps(build = True),
-    data = ["proto/regional_control.proto"],
+    data = ["proto/fabric.proto", "proto/regional_control.proto"],
     tools = ["@protobuf//:protoc"],
     build_script_env = {"PROTOC": "$(execpath @protobuf//:protoc)"},
 )
