@@ -1,6 +1,6 @@
 //! Point-to-point SAVPF (RFC 4585 §3.5, RFC 8108 §5.4). All local SSRCs
 //! share one CNAME. Only the permanent reporter originates feedback.
-use super::{Association, Batch, Direction, Error};
+use super::{Association, Batch, Direction, Error, Reporting};
 use std::{
     collections::BTreeMap,
     num::NonZeroU64,
@@ -39,6 +39,65 @@ impl Share {
             .saturating_mul(total)
             .div_ceil(u128::from(self.bandwidth.get()).saturating_mul(parts));
         Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX).max(1))
+    }
+}
+
+impl Reporting {
+    /// Worst case for either reporter: sources can become active independently,
+    /// so do not depend on synchronized collection or on combining their RRs.
+    /// Reserve 20% of the reporter share for regular and non-CCFB feedback.
+    fn positions(self, members: u64, sources: usize, headers: u64, ceiling: usize) -> usize {
+        if sources == 0 || members < 3 {
+            return 0;
+        }
+        let window = self
+            .interval
+            .min(self.max_age.saturating_sub(self.interval));
+        let share = Share {
+            members,
+            senders: 1,
+            bandwidth: self.session_bps,
+        };
+        let per_octet = share.interval(false, 1).as_nanos();
+        let available = window
+            .as_nanos()
+            .saturating_mul(4)
+            .checked_div(per_octet.saturating_mul(5).saturating_mul(sources as u128))
+            .unwrap_or(0);
+        let payload = usize::try_from(available.saturating_sub(u128::from(headers)))
+            .unwrap_or(usize::MAX)
+            .min(ceiling);
+        let metrics = (payload.saturating_sub(100) / 4).saturating_mul(2);
+        // A batch at either edge of the retention window must still be
+        // correlatable. No credit for traffic evicted before the age bound.
+        let intervals = self
+            .max_age
+            .as_nanos()
+            .div_ceil(self.interval.as_nanos())
+            .saturating_add(1);
+        let retained = (super::history::CAPACITY as u128)
+            .checked_div(intervals.saturating_mul(sources as u128))
+            .unwrap_or(0);
+        metrics.min(usize::try_from(retained).unwrap_or(0))
+    }
+
+    pub fn supports_duplex(self, per_direction: usize, ceiling: usize) -> bool {
+        let members = (per_direction as u64).saturating_mul(2).saturating_add(2);
+        self.positions(members, per_direction, 48, ceiling) > 0
+    }
+}
+
+impl Association {
+    pub fn feedback_capacity(&self) -> usize {
+        let members = (self.schedule.members.len() as u64)
+            .saturating_add(1)
+            .saturating_add(self.schedule.retired_count);
+        self.collection.policy.positions(
+            members,
+            self.send.active,
+            self.schedule.headers,
+            self.limits.packet_budget.bytes(),
+        )
     }
 }
 

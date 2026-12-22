@@ -29,7 +29,7 @@ fn manifest() -> (Manifest, rcgen::KeyPair) {
     let gateway = NodeId::new();
     let (high, _) = router(gateway, u64::MAX, 1);
     let (other, _) = router(gateway, 3, 2);
-    let bps = NonZeroU64::new(1_000_000).unwrap();
+    let bps = NonZeroU64::new(100_000_000).unwrap();
     let end = |router, tcp: &str, udp| End {
         router,
         tcp: tcp.parse().unwrap(),
@@ -126,6 +126,10 @@ fn invalid_rosters_and_underprovisioned_paths_fail_before_use() {
     reject(|c| c.links[0].ends[0].qualified_bps = c.normal_bps);
     reject(|c| c.links[0].session_bps = c.normal_bps);
     reject(|c| c.links[0].feedback_age_ms = c.links[0].feedback_ms);
+    reject(|c| {
+        c.failover_bps = c.normal_bps;
+        c.links[0].session_bps = c.normal_bps;
+    });
     reject(|c| c.links[0].idle_ms = c.links[0].silence_ms);
     reject(|c| c.links[0].epoch_ssrcs = NonZeroUsize::MIN);
 }

@@ -11,7 +11,7 @@ use std::{
 };
 
 // Also bounds retained plaintext to fewer than 5 MiB at B=1232.
-const CAPACITY: usize = 4096;
+pub(super) const CAPACITY: usize = 4096;
 type Key = (u32, u64);
 
 #[derive(Debug, PartialEq, Eq)]

@@ -72,6 +72,84 @@ fn appendix_b_reporter_shares_include_paused_sources_and_expire_retirements() {
 }
 
 #[test]
+fn appendix_b_scheduled_coverage_and_staggered_admission_are_distinct() {
+    for ceiling in [512, 1232] {
+        for (active, paused, small, large) in [
+            (1usize, 0usize, (3, 1444, 500), (1, 1148, 500)),
+            (10, 0, (4, 1784, 500), (2, 1552, 500)),
+            (20, 0, (4, 2144, 500), (2, 1912, 500)),
+            (100, 0, (1, 556, 50), (1, 1260, 130)),
+            (1, 99, (1, 560, 206), (1, 1148, 500)),
+        ] {
+            let start = Instant::now();
+            let make = |role| {
+                let mut media = Association::new(
+                    &[9; 56],
+                    role,
+                    "[::1]:5555".parse().unwrap(),
+                    Limits {
+                        active_bindings: 100,
+                        epoch_bindings: 100,
+                        packet_budget: Budget::new(ceiling).unwrap(),
+                    },
+                    start,
+                    Reporting::new(NonZeroU64::new(100_000_000).unwrap(), 40, 120).unwrap(),
+                )
+                .unwrap();
+                media.schedule.random = 42;
+                media
+            };
+            let mut tx = make(Role::Client);
+            let mut rx = make(Role::Server);
+            for i in 0..active + paused {
+                let binding = rx.allocate(start, Profile::Opus, false).unwrap();
+                tx.install(start, Direction::Send, binding).unwrap();
+                if i < active {
+                    for _ in 0..500 / active {
+                        let p = tx.seal_primary(start, binding.primary, original()).unwrap();
+                        rx.open_rtp(start, rx.peer(), &p.bytes).unwrap();
+                    }
+                }
+            }
+            let capacity = tx.feedback_capacity();
+            assert_eq!(
+                capacity >= 500 / active,
+                active == 1 && paused == 0 && ceiling == 1232
+            );
+            if active + paused >= 20 {
+                assert_eq!(capacity, 0);
+            }
+            let mut now = start + Duration::from_millis(40);
+            let mut last = None;
+            let mut stats = (0usize, 0usize, 0usize);
+            for _ in 0..1000 {
+                if now >= start + Duration::from_millis(120) {
+                    break;
+                }
+                if let Some(p) = rx.poll_control(now, 0).unwrap().packet {
+                    let report = tx.open_rtcp(now, tx.peer(), &p.bytes).unwrap();
+                    if !report.feedback.is_empty() {
+                        assert!(last.is_none_or(|prev| prev < now));
+                        last = Some(now);
+                        stats.0 += 1;
+                        stats.1 += p.bytes.len() + 48;
+                        stats.2 += report.observations.len();
+                    }
+                }
+                if stats.2 == 500 {
+                    break;
+                }
+                now = now.max(rx.control_deadline(now).unwrap());
+            }
+            // A first batch may fit even when the reporter cannot sustain
+            // that rate. In particular, paused members still consume share.
+            let expected = if ceiling == 512 { small } else { large };
+            assert_eq!(stats, expected);
+        }
+    }
+}
+
+#[test]
 fn suppression_bounds_idle_traffic_and_does_not_delay_early_feedback_or_flush_splits() {
     let start = Instant::now();
     let mut rx = peer(Role::Server, start);

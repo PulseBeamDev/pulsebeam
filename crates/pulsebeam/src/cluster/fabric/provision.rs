@@ -209,7 +209,11 @@ impl Manifest {
         let mut udp = BTreeSet::new();
         let required = self.normal_bps.max(self.failover_bps);
         for link in self.links {
-            link.reporting()?;
+            ensure!(
+                link.reporting()?
+                    .supports_duplex(link.active_ssrcs.get(), usize::from(self.ceiling)),
+                "insufficient Fabric reporter bandwidth or feedback retention"
+            );
             let [a, b] = link.ends;
             let left = routers.get(&a.router).context("unconfigured router")?;
             let right = routers.get(&b.router).context("unconfigured router")?;

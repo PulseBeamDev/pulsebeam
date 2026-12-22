@@ -327,7 +327,7 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         name: "neighbor.test".into(),
         certificate_der: identity.chain[0].clone(),
     };
-    let rate = NonZeroU64::new(10_000_000).unwrap();
+    let rate = NonZeroU64::new(100_000_000).unwrap();
     let end = |router, tcp, udp: &UdpSocket| End {
         router,
         tcp,

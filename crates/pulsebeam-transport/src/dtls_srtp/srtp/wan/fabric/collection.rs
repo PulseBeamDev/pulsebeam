@@ -17,7 +17,7 @@ use std::{
 #[derive(Clone, Copy, Debug)]
 pub struct Reporting {
     pub(super) session_bps: NonZeroU64,
-    interval: Duration,
+    pub(super) interval: Duration,
     pub(super) max_age: Duration,
 }
 
