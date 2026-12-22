@@ -57,7 +57,7 @@ impl Subscriber {
         Self(std::sync::Arc::new(Interest {
             target: connection.into(),
             kind: publication.kind(),
-            cutoff: owner.cutoff(publication.publication_id()),
+            cutoff: owner.cutoff(publication.publication_id(), u32::MAX),
             _fixture_owner: Some(owner),
         }))
     }
@@ -94,6 +94,13 @@ impl Subscriber {
 
     pub(crate) fn publication(&self) -> PublicationKey {
         PublicationKey::new(self.0.kind, self.0.cutoff.publication())
+    }
+
+    pub(super) fn allows(
+        &self,
+        selection: Option<pulsebeam_core::fabric::canonical::Selection>,
+    ) -> bool {
+        self.0.cutoff.allows(selection)
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -168,7 +175,7 @@ impl Interests {
                     let subscriber = Subscriber::for_output(
                         target,
                         publication.kind(),
-                        lifetime.cutoff(publication.publication_id()),
+                        lifetime.cutoff(publication.publication_id(), u32::MAX),
                     );
                     entry.insert(Installed {
                         _lifetime: lifetime,

@@ -160,6 +160,12 @@ fn overlap_resolves_one_choice_per_output_and_one_admission_per_consumer() {
         .unwrap();
     assert!(router.apply(Input::Select(first, 1)).unwrap().0.is_empty());
     assert!(installed.is_live());
+    let explicit = Dependencies::new(3, &[0xc0, 0, 42, 0x22, 0x60])
+        .unwrap()
+        .selection();
+    assert!(installed.allows(Some(explicit)));
+    assert!(!sibling.allows(Some(explicit)));
+    assert!(!sibling.allows(None));
     let changes = router.apply(Input::Select(first, 16)).unwrap();
     assert!(matches!(changes.0.as_slice(), [
         Output::Local(Change::Uninstall(old)),

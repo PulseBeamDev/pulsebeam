@@ -22,7 +22,10 @@ use std::sync::{
 use arc_swap::ArcSwapOption;
 use pulsebeam_core::{
     dd::evidence::{FrameProof, Qualified},
-    fabric::{OwnedPacket, Profile},
+    fabric::{
+        OwnedPacket, Profile,
+        canonical::{Dependencies, Selection},
+    },
 };
 use pulsebeam_queue::{Receiver, Sender, TrySendError};
 use pulsebeam_runtime::{
@@ -978,6 +981,10 @@ impl Packet {
         }
     }
 
+    fn selection(&self) -> Option<Selection> {
+        self.image.dependencies().ok().map(Dependencies::selection)
+    }
+
     fn domain(&self) -> InputDomain {
         self.parent()
             .map_or(InputDomain::Full, |parent| parent.domain)
@@ -1299,6 +1306,7 @@ impl ViewerRepair {
     pub(crate) fn submit(&self, packet: &SharedPacket) {
         if self.miss.scope().source_position() == Some(packet.position)
             && self.authority.is_live_at(crate::clock::unix_now())
+            && self.authority.grant().allows(packet.selection())
         {
             let _ = self.sink.out.try_send(Delivery {
                 #[cfg(feature = "sim")]
@@ -1625,6 +1633,7 @@ enum Pass {
 struct Fanout {
     source: SourceKey,
     pass: Pass,
+    selection: Option<Selection>,
     packet: SharedPacket,
     projected: u64,
     fills_hole: bool,
@@ -1682,7 +1691,7 @@ impl Fanout {
                 }
                 _ => continue,
             };
-            if !authority.is_live_at(unix_now) {
+            if !authority.is_live_at(unix_now) || !authority.grant().allows(self.selection) {
                 continue;
             }
             if self.gap {
@@ -1988,11 +1997,11 @@ impl Driver {
             .sources
             .entry(key)
             .or_insert_with(|| Publication::new(source.clone()));
+        let selection = packet.selection();
         if !released {
             // Edge recovery has separate receipts: an expired reorder slot may
             // still be filled, but no subsequent arrival can reopen transit.
-            let admitted =
-                packet.image.dependencies().is_ok() && publication.admitted.record(packet.position);
+            let admitted = selection.is_some() && publication.admitted.record(packet.position);
             #[cfg(feature = "sim")]
             if !admitted
                 && !publication.transit_outputs.is_empty()
@@ -2004,6 +2013,7 @@ impl Driver {
                 self.fanout = Some(Fanout {
                     source: key,
                     pass: Pass::Transit(slot),
+                    selection,
                     projected: packet.position,
                     packet,
                     fills_hole: false,
@@ -2015,12 +2025,13 @@ impl Driver {
                 return;
             }
         }
-        self.edge(Media { slot, packet }, now, observed, released);
+        self.edge(Media { slot, packet }, selection, now, observed, released);
     }
 
     fn edge(
         &mut self,
         Media { slot, mut packet }: Media,
+        selection: Option<Selection>,
         now: Instant,
         observed: u64,
         released: bool,
@@ -2031,8 +2042,7 @@ impl Driver {
             return;
         };
         if publication.matches.len() == publication.transit_outputs.len()
-            && (source.is_imported()
-                || (source.0.refresh.is_none() && packet.image.dependencies().is_ok()))
+            && (source.is_imported() || (source.0.refresh.is_none() && selection.is_some()))
         {
             return;
         }
@@ -2108,9 +2118,7 @@ impl Driver {
         // Imported N gaps can be intentional selection, not picture loss.
         let gap = released && packet.parent().is_none() && publication.has_gap_before(&packet, now);
         let emission = publication.source.emission();
-        let needs_proof = packet.parent().is_none()
-            && !publication.transit_outputs.is_empty()
-            && packet.image.dependencies().is_err();
+        let needs_proof = packet.parent().is_none() && selection.is_none();
         let mut datagram = None;
         if emission.datagram_limit().is_some() {
             let Some(client) = emission.client_image(&packet.image) else {
@@ -2136,13 +2144,27 @@ impl Driver {
         // A reordered client fragment can arrive before its structure. Only
         // the publishing edge may qualify it from the ordered source evidence.
         // An imported original never depends on this pass.
-        let pass = if needs_proof
-            && let Some(proof) = &dd
-            && let Ok(count) =
-                u8::try_from(proof.qualified.descriptor.frame_dependencies.dtis.len())
-            && let Ok(image) = datagram
-                .unwrap_or_else(|| packet.image.clone())
-                .with_target_count(count)
+        let qualified = if needs_proof && let Some(proof) = &dd {
+            u8::try_from(proof.qualified.descriptor.frame_dependencies.dtis.len())
+                .ok()
+                .and_then(|count| {
+                    datagram
+                        .unwrap_or_else(|| packet.image.clone())
+                        .with_target_count(count)
+                        .ok()
+                })
+        } else {
+            None
+        };
+        let selection = selection.or_else(|| {
+            qualified
+                .as_ref()?
+                .dependencies()
+                .ok()
+                .map(Dependencies::selection)
+        });
+        let pass = if !publication.transit_outputs.is_empty()
+            && let Some(image) = qualified
             && publication.admitted.record(packet.position)
         {
             let original = if emission.datagram_limit().is_some() {
@@ -2157,8 +2179,10 @@ impl Driver {
         } else {
             Pass::Edge
         };
+
         self.fanout = Some(Fanout {
             pass,
+            selection,
             source: publication.source.0.key,
             packet,
             projected,
@@ -2190,6 +2214,7 @@ impl Driver {
             }
             if let Some(Fanout {
                 pass: Pass::Transit(slot),
+                selection,
                 packet,
                 frontier,
                 ..
@@ -2197,7 +2222,7 @@ impl Driver {
             {
                 let now = Instant::now();
                 if slot.source.authorized() && packet.live(now) {
-                    self.edge(Media { slot, packet }, now, frontier, false);
+                    self.edge(Media { slot, packet }, selection, now, frontier, false);
                 }
             }
         }

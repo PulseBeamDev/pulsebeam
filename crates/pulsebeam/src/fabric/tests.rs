@@ -240,6 +240,93 @@ fn changing_fabric_selection_fences_installed_matches_and_queued_writes() {
 }
 
 #[test]
+fn shared_actor_offers_only_the_originals_selected_for_each_fabric_output() {
+    use crate::cluster::fabric::{
+        edge::{Change, Grant as Subscription, Target},
+        interest::Selector,
+        routing::{Input, Output, Recipient, Routing},
+    };
+    let key = publication();
+    let id = key.publication_id();
+    let mut router = Routing::isolated(vec!["room".into()], 2, 1);
+    let _ = router
+        .submit(Input::Publish {
+            id,
+            namespace: "room".into(),
+            key: "camera".into(),
+            profile: Profile::H264,
+        })
+        .unwrap();
+    let (control, actor, driver) = Control::fixture(key);
+    let publisher = actor.publisher(h264(), None).unwrap();
+    let mut service = ManagedService::without_socket(driver);
+    let connection = ConnectionId::new();
+    let (sink, mut receiver) = control.subscriber(connection, None).unwrap();
+    for mask in [1u32, 2] {
+        let output = NonZeroU64::new(mask.into()).unwrap();
+        let subscription = Subscription::subscribe(
+            Selector::new("room".into(), "camera".into(), Some(id)).unwrap(),
+            Target {
+                consumer: NonZeroU64::MIN,
+                output,
+            },
+            mask,
+            |_| true,
+        );
+        let updates = router.submit(Input::Acquire(output, subscription)).unwrap();
+        let delivery = updates
+            .0
+            .iter()
+            .find_map(|change| match change {
+                Output::Local(Change::Install(d)) => Some(*d),
+                _ => None,
+            })
+            .unwrap();
+        let grant = Grant::for_output(
+            subscriber::Target {
+                connection,
+                receiver: Some(output.get()),
+            },
+            key.kind(),
+            router.edge().cutoff(delivery).unwrap(),
+        );
+        control
+            .try_install(publisher.origin(), &sink, grant)
+            .unwrap();
+    }
+    turn(&mut service);
+    // The first two originals each omit a different target. The third is
+    // common to both outputs, even though the actor receives only one copy.
+    for (n, dtis, expected) in [
+        (42u8, [0x22, 0x60], &[1u64][..]),
+        (43, [0x20, 0xe0], &[2]),
+        (44, [0x22, 0xe0], &[1, 2]),
+    ] {
+        let mut original = packet(n.into(), Some(&[0xc0, 0, n, dtis[0], dtis[1]]));
+        SharedPacket::make_mut(&mut original).image =
+            original.image.clone().with_target_count(3).unwrap();
+        let mut selected = Vec::new();
+        let _ = router
+            .originate(id, original.image.original().unwrap(), |recipient, _| {
+                let Recipient::Local(d) = recipient else {
+                    panic!()
+                };
+                selected.push(d.target.output.get());
+            })
+            .unwrap();
+        assert_eq!(selected, expected);
+        publisher.publish(original);
+        turn(&mut service);
+        let mut received = Vec::new();
+        while let Some(item) = receiver.try_receive() {
+            assert_eq!(item.packet.position, u64::from(n));
+            received.push(item.authority.grant().target().receiver.unwrap());
+        }
+        assert_eq!(received, selected);
+    }
+}
+
+#[test]
 fn imported_refresh_follows_the_granted_source_not_its_packet_profile() {
     let publication =
         crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Data, "source");

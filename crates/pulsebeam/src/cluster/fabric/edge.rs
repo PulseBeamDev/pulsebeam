@@ -11,7 +11,7 @@ use super::{
 use pulsebeam_core::{
     fabric::{
         Profile,
-        canonical::{Original, Priority},
+        canonical::{Original, Priority, Selection},
     },
     rtp_window::Receipts,
 };
@@ -126,6 +126,7 @@ pub struct Delivery {
 pub struct OutputCutoff {
     publication: PublicationId,
     lifetime: std::sync::Weak<()>,
+    selection: u32,
 }
 
 impl OutputCutoff {
@@ -136,6 +137,16 @@ impl OutputCutoff {
     pub fn is_live(&self) -> bool {
         self.lifetime.strong_count() != 0
     }
+
+    pub(crate) fn allows(&self, facts: Option<Selection>) -> bool {
+        self.selection == u32::MAX || facts.is_some_and(|s| selected(s, self.selection))
+    }
+}
+
+fn selected(facts: Selection, mask: u32) -> bool {
+    facts
+        .select(mask)
+        .is_some_and(|d| d.priority != Priority::Prune)
 }
 
 /// Only the installing owner holds the strong reference. Dropping the
@@ -152,10 +163,11 @@ impl OutputLifetime {
         clippy::disallowed_types,
         reason = "issue a weak cutoff at installation, not on packet delivery"
     )]
-    pub(crate) fn cutoff(&self, publication: PublicationId) -> OutputCutoff {
+    pub(crate) fn cutoff(&self, publication: PublicationId, selection: u32) -> OutputCutoff {
         OutputCutoff {
             publication,
             lifetime: std::sync::Arc::downgrade(&self.0),
+            selection,
         }
     }
 }
@@ -187,7 +199,7 @@ impl Choice {
     fn cutoff(&self) -> OutputCutoff {
         self.lifetime
             .get_or_init(OutputLifetime::default)
-            .cutoff(self.delivery.selected.publication)
+            .cutoff(self.delivery.selected.publication, self.delivery.selection)
     }
 }
 
@@ -499,12 +511,7 @@ impl Edge {
             }
             for choice in consumer.choices.values() {
                 let delivery = choice.delivery;
-                if packet
-                    .dd
-                    .select(delivery.selection)
-                    .is_some_and(|d| d.priority != Priority::Prune)
-                    && self.current(delivery)
-                {
+                if selected(packet.dd.selection(), delivery.selection) && self.current(delivery) {
                     submit(delivery);
                 }
             }
