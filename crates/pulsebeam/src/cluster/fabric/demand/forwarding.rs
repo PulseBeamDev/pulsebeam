@@ -125,11 +125,10 @@ impl Submission<'_> {
             .get_mut(&self.key)
             .ok_or(Error::Missing(self.key))?
             .borrow_mut()
-            .seal_rtp(
+            .seal_primary(
                 pulsebeam_runtime::time::Instant::now().into_std(),
                 self.primary,
                 self.packet,
-                None,
             )
             .map(Some)
             .map_err(|e| Error::Media(self.key, e))

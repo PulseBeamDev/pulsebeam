@@ -18,7 +18,7 @@ use std::{
 pub struct Reporting {
     pub(super) session_bps: NonZeroU64,
     interval: Duration,
-    max_age: Duration,
+    pub(super) max_age: Duration,
 }
 
 impl Reporting {

@@ -85,6 +85,7 @@ pub struct Demands {
     children: BTreeMap<(PublicationId, Port), Request>,
     upstream: BTreeMap<PublicationId, (Source, Request)>,
     incoming: BTreeMap<(SessionKey, u32), PublicationId>,
+    outgoing: BTreeMap<(SessionKey, u32), PublicationId>,
     outputs: BTreeMap<PublicationId, Vec<Port>>,
     local: BTreeMap<PublicationId, u32>,
 }
@@ -95,6 +96,10 @@ impl Demands {
     }
     pub fn child(&self, id: PublicationId, port: Port) -> Option<Request> {
         self.children.get(&(id, port)).copied()
+    }
+
+    pub(super) fn outgoing(&self, key: SessionKey, primary: u32) -> Option<PublicationId> {
+        self.outgoing.get(&(key, primary)).copied()
     }
 
     fn live(
@@ -215,11 +220,17 @@ impl Demands {
         }
         self.local.clone_from(&desired);
         self.outputs.clear();
+        self.outgoing.clear();
         self.children.retain(|&(id, port), request| {
             if declarations
                 .exported(port, id)
                 .is_some_and(|d| d.declaration_id == request.declaration_id)
             {
+                if let Port::Peer(key) = port
+                    && let Some(binding) = request.binding
+                {
+                    self.outgoing.insert((key, binding.primary), id);
+                }
                 self.outputs.entry(id).or_default().push(port);
                 *desired.entry(id).or_default() |= request.selection;
                 return true;
@@ -244,6 +255,16 @@ impl Demands {
                 })
             {
                 return true;
+            }
+            // A continuing child may keep its SSRC across an ingress change.
+            // Its old plaintext must not be repairable under the new supply.
+            for &port in self.outputs.get(&id).into_iter().flatten() {
+                if let Port::Peer(key) = port
+                    && let Some(binding) = self.children.get(&(id, port)).and_then(|r| r.binding)
+                    && let Some(session) = sessions.get_mut(&key)
+                {
+                    session.borrow_mut().discard_repairs(binding.primary);
+                }
             }
             if let Source::Remote(Port::Peer(key)) = *source
                 && let Some(binding) = request.binding

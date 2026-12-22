@@ -156,7 +156,7 @@ fn shared_route_installs_before_first_packet_and_last_release_keeps_discovery() 
         payload: b"hello",
     };
     let sealed = origin
-        .seal_rtp(Instant::now().into_std(), binding.primary, packet, None)
+        .seal_primary(Instant::now().into_std(), binding.primary, packet)
         .unwrap();
     use forwarding::{Context, Destination};
     let mut context = Context::new(P);
@@ -200,20 +200,47 @@ fn shared_route_installs_before_first_packet_and_last_release_keeps_discovery() 
             }
         });
     assert_eq!(copies, (1, 1));
-    let repair = origin
-        .seal_rtp(
-            Instant::now().into_std(),
+    // A lost transmission is repaired on this leg only. Its original was
+    // already admitted, so a successful RTX must not deliver it twice.
+    let now = Instant::now().into_std();
+    let missing = origin.seal_primary(now, binding.primary, packet).unwrap();
+    let after = origin
+        .seal_primary(
+            now,
             binding.primary,
-            packet,
-            Some(arrival.transmission.sequence),
+            Original {
+                position: 44_u32.into(),
+                ..packet
+            },
         )
+        .unwrap();
+    demands
+        .open(&mut sessions, parent, from, &after.bytes, Budget::MAX)
+        .unwrap();
+    let at = Instant::now()
+        .into_std()
+        .checked_add(std::time::Duration::from_millis(10))
+        .unwrap();
+    let request = sessions
+        .get_mut(&parent)
+        .unwrap()
+        .poll_control(at, 0)
+        .unwrap()
+        .packet
+        .unwrap();
+    origin.open_rtcp(at, origin.peer(), &request.bytes).unwrap();
+    let repair = origin
+        .repair(at, binding.primary, missing.index, first.selection, |_| {
+            true
+        })
+        .unwrap()
         .unwrap();
     let repaired = demands
         .open(&mut sessions, parent, from, &repair.bytes, Budget::MAX)
         .unwrap();
     assert_eq!(
         repaired.transmission.osn,
-        Some(arrival.transmission.sequence)
+        Some(arrival.transmission.sequence.wrapping_add(1))
     );
     assert!(
         context
@@ -240,7 +267,7 @@ fn shared_route_installs_before_first_packet_and_last_release_keeps_discovery() 
         ..packet
     };
     let held = origin
-        .seal_rtp(Instant::now().into_std(), binding.primary, next, None)
+        .seal_primary(Instant::now().into_std(), binding.primary, next)
         .unwrap();
     let pending = demands
         .open(&mut sessions, parent, from, &held.bytes, Budget::MAX)
@@ -256,7 +283,7 @@ fn shared_route_installs_before_first_packet_and_last_release_keeps_discovery() 
             queued = Some(work);
         });
     let late = origin
-        .seal_rtp(Instant::now().into_std(), binding.primary, packet, None)
+        .seal_primary(Instant::now().into_std(), binding.primary, packet)
         .unwrap();
     demands
         .receive(
@@ -391,7 +418,7 @@ fn cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media() {
     };
     let mut context = forwarding::Context::new(P);
     let initial = origin
-        .seal_rtp(Instant::now().into_std(), first.primary_ssrc, packet, None)
+        .seal_primary(Instant::now().into_std(), first.primary_ssrc, packet)
         .unwrap();
     let from = sessions[&direct].peer();
     let arrival = demands
@@ -403,7 +430,7 @@ fn cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media() {
             .is_some()
     );
     let delayed = origin
-        .seal_rtp(Instant::now().into_std(), first.primary_ssrc, packet, None)
+        .seal_primary(Instant::now().into_std(), first.primary_ssrc, packet)
         .unwrap();
     origin.retire(
         pulsebeam_runtime::time::Instant::now().into_std(),
@@ -456,7 +483,7 @@ fn cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media() {
             )
             .unwrap();
         let duplicate = sender
-            .seal_rtp(Instant::now().into_std(), fresh.primary_ssrc, packet, None)
+            .seal_primary(Instant::now().into_std(), fresh.primary_ssrc, packet)
             .unwrap();
         let arrival = demands
             .open(&mut sessions, new, from, &duplicate.bytes, Budget::MAX)
@@ -471,7 +498,7 @@ fn cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media() {
             ..packet
         };
         let wire = sender
-            .seal_rtp(Instant::now().into_std(), fresh.primary_ssrc, next, None)
+            .seal_primary(Instant::now().into_std(), fresh.primary_ssrc, next)
             .unwrap();
         let arrival = demands
             .open(&mut sessions, new, from, &wire.bytes, Budget::MAX)

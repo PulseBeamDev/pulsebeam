@@ -246,6 +246,46 @@ impl Routing {
         Ok(batch.packet.map(|packet| (session.peer(), packet)))
     }
 
+    pub fn repair(
+        &mut self,
+        key: SessionKey,
+        primary: u32,
+        index: u64,
+        permit: impl FnOnce(usize) -> bool,
+    ) -> Result<Option<(SocketAddr, Datagram)>, Error> {
+        let Some(id) = self.demands.outgoing(key, primary) else {
+            return Ok(None);
+        };
+        let port = Port::Peer(key);
+        let Some(child) = self.demands.child(id, port) else {
+            return Ok(None);
+        };
+        if self.demands.upstream(id).is_none()
+            || !self
+                .declarations
+                .exported(port, id)
+                .is_some_and(|d| d.declaration_id == child.declaration_id)
+            || !child
+                .binding
+                .is_some_and(|b| b.primary == primary && b.repair.is_some())
+        {
+            return Ok(None);
+        }
+        let Some(session) = self.sessions.get_mut(&key) else {
+            return Ok(None);
+        };
+        let packet = session
+            .repair(
+                Instant::now().into_std(),
+                primary,
+                index,
+                child.selection,
+                permit,
+            )
+            .map_err(|e| Error::Demand(demand::Error::Media(key, e)))?;
+        Ok(packet.map(|packet| (session.peer(), packet)))
+    }
+
     pub fn protect(&mut self, work: Submission<'_>) -> Result<Option<Datagram>, Error> {
         work.protect(&self.declarations, &self.demands, &mut self.sessions)
             .map_err(Error::Demand)

@@ -14,6 +14,8 @@ use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroU32};
 
 mod collection;
 mod correlation;
+mod history;
+pub use history::Observation;
 mod reports;
 mod schedule;
 mod statistics;
@@ -53,6 +55,7 @@ impl Role {
 
 pub struct Association {
     schedule: schedule::Schedule,
+    history: history::History,
     collection: collection::Collection,
     role: Role,
     peer: SocketAddr,
@@ -126,6 +129,7 @@ impl Association {
                 role.reporter(),
                 peer.is_ipv6(),
             )?,
+            history: history::History::new(reporting.max_age),
             collection: collection::Collection::new(activated, reporting),
             cname,
             role,
@@ -279,6 +283,7 @@ impl Association {
                     for stats in self.receivers.values_mut() {
                         stats.forget(id);
                     }
+                    self.history.retire(id);
                     self.senders.remove(&id);
                     self.send.retire(ssrc);
                 }
@@ -294,7 +299,7 @@ impl Association {
             || self.crypto.tx_rtcp_packets >= MAX_SRTCP_PACKETS
     }
 
-    pub fn seal_rtp(
+    fn seal_rtp(
         &mut self,
         now: Instant,
         primary: u32,
@@ -347,6 +352,15 @@ impl Association {
         self.source_exhausted = counter.peek().is_none();
         self.sent = self.sent.checked_add(1).ok_or(Error::Exhausted)?;
         let bytes = self.crypto.seal_rtp(clear, index)?;
+        let cacheable = osn.is_none()
+            && binding.repair.is_some()
+            && self
+                .limits
+                .packet_budget
+                .protected_len(packet.dd, packet.payload.len(), true)
+                .is_ok();
+        self.history
+            .record(now, (id, index), bytes.len(), cacheable.then_some(clear));
         self.schedule.rtp(now, id);
         self.receivers
             .get_mut(&id)
@@ -462,6 +476,7 @@ impl Association {
         let feedback = self.correlate(now, index, &bytes)?;
         self.schedule.observe(sealed.len());
         Ok(Control {
+            observations: self.history.apply(now, &feedback),
             index,
             bytes,
             feedback,

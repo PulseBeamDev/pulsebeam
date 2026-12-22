@@ -313,6 +313,7 @@ impl Association {
     /// Recompute the deadline after each call and whenever feedback becomes pending.
     /// One call never grants permission to flush a second split.
     pub fn poll_control(&mut self, now: Instant, ntp: u64) -> Result<Batch, Error> {
+        self.history.expire(now);
         let mut batch = Batch {
             packet: None,
             complete: 0,

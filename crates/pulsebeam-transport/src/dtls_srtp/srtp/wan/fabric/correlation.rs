@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 pub struct Control {
     pub index: u32,
     pub bytes: Vec<u8>,
+    /// Validated wire positions. Only observations carry fresh accounting credit.
     pub feedback: Vec<Feedback>,
+    pub observations: Vec<super::Observation>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
