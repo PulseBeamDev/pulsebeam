@@ -229,7 +229,7 @@ fn observed(
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn a_rejected_ownership_roster_starts_no_neighbor_driver() -> Result<()> {
-    use crate::cluster::ReceiptPeer;
+    use crate::cluster::{OwnershipChannel, ReceiptPeer};
     use crate::control::controller::peer_ownership::provisioned::tests::{
         actor, control_ports, issue_control_identities,
     };
@@ -271,29 +271,31 @@ async fn a_rejected_ownership_roster_starts_no_neighbor_driver() -> Result<()> {
     second.endpoint = second_remote.local_addr()?;
     let mut broken = second.clone();
     broken.peer_certificate_der = root.path().join("missing.der");
-    for (second, reason) in [
-        (broken, "initializing ownership control"),
-        (second, "invalid additional receipt authority"),
-    ] {
-        let mut member = BoundMember {
-            host: local,
-            peers: vec![(spec(), port.clone()), (spec(), second)],
-            enrollment: None,
-        };
-        member.validate()?;
-        let mut controller = actor(Some(local.registrar().unwrap()));
-        let mut tasks = JoinSet::new();
-        let result = member
-            .start_ownership(
-                &mut controller,
-                &mut tasks,
-                pulsebeam_runtime::time::Instant::now(),
-                &CancellationToken::new(),
-            )
-            .await;
-        assert_eq!(result.unwrap_err().to_string(), reason);
-        assert!(tasks.is_empty());
-    }
+    assert!(OwnershipChannel::load(broken).is_err());
+    let mut member = BoundMember {
+        host: local,
+        peers: vec![
+            (spec(), OwnershipChannel::load(port)?),
+            (spec(), OwnershipChannel::load(second)?),
+        ],
+        enrollment: None,
+    };
+    member.validate()?;
+    let mut controller = actor(Some(local.registrar().unwrap()));
+    let mut tasks = JoinSet::new();
+    let result = member
+        .start_ownership(
+            &mut controller,
+            &mut tasks,
+            pulsebeam_runtime::time::Instant::now(),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "invalid additional receipt authority"
+    );
+    assert!(tasks.is_empty());
     Ok(())
 }
 
@@ -325,6 +327,10 @@ async fn exchange(enrolled: bool) -> Result<()> {
         ports,
     )
     .await?;
+    // A file replacement after preflight must not alter either live identity.
+    for path in paths {
+        std::fs::remove_file(path.join("control-key.pem"))?;
+    }
     let hosts = [first_host, second_host];
     let first_member = BoundMember {
         host: &hosts[0],

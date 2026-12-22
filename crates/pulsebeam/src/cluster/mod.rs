@@ -14,6 +14,10 @@ pub(crate) mod mesh;
 mod pinned_tls;
 #[cfg(not(feature = "sim"))]
 pub(crate) mod regional;
+#[cfg(not(feature = "sim"))]
+pub use regional::OwnershipChannel;
+#[cfg(feature = "sim")]
+pub type OwnershipChannel = OwnershipTls;
 
 // One catalog entry plus its envelope. The datagram lane keeps its MTU bound.
 pub(crate) const REGIONAL_FRAME_BYTES: usize =
@@ -130,12 +134,12 @@ pub(crate) struct Service {
 pub struct PreparedDeployment {
     pub(crate) boot: BootPolicy,
     fabric: fabric::provision::PreparedMember,
-    peers: Vec<(ReceiptPeer, OwnershipTls)>,
+    peers: Vec<(ReceiptPeer, OwnershipChannel)>,
 }
 
 pub struct ActiveDeployment {
     pub host: fabric::provision::Host,
-    pub peers: Vec<(ReceiptPeer, OwnershipTls)>,
+    pub peers: Vec<(ReceiptPeer, OwnershipChannel)>,
 }
 
 impl PreparedDeployment {
@@ -203,6 +207,16 @@ impl Deployment {
             _ => anyhow::bail!("Fabric requires either ownership or a transit member"),
         };
         let fabric = self.fabric.preflight(member)?;
+        #[cfg(not(feature = "sim"))]
+        let peers = peers
+            .into_iter()
+            .map(|(peer, config)| {
+                Ok((
+                    peer,
+                    OwnershipChannel::load(config).context("preparing ownership control")?,
+                ))
+            })
+            .collect::<Result<_>>()?;
         Ok(PreparedDeployment {
             boot,
             fabric,

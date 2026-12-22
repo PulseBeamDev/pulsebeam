@@ -32,9 +32,10 @@ use tonic::{
     transport,
 };
 
+use super::config::read_identity_file;
 use super::{OwnershipTls, REGIONAL_FRAME_BYTES, declarations::Role};
 #[cfg(not(all(test, feature = "cluster-tests")))]
-use super::{RegionTree, RegionalControlConfig, config::read_identity_file};
+use super::{RegionTree, RegionalControlConfig};
 
 #[allow(
     clippy::disallowed_types,
@@ -225,27 +226,59 @@ pub(crate) enum Adjacency {
     Dial(Box<NeighborDialer>),
 }
 
-#[cfg(not(all(test, feature = "cluster-tests")))]
-struct TlsFiles {
+/// Captured on the provisioning worker. Activation must not reopen key paths.
+pub struct OwnershipChannel {
+    pub(crate) config: OwnershipTls,
     identity: transport::Identity,
     ca_pem: Vec<u8>,
     peer_leaf: Box<[u8]>,
 }
 
-#[cfg(not(all(test, feature = "cluster-tests")))]
-fn read_tls(config: &OwnershipTls) -> anyhow::Result<TlsFiles> {
-    let identity = transport::Identity::from_pem(
-        read_identity_file(&config.certificate_pem)?,
-        read_identity_file(&config.private_key_pem)?,
-    );
-    let ca_pem = read_identity_file(&config.peer_ca_pem)?;
-    let peer_leaf = read_identity_file(&config.peer_certificate_der)?.into_boxed_slice();
-    anyhow::ensure!(!peer_leaf.is_empty(), "neighbor TLS leaf pin is empty");
-    Ok(TlsFiles {
-        identity,
-        ca_pem,
-        peer_leaf,
-    })
+impl OwnershipChannel {
+    pub(crate) fn load(config: OwnershipTls) -> anyhow::Result<Self> {
+        use anyhow::{Context, ensure};
+        use rustls::{
+            RootCertStore,
+            pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+            server::ParsedCertificate,
+            sign::CertifiedKey,
+        };
+        let certificate = read_identity_file(&config.certificate_pem)?;
+        let private_key = zeroize::Zeroizing::new(read_identity_file(&config.private_key_pem)?);
+        let chain = CertificateDer::pem_slice_iter(&certificate).collect::<Result<Vec<_>, _>>()?;
+        let mut keys = PrivateKeyDer::pem_slice_iter(&private_key);
+        let key = keys.next().context("missing ownership private key")??;
+        ensure!(keys.next().is_none(), "multiple ownership private keys");
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let local = CertifiedKey::from_der(chain, key, &provider)?;
+        local.keys_match()?;
+        let ca_pem = read_identity_file(&config.peer_ca_pem)?;
+        let mut roots = RootCertStore::empty();
+        for ca in CertificateDer::pem_slice_iter(&ca_pem) {
+            roots.add(ca?)?;
+        }
+        ensure!(!roots.is_empty(), "missing ownership trust roots");
+        let peer_leaf = read_identity_file(&config.peer_certificate_der)?.into_boxed_slice();
+        let peer = CertificateDer::from(peer_leaf.as_ref());
+        ensure!(
+            local.cert.first() != Some(&peer),
+            "ownership peer uses local identity"
+        );
+        let name = ServerName::try_from(config.peer_name.as_str())?;
+        rustls::client::verify_server_name(&ParsedCertificate::try_from(&peer)?, &name)?;
+        let identity = transport::Identity::from_pem(certificate, private_key.as_slice());
+        Ok(Self {
+            config,
+            identity,
+            ca_pem,
+            peer_leaf,
+        })
+    }
+
+    #[cfg(not(all(test, feature = "cluster-tests")))]
+    async fn prepare(config: OwnershipTls) -> anyhow::Result<Self> {
+        task::spawn_blocking(move || Self::load(config)).await?
+    }
 }
 
 #[cfg(not(all(test, feature = "cluster-tests")))]
@@ -269,11 +302,16 @@ impl Adjacency {
         } else {
             Binding::new(&config.region, identities.0, identities.1)?
         };
-        Self::open_pinned(config.tls, initiator, Handshake::Exact(binding)).await
+        Self::open_pinned(
+            OwnershipChannel::prepare(config.tls).await?,
+            initiator,
+            Handshake::Exact(binding),
+        )
+        .await
     }
 
     pub(crate) async fn open_ownership(
-        config: OwnershipTls,
+        config: OwnershipChannel,
         peer: &super::ReceiptPeer,
         enrolled: Option<&super::admission::LocalBoot>,
     ) -> anyhow::Result<Self> {
@@ -335,11 +373,19 @@ impl Adjacency {
                 && slot.roles == (config.role, config.peer_role),
             "regional enrollment does not match local adjacency scope"
         );
-        Self::open_enrolled(config.tls, local, peer, epoch, boot_id, *tree.fingerprint()).await
+        Self::open_enrolled(
+            OwnershipChannel::prepare(config.tls).await?,
+            local,
+            peer,
+            epoch,
+            boot_id,
+            *tree.fingerprint(),
+        )
+        .await
     }
 
     async fn open_enrolled(
-        config: OwnershipTls,
+        config: OwnershipChannel,
         local: super::mesh::Member,
         peer: NodeId,
         epoch: [u8; 16],
@@ -368,20 +414,16 @@ impl Adjacency {
     }
 
     async fn open_pinned(
-        config: OwnershipTls,
+        config: OwnershipChannel,
         dial: bool,
         handshake: Handshake,
     ) -> anyhow::Result<Self> {
-        let (files, config) = task::spawn_blocking(move || {
-            let files = read_tls(&config)?;
-            Ok::<_, anyhow::Error>((files, config))
-        })
-        .await??;
-        let TlsFiles {
+        let OwnershipChannel {
+            config,
             identity,
             ca_pem,
             peer_leaf,
-        } = files;
+        } = config;
         if dial {
             let endpoint = OwnershipTls::ipv6(config.endpoint, false)?;
             Ok(Self::Dial(Box::new(NeighborDialer::new(
@@ -943,12 +985,43 @@ mod tests {
                 (
                     transport::Identity::from_pem(cert.pem(), key.serialize_pem()),
                     Box::<[u8]>::from(cert.der().as_ref()),
+                    cert.pem(),
+                    key.serialize_pem(),
                 )
             };
-            let (server_identity, server_der) = issue(ExtendedKeyUsagePurpose::ServerAuth);
-            let (_, wrong_server_der) = issue(ExtendedKeyUsagePurpose::ServerAuth);
-            let (client_identity, client_der) = issue(ExtendedKeyUsagePurpose::ClientAuth);
-            let (other_identity, _) = issue(ExtendedKeyUsagePurpose::ClientAuth);
+            let (server_identity, server_der, ..) = issue(ExtendedKeyUsagePurpose::ServerAuth);
+            let (_, wrong_server_der, ..) = issue(ExtendedKeyUsagePurpose::ServerAuth);
+            let (_, client_der, cert, key) = issue(ExtendedKeyUsagePurpose::ClientAuth);
+            let (other_identity, ..) = issue(ExtendedKeyUsagePurpose::ClientAuth);
+            let dir = tempfile::tempdir().unwrap();
+            let files = OwnershipTls {
+                listen: "[::1]:9000".parse().unwrap(),
+                endpoint: "[::1]:9001".parse().unwrap(),
+                peer_name: "neighbor.test".into(),
+                certificate_pem: dir.path().join("client.pem"),
+                private_key_pem: dir.path().join("client.key"),
+                peer_ca_pem: dir.path().join("ca.pem"),
+                peer_certificate_der: dir.path().join("server.der"),
+            };
+            std::fs::write(&files.certificate_pem, cert).unwrap();
+            std::fs::write(&files.private_key_pem, key).unwrap();
+            std::fs::write(&files.peer_ca_pem, &ca_pem).unwrap();
+            std::fs::write(&files.peer_certificate_der, &server_der).unwrap();
+            assert!(
+                OwnershipChannel::load(OwnershipTls {
+                    peer_name: "other.test".into(),
+                    ..files.clone()
+                })
+                .is_err()
+            );
+            let OwnershipChannel {
+                config,
+                identity: client_identity,
+                ca_pem,
+                peer_leaf: server_der,
+            } = OwnershipChannel::load(files).unwrap();
+            drop(dir);
+            assert_eq!(config.peer_name, "neighbor.test");
             let source = (NodeId::new(), NonZeroU64::MIN);
             let destination = (NodeId::new(), NonZeroU64::MIN);
             let source = (source, Role::Edge);

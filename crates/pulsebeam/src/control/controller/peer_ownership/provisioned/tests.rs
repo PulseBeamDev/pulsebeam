@@ -46,7 +46,7 @@ pub(crate) async fn ownership_members(
     [(
         cluster::Service,
         cluster::fabric::provision::Host,
-        (ReceiptPeer, cluster::OwnershipTls),
+        (ReceiptPeer, cluster::OwnershipChannel),
     ); 2],
 > {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -168,6 +168,11 @@ qualified_bps = 100000000
         let mut ambiguous = config.clone();
         ambiguous.transit_member = Some(slots[i].0);
         assert!(ambiguous.prepare().await.is_err());
+        let mut broken = config.clone();
+        broken.ownership.as_mut().unwrap().peers[0]
+            .tls
+            .private_key_pem = ports[1 - i].private_key_pem.clone();
+        assert!(broken.prepare().await.is_err());
         let prepared = config.prepare().await?;
         let listen = std::net::UdpSocket::bind("[::1]:0")?.local_addr()?;
         let startup = Startup {
@@ -204,6 +209,7 @@ async fn admitted_ownership_boot_fences_the_old_lane_even_if_the_new_lane_closed
     use cluster::admission::BootSession;
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let paths = dirs.each_ref().map(tempfile::TempDir::path);
+    issue_control_identities(paths[0], paths);
     let [(mut service, local, (peer, _)), (other, remote, _)] = ownership_members(
         paths,
         "test".into(),
@@ -544,7 +550,7 @@ pub(crate) fn issue_control_identities(root: &Path, dirs: [&Path; 2]) {
     std::fs::write(root.join("ca.pem"), ca.self_signed(&key).unwrap().pem()).unwrap();
     let issuer = Issuer::from_params(&ca, key);
     for (dir, hostname) in dirs.into_iter().zip(HOSTNAMES) {
-        std::fs::create_dir(dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         let mut params = CertificateParams::new(vec![hostname.into()]).unwrap();
         params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
