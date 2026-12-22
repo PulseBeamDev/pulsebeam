@@ -153,6 +153,7 @@ impl Routing {
         let result = pulsebeam_runtime::select! {
             biased;
             reason = &mut closed => {
+                endpoint.check_path()?;
                 if reason.is_ok() {
                     return Err(Renew.into());
                 }
@@ -161,6 +162,8 @@ impl Routing {
             result=run=>result,
             result=endpoint.drive(owner,key,|updates|(emit.borrow_mut())(Ok(updates)))=>result,
         };
+        // A simultaneous key rollover or EOF cannot requalify a failed path.
+        endpoint.check_path()?;
         // Either driver can retire the writer in the same poll that returns
         // its error. Check both the retired and still-attached cases.
         if closed.try_recv().is_ok()

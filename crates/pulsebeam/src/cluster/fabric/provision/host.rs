@@ -25,7 +25,11 @@ pub enum Event<'a> {
     Control(Output),
     Delivery(Delivery, Original<'a>),
     Failure(Error),
-    Stopped { remote: u64, error: anyhow::Error },
+    Stopped {
+        remote: u64,
+        ticket: Withdrawal,
+        error: anyhow::Error,
+    },
 }
 
 /// An operator verification for an earlier outage cannot clear a later one.
@@ -313,8 +317,9 @@ impl Host {
                     // Transport retries are owned by Neighbor. A terminal failure
                     // stays isolated until an operator changes this link's state.
                     let error=result.err().unwrap_or_else(||anyhow::anyhow!("Fabric session driver stopped"));
-                    emit(local,Event::Stopped{remote,error});
-                    state.changed().await?;
+                    // Credential rotation alone cannot clear a terminal path failure.
+                    let ticket = self.disable(local, remote, &mut emit)?;
+                    emit(local,Event::Stopped{remote,ticket,error});
                 },
             }
         }

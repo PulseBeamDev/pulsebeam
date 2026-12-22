@@ -5,7 +5,13 @@ use super::{Error, Instant, Output, Routing, SessionKey, Submission, Updates};
 use pulsebeam_runtime::{sync::Notify, time::sleep_until};
 use pulsebeam_transport::dtls_srtp::wan::fabric::{Datagram, Ecn, Feedback};
 use pulsebeam_udp::{BindOptions, SendStop, UdpSocket};
-use std::{cell::RefCell, future::poll_fn, io, net::SocketAddr, num::NonZeroU16};
+use std::{
+    cell::{Cell, RefCell},
+    future::poll_fn,
+    io,
+    net::SocketAddr,
+    num::NonZeroU16,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmissionResult {
@@ -19,6 +25,7 @@ pub(super) struct Endpoint {
     socket: RefCell<UdpSocket>,
     remote: SocketAddr,
     changed: Notify,
+    mtu_failed: Cell<bool>,
     origin: Instant,
 }
 
@@ -42,13 +49,29 @@ impl Endpoint {
             socket: RefCell::new(bound.activate()?),
             remote: SocketAddr::new(policy.remote.ip(), policy.peer.udp_port.get()),
             changed: Notify::new(),
+            mtu_failed: Cell::new(false),
             origin: Instant::now(),
         })
     }
     pub(super) fn wake(&self) {
         self.changed.notify_one();
     }
+    fn reject_mtu(&self) -> SubmissionResult {
+        self.mtu_failed.set(true);
+        self.wake();
+        SubmissionResult::Mtu
+    }
+    pub(super) fn check_path(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.mtu_failed.get(),
+            "Fabric UDP path no longer supports the protected ceiling"
+        );
+        Ok(())
+    }
     fn send(&self, packet: &Datagram) -> SubmissionResult {
+        if self.mtu_failed.get() {
+            return SubmissionResult::Mtu;
+        }
         let report = self
             .socket
             .borrow_mut()
@@ -59,7 +82,7 @@ impl Endpoint {
                 bytes: packet.bytes.len(),
             },
             (_, Some(SendStop::Blocked)) => SubmissionResult::Blocked,
-            (_, Some(stop)) if stop.is_path_mtu_error() => SubmissionResult::Mtu,
+            (_, Some(stop)) if stop.is_path_mtu_error() => self.reject_mtu(),
             _ => SubmissionResult::Failed,
         }
     }
@@ -142,8 +165,9 @@ impl Endpoint {
             if let Some((_, packet)) = router
                 .repair(key, ssrc, index, |_| true)
                 .map_err(|e| anyhow::anyhow!("Fabric repair: {e:?}"))?
+                && self.send(&packet) == SubmissionResult::Mtu
             {
-                self.send(&packet);
+                break;
             }
         }
         let mut changes = Updates::default();
@@ -163,6 +187,7 @@ impl Endpoint {
         mut emit: impl FnMut(Updates),
     ) -> anyhow::Result<()> {
         loop {
+            self.check_path()?;
             let deadline = owner
                 .borrow()
                 .sessions
@@ -194,6 +219,9 @@ impl Endpoint {
 impl Routing {
     pub fn send(&mut self, work: Submission<'_>) -> Result<Option<SubmissionResult>, Error> {
         let key = work.key();
+        if self.endpoints.get(&key).is_some_and(|s| s.mtu_failed.get()) {
+            return Ok(Some(SubmissionResult::Mtu));
+        }
         let Some(packet) = self.protect(work)? else {
             return Ok(None);
         };
@@ -207,6 +235,14 @@ impl Routing {
             }
             socket.send(&packet)
         }))
+    }
+
+    #[cfg(all(test, not(feature = "sim")))]
+    pub(in crate::cluster::fabric) fn reject_mtu(
+        &self,
+        key: SessionKey,
+    ) -> Option<SubmissionResult> {
+        Some(self.endpoints.get(&key)?.reject_mtu())
     }
 
     #[cfg(all(test, not(feature = "sim")))]

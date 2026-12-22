@@ -78,17 +78,27 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
     let packet = qualified(1);
     let mask = Cell::new(0);
     let failures = Cell::new(0);
+    let withdrawal = Cell::new(None);
     let received = RefCell::new(Vec::new());
     let copies = RefCell::new(Vec::new());
     let progress = Notify::new();
     let emit = |owner, event: Event<'_>| {
         match event {
-            Event::Stopped { remote, error } => {
+            Event::Stopped {
+                remote,
+                ticket,
+                error,
+            } => {
                 assert_eq!((owner, remote), (1, 3));
-                assert_eq!(
-                    error.downcast_ref::<std::io::Error>().unwrap().kind(),
-                    std::io::ErrorKind::AddrInUse
-                );
+                assert!(withdrawal.replace(Some(ticket)).is_none());
+                if failures.get() == 0 {
+                    assert_eq!(
+                        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                        std::io::ErrorKind::AddrInUse
+                    );
+                } else {
+                    assert!(error.to_string().contains("protected ceiling"));
+                }
                 failures.set(failures.get() + 1);
             }
             Event::Control(Output::Publisher(p, bits)) => {
@@ -164,7 +174,7 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
         assert_eq!(*received.borrow(), [(2, packet.header().position)]);
         assert_eq!(failures.get(), 1);
         assert!(origin.router(root).unwrap().region().session(3).is_none());
-        let ticket = origin.disable(1, 3, emit).unwrap();
+        let ticket = withdrawal.take().unwrap();
         origin.restore(ticket, 1232, 1232, emit).unwrap();
         while mask.get() != 3 {
             progress.notified().await;
@@ -183,6 +193,35 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
         assert_eq!(*copies.borrow(), [2, 2, 2, 3]);
         received.borrow_mut()[2..].sort_unstable();
         assert_eq!(received.borrow()[2..], [(2, 3u32.into()), (3, 3u32.into())]);
+        let old = origin.router(root).unwrap().region().session(3).unwrap();
+        assert_eq!(
+            origin.router(root).unwrap().reject_mtu(old),
+            Some(crate::cluster::fabric::routing::SubmissionResult::Mtu)
+        );
+        // No poll between the failed submission and the next original.
+        origin.originate(1, id, &qualified(4), emit).unwrap();
+        while mask.get() != 1 || failures.get() != 2 || received.borrow().len() < 5 {
+            progress.notified().await;
+        }
+        assert_eq!(received.borrow()[4..], [(2, 4u32.into())]);
+        let blocked = withdrawal.take().unwrap();
+        assert!(origin.restore(ticket, 1232, 1232, emit).is_err());
+        assert!(origin.restore(blocked, 1232, 1231, emit).is_err());
+        assert!(origin.router(root).unwrap().region().session(3).is_none());
+        origin.restore(blocked, 1232, 1232, emit).unwrap();
+        while mask.get() != 3 {
+            progress.notified().await;
+        }
+        assert_ne!(
+            origin.router(root).unwrap().region().session(3).unwrap(),
+            old
+        );
+        origin.originate(1, id, &qualified(5), emit).unwrap();
+        while received.borrow().len() < 7 {
+            progress.notified().await;
+        }
+        received.borrow_mut()[5..].sort_unstable();
+        assert_eq!(received.borrow()[5..], [(2, 5u32.into()), (3, 5u32.into())]);
         right.submit(3, Input::Release(handle), emit).unwrap();
         while mask.get() != 1 {
             progress.notified().await;
@@ -206,7 +245,7 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
     })
     .await
     .unwrap();
-    assert_eq!((mask.get(), failures.get()), (0, 1));
+    assert_eq!((mask.get(), failures.get()), (0, 2));
     for peer in [2, 3] {
         assert!(
             origin
