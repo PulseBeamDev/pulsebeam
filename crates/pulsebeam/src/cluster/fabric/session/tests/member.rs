@@ -3,9 +3,9 @@ use crate::cluster::{
     MemberBoot,
     fabric::{
         PublicationId,
-        edge::{Grant, Target},
+        edge::{Audience, Change, Grant, Target},
         interest::Selector,
-        provision::{Event, MemberConfig},
+        provision::{Endpoint, Event, MemberConfig, Worker},
         routing::{Input, Output},
     },
 };
@@ -19,6 +19,20 @@ use std::{
     num::{NonZeroU16, NonZeroU64},
     time::Duration,
 };
+
+struct Receiver {
+    worker: Worker,
+    deliveries:
+        pulsebeam_runtime::sync::mpsc::Sender<(pulsebeam_core::fabric::OwnedPacket, Audience)>,
+}
+impl Endpoint for Receiver {
+    fn worker(&self) -> &Worker {
+        &self.worker
+    }
+    fn deliver(&self, image: pulsebeam_core::fabric::OwnedPacket, _: Instant, audience: Audience) {
+        assert!(self.deliveries.try_send((image, audience)).is_ok());
+    }
+}
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
@@ -80,6 +94,7 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
     let failures = Cell::new(0);
     let withdrawal = Cell::new(None);
     let received = RefCell::new(Vec::new());
+    let installed = Cell::new(None);
     let copies = RefCell::new(Vec::new());
     let progress = Notify::new();
     let emit = |owner, event: Event<'_>| {
@@ -121,6 +136,9 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
                     ));
                     copies.borrow_mut().push(key.peer());
                 }
+            }
+            Event::Control(Output::Local(Change::Install(d))) if owner == 2 => {
+                installed.set(Some(d));
             }
             Event::Control(Output::Local(_)) => {}
             other => panic!("{other:?}"),
@@ -226,10 +244,32 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
             origin.router(root).unwrap().region().session(2),
             Some(continuing)
         );
+        let cutoff = left
+            .router(one)
+            .unwrap()
+            .edge()
+            .cutoff(installed.get().unwrap())
+            .unwrap();
+        let (tx, mut rx) = pulsebeam_runtime::sync::mpsc::channel(1);
+        let receiver = || Receiver {
+            worker: Worker::default(),
+            deliveries: tx.clone(),
+        };
+        assert!(cutoff.is_import());
+        assert!(!cutoff.attach_import(Profile::Opus, receiver()));
+        assert!(cutoff.attach_import(packet.header().profile, receiver()));
+        assert!(!cutoff.attach_import(packet.header().profile, receiver()));
+        publisher.offer(qualified(6), Instant::now()).unwrap();
+        let (admitted, audience) = rx.recv().await.unwrap();
+        assert!(audience.includes(&cutoff));
+        assert_eq!(
+            admitted.original().unwrap(),
+            qualified(6).original().unwrap()
+        );
         // Lose the publishing worker while the remaining child still requests P.
         // Its last queued original must not prolong the registration.
         let registration = publisher.registration().clone();
-        publisher.offer(qualified(6), Instant::now()).unwrap();
+        publisher.offer(qualified(7), Instant::now()).unwrap();
         drop(publisher);
         while mask.get() != 0
             || left
@@ -242,6 +282,8 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
             progress.notified().await;
         }
         assert!(!registration.is_live());
+        assert!(!cutoff.is_live());
+        assert!(rx.try_recv().is_err());
         assert!(left.router(one).unwrap().demands().upstream(id).is_none());
         assert_eq!(
             origin.router(root).unwrap().region().session(2),

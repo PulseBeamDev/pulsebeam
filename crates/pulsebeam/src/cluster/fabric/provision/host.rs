@@ -466,7 +466,14 @@ impl Host {
                     let id = media.publication();
                     let current = media.into_current(&self.owner(local)?.borrow());
                     if let Some((image, recipients)) = current {
-                        self.forward(u64::MAX, (local, id), &image, recipients, &mut queue, emit)?;
+                        self.forward(
+                            (u64::MAX, pulsebeam_runtime::time::Instant::now()),
+                            (local, id),
+                            &image,
+                            recipients,
+                            &mut queue,
+                            emit,
+                        )?;
                     }
                 }
                 Event::Control(Output::Picture(command)) => {
@@ -534,7 +541,13 @@ impl Host {
             }
             if !recipients.is_empty() {
                 self.forward(
-                    frontier,
+                    (
+                        frontier,
+                        endpoint
+                            .map_or_else(pulsebeam_runtime::time::Instant::now, |(_, arrival)| {
+                                arrival
+                            }),
+                    ),
                     (local, publisher.publication()),
                     &image,
                     recipients,
@@ -550,7 +563,7 @@ impl Host {
     // iteratively so the number of boundaries does not set the stack depth.
     fn forward(
         &self,
-        frontier: u64,
+        (frontier, arrival): (u64, pulsebeam_runtime::time::Instant),
         (local, id): (u64, PublicationId),
         image: &OwnedPacket,
         recipients: Vec<Recipient>,
@@ -585,11 +598,33 @@ impl Host {
                 })?;
             enqueue(queue, to, updates);
         }
-        for (from, recipient) in pending {
-            if let Recipient::Local(delivery) = recipient
-                && recipient.current(&self.owner(from)?.borrow(), id, packet.dd)
-            {
-                emit(from, Event::Delivery(delivery, image));
+        // A region tree visits each router once. Its recipients are contiguous
+        // even when more gateway work was appended during the walk.
+        for group in pending.chunk_by(|a, b| a.0 == b.0) {
+            let Some(&(from, _)) = group.first() else {
+                continue;
+            };
+            let owner = self.owner(from)?;
+            let router = owner.borrow();
+            if let Some(endpoint) = router.edge().imported_endpoint(id) {
+                let deliveries = group.iter().filter_map(|(_, recipient)| match recipient {
+                    Recipient::Local(d) => Some(*d),
+                    Recipient::Handoff { .. } => None,
+                });
+                if let Some(audience) =
+                    crate::cluster::fabric::edge::Audience::capture(router.edge(), deliveries)
+                {
+                    endpoint.deliver(image.clone(), arrival, audience);
+                }
+                continue;
+            }
+            drop(router);
+            for &(_, recipient) in group {
+                if let Recipient::Local(delivery) = recipient
+                    && recipient.current(&owner.borrow(), id, packet.dd)
+                {
+                    emit(from, Event::Delivery(delivery, image));
+                }
             }
         }
         Ok(())

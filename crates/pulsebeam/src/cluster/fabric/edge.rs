@@ -158,6 +158,19 @@ impl Audience {
     }
 }
 
+// One publication actor serves the entire local fanout for a remote supply.
+// An obsolete grant must not claim its successor's destination.
+#[allow(
+    clippy::disallowed_types,
+    reason = "shared only by the routing owner and its output installation callbacks"
+)]
+type ImportSlot = std::sync::Arc<Import>;
+
+struct Import {
+    supply: SupplyKey,
+    endpoint: std::sync::OnceLock<Box<dyn super::provision::Endpoint + Send + Sync>>,
+}
+
 /// A worker may retain this cutoff with its installed output. It does not
 /// replace endpoint authorization or keep the output alive.
 #[derive(Clone, Debug)]
@@ -165,6 +178,7 @@ pub struct OutputCutoff {
     publication: PublicationId,
     target: Target,
     lifetime: std::sync::Weak<()>,
+    import: Option<(std::sync::Weak<Import>, Profile)>,
     route: Option<(u32, mpsc::WeakSender<PictureRequest>)>,
 }
 
@@ -182,6 +196,32 @@ impl PictureRequest {
 }
 
 impl OutputCutoff {
+    pub(crate) fn is_import(&self) -> bool {
+        self.import.is_some()
+    }
+
+    pub(crate) fn attach_import(
+        &self,
+        profile: Profile,
+        endpoint: impl super::provision::Endpoint + Send + Sync + 'static,
+    ) -> bool {
+        let Some((slot, expected)) = &self.import else {
+            return false;
+        };
+        let Some(slot) = slot.upgrade() else {
+            return false;
+        };
+        if profile != *expected || !self.is_live() {
+            return false;
+        }
+        match slot.endpoint.set(Box::new(endpoint)) {
+            Ok(()) => true,
+            Err(candidate) => slot
+                .endpoint
+                .get()
+                .is_some_and(|installed| std::ptr::eq(candidate.worker(), installed.worker())),
+        }
+    }
     pub fn target(&self) -> Target {
         self.target
     }
@@ -270,6 +310,7 @@ impl OutputLifetime {
             publication,
             target,
             lifetime: self.weak(),
+            import: None,
             route,
         }
     }
@@ -329,6 +370,7 @@ struct Consumer {
 }
 
 pub struct Edge {
+    imports: BTreeMap<PublicationId, ImportSlot>,
     pictures: mpsc::Sender<PictureRequest>,
     // One retained match per declaration slot per handle. Disappearance
     // cannot free a continuing subscription's duplicate history.
@@ -342,6 +384,7 @@ pub struct Edge {
 impl Edge {
     pub(super) fn new(limit: NonZeroUsize, pictures: mpsc::Sender<PictureRequest>) -> Self {
         Self {
+            imports: BTreeMap::new(),
             pictures,
             limit,
             generation: 0,
@@ -542,8 +585,12 @@ impl Edge {
     }
 
     pub(super) fn bind(&mut self, demands: &Demands, mut emit: impl FnMut(Change)) {
+        self.imports.retain(|id, slot| {
+            self.consumers.contains_key(id) && Some(slot.supply) == demands.supply_key(*id)
+        });
         for (&id, consumers) in &mut self.consumers {
             let supply = demands.supply_key(id);
+            let mut installed = false;
             for consumer in consumers.values_mut() {
                 let changed = consumer.supply != supply;
                 consumer.supply = supply;
@@ -559,7 +606,23 @@ impl Edge {
                         choice.installed = NonZeroU64::new(demands.installations.install());
                         emit(Change::Install(choice.delivery));
                     }
+                    installed |= choice.installed.is_some();
                 }
+            }
+            if !installed {
+                self.imports.remove(&id);
+            } else if let Some(supply) = supply
+                && matches!(
+                    demands.upstream(id),
+                    Some((super::declaration::Source::Remote(_), _))
+                )
+            {
+                self.imports.entry(id).or_insert_with(|| {
+                    ImportSlot::new(Import {
+                        supply,
+                        endpoint: Default::default(),
+                    })
+                });
             }
         }
     }
@@ -604,7 +667,23 @@ impl Edge {
 
     pub fn cutoff(&self, delivery: Delivery) -> Option<OutputCutoff> {
         let choice = self.choice(delivery.target, delivery.selected.publication)?;
-        (choice.delivery == delivery).then(|| choice.cutoff(&self.pictures))
+        if choice.delivery != delivery {
+            return None;
+        }
+        let mut cutoff = choice.cutoff(&self.pictures);
+        if let Some(slot) = self.imports.get(&delivery.selected.publication) {
+            cutoff.import = Some((
+                ImportSlot::downgrade(slot),
+                self.resolve(delivery.selected)?.profile,
+            ));
+        }
+        Some(cutoff)
+    }
+    pub(super) fn imported_endpoint(
+        &self,
+        id: PublicationId,
+    ) -> Option<&dyn super::provision::Endpoint> {
+        Some(self.imports.get(&id)?.endpoint.get()?.as_ref())
     }
     pub fn current(&self, delivery: Delivery) -> bool {
         let target = delivery.target;

@@ -148,15 +148,8 @@ fn high_bit_router_ids_are_not_membership_ids_and_gateway_tables_are_independent
     assert!(b.region().local().attachment.is_empty());
 }
 
-#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn member_projects_and_forwards_across_two_boundaries_in_both_directions() {
-    use crate::cluster::fabric::{
-        edge::{Change, Target},
-        routing::Output,
-    };
-    use pulsebeam_core::fabric::{FabricPacket, Header};
-    let dir = tempfile::tempdir().unwrap();
-    let member = crate::cluster::identity::Identity::allocate(dir.path())
+pub(crate) async fn gateways(directory: &std::path::Path) -> (Host, u64) {
+    let member = crate::cluster::identity::Identity::allocate(directory)
         .unwrap()
         .node_id;
     let (mut config, _) = manifest();
@@ -168,15 +161,23 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         roster: config,
         credentials: vec![],
     };
+
+    let boot = crate::cluster::identity::Identity::allocate_enrolled(directory, member).unwrap();
+    let generation = boot.generation;
+    let host = setup.start(crate::cluster::MemberBoot(boot)).await.unwrap();
+    (host, generation)
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn member_projects_and_forwards_across_two_boundaries_in_both_directions() {
+    use crate::cluster::fabric::{
+        edge::{Change, Target},
+        routing::Output,
+    };
+    use pulsebeam_core::fabric::{FabricPacket, Header};
+    let dir = tempfile::tempdir().unwrap();
     for (origin, leaf) in [(1, 3), (3, 1)] {
-        let boot =
-            crate::cluster::identity::Identity::allocate_enrolled(dir.path(), member).unwrap();
-        let generation = boot.generation;
-        let host = setup
-            .clone()
-            .start(crate::cluster::MemberBoot(boot))
-            .await
-            .unwrap();
+        let (host, generation) = gateways(dir.path()).await;
         for router in 1..=3 {
             assert_eq!(
                 host.router(id(router))
@@ -459,11 +460,11 @@ async fn isolated_with_limit(
     .await
 }
 
-struct Authority(
-    pulsebeam_runtime::sync::watch::Receiver<bool>,
-    PublicationId,
-    &'static str,
-    Profile,
+pub(crate) struct Authority(
+    pub(crate) pulsebeam_runtime::sync::watch::Receiver<bool>,
+    pub(crate) PublicationId,
+    pub(crate) &'static str,
+    pub(crate) Profile,
 );
 impl crate::cluster::fabric::routing::PublishingEdge for Authority {
     fn publisher_picture(&self, _: crate::cluster::fabric::routing::PublisherPicture) -> bool {

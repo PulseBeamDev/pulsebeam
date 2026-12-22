@@ -460,7 +460,9 @@ impl crate::cluster::fabric::provision::Endpoint for Source {
             && let Some(slot) = IngressSlot::acquire(self)
         {
             let position = image.header().position.get();
-            let packet = Packet::local(image, position, arrival).into();
+            let mut admitted = Packet::local(image, position, arrival);
+            admitted.remote = self.is_imported();
+            let packet = admitted.into();
             let _ = lifecycle.ingress.try_send(Ingress::Media(Media {
                 slot,
                 packet,
@@ -1017,6 +1019,8 @@ pub(crate) struct Packet {
     pub position: u64,
     pub arrival: Instant,
     parent: Option<Parent>,
+    // Member deliveries retain canonical N without the legacy WAN parent.
+    remote: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1063,7 +1067,12 @@ impl Packet {
             position,
             arrival,
             parent: None,
+            remote: false,
         }
+    }
+
+    fn remote(&self) -> bool {
+        self.remote
     }
 
     pub(crate) fn imported(
@@ -1077,6 +1086,7 @@ impl Packet {
             position,
             arrival,
             parent: Some(parent),
+            remote: true,
         }
     }
 
@@ -1727,6 +1737,13 @@ impl Installed {
     fn activate(&mut self, ordinal: u64) -> bool {
         match self {
             Self::Endpoint { authority, .. } => {
+                let cutoff = authority.grant().cutoff();
+                if cutoff.is_import()
+                    && (!authority.source().is_imported()
+                        || !cutoff.attach_import(authority.profile(), authority.source().clone()))
+                {
+                    return false;
+                }
                 if !authority.transition(InstallState::Pending, InstallState::Installed) {
                     return false;
                 }
@@ -1847,6 +1864,7 @@ impl Fanout {
                 .audience
                 .as_ref()
                 .is_some_and(|a| !a.includes(authority.grant().cutoff()))
+                || (self.audience.is_none() && authority.grant().cutoff().is_import())
                 || authority.id().get() > self.frontier.issued
                 || !authority.is_live_at(unix_now)
                 || !authority.grant().allows(self.selection)
@@ -2144,7 +2162,9 @@ impl Driver {
         let packet = &media.packet;
         if !source.authorized()
             || !packet.live(now)
-            || media.audience.is_some() != source.worker().assigned().is_some()
+            || (!source.is_imported()
+                && media.audience.is_some() != source.worker().assigned().is_some())
+            || packet.remote() != source.is_imported()
         {
             return;
         }
@@ -2282,9 +2302,9 @@ impl Driver {
             }
         };
         // Imported N gaps can be intentional selection, not picture loss.
-        let gap = released && packet.parent().is_none() && publication.has_gap_before(&packet, now);
+        let gap = released && !packet.remote() && publication.has_gap_before(&packet, now);
         let emission = publication.source.emission();
-        let needs_proof = packet.parent().is_none() && selection.is_none();
+        let needs_proof = !packet.remote() && selection.is_none();
         let mut datagram = None;
         if emission.datagram_limit().is_some() {
             let Some(client) = emission.client_image(&packet.image) else {

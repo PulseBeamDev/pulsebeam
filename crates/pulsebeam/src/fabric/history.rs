@@ -15,7 +15,7 @@ fn observe_descriptor(
     raw: Option<&[u8]>,
 ) -> Result<Option<(Qualified, FrameStatus)>, ()> {
     let position = packet.position;
-    let observed = if packet.parent().is_some() {
+    let observed = if packet.remote() {
         context.observe_normalized(position, raw)
     } else {
         context.observe(position, raw)
@@ -271,9 +271,8 @@ impl History {
         }
         let start = self.expected(packet, initial)?;
         let range = start..packet.position;
-        (!range.is_empty()
-            && (packet.parent().is_some() || !Self::covers(&self.padding, range.clone(), now)))
-        .then_some(range)
+        (!range.is_empty() && (packet.remote() || !Self::covers(&self.padding, range.clone(), now)))
+            .then_some(range)
     }
 
     fn input(&mut self, domain: InputDomain) -> &mut Input {
@@ -297,7 +296,7 @@ impl History {
             self.protected.get_or_insert_default();
         }
         let missing = self.gap_before(packet, origin.initial_sequence, now);
-        if packet.parent().is_none() && !self.padding.is_empty() {
+        if !packet.remote() && !self.padding.is_empty() {
             if missing.is_none() {
                 let padding = &self.padding;
                 self.full
@@ -317,15 +316,14 @@ impl History {
         let (dd, fills_hole) =
             self.input(packet.domain())
                 .observe(packet, frontier, export_proof, origin, missing)?;
-        let projected =
-            if packet.parent().is_some() && packet.image.header().profile == Profile::H264 {
-                self.playout
-                    .get_or_insert_default()
-                    .admit(packet, dd.as_ref(), frontier, fills_hole)
-                    .ok_or(())?
-            } else {
-                packet.position
-            };
+        let projected = if packet.remote() && packet.image.header().profile == Profile::H264 {
+            self.playout
+                .get_or_insert_default()
+                .admit(packet, dd.as_ref(), frontier, fills_hole)
+                .ok_or(())?
+        } else {
+            packet.position
+        };
         Ok((projected, dd, fills_hole))
     }
 }
@@ -368,7 +366,7 @@ impl Input {
         let high = self.seen.highest();
         let late = high.is_some_and(|high| position < high);
         #[cfg(feature = "sim")]
-        if packet.parent().is_some()
+        if packet.remote()
             && packet.image.header().profile == Profile::Vp9
             && self.seen.check(position).is_ok()
         {
@@ -387,7 +385,7 @@ impl Input {
                     && packet.arrival < range.expires
                     && packet.parent_binding() == range.parent
             });
-            if packet.parent().is_some() && range.is_none() {
+            if packet.remote() && range.is_none() {
                 return Err(());
             }
             if !self.seen.record(position) {
@@ -445,7 +443,7 @@ impl Input {
             None => (None, FrameStatus::Unresolved),
         };
         #[cfg(feature = "sim")]
-        if packet.parent().is_some() && packet.image.header().profile == Profile::Vp9 {
+        if packet.remote() && packet.image.header().profile == Profile::Vp9 {
             crate::sim_metrics::record_routing_counter("fabric_network_vp9_receive");
             if qualified
                 .as_ref()

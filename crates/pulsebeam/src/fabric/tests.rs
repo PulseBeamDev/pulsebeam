@@ -497,6 +497,125 @@ fn shared_actor_offers_only_the_originals_selected_for_each_fabric_output() {
     }
 }
 
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn remote_member_shares_one_actor_across_outputs_and_fences_replaced_supply() {
+    use crate::cluster::fabric::{
+        edge::{Change, Grant as Subscription},
+        interest::Selector,
+        provision::{
+            Event, Id,
+            tests::{Authority as PublisherGrant, gateways},
+        },
+        routing::{Input, Output},
+    };
+    use pulsebeam_runtime::sync::{CancellationToken, watch};
+    let dir = tempfile::tempdir().unwrap();
+    let (host, _) = gateways(dir.path()).await;
+    let key = crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Audio, "voice");
+    let id = key.publication_id();
+    let leaf = Id(NonZeroU64::new(3).unwrap());
+    let (_allow, grant) = watch::channel(true);
+    let port = host
+        .publish(
+            Id(NonZeroU64::MIN),
+            PublisherGrant(grant, id, "voice", Profile::Opus),
+            |_, _| {},
+        )
+        .unwrap();
+    let (control, actor, driver) = Control::fixture(key);
+    let mut service = ManagedService::without_socket(driver);
+    let source = actor
+        .imported_publisher(
+            Emission::new(Profile::Opus, &[]).unwrap(),
+            NonZeroU64::MIN,
+            None,
+        )
+        .unwrap();
+    let available = source.origin().available_ingress();
+    let (a, mut first) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let (b, mut second) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let install = |_, event: Event<'_>| {
+        if let Event::Control(Output::Local(Change::Install(delivery))) = event {
+            let cutoff = host.router(leaf).unwrap().edge().cutoff(delivery).unwrap();
+            assert!(cutoff.is_import());
+            let sink = if delivery.target.connection == a.connection {
+                &a
+            } else {
+                &b
+            };
+            control
+                .try_install(
+                    source.origin(),
+                    sink,
+                    Grant::for_output(TrackKind::Audio, cutoff),
+                )
+                .unwrap();
+        }
+    };
+    for (handle, sink) in [(1, &a), (2, &b)] {
+        let selector = Selector::new("allowed".into(), "voice".into(), Some(id)).unwrap();
+        host.submit(
+            3,
+            Input::Acquire(
+                NonZeroU64::new(handle).unwrap(),
+                Subscription::subscribe(selector, sink.connection.into(), 1, |_| true),
+            ),
+            install,
+        )
+        .unwrap();
+    }
+    turn(&mut service);
+    let send = |n: u32| {
+        let image = pulsebeam_core::fabric::FabricPacket::new(
+            Header {
+                position: n.into(),
+                profile: Profile::Opus,
+                marker: true,
+                timestamp: n,
+            },
+            &[],
+            b"voice".as_slice(),
+        )
+        .unwrap()
+        .copy_payload();
+        port.offer(image, Instant::now()).unwrap();
+    };
+    let stop = CancellationToken::new();
+    let driver = host.run(std::num::NonZeroU16::MIN, stop.clone(), |_, event| {
+        panic!("unexpected duplicate or failure: {event:?}")
+    });
+    let (result, ()) = pulsebeam_runtime::join!(driver, async {
+        let settle = || pulsebeam_runtime::time::sleep(std::time::Duration::from_millis(1));
+        send(1);
+        settle().await;
+        assert_eq!(source.origin().available_ingress(), available - 1);
+        turn(&mut service);
+        let held = first.try_receive().unwrap();
+        assert!(held.authority.is_live() && held.packet.remote());
+        assert_eq!(held.packet.position, 1);
+        assert_eq!(second.try_receive().unwrap().packet.position, 1);
+        send(2);
+        settle().await;
+        host.attachment(1, 2, false, install).unwrap();
+        assert!(!held.authority.is_live());
+        host.attachment(1, 2, true, install).unwrap();
+        turn(&mut service);
+        assert!(first.try_receive().is_none() && second.try_receive().is_none());
+        send(2);
+        send(3);
+        settle().await;
+        turn(&mut service);
+        for inbox in [&mut first, &mut second] {
+            let next = inbox.try_receive().unwrap();
+            assert_eq!(next.packet.position, 3);
+            assert!(next.authority.is_live());
+            assert!(inbox.try_receive().is_none());
+        }
+        stop.cancel();
+    });
+    result.unwrap();
+}
+
 #[test]
 fn imported_refresh_follows_the_granted_source_not_its_packet_profile() {
     let publication =
