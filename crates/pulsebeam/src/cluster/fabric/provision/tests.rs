@@ -423,12 +423,18 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
 }
 
 pub(crate) async fn isolated(directory: &std::path::Path) -> anyhow::Result<Host> {
+    isolated_with_limit(directory, NonZeroUsize::MIN).await
+}
+async fn isolated_with_limit(
+    directory: &std::path::Path,
+    limit: NonZeroUsize,
+) -> anyhow::Result<Host> {
     let boot = crate::cluster::identity::Identity::allocate(directory)?;
     let (mut roster, _) = manifest();
     roster.routers = vec![router(boot.node_id, 1, 1).0];
     roster.links.clear();
     roster.gateways.clear();
-    roster.declarations = NonZeroUsize::MIN;
+    roster.declarations = limit;
     MemberConfig {
         roster,
         credentials: vec![],
@@ -448,6 +454,88 @@ impl OriginAuthority for Authority {
     fn can_publish(&self, _: PublicationId, _: Profile) -> bool {
         *self.0.borrow()
     }
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn dropped_ports_withdraw_silent_and_queued_publishers_despite_full_ingress() {
+    use crate::cluster::fabric::{edge::Change, routing::Output};
+    use pulsebeam_runtime::{
+        sync::{CancellationToken, watch},
+        time::Instant,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let host = isolated_with_limit(dir.path(), NonZeroUsize::new(3).unwrap())
+        .await
+        .unwrap();
+    let (_allowed, grant) = watch::channel(true);
+    let register = || {
+        host.publish(
+            id(1),
+            Input::Publish {
+                id: PublicationId::mint(),
+                namespace: "allowed".into(),
+                key: "data".into(),
+                profile: Profile::Opaque,
+            },
+            Authority(grant.clone()),
+            |_, _| {},
+        )
+        .unwrap()
+    };
+    let active = register();
+    let silent = register();
+    let continuing = register();
+    let subscription = Grant::subscribe(
+        Selector::new("allowed".into(), "data".into(), None).unwrap(),
+        pulsebeam_core::identity::ConnectionId::new().into(),
+        1,
+        |_| true,
+    );
+    host.submit(1, Input::Acquire(NonZeroU64::MIN, subscription), |_, _| {})
+        .unwrap();
+    for n in 0..24u32 {
+        active
+            .offer_datagram(n.into(), b"queued", Instant::now())
+            .unwrap();
+    }
+    assert_eq!(
+        continuing.offer_datagram(1u32.into(), b"full", Instant::now()),
+        Err(Refusal::Full)
+    );
+    let ended = [active.registration().clone(), silent.registration().clone()];
+    drop((active, silent));
+    let stop = CancellationToken::new();
+    let mut retired = Vec::new();
+    let mut cleared = Vec::new();
+    let driver = host.run(NonZeroU16::MIN, stop.clone(), |_, event| match event {
+        Event::Control(Output::Local(Change::Retired(ticket))) => retired.push(ticket.publication),
+        Event::Control(Output::Local(Change::Uninstall(_))) => {}
+        Event::Control(Output::Publisher(p, 0)) => cleared.push(p),
+        other => panic!("{other:?}"),
+    });
+    let (result, ()) = pulsebeam_runtime::join!(driver, async {
+        pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
+        stop.cancel();
+    });
+    result.unwrap();
+    assert_eq!(retired.len(), 2);
+    assert_eq!(cleared.len(), 2);
+    for p in ended {
+        assert!(!p.is_live());
+        assert!(retired.contains(&p.publication()));
+        assert!(cleared.contains(&p.publication()));
+    }
+    assert!(continuing.registration().is_live());
+    assert_eq!(
+        host.router(id(1))
+            .unwrap()
+            .demands()
+            .upstream(continuing.registration().publication())
+            .unwrap()
+            .1
+            .selection,
+        1
+    );
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]

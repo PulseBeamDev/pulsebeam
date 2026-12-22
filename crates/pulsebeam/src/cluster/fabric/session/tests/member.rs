@@ -232,6 +232,28 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
             origin.router(root).unwrap().region().session(2),
             Some(continuing)
         );
+        // Lose the publishing worker while the remaining child still requests P.
+        // Its last queued original must not prolong the registration.
+        let registration = publisher.registration().clone();
+        publisher.offer(qualified(6), Instant::now()).unwrap();
+        drop(publisher);
+        while mask.get() != 0
+            || left
+                .router(one)
+                .unwrap()
+                .declarations()
+                .supply(id)
+                .is_some()
+        {
+            progress.notified().await;
+        }
+        assert!(!registration.is_live());
+        assert!(left.router(one).unwrap().demands().upstream(id).is_none());
+        assert_eq!(
+            origin.router(root).unwrap().region().session(2),
+            Some(continuing)
+        );
+        assert_eq!(received.borrow().len(), 7);
         stop.cancel();
     };
     timeout(Duration::from_secs(3), async {

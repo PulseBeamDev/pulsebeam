@@ -226,6 +226,16 @@ impl Declarations {
             .cloned()
     }
 
+    pub(super) fn abandoned(&self) -> impl Iterator<Item = PublisherCutoff> + '_ {
+        self.inputs.iter().filter_map(|(&(id, _), entry)| {
+            let owner = entry.publisher.as_ref()?;
+            (owner.feedback.get()?.strong_count() == 0).then(|| PublisherCutoff {
+                id,
+                lifetime: owner.lifetime.weak(),
+            })
+        })
+    }
+
     pub(super) fn owns(&self, publisher: &PublisherCutoff) -> bool {
         self.inputs
             .get(&(publisher.id, Source::Registration))

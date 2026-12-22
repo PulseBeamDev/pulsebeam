@@ -7,14 +7,18 @@ use crate::cluster::fabric::{
     routing::{PublisherPicture, PublishingEdge},
 };
 use pulsebeam_core::fabric::Profile;
-use pulsebeam_runtime::{sync::mpsc, time::Instant};
+use pulsebeam_runtime::{
+    sync::{Notify, mpsc},
+    time::Instant,
+};
 use std::cell::Cell;
 
 #[allow(
     clippy::disallowed_types,
-    reason = "one shared immutable grant per publisher, not per packet"
+    reason = "one immutable grant per publisher and one withdrawal wakeup per member"
 )]
-type SharedOrigin = std::sync::Arc<Origin>;
+type Shared<T> = std::sync::Arc<T>;
+type SharedOrigin = Shared<Origin>;
 
 pub const MAX_AGE: std::time::Duration = std::time::Duration::from_millis(120);
 
@@ -30,6 +34,15 @@ struct Origin {
     publisher: PublisherCutoff,
     profile: Profile,
     authority: Box<dyn OriginAuthority>,
+    withdrawals: Shared<Notify>,
+}
+
+impl Drop for Origin {
+    fn drop(&mut self) {
+        if self.publisher.is_live() {
+            self.withdrawals.notify_one();
+        }
+    }
 }
 
 impl PublishingEdge for Origin {
@@ -46,26 +59,27 @@ impl PublishingEdge for Origin {
 
 struct Pending {
     frontier: u64,
-    origin: SharedOrigin,
+    origin: std::sync::Weak<Origin>,
     image: OwnedPacket,
     arrival: Instant,
 }
 
 impl Pending {
-    fn current(&self) -> bool {
+    fn current(&self, origin: &Origin) -> bool {
         let now = Instant::now();
         now >= self.arrival
             && now.duration_since(self.arrival) < MAX_AGE
-            && self.origin.publisher.is_live()
-            && self.image.header().profile == self.origin.profile
-            && self
-                .origin
+            && origin.publisher.is_live()
+            && self.image.header().profile == origin.profile
+            && origin
                 .authority
-                .can_publish(self.origin.publisher.publication(), self.origin.profile)
-            && self.origin.authority.accepts_image(&self.image)
+                .can_publish(origin.publisher.publication(), origin.profile)
+            && origin.authority.accepts_image(&self.image)
     }
 }
 
+/// Owns the registration. Dropping the port withdraws even a silent publisher.
+#[must_use]
 pub struct Ingress {
     installations: Installations,
     origin: SharedOrigin,
@@ -114,11 +128,11 @@ impl Ingress {
     pub fn offer(&self, image: OwnedPacket, arrival: Instant) -> Result<(), Refusal> {
         let pending = Pending {
             frontier: self.installations.current(),
-            origin: self.origin.clone(),
+            origin: SharedOrigin::downgrade(&self.origin),
             image,
             arrival,
         };
-        if !pending.current() {
+        if !pending.current(&self.origin) {
             return Err(Refusal::Inactive);
         }
         let original = pending.image.original().map_err(Refusal::Invalid)?;
@@ -133,6 +147,7 @@ impl Ingress {
 }
 
 pub(super) struct Queue {
+    withdrawals: Shared<Notify>,
     pub(super) installations: Installations,
     budget: Budget,
     sender: mpsc::Sender<Pending>,
@@ -144,6 +159,7 @@ impl Queue {
         let (sender, receiver) = mpsc::channel(declarations.saturating_mul(8).min(4096));
         Self {
             installations: Installations::default(),
+            withdrawals: Shared::default(),
             budget,
             sender,
             receiver: Cell::new(Some(receiver)),
@@ -178,6 +194,7 @@ impl Host {
                 publisher,
                 profile,
                 authority: Box::new(authority),
+                withdrawals: self.ingress.withdrawals.clone(),
             });
             declarations
                 .attach_feedback(id, SharedOrigin::downgrade(&origin))
@@ -193,6 +210,19 @@ impl Host {
         })
     }
 
+    fn withdraw_abandoned(&self, mut emit: impl FnMut(u64, Event<'_>)) {
+        // One wake covers all abandoned ports, independently of media
+        // capacity. Release the router borrow before reentrant callbacks.
+        for (&local, router) in &self.routers {
+            let abandoned: Vec<_> = router.borrow().declarations().abandoned().collect();
+            for publisher in abandoned {
+                if let Err(error) = self.submit(local, Input::Unpublish(publisher), &mut emit) {
+                    emit(local, Event::Failure(error));
+                }
+            }
+        }
+    }
+
     pub(super) fn drive_ingress(
         &self,
         mut emit: impl FnMut(u64, Event<'_>),
@@ -203,21 +233,28 @@ impl Host {
             .take()
             .ok_or_else(|| anyhow::anyhow!("Fabric ingress already started"))?;
         Ok(async move {
-            while let Some(pending) = receiver.recv().await {
-                if pending.current() {
-                    let origin = &pending.origin;
-                    if let Err(error) = self.originate_at(
+            loop {
+                let pending = pulsebeam_runtime::select! {
+                    biased;
+                    () = self.ingress.withdrawals.notified() => {
+                        self.withdraw_abandoned(&mut emit);
+                        continue;
+                    }
+                    packet = receiver.recv() => packet.ok_or_else(||anyhow::anyhow!("Fabric ingress stopped"))?,
+                };
+                if let Some(origin) = pending.origin.upgrade()
+                    && pending.current(&origin)
+                    && let Err(error) = self.originate_at(
                         pending.frontier,
                         origin.local,
                         &origin.publisher,
                         &pending.image,
                         &mut emit,
-                    ) {
-                        emit(origin.local, Event::Failure(error));
-                    }
+                    )
+                {
+                    emit(origin.local, Event::Failure(error));
                 }
             }
-            anyhow::bail!("Fabric ingress stopped")
         })
     }
 }
