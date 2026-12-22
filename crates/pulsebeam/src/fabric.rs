@@ -160,8 +160,8 @@ impl Gate {
         }
     }
 
-    fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+    fn close(&self) -> bool {
+        !self.closed.swap(true, Ordering::AcqRel)
     }
 
     fn is_live(&self) -> bool {
@@ -483,6 +483,16 @@ impl Source {
             .is_none_or(|port| port.owner.grant.current(unix_now))
     }
 
+    /// The controller can withdraw an encoding before the endpoint worker
+    /// drops its publisher. Only the first cutoff owes the actor retirement.
+    pub(crate) fn fence(&self) {
+        if self.0.gate.close()
+            && let Some(lifecycle) = self.0.lifecycle.upgrade()
+        {
+            lifecycle.retire(Change::RetireSource(self.0.key));
+        }
+    }
+
     pub(crate) fn request_sweep(&self) {
         if let Some(lifecycle) = self.0.lifecycle.upgrade() {
             lifecycle.request_sweep();
@@ -740,12 +750,7 @@ impl Publisher {
     }
 
     pub(crate) fn fence(&self) {
-        if self.source.is_live() {
-            self.source.0.gate.close();
-            self.actor
-                .lifecycle
-                .retire(Change::RetireSource(self.source.0.key));
-        }
+        self.source.fence();
     }
 }
 

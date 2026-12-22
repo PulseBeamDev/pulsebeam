@@ -772,6 +772,130 @@ async fn direct_interest_reaches_the_authorized_tail_of_a_shared_selector() {
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn publisher_renewal_fences_held_writes_before_worker_cleanup() {
+    use crate::fabric::{
+        Control, Emission, RtpSourceEncoding, WritePermit, subscriber::Subscriber,
+    };
+    use pulsebeam_runtime::rt::ManagedService;
+    let mut actor = actor();
+    let room = RoomId::new("sdp-scope").unwrap();
+    let scope = ProjectRoomKey::fixture(room);
+    let publisher = ParticipantId::new("publisher").unwrap();
+    let connection = connection_id(1);
+    let wall = SystemTime::now();
+    let now = pulsebeam_runtime::time::Instant::now();
+    let lease = AuthorizationLease::fixture(scope.into(), publisher);
+    let mut replacement = *lease.authority.clone();
+    let transport = actor.core.reserve_transport(SocketId::new(0));
+    actor
+        .commit_reserved_candidate(
+            publisher,
+            room,
+            transport,
+            connection,
+            lease,
+            SignalingProtocol::State,
+            wall,
+        )
+        .unwrap();
+    let mut endpoint = native_endpoint(&mut actor, connection, publisher, room);
+    let mut install = |label, primary: u32| {
+        let track = source(room, publisher, connection, TrackKind::Audio, label);
+        let meta = track.meta().clone();
+        actor.handle_endpoint_event((connection, EndpointEvent::TrackPublished(track)));
+        let (control, origin, driver) = Control::fixture(meta.id);
+        let sender = origin
+            .publisher(
+                Emission::new(pulsebeam_core::fabric::Profile::Opus, &[]).unwrap(),
+                None,
+            )
+            .unwrap();
+        actor.handle_endpoint_event((
+            connection,
+            EndpointEvent::LocalFabricRtpSourceReady {
+                meta: meta.clone(),
+                encoding: RtpSourceEncoding {
+                    primary: primary.into(),
+                    rid: None,
+                    payload_type: 111_u8.into(),
+                },
+                source: sender.source(),
+            },
+        ));
+        assert!(
+            actor
+                .lifecycle
+                .network_publisher(scope, meta.id, &actor.core.registry)
+                .is_some()
+        );
+        let viewer = connection_id(2);
+        let (sink, receiver) = control.subscriber(viewer, None).unwrap();
+        let authority = control
+            .try_install(sender.origin(), &sink, Subscriber::new(viewer, meta.id))
+            .unwrap();
+        let mut service = ManagedService::without_socket(driver);
+        crate::fabric::turn(&mut service);
+        let permit = WritePermit {
+            authority,
+            parent: None,
+            expires: None,
+        };
+        assert!(permit.is_live());
+        (meta.id, permit, (origin, sender, receiver, service))
+    };
+    let (mic, kept, _mic) = install("mic", 1);
+    let (fx, removed, _fx) = install("fx", 2);
+    let ResourcePermissions::Grants { grants, .. } = permissions(
+        vec![Action::Publish],
+        None,
+        Some(GrantKind::Audio),
+        Some("mic"),
+    ) else {
+        unreachable!()
+    };
+    replacement.grants = grants;
+    let renew = |actor: &mut ControllerActor, authorization, expected_revision| {
+        actor.replace_authorization(
+            ReplaceAuthorization {
+                authorization,
+                connection_id: connection,
+                expected_revision,
+            },
+            wall,
+            now,
+        )
+    };
+    assert!(renew(&mut actor, replacement.clone(), 2).is_err());
+    assert!(kept.is_live() && removed.is_live());
+    assert_eq!(renew(&mut actor, replacement.clone(), 1).unwrap(), 2);
+    assert!(removed.authority.grant().is_live());
+    assert!(!removed.is_live());
+    assert!(kept.is_live());
+    assert_eq!(endpoint.grant_update(), Some((2, replacement.expiry)));
+    replacement.grants = full_grants("*");
+    assert_eq!(renew(&mut actor, replacement, 2).unwrap(), 3);
+    assert!(!removed.is_live());
+    assert!(
+        actor
+            .lifecycle
+            .network_publisher(scope, fx, &actor.core.registry)
+            .is_none()
+    );
+    actor
+        .lifecycle
+        .unpublish(
+            EndpointKey {
+                room: scope,
+                participant: publisher,
+            },
+            mic,
+            &actor.core.registry,
+        )
+        .unwrap();
+    assert!(!kept.is_live());
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn exact_subscriptions_revoke_only_denied_grants_and_never_reopen_them() {
     let mut actor = actor_with_sockets(2);
     let room = RoomId::new("sdp-scope").unwrap();

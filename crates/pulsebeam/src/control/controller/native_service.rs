@@ -1081,6 +1081,13 @@ impl ControllerActor {
             ),
             Err(_) => Err(crate::control::native::OutputError::InvalidObservation),
         };
+        // Fence held packets before the new expiry can extend worker authority.
+        if result.is_ok()
+            && let Some(endpoint) = super::endpoint_for_authorization(&lease.authority)
+        {
+            self.lifecycle
+                .fence_denied_publications(endpoint, connection, lease.permissions());
+        }
         let native = self
             .finish_native_observation(connection, result.map(|_| ()))
             .ok_or(ControllerError::GrantGone)?;

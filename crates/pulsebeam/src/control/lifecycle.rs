@@ -555,7 +555,11 @@ impl TrackLifecycle {
         let withdraw_import = self.ingress_scope(identity);
         self.stage_track_removal(identity, registry, &mut stager);
 
-        self.local_rtp_sources.remove(&identity);
+        if let Some(sources) = self.local_rtp_sources.remove(&identity) {
+            for source in sources {
+                source.capability.fence();
+            }
+        }
         self.transit.remove(&identity);
         self.routed_ingress.remove(&identity);
         let removed = self.topology.unpublish(identity);
@@ -602,6 +606,29 @@ impl TrackLifecycle {
 
     pub(super) fn room_catalog_version(&self, room: ProjectRoomKey) -> u64 {
         self.topology.room_catalog_version(room)
+    }
+
+    pub(super) fn fence_denied_publications(
+        &self,
+        endpoint: EndpointKey,
+        connection: ConnectionId,
+        permissions: &ResourcePermissions,
+    ) {
+        // Walk only this native publisher's bounded index, not its viewers.
+        for track in self.publisher_sources(endpoint.room, endpoint.participant, connection) {
+            if !permissions.allows_source(
+                pulsebeam_core::auth::grants::Action::Publish,
+                None,
+                track,
+            ) && let Some(sources) = self
+                .local_rtp_sources
+                .get(&TrackAncestry::from_track(track))
+            {
+                for source in sources {
+                    source.capability.fence();
+                }
+            }
+        }
     }
 
     pub(super) fn publisher_sources(
