@@ -273,6 +273,7 @@ fn invalid_rosters_and_underprovisioned_paths_fail_before_use() {
     });
     reject(|c| c.links[0].idle_ms = c.links[0].silence_ms);
     reject(|c| c.links[0].epoch_ssrcs = NonZeroUsize::MIN);
+    reject(|c| c.links[0].epoch_ssrcs = NonZeroUsize::new(64).unwrap());
 }
 
 #[test]

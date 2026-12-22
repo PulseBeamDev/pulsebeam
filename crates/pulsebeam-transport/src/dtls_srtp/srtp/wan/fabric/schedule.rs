@@ -81,9 +81,12 @@ impl Reporting {
         metrics.min(usize::try_from(retained).unwrap_or(0))
     }
 
-    pub fn supports_duplex(self, per_direction: usize, ceiling: usize) -> bool {
-        let members = (per_direction as u64).saturating_mul(2).saturating_add(2);
-        self.positions(members, per_direction, 48, ceiling) > 0
+    /// Either side can replace all of its bindings before the first retired
+    /// member ages out. Retirements spend reporter share, but no longer need
+    /// fresh metrics or transmission history.
+    pub fn supports_duplex(self, active: usize, epoch: usize, ceiling: usize) -> bool {
+        let members = (epoch as u64).saturating_mul(2).saturating_add(2);
+        active <= epoch && self.positions(members, active, 48, ceiling) > 0
     }
 }
 

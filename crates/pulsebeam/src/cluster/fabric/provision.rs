@@ -219,8 +219,11 @@ impl Manifest {
         let required = self.normal_bps.max(self.failover_bps);
         for link in self.links {
             ensure!(
-                link.reporting()?
-                    .supports_duplex(link.active_ssrcs.get(), usize::from(self.ceiling)),
+                link.reporting()?.supports_duplex(
+                    link.active_ssrcs.get(),
+                    link.epoch_ssrcs.get(),
+                    usize::from(self.ceiling)
+                ),
                 "insufficient Fabric reporter bandwidth or feedback retention"
             );
             let [a, b] = link.ends;

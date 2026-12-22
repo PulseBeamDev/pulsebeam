@@ -71,6 +71,146 @@ fn appendix_b_reporter_shares_include_paused_sources_and_expire_retirements() {
     }
 }
 
+fn load_peer(role: Role, start: Instant, ceiling: u16) -> Association {
+    let mut media = Association::new(
+        &[9; 56],
+        role,
+        "[::1]:5555".parse().unwrap(),
+        Limits {
+            active_bindings: 100,
+            epoch_bindings: 100,
+            packet_budget: Budget::new(ceiling).unwrap(),
+        },
+        start,
+        Reporting::new(NonZeroU64::new(100_000_000).unwrap(), 40, 120).unwrap(),
+    )
+    .unwrap();
+    media.schedule.random = 42;
+    media
+}
+
+#[test]
+fn duplex_admission_includes_retired_members_and_paused_repairs() {
+    let now = Instant::now();
+    for ceiling in [512, 1232] {
+        // At 100 Mbit/s with four SSRCs in each direction, the remaining
+        // reporter allowance crosses 152 IP octets between 24 and 26 members.
+        for epoch in [11, 12] {
+            let mut left = load_peer(Role::Client, now, ceiling);
+            let mut right = load_peer(Role::Server, now, ceiling);
+            let allowed = left
+                .collection
+                .policy
+                .supports_duplex(4, epoch, usize::from(ceiling));
+            assert_eq!(allowed, epoch == 11);
+            let churn = |tx: &mut Association, rx: &mut Association| {
+                for _ in 4..epoch {
+                    let b = rx.allocate(now, Profile::Opus, false).unwrap();
+                    tx.install(now, Direction::Send, b).unwrap();
+                    tx.retire(now, b.primary);
+                    rx.retire(now, b.primary);
+                }
+                for _ in 0..2 {
+                    let b = rx.allocate(now, Profile::Opus, true).unwrap();
+                    tx.install(now, Direction::Send, b).unwrap();
+                }
+            };
+            churn(&mut left, &mut right);
+            churn(&mut right, &mut left);
+            for session in [&mut left, &mut right] {
+                assert_eq!(session.schedule.share().members, 2 + 2 * epoch as u64);
+                assert_eq!(session.feedback_capacity() > 0, allowed);
+                session.schedule.expire(now + Duration::from_secs(25));
+                assert_eq!(session.schedule.share().members, 10);
+                assert!(session.feedback_capacity() > 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn appendix_b_sustained_offers_are_shed_before_protection_when_reporter_share_is_insufficient() {
+    use super::super::Pressure;
+    for ceiling in [512, 1232] {
+        for (active, paused) in [(1, 0), (4, 2), (10, 0), (20, 0), (100, 0), (1, 99)] {
+            let start = Instant::now();
+            let mut tx = load_peer(Role::Client, start, ceiling);
+            let mut rx = load_peer(Role::Server, start, ceiling);
+            let mut ids = Vec::new();
+            for _ in 0..active + paused {
+                let binding = rx.allocate(start, Profile::Opus, false).unwrap();
+                tx.install(start, Direction::Send, binding).unwrap();
+                ids.push(binding.primary);
+            }
+            let capacity = tx.feedback_capacity();
+            let expected = match (active, paused, ceiling) {
+                (1, 0, 512) => 206,
+                (1, 0, 1232) => 566,
+                (4, 2, _) => 104,
+                _ => 0,
+            };
+            assert_eq!(capacity, expected);
+            let mut next_tx = tx.control_deadline(start).unwrap();
+            let mut next_rx = rx.control_deadline(start).unwrap();
+            let mut sent = 0;
+            let mut observed = 0;
+            let mut covered = BTreeMap::new();
+            let mut peak = Duration::ZERO;
+            let mut bytes = 0;
+            let mut reports = 0;
+            let mut refused = 0;
+            // 25 collection intervals, then drain all still-useful feedback.
+            for tick in 0..14_000 {
+                let now = start + Duration::from_micros(tick * 80);
+                if tick < 12500 {
+                    let id = ids[usize::try_from(tick).unwrap() % active];
+                    if let Some(packet) = tx.submit_primary(now, id, original()).unwrap() {
+                        rx.open_rtp(now, rx.peer(), &packet.bytes).unwrap();
+                        next_rx = next_rx.min(now + Duration::from_millis(40));
+                        sent += 1;
+                    } else {
+                        assert_eq!(tx.pressure(id), Some(Pressure::Reporter));
+                        refused += 1;
+                    }
+                }
+                if now >= next_rx {
+                    if let Some(p) = rx.poll_control(now, 0).unwrap().packet {
+                        assert!(p.bytes.len() <= usize::from(ceiling));
+                        let feedback = tx.open_rtcp(now, tx.peer(), &p.bytes).unwrap();
+                        if !feedback.feedback.is_empty() {
+                            bytes += p.bytes.len() + 48;
+                            reports += 1;
+                        }
+                        for o in feedback.observations {
+                            peak = peak.max(now.duration_since(o.sent));
+                            *covered.entry(o.ssrc).or_insert(0usize) += 1;
+                            observed += 1;
+                        }
+                    }
+                    next_rx = rx.control_deadline(now).unwrap();
+                }
+                if now >= next_tx {
+                    if let Some(p) = tx.poll_control(now, 0).unwrap().packet {
+                        rx.open_rtcp(now, rx.peer(), &p.bytes).unwrap();
+                    }
+                    next_tx = tx.control_deadline(now).unwrap();
+                }
+            }
+            eprintln!(
+                "B={ceiling} active={active} paused={paused} limit={capacity} sent={sent} refused={refused} metrics={observed} peak={peak:?} reports={reports} bytes={bytes}"
+            );
+            assert_eq!(sent, 25 * 500.min(capacity * active));
+            assert_eq!(sent + refused, 12500);
+            assert_eq!(observed, sent);
+            for id in ids.iter().take(active) {
+                assert_eq!(covered.get(id).copied().unwrap_or_default(), sent / active);
+            }
+            assert!(peak < Duration::from_millis(120));
+            assert!(tx.take_stops().is_empty());
+        }
+    }
+}
+
 #[test]
 fn appendix_b_scheduled_coverage_and_staggered_admission_are_distinct() {
     for ceiling in [512, 1232] {
@@ -82,25 +222,8 @@ fn appendix_b_scheduled_coverage_and_staggered_admission_are_distinct() {
             (1, 99, (1, 560, 206), (1, 1148, 500)),
         ] {
             let start = Instant::now();
-            let make = |role| {
-                let mut media = Association::new(
-                    &[9; 56],
-                    role,
-                    "[::1]:5555".parse().unwrap(),
-                    Limits {
-                        active_bindings: 100,
-                        epoch_bindings: 100,
-                        packet_budget: Budget::new(ceiling).unwrap(),
-                    },
-                    start,
-                    Reporting::new(NonZeroU64::new(100_000_000).unwrap(), 40, 120).unwrap(),
-                )
-                .unwrap();
-                media.schedule.random = 42;
-                media
-            };
-            let mut tx = make(Role::Client);
-            let mut rx = make(Role::Server);
+            let mut tx = load_peer(Role::Client, start, ceiling);
+            let mut rx = load_peer(Role::Server, start, ceiling);
             for i in 0..active + paused {
                 let binding = rx.allocate(start, Profile::Opus, false).unwrap();
                 tx.install(start, Direction::Send, binding).unwrap();
