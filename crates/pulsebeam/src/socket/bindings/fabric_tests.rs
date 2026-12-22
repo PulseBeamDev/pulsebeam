@@ -201,6 +201,11 @@ impl DirectRtpOrigin {
         FabricRtpFixture::participant_with_sink(&mut self.execution, self.handle)
     }
 
+    #[cfg(not(feature = "sim"))]
+    pub(crate) fn apply_activity(&mut self, changes: &mut crate::socket::endpoint::Inbox) -> usize {
+        self.execution.apply_changes(self.handle, changes)
+    }
+
     pub(crate) fn take_publication(&mut self) -> Option<crate::track::Track> {
         while let Some(event) = self.execution.events.pop_front() {
             if let EndpointEvent::TrackPublished(track) = event {
@@ -339,18 +344,23 @@ impl DirectRtpFixture {
         registrar: crate::cluster::fabric::provision::Registrar,
         track: crate::track::Track,
         reports: impl IntoIterator<Item = EndpointEvent>,
-    ) -> crate::control::lifecycle::TrackLifecycle {
-        let (lifecycle, mut changes) =
+        profile: crate::control::controller::SignalingProtocol,
+    ) -> (
+        crate::control::lifecycle::TrackLifecycle,
+        crate::socket::endpoint::Inbox,
+    ) {
+        let (lifecycle, activity, mut changes) =
             crate::control::lifecycle::TrackLifecycle::fixture_member_subscriptions(
                 registrar,
                 track,
                 self.encoding,
                 self.source.clone(),
+                profile,
                 self.receiver(),
                 reports,
             );
         self.apply_changes(&mut changes);
-        lifecycle
+        (lifecycle, activity)
     }
 
     pub(crate) fn apply_changes(&mut self, changes: &mut crate::socket::endpoint::Inbox) -> usize {

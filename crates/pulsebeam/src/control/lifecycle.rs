@@ -1507,14 +1507,19 @@ mod tests {
             track: Track,
             encoding: RtpSourceEncoding,
             source: crate::fabric::Source,
+            publisher: SignalingProtocol,
             receiver: &crate::participant::Connection,
             reports: impl IntoIterator<Item = crate::socket::events::EndpointEvent>,
-        ) -> (Self, crate::socket::endpoint::Inbox) {
+        ) -> (
+            Self,
+            crate::socket::endpoint::Inbox,
+            crate::socket::endpoint::Inbox,
+        ) {
             use crate::socket::events::EndpointEvent;
             let mut registry = RoomRegistry::new();
             let meta = track.meta().clone();
             for (slot, participant, connection, profile) in [
-                (1, meta.origin, meta.connection_id, SignalingProtocol::Whip),
+                (1, meta.origin, meta.connection_id, publisher),
                 (
                     2,
                     receiver.participant_id,
@@ -1532,6 +1537,7 @@ mod tests {
                     )
                     .unwrap();
             }
+            let activity = registry.capture(meta.connection_id);
             let inbox = registry.capture(receiver.connection_id);
             let mut lifecycle = Self::with_publishers(Some(registrar));
             lifecycle.publish(track, &registry).unwrap();
@@ -1546,7 +1552,7 @@ mod tests {
                     assert!(outcome.operations.is_empty());
                 }
             }
-            (lifecycle, inbox)
+            (lifecycle, activity, inbox)
         }
     }
 
