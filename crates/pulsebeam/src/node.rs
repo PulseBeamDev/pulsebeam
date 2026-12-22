@@ -36,6 +36,34 @@ pub enum OwnershipPort {
     ),
 }
 
+struct ClientUdp {
+    sockets: Vec<pulsebeam_udp::BoundUdpSocket>,
+    advertised: Vec<SocketAddr>,
+}
+
+type Application<'a> = (
+    &'a crate::cluster::fabric::provision::Host,
+    Vec<(crate::cluster::ReceiptPeer, OwnershipPort)>,
+);
+
+struct Authority<'a> {
+    mode: crate::control::controller::OwnershipMode,
+    relay: Option<crate::log::RelayNode>,
+    member: Option<BoundMember<'a>>,
+    handoffs: Option<crate::cluster::handoff::Store>,
+}
+
+impl Authority<'_> {
+    fn standalone() -> Self {
+        Self {
+            mode: crate::control::controller::OwnershipMode::Standalone,
+            relay: None,
+            member: None,
+            handoffs: None,
+        }
+    }
+}
+
 struct BoundMember<'a> {
     host: &'a crate::cluster::fabric::provision::Host,
     peers: Vec<(crate::cluster::ReceiptPeer, OwnershipPort)>,
@@ -215,13 +243,11 @@ pub struct NodeBuilder {
     region_tree: Option<crate::cluster::RegionTree>,
     protected_base_stream_bps: Option<std::num::NonZeroU64>,
     operator_socket: bool,
-    operator_listener: Option<std::os::unix::net::UnixListener>,
     provisioned_peers: Vec<ProvisionedPeer>,
     enrolled_boot: Option<(
         crate::cluster::admission::LocalBoot,
         Vec<crate::cluster::EnrolledPeer>,
     )>,
-    publisher_handoff_store: Option<crate::cluster::handoff::Store>,
     link_control: Option<pulsebeam_runtime::sync::oneshot::Sender<crate::link::Control>>,
     http_api: Option<ListenerSource>,
     key_registry: Option<KeyRegistry>,
@@ -278,10 +304,8 @@ impl NodeBuilder {
             region_tree: None,
             protected_base_stream_bps: None,
             operator_socket: false,
-            operator_listener: None,
             provisioned_peers: Vec::new(),
             enrolled_boot: None,
-            publisher_handoff_store: None,
             link_control: None,
             http_api: None,
             key_registry: None,
@@ -521,18 +545,8 @@ impl NodeBuilder {
                 !self.operator_socket,
                 "operator socket requires provisioned cluster configuration"
             );
-            return self
-                .run_media(
-                    shutdown,
-                    crate::control::controller::OwnershipMode::Standalone,
-                    None,
-                )
-                .await;
-        };
-        use crate::{cluster::Topology, control::controller::OwnershipMode};
-        let ownership_mode = match options.topology {
-            Topology::SingleNode => OwnershipMode::Standalone,
-            Topology::MultiNode => OwnershipMode::Unavailable,
+            let udp = self.bind_client_udp().await?;
+            return self.run_bound(udp, shutdown, Authority::standalone()).await;
         };
         let has_configured_links =
             !options.ownership_peers.is_empty() || !options.enrolled_peers.is_empty();
@@ -545,9 +559,10 @@ impl NodeBuilder {
                 "operator socket requires provisioned peers and a participant key registry"
             );
         }
-        let operator_directory = self.operator_socket.then(|| options.data_dir.clone());
+        let udp = self.bind_client_udp().await?;
+        let topology = options.topology;
         let enrolled = options.enrolled_peers.clone();
-        let (mut membership, member) = crate::cluster::Service::start(options).await?;
+        let (mut membership, _member) = crate::cluster::Service::start(options).await?;
         if let Some(boot) = membership.boot.take() {
             self.region_tree
                 .as_mut()
@@ -555,34 +570,56 @@ impl NodeBuilder {
                 .begin_boot_admission(boot.member)?;
             self.enrolled_boot = Some((boot, enrolled));
         }
-        self.publisher_handoff_store = membership.handoffs.take();
-        if let Some(directory) = operator_directory {
-            self.operator_listener = Some(
-                pulsebeam_runtime::task::spawn_blocking(move || {
-                    crate::control::controller::operator::bind(&directory)
-                })
-                .await
-                .context("ownership operator initialization worker failed")??,
-            );
-        }
-        let relay_node = crate::log::RelayNode {
-            node: member.node_id(),
-            incarnation: member.generation(),
-        };
-        membership
-            .supervise(
-                self.run_media(shutdown.clone(), ownership_mode, Some(relay_node)),
-                shutdown,
-            )
+        self.run_joined(udp, shutdown, membership, topology, None)
             .await
     }
 
-    async fn run_media(
+    async fn run_joined(
         self,
+        udp: ClientUdp,
         shutdown: CancellationToken,
-        ownership_mode: crate::control::controller::OwnershipMode,
-        relay_node: Option<crate::log::RelayNode>,
+        mut membership: crate::cluster::Service,
+        topology: crate::cluster::Topology,
+        application: Option<Application<'_>>,
     ) -> Result<()> {
+        use crate::{cluster::Topology, control::controller::OwnershipMode};
+        let ownership_mode = match topology {
+            Topology::SingleNode => OwnershipMode::Standalone,
+            Topology::MultiNode => OwnershipMode::Unavailable,
+        };
+        let relay_node = crate::log::RelayNode {
+            node: membership.incarnation.node_id,
+            incarnation: membership.incarnation.generation_id,
+        };
+        let member = if let Some((host, peers)) = application {
+            let boot = host.boot();
+            anyhow::ensure!(
+                topology == Topology::MultiNode
+                    && boot.node_id() == membership.incarnation.node_id
+                    && boot.generation() == membership.incarnation.generation_id
+                    && !peers.is_empty()
+                    && membership.handoffs.is_some(),
+                "Fabric edge requires matching membership and receipt authority"
+            );
+            Some(BoundMember {
+                host,
+                peers,
+                enrollment: membership.boot.take(),
+            })
+        } else {
+            None
+        };
+        let authority = Authority {
+            mode: ownership_mode,
+            relay: Some(relay_node),
+            member,
+            handoffs: membership.handoffs.take(),
+        };
+        let node = Box::pin(self.run_bound(udp, shutdown.clone(), authority));
+        membership.supervise(node, shutdown).await
+    }
+
+    async fn bind_client_udp(&self) -> Result<ClientUdp> {
         // Default to an IPv6-any listener and disable v6-only mode so one socket can serve
         // both IPv6 and IPv4 peers.
         let local_addr = self
@@ -596,15 +633,10 @@ impl NodeBuilder {
             self.udp_mode,
         )
         .await?;
-        self.run_bound(
-            udp_sockets,
-            advertised_addrs,
-            shutdown,
-            ownership_mode,
-            relay_node,
-            None,
-        )
-        .await
+        Ok(ClientUdp {
+            sockets: udp_sockets,
+            advertised: advertised_addrs,
+        })
     }
 
     fn advertised_udp_addrs(&self) -> Result<Vec<SocketAddr>> {
@@ -652,13 +684,20 @@ impl NodeBuilder {
 
     async fn run_bound(
         self,
-        udp_sockets: Vec<pulsebeam_udp::BoundUdpSocket>,
-        advertised_addrs: Vec<SocketAddr>,
+        udp: ClientUdp,
         shutdown: CancellationToken,
-        ownership_mode: crate::control::controller::OwnershipMode,
-        relay_node: Option<crate::log::RelayNode>,
-        mut member: Option<BoundMember<'_>>,
+        authority: Authority<'_>,
     ) -> Result<()> {
+        let Authority {
+            mode: ownership_mode,
+            relay: relay_node,
+            mut member,
+            handoffs,
+        } = authority;
+        let ClientUdp {
+            sockets: udp_sockets,
+            advertised: advertised_addrs,
+        } = udp;
         let member_host = member.as_ref().map(|member| member.host);
         if let Some(bound) = &mut member {
             bound.validate()?;
@@ -675,6 +714,22 @@ impl NodeBuilder {
                     .map_err(|error| anyhow::anyhow!("Fabric application edge: {error:?}"))
             })
             .transpose()?;
+        let operator_listener = if self.operator_socket {
+            let directory = handoffs
+                .as_ref()
+                .context("operator socket requires publisher handoffs")?
+                .directory()
+                .to_owned();
+            Some(
+                pulsebeam_runtime::task::spawn_blocking(move || {
+                    crate::control::controller::operator::bind(&directory)
+                })
+                .await
+                .context("ownership operator initialization worker failed")??,
+            )
+        } else {
+            None
+        };
         let workers = udp_sockets.len();
         anyhow::ensure!(
             workers == self.workers,
@@ -867,7 +922,7 @@ impl NodeBuilder {
             publishers,
         );
         controller.set_ownership_mode(ownership_mode);
-        if let Some(store) = self.publisher_handoff_store {
+        if let Some(store) = handoffs {
             controller.set_publisher_handoff_store(store)?;
         }
         controller.set_links(links, clock_origin);
@@ -1027,7 +1082,7 @@ impl NodeBuilder {
             shutdown.child_token(),
         )));
 
-        if let Some(listener) = self.operator_listener {
+        if let Some(listener) = operator_listener {
             let registry = self.key_registry.clone().context("operator socket requires a key registry")?;
             let sender = controller_command_tx.clone();
             control_tasks.spawn(crate::control::controller::operator::serve(

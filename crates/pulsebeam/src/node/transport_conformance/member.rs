@@ -24,19 +24,18 @@ async fn node_registers_silent_sdk_publication_and_fences_it_on_shutdown() -> Re
         .await
 }
 
-async fn bind_sdk<'a>(
-    member: BoundMember<'a>,
-    handoffs: Option<crate::cluster::handoff::Store>,
-    stop: CancellationToken,
-) -> Result<(
+async fn bind_sdk() -> Result<(
     String,
     SocketAddr,
     pulsebeam_runtime::sync::oneshot::Receiver<crate::link::Control>,
-    impl Future<Output = Result<()>> + 'a,
+    NodeBuilder,
+    ClientUdp,
 )> {
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", http.local_addr()?);
-    let mut builder = NodeBuilder::new()
+    let builder = NodeBuilder::new()
+        .local_addr("127.0.0.1:0".parse()?)
+        .advertise_bound_udp()
         .workers(1)
         .rng(rand::os_rng())
         .udp_only()
@@ -48,25 +47,16 @@ async fn bind_sdk<'a>(
                 public_key: *DEVELOPMENT_API_PUBLIC_KEY,
             }],
         )?);
-    let sockets = bind_udp_sockets("[::]:0".parse()?, None, 1, builder.udp_mode).await?;
-    let remote = Family::V4.address(sockets.first().context("UDP listener")?.local_addr().port());
+    let udp = builder.bind_client_udp().await?;
+    let remote = udp.sockets.first().context("UDP listener")?.local_addr();
     let (tx, control) = pulsebeam_runtime::sync::oneshot::channel();
-    builder.publisher_handoff_store = handoffs;
-    ensure!(builder.publisher_handoff_store.is_none() == member.peers.is_empty());
-    let mode = if member.peers.is_empty() {
-        crate::control::controller::OwnershipMode::Standalone
-    } else {
-        crate::control::controller::OwnershipMode::Unavailable
-    };
-    let node = builder.with_provisioned_link_control(tx).run_bound(
-        sockets,
-        vec![remote],
-        stop,
-        mode,
-        None,
-        Some(member),
-    );
-    Ok((endpoint, remote, control, Box::pin(node)))
+    Ok((
+        endpoint,
+        remote,
+        control,
+        builder.with_provisioned_link_control(tx),
+        udp,
+    ))
 }
 
 async fn agent(endpoint: &str, participant: &str) -> Result<Agent> {
@@ -88,16 +78,19 @@ async fn exercise() -> Result<()> {
     )
     .await?;
     let stop = CancellationToken::new();
-    let (endpoint, remote, _control, node) = bind_sdk(
-        BoundMember {
-            host: &origin,
-            peers: vec![],
-            enrollment: None,
-        },
-        None,
+    let (endpoint, remote, _control, builder, udp) = bind_sdk().await?;
+    let node = Box::pin(builder.run_bound(
+        udp,
         stop.clone(),
-    )
-    .await?;
+        Authority {
+            member: Some(BoundMember {
+                host: &origin,
+                peers: vec![],
+                enrollment: None,
+            }),
+            ..Authority::standalone()
+        },
+    ));
     let agent = agent(&endpoint, "member-publisher").await?;
     let observer = NonZeroU64::MIN;
     let subscriber = NonZeroU64::try_from(2_u64)?;
@@ -307,7 +300,7 @@ async fn exchange(enrolled: bool) -> Result<()> {
     use crate::control::controller::peer_ownership::provisioned::tests::{
         control_ports, issue_control_identities, ownership_members,
     };
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in("/tmp")?;
     let dirs = ["a", "b"].map(|name| root.path().join(name));
     let paths = dirs.each_ref().map(std::path::PathBuf::as_path);
     issue_control_identities(root.path(), paths);
@@ -321,9 +314,18 @@ async fn exchange(enrolled: bool) -> Result<()> {
         paths,
         [reservations[0].local_addr()?, reservations[1].local_addr()?],
     );
+    use crate::cluster::{ActiveDeployment, Topology};
     let [
-        (mut first_service, first_host, left),
-        (mut second_service, second_host, right),
+        ActiveDeployment {
+            membership: first_service,
+            host: first_host,
+            peers: left,
+        },
+        ActiveDeployment {
+            membership: second_service,
+            host: second_host,
+            peers: right,
+        },
     ] = ownership_members(
         paths,
         format!("{}/{ROOM}", *DEVELOPMENT_PROJECT_ID),
@@ -336,21 +338,23 @@ async fn exchange(enrolled: bool) -> Result<()> {
         std::fs::remove_file(path.join("control-key.pem"))?;
     }
     let hosts = [first_host, second_host];
-    let first_member = BoundMember {
-        host: &hosts[0],
-        peers: vec![left],
-        enrollment: first_service.boot.take(),
-    };
-    let second_member = BoundMember {
-        host: &hosts[1],
-        peers: vec![right],
-        enrollment: second_service.boot.take(),
-    };
     let stop = CancellationToken::new();
-    let (first, addr_a, control_a, node_a) =
-        bind_sdk(first_member, first_service.handoffs.take(), stop.clone()).await?;
-    let (second, addr_b, control_b, node_b) =
-        bind_sdk(second_member, second_service.handoffs.take(), stop.clone()).await?;
+    let (first, addr_a, control_a, builder_a, udp_a) = bind_sdk().await?;
+    let (second, addr_b, control_b, builder_b, udp_b) = bind_sdk().await?;
+    let node_a = builder_a.with_operator_socket(true).run_joined(
+        udp_a,
+        stop.clone(),
+        first_service,
+        Topology::MultiNode,
+        Some((&hosts[0], left)),
+    );
+    let node_b = builder_b.run_joined(
+        udp_b,
+        stop.clone(),
+        second_service,
+        Topology::MultiNode,
+        Some((&hosts[1], right)),
+    );
     let a = agent(&first, "alice").await?;
     let b = agent(&second, "bob").await?;
     let c = agent(&second, "carol").await?;
@@ -365,6 +369,8 @@ async fn exchange(enrolled: bool) -> Result<()> {
         {
             pulsebeam_runtime::time::sleep(Duration::from_millis(10)).await;
         }
+        ensure!(paths[0].join("operator/ownership.sock").exists());
+        ensure!(!paths[1].join("operator/ownership.sock").exists());
         pulsebeam_runtime::try_join!(a.connect(), b.connect(), c.connect())?;
         a.join(ROOM.into())?;
         b.join(ROOM.into())?;
@@ -511,12 +517,7 @@ async fn exchange(enrolled: bool) -> Result<()> {
         }
         anyhow::Ok(())
     };
-    let nodes = async {
-        pulsebeam_runtime::try_join!(
-            first_service.supervise(node_a, stop.clone()),
-            second_service.supervise(node_b, stop.clone())
-        )
-    };
+    let nodes = async { pulsebeam_runtime::try_join!(node_a, node_b) };
     pulsebeam_runtime::pin!(nodes);
     let result = pulsebeam_runtime::select! {
         result = &mut nodes => bail!("nodes exited before exchange: {result:?}"),

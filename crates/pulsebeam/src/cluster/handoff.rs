@@ -170,6 +170,11 @@ impl Store {
     }
 
     #[cfg(not(all(test, feature = "cluster-tests")))]
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    #[cfg(not(all(test, feature = "cluster-tests")))]
     pub(crate) fn fences(&self) -> Fences {
         Fences(self.records.clone())
     }

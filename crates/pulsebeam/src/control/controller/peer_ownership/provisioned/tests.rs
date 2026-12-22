@@ -42,13 +42,7 @@ pub(crate) async fn ownership_members(
     namespace: String,
     enrolled: bool,
     ports: [cluster::OwnershipTls; 2],
-) -> anyhow::Result<
-    [(
-        cluster::Service,
-        cluster::fabric::provision::Host,
-        (ReceiptPeer, cluster::OwnershipChannel),
-    ); 2],
-> {
+) -> anyhow::Result<[cluster::ActiveDeployment; 2]> {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use cluster::{MembershipOptions, fabric::session::fixture::loopback_config};
     let gossip_a = std::net::UdpSocket::bind("[::1]:0")?;
@@ -225,12 +219,12 @@ qualified_bps = 100000000
             first.membership.finish().await?;
             drop(first.host);
         }
-        let mut active = prepared.start(options).await?;
+        let active = prepared.start(options).await?;
         assert_eq!(
             active.host.boot().generation(),
             slots[i].1.get() + u64::from(enrolled && i == 0)
         );
-        anyhow::Ok((active.membership, active.host, active.peers.pop().unwrap()))
+        anyhow::Ok(active)
     };
     Ok([start(0, a, gossip_a).await?, start(1, b, gossip_b).await?])
 }
@@ -241,7 +235,18 @@ async fn admitted_ownership_boot_fences_the_old_lane_even_if_the_new_lane_closed
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let paths = dirs.each_ref().map(tempfile::TempDir::path);
     issue_control_identities(paths[0], paths);
-    let [(mut service, local, (peer, _)), (other, remote, _)] = ownership_members(
+    let [
+        cluster::ActiveDeployment {
+            membership: mut service,
+            host: local,
+            mut peers,
+        },
+        cluster::ActiveDeployment {
+            membership: other,
+            host: remote,
+            ..
+        },
+    ] = ownership_members(
         paths,
         "test".into(),
         true,
@@ -257,6 +262,7 @@ async fn admitted_ownership_boot_fences_the_old_lane_even_if_the_new_lane_closed
     let first = NonZeroU64::new(remote.boot().generation()).unwrap();
     let next = first.checked_add(1).unwrap();
     let boot = service.boot.take().unwrap();
+    let (peer, _) = peers.pop().unwrap();
     let mut roster = [(peer, ())];
     let minimum = roster[0].0.local.1;
     roster[0].0.authority_epoch = [3; 16];

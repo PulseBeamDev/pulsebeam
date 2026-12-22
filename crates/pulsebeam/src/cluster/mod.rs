@@ -122,6 +122,7 @@ impl MemberBoot {
 }
 
 pub struct Service {
+    pub(crate) incarnation: Incarnation,
     shutdown: CancellationToken,
     task: Option<JoinHandle<Result<()>>>,
     #[cfg(all(test, feature = "cluster-tests"))]
@@ -419,6 +420,7 @@ impl Service {
         tracing::info!(node_id = %incarnation.node_id, generation = incarnation.generation_id, gossip = %incarnation.gossip_advertise_addr, "cluster membership started (trusted network only)");
         Ok((
             Self {
+                incarnation,
                 shutdown,
                 task: Some(task),
                 #[cfg(all(test, feature = "cluster-tests"))]
@@ -653,6 +655,8 @@ mod tests {
                 Service::start_bound(config, identity, None, None, Box::new(socket))
                     .await
                     .unwrap();
+            assert_eq!(service.incarnation.node_id, member.node_id());
+            assert_eq!(service.incarnation.generation_id, member.generation());
             drop(member);
             assert!(identity::Identity::allocate(dir.path()).is_err());
             assert_eq!(

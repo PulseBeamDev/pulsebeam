@@ -934,12 +934,12 @@ async fn run(candidate: DataWitness) -> Result<()> {
     };
     let advertised = builder.advertised_udp_addrs()?;
     let mut node = pulsebeam_runtime::task::spawn_local(builder.run_bound(
-        sockets,
-        advertised,
+        ClientUdp {
+            sockets,
+            advertised,
+        },
         shutdown.clone(),
-        crate::control::controller::OwnershipMode::Standalone,
-        None,
-        None,
+        Authority::standalone(),
     ));
     let mut node_observed = false;
     let mut agents = Vec::new();
