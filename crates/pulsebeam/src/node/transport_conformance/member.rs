@@ -305,6 +305,16 @@ async fn exchange(enrolled: bool) -> Result<()> {
     let dirs = ["a", "b"].map(|name| root.path().join(name));
     let paths = dirs.each_ref().map(std::path::PathBuf::as_path);
     issue_control_identities(root.path(), paths);
+    let loopback = "[::1]:0".parse()?;
+    let reservations = [
+        bind_tcp_listener(loopback).await?,
+        bind_tcp_listener(loopback).await?,
+    ];
+    let ports = control_ports(
+        root.path(),
+        paths,
+        [reservations[0].local_addr()?, reservations[1].local_addr()?],
+    );
     let [
         (mut first_service, first_host, left),
         (mut second_service, second_host, right),
@@ -312,27 +322,18 @@ async fn exchange(enrolled: bool) -> Result<()> {
         paths,
         format!("{}/{ROOM}", *DEVELOPMENT_PROJECT_ID),
         enrolled,
+        ports,
     )
     .await?;
     let hosts = [first_host, second_host];
-    let loopback = "[::1]:0".parse()?;
-    let reservations = [
-        bind_tcp_listener(loopback).await?,
-        bind_tcp_listener(loopback).await?,
-    ];
-    let [first_port, second_port] = control_ports(
-        root.path(),
-        paths,
-        [reservations[0].local_addr()?, reservations[1].local_addr()?],
-    );
     let first_member = BoundMember {
         host: &hosts[0],
-        peers: vec![(left, first_port)],
+        peers: vec![left],
         enrollment: first_service.boot.take(),
     };
     let second_member = BoundMember {
         host: &hosts[1],
-        peers: vec![(right, second_port)],
+        peers: vec![right],
         enrollment: second_service.boot.take(),
     };
     let stop = CancellationToken::new();

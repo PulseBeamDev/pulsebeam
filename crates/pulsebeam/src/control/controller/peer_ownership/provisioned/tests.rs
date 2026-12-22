@@ -41,11 +41,12 @@ pub(crate) async fn ownership_members(
     dirs: [&Path; 2],
     namespace: String,
     enrolled: bool,
+    ports: [cluster::OwnershipTls; 2],
 ) -> anyhow::Result<
     [(
         cluster::Service,
         cluster::fabric::provision::Host,
-        ReceiptPeer,
+        (ReceiptPeer, cluster::OwnershipTls),
     ); 2],
 > {
     use cluster::{BootPolicy, Startup, fabric::session::fixture::loopback_config};
@@ -63,13 +64,21 @@ pub(crate) async fn ownership_members(
     });
     let keys = [11, 12].map(|n| ApiSigningKey::from_seed([n; 32]));
     let start = async |i: usize, config: cluster::fabric::provision::MemberConfig| {
-        let peer = ReceiptPeer {
-            local: slots[i],
-            remote: slots[1 - i],
+        let receipt_key_file = dirs[i].join("issuer.key");
+        std::fs::write(&receipt_key_file, keys[i].to_secret_string())?;
+        let ownership = cluster::OwnershipConfig {
+            local_node: slots[i].0,
+            local_generation: slots[i].1,
             authority_epoch: EPOCH,
-            receipt_key: keys[i].clone(),
-            peer_receipt_key: keys[1 - i].public_key(),
+            receipt_key_file,
+            peers: vec![cluster::OwnershipPeer {
+                node: slots[1 - i].0,
+                generation: slots[1 - i].1,
+                receipt_key: keys[1 - i].public_key(),
+                tls: ports[i].clone(),
+            }],
         };
+        let (peer, tls) = ownership.load(&config.roster)?.pop().unwrap();
         let listen = std::net::UdpSocket::bind("[::1]:0")?.local_addr()?;
         let startup = Startup {
             cluster_id: REGION.into(),
@@ -104,7 +113,7 @@ pub(crate) async fn ownership_members(
             peer.local.1.get() + u64::from(enrolled && i == 0)
         );
         let host = config.start(boot).await?;
-        anyhow::Ok((service, host, peer))
+        anyhow::Ok((service, host, (peer, tls)))
     };
     Ok([start(0, a).await?, start(1, b).await?])
 }
@@ -113,10 +122,16 @@ pub(crate) async fn ownership_members(
 async fn admitted_ownership_boot_fences_the_old_lane_even_if_the_new_lane_closed() {
     use cluster::admission::BootSession;
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let [(mut service, local, peer), (other, remote, _)] = ownership_members(
-        dirs.each_ref().map(tempfile::TempDir::path),
+    let paths = dirs.each_ref().map(tempfile::TempDir::path);
+    let [(mut service, local, (peer, _)), (other, remote, _)] = ownership_members(
+        paths,
         "test".into(),
         true,
+        control_ports(
+            paths[0],
+            paths,
+            ["[::1]:9001".parse().unwrap(), "[::1]:9002".parse().unwrap()],
+        ),
     )
     .await
     .unwrap();

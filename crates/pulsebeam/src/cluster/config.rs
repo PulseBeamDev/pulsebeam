@@ -21,6 +21,113 @@ use super::{
 
 pub(crate) const MAX_PROVISIONED_PEERS: usize = 16;
 
+/// A single receipt issuer and its directly authenticated peers. Membership
+/// generations are exact for fixed deployments and minima for enrolled ones.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnershipConfig {
+    pub local_node: NodeId,
+    pub local_generation: NonZeroU64,
+    #[serde(deserialize_with = "receipt_epoch")]
+    pub authority_epoch: [u8; 16],
+    pub receipt_key_file: PathBuf,
+    pub peers: Vec<OwnershipPeer>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnershipPeer {
+    pub node: NodeId,
+    pub generation: NonZeroU64,
+    pub receipt_key: ApiPublicKey,
+    pub tls: OwnershipTls,
+}
+
+fn receipt_epoch<'de, D: serde::Deserializer<'de>>(input: D) -> Result<[u8; 16], D::Error> {
+    parse_hex(&String::deserialize(input)?)
+        .ok_or_else(|| serde::de::Error::custom("expected 32 hexadecimal ownership epoch digits"))
+}
+
+impl OwnershipConfig {
+    /// Read on the provisioning worker before reserving a membership generation.
+    pub fn load(
+        self,
+        roster: &super::fabric::provision::Manifest,
+    ) -> Result<Vec<(ReceiptPeer, OwnershipTls)>> {
+        ensure!(
+            (1..=MAX_PROVISIONED_PEERS).contains(&self.peers.len()),
+            "invalid ownership peer count"
+        );
+        OwnershipTls::validate_ports(self.peers.iter().map(|peer| &peer.tls))?;
+        let authority_epoch = self.authority_epoch;
+        ensure!(
+            authority_epoch != [0; 16],
+            "empty ownership authority epoch"
+        );
+        let mut edges: BTreeSet<_> = roster
+            .routers
+            .iter()
+            .filter(|r| r.edge)
+            .map(|r| r.member)
+            .collect();
+        ensure!(
+            edges.remove(&self.local_node),
+            "ownership issuer requires a local application edge"
+        );
+        let local_routers: BTreeSet<_> = roster
+            .routers
+            .iter()
+            .filter(|r| r.member == self.local_node)
+            .map(|r| r.id)
+            .collect();
+        let receipt_key = read_receipt_key(&self.receipt_key_file)?;
+        let mut keys = BTreeSet::from([*receipt_key.public_key().as_bytes()]);
+        self.peers
+            .into_iter()
+            .map(|peer| {
+                ensure!(
+                    edges.remove(&peer.node),
+                    "missing or repeated ownership application edge"
+                );
+                ensure!(
+                    keys.insert(*peer.receipt_key.as_bytes()),
+                    "ownership receipt keys must be distinct"
+                );
+                ensure!(
+                    !roster
+                        .links
+                        .iter()
+                        .flat_map(|link| link.ends)
+                        .any(|end| end.tcp == peer.tls.endpoint
+                            || end.tcp == peer.tls.listen
+                            || (local_routers.contains(&end.router)
+                                && listeners_overlap(end.tcp, peer.tls.listen))),
+                    "ownership and Fabric TCP endpoints must be distinct"
+                );
+                Ok((
+                    ReceiptPeer {
+                        local: (self.local_node, self.local_generation),
+                        remote: (peer.node, peer.generation),
+                        authority_epoch,
+                        receipt_key: receipt_key.clone(),
+                        peer_receipt_key: peer.receipt_key,
+                    },
+                    peer.tls,
+                ))
+            })
+            .collect()
+    }
+}
+
+fn read_receipt_key(path: &Path) -> Result<ApiSigningKey> {
+    let signing_key =
+        zeroize::Zeroizing::new(read_identity_file(path).context("reading receipt signing key")?);
+    std::str::from_utf8(&signing_key)
+        .ok()
+        .and_then(|key| key.trim().parse().ok())
+        .context("receipt signing key must be base64url PKCS#8")
+}
+
 /// Receipt authority is pinned to the committed boot, not to a media session.
 pub struct ReceiptPeer {
     pub local: (NodeId, NonZeroU64),
@@ -131,8 +238,11 @@ impl RegionalControlConfig {
     }
 }
 
+fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+}
+
 impl OwnershipTls {
-    #[cfg(not(feature = "sim"))]
     pub(crate) fn validate_ports<'a>(ports: impl Iterator<Item = &'a Self>) -> Result<()> {
         let mut listeners = BTreeSet::new();
         let mut endpoints = BTreeSet::new();
@@ -144,9 +254,13 @@ impl OwnershipTls {
                 "invalid ownership peer DNS name"
             );
             ensure!(
-                listeners.insert(port.listen) && endpoints.insert(port.endpoint),
+                !listeners
+                    .iter()
+                    .any(|&other| listeners_overlap(other, port.listen))
+                    && endpoints.insert(port.endpoint),
                 "ownership channels require distinct listeners and endpoints"
             );
+            listeners.insert(port.listen);
         }
         ensure!(
             listeners.is_disjoint(&endpoints),
@@ -377,12 +491,7 @@ impl PeerConfig {
     fn with_transport<T>(self, transport: T) -> Result<ProvisionedPeer<T>> {
         let authority_epoch = parse_hex(&self.authority_epoch)
             .context("cluster.adjacency.authority_epoch must be 32 hexadecimal digits")?;
-        let signing_key =
-            read_identity_file(&self.receipt_key_file).context("reading receipt signing key")?;
-        let receipt_key = std::str::from_utf8(&signing_key)
-            .ok()
-            .and_then(|key| key.trim().parse().ok())
-            .context("receipt signing key must be base64url PKCS#8")?;
+        let receipt_key = read_receipt_key(&self.receipt_key_file)?;
         Ok(ProvisionedPeer {
             listen: self.listen,
             local: (self.local_node, self.local_generation),
@@ -765,6 +874,7 @@ mod tests {
         check(&other).unwrap();
         for (listen, endpoint) in [
             ("[::1]:9400", "[::1]:9403"),
+            ("[::]:9400", "[::1]:9403"),
             ("[::1]:9402", "[::1]:9401"),
             ("[::1]:9401", "[::1]:9403"),
             ("[::1]:9402", "[::1]:9400"),

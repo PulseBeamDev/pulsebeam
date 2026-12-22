@@ -124,6 +124,84 @@ certificate_der = "{}"
 }
 
 #[test]
+fn ownership_requires_distinct_application_edges_and_independent_endpoints() {
+    use crate::cluster::OwnershipConfig;
+    use pulsebeam_core::auth::ApiSigningKey;
+    let (mut roster, _) = manifest();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("issuer.key");
+    let local = ApiSigningKey::from_seed([17; 32]);
+    std::fs::write(&path, local.to_secret_string()).unwrap();
+    let peer = ApiSigningKey::from_seed([18; 32]).public_key();
+    let issuer = roster.routers[0].member;
+    let remote = roster.routers[1].member;
+    let text = format!(
+        r#"
+        local_node = "{issuer}"
+        local_generation = 7
+        authority_epoch = "0123456789abcdef0123456789abcdef"
+        receipt_key_file = {path:?}
+        [[peers]]
+        node = "{remote}"
+        generation = 9
+        receipt_key = "{peer}"
+        [peers.tls]
+        listen = "[::1]:9100"
+        endpoint = "[::1]:9101"
+        peer_name = "peer.test"
+        certificate_pem = "/owner.pem"
+        private_key_pem = "/key.pem"
+        peer_ca_pem = "/ca.pem"
+        peer_certificate_der = "/peer.der"
+    "#
+    );
+    let parse = |doc: &str| toml::from_str::<OwnershipConfig>(doc).unwrap();
+    let peers = parse(&text).load(&roster).unwrap();
+    assert_eq!(peers.len(), 1);
+    let (receipt, _) = &peers[0];
+    assert_eq!(receipt.local, (issuer, NonZeroU64::new(7).unwrap()));
+    assert_eq!(receipt.remote, (remote, NonZeroU64::new(9).unwrap()));
+    assert!(receipt.receipt_key.public_key() == local.public_key());
+    assert!(receipt.peer_receipt_key == peer);
+    for bad in [
+        text.replace(&remote.to_string(), &issuer.to_string()),
+        text.replace(&peer.to_string(), &local.public_key().to_string()),
+        text.replace("]:9100", "]:3000"),
+        text.replace("[::1]:9100", "[::]:3000"),
+        text.replace("]:9101", "]:3001"),
+        text.replace("0123456789abcdef", "0000000000000000"),
+    ] {
+        assert!(parse(&bad).load(&roster).is_err());
+    }
+    let another = NodeId::new();
+    roster.routers.push(router(another, 4, 1).0);
+    let second = text
+        .split_once("[[peers]]")
+        .unwrap()
+        .1
+        .replace("]:910", "]:920");
+    let duplicate = format!("{text}\n[[peers]]{second}");
+    assert!(parse(&duplicate).load(&roster).is_err());
+    let reused = format!(
+        "{text}\n[[peers]]{}",
+        second.replace(&remote.to_string(), &another.to_string())
+    );
+    assert!(parse(&reused).load(&roster).is_err());
+    let independent = format!(
+        "{text}\n[[peers]]{}",
+        second
+            .replace(&remote.to_string(), &another.to_string())
+            .replace(
+                &peer.to_string(),
+                &ApiSigningKey::from_seed([19; 32]).public_key().to_string()
+            )
+    );
+    assert_eq!(parse(&independent).load(&roster).unwrap().len(), 2);
+    roster.routers[1].edge = false;
+    assert!(parse(&text).load(&roster).is_err());
+}
+
+#[test]
 fn high_bit_router_ids_are_not_membership_ids_and_gateway_tables_are_independent() {
     let (config, key) = manifest();
     let low = &config.routers[0];
