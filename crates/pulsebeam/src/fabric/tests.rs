@@ -390,6 +390,54 @@ async fn relay_admits_once_in_arrival_order_before_edge_reordering() {
 }
 
 #[test]
+fn local_viewers_share_one_peer_copy_even_with_a_saturated_sibling() {
+    use crate::link::wan_host::SendFixture;
+    use pulsebeam_core::fabric::wan::MediaBinding;
+    use std::num::NonZeroU32;
+
+    let (control, actor, driver) = Control::fixture(publication());
+    let mut service = ManagedService::without_socket(driver);
+    let publisher = actor.publisher(h264(), None).unwrap();
+    let source = publisher.source();
+    let mut install = |label| {
+        let binding =
+            MediaBinding::new(Profile::H264, 1, NonZeroU32::new(label).unwrap(), 4).unwrap();
+        let (mut wire, peer, template) = SendFixture::new(binding, Instant::now() + MAX_AGE);
+        let writer = wire.publisher(peer, &template);
+        let (result, mut receipt) = oneshot::channel();
+        source.export(writer.clone(), result);
+        turn(&mut service);
+        assert!(receipt.try_recv().unwrap());
+        (wire, writer)
+    };
+    let (mut blocked, _slow) = install(1);
+    let (mut shared, _fast) = install(2);
+    let mut viewers = Vec::new();
+    for n in 1..=8 {
+        let (sink, receiver) = control.subscriber(ConnectionId::new(), None).unwrap();
+        let authority = control
+            .try_install(&source, &sink, grant(&source, &sink))
+            .unwrap();
+        viewers.push((authority, receiver));
+        turn(&mut service);
+        let original = packet(n, None);
+        publisher.publish(original.clone());
+        turn(&mut service);
+        assert_eq!(shared.take(), Some(u64::from(n)));
+        assert_eq!(shared.take(), None);
+        for (_, viewer) in &mut viewers {
+            assert!(Arc::ptr_eq(
+                &viewer.try_receive().unwrap().packet,
+                &original
+            ));
+            assert!(viewer.try_receive().is_none());
+        }
+    }
+    assert_eq!(blocked.take(), Some(1));
+    assert_eq!(blocked.take(), None);
+}
+
+#[test]
 fn sibling_demand_prunes_one_shared_egress_without_attachment_translation() {
     use crate::fabric::target_demand::{MAX_LEASE, Projection, Update};
     use pulsebeam_core::{

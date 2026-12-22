@@ -1582,14 +1582,19 @@ impl Installed {
     }
 }
 
+enum Pass {
+    Transit(IngressSlot),
+    Published,
+    Edge,
+}
+
 #[allow(
     clippy::disallowed_types,
     reason = "one immutable image and DD snapshot across bounded fanout turns"
 )]
 struct Fanout {
     source: SourceKey,
-    // Only the first pass may dispatch to a relay. The slot then moves to edge ordering.
-    transit: Option<IngressSlot>,
+    pass: Pass,
     packet: SharedPacket,
     projected: u64,
     fills_hole: bool,
@@ -1606,7 +1611,7 @@ impl Fanout {
         budget: &mut usize,
         #[cfg(feature = "sim")] worker: usize,
     ) -> bool {
-        if self.transit.is_some() {
+        if !matches!(self.pass, Pass::Edge) {
             for &ordinal in publication
                 .transit_outputs
                 .range((Excluded(self.through), Included(self.frontier)))
@@ -1618,7 +1623,14 @@ impl Fanout {
                     branch.send(Instant::now(), &self.packet, None);
                 }
             }
-            return *budget > 0 || self.through == self.frontier;
+            if *budget == 0 && self.through != self.frontier {
+                return false;
+            }
+            if matches!(self.pass, Pass::Transit(_)) {
+                return true;
+            }
+            self.pass = Pass::Edge;
+            self.through = 0;
         }
         for (&ordinal, route) in publication
             .matches
@@ -1944,12 +1956,13 @@ impl Driver {
         if !released {
             // Edge recovery has separate receipts: an expired reorder slot may
             // still be filled, but no subsequent arrival can reopen transit.
-            if publication.admitted.record(packet.position)
+            if packet.image.dependencies().is_ok()
+                && publication.admitted.record(packet.position)
                 && !publication.transit_outputs.is_empty()
             {
                 self.fanout = Some(Fanout {
                     source: key,
-                    transit: Some(slot),
+                    pass: Pass::Transit(slot),
                     projected: packet.position,
                     packet,
                     fills_hole: false,
@@ -2063,11 +2076,27 @@ impl Driver {
             crate::sim_metrics::wan_repair::actor_offer(&packet, 0);
             return;
         };
-        if publication.matches.len() == publication.transit_outputs.len() {
+        // A reordered client fragment can arrive before its structure. Only
+        // the publishing edge may qualify it from the ordered source evidence.
+        // An imported original never depends on this pass.
+        let pass = if packet.parent().is_none()
+            && packet.image.dependencies().is_err()
+            && let Some(proof) = &dd
+            && let Ok(count) =
+                u8::try_from(proof.qualified.descriptor.frame_dependencies.dtis.len())
+            && let Ok(image) = packet.image.clone().with_target_count(count)
+            && publication.admitted.record(packet.position)
+            && !publication.transit_outputs.is_empty()
+        {
+            SharedPacket::make_mut(&mut packet).image = image;
+            Pass::Published
+        } else if publication.matches.len() == publication.transit_outputs.len() {
             return;
-        }
+        } else {
+            Pass::Edge
+        };
         self.fanout = Some(Fanout {
-            transit: None,
+            pass,
             source: publication.source.0.key,
             packet,
             projected,
@@ -2098,7 +2127,7 @@ impl Driver {
                 return false;
             }
             if let Some(Fanout {
-                transit: Some(slot),
+                pass: Pass::Transit(slot),
                 packet,
                 frontier,
                 ..
