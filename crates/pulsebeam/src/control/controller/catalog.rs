@@ -624,7 +624,9 @@ impl CatalogRuntime {
             Some(member::State::Pending) => {
                 // The router processes registrations on a separate turn. Do
                 // not busy-poll an empty cut or call it a completed page.
-                self.reconcile_at = now.checked_add(super::MAINTENANCE_INTERVAL);
+                if let Some(retry) = now.checked_add(super::MAINTENANCE_INTERVAL) {
+                    self.reconcile_at = Some(self.reconcile_at.map_or(retry, |due| due.min(retry)));
+                }
                 return Ok(());
             }
             Some(member::State::Incomplete) => {
