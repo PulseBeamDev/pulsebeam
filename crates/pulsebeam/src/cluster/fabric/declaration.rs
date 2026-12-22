@@ -157,6 +157,10 @@ impl Declarations {
         }
     }
 
+    pub(super) fn registration(&self, id: PublicationId) -> Option<&Declare> {
+        self.inputs.get(&(id, Source::Registration))
+    }
+
     pub fn supply(&self, id: PublicationId) -> Option<&Supply> {
         self.selected.get(&id)
     }

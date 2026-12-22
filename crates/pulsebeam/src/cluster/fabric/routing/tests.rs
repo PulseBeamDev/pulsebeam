@@ -45,6 +45,61 @@ const EDGES: [(u64, u64); 10] = [
 ];
 const VIEWER: NonZeroU64 = NonZeroU64::MAX;
 
+#[test]
+fn idle_registration_rejects_pre_join_originals_without_creating_demand() {
+    use pulsebeam_core::fabric::canonical::{Dependencies, Original};
+    let mut router = Routing::new(
+        Region::new(Roster::new(&[R], &[], &[]).unwrap(), R, NonZeroU64::MIN).unwrap(),
+        NonZeroUsize::MIN,
+        NonZeroUsize::MIN,
+        Budget::MAX,
+        false,
+        Transit::new(vec!["a".into()]).unwrap(),
+    );
+    let offer = |router: &mut Routing, n: u32, profile| {
+        let mut copies = 0;
+        let packet = Original {
+            position: n.into(),
+            profile,
+            marker: true,
+            timestamp: n,
+            dd: Dependencies::NONE,
+            payload: b"packet",
+        };
+        assert!(
+            router
+                .originate(P, packet, |_, _| copies += 1)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        copies
+    };
+    assert_eq!(offer(&mut router, 3, Profile::Av1), 0);
+    assert!(router.admission.is_empty());
+    let _ = router
+        .submit(Input::Publish {
+            id: P,
+            namespace: "a".into(),
+            key: "camera".into(),
+            profile: Profile::Av1,
+        })
+        .unwrap();
+    let selector = Selector::new("a".into(), "camera".into(), None).unwrap();
+    for n in [1, 4] {
+        assert!(router.demands().upstream(P).is_none());
+        assert_eq!(offer(&mut router, n, Profile::Av1), 0);
+        assert_eq!(offer(&mut router, n + 1, Profile::Opus), 0);
+        let _ = router.submit(subscribe(selector.clone())).unwrap();
+        assert_eq!(offer(&mut router, n, Profile::Av1), 0);
+        assert_eq!(offer(&mut router, n + 1, Profile::Av1), 1);
+        assert_eq!(offer(&mut router, n + 2, Profile::Av1), 1);
+        let _ = router.submit(Input::Release(VIEWER)).unwrap();
+    }
+    let _ = router.submit(Input::Unpublish(P)).unwrap();
+    assert!(router.admission.is_empty());
+}
+
 fn association(local: u64, peer: u64) -> Association {
     let role = if local < peer {
         Role::Client

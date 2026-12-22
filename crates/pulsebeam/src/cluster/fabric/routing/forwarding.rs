@@ -135,7 +135,10 @@ impl Routing {
         mut submit: impl FnMut(Recipient, Original<'_>),
         updates: &mut Updates,
     ) {
-        if self.demands.upstream(id).is_none() {
+        if self.demands.upstream(id).is_none()
+            && !(matches!(input, Ingress::Publisher(_))
+                && self.declarations.registration(id).is_some())
+        {
             return;
         }
         let context = self.admission.entry(id).or_insert_with(|| Context::new(id));

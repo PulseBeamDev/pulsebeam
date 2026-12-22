@@ -258,24 +258,36 @@ impl Context {
         packet: Original<'a>,
         budget: Budget,
     ) -> Option<Dispatch<'a, 'r>> {
-        let (selected, request) = demands.upstream(self.id)?;
-        let supply = declarations.supply(self.id)?;
-        if source != selected
-            || source != supply.source
-            || supply.record.declaration_id != request.declaration_id
-            || supply.record.primary_pt != u32::from(packet.profile.payload_types().ok()?[0])
-        {
+        let upstream = demands.upstream(self.id);
+        let record = match upstream {
+            Some((selected, request)) => {
+                let supply = declarations.supply(self.id)?;
+                if source != selected
+                    || source != supply.source
+                    || supply.record.declaration_id != request.declaration_id
+                {
+                    return None;
+                }
+                &supply.record
+            }
+            None if source == Source::Registration => declarations.registration(self.id)?,
+            None => return None,
+        };
+        if record.primary_pt != u32::from(packet.profile.payload_types().ok()?[0]) {
             return None;
         }
         budget.packet_len(packet, false).ok()?;
-        self.admitted
-            .record(packet.position.get())
-            .then_some(Dispatch {
-                id: self.id,
-                packet,
-                declarations,
-                demands,
-            })
+        // A live publisher may produce without viewers. Consume N before
+        // checking for outputs so a delayed duplicate cannot serve a new join.
+        if !self.admitted.record(packet.position.get()) || upstream.is_none() {
+            return None;
+        }
+        Some(Dispatch {
+            id: self.id,
+            packet,
+            declarations,
+            demands,
+        })
     }
 }
 

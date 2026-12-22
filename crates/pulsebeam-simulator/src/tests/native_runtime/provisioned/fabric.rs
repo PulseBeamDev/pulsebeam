@@ -228,7 +228,7 @@ async fn exercise(
         progress.notify_one();
     };
     let submit = |input| host.submit(local, input, emit).unwrap();
-    let original_time = std::cell::OnceCell::new();
+    let original_times = [const { std::cell::OnceCell::new() }; 2];
     let send = |n: u32| {
         if source.profile == Profile::Opaque {
             let mut datagram = Vec::with_capacity(channel.wire_budget());
@@ -246,10 +246,10 @@ async fn exercise(
             };
             if n < 4 {
                 let now = || u32::try_from(elapsed().as_millis()).unwrap();
-                let at = if n == 2 {
-                    *original_time.get_or_init(now)
-                } else {
-                    now()
+                let at = match n {
+                    1 => *original_times[0].get_or_init(now),
+                    2 => *original_times[1].get_or_init(now),
+                    _ => now(),
                 };
                 let mut body = at.to_be_bytes().to_vec();
                 body.extend_from_slice(source.payload);
@@ -361,6 +361,8 @@ async fn exercise(
             progress.notified().await;
         }
         let first = binding();
+        // Re-offering an original seen while idle cannot reopen admission.
+        send(1);
         send(2);
         while delivered.borrow().is_empty() {
             progress.notified().await;
