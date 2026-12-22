@@ -22,7 +22,12 @@ fn association(role: Role) -> Association {
             packet_budget: Budget::MAX,
         },
         pulsebeam_runtime::time::Instant::now().into_std(),
-        std::num::NonZeroU64::new(100_000_000).unwrap(),
+        pulsebeam_transport::dtls_srtp::wan::fabric::Reporting::new(
+            std::num::NonZeroU64::new(100_000_000).unwrap(),
+            40,
+            120,
+        )
+        .unwrap(),
     )
     .unwrap()
 }

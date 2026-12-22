@@ -26,7 +26,7 @@ fn association(role: Role, budget: Budget) -> Association {
             ..LIMITS
         },
         Instant::now(),
-        std::num::NonZeroU64::new(100_000_000).unwrap(),
+        Reporting::new(std::num::NonZeroU64::new(100_000_000).unwrap(), 40, 120).unwrap(),
     )
     .unwrap()
 }

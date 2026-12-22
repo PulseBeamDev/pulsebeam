@@ -14,7 +14,7 @@ use pulsebeam_runtime::{
 };
 use pulsebeam_transport::dtls_srtp::wan::{
     Limits,
-    fabric::{Association, Role as MediaRole},
+    fabric::{Association, Reporting, Role as MediaRole},
 };
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
@@ -313,7 +313,7 @@ impl Session {
         &mut self,
         active: usize,
         epoch: usize,
-        session_bps: std::num::NonZeroU64,
+        reporting: Reporting,
     ) -> Result<Association> {
         let mut material = Zeroizing::new([0; 56]);
         self.export_srtp(&mut material)?;
@@ -332,7 +332,7 @@ impl Session {
             self.remote_udp(),
             limits,
             self.activated.into_std(),
-            session_bps,
+            reporting,
         )
         .map_err(|error| anyhow::anyhow!("Fabric media setup: {error:?}"))
     }
@@ -343,12 +343,12 @@ impl Session {
         mut self,
         active_ssrcs: usize,
         epoch_ssrcs: usize,
-        session_bps: std::num::NonZeroU64,
+        reporting: Reporting,
         output: mpsc::Receiver<Body>,
         apply: impl FnMut(Body) -> Result<()>,
         media: impl AsyncFnOnce(&mut Association) -> Result<()>,
     ) -> Result<()> {
-        let mut association = self.association(active_ssrcs, epoch_ssrcs, session_bps)?;
+        let mut association = self.association(active_ssrcs, epoch_ssrcs, reporting)?;
         pulsebeam_runtime::select! {
             biased;
             result = self.run(output, apply) => result,

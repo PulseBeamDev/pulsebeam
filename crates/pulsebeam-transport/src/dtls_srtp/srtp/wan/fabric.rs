@@ -12,13 +12,15 @@ use pulsebeam_core::fabric::{
 };
 use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroU32};
 
+mod collection;
 mod correlation;
 mod reports;
 mod schedule;
 mod statistics;
+pub use collection::Reporting;
 pub use correlation::{Control, Feedback};
-pub use reports::{Batch, Metrics};
-pub use schedule::Pending;
+pub use reports::Batch;
+use reports::Metrics;
 use statistics::{Receiver, Sender};
 use std::time::Instant;
 
@@ -51,6 +53,7 @@ impl Role {
 
 pub struct Association {
     schedule: schedule::Schedule,
+    collection: collection::Collection,
     role: Role,
     peer: SocketAddr,
     limits: Limits,
@@ -82,7 +85,7 @@ impl Association {
         peer: SocketAddr,
         limits: Limits,
         activated: Instant,
-        session_bps: std::num::NonZeroU64,
+        reporting: Reporting,
     ) -> Result<Self, Error> {
         if limits.active_bindings == 0
             || limits.active_bindings > limits.epoch_bindings
@@ -119,10 +122,11 @@ impl Association {
         Ok(Self {
             schedule: schedule::Schedule::new(
                 activated,
-                session_bps,
+                reporting.session_bps,
                 role.reporter(),
                 peer.is_ipv6(),
             )?,
+            collection: collection::Collection::new(activated, reporting),
             cname,
             role,
             peer,
@@ -206,6 +210,18 @@ impl Association {
             return Err(Error::Binding);
         }
         let primary = NonZeroU32::new(binding.primary).ok_or(Error::Binding)?;
+        let pending = if direction == Direction::Receive {
+            let policy = self.collection.policy;
+            let primary =
+                collection::Source::new(policy, binding.primary, binding.repair.is_some())?;
+            let repair = binding
+                .repair
+                .map(|id| collection::Source::new(policy, id, false))
+                .transpose()?;
+            Some((primary, repair))
+        } else {
+            None
+        };
         windows.install(primary, direction, self.limits)?;
         if let Some(repair) = binding.repair.and_then(NonZeroU32::new)
             && let Err(error) = windows.install(repair, direction, self.limits)
@@ -223,6 +239,12 @@ impl Association {
             if let Err(error) = self.schedule.add(now, id, direction) {
                 self.source_exhausted = true;
                 return Err(error);
+            }
+        }
+        if let Some((primary, repair)) = pending {
+            self.collection.sources.insert(binding.primary, primary);
+            if let Some((id, source)) = binding.repair.zip(repair) {
+                self.collection.sources.insert(id, source);
             }
         }
         self.bindings.insert(binding.primary, binding);
@@ -249,6 +271,7 @@ impl Association {
             self.receivers.remove(&id);
             match direction {
                 Direction::Receive => {
+                    self.collection.sources.remove(&id);
                     self.receive.retire(ssrc);
                     self.crypto.receive.rtcp_rx_last.remove(&id);
                 }
@@ -360,6 +383,7 @@ impl Association {
     ) -> Result<Datagram, Error> {
         self.check_source(from, sealed)?;
         let header = rtp_header(sealed, RTP_TAG_BYTES)?;
+        let previous = self.highest(header.ssrc);
         let (index, bytes) = self
             .receive
             .admit_receive(header.ssrc, header.sequence, |index| {
@@ -370,6 +394,7 @@ impl Association {
             .ok_or(Error::Binding)?
             .record(now, index, header.timestamp);
         self.received = self.received.checked_add(1).ok_or(Error::Exhausted)?;
+        self.collection.observe(now, header.ssrc, index, previous)?;
         self.schedule.rtp(now, header.ssrc);
         self.source_exhausted = index == MAX_SRTP_INDEX - 1;
         Ok(Datagram { index, bytes })

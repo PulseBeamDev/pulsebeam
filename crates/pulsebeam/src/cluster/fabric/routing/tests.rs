@@ -61,7 +61,12 @@ fn association(local: u64, peer: u64) -> Association {
             epoch_bindings: 64,
         },
         pulsebeam_runtime::time::Instant::now().into_std(),
-        std::num::NonZeroU64::new(100_000_000).unwrap(),
+        pulsebeam_transport::dtls_srtp::wan::fabric::Reporting::new(
+            std::num::NonZeroU64::new(100_000_000).unwrap(),
+            40,
+            120,
+        )
+        .unwrap(),
     )
     .unwrap()
 }

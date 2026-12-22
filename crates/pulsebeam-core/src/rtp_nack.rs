@@ -145,6 +145,18 @@ impl NackSchedule {
         hole.attempts < attempts && hole.expires.is_none_or(|expires| hole.due < expires)
     }
 
+    /// Full positions for a compound feedback scheduler. Only consume the
+    /// positions that fit a granted send opportunity, using `fill` for one-shot requests.
+    pub fn live_positions(&self, now: Instant) -> impl Iterator<Item = (u64, Instant)> + '_ {
+        self.holes
+            .iter()
+            .filter(move |hole| {
+                Self::pending(hole, self.timing.attempts)
+                    && hole.expires.is_none_or(|end| now < end)
+            })
+            .map(|hole| (hole.position, hole.due))
+    }
+
     pub fn next_deadline(&self) -> Option<Instant> {
         self.holes
             .iter()

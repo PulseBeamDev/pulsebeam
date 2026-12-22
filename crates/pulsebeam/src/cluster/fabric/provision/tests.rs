@@ -44,6 +44,8 @@ fn manifest() -> (Manifest, rcgen::KeyPair) {
             end(high.id, "[::1]:3001", 5001),
         ],
         session_bps: bps,
+        feedback_ms: NonZeroU32::new(40).unwrap(),
+        feedback_age_ms: NonZeroU32::new(120).unwrap(),
         setup_ms: default_silence(),
         idle_ms: default_idle(),
         silence_ms: default_silence(),
@@ -123,6 +125,7 @@ fn invalid_rosters_and_underprovisioned_paths_fail_before_use() {
     reject(|c| c.links[0].ends[1].qualified_payload = 1231);
     reject(|c| c.links[0].ends[0].qualified_bps = c.normal_bps);
     reject(|c| c.links[0].session_bps = c.normal_bps);
+    reject(|c| c.links[0].feedback_age_ms = c.links[0].feedback_ms);
     reject(|c| c.links[0].idle_ms = c.links[0].silence_ms);
     reject(|c| c.links[0].epoch_ssrcs = NonZeroUsize::MIN);
 }

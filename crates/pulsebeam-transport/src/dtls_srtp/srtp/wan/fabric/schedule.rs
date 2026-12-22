@@ -1,6 +1,6 @@
 //! Point-to-point SAVPF (RFC 4585 §3.5, RFC 8108 §5.4). All local SSRCs
 //! share one CNAME. Only the permanent reporter originates feedback.
-use super::{Association, Batch, Direction, Error, Metrics};
+use super::{Association, Batch, Direction, Error};
 use std::{
     collections::BTreeMap,
     num::NonZeroU64,
@@ -11,12 +11,6 @@ use std::{
 mod tests;
 
 const TRR: Duration = Duration::from_secs(1);
-
-pub enum Pending<'a> {
-    None,
-    Metrics(&'a [Metrics<'a>]),
-    Nack { ssrc: u32, missing: &'a [u64] },
-}
 
 #[derive(Clone, Copy)]
 struct Share {
@@ -46,6 +40,13 @@ impl Share {
             .div_ceil(u128::from(self.bandwidth.get()).saturating_mul(parts));
         Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX).max(1))
     }
+}
+
+#[derive(Clone, Copy)]
+struct Grant {
+    id: u32,
+    sender: bool,
+    regular: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -232,7 +233,7 @@ impl Schedule {
             })
             .min()
     }
-    fn take(&mut self, now: Instant, pending: bool) -> Result<Option<(u32, bool)>, Error> {
+    fn take(&mut self, now: Instant, pending: bool) -> Result<Option<Grant>, Error> {
         self.expire(now);
         let Some((when, id)) = self.next(now, pending) else {
             return Ok(None);
@@ -269,82 +270,91 @@ impl Schedule {
         if timer.next > now {
             if feedback && timer.early {
                 timer.take_early()?;
-                return Ok(Some((id, false)));
+                return Ok(Some(Grant {
+                    id,
+                    sender: false,
+                    regular: false,
+                }));
             }
             return Ok(None);
         }
         timer.previous = now;
         timer.next = now.checked_add(interval).ok_or(Error::Exhausted)?;
         timer.early = true;
-        if timer
+        let regular = timer
             .regular
-            .is_none_or(|last| now.saturating_duration_since(last) >= dither)
-        {
+            .is_none_or(|last| now.saturating_duration_since(last) >= dither);
+        if regular {
             timer.regular = Some(now);
         } else if !feedback {
             return Ok(None);
         }
-        Ok(Some((id, sender)))
+        Ok(Some(Grant {
+            id,
+            sender,
+            regular,
+        }))
     }
 }
 
 impl Association {
-    pub fn control_deadline(&self, now: Instant, pending: bool) -> Option<Instant> {
-        self.schedule.next(now, pending).map(|(at, _)| at)
+    pub fn control_deadline(&self, now: Instant) -> Option<Instant> {
+        let next = self.collection.next(now).map(|(at, _)| at);
+        if next.is_some_and(|at| at <= now) {
+            return self.schedule.next(now, true).map(|(at, _)| at);
+        }
+        self.schedule
+            .next(now, false)
+            .map(|(at, _)| at)
+            .into_iter()
+            .chain(next)
+            .min()
     }
     /// Recompute the deadline after each call and whenever feedback becomes pending.
     /// One call never grants permission to flush a second split.
-    pub fn poll_control(
-        &mut self,
-        now: Instant,
-        ntp: u64,
-        pending: Pending<'_>,
-    ) -> Result<Batch, Error> {
+    pub fn poll_control(&mut self, now: Instant, ntp: u64) -> Result<Batch, Error> {
         let mut batch = Batch {
             packet: None,
             complete: 0,
             prefix: 0,
         };
-        let feedback = !matches!(pending, Pending::None);
+        let due = self.collection.next(now).filter(|(at, _)| *at <= now);
+        let feedback = due.is_some();
         let reporter = self.reporter();
         let previous = self
             .schedule
             .members
             .get(&reporter)
             .and_then(|member| member.local);
-        let Some((id, sender)) = self.schedule.take(now, feedback)? else {
+        let Some(Grant {
+            id,
+            sender,
+            regular,
+        }) = self.schedule.take(now, feedback)?
+        else {
             return Ok(batch);
         };
         if id == self.reporter() && feedback {
-            let result = match pending {
-                Pending::Metrics(ranges) => {
-                    let [_, _, a, b, c, d, _, _] = ntp.to_be_bytes();
-                    self.seal_metrics(now, u32::from_be_bytes([a, b, c, d]), ranges)
-                }
-                Pending::Nack { ssrc, missing } => self.seal_nack(now, ssrc, missing),
-                Pending::None => return Err(Error::Binding),
-            };
-            // Expired work is consumed, but cannot count as a regular or early report.
-            if !matches!(
-                &result,
-                Ok(Batch {
-                    packet: Some(_),
-                    ..
-                })
-            ) {
+            let result = self.emit_feedback(now, ntp, due.and_then(|(_, nack)| nack));
+            if let Ok(Batch {
+                packet: Some(packet),
+                ..
+            }) = &result
+            {
+                let bytes = (packet.bytes.len() as u64).saturating_add(self.schedule.headers);
+                let gap = self.schedule.share().interval(false, bytes);
+                self.schedule.feedback_after = now.checked_add(gap).ok_or(Error::Exhausted)?;
+                return result;
+            }
+            // Discard expired feedback without losing a due regular report.
+            if !regular || result.is_err() {
                 self.schedule
                     .members
                     .get_mut(&reporter)
                     .ok_or(Error::Binding)?
                     .local = previous;
+                return result;
             }
-            batch = result?;
-            if let Some(packet) = &batch.packet {
-                let bytes = (packet.bytes.len() as u64).saturating_add(self.schedule.headers);
-                let gap = self.schedule.share().interval(false, bytes);
-                self.schedule.feedback_after = now.checked_add(gap).ok_or(Error::Exhausted)?;
-            }
-            return Ok(batch);
         }
         let overhead = if sender { 76 } else { 56 };
         let limit = (self.limits.packet_budget.bytes().saturating_sub(overhead) / 24).min(31);

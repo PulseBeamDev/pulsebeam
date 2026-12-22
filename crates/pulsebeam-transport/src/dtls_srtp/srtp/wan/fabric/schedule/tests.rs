@@ -1,4 +1,4 @@
-use super::super::{Limits, Role};
+use super::super::{Feedback, Limits, Reporting, Role};
 use super::*;
 use pulsebeam_core::{
     fabric::{
@@ -20,7 +20,7 @@ fn peer(role: Role, start: Instant) -> Association {
             packet_budget: Budget::new(512).unwrap(),
         },
         start,
-        NonZeroU64::new(100_000_000).unwrap(),
+        Reporting::new(NonZeroU64::new(100_000_000).unwrap(), 40, 120).unwrap(),
     )
     .unwrap();
     media.schedule.random = 42;
@@ -81,10 +81,10 @@ fn suppression_bounds_idle_traffic_and_does_not_delay_early_feedback_or_flush_sp
     let mut last = None;
     let mut polls = 0usize;
     while reports < 5 {
-        now = rx.control_deadline(now, false).unwrap();
+        now = rx.control_deadline(now).unwrap();
         polls = polls.checked_add(1).unwrap();
         assert!(polls < 2000);
-        if let Some(packet) = rx.poll_control(now, 0, Pending::None).unwrap().packet {
+        if let Some(packet) = rx.poll_control(now, 0).unwrap().packet {
             assert_eq!(packet.bytes.len() + 48, 104);
             if let Some(previous) = last {
                 assert!(now.duration_since(previous) >= Duration::from_millis(500));
@@ -106,16 +106,8 @@ fn suppression_bounds_idle_traffic_and_does_not_delay_early_feedback_or_flush_sp
         }
         rx.open_rtp(now, rx.peer(), &packet.bytes).unwrap();
     }
-    let statuses = [Status::Received {
-        ecn: 0,
-        arrival_offset: ArrivalOffset::Ticks(3),
-    }; 207];
-    let mut ranges = [Metrics {
-        ssrc: binding.primary,
-        first,
-        statuses: &statuses,
-    }];
-    let batch = rx.poll_control(now, 0, Pending::Metrics(&ranges)).unwrap();
+    now = now.checked_add(Duration::from_millis(40)).unwrap();
+    let batch = rx.poll_control(now, 0).unwrap();
     assert_eq!((batch.complete, batch.prefix), (0, 206));
     let packet = batch.packet.unwrap();
     assert_eq!(packet.bytes.len(), 512);
@@ -126,29 +118,130 @@ fn suppression_bounds_idle_traffic_and_does_not_delay_early_feedback_or_flush_sp
             .len(),
         206
     );
-    ranges[0].first = first.checked_add(206).unwrap();
-    ranges[0].statuses = &statuses[206..];
-    assert!(
-        rx.poll_control(now, 0, Pending::Metrics(&ranges))
-            .unwrap()
-            .packet
-            .is_none()
-    );
-    let due = rx.control_deadline(now, true).unwrap();
+    assert!(rx.poll_control(now, 0).unwrap().packet.is_none());
+    let due = rx.control_deadline(now).unwrap();
     assert!(due > now && due.duration_since(now) < Duration::from_millis(100));
-    let next = rx
-        .poll_control(due, 0, Pending::Metrics(&ranges))
-        .unwrap()
-        .packet
-        .unwrap();
+    let next = rx.poll_control(due, 0).unwrap().packet.unwrap();
+    let status = Status::Received {
+        ecn: 0,
+        arrival_offset: ArrivalOffset::from_delay(
+            Duration::from_millis(40).saturating_add(due.duration_since(now)),
+        ),
+    };
     assert_eq!(
-        tx.open_rtcp(due, tx.peer(), &next.bytes)
-            .unwrap()
-            .feedback
-            .len(),
-        1
+        tx.open_rtcp(due, tx.peer(), &next.bytes).unwrap().feedback,
+        [Feedback::Metric {
+            ssrc: binding.primary,
+            index: first.checked_add(206).unwrap(),
+            timestamp: 0,
+            status
+        }]
     );
-    assert!(rx.control_deadline(due, false).unwrap() > due);
+    assert!(rx.control_deadline(due).unwrap() > due);
+}
+
+#[test]
+fn only_unfilled_primary_transmission_gaps_trigger_one_nack() {
+    let start = Instant::now();
+    let mut tx = peer(Role::Client, start);
+    let mut rx = peer(Role::Server, start);
+    let binding = rx.allocate(start, Profile::Opus, true).unwrap();
+    tx.install(start, Direction::Send, binding).unwrap();
+    let mut first = 0;
+    let mut held = None;
+    for i in 0..5u32 {
+        let packet = Original {
+            position: (i * 10 + 1).into(),
+            ..original()
+        };
+        let primary = tx.seal_rtp(start, binding.primary, packet, None).unwrap();
+        if i == 0 {
+            first = primary.index;
+        }
+        match i {
+            1 => held = Some(primary),
+            3 => {}
+            _ => {
+                rx.open_rtp(start, rx.peer(), &primary.bytes).unwrap();
+            }
+        }
+        let repair = tx
+            .seal_rtp(start, binding.primary, packet, Some(7))
+            .unwrap();
+        if i != 1 {
+            rx.open_rtp(start, rx.peer(), &repair.bytes).unwrap();
+        }
+    }
+    let early = start + Duration::from_millis(9);
+    rx.open_rtp(early, rx.peer(), &held.unwrap().bytes).unwrap();
+    assert!(rx.poll_control(early, 0).unwrap().packet.is_some());
+    let due = start + Duration::from_millis(10);
+    assert_eq!(rx.control_deadline(early), Some(due));
+    let nack = rx.poll_control(due, 0).unwrap().packet.unwrap();
+    let opened = tx.open_rtcp(due, tx.peer(), &nack.bytes).unwrap();
+    assert_eq!(
+        opened.feedback,
+        [Feedback::Nack {
+            ssrc: binding.primary,
+            index: first.checked_add(3).unwrap()
+        }]
+    );
+    let metrics = start + Duration::from_millis(40);
+    assert_eq!(rx.control_deadline(due), Some(metrics));
+    let wire = rx.poll_control(metrics, 0).unwrap().packet.unwrap();
+    let opened = tx.open_rtcp(metrics, tx.peer(), &wire.bytes).unwrap();
+    assert_eq!(opened.feedback.len(), 10);
+    for ssrc in [binding.primary, binding.repair.unwrap()] {
+        assert_eq!(opened.feedback.iter().filter(|item|matches!(item,Feedback::Metric{ssrc:id,status:Status::NotReceived,..} if *id==ssrc)).count(),1);
+    }
+    assert!(rx.control_deadline(metrics).unwrap() > start + Duration::from_millis(120));
+}
+
+#[test]
+fn expired_and_retired_work_cannot_emit_or_erase_a_fresh_late_observation() {
+    let start = Instant::now();
+    let mut tx = peer(Role::Client, start);
+    let mut rx = peer(Role::Server, start);
+    let binding = rx.allocate(start, Profile::Opus, true).unwrap();
+    tx.install(start, Direction::Send, binding).unwrap();
+    let mut send = || {
+        tx.seal_rtp(start, binding.primary, original(), None)
+            .unwrap()
+    };
+    let first = send();
+    let late = send();
+    let third = send();
+    for packet in [first, third] {
+        rx.open_rtp(start, rx.peer(), &packet.bytes).unwrap();
+    }
+    let now = start + Duration::from_millis(130);
+    rx.open_rtp(now, rx.peer(), &late.bytes).unwrap();
+    let wire = rx.poll_control(now, 0).unwrap().packet.unwrap();
+    let opened = tx.open_rtcp(now, tx.peer(), &wire.bytes).unwrap();
+    assert_eq!(
+        opened.feedback,
+        [Feedback::Metric {
+            ssrc: binding.primary,
+            index: late.index,
+            timestamp: 0,
+            status: Status::Received {
+                ecn: 0,
+                arrival_offset: ArrivalOffset::Ticks(0)
+            }
+        }]
+    );
+    let at = rx.control_deadline(now).unwrap();
+    assert!(rx.poll_control(at, 0).unwrap().packet.is_none());
+    assert!(rx.control_deadline(at).unwrap() > at);
+    let _lost = tx.seal_rtp(at, binding.primary, original(), None).unwrap();
+    let newest = tx.seal_rtp(at, binding.primary, original(), None).unwrap();
+    rx.open_rtp(at, rx.peer(), &newest.bytes).unwrap();
+    assert_eq!(
+        rx.control_deadline(at),
+        Some(at + Duration::from_millis(10))
+    );
+    rx.retire(at, binding.primary);
+    assert!(rx.control_deadline(at).unwrap() > at + Duration::from_millis(120));
 }
 
 #[test]
@@ -173,11 +266,7 @@ fn active_and_paused_local_sources_get_separate_regular_opportunities() {
         let at = now + Duration::from_secs(seconds);
         let mut kinds = BTreeMap::new();
         for _ in 0..3 {
-            let packet = tx
-                .poll_control(at, 0, Pending::None)
-                .unwrap()
-                .packet
-                .unwrap();
+            let packet = tx.poll_control(at, 0).unwrap().packet.unwrap();
             let opened = rx.open_rtcp(at, rx.peer(), &packet.bytes).unwrap();
             let head = RtcpCompound::parse(&opened.bytes)
                 .unwrap()
@@ -208,11 +297,6 @@ fn active_and_paused_local_sources_get_separate_regular_opportunities() {
             if seconds == 1 { 200 } else { 201 }
         );
         assert_eq!(kinds[&binding.repair.unwrap()], 201);
-        assert!(
-            tx.poll_control(at, 0, Pending::None)
-                .unwrap()
-                .packet
-                .is_none()
-        );
+        assert!(tx.poll_control(at, 0).unwrap().packet.is_none());
     }
 }

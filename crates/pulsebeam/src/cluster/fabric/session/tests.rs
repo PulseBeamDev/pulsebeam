@@ -161,10 +161,7 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
         canonical::{Binding, Dependencies, Original, Position},
     };
     use pulsebeam_core::rtcp::ccfb::{ArrivalOffset, Status};
-    use pulsebeam_transport::dtls_srtp::wan::{
-        Direction,
-        fabric::{Feedback, Metrics, Pending},
-    };
+    use pulsebeam_transport::dtls_srtp::wan::{Direction, fabric::Feedback};
     use std::net::UdpSocket;
 
     let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
@@ -185,14 +182,18 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
         let (a, b) = pair(&listener, &client, &server).await;
         let mut b = b.unwrap();
         let mut remote = b
-            .association(4, 8, NonZeroU64::new(100_000).unwrap())
+            .association(
+                4,
+                8,
+                Reporting::new(NonZeroU64::new(100_000).unwrap(), 1, 120).unwrap(),
+            )
             .unwrap();
         let (_keep, rx) = mpsc::channel(1);
         a.unwrap()
             .run_protected(
                 4,
                 8,
-                NonZeroU64::new(100_000).unwrap(),
+                Reporting::new(NonZeroU64::new(100_000).unwrap(), 1, 120).unwrap(),
                 rx,
                 |_| Ok(()),
                 async |local| {
@@ -252,16 +253,9 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
                                 arrival_offset: ArrivalOffset::Ticks(1),
                             };
 
+                            let now = now.checked_add(Duration::from_millis(1)).unwrap();
                             let rtcp = receiver
-                                .poll_control(
-                                    now,
-                                    42 << 16,
-                                    Pending::Metrics(&[Metrics {
-                                        ssrc: binding.primary,
-                                        first: rtp.index,
-                                        statuses: &[status],
-                                    }]),
-                                )
+                                .poll_control(now, 42 << 16)
                                 .unwrap()
                                 .packet
                                 .unwrap();
@@ -349,6 +343,8 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
             end(high, listener.local_addr().unwrap(), &right),
         ],
         session_bps: rate,
+        feedback_ms: NonZeroU32::new(40).unwrap(),
+        feedback_age_ms: NonZeroU32::new(120).unwrap(),
         setup_ms: NonZeroU32::new(3000).unwrap(),
         idle_ms: NonZeroU32::new(1000).unwrap(),
         silence_ms: NonZeroU32::new(5000).unwrap(),
@@ -533,6 +529,32 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
                     });
                 assert_eq!(delivered, 1);
             }
+            loop {
+                let (deadline, key) = leaf.borrow().control_deadline().unwrap();
+                assert_eq!(key, parent);
+                pulsebeam_runtime::time::sleep_until(deadline).await;
+                let Some((address, packet)) =
+                    leaf.borrow_mut().poll_control(key, 42 << 16).unwrap()
+                else {
+                    continue;
+                };
+                assert_eq!(
+                    rx.send_to(&packet.bytes, address).unwrap(),
+                    packet.bytes.len()
+                );
+                let (n, from) = tx.recv_from(&mut data).unwrap();
+                let report = home
+                    .borrow_mut()
+                    .open_control(child, from, &data[..n])
+                    .unwrap();
+                if report.feedback.is_empty() {
+                    continue;
+                }
+                assert!(
+                    matches!(report.feedback.as_slice(),[pulsebeam_transport::dtls_srtp::wan::fabric::Feedback::Metric{ssrc,index,timestamp:42,status:pulsebeam_core::rtcp::ccfb::Status::Received{..}}] if *ssrc==arrival.ssrc && *index==wire.index)
+                );
+                break;
+            }
             local(Input::Release(viewer));
             while publisher_mask.get() != 0 {
                 progress.notified().await;
@@ -585,6 +607,8 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         }).await.unwrap();
         assert!(home.borrow().region().session(leaf_id).is_none());
         assert!(leaf.borrow().region().session(home_id).is_none());
+        assert!(leaf.borrow().control_deadline().is_none());
+        assert!(home.borrow().control_deadline().is_none());
         assert!(leaf.borrow().declarations().supply(id).is_none());
         assert!(leaf.borrow().demands().upstream(id).is_none());
         assert_eq!(publisher_mask.get(), 0);
@@ -602,7 +626,7 @@ async fn control_eof_cancels_media_before_the_session_slot_reopens() {
     let running = a.unwrap().run_protected(
         2,
         4,
-        NonZeroU64::new(100_000).unwrap(),
+        Reporting::new(NonZeroU64::new(100_000).unwrap(), 1, 120).unwrap(),
         rx,
         |_| Ok(()),
         async move |media| {

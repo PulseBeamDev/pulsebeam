@@ -13,8 +13,8 @@ use super::{
     topology::{self, Region, SessionKey},
 };
 use pulsebeam_core::fabric::Profile;
-use pulsebeam_runtime::sync::mpsc;
-use pulsebeam_transport::dtls_srtp::wan::fabric::{Association, Datagram};
+use pulsebeam_runtime::{sync::mpsc, time::Instant};
+use pulsebeam_transport::dtls_srtp::wan::fabric::{Association, Control, Datagram, Reporting};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -112,7 +112,7 @@ pub enum Error {
 
 #[derive(Clone, Copy)]
 pub struct SessionLimits {
-    pub session_bps: NonZeroU64,
+    pub reporting: Reporting,
     pub cost: u16,
     pub active_ssrcs: usize,
     pub epoch_ssrcs: usize,
@@ -209,6 +209,43 @@ impl Routing {
             .open(&mut self.sessions, key, from, bytes, self.budget)
     }
 
+    pub fn open_control(
+        &mut self,
+        key: SessionKey,
+        from: SocketAddr,
+        bytes: &[u8],
+    ) -> Option<Control> {
+        self.sessions
+            .get_mut(&key)?
+            .open_rtcp(Instant::now().into_std(), from, bytes)
+            .ok()
+    }
+
+    pub fn control_deadline(&self) -> Option<(Instant, SessionKey)> {
+        let now = Instant::now().into_std();
+        self.sessions
+            .iter()
+            .filter_map(|(&key, session)| {
+                Some((Instant::from_std(session.control_deadline(now)?), key))
+            })
+            .min()
+    }
+
+    /// A timer for a disconnected epoch must not drive its replacement.
+    pub fn poll_control(
+        &mut self,
+        key: SessionKey,
+        ntp: u64,
+    ) -> Result<Option<(SocketAddr, Datagram)>, Error> {
+        let Some(session) = self.sessions.get_mut(&key) else {
+            return Ok(None);
+        };
+        let batch = session
+            .poll_control(Instant::now().into_std(), ntp)
+            .map_err(|e| Error::Demand(demand::Error::Media(key, e)))?;
+        Ok(batch.packet.map(|packet| (session.peer(), packet)))
+    }
+
     pub fn protect(&mut self, work: Submission<'_>) -> Result<Option<Datagram>, Error> {
         work.protect(&self.declarations, &self.demands, &mut self.sessions)
             .map_err(Error::Demand)
@@ -227,7 +264,7 @@ impl Routing {
         let policy = session.policy();
         let peer = policy.peer.id.get();
         let association =
-            session.association(limits.active_ssrcs, limits.epoch_ssrcs, limits.session_bps)?;
+            session.association(limits.active_ssrcs, limits.epoch_ssrcs, limits.reporting)?;
         let (key, updates) = {
             let mut router = owner.borrow_mut();
             anyhow::ensure!(

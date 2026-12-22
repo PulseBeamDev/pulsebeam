@@ -75,6 +75,8 @@ pub struct End {
 pub struct Link {
     pub ends: [End; 2],
     pub session_bps: NonZeroU64,
+    pub feedback_ms: NonZeroU32,
+    pub feedback_age_ms: NonZeroU32,
     pub setup_ms: NonZeroU32,
     #[serde(default = "default_idle")]
     pub idle_ms: NonZeroU32,
@@ -82,6 +84,16 @@ pub struct Link {
     pub silence_ms: NonZeroU32,
     pub active_ssrcs: NonZeroUsize,
     pub epoch_ssrcs: NonZeroUsize,
+}
+impl Link {
+    fn reporting(self) -> Result<pulsebeam_transport::dtls_srtp::wan::fabric::Reporting> {
+        pulsebeam_transport::dtls_srtp::wan::fabric::Reporting::new(
+            self.session_bps,
+            self.feedback_ms.get(),
+            self.feedback_age_ms.get(),
+        )
+        .context("invalid Fabric feedback interval or age")
+    }
 }
 fn default_idle() -> NonZeroU32 {
     NonZeroU32::new(1000).unwrap_or(NonZeroU32::MIN)
@@ -197,6 +209,7 @@ impl Manifest {
         let mut udp = BTreeSet::new();
         let required = self.normal_bps.max(self.failover_bps);
         for link in self.links {
+            link.reporting()?;
             let [a, b] = link.ends;
             let left = routers.get(&a.router).context("unconfigured router")?;
             let right = routers.get(&b.router).context("unconfigured router")?;
@@ -366,7 +379,7 @@ impl Plan {
                 cost: a.cost,
                 active_ssrcs: link.active_ssrcs.get(),
                 epoch_ssrcs: link.epoch_ssrcs.get(),
-                session_bps: link.session_bps,
+                reporting: link.reporting()?,
             },
         })
     }

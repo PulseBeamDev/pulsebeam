@@ -51,7 +51,7 @@ fn appendix_b_batches_pack_complete_sources_and_round_trip_every_metric() {
                     packet_budget: Budget::new(budget).unwrap(),
                 },
                 Instant::now(),
-                std::num::NonZeroU64::new(100_000_000).unwrap(),
+                Reporting::new(std::num::NonZeroU64::new(100_000_000).unwrap(), 40, 120).unwrap(),
             )
             .unwrap()
         };
