@@ -13,6 +13,8 @@ use pulsebeam_core::fabric::{
 use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroU32};
 
 mod collection;
+mod congestion;
+pub use congestion::Pressure;
 mod correlation;
 mod history;
 mod picture;
@@ -133,7 +135,7 @@ impl Association {
                 peer.is_ipv6(),
             )?,
             pictures: picture::Pictures::default(),
-            history: history::History::new(reporting.max_age),
+            history: history::History::new(reporting, limits.packet_budget.bytes(), peer.is_ipv6()),
             collection: collection::Collection::new(activated, reporting),
             cname,
             role,

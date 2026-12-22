@@ -1,0 +1,223 @@
+//! Drop rather than queue at the protection boundary. All media on an
+//! association spends one IP byte budget. Only exact, final observations
+//! affect the originating SSRC's rate and feedback circuit breaker.
+use super::{Association, Datagram, Error, Original, Reporting};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Pressure {
+    Reporter,
+    Pacing,
+    Backoff,
+    Stopped,
+}
+
+// Time debt permits two full datagrams back to back, not an idle-time burst.
+#[derive(Default)]
+struct Pacer {
+    next: Option<Instant>,
+}
+impl Pacer {
+    fn reserve(&self, now: Instant, bps: u64, bytes: usize, mtu: usize) -> Option<Instant> {
+        let cost = |size: usize| {
+            let ns = (size as u128)
+                .saturating_mul(8_000_000_000)
+                .div_ceil(u128::from(bps.max(1)));
+            Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
+        };
+        let next = self.next.unwrap_or(now).max(now).checked_add(cost(bytes))?;
+        (next.saturating_duration_since(now) <= cost(mtu).saturating_mul(2)).then_some(next)
+    }
+}
+
+struct Sample {
+    first: Instant,
+    attempts: u32,
+    covered: u32,
+    lost: u32,
+    marked: bool,
+}
+
+#[derive(Default)]
+struct Flow {
+    recent: VecDeque<Instant>,
+    pacer: Pacer,
+    sample: Option<Sample>,
+    reductions: u32,
+    consecutive: u32,
+    pressure: Option<Pressure>,
+}
+
+const STOP: u32 = 3;
+impl Flow {
+    fn advance(&mut self, at: Instant, interval: Duration) {
+        let Some(s) = &self.sample else { return };
+        if at.saturating_duration_since(s.first) < interval {
+            return;
+        }
+        // At least 80% must be covered. Unreported positions never count
+        // as loss or delivery. Only full, clean coverage earns recovery.
+        if s.covered.saturating_mul(5) < s.attempts.saturating_mul(4)
+            || s.lost.saturating_mul(10) >= s.covered
+            || s.marked
+        {
+            self.reductions = self.reductions.saturating_add(1).min(STOP);
+            self.consecutive = self.consecutive.saturating_add(1);
+        } else if self.consecutive < STOP {
+            self.consecutive = 0;
+            if s.covered == s.attempts && s.lost == 0 {
+                self.reductions = self.reductions.saturating_sub(1);
+            }
+        }
+        self.sample = None;
+    }
+    fn observe(&mut self, interval: Duration, sent: Instant, received: Option<bool>, marked: bool) {
+        self.advance(sent, interval);
+        let s = self.sample.get_or_insert(Sample {
+            first: sent,
+            attempts: 0,
+            covered: 0,
+            lost: 0,
+            marked: false,
+        });
+        s.attempts = s.attempts.saturating_add(1);
+        s.covered = s.covered.saturating_add(u32::from(received.is_some()));
+        s.lost = s.lost.saturating_add(u32::from(received == Some(false)));
+        s.marked |= marked;
+    }
+}
+
+pub(super) struct Governor {
+    flows: BTreeMap<u32, Flow>,
+    path: Pacer,
+    policy: Reporting,
+    headers: usize,
+    mtu: usize,
+}
+impl Governor {
+    pub(super) fn new(policy: Reporting, ceiling: usize, ipv6: bool) -> Self {
+        let headers = if ipv6 { 48 } else { 28 };
+        Self {
+            policy,
+            headers,
+            mtu: ceiling.saturating_add(headers),
+            flows: BTreeMap::new(),
+            path: Pacer::default(),
+        }
+    }
+    pub(super) fn retire(&mut self, id: u32) {
+        self.flows.remove(&id);
+    }
+    pub(super) fn observe(&mut self, id: u32, sent: Instant, received: Option<bool>, marked: bool) {
+        if let Some(flow) = self.flows.get_mut(&id) {
+            flow.observe(self.policy.interval, sent, received, marked);
+        }
+    }
+    pub(super) fn reserve(
+        &mut self,
+        now: Instant,
+        id: u32,
+        protected: usize,
+        positions: usize,
+    ) -> Result<(), Pressure> {
+        let flow = self.flows.entry(id).or_default();
+        if positions == 0 {
+            return Err(Pressure::Reporter);
+        }
+        if let Some(mature) = now.checked_sub(self.policy.max_age) {
+            flow.advance(mature, self.policy.interval);
+        }
+        if flow.consecutive >= STOP {
+            return Err(Pressure::Stopped);
+        }
+        while flow
+            .recent
+            .front()
+            .is_some_and(|&t| now.saturating_duration_since(t) >= self.policy.interval)
+        {
+            flow.recent.pop_front();
+        }
+        let divisor = 1usize.checked_shl(flow.reductions).unwrap_or(usize::MAX);
+        if flow.recent.len() >= positions.div_ceil(divisor) {
+            return Err(if flow.reductions == 0 {
+                Pressure::Reporter
+            } else {
+                Pressure::Backoff
+            });
+        }
+        let bytes = protected.saturating_add(self.headers);
+        let rate = self.policy.session_bps.get();
+        let media = rate.saturating_sub(rate.div_ceil(20));
+        let path = self
+            .path
+            .reserve(now, media, bytes, self.mtu)
+            .ok_or(Pressure::Pacing)?;
+        let source = flow
+            .pacer
+            .reserve(
+                now,
+                media.checked_shr(flow.reductions).unwrap_or(0),
+                bytes,
+                self.mtu,
+            )
+            .ok_or(Pressure::Backoff)?;
+        flow.recent.push_back(now);
+        flow.pacer.next = Some(source);
+        self.path.next = Some(path);
+        Ok(())
+    }
+}
+
+impl Association {
+    pub(super) fn reserve_media(
+        &mut self,
+        now: Instant,
+        id: u32,
+        bytes: usize,
+    ) -> Result<(), Pressure> {
+        self.history.expire(now);
+        let positions = self.feedback_capacity();
+        let governor = &mut self.history.governor;
+        let result = governor.reserve(now, id, bytes, positions);
+        if let Some(flow) = governor.flows.get_mut(&id) {
+            flow.pressure = result.err();
+        }
+        result
+    }
+    /// Last scheduling refusal for a live local source, cleared on admission.
+    pub fn pressure(&self, id: u32) -> Option<Pressure> {
+        self.history.governor.flows.get(&id)?.pressure
+    }
+    pub(super) fn stopped(&mut self, now: Instant, id: u32) -> bool {
+        let governor = &mut self.history.governor;
+        let Some(flow) = governor.flows.get_mut(&id) else {
+            return false;
+        };
+        if let Some(mature) = now.checked_sub(governor.policy.max_age) {
+            flow.advance(mature, governor.policy.interval);
+        }
+        flow.consecutive >= STOP
+    }
+    pub fn submit_primary(
+        &mut self,
+        now: Instant,
+        primary: u32,
+        packet: Original<'_>,
+    ) -> Result<Option<Datagram>, Error> {
+        let bytes = self
+            .limits
+            .packet_budget
+            .protected_len(packet.dd, packet.payload.len(), false)
+            .map_err(|_| Error::Binding)?;
+        if !self.bindings.contains_key(&primary) || self.role.owns(primary) {
+            return Err(Error::Binding);
+        }
+        if self.reserve_media(now, primary, bytes).is_err() {
+            return Ok(None);
+        }
+        self.seal_primary(now, primary, packet).map(Some)
+    }
+}

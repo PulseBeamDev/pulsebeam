@@ -234,6 +234,7 @@ fn srtcp_uses_the_full_provisioned_ceiling_and_rejects_failed_authentication() {
     }
 }
 
+mod congestion;
 mod correlation;
 mod history;
 mod picture;

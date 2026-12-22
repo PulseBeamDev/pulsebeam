@@ -28,27 +28,33 @@ struct Entry {
     sent: Instant,
     protected_bytes: usize,
     received: Option<bool>,
+    marked: bool,
     primary: Option<Vec<u8>>,
     requested: bool,
 }
 
 pub(super) struct History {
     retention: Duration,
+    pub(super) governor: super::congestion::Governor,
     order: VecDeque<Key>,
     entries: BTreeMap<Key, Entry>,
 }
 
 impl History {
-    pub(super) fn new(retention: Duration) -> Self {
+    pub(super) fn new(policy: super::Reporting, ceiling: usize, ipv6: bool) -> Self {
         Self {
-            retention,
+            retention: policy.max_age,
+            governor: super::congestion::Governor::new(policy, ceiling, ipv6),
             order: VecDeque::new(),
             entries: BTreeMap::new(),
         }
     }
     fn evict(&mut self) {
-        if let Some(key) = self.order.pop_front() {
-            self.entries.remove(&key);
+        if let Some(key) = self.order.pop_front()
+            && let Some(entry) = self.entries.remove(&key)
+        {
+            self.governor
+                .observe(key.0, entry.sent, entry.received, entry.marked);
         }
     }
     pub(super) fn expire(&mut self, now: Instant) {
@@ -79,12 +85,14 @@ impl History {
                 sent: now,
                 protected_bytes,
                 received: None,
+                marked: false,
                 primary: primary.map(<[u8]>::to_vec),
                 requested: false,
             },
         );
     }
     pub(super) fn retire(&mut self, id: u32) {
+        self.governor.retire(id);
         self.order.retain(|key| {
             if key.0 != id {
                 return true;
@@ -112,6 +120,7 @@ impl History {
                         continue;
                     }
                     entry.received = Some(received);
+                    entry.marked = matches!(status, Status::Received { ecn: 3, .. });
                     if received {
                         entry.primary = None;
                     }
@@ -192,7 +201,11 @@ impl Association {
         let Ok(bytes) = budget.protected_len(packet.dd, packet.payload.len(), true) else {
             return Ok(None);
         };
-        if !permit(bytes) {
+        let repair = binding.repair.ok_or(Error::Binding)?;
+        if self.stopped(now, primary)
+            || !permit(bytes)
+            || self.reserve_media(now, repair, bytes).is_err()
+        {
             return Ok(None);
         }
         self.seal_rtp(now, primary, packet, Some(tx.sequence))
