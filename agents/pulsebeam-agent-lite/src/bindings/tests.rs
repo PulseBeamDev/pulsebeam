@@ -329,7 +329,18 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
         Event::KeyframeRequested {
             ssrc: actual.primary,
         },
-        Event::ScopedKeyframeRequested { scope },
+        Event::ScopedKeyframeRequested {
+            scope,
+            feedback: pulsebeam_rtc::PictureFeedback::Pli,
+        },
+        Event::ScopedKeyframeRequested {
+            scope,
+            feedback: pulsebeam_rtc::PictureFeedback::Fir,
+        },
+        Event::ScopedKeyframeRequested {
+            scope,
+            feedback: pulsebeam_rtc::PictureFeedback::Both,
+        },
     ] {
         assert!(
             bindings

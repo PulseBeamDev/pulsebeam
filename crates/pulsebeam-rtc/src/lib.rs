@@ -47,9 +47,9 @@ pub use id::{DataChannelId, SenderId};
 pub use io::{
     AcceptError, AuthenticatedPath, CloseReason, ConnectionState, ConnectionStats,
     ConnectionWarning, DataChannelEvent, EcnCodepoint, EncodingInfo, EncodingRetireReason,
-    EncodingStats, Event, NetworkInput, NetworkProtocol, Output, ReceiveError, ReceiverReport,
-    RejectedData, RejectedRtp, RtpPayloadInfo, SenderStats, StatsSnapshot, Transmit, TransmitKind,
-    TransmitTarget, WriteError,
+    EncodingStats, Event, NetworkInput, NetworkProtocol, Output, PictureFeedback, ReceiveError,
+    ReceiverReport, RejectedData, RejectedRtp, RtpPayloadInfo, SenderStats, StatsSnapshot,
+    Transmit, TransmitKind, TransmitTarget, WriteError,
 };
 pub use negotiation::ValidatedOffer;
 pub use packet::RtpPacket as ParsedRtpPacket;

@@ -65,6 +65,15 @@ pub enum CloseReason {
     Timeout,
 }
 
+/// Distinct feedback coalesced for one sender installation. FIR command
+/// numbering and duplicate suppression terminate on the receiving leg.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PictureFeedback {
+    Pli,
+    Fir,
+    Both,
+}
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Event {
@@ -88,6 +97,7 @@ pub enum Event {
     /// Authenticated refresh request for a previously submitted scoped sender.
     ScopedKeyframeRequested {
         scope: crate::MediaScope,
+        feedback: PictureFeedback,
     },
     /// A scoped original is still eligible for RTX but its payload was evicted.
     RepairMiss(crate::RepairMiss),

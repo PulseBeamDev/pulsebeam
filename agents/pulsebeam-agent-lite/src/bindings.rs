@@ -868,7 +868,7 @@ impl Bindings {
                 let live = self.live(*self.by_primary.get(ssrc)?)?;
                 live.publication_refresh().map(Feedback::Refresh)
             }
-            Event::ScopedKeyframeRequested { scope } => self
+            Event::ScopedKeyframeRequested { scope, .. } => self
                 .live(resource_id(*scope)?)?
                 .publication_refresh()
                 .filter(|live| live == scope)

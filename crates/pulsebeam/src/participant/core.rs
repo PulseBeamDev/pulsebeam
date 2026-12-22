@@ -1804,7 +1804,7 @@ impl Connection {
                     inbox.request_repair(miss);
                 }
             }
-            Event::ScopedKeyframeRequested { scope } => {
+            Event::ScopedKeyframeRequested { scope, feedback } => {
                 if self.fabric_io_authorized()
                     && let Some(authority) = self
                         .direct_rtp
@@ -1813,7 +1813,13 @@ impl Connection {
                     && authority.is_live_at(native_data::unix_now())
                     && self.direct_native_rtp_active(authority)
                 {
-                    authority.request_refresh();
+                    use pulsebeam_rtc::PictureFeedback;
+                    if matches!(feedback, PictureFeedback::Pli | PictureFeedback::Both) {
+                        authority.request_loss();
+                    }
+                    if matches!(feedback, PictureFeedback::Fir | PictureFeedback::Both) {
+                        authority.request_refresh();
+                    }
                     let id = authority.id();
                     if let Some(scope) = self
                         .direct_rtp

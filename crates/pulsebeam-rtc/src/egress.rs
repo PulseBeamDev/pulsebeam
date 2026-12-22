@@ -156,7 +156,7 @@ impl Sender {
 #[derive(Clone, Copy)]
 enum RefreshScope {
     Ssrc,
-    Scoped(crate::MediaScope),
+    Scoped(crate::MediaScope, crate::PictureFeedback),
 }
 
 #[derive(Clone, Copy)]
@@ -1379,7 +1379,18 @@ impl MediaEgress {
             }
         }
         sender.keyframe_scope = Some(sender.media_scope.map_or(RefreshScope::Ssrc, |scope| {
-            RefreshScope::Scoped(scope.installation())
+            use crate::PictureFeedback::{Both, Fir, Pli};
+            let scope = scope.installation();
+            let received = if request.fir.is_some() { Fir } else { Pli };
+            let feedback = match sender.keyframe_scope {
+                Some(RefreshScope::Scoped(previous, pending))
+                    if previous == scope && pending != received =>
+                {
+                    Both
+                }
+                _ => received,
+            };
+            RefreshScope::Scoped(scope, feedback)
         }));
         self.keyframe_ready.insert(key);
     }
@@ -1520,7 +1531,9 @@ impl MediaEgress {
             let sender = self.senders.get_mut(&key)?;
             return match sender.keyframe_scope.take()? {
                 RefreshScope::Ssrc => Some(Event::KeyframeRequested { ssrc: sender.ssrc }),
-                RefreshScope::Scoped(scope) => Some(Event::ScopedKeyframeRequested { scope }),
+                RefreshScope::Scoped(scope, feedback) => {
+                    Some(Event::ScopedKeyframeRequested { scope, feedback })
+                }
             };
         }
         let key = self.report_ready.pop_first()?;
@@ -3881,8 +3894,32 @@ mod tests {
         assert_eq!(egress.keyframe_ready.len(), 1);
         egress.senders.get_mut(&1).unwrap().media_scope = None;
         assert!(
-            matches!(egress.poll_event(), Some(Event::ScopedKeyframeRequested { scope: queued }) if queued == scope)
+            matches!(egress.poll_event(), Some(Event::ScopedKeyframeRequested { scope: queued, feedback: crate::PictureFeedback::Pli }) if queued == scope)
         );
+        egress.senders.get_mut(&1).unwrap().media_scope = Some(scope);
+        for (sequence, first) in [(251, true), (252, false)] {
+            let fir = request(1, sequence);
+            for command in if first {
+                [fir, pli, fir]
+            } else {
+                [pli, fir, pli]
+            } {
+                egress.request_keyframe(command);
+            }
+            assert!(
+                matches!(egress.poll_event(), Some(Event::ScopedKeyframeRequested { scope: queued, feedback: crate::PictureFeedback::Both }) if queued == scope)
+            );
+            egress.request_keyframe(fir);
+            assert!(egress.poll_event().is_none());
+        }
+        egress.request_keyframe(pli);
+        let next = crate::MediaScope::new(std::num::NonZeroU128::MAX);
+        egress.senders.get_mut(&1).unwrap().media_scope = Some(next);
+        egress.request_keyframe(request(1, 253));
+        assert!(
+            matches!(egress.poll_event(), Some(Event::ScopedKeyframeRequested { scope: queued, feedback: crate::PictureFeedback::Fir }) if queued == next)
+        );
+        egress.senders.get_mut(&1).unwrap().media_scope = None;
         assert!(egress.poll_event().is_none());
         assert_eq!(egress.senders[&1].fir_sequences.len(), 257);
         assert_eq!(egress.runtime_bytes, egress.max_runtime_bytes);
