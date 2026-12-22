@@ -62,11 +62,15 @@ impl Picture {
 #[derive(Default)]
 struct Head {
     position: Option<u64>,
+    next_hop: Option<(pulsebeam_link::BindingId, u64)>,
     picture: Option<Picture>,
 }
 
 impl Head {
     fn advance(&mut self, packet: &Packet, dd: Option<&Dd>) {
+        self.next_hop = packet.parent().and_then(|parent| {
+            Some((parent.path.cutoff.id(), parent.hop_position.checked_add(1)?))
+        });
         let previous = self.position.replace(packet.position);
         self.picture = dd
             .map(|dd| dd.qualified.descriptor.mandatory())
@@ -157,6 +161,25 @@ impl Default for Playout {
 }
 
 impl Playout {
+    // The protected arm deliberately omits enhancement pictures. Do not
+    // reserve receiver holes between complete base pictures sent back to
+    // back on that arm. A missing hop or changed binding is not continuity.
+    pub(super) fn consecutive_base(&self, packet: &Packet) -> bool {
+        packet.domain() == InputDomain::Protected
+            && packet.parent().is_some_and(|parent| {
+                self.base.next_hop == Some((parent.path.cutoff.id(), parent.hop_position))
+            })
+            && self
+                .base
+                .picture
+                .as_ref()
+                .is_some_and(|picture| picture.end)
+            && packet
+                .image
+                .dependencies()
+                .is_ok_and(|dd| dd.bytes().first().is_some_and(|byte| byte & 0x80 != 0))
+    }
+
     pub(super) fn admit(
         &mut self,
         packet: &Packet,
@@ -173,6 +196,7 @@ impl Playout {
             *frontier = (*frontier).min(gap.frontier);
             return self.offered.record(position).then_some(position);
         }
+        let consecutive = self.consecutive_base(packet);
         let domain = packet.domain();
         let (head, other) = match domain {
             InputDomain::Full => (&mut self.full, &self.base),
@@ -212,7 +236,7 @@ impl Playout {
         } else {
             let start = previous?.checked_add(1)?;
             let end = packet.position;
-            if start < end {
+            if start < end && !consecutive {
                 output = next.checked_add(end.checked_sub(start)?)?;
                 let paired = prior.and_then(|old| {
                     let alternate = other.picture.as_ref()?;

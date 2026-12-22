@@ -764,6 +764,7 @@ impl WanHost {
             crate::sim_metrics::wan_repair::protected_rtx(self.id, spec.ssrc, position, &packet);
         }
         let parent = crate::fabric::Parent {
+            hop_position: image.hop_position,
             domain: route.domain,
             ingress: route.input.ingress,
             media_binding: route.media_binding.descriptor(),

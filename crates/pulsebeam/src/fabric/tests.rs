@@ -874,6 +874,7 @@ async fn imported_repairs_retain_their_original_parent_and_deadline() {
             local.position,
             local.arrival,
             Parent {
+                hop_position: 0,
                 ingress: pulsebeam_link::FabricIngress {
                     association,
                     key: pulsebeam_link::NodeRouteKey::from_bytes(

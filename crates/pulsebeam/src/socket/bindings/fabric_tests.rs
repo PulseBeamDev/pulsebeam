@@ -85,6 +85,7 @@ fn imported_images_retain_their_exact_parent_across_binding_replacement() {
             position,
             now,
             crate::fabric::Parent {
+                hop_position: 0,
                 ingress: FabricIngress {
                     key: NodeRouteKey::from_bytes(media_binding.ssrc().get().to_be_bytes()),
                     ..input.ingress

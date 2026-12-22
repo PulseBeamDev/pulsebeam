@@ -262,6 +262,13 @@ impl History {
         initial: Option<u16>,
         now: Instant,
     ) -> Option<Range<u64>> {
+        if self
+            .playout
+            .as_ref()
+            .is_some_and(|p| p.consecutive_base(packet))
+        {
+            return None;
+        }
         let start = self.expected(packet, initial)?;
         let range = start..packet.position;
         (!range.is_empty()

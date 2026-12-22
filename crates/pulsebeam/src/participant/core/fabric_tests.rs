@@ -3977,6 +3977,7 @@ async fn imported_primary_retains_its_parent_until_socket_submission() {
             sequence.into(),
             arrival,
             crate::fabric::Parent {
+                hop_position: 0,
                 ingress: pulsebeam_link::FabricIngress {
                     association,
                     key: pulsebeam_link::NodeRouteKey::from_bytes(

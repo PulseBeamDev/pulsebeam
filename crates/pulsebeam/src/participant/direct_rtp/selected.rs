@@ -735,6 +735,7 @@ fn wan_av1_entry_waits_for_the_selected_picture_end() {
                 sequence.into(),
                 now,
                 Parent {
+                    hop_position: 0,
                     domain: crate::fabric::InputDomain::Full,
                     ingress: pulsebeam_link::FabricIngress {
                         association,

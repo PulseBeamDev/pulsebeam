@@ -898,6 +898,7 @@ pub(crate) enum InputDomain {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Parent {
+    pub hop_position: u64,
     pub domain: InputDomain,
     pub ingress: pulsebeam_link::FabricIngress,
     pub media_binding: pulsebeam_core::fabric::wan::MediaBinding,
