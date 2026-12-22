@@ -227,6 +227,15 @@ impl TryFrom<GrantWire> for Grant {
 #[serde(transparent)]
 pub struct GrantSet(Vec<Grant>);
 
+/// One conjunctive track predicate. Missing components are unrestricted;
+/// present strings are literals, never expressions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrackFilter<'a> {
+    pub participant: Option<&'a str>,
+    pub kind: Option<TrackKind>,
+    pub label: Option<&'a str>,
+}
+
 impl GrantSet {
     pub fn new(grants: Vec<Grant>) -> Result<Self, GrantError> {
         if grants.len() > MAX_GRANTS {
@@ -357,6 +366,28 @@ impl GrantSet {
         })
     }
 
+    /// Project one action in a concrete room. Keep predicates together:
+    /// combining components from different grants can widen authority.
+    pub fn track_filters<'a>(
+        &'a self,
+        action: Action,
+        room: &'a str,
+    ) -> impl Iterator<Item = TrackFilter<'a>> {
+        let valid = valid_scope(room) && !room.contains('*');
+        self.0
+            .iter()
+            .filter(move |grant| {
+                valid
+                    && grant.allow.contains(&action)
+                    && grant.rooms.iter().any(|pattern| pattern.matches(room))
+            })
+            .map(|grant| TrackFilter {
+                participant: grant.participant.as_deref(),
+                kind: grant.kind,
+                label: grant.label.as_deref(),
+            })
+    }
+
     /// Project room-local publication label scopes for bounded admission compilation.
     /// Each result is an exact label, or `None` for unrestricted labels.
     pub fn publication_labels<'a>(
@@ -364,20 +395,9 @@ impl GrantSet {
         room: &'a str,
         kind: TrackKind,
     ) -> impl Iterator<Item = Option<&'a str>> {
-        let valid_room = valid_scope(room) && !room.contains('*');
-        self.0
-            .iter()
-            .filter(move |grant| {
-                valid_room
-                    && grant.matches(
-                        Action::Publish,
-                        room,
-                        None,
-                        Some(kind),
-                        grant.label.as_deref(),
-                    )
-            })
-            .map(|grant| grant.label.as_deref())
+        self.track_filters(Action::Publish, room)
+            .filter(move |filter| compatible(Some(kind), filter.kind))
+            .map(|filter| filter.label)
     }
 
     /// Match one action and concrete target. Missing target fields cannot match filters.

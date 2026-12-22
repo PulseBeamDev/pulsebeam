@@ -261,6 +261,92 @@ fn temporary_absence_preserves_selection_and_history_and_refuses_untracked_match
 }
 
 #[test]
+fn scoped_handle_projects_all_filters_atomically_and_enumerates_overlap_once() {
+    use crate::cluster::fabric::{routing::Handoff, topology::Attachment};
+    let pair = Attachment {
+        local: 1,
+        remote: 2,
+        boundary: NonZeroU64::MIN,
+    };
+    let region = Region::new(Roster::new(&[1], &[], &[pair]).unwrap(), 1, NonZeroU64::MIN).unwrap();
+    let mut router = Routing::new(
+        region,
+        NonZeroUsize::new(2).unwrap(),
+        NonZeroUsize::MIN,
+        Budget::MAX,
+        false,
+        crate::cluster::fabric::provision::Transit::new(vec!["room".into()]).unwrap(),
+    );
+    let _ = router.apply(Input::Attachments(vec![2])).unwrap();
+    let _ = router.apply(publish(P)).unwrap();
+    let _ = router
+        .apply(Input::Acquire(
+            FIRST,
+            Grant::observe(selector(Some(P)), |_| true),
+        ))
+        .unwrap();
+    let acquire = |namespace: &str| {
+        let filters = ["cam*", "*era"]
+            .map(|expression| Selector::new(namespace.into(), expression.into(), None).unwrap());
+        Input::Acquire(
+            SECOND,
+            Grant::scoped(filters.into(), Some((TARGET, 2)), |_| true).unwrap(),
+        )
+    };
+    assert!(matches!(
+        router.apply(acquire("room")),
+        Err(Error::Interest(interest::Error::Capacity))
+    ));
+    assert_eq!(mask(&router, P), 0);
+    let _ = router.apply(Input::Release(FIRST)).unwrap();
+    assert!(matches!(
+        router.apply(acquire("other")),
+        Err(Error::UnauthorizedNamespace)
+    ));
+    let added = router.apply(acquire("room")).unwrap();
+    let [
+        Output::Handoff(2, Handoff::Interest(a)),
+        Output::Handoff(2, Handoff::Interest(b)),
+        Output::Local(Change::Available(ticket)),
+        Output::Local(Change::LocalComplete(SECOND)),
+        Output::Publisher(P, 2),
+    ] = added.0.as_slice()
+    else {
+        panic!("{added:?}")
+    };
+    assert_eq!(
+        (a.expression.as_str(), b.expression.as_str()),
+        ("*era", "cam*")
+    );
+    assert!(a.present && b.present);
+    assert_eq!(ticket.publication, P);
+    assert_eq!(deliver(&router, 1).len(), 1);
+    let removed = router.apply(Input::Release(SECOND)).unwrap();
+    let [
+        Output::Handoff(2, Handoff::Interest(x)),
+        Output::Handoff(2, Handoff::Interest(y)),
+        Output::Publisher(P, 0),
+    ] = removed.0.as_slice()
+    else {
+        panic!("{removed:?}")
+    };
+    assert_eq!(
+        *x,
+        crate::cluster::fabric::Interest {
+            present: false,
+            ..a.clone()
+        }
+    );
+    assert_eq!(
+        *y,
+        crate::cluster::fabric::Interest {
+            present: false,
+            ..b.clone()
+        }
+    );
+}
+
+#[test]
 fn refused_subscription_does_not_change_observation_or_install_partial_demand() {
     let mut router = router(1);
     let _ = router.apply(publish(P)).unwrap();

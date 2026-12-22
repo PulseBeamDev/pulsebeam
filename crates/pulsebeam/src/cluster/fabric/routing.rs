@@ -468,7 +468,16 @@ impl Routing {
         }
         let namespace = match &input {
             Input::Publish { namespace, .. } => Some(namespace.as_str()),
-            Input::Acquire(_, grant) => Some(grant.selector.namespace()),
+            Input::Acquire(_, grant) => {
+                if grant
+                    .selectors
+                    .iter()
+                    .any(|s| !self.transit.permits(s.namespace()))
+                {
+                    return Err(Error::UnauthorizedNamespace);
+                }
+                None
+            }
             Input::Record(_, Body::Interest(record))
             | Input::Handoff(_, Handoff::Interest(record)) => Some(record.namespace_id.as_str()),
             Input::Record(_, Body::Declare(record))
@@ -520,7 +529,7 @@ impl Routing {
             Input::Acquire(handle, grant) => {
                 updates.interests(
                     self.interests
-                        .acquire(&mut self.region, handle, grant.selector.clone())
+                        .acquire_all(&mut self.region, handle, grant.selectors.clone())
                         .map_err(Error::Interest)?,
                 );
                 self.edge.acquire(handle, grant);

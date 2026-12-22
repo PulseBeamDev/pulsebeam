@@ -245,11 +245,19 @@ async fn exercise(
             kind: Some(peer.name.kind),
             track: Some(peer.name.track_id),
         };
+        let grants = serde_json::from_value(serde_json::json!([{
+            "rooms": [room.room.as_str()],
+            "allow": ["discover", "subscribe"],
+            "participant": peer.name.participant.as_str(),
+            "label": peer.name.track_id.as_str()
+        }]))?;
         let permits = move |name, key| name == peer.name && key == peer.key;
         submit(source.name.publish(source.key, source.profile).unwrap());
         submit(Input::Acquire(
             observer,
-            pattern.observe(room, None, permits).unwrap(),
+            TrackPattern::default()
+                .observe(room, None, &grants, permits)
+                .unwrap(),
         ));
         while !visible.get() {
             progress.notified().await;
@@ -270,6 +278,7 @@ async fn exercise(
                 .subscribe(
                     room,
                     Some(peer.key),
+                    &grants,
                     Target {
                         consumer: viewer,
                         output: viewer,

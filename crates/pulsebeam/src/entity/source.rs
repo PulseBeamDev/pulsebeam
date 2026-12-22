@@ -5,7 +5,10 @@ use crate::cluster::fabric::{
     interest::{Selector, matches_segments},
     routing::Input,
 };
-use pulsebeam_core::fabric::Profile;
+use pulsebeam_core::{
+    auth::grants::{Action, GrantSet, TrackFilter, TrackKind as GrantKind},
+    fabric::Profile,
+};
 
 impl ProjectRoomKey {
     /// Application IDs exclude slash and star. No escaping or normalization is needed.
@@ -116,34 +119,81 @@ impl TrackPattern {
         .ok()
     }
 
-    /// The caller admits the requested scope before contributing interest.
-    /// Check each current and future match against the live operation grant.
+    fn intersect(self, filter: TrackFilter<'_>) -> Option<Self> {
+        fn narrow<T: Copy + Eq>(request: Option<T>, permit: Option<T>) -> Option<Option<T>> {
+            match (request, permit) {
+                (Some(a), Some(b)) if a != b => None,
+                _ => Some(request.or(permit)),
+            }
+        }
+        // Grant literals use a broader alphabet than application IDs. Never
+        // interpret an unrepresentable literal as a wildcard.
+        let participant = filter
+            .participant
+            .map(ParticipantId::new)
+            .transpose()
+            .ok()?;
+        let track = filter.label.map(TrackId::new).transpose().ok()?;
+        let kind = filter.kind.map(|kind| match kind {
+            GrantKind::Audio => TrackKind::Audio,
+            GrantKind::Video => TrackKind::Video,
+            GrantKind::Data => TrackKind::Data,
+        });
+        Some(Self {
+            participant: narrow(self.participant, participant)?,
+            kind: narrow(self.kind, kind)?,
+            track: narrow(self.track, track)?,
+        })
+    }
+
+    fn scoped(
+        self,
+        room: ProjectRoomKey,
+        exact: Option<PublicationKey>,
+        grants: &GrantSet,
+        output: Option<(Target, u32)>,
+        permits: impl Fn(SourceName, PublicationKey) -> bool + 'static,
+    ) -> Option<Grant> {
+        // An exact-P request must already name a concrete key, independent
+        // of how narrow today's permissions happen to be.
+        if exact.is_some() {
+            self.selector(room, exact)?;
+        }
+        let action = if output.is_some() {
+            Action::Subscribe
+        } else {
+            Action::Discover
+        };
+        let selectors = grants
+            .track_filters(action, room.room.as_str())
+            .filter_map(|filter| self.intersect(filter))
+            .map(|pattern| pattern.selector(room, exact))
+            .collect::<Option<_>>()?;
+        Grant::scoped(selectors, output, authorize(room, permits))
+    }
+
+    /// The caller binds grants to this project and checks live authority on
+    /// each match. Only the authorized intersection contributes interest.
     pub fn observe(
         self,
         room: ProjectRoomKey,
         exact: Option<PublicationKey>,
+        grants: &GrantSet,
         visible: impl Fn(SourceName, PublicationKey) -> bool + 'static,
     ) -> Option<Grant> {
-        Some(Grant::observe(
-            self.selector(room, exact)?,
-            authorize(room, visible),
-        ))
+        self.scoped(room, exact, grants, None, visible)
     }
 
     pub fn subscribe(
         self,
         room: ProjectRoomKey,
         exact: Option<PublicationKey>,
+        grants: &GrantSet,
         target: Target,
         selection: u32,
         deliver: impl Fn(SourceName, PublicationKey) -> bool + 'static,
     ) -> Option<Grant> {
-        Some(Grant::subscribe(
-            self.selector(room, exact)?,
-            target,
-            selection,
-            authorize(room, deliver),
-        ))
+        self.scoped(room, exact, grants, Some((target, selection)), deliver)
     }
 
     pub(crate) fn matches(&self, name: &SourceName) -> bool {

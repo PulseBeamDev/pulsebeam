@@ -51,14 +51,26 @@ impl Publication {
 /// The endpoint authorizes the selector before installation. Its predicate
 /// additionally authorizes each present or future match for this operation.
 pub struct Grant {
-    pub(super) selector: Selector,
+    pub(super) selectors: std::rc::Rc<[Selector]>,
     output: Option<(Target, u32)>,
     permits: Box<dyn Fn(&Publication) -> bool>,
 }
 impl Grant {
+    pub(crate) fn scoped(
+        selectors: BTreeSet<Selector>,
+        output: Option<(Target, u32)>,
+        permits: impl Fn(&Publication) -> bool + 'static,
+    ) -> Option<Self> {
+        (!selectors.is_empty()).then(|| Self {
+            selectors: selectors.into_iter().collect(),
+            output,
+            permits: Box::new(permits),
+        })
+    }
+
     pub fn observe(selector: Selector, visible: impl Fn(&Publication) -> bool + 'static) -> Self {
         Self {
-            selector,
+            selectors: [selector].into(),
             output: None,
             permits: Box::new(visible),
         }
@@ -70,7 +82,7 @@ impl Grant {
         deliver: impl Fn(&Publication) -> bool + 'static,
     ) -> Self {
         Self {
-            selector,
+            selectors: [selector].into(),
             output: Some((target, selection)),
             permits: Box::new(deliver),
         }
@@ -214,7 +226,7 @@ impl Edge {
             let mut incomplete = false;
             for record in declarations
                 .available()
-                .filter(|d| grant.selector.matches(d))
+                .filter(|d| grant.selectors.iter().any(|selector| selector.matches(d)))
             {
                 let Some(p) = publication_id(&record.publication_id) else {
                     continue;

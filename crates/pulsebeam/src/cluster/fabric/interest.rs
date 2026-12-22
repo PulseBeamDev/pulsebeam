@@ -147,11 +147,11 @@ impl Claim {
 #[must_use = "submit in order or retire the affected port"]
 pub struct Changes(pub Vec<(Port, Interest)>);
 
-/// The configured input limit counts local handles and retained peer entries,
+/// The input limit counts each selector per handle and retained peer entries,
 /// even if currently ineligible. Each can project at most once per live port.
 pub struct Interests {
     capacity: NonZeroUsize,
-    local: BTreeMap<NonZeroU64, Selector>,
+    local: BTreeMap<NonZeroU64, std::rc::Rc<[Selector]>>,
     inputs: BTreeSet<(Port, Claim)>,
     effective: BTreeSet<Claim>,
     outputs: BTreeSet<(Port, Claim)>,
@@ -168,8 +168,11 @@ impl Interests {
         }
     }
 
-    fn reserve(&self) -> Result<(), Error> {
-        if self.inputs.len().saturating_add(self.local.len()) >= self.capacity.get() {
+    fn reserve(&self, additional: usize) -> Result<(), Error> {
+        let used = self.local.values().fold(self.inputs.len(), |total, group| {
+            total.saturating_add(group.len())
+        });
+        if additional > self.capacity.get().saturating_sub(used) {
             return Err(Error::Capacity);
         }
         Ok(())
@@ -183,11 +186,20 @@ impl Interests {
         handle: NonZeroU64,
         selector: Selector,
     ) -> Result<Changes, Error> {
+        self.acquire_all(region, handle, [selector].into())
+    }
+
+    pub(super) fn acquire_all(
+        &mut self,
+        region: &mut Region,
+        handle: NonZeroU64,
+        selectors: std::rc::Rc<[Selector]>,
+    ) -> Result<Changes, Error> {
         if self.local.contains_key(&handle) {
             return Err(Error::DuplicateHandle);
         }
-        self.reserve()?;
-        self.local.insert(handle, selector);
+        self.reserve(selectors.len())?;
+        self.local.insert(handle, selectors);
         Ok(self.reconcile(region))
     }
     pub fn release(&mut self, region: &mut Region, handle: NonZeroU64) -> Changes {
@@ -224,7 +236,7 @@ impl Interests {
         let key = (source, Claim { owner, selector });
         if record.present {
             if !self.inputs.contains(&key) {
-                self.reserve()?;
+                self.reserve(1)?;
                 self.inputs.insert(key);
             }
         } else {
@@ -240,11 +252,15 @@ impl Interests {
         self.inputs.retain(|(port, _)| port.live(region));
         self.outputs.retain(|(port, _)| port.live(region));
         self.effective.clear();
-        self.effective
-            .extend(self.local.values().map(|selector| Claim {
-                owner: local,
-                selector: selector.clone(),
-            }));
+        self.effective.extend(
+            self.local
+                .values()
+                .flat_map(|group| group.iter())
+                .map(|selector| Claim {
+                    owner: local,
+                    selector: selector.clone(),
+                }),
+        );
         for (source, claim) in &self.inputs {
             let Some(root) = region.roster().representative(claim.owner) else {
                 continue;

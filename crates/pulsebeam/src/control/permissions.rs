@@ -403,12 +403,12 @@ mod tests {
             kind: TrackKind::Video,
             track_id: TrackId::new("Main").unwrap(),
         };
-        let grants = serde_json::from_value(serde_json::json!([
-            {"rooms":["stage"],"allow":["subscribe"],"participant":"Alice","kind":"video","label":"Main"}
+        let grants: GrantSet = serde_json::from_value(serde_json::json!([
+            {"rooms":["stage"],"allow":["subscribe","discover"],"participant":"Alice","kind":"video","label":"Main"}
         ])).unwrap();
         let policy = Rc::new(RefCell::new(ResourcePermissions::Grants {
             joined_room: None,
-            grants,
+            grants: grants.clone(),
         }));
         let selector =
             SubscriptionSelector::from_wire(&pulsebeam_proto::state::SubscriptionSelectorSpec {
@@ -429,7 +429,7 @@ mod tests {
         };
         let grant = selector
             .pattern()
-            .subscribe(room, None, target, 1, move |s, p| {
+            .subscribe(room, None, &grants, target, 1, move |s, p| {
                 assert_eq!(p.kind(), s.kind);
                 live.borrow().allows_selector_match(project, selector, s)
             })
@@ -492,7 +492,9 @@ mod tests {
         };
         let first = PublicationKey::Video(tickets[0].publication);
         let observer = exact
-            .observe(room, Some(first), move |s, p| s == name && p == first)
+            .observe(room, Some(first), &grants, move |s, p| {
+                s == name && p == first
+            })
             .unwrap();
         let seen = router
             .submit(Input::Acquire(NonZeroU64::MAX, observer))
@@ -519,6 +521,107 @@ mod tests {
                     .any(|o| matches!(o,Output::Publisher(id,0) if *id==ticket.publication))
             );
         }
+    }
+
+    #[test]
+    fn scoped_interests_never_cross_multiply_distinct_grant_predicates() {
+        use crate::{
+            cluster::fabric::{
+                edge::Target,
+                routing::{Input, Routing},
+            },
+            entity::{PublicationId, PublicationKey, TrackKind, TrackPattern},
+        };
+        use pulsebeam_core::fabric::Profile;
+        use std::num::NonZeroU64;
+        let grants: GrantSet = serde_json::from_value(serde_json::json!([
+            {"rooms":["stage"],"allow":["subscribe"],"participant":"Alice","label":"Main"},
+            {"rooms":["stage"],"allow":["subscribe"],"participant":"Alice","label":"Main"},
+            {"rooms":["stage"],"allow":["subscribe"],"participant":"Bob","label":"Desk"},
+            {"rooms":["stage"],"allow":["subscribe"],"participant":"*"},
+            {"rooms":["stage"],"allow":["discover"],"participant":"Carol"},
+            {"rooms":["elsewhere"],"allow":["subscribe"]}
+        ]))
+        .unwrap();
+        let room = ProjectRoomKey {
+            project: ProjectId::new(),
+            room: RoomId::new("stage").unwrap(),
+        };
+        let pattern = TrackPattern {
+            kind: Some(TrackKind::Video),
+            ..Default::default()
+        };
+        let target = Target {
+            consumer: NonZeroU64::MIN,
+            output: NonZeroU64::MIN,
+        };
+        let subscription = || {
+            pattern
+                .subscribe(room, None, &grants, target, 1, |_, _| true)
+                .unwrap()
+        };
+        let mut router = Routing::isolated(vec![room.fabric_namespace()], 3, 6);
+        let _ = router
+            .submit(Input::Acquire(NonZeroU64::MIN, subscription()))
+            .unwrap();
+        let discovery = pattern.observe(room, None, &grants, |_, _| true).unwrap();
+        let _ = router
+            .submit(Input::Acquire(NonZeroU64::MAX, discovery))
+            .unwrap();
+        for (participant, label, kind, profile, visible, requested) in [
+            ("Alice", "Main", TrackKind::Video, Profile::Av1, true, true),
+            (
+                "Alice",
+                "Desk",
+                TrackKind::Video,
+                Profile::Av1,
+                false,
+                false,
+            ),
+            ("Bob", "Main", TrackKind::Video, Profile::Av1, false, false),
+            ("Bob", "Desk", TrackKind::Video, Profile::Av1, true, true),
+            ("Carol", "Main", TrackKind::Video, Profile::Av1, true, false),
+            (
+                "Alice",
+                "Main",
+                TrackKind::Audio,
+                Profile::Opus,
+                false,
+                false,
+            ),
+        ] {
+            let id = PublicationId::mint();
+            let source = SourceName {
+                room,
+                participant: ParticipantId::new(participant).unwrap(),
+                kind,
+                track_id: TrackId::new(label).unwrap(),
+            };
+            let _ = router
+                .submit(
+                    source
+                        .publish(PublicationKey::new(kind, id), profile)
+                        .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                router
+                    .declarations()
+                    .supply(id)
+                    .is_some_and(|s| s.local_match),
+                visible
+            );
+            assert_eq!(router.demands().upstream(id).is_some(), requested);
+        }
+        let denied = TrackPattern {
+            participant: Some(ParticipantId::new("Carol").unwrap()),
+            ..pattern
+        };
+        assert!(
+            denied
+                .subscribe(room, None, &grants, target, 1, |_, _| true)
+                .is_none()
+        );
     }
 
     #[test]
