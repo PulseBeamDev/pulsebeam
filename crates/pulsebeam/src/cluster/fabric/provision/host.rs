@@ -467,7 +467,9 @@ impl Host {
                         self.forward((local, id), &image, recipients, &mut queue, emit)?;
                     }
                 }
-                Event::Control(Output::Picture(ref command)) if !command.is_live() => {}
+                Event::Control(Output::Picture(command)) => {
+                    command.dispatch();
+                }
                 Event::Control(Output::Publisher(id, selection)) => {
                     let current = self
                         .owner(local)?

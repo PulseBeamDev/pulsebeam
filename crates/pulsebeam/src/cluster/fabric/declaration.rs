@@ -5,6 +5,7 @@ use super::{
     Declare, PublicationId,
     edge::OutputLifetime,
     interest::{Interests, Port},
+    routing::PublishingEdge,
     topology::Region,
 };
 use blake2::{Blake2s, Digest, digest::consts::U8};
@@ -152,9 +153,15 @@ impl PublisherCutoff {
     }
 }
 
+#[derive(Default)]
+struct Registration {
+    lifetime: OutputLifetime,
+    feedback: std::cell::OnceCell<std::sync::Weak<dyn PublishingEdge + Send + Sync>>,
+}
+
 struct Entry {
     record: Declare,
-    publisher: Option<OutputLifetime>,
+    publisher: Option<Box<Registration>>,
 }
 
 pub struct Declarations {
@@ -188,15 +195,42 @@ impl Declarations {
         let entry = self.inputs.get(&(id, Source::Registration))?;
         Some(PublisherCutoff {
             id,
-            lifetime: entry.publisher.as_ref()?.weak(),
+            lifetime: entry.publisher.as_ref()?.lifetime.weak(),
         })
+    }
+
+    pub(super) fn attach_feedback(
+        &self,
+        id: PublicationId,
+        edge: std::sync::Weak<dyn PublishingEdge + Send + Sync>,
+    ) -> Option<()> {
+        self.inputs
+            .get(&(id, Source::Registration))?
+            .publisher
+            .as_ref()?
+            .feedback
+            .set(edge)
+            .ok()
+    }
+
+    pub(super) fn feedback(
+        &self,
+        id: PublicationId,
+    ) -> Option<std::sync::Weak<dyn PublishingEdge + Send + Sync>> {
+        self.inputs
+            .get(&(id, Source::Registration))?
+            .publisher
+            .as_ref()?
+            .feedback
+            .get()
+            .cloned()
     }
 
     pub(super) fn owns(&self, publisher: &PublisherCutoff) -> bool {
         self.inputs
             .get(&(publisher.id, Source::Registration))
             .and_then(|entry| entry.publisher.as_ref())
-            .is_some_and(|owner| owner.owns(&publisher.lifetime))
+            .is_some_and(|owner| owner.lifetime.owns(&publisher.lifetime))
     }
 
     pub fn supply(&self, id: PublicationId) -> Option<&Supply> {
@@ -286,7 +320,7 @@ impl Declarations {
         {
             return Err(Error::Conflict);
         }
-        let publisher = (source == Source::Registration).then(OutputLifetime::default);
+        let publisher = (source == Source::Registration).then(Box::default);
         self.inputs
             .insert((id, source), Entry { record, publisher });
         Ok(())

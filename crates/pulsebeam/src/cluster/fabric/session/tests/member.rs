@@ -136,7 +136,7 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
                 key: "live".into(),
                 profile: packet.header().profile,
             },
-            Publisher(id, packet.header().profile),
+            Publisher(id, packet.header().profile, None),
             emit,
         )
         .unwrap();

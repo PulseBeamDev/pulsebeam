@@ -48,6 +48,7 @@ pub struct PublisherPicture {
     publication: PublicationId,
     need: Need,
     lifetime: std::sync::Weak<()>,
+    edge: Option<std::sync::Weak<dyn PublishingEdge + Send + Sync>>,
 }
 
 /// The publishing edge must check the exact publication and recheck the
@@ -57,6 +58,15 @@ pub trait PublishingEdge {
 }
 
 impl PublisherPicture {
+    pub(in crate::cluster::fabric) fn dispatch(mut self) -> bool {
+        self.is_live()
+            && self
+                .edge
+                .take()
+                .and_then(|edge| edge.upgrade())
+                .is_some_and(|edge| edge.publisher_picture(self))
+    }
+
     pub fn publication(&self) -> PublicationId {
         self.publication
     }
@@ -213,6 +223,7 @@ impl Routing {
                     publication: id,
                     need,
                     lifetime: command.lifetime.weak(),
+                    edge: self.declarations.feedback(id),
                 }));
                 commands.insert((id, need), command);
             }

@@ -1,7 +1,10 @@
 //! Only the member driver mutates routing. An endpoint can offer immutable
 //! originals, never choose a router or registration on a per-packet basis.
 use super::{Error, Event, Host, Id, Input, OwnedPacket, PublicationId, PublisherCutoff};
-use crate::cluster::fabric::Budget;
+use crate::cluster::fabric::{
+    Budget,
+    routing::{PublisherPicture, PublishingEdge},
+};
 use pulsebeam_core::fabric::Profile;
 use pulsebeam_runtime::{sync::mpsc, time::Instant};
 use std::cell::Cell;
@@ -14,7 +17,7 @@ type SharedOrigin = std::sync::Arc<Origin>;
 
 pub const MAX_AGE: std::time::Duration = std::time::Duration::from_millis(120);
 
-pub trait OriginAuthority: Send + Sync + 'static {
+pub trait OriginAuthority: PublishingEdge + Send + Sync + 'static {
     fn can_publish(&self, publication: PublicationId, profile: Profile) -> bool;
     fn accepts_image(&self, _: &OwnedPacket) -> bool {
         true
@@ -26,6 +29,18 @@ struct Origin {
     publisher: PublisherCutoff,
     profile: Profile,
     authority: Box<dyn OriginAuthority>,
+}
+
+impl PublishingEdge for Origin {
+    fn publisher_picture(&self, command: PublisherPicture) -> bool {
+        command.is_live()
+            && self.publisher.is_live()
+            && self.publisher.publication() == command.publication()
+            && self
+                .authority
+                .can_publish(command.publication(), self.profile)
+            && self.authority.publisher_picture(command)
+    }
 }
 
 struct Pending {
@@ -147,23 +162,25 @@ impl Host {
             return Err(Error::PublisherDenied);
         }
         let local = local.0.get();
-        let (updates, publisher) = {
+        let (updates, origin) = {
             let mut router = self.owner(local)?.borrow_mut();
             let updates = router.submit(input)?;
-            let publisher = router
-                .declarations()
-                .publisher(id)
-                .ok_or(Error::PublisherDenied)?;
-            (updates, publisher)
-        };
-        self.drain(local, updates, &mut emit)?;
-        Ok(Ingress {
-            origin: SharedOrigin::new(Origin {
+            let declarations = router.declarations();
+            let publisher = declarations.publisher(id).ok_or(Error::PublisherDenied)?;
+            let origin = SharedOrigin::new(Origin {
                 local,
                 publisher,
                 profile,
                 authority: Box::new(authority),
-            }),
+            });
+            declarations
+                .attach_feedback(id, SharedOrigin::downgrade(&origin))
+                .ok_or(Error::PublisherDenied)?;
+            (updates, origin)
+        };
+        self.drain(local, updates, &mut emit)?;
+        Ok(Ingress {
+            origin,
             budget: self.ingress.budget,
             sender: self.ingress.sender.clone(),
         })

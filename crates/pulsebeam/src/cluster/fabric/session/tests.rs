@@ -3,7 +3,23 @@ mod member;
 struct Publisher(
     pulsebeam_core::identity::PublicationId,
     pulsebeam_core::fabric::Profile,
+    Option<pulsebeam_runtime::sync::mpsc::Sender<crate::cluster::fabric::routing::Need>>,
 );
+impl crate::cluster::fabric::routing::PublishingEdge for Publisher {
+    fn publisher_picture(
+        &self,
+        command: crate::cluster::fabric::routing::PublisherPicture,
+    ) -> bool {
+        assert_eq!(command.publication(), self.0);
+        assert!(self.1.is_video() && command.is_live());
+        assert!(
+            self.2
+                .as_ref()
+                .is_some_and(|sender| sender.try_send(command.need()).is_ok())
+        );
+        true
+    }
+}
 impl crate::cluster::fabric::provision::OriginAuthority for Publisher {
     fn can_publish(
         &self,
@@ -816,7 +832,7 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
         let visible = Cell::new(false);
         let arrivals = RefCell::new(Vec::new());
         let copies = RefCell::new(Vec::new());
-        let pictures = RefCell::new(Vec::new());
+        let (feedback, mut pictures) = pulsebeam_runtime::sync::mpsc::channel(4);
         let local_output = RefCell::new(None);
         let gateway_output = RefCell::new(None);
         let progress = Notify::new();
@@ -853,14 +869,6 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                 Event::Control(Output::Publisher(id, mask)) if id == back => {
                     assert_eq!(owner, c);
                     reverse.set(mask);
-                }
-                Event::Control(Output::Picture(command)) => {
-                    assert!(command.is_live());
-                    assert_eq!(
-                        (owner, command.publication(), profile),
-                        (a, sent, Profile::Av1)
-                    );
-                    pictures.borrow_mut().push(command.need());
                 }
                 Event::Control(Output::Local(change)) => match change {
                     Change::Install(d) if owner == b => {
@@ -931,7 +939,7 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                 .publish(
                     low,
                     publish(sent, packet.profile),
-                    Publisher(sent, packet.profile),
+                    Publisher(sent, packet.profile, Some(feedback)),
                     emit,
                 )
                 .unwrap();
@@ -939,7 +947,7 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                 .publish(
                     gateway,
                     publish(back, reply.profile),
-                    Publisher(back, reply.profile),
+                    Publisher(back, reply.profile, None),
                     emit,
                 )
                 .unwrap();
@@ -1011,10 +1019,7 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             }
             assert_eq!(arrivals.borrow()[3], (b, during.position));
             if profile.is_video() {
-                while pictures.borrow().is_empty() {
-                    progress.notified().await;
-                }
-                assert_eq!(*pictures.borrow(), [Need::Loss]);
+                assert_eq!(pictures.recv().await, Some(Need::Loss));
             }
             right.attachment(b, c, true, emit).unwrap();
             while (forward.get(), reverse.get()) != (3, 1) {
@@ -1038,10 +1043,7 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                     .request_picture(Need::Refresh, || true)
             );
             if profile.is_video() {
-                while pictures.borrow().len() < 2 {
-                    progress.notified().await;
-                }
-                assert_eq!(*pictures.borrow(), [Need::Loss, Need::Refresh]);
+                assert_eq!(pictures.recv().await, Some(Need::Refresh));
             }
             outbound.offer(image(after), Instant::now()).unwrap();
             while arrivals.borrow().len() < 6 || copies.borrow().len() < 4 {
@@ -1151,13 +1153,7 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                     .request_picture(Need::Refresh, || true)
             );
             if profile.is_video() {
-                while pictures.borrow().len() < 3 {
-                    progress.notified().await;
-                }
-                assert_eq!(
-                    *pictures.borrow(),
-                    [Need::Loss, Need::Refresh, Need::Refresh]
-                );
+                assert_eq!(pictures.recv().await, Some(Need::Refresh));
             }
             outbound.offer(image(after), Instant::now()).unwrap();
             let fresh = Original {
@@ -1205,10 +1201,7 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             assert_eq!(arrivals.borrow().len(), 8);
             assert_eq!(copies.borrow().len(), 5);
             assert_eq!(copies.borrow()[4].0, a);
-            assert_eq!(
-                pictures.borrow().len(),
-                if profile.is_video() { 3 } else { 0 }
-            );
+            assert!(pictures.try_recv().is_err());
             left.revoke(low, emit).unwrap();
             assert!(
                 left.replace_credential(low, old_leaf, &[old_material])

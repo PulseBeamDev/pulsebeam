@@ -310,6 +310,84 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
     assert!(!publisher.origin().can_publish(id, Profile::H264));
 }
 
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn member_routes_picture_commands_only_to_the_registered_endpoint() {
+    use crate::cluster::fabric::{
+        edge::{Change, Grant as Subscription, Target},
+        interest::Selector,
+        provision::{Event, Id, tests::isolated},
+        routing::{Input, Output},
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let host = isolated(directory.path()).await.unwrap();
+    let local = Id(NonZeroU64::MIN);
+    let key = publication();
+    let id = key.publication_id();
+    let (_control, actor, _driver) = Control::fixture(key);
+    let endpoint = || {
+        let (signal, inbox) = RefreshInbox::channel(Waker::noop().clone(), true, false, false);
+        (actor.publisher(h264(), Some(signal)).unwrap(), inbox)
+    };
+    let subscribe = Subscription::subscribe(
+        Selector::new("allowed".into(), "camera".into(), Some(id)).unwrap(),
+        Target::from(ConnectionId::new()),
+        1,
+        |_| true,
+    );
+    host.submit(1, Input::Acquire(NonZeroU64::MIN, subscribe), |_, _| {})
+        .unwrap();
+    let publish = |source| {
+        let mut cutoff = None;
+        let port = host
+            .publish(
+                local,
+                Input::Publish {
+                    id,
+                    namespace: "allowed".into(),
+                    key: "camera".into(),
+                    profile: Profile::H264,
+                },
+                source,
+                |_, event| {
+                    if let Event::Control(Output::Local(Change::Install(delivery))) = event {
+                        cutoff = host.router(local).unwrap().edge().cutoff(delivery);
+                    }
+                },
+            )
+            .unwrap();
+        (port, cutoff.unwrap())
+    };
+    let request = |cutoff: &_, need| {
+        host.submit(1, Input::Picture(cutoff, need), |_, event| {
+            panic!("unexpected callback: {event:?}")
+        })
+        .unwrap();
+    };
+    let (first, mut old) = endpoint();
+    let (initial, previous) = publish(first.source());
+    request(&previous, Need::Loss);
+    assert!(old.take(0, || false));
+    request(&previous, Need::Refresh);
+    host.submit(
+        1,
+        Input::Unpublish(initial.registration().clone()),
+        |_, _| {},
+    )
+    .unwrap();
+    assert!(first.origin().authorized());
+    assert!(!old.take(0, || false));
+    let (next, mut current) = endpoint();
+    let (_port, replacement) = publish(next.source());
+    request(&previous, Need::Loss);
+    assert!(!current.take(0, || false));
+    request(&replacement, Need::Refresh);
+    assert!(current.take(0, || false));
+    assert!(!old.take(0, || false));
+    next.fence();
+    request(&replacement, Need::Loss);
+    assert!(!current.take(0, || false));
+}
+
 #[test]
 fn queued_original_cannot_cross_a_fabric_output_reinstallation() {
     use crate::cluster::fabric::{

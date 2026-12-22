@@ -3,7 +3,7 @@ use pulsebeam::cluster::fabric::{
     edge::{Change, Target},
     interest::Port,
     provision::{Event, Host, Id, Ingress, OriginAuthority},
-    routing::{Input, Need, Output, PublisherPicture},
+    routing::{Input, Need, Output, PublisherPicture, PublishingEdge},
     session::fixture::simulated_pair,
 };
 use pulsebeam::entity::{ProjectRoomKey, SourceName, TrackPattern, TrackScope};
@@ -97,9 +97,23 @@ fn duplex(profiles: [(TrackKind, Profile); 2]) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("Fabric duplex: {e}"))
 }
 
-impl OriginAuthority for Publication {
+struct Publisher(Publication, tokio::sync::mpsc::Sender<PublisherPicture>);
+
+impl OriginAuthority for Publisher {
     fn can_publish(&self, publication: PublicationId, profile: Profile) -> bool {
-        self.key.publication_id() == publication && self.profile == profile
+        self.0.key.publication_id() == publication && self.0.profile == profile
+    }
+}
+
+impl PublishingEdge for Publisher {
+    fn publisher_picture(&self, command: PublisherPicture) -> bool {
+        assert_eq!(
+            (command.publication(), self.0.profile),
+            (self.0.key.publication_id(), Profile::Av1)
+        );
+        assert!(command.is_live());
+        assert!(self.1.try_send(command).is_ok());
+        true
     }
 }
 
@@ -130,6 +144,7 @@ async fn exercise(
     let delivered = RefCell::new(Vec::new());
     let installed = Cell::new(None);
     let cutoffs = RefCell::new(Vec::new());
+    let (requests, mut pending) = tokio::sync::mpsc::channel(4);
     let pictures = RefCell::new(Vec::<PublisherPicture>::new());
     let observed = RefCell::new(Vec::new());
     let channel = PrimaryRtp::new(
@@ -153,17 +168,6 @@ async fn exercise(
     let emit = |owner, event: Event<'_>| {
         assert_eq!(owner, local);
         match event {
-            Event::Control(Output::Picture(command)) => {
-                assert_eq!((command.publication(), source.profile), (own, Profile::Av1));
-                assert!(command.is_live());
-                assert!(
-                    !pictures
-                        .borrow()
-                        .iter()
-                        .any(|queued| queued.is_live() && queued.need() == command.need())
-                );
-                pictures.borrow_mut().push(command);
-            }
             Event::Control(Output::Publisher(p, m)) => {
                 assert_eq!(p, own);
                 mask.set(m);
@@ -276,25 +280,27 @@ async fn exercise(
         progress.notify_one();
     };
     let submit = |input| host.submit(local, input, emit).unwrap();
-    let feedback = async |generation: usize| {
-        let prior = generation * 2;
-        if peer.profile.is_video() {
-            let cutoff = cutoffs.borrow()[generation].clone();
-            for need in [Need::Loss, Need::Refresh, Need::Loss, Need::Refresh] {
-                assert!(cutoff.request_picture(need, || true));
+    let feedback =
+        async |generation: usize, pending: &mut tokio::sync::mpsc::Receiver<PublisherPicture>| {
+            let prior = generation * 2;
+            if peer.profile.is_video() {
+                let cutoff = cutoffs.borrow()[generation].clone();
+                for need in [Need::Loss, Need::Refresh, Need::Loss, Need::Refresh] {
+                    assert!(cutoff.request_picture(need, || true));
+                }
             }
-        }
-        if source.profile.is_video() {
-            while pictures.borrow().len() < prior + 2 {
-                progress.notified().await;
+            if source.profile.is_video() {
+                while pictures.borrow().len() < prior + 2 {
+                    let command = pending.recv().await.unwrap();
+                    pictures.borrow_mut().push(command);
+                }
+                let commands = pictures.borrow();
+                assert_eq!(commands.len(), prior + 2);
+                assert!(commands[..prior].iter().all(|command| !command.is_live()));
+                assert!(commands[prior..].iter().all(PublisherPicture::is_live));
+                assert_ne!(commands[prior].need(), commands[prior + 1].need());
             }
-            let commands = pictures.borrow();
-            assert_eq!(commands.len(), prior + 2);
-            assert!(commands[..prior].iter().all(|command| !command.is_live()));
-            assert!(commands[prior..].iter().all(PublisherPicture::is_live));
-            assert_ne!(commands[prior].need(), commands[prior + 1].need());
-        }
-    };
+        };
     let original_times = [const { std::cell::OnceCell::new() }; 2];
     let send = |publisher: &Ingress, n: u32| {
         if source.profile == Profile::Opaque {
@@ -392,7 +398,7 @@ async fn exercise(
             .publish(
                 id,
                 source.name.publish(source.key, source.profile).unwrap(),
-                source,
+                Publisher(source, requests),
                 emit,
             )
             .unwrap();
@@ -443,7 +449,7 @@ async fn exercise(
             progress.notified().await;
         }
         assert!(cutoffs.borrow()[0].is_live());
-        feedback(0).await;
+        feedback(0, &mut pending).await;
         barrier.wait().await;
         if index == 0 {
             set_pair(ips[0], ips[1], Path::Held)?;
@@ -533,7 +539,7 @@ async fn exercise(
         });
         barrier.wait().await;
         assert!(cutoffs.borrow()[1].is_live());
-        feedback(1).await;
+        feedback(1, &mut pending).await;
         barrier.wait().await;
         if peer.profile == Profile::Opus {
             submit(Input::Release(viewer));
@@ -583,6 +589,7 @@ async fn exercise(
             [(_, Status::Received { .. })]
         ));
         barrier.wait().await;
+        assert!(pending.try_recv().is_err());
         anyhow::Ok(())
     };
     tokio::select! {

@@ -28,7 +28,7 @@ mod host;
 pub use credentials::{Credentials, Loaded};
 pub use host::{Event, Host, Ingress, MAX_AGE, MemberConfig, OriginAuthority, Refusal, Withdrawal};
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// TOML integers are signed. Use decimal strings to preserve the high bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]

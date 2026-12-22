@@ -408,7 +408,28 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
     }
 }
 
+pub(crate) async fn isolated(directory: &std::path::Path) -> anyhow::Result<Host> {
+    let boot = crate::cluster::identity::Identity::allocate(directory)?;
+    let (mut roster, _) = manifest();
+    roster.routers = vec![router(boot.node_id, 1, 1).0];
+    roster.links.clear();
+    roster.gateways.clear();
+    roster.declarations = NonZeroUsize::MIN;
+    MemberConfig {
+        roster,
+        credentials: vec![],
+    }
+    .start(crate::cluster::MemberBoot(boot))
+    .await
+}
+
 struct Authority(pulsebeam_runtime::sync::watch::Receiver<bool>);
+impl crate::cluster::fabric::routing::PublishingEdge for Authority {
+    fn publisher_picture(&self, _: crate::cluster::fabric::routing::PublisherPicture) -> bool {
+        panic!("unexpected picture request for non-video publication")
+    }
+}
+
 impl OriginAuthority for Authority {
     fn can_publish(&self, _: PublicationId, _: Profile) -> bool {
         *self.0.borrow()
@@ -423,19 +444,7 @@ async fn worker_ingress_rechecks_queued_authority_and_age_before_admission() {
         time::Instant,
     };
     let dir = tempfile::tempdir().unwrap();
-    let boot = crate::cluster::identity::Identity::allocate(dir.path()).unwrap();
-    let (mut roster, _) = manifest();
-    roster.routers = vec![router(boot.node_id, 1, 1).0];
-    roster.links.clear();
-    roster.gateways.clear();
-    roster.declarations = NonZeroUsize::MIN;
-    let host = MemberConfig {
-        roster,
-        credentials: vec![],
-    }
-    .start(crate::cluster::MemberBoot(boot))
-    .await
-    .unwrap();
+    let host = isolated(dir.path()).await.unwrap();
     let publication = PublicationId::mint();
     let declaration = || Input::Publish {
         id: publication,
