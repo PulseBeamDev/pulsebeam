@@ -2,7 +2,10 @@
 //! it says nothing about capture time or synchronization with other senders.
 use super::{Association, Datagram, Error, SrtpError};
 use pulsebeam_core::rtcp::{self, ReportBlock, SenderReport};
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 fn ticks(elapsed: Duration, rate: u32) -> u128 {
     elapsed.as_nanos().saturating_mul(u128::from(rate)) / 1_000_000_000
@@ -54,20 +57,28 @@ impl Association {
         now: Instant,
         ntp: u64,
         ssrc: u32,
+        blocks: &[ReportBlock],
     ) -> Result<Datagram, Error> {
         let sender = self.senders.get(&ssrc).ok_or(Error::Binding)?;
         let [a, b, c, d, e, f, g, h] = ntp.to_be_bytes();
-        let report = rtcp::sender_report(
-            ssrc,
-            u32::from_be_bytes([a, b, c, d]),
-            u32::from_be_bytes([e, f, g, h]),
-            sender.anchor.timestamp(now),
-            u64::from(sender.packets),
-            u64::from(sender.octets),
-            &self.cname,
-        )
+        let report = rtcp::SenderInfo {
+            seconds: u32::from_be_bytes([a, b, c, d]),
+            fraction: u32::from_be_bytes([e, f, g, h]),
+            timestamp: sender.anchor.timestamp(now),
+            packets: sender.packets,
+            octets: sender.octets,
+        }
+        .compound(ssrc, blocks, &self.cname)
         .ok_or(SrtpError::InvalidPacket)?;
-        self.seal_rtcp(&report)
+        let packet = self.protect_reports(ssrc, &report, blocks)?;
+        if let Some(receiver) = self.receivers.get_mut(&ssrc) {
+            receiver.last = Some(LastReport {
+                index: u32::try_from(packet.index).map_err(|_| Error::Exhausted)?,
+                compact: u32::from_be_bytes([c, d, e, f]),
+                at: now,
+            });
+        }
+        Ok(packet)
     }
 }
 
@@ -83,7 +94,8 @@ pub(super) struct Receiver {
     received: u64,
     previous: Option<Anchor>,
     jitter_q4: u64,
-    baseline: Option<(u64, u64)>,
+    // Each reporting SSRC has its own reception interval (RFC 8108 §5.1).
+    baselines: BTreeMap<u32, (u64, u64)>,
     last: Option<LastReport>,
 }
 
@@ -95,7 +107,7 @@ impl Receiver {
             received: 0,
             previous: None,
             jitter_q4: 0,
-            baseline: None,
+            baselines: BTreeMap::new(),
             last: None,
         }
     }
@@ -128,9 +140,21 @@ impl Receiver {
             compact: (sr.ntp_seconds() << 16) | (sr.ntp_fraction() >> 16),
         });
     }
-    pub(super) fn report(&self, now: Instant, ssrc: u32, high: u64) -> Option<ReportBlock> {
+    pub(super) fn forget(&mut self, reporter: u32) {
+        self.baselines.remove(&reporter);
+    }
+    pub(super) fn changed(&self, reporter: u32) -> bool {
+        self.received > self.baselines.get(&reporter).map_or(0, |&(_, count)| count)
+    }
+    pub(super) fn report(
+        &self,
+        now: Instant,
+        reporter: u32,
+        ssrc: u32,
+        high: u64,
+    ) -> Option<ReportBlock> {
         let expected = high.checked_sub(self.first?)?.checked_add(1)?;
-        let (prior, received) = self.baseline.unwrap_or_default();
+        let (prior, received) = self.baselines.get(&reporter).copied().unwrap_or_default();
         let span = expected.saturating_sub(prior);
         let missed = span.saturating_sub(self.received.saturating_sub(received));
         let fraction = missed.saturating_mul(256).checked_div(span).unwrap_or(0);
@@ -151,9 +175,12 @@ impl Receiver {
             delay_since_last_sender_report,
         })
     }
-    pub(super) fn commit(&mut self, high: u64) {
+    pub(super) fn commit(&mut self, reporter: u32, high: u64) {
         if let Some(first) = self.first {
-            self.baseline = Some((high.saturating_sub(first).saturating_add(1), self.received));
+            self.baselines.insert(
+                reporter,
+                (high.saturating_sub(first).saturating_add(1), self.received),
+            );
         }
     }
 }

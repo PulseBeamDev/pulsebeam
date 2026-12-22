@@ -791,19 +791,30 @@ pub fn sender_report(
     bytes: u64,
     cname: &[u8],
 ) -> Option<Vec<u8>> {
-    let mut packet = vec![0x80, 200, 0, 6];
-    for word in [
-        ssrc,
+    SenderInfo {
         seconds,
         fraction,
         timestamp,
-        u32::try_from(packets).unwrap_or(u32::MAX),
-        u32::try_from(bytes).unwrap_or(u32::MAX),
-    ] {
-        packet.extend_from_slice(&word.to_be_bytes());
+        packets: u32::try_from(packets).unwrap_or(u32::MAX),
+        octets: u32::try_from(bytes).unwrap_or(u32::MAX),
     }
-    append_cname(&mut packet, ssrc, cname)?;
-    Some(packet)
+    .compound(ssrc, &[], cname)
+}
+
+pub struct SenderInfo {
+    pub seconds: u32,
+    pub fraction: u32,
+    pub timestamp: u32,
+    pub packets: u32,
+    pub octets: u32,
+}
+
+impl SenderInfo {
+    pub fn compound(self, ssrc: u32, blocks: &[ReportBlock], cname: &[u8]) -> Option<Vec<u8>> {
+        let mut packet = report_header(ssrc, Some(self), blocks)?;
+        append_cname(&mut packet, ssrc, cname)?;
+        Some(packet)
+    }
 }
 
 impl ReportBlock {
@@ -834,9 +845,30 @@ impl ReportBlock {
 }
 
 pub fn receiver_report(ssrc: u32, blocks: &[ReportBlock]) -> Option<Vec<u8>> {
+    report_header(ssrc, None, blocks)
+}
+
+fn report_header(ssrc: u32, sender: Option<SenderInfo>, blocks: &[ReportBlock]) -> Option<Vec<u8>> {
     let count = u8::try_from(blocks.len()).ok().filter(|n| *n <= 31)?;
-    let mut packet = vec![0x80 | count, 201, 0, count.checked_mul(6)?.checked_add(1)?];
+    let (kind, base) = if sender.is_some() { (200, 6) } else { (201, 1) };
+    let mut packet = vec![
+        0x80 | count,
+        kind,
+        0,
+        count.checked_mul(6)?.checked_add(base)?,
+    ];
     packet.extend(ssrc.to_be_bytes());
+    if let Some(info) = sender {
+        for word in [
+            info.seconds,
+            info.fraction,
+            info.timestamp,
+            info.packets,
+            info.octets,
+        ] {
+            packet.extend(word.to_be_bytes());
+        }
+    }
     for block in blocks {
         block.append(&mut packet);
     }

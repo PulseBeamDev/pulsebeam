@@ -169,7 +169,9 @@ fn one_opportunity_protects_one_split_and_rechecks_the_full_window() {
         let mut rx = association(Role::Server, budget);
         let id = BINDING.primary;
         source(&mut tx, &mut rx, id, 65540);
-        let idle = rx.seal_receiver_report(Instant::now(), &[]).unwrap();
+        let idle = rx
+            .seal_regular(Instant::now(), 0, rx.reporter(), false, &[])
+            .unwrap();
         assert_eq!(idle.bytes.len() + 48, 104);
         assert!(
             tx.open_rtcp(Instant::now(), tx.peer(), &idle.bytes)

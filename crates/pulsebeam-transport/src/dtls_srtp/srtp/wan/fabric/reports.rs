@@ -22,15 +22,16 @@ pub struct Batch {
 }
 
 impl Association {
-    fn receiver_compound(&self, blocks: &[ReportBlock]) -> Result<Vec<u8>, Error> {
-        let mut packet =
-            rtcp::receiver_report(self.reporter(), blocks).ok_or(SrtpError::InvalidPacket)?;
-        rtcp::append_cname(&mut packet, self.reporter(), &self.cname)
-            .ok_or(SrtpError::InvalidPacket)?;
+    fn receiver_compound(&self, reporter: u32, blocks: &[ReportBlock]) -> Result<Vec<u8>, Error> {
+        let mut packet = rtcp::receiver_report(reporter, blocks).ok_or(SrtpError::InvalidPacket)?;
+        rtcp::append_cname(&mut packet, reporter, &self.cname).ok_or(SrtpError::InvalidPacket)?;
         Ok(packet)
     }
 
     pub(super) fn highest(&self, ssrc: u32) -> Option<u64> {
+        if let Some(Some(Stream::Send { counter, first, .. })) = self.send.entries.get(&ssrc) {
+            return counter.peek()?.checked_sub(1).filter(|high| high >= first);
+        }
         let Stream::Receive(seen) = self.receive.entries.get(&ssrc)?.as_ref()? else {
             return None;
         };
@@ -38,12 +39,21 @@ impl Association {
     }
 
     fn current_report(&self, now: Instant, ssrc: u32) -> Option<(ReportBlock, u64)> {
+        if !self.role.owns(ssrc) {
+            return None;
+        }
         let high = self.highest(ssrc)?;
-        Some((self.receivers.get(&ssrc)?.report(now, ssrc, high)?, high))
+        Some((
+            self.receivers
+                .get(&ssrc)?
+                .report(now, self.reporter(), ssrc, high)?,
+            high,
+        ))
     }
 
-    fn protect_reports(
+    pub(super) fn protect_reports(
         &mut self,
+        reporter: u32,
         compound: &[u8],
         reports: &[ReportBlock],
     ) -> Result<Datagram, Error> {
@@ -52,16 +62,19 @@ impl Association {
             if let Some(high) = self.highest(block.ssrc)
                 && let Some(receiver) = self.receivers.get_mut(&block.ssrc)
             {
-                receiver.commit(high);
+                receiver.commit(reporter, high);
             }
         }
         Ok(packet)
     }
 
     /// A regular report follows the same interval accounting as early feedback.
-    pub(super) fn seal_receiver_report(
+    pub(super) fn seal_regular(
         &mut self,
         now: Instant,
+        ntp: u64,
+        reporter: u32,
+        sender: bool,
         sources: &[u32],
     ) -> Result<Datagram, Error> {
         if sources.len() > 31 {
@@ -72,10 +85,19 @@ impl Association {
             if reports.iter().any(|block: &ReportBlock| block.ssrc == ssrc) {
                 return Err(Error::Binding);
             }
-            reports.push(self.current_report(now, ssrc).ok_or(Error::Binding)?.0);
+            let high = self.highest(ssrc).ok_or(Error::Binding)?;
+            reports.push(
+                self.receivers
+                    .get(&ssrc)
+                    .and_then(|r| r.report(now, reporter, ssrc, high))
+                    .ok_or(Error::Binding)?,
+            );
         }
-        let compound = self.receiver_compound(&reports)?;
-        self.protect_reports(&compound, &reports)
+        if sender {
+            return self.seal_sender_report(now, ntp, reporter, &reports);
+        }
+        let compound = self.receiver_compound(reporter, &reports)?;
+        self.protect_reports(reporter, &compound, &reports)
     }
 
     /// Recheck every full position in a sorted batch before building PID/BLP pairs.
@@ -92,7 +114,7 @@ impl Association {
         }) else {
             return Err(Error::Binding);
         };
-        let mut compound = self.receiver_compound(&[report])?;
+        let mut compound = self.receiver_compound(self.reporter(), &[report])?;
         let mut remaining = self
             .limits
             .packet_budget
@@ -141,7 +163,7 @@ impl Association {
             compound.extend(mask.to_be_bytes());
         }
         Ok(Batch {
-            packet: Some(self.protect_reports(&compound, &[report])?),
+            packet: Some(self.protect_reports(self.reporter(), &compound, &[report])?),
             complete,
             prefix: 0,
         })
@@ -212,13 +234,13 @@ impl Association {
                 .saturating_sub(32_usize.saturating_add(count.div_ceil(2).saturating_mul(4)));
         }
         if !reports.is_empty() {
-            let mut compound = self.receiver_compound(&reports)?;
+            let mut compound = self.receiver_compound(self.reporter(), &reports)?;
             compound.extend(
                 encoder
                     .finish(timestamp)
                     .map_err(|_| SrtpError::InvalidPacket)?,
             );
-            batch.packet = Some(self.protect_reports(&compound, &reports)?);
+            batch.packet = Some(self.protect_reports(self.reporter(), &compound, &reports)?);
         }
         Ok(batch)
     }

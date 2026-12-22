@@ -214,19 +214,12 @@ impl Association {
             windows.active = windows.active.saturating_sub(1);
             return Err(error);
         }
-        if matches!(direction, Direction::Receive) {
-            for id in [Some(binding.primary), binding.repair]
-                .into_iter()
-                .flatten()
-            {
-                self.receivers
-                    .insert(id, Receiver::new(binding.profile.clock_rate()));
-            }
-        }
         for id in [Some(binding.primary), binding.repair]
             .into_iter()
             .flatten()
         {
+            self.receivers
+                .insert(id, Receiver::new(binding.profile.clock_rate()));
             if let Err(error) = self.schedule.add(now, id, direction) {
                 self.source_exhausted = true;
                 return Err(error);
@@ -253,13 +246,16 @@ impl Association {
                 continue;
             };
             self.schedule.retire(now, id);
+            self.receivers.remove(&id);
             match direction {
                 Direction::Receive => {
-                    self.receivers.remove(&id);
                     self.receive.retire(ssrc);
                     self.crypto.receive.rtcp_rx_last.remove(&id);
                 }
                 Direction::Send => {
+                    for stats in self.receivers.values_mut() {
+                        stats.forget(id);
+                    }
                     self.senders.remove(&id);
                     self.send.retire(ssrc);
                 }
@@ -329,6 +325,10 @@ impl Association {
         self.sent = self.sent.checked_add(1).ok_or(Error::Exhausted)?;
         let bytes = self.crypto.seal_rtp(clear, index)?;
         self.schedule.rtp(now, id);
+        self.receivers
+            .get_mut(&id)
+            .ok_or(Error::Binding)?
+            .record(now, index, packet.timestamp);
         let octets = u32::try_from(packet.payload.len())
             .map_err(|_| Error::Binding)?
             .saturating_add(if osn.is_some() { 2 } else { 0 });

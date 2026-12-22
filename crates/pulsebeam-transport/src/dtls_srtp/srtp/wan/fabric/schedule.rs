@@ -1,6 +1,6 @@
 //! Point-to-point SAVPF (RFC 4585 §3.5, RFC 8108 §5.4). All local SSRCs
 //! share one CNAME. Only the permanent reporter originates feedback.
-use super::{Association, Batch, Direction, Error, Metrics, SrtpError};
+use super::{Association, Batch, Direction, Error, Metrics};
 use std::{
     collections::BTreeMap,
     num::NonZeroU64,
@@ -54,6 +54,7 @@ struct Timer {
     next: Instant,
     regular: Option<Instant>,
     early: bool,
+    cursor: u32,
 }
 
 impl Timer {
@@ -63,6 +64,7 @@ impl Timer {
             next: now.checked_add(interval).ok_or(Error::Exhausted)?,
             regular: None,
             early: true,
+            cursor: 0,
         })
     }
     fn deadline(&self, pending: bool, now: Instant) -> Instant {
@@ -103,7 +105,6 @@ pub(super) struct Schedule {
     headers: u64,
     random: u64,
     feedback_after: Instant,
-    cursor: u32,
 }
 
 impl Schedule {
@@ -124,7 +125,6 @@ impl Schedule {
             headers,
             random: getrandom::u64().map_err(|_| Error::Exhausted)?.max(1),
             feedback_after: now,
-            cursor: 0,
         };
         schedule.add(now, reporter, Direction::Send)?;
         Ok(schedule)
@@ -346,36 +346,35 @@ impl Association {
             }
             return Ok(batch);
         }
-        batch.packet = Some(if sender {
-            self.seal_sender_report(now, ntp, id)?
-        } else if id == self.reporter() {
-            let limit = (self.limits.packet_budget.bytes().saturating_sub(56) / 24).min(31);
-            let cursor = self.schedule.cursor;
-            let mut sources = Vec::new();
-            for &source in self
-                .receivers
-                .keys()
-                .filter(|&&k| k > cursor)
-                .chain(self.receivers.keys().filter(|&&k| k <= cursor))
-            {
-                if self.highest(source).is_some() {
-                    sources.push(source);
-                    if sources.len() == limit {
-                        break;
-                    }
+        let overhead = if sender { 76 } else { 56 };
+        let limit = (self.limits.packet_budget.bytes().saturating_sub(overhead) / 24).min(31);
+        let timer = self
+            .schedule
+            .members
+            .get_mut(&id)
+            .and_then(|m| m.local.as_mut())
+            .ok_or(Error::Binding)?;
+        let cursor = timer.cursor;
+        let mut sources = Vec::new();
+        for (&source, stats) in self
+            .receivers
+            .range((
+                std::ops::Bound::Excluded(cursor),
+                std::ops::Bound::Unbounded,
+            ))
+            .chain(self.receivers.range(..=cursor))
+        {
+            if source != id && stats.changed(id) {
+                sources.push(source);
+                if sources.len() == limit {
+                    break;
                 }
             }
-            if let Some(&last) = sources.last() {
-                self.schedule.cursor = last;
-            }
-            self.seal_receiver_report(now, &sources)?
-        } else {
-            let mut rr =
-                pulsebeam_core::rtcp::receiver_report(id, &[]).ok_or(SrtpError::InvalidPacket)?;
-            pulsebeam_core::rtcp::append_cname(&mut rr, id, &self.cname)
-                .ok_or(SrtpError::InvalidPacket)?;
-            self.seal_rtcp(&rr)?
-        });
+        }
+        if let Some(&last) = sources.last() {
+            timer.cursor = last;
+        }
+        batch.packet = Some(self.seal_regular(now, ntp, id, sender, &sources)?);
         Ok(batch)
     }
 }

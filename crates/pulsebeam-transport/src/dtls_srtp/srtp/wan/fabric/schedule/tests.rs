@@ -159,6 +159,16 @@ fn active_and_paused_local_sources_get_separate_regular_opportunities() {
     let binding = rx.allocate(now, Profile::Opus, true).unwrap();
     tx.install(now, Direction::Send, binding).unwrap();
     tx.seal_rtp(now, binding.primary, original(), None).unwrap();
+    let incoming = tx.allocate(now, Profile::Opus, false).unwrap();
+    rx.install(now, Direction::Send, incoming).unwrap();
+    for i in 0..3 {
+        let wire = rx
+            .seal_rtp(now, incoming.primary, original(), None)
+            .unwrap();
+        if i != 1 {
+            tx.open_rtp(now, tx.peer(), &wire.bytes).unwrap();
+        }
+    }
     for seconds in [1, 4] {
         let at = now + Duration::from_secs(seconds);
         let mut kinds = BTreeMap::new();
@@ -174,7 +184,23 @@ fn active_and_paused_local_sources_get_separate_regular_opportunities() {
                 .next()
                 .unwrap()
                 .unwrap();
-            kinds.insert(head.sender_ssrc().unwrap(), head.packet_type());
+            let reporter = head.sender_ssrc().unwrap();
+            let reports: Vec<_> = if let Some(sr) = head.sender_report().unwrap() {
+                sr.reports().collect()
+            } else {
+                head.receiver_report().unwrap().unwrap().reports().collect()
+            };
+            if seconds == 1 {
+                let remote = reports.iter().find(|b| b.ssrc == incoming.primary).unwrap();
+                assert_eq!((remote.fraction_lost, remote.cumulative_lost), (85, 1));
+                assert_eq!(
+                    reports.iter().any(|b| b.ssrc == binding.primary),
+                    reporter != binding.primary
+                );
+            } else {
+                assert!(reports.is_empty());
+            }
+            kinds.insert(reporter, head.packet_type());
         }
         assert_eq!(kinds[&tx.reporter()], 201);
         assert_eq!(

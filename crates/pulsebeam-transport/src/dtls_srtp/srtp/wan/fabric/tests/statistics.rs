@@ -37,7 +37,7 @@ fn independent_sender_counts_and_clocks_include_osn_but_not_rtp_headers() {
         let (mut tx, mut rx) = pair(binding);
         let primary = binding.primary;
         let repair = binding.repair.unwrap();
-        assert!(tx.seal_sender_report(start, ntp, primary).is_err());
+        assert!(tx.seal_sender_report(start, ntp, primary, &[]).is_err());
         let packet = Original {
             profile,
             timestamp: u32::MAX - 800,
@@ -56,7 +56,7 @@ fn independent_sender_counts_and_clocks_include_osn_but_not_rtp_headers() {
         )
         .unwrap();
         for (ssrc, packets, octets) in [(primary, 2u32, 6u32), (repair, 1, 5)] {
-            let wire = tx.seal_sender_report(at, ntp, ssrc).unwrap();
+            let wire = tx.seal_sender_report(at, ntp, ssrc, &[]).unwrap();
             let opened = rx.open_rtcp(at, rx.peer(), &wire.bytes).unwrap();
             let mut compound = RtcpCompound::parse(&opened.bytes).unwrap();
             let sr = compound
@@ -81,7 +81,7 @@ fn independent_sender_counts_and_clocks_include_osn_but_not_rtp_headers() {
         }
         tx.retire(Instant::now(), primary);
         for id in [primary, repair] {
-            assert!(tx.seal_sender_report(at, ntp, id).is_err());
+            assert!(tx.seal_sender_report(at, ntp, id, &[]).is_err());
         }
     }
 }
@@ -101,15 +101,20 @@ fn reception_intervals_survive_replay_reordered_sr_and_delayed_nack() {
     assert!(rx.open_rtp(at, rx.peer(), &first.bytes).is_err());
     rx.open_rtp(at, rx.peer(), &third.bytes).unwrap();
     let old = tx
-        .seal_sender_report(start, 0x9999_8888_7777_6666, id)
+        .seal_sender_report(start, 0x9999_8888_7777_6666, id, &[])
         .unwrap();
     let fresh = tx
-        .seal_sender_report(at, 0x0123_4567_89ab_cdef, id)
+        .seal_sender_report(at, 0x0123_4567_89ab_cdef, id, &[])
         .unwrap();
     rx.open_rtcp(at, rx.peer(), &fresh.bytes).unwrap();
     rx.open_rtcp(later, rx.peer(), &old.bytes).unwrap();
-    assert!(rx.seal_receiver_report(later, &[id, id]).is_err());
-    let rr = rx.seal_receiver_report(later, &[id]).unwrap();
+    assert!(
+        rx.seal_regular(later, 0, rx.reporter(), false, &[id, id])
+            .is_err()
+    );
+    let rr = rx
+        .seal_regular(later, 0, rx.reporter(), false, &[id])
+        .unwrap();
     let opened = tx.open_rtcp(later, tx.peer(), &rr.bytes).unwrap();
     let report = block(&opened.bytes);
     assert_eq!(
@@ -141,7 +146,9 @@ fn reception_intervals_survive_replay_reordered_sr_and_delayed_nack() {
         }]
     );
     rx.open_rtp(later, rx.peer(), &held.bytes).unwrap();
-    let rr = rx.seal_receiver_report(later, &[id]).unwrap();
+    let rr = rx
+        .seal_regular(later, 0, rx.reporter(), false, &[id])
+        .unwrap();
     let opened = tx.open_rtcp(later, tx.peer(), &rr.bytes).unwrap();
     let report = block(&opened.bytes);
     assert_eq!(
@@ -153,5 +160,8 @@ fn reception_intervals_survive_replay_reordered_sr_and_delayed_nack() {
         (102, 0, 0)
     );
     rx.retire(Instant::now(), id);
-    assert!(rx.seal_receiver_report(later, &[id]).is_err());
+    assert!(
+        rx.seal_regular(later, 0, rx.reporter(), false, &[id])
+            .is_err()
+    );
 }
