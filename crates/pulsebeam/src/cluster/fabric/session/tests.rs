@@ -261,6 +261,7 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
     use crate::cluster::fabric::{
         PublicationId,
         demand::forwarding::{Context, Destination},
+        edge::{Grant, Target},
         interest::{Port, Selector},
         routing::{Input, Output, Routing, SessionLimits, Updates},
         topology::{Region, Roster},
@@ -326,12 +327,12 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         let (outgoing, home_rx) = mpsc::channel(8);
         let (incoming, leaf_rx) = mpsc::channel(8);
         let progress = Notify::new();
-        let viewer_mask = Cell::new(0);
         let publisher_mask = Cell::new(0);
         let send = |out: &mpsc::Sender<Body>, updates: Updates| {
             for update in updates.0 {
                 match update {
                     Output::Record(_, body) => out.try_send(body).unwrap(),
+                    Output::Local(_) => {}
                     Output::Publisher(publication, mask) => {
                         assert_eq!(publication, id);
                         publisher_mask.set(mask);
@@ -352,29 +353,24 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         let viewer = NonZeroU64::new(2).unwrap();
         let selector = Selector::new("a".into(), "events/*".into(), None).unwrap();
         let local = |input| {
-            send(
-                &incoming,
-                leaf.borrow_mut()
-                    .apply(input, |_| viewer_mask.get())
-                    .unwrap(),
-            );
+            send(&incoming, leaf.borrow_mut().apply(input).unwrap());
         };
         let scenario = async {
             send(
                 &outgoing,
                 home.borrow_mut()
-                    .apply(
-                        Input::Publish {
-                            id,
-                            namespace: "a".into(),
-                            key: "events/x".into(),
-                            profile: Profile::Opaque,
-                        },
-                        |_| 0,
-                    )
+                    .apply(Input::Publish {
+                        id,
+                        namespace: "a".into(),
+                        key: "events/x".into(),
+                        profile: Profile::Opaque,
+                    })
                     .unwrap(),
             );
-            local(Input::Acquire(observer, selector.clone()));
+            local(Input::Acquire(
+                observer,
+                Grant::observe(selector.clone(), |_| true),
+            ));
             while leaf.borrow().declarations().available().count() != 1 {
                 progress.notified().await;
             }
@@ -388,8 +384,14 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
                     .child(id, Port::Peer(child))
                     .is_none()
             );
-            viewer_mask.set(u32::MAX);
-            local(Input::Acquire(viewer, selector.clone()));
+            let target = Target {
+                consumer: viewer,
+                output: viewer,
+            };
+            local(Input::Acquire(
+                viewer,
+                Grant::subscribe(selector.clone(), target, u32::MAX, |_| true),
+            ));
             while publisher_mask.get() != u32::MAX {
                 progress.notified().await;
             }
@@ -427,14 +429,16 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
                         Budget::MAX,
                     )
                     .unwrap()
-                    .visit(|target, actual, _| {
-                        assert!(matches!(target, Destination::Local));
+                    .visit(|destination, actual, _| {
+                        assert!(matches!(destination, Destination::Local));
                         assert_eq!(actual, packet);
-                        delivered += 1;
+                        router.edge().deliver(id, actual, |delivery| {
+                            assert_eq!(delivery.target, target);
+                            delivered += 1;
+                        });
                     });
                 assert_eq!(delivered, 1);
             }
-            viewer_mask.set(0);
             local(Input::Release(viewer));
             while publisher_mask.get() != 0 {
                 progress.notified().await;
@@ -459,8 +463,10 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
             assert!(leaf.borrow().declarations().supply(id).is_none());
             // Cancel both control drivers with a new live subscription. No
             // explicit release or observer is involved in this teardown.
-            viewer_mask.set(1);
-            local(Input::Acquire(viewer, selector));
+            local(Input::Acquire(
+                viewer,
+                Grant::subscribe(selector, target, 1, |_| true),
+            ));
             while publisher_mask.get() != 1 {
                 progress.notified().await;
             }
@@ -478,8 +484,8 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         };
         timeout(Duration::from_secs(3),async {
             pulsebeam_runtime::select! {
-                result=Routing::serve(&home,origin,limits,home_rx,|_|0,|changes|send(&outgoing,changes.unwrap()))=>panic!("home stopped: {result:?}"),
-                result=Routing::serve(&leaf,edge,limits,leaf_rx,|_|viewer_mask.get(),|changes|send(&incoming,changes.unwrap()))=>panic!("leaf stopped: {result:?}"),
+                result=Routing::serve(&home,origin,limits,home_rx,|changes|send(&outgoing,changes.unwrap()))=>panic!("home stopped: {result:?}"),
+                result=Routing::serve(&leaf,edge,limits,leaf_rx,|changes|send(&incoming,changes.unwrap()))=>panic!("leaf stopped: {result:?}"),
                 ()=scenario=>{}
             }
         }).await.unwrap();

@@ -6,7 +6,8 @@ use super::{
     declaration::{self, Declarations},
     demand::forwarding::{Arrival, Submission},
     demand::{self, Demands},
-    interest::{self, Interests, Port, Selector},
+    edge::{self, Edge, Grant},
+    interest::{self, Interests, Port},
     session::Session,
     topology::{self, Region, SessionKey},
 };
@@ -29,7 +30,7 @@ pub enum Input<'a> {
     Costs(&'a [(u64, u16)]),
     Attachments(Vec<u64>),
     Handoff(HandoffKey, Handoff),
-    Acquire(NonZeroU64, Selector),
+    Acquire(NonZeroU64, Grant),
     Release(NonZeroU64),
     Publish {
         id: PublicationId,
@@ -38,7 +39,8 @@ pub enum Input<'a> {
         profile: Profile,
     },
     Unpublish(PublicationId),
-    SelectionChanged,
+    Select(edge::Match, u32),
+    Reauthorize,
 }
 
 /// Captured by the paired gateway when enqueueing local work. The same
@@ -64,6 +66,7 @@ pub enum Output {
     Handoff(u64, Handoff),
     Publisher(PublicationId, u32),
     Fence(demand::Error),
+    Local(edge::Change),
 }
 
 #[derive(Debug, Default)]
@@ -102,6 +105,7 @@ pub enum Error {
     Declaration(declaration::Error),
     Demand(demand::Error),
     UnexpectedRecord,
+    InvalidSelection,
 }
 
 #[derive(Clone, Copy)]
@@ -113,19 +117,15 @@ pub struct SessionLimits {
 
 // All sessions and local inputs for a region run on the same service.
 // Borrow only for a synchronous transition, never through an await.
-struct Lease<'a, S: FnMut(&Declare) -> u32, E: FnMut(Result<Updates, Error>)> {
+struct Lease<'a, E: FnMut(Result<Updates, Error>)> {
     owner: &'a RefCell<Routing>,
     key: SessionKey,
-    selection: S,
     emit: E,
 }
 
-impl<S: FnMut(&Declare) -> u32, E: FnMut(Result<Updates, Error>)> Drop for Lease<'_, S, E> {
+impl<E: FnMut(Result<Updates, Error>)> Drop for Lease<'_, E> {
     fn drop(&mut self) {
-        let updates = self
-            .owner
-            .borrow_mut()
-            .apply(Input::Disconnected(self.key), &mut self.selection);
+        let updates = self.owner.borrow_mut().apply(Input::Disconnected(self.key));
         (self.emit)(updates);
     }
 }
@@ -133,6 +133,7 @@ impl<S: FnMut(&Declare) -> u32, E: FnMut(Result<Updates, Error>)> Drop for Lease
 pub struct Routing {
     region: Region,
     interests: Interests,
+    edge: Edge,
     declarations: Declarations,
     demands: Demands,
     sessions: BTreeMap<SessionKey, Association>,
@@ -152,6 +153,7 @@ impl Routing {
         Self {
             region,
             interests: Interests::new(interests),
+            edge: Edge::new(declarations),
             declarations: Declarations::new(declarations),
             demands: Demands::default(),
             sessions: BTreeMap::new(),
@@ -159,6 +161,9 @@ impl Routing {
             budget,
             repair,
         }
+    }
+    pub fn edge(&self) -> &Edge {
+        &self.edge
     }
     pub fn region(&self) -> &Region {
         &self.region
@@ -211,7 +216,6 @@ impl Routing {
         mut session: Session,
         limits: SessionLimits,
         output: mpsc::Receiver<Body>,
-        mut selection: impl FnMut(&Declare) -> u32,
         emit: impl FnMut(Result<Updates, Error>),
     ) -> anyhow::Result<()> {
         let policy = session.policy();
@@ -225,21 +229,16 @@ impl Routing {
                 "Fabric local policy mismatch"
             );
             router
-                .activate(peer, limits.cost, association, &mut selection)
+                .activate(peer, limits.cost, association)
                 .map_err(|e| anyhow::anyhow!("Fabric activation: {e:?}"))?
         };
-        let mut lease = Lease {
-            owner,
-            key,
-            selection,
-            emit,
-        };
+        let mut lease = Lease { owner, key, emit };
         (lease.emit)(Ok(updates));
         session
             .run(output, |body| {
                 let updates = owner
                     .borrow_mut()
-                    .apply(Input::Record(key, body), &mut lease.selection)
+                    .apply(Input::Record(key, body))
                     .map_err(|e| anyhow::anyhow!("Fabric input: {e:?}"))?;
                 (lease.emit)(Ok(updates));
                 Ok(())
@@ -254,7 +253,6 @@ impl Routing {
         peer: u64,
         cost: u16,
         association: Association,
-        selection: impl FnMut(&Declare) -> u32,
     ) -> Result<(SessionKey, Updates), Error> {
         if (self.region.local().owner < peer) != (association.reporter() == 1) {
             return Err(Error::UnexpectedRecord);
@@ -264,7 +262,7 @@ impl Routing {
         let mut updates = Updates::default();
         updates.flood(change);
         self.project(&mut updates)?;
-        self.aggregate(&mut updates, selection);
+        self.aggregate(&mut updates, None);
         Ok((key, updates))
     }
 
@@ -280,13 +278,11 @@ impl Routing {
         );
         Ok(())
     }
-    fn aggregate(&mut self, updates: &mut Updates, mut selection: impl FnMut(&Declare) -> u32) {
-        let local = self.declarations.available().filter_map(|record| {
-            Some((
-                super::publication_id(&record.publication_id)?,
-                selection(record),
-            ))
+    fn aggregate(&mut self, updates: &mut Updates, retired: Option<PublicationId>) {
+        self.edge.refresh(&self.declarations, retired, |change| {
+            updates.0.push(Output::Local(change));
         });
+        let local = self.edge.selections();
         let changes =
             self.demands
                 .reconcile(&self.declarations, local, &mut self.sessions, self.repair);
@@ -312,13 +308,8 @@ impl Routing {
             }));
     }
 
-    /// `selection` resolves current authorized local outputs, including
-    /// subscriptions whose first matching declaration arrived in this step.
-    pub fn apply(
-        &mut self,
-        input: Input<'_>,
-        selection: impl FnMut(&Declare) -> u32,
-    ) -> Result<Updates, Error> {
+    pub fn apply(&mut self, input: Input<'_>) -> Result<Updates, Error> {
+        let mut retired = None;
         let mut updates = Updates::default();
         if let Input::Record(key, _) | Input::Disconnected(key) = &input
             && !self.sessions.contains_key(key)
@@ -363,15 +354,17 @@ impl Routing {
                 }
                 self.project(&mut updates)?;
             }
-            Input::Acquire(handle, selector) => {
+            Input::Acquire(handle, grant) => {
                 updates.interests(
                     self.interests
-                        .acquire(&mut self.region, handle, selector)
+                        .acquire(&mut self.region, handle, grant.selector.clone())
                         .map_err(Error::Interest)?,
                 );
+                self.edge.acquire(handle, grant);
                 self.declare(&mut updates)?;
             }
             Input::Release(handle) => {
+                self.edge.release(handle);
                 updates.interests(self.interests.release(&mut self.region, handle));
                 self.declare(&mut updates)?;
             }
@@ -408,11 +401,19 @@ impl Routing {
                     )
                     .map_err(Error::Declaration)?,
             ),
-            Input::Unpublish(id) => updates.declarations(
-                self.declarations
-                    .unpublish(&mut self.region, &self.interests, id)
-                    .map_err(Error::Declaration)?,
-            ),
+            Input::Unpublish(id) => {
+                if self
+                    .declarations
+                    .input_live(id, declaration::Source::Registration, 0)
+                {
+                    retired = Some(id);
+                }
+                updates.declarations(
+                    self.declarations
+                        .unpublish(&mut self.region, &self.interests, id)
+                        .map_err(Error::Declaration)?,
+                );
+            }
             Input::Record(key, Body::Declare(record)) => updates.declarations(
                 self.declarations
                     .receive(&mut self.region, &self.interests, Port::Peer(key), record)
@@ -445,12 +446,17 @@ impl Routing {
                 .demands
                 .handoff(&self.declarations, remote, declaration_id, selection)
                 .map_err(Error::Demand)?,
-            Input::SelectionChanged => {}
+            Input::Select(ticket, mask) => {
+                if !self.edge.select(ticket, mask) {
+                    return Err(Error::InvalidSelection);
+                }
+            }
+            Input::Reauthorize => {}
             Input::Record(_, Body::Hello(_) | Body::Alive(_)) => {
                 return Err(Error::UnexpectedRecord);
             }
         }
-        self.aggregate(&mut updates, selection);
+        self.aggregate(&mut updates, retired);
         Ok(updates)
     }
 }

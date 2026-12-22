@@ -1,5 +1,23 @@
 use super::super::{declaration::Source, topology::Roster};
+use super::super::{
+    edge::{Change, Match, Target},
+    interest::Selector,
+};
 use super::*;
+fn subscribe(selector: Selector) -> Input<'static> {
+    Input::Acquire(
+        VIEWER,
+        Grant::subscribe(
+            selector,
+            Target {
+                consumer: VIEWER,
+                output: VIEWER,
+            },
+            1,
+            |_| true,
+        ),
+    )
+}
 use pulsebeam_core::fabric::canonical::Budget;
 use pulsebeam_runtime::rand::{RngCore, seeded_rng};
 use pulsebeam_transport::dtls_srtp::wan::{Limits, fabric::Role};
@@ -51,7 +69,7 @@ fn association(local: u64, peer: u64) -> Association {
 struct Ring {
     nodes: BTreeMap<u64, Routing>,
     queues: BTreeMap<(u64, u64), VecDeque<Input<'static>>>,
-    masks: [u32; 7],
+    viewers: BTreeMap<u64, Match>,
     publisher: u32,
 }
 
@@ -80,7 +98,7 @@ impl Ring {
         let mut ring = Self {
             nodes,
             queues: BTreeMap::new(),
-            masks: [0; 7],
+            viewers: BTreeMap::new(),
             publisher: 0,
         };
         let mut pending = Vec::new();
@@ -91,7 +109,7 @@ impl Ring {
                     .nodes
                     .get_mut(&from)
                     .unwrap()
-                    .activate(to, cost, association(from, to), |_| 0)
+                    .activate(to, cost, association(from, to))
                     .unwrap();
                 pending.push((from, updates));
             }
@@ -110,9 +128,11 @@ impl Ring {
         );
         for id in A..=E {
             let selector = Selector::new("a".into(), "camera".into(), None).unwrap();
-            ring.apply(id, Input::Acquire(NonZeroU64::MIN, selector.clone()));
-            ring.masks[usize::try_from(id).unwrap()] = 1;
-            ring.apply(id, Input::Acquire(VIEWER, selector));
+            ring.apply(
+                id,
+                Input::Acquire(NonZeroU64::MIN, Grant::observe(selector.clone(), |_| true)),
+            );
+            ring.apply(id, subscribe(selector));
         }
         ring.drain(0);
         ring.apply(
@@ -146,6 +166,11 @@ impl Ring {
                         .or_default()
                         .push_back(Input::Handoff(incoming, record));
                 }
+                Output::Local(Change::Available(ticket)) if ticket.handle == VIEWER => {
+                    self.viewers.insert(from, ticket);
+                }
+                Output::Local(Change::Incomplete(_)) => panic!("unexpected capacity refusal"),
+                Output::Local(_) => {}
                 Output::Publisher(P, mask) => {
                     assert_eq!(from, R);
                     self.publisher = mask;
@@ -155,13 +180,7 @@ impl Ring {
         }
     }
     fn apply(&mut self, id: u64, input: Input<'_>) {
-        let mask = self.masks[usize::try_from(id).unwrap()];
-        let updates = self
-            .nodes
-            .get_mut(&id)
-            .unwrap()
-            .apply(input, |_| mask)
-            .unwrap();
+        let updates = self.nodes.get_mut(&id).unwrap().apply(input).unwrap();
         self.enqueue(id, updates);
     }
     fn deliver(&mut self, from: u64, to: u64) {
@@ -297,8 +316,7 @@ fn paired_gateway_drain_changes_one_crossing_and_fences_pre_drain_selections() {
     network.drain(0);
     let backbone = network.nodes[&D].region().session(R).unwrap();
     let selector = Selector::new("a".into(), "camera".into(), None).unwrap();
-    network.masks[1] = 1;
-    network.apply(A, Input::Acquire(VIEWER, selector));
+    network.apply(A, subscribe(selector));
     network.drain(1);
     network.apply(
         R,
@@ -350,8 +368,7 @@ fn paired_gateway_drain_changes_one_crossing_and_fences_pre_drain_selections() {
         .1
         .binding
         .unwrap();
-    network.masks[1] = 4;
-    network.apply(A, Input::SelectionChanged);
+    network.apply(A, Input::Select(network.viewers[&A], 4));
     network.path(&[A, B]);
     let delayed = network.queues.remove(&(B, D)).unwrap();
     assert_eq!(delayed.len(), 1);
@@ -359,8 +376,7 @@ fn paired_gateway_drain_changes_one_crossing_and_fences_pre_drain_selections() {
     network.apply(D, Input::Attachments(vec![]));
     network.drain(3);
     check(&network, E, 4);
-    network.masks[1] = 2;
-    network.apply(A, Input::SelectionChanged);
+    network.apply(A, Input::Select(network.viewers[&A], 2));
     network.drain(4);
     check(&network, E, 2);
     network.apply(D, Input::Attachments(vec![B]));
@@ -408,7 +424,6 @@ fn paired_gateway_drain_changes_one_crossing_and_fences_pre_drain_selections() {
     }
     assert!(network.queues.is_empty());
     check(&network, D, 2);
-    network.masks[1] = 0;
     network.apply(A, Input::Release(VIEWER));
     network.drain(6);
     assert_eq!(network.publisher, 0);
@@ -427,7 +442,6 @@ fn six_router_fifo_converges_after_all_viewers_leave_one_survives_or_origin_with
             ring.churn();
             for id in A..=E {
                 if id != B || !keep_b {
-                    ring.masks[usize::try_from(id).unwrap()] = 0;
                     ring.apply(id, Input::Release(VIEWER));
                 }
             }

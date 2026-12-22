@@ -1,0 +1,291 @@
+use super::*;
+use crate::cluster::fabric::{
+    Budget, interest,
+    routing::{Error, Input, Output, Routing, Updates},
+    topology::{Region, Roster},
+};
+use pulsebeam_core::fabric::canonical::Dependencies;
+use std::{cell::Cell, rc::Rc};
+
+const P: PublicationId =
+    PublicationId::from_bytes(0x019a01bd1e2770008000000000000001_u128.to_be_bytes());
+const Q: PublicationId =
+    PublicationId::from_bytes(0x019a01bd1e2770008000000000000003_u128.to_be_bytes());
+const FIRST: NonZeroU64 = NonZeroU64::MAX;
+const SECOND: NonZeroU64 = NonZeroU64::MIN;
+const TARGET: Target = Target {
+    consumer: FIRST,
+    output: FIRST,
+};
+fn router(handles: usize) -> Routing {
+    let region = Region::new(Roster::new(&[1], &[], &[]).unwrap(), 1, NonZeroU64::MIN).unwrap();
+    Routing::new(
+        region,
+        NonZeroUsize::new(handles).unwrap(),
+        NonZeroUsize::new(2).unwrap(),
+        Budget::MAX,
+        false,
+    )
+}
+fn publish(id: PublicationId) -> Input<'static> {
+    Input::Publish {
+        id,
+        namespace: "room".into(),
+        key: "camera".into(),
+        profile: Profile::Av1,
+    }
+}
+fn selector(exact: Option<PublicationId>) -> Selector {
+    Selector::new(
+        "room".into(),
+        if exact.is_some() { "camera" } else { "**" }.into(),
+        exact,
+    )
+    .unwrap()
+}
+fn subscribe(handle: NonZeroU64, target: Target, selection: u32) -> Input<'static> {
+    Input::Acquire(
+        handle,
+        Grant::subscribe(selector(None), target, selection, |_| true),
+    )
+}
+fn available(changes: Updates) -> Match {
+    let Some(Output::Local(Change::Available(ticket))) = changes.0.first() else {
+        panic!("{changes:?}")
+    };
+    *ticket
+}
+fn mask(router: &Routing, p: PublicationId) -> u32 {
+    router.demands().upstream(p).map_or(0, |(_, r)| r.selection)
+}
+fn deliver(router: &Routing, position: u32) -> Vec<Delivery> {
+    let mut deliveries = vec![];
+    router.edge().deliver(
+        P,
+        Original {
+            position: position.into(),
+            profile: Profile::Av1,
+            marker: true,
+            timestamp: 1,
+            dd: Dependencies::NONE,
+            payload: b"fragment",
+        },
+        |d| deliveries.push(d),
+    );
+    deliveries
+}
+
+#[test]
+fn enumeration_ends_before_future_matches_and_never_discloses_denied_publications() {
+    let mut router = router(3);
+    assert!(router.apply(publish(P)).unwrap().0.is_empty());
+    let updates = router
+        .apply(Input::Acquire(
+            FIRST,
+            Grant::observe(selector(None), |p| p.id == P),
+        ))
+        .unwrap();
+    let [
+        Output::Local(Change::Available(seen)),
+        Output::Local(Change::LocalComplete(FIRST)),
+    ] = updates.0.as_slice()
+    else {
+        panic!("{updates:?}")
+    };
+    assert_eq!(router.edge().resolve(*seen).unwrap().key, "camera");
+    assert!(matches!(
+        router.apply(Input::Select(*seen, 5)),
+        Err(Error::InvalidSelection)
+    ));
+    let second = router
+        .apply(Input::Acquire(
+            SECOND,
+            Grant::observe(selector(None), |_| true),
+        ))
+        .unwrap();
+    assert_eq!(available(second).publication, P);
+    let updates = router.apply(publish(Q)).unwrap();
+    let [Output::Local(Change::Available(future))] = updates.0.as_slice() else {
+        panic!("{updates:?}")
+    };
+    assert_eq!((future.handle, future.publication), (SECOND, Q));
+    assert_eq!((mask(&router, P), mask(&router, Q)), (0, 0));
+    let updates = router.apply(Input::Unpublish(P)).unwrap();
+    assert!(matches!(
+        updates.0.as_slice(),
+        [
+            Output::Local(Change::Retired(_)),
+            Output::Local(Change::Retired(_))
+        ]
+    ));
+    assert!(router.edge().resolve(*seen).is_none());
+    assert!(router.edge().resolve(*future).is_some());
+}
+
+#[test]
+fn overlap_resolves_one_choice_per_output_and_one_admission_per_consumer() {
+    let mut router = router(4);
+    let updates = router.apply(subscribe(FIRST, TARGET, 1)).unwrap();
+    assert!(matches!(
+        updates.0.as_slice(),
+        [Output::Local(Change::LocalComplete(FIRST))]
+    ));
+    let first = available(router.apply(publish(P)).unwrap());
+    let second = available(
+        router
+            .apply(Input::Acquire(
+                SECOND,
+                Grant::subscribe(selector(Some(P)), TARGET, 4, |_| true),
+            ))
+            .unwrap(),
+    );
+    assert_eq!(mask(&router, P), 1);
+    let b = Target {
+        output: SECOND,
+        ..TARGET
+    };
+    let c = Target {
+        consumer: SECOND,
+        ..TARGET
+    };
+    let _ = router
+        .apply(subscribe(NonZeroU64::new(2).unwrap(), b, 2))
+        .unwrap();
+    let _ = router
+        .apply(subscribe(NonZeroU64::new(3).unwrap(), c, 8))
+        .unwrap();
+    assert_eq!(mask(&router, P), 11);
+    let sent = deliver(&router, 42);
+    assert_eq!(sent.len(), 3);
+    let held = *sent.iter().find(|d| d.target == TARGET).unwrap();
+    assert_eq!(held.selected, first);
+    assert!(router.edge().current(held));
+    let _ = router.apply(Input::Select(first, 16)).unwrap();
+    assert!(!router.edge().current(held));
+    assert_eq!(mask(&router, P), 26);
+    let _ = router.apply(Input::Release(FIRST)).unwrap();
+    assert!(router.edge().resolve(first).is_none());
+    assert_eq!(mask(&router, P), 14);
+    assert!(deliver(&router, 42).is_empty());
+    assert!(deliver(&router, 43).iter().any(|d| d.selected == second));
+    let _ = router.apply(publish(Q)).unwrap();
+    assert_eq!(mask(&router, Q), 10);
+}
+
+#[test]
+fn revocation_fences_queued_work_and_reacquisition_cannot_restore_old_authority() {
+    let mut router = router(2);
+    let _ = router.apply(publish(P)).unwrap();
+    let allowed = Rc::new(Cell::new(true));
+    let policy = allowed.clone();
+    let grant = Grant::subscribe(selector(None), TARGET, 4, move |_| policy.get());
+    let old = available(router.apply(Input::Acquire(FIRST, grant)).unwrap());
+    let _ = router
+        .apply(subscribe(
+            SECOND,
+            Target {
+                consumer: SECOND,
+                ..TARGET
+            },
+            1,
+        ))
+        .unwrap();
+    let sent = deliver(&router, 42);
+    let held = *sent.iter().find(|d| d.target == TARGET).unwrap();
+    allowed.set(false);
+    assert!(router.edge().resolve(old).is_none());
+    assert!(!router.edge().current(held));
+    assert_eq!(deliver(&router, 43).len(), 1);
+    let changes = router.apply(Input::Reauthorize).unwrap();
+    assert!(
+        matches!(changes.0.as_slice(),[Output::Local(Change::Revoked(t)),Output::Publisher(P,1)] if *t==old)
+    );
+    assert_eq!(mask(&router, P), 1);
+    let _ = router.apply(Input::Release(FIRST)).unwrap();
+    let new = available(router.apply(subscribe(FIRST, TARGET, 4)).unwrap());
+    assert_ne!(new, old);
+    assert!(!router.edge().current(held));
+    assert!(matches!(
+        router.apply(Input::Select(old, 8)),
+        Err(Error::InvalidSelection)
+    ));
+}
+
+#[test]
+fn temporary_absence_preserves_selection_and_history_and_refuses_untracked_matches() {
+    use crate::cluster::fabric::{routing::Handoff, topology::Attachment};
+    let pair = Attachment {
+        local: 1,
+        remote: 2,
+        boundary: NonZeroU64::MIN,
+    };
+    let region = Region::new(Roster::new(&[1], &[], &[pair]).unwrap(), 1, NonZeroU64::MIN).unwrap();
+    let mut router = Routing::new(
+        region,
+        NonZeroUsize::MIN,
+        NonZeroUsize::MIN,
+        Budget::MAX,
+        false,
+    );
+    let _ = router.apply(Input::Attachments(vec![2])).unwrap();
+    let port = router.handoff(2).unwrap();
+    let declare = |id: PublicationId, serial, present| {
+        Input::Handoff(
+            port,
+            Handoff::Declare(Declare {
+                publication_id: id.as_bytes().to_vec(),
+                origin: 3,
+                ingress: 2,
+                namespace_id: "room".into(),
+                key: "camera".into(),
+                primary_pt: 97,
+                declaration_id: serial,
+                present,
+            }),
+        )
+    };
+    let _ = router.apply(subscribe(FIRST, TARGET, 4)).unwrap();
+    let first = available(router.apply(declare(P, 1, true)).unwrap());
+    let _ = router.apply(Input::Select(first, 2)).unwrap();
+    let held = deliver(&router, 42)[0];
+    let changes = router.apply(declare(P, 1, false)).unwrap();
+    assert!(matches!(changes.0.as_slice(),[Output::Local(Change::Unavailable(m))] if *m==first));
+    assert!(!router.edge().current(held));
+    let overflow = router.apply(declare(Q, 2, true)).unwrap();
+    assert!(matches!(
+        overflow.0.as_slice(),
+        [Output::Local(Change::Incomplete(FIRST))]
+    ));
+    assert_eq!(mask(&router, Q), 0);
+    let _ = router.apply(declare(Q, 2, false)).unwrap();
+    let replacement = available(router.apply(declare(P, 3, true)).unwrap());
+    assert_ne!(first, replacement);
+    assert_eq!(mask(&router, P), 2);
+    assert!(deliver(&router, 42).is_empty());
+    assert_eq!(deliver(&router, 43).len(), 1);
+    assert!(!router.edge().current(held));
+}
+
+#[test]
+fn refused_subscription_does_not_change_observation_or_install_partial_demand() {
+    let mut router = router(1);
+    let _ = router.apply(publish(P)).unwrap();
+    let seen = available(
+        router
+            .apply(Input::Acquire(
+                FIRST,
+                Grant::observe(selector(None), |_| true),
+            ))
+            .unwrap(),
+    );
+    assert!(matches!(
+        router.apply(subscribe(SECOND, TARGET, 1)),
+        Err(Error::Interest(interest::Error::Capacity))
+    ));
+    assert_eq!(mask(&router, P), 0);
+    assert!(router.edge().resolve(seen).is_some());
+    let _ = router.apply(Input::Release(FIRST)).unwrap();
+    let _ = router.apply(subscribe(SECOND, TARGET, 1)).unwrap();
+    assert_eq!(mask(&router, P), 1);
+    assert_eq!(deliver(&router, 42).len(), 1);
+}
