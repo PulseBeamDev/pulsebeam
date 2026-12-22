@@ -819,6 +819,48 @@ mod tests {
     }
 
     #[test]
+    fn fabric_srtcp_starts_at_zero_but_initial_loss_does_not_block_reception() {
+        let profile = SrtpProfile::AEAD_AES_128_GCM;
+        let provider = str0m::crypto::from_feature_flags();
+        let material = std::array::from_fn::<_, 56, _>(|i| u8::try_from(i).unwrap());
+        let endpoint = |client| {
+            SrtpLayer::new(
+                KeyingMaterial::new(&material),
+                profile,
+                client,
+                &provider,
+                ReplayLimits::default(),
+                0,
+            )
+            .unwrap()
+        };
+        let mut client = endpoint(true);
+        let mut server = endpoint(false);
+        let check = |sender: &mut SrtpLayer, receiver: &mut SrtpLayer, reporter| {
+            let mut compound = rtcp_header(reporter).to_vec();
+            compound.extend_from_slice(&[0x81, 202, 0, 2]);
+            compound.extend_from_slice(&reporter.to_be_bytes());
+            compound.extend_from_slice(&[1, 1, b'x', 0]);
+            // RFC 7714 puts the E bit and index after the authentication tag.
+            for index in 0..=2u32 {
+                let packet = sender.protect_rtcp(&compound, None).unwrap();
+                assert_eq!(packet.len(), compound.len() + 20);
+                assert!(packet.ends_with(&(0x8000_0000 | index).to_be_bytes()));
+                if index < 2 {
+                    continue;
+                }
+                let mut corrupt = packet.clone();
+                corrupt[8] ^= 1;
+                assert_eq!(receiver.unprotect_rtcp(&corrupt), Err(SrtpError::Crypto));
+                assert_eq!(receiver.unprotect_rtcp(&packet), Ok(compound.clone()));
+                assert_eq!(receiver.unprotect_rtcp(&packet), Err(SrtpError::Replay));
+            }
+        };
+        check(&mut client, &mut server, 1);
+        check(&mut server, &mut client, 0x8000_0001);
+    }
+
+    #[test]
     fn modern_and_legacy_profiles_authenticate_media_without_index_reuse() {
         assert_profile_protects_media(SrtpProfile::AEAD_AES_128_GCM);
         assert_profile_protects_media(SrtpProfile::AES128_CM_SHA1_80);
