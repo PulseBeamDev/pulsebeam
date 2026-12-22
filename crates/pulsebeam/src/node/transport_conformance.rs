@@ -16,6 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "transport_conformance/lite.rs"]
 mod lite;
+#[path = "transport_conformance/member.rs"]
+mod member;
 use lite_fixture::placement;
 
 const CONNECT: Duration = Duration::from_secs(30);
@@ -323,6 +325,26 @@ fn selected_pair(
     })
 }
 
+async fn publisher_ready(sender: &DataPublication) -> Result<()> {
+    let updates = sender
+        .updates()
+        .map_err(|_| anyhow!("DATA publisher observer limit"))?;
+    while let Some(state) = updates
+        .next()
+        .map_err(|_| anyhow!("concurrent DATA publisher observation"))?
+        .await
+    {
+        ensure!(
+            state.error.is_none() && state.execution_error.is_none(),
+            "DATA publisher was rejected: {state:?}"
+        );
+        if state.execution == PublicationExecution::Installed {
+            return Ok(());
+        }
+    }
+    bail!("DATA publisher closed before installation");
+}
+
 struct DataLeg {
     sender: DataPublication,
     receiver: DataReceiver,
@@ -341,50 +363,28 @@ impl DataLeg {
     }
 
     async fn ready(&self) -> Result<()> {
-        pulsebeam_runtime::try_join!(
-            async {
-                let updates = self
-                    .sender
-                    .updates()
-                    .map_err(|_| anyhow!("DATA publisher observer limit"))?;
-                while let Some(state) = updates
-                    .next()
-                    .map_err(|_| anyhow!("concurrent DATA publisher observation"))?
-                    .await
-                {
-                    ensure!(
-                        state.error.is_none() && state.execution_error.is_none(),
-                        "DATA publisher was rejected: {state:?}"
-                    );
-                    if state.execution == PublicationExecution::Installed {
-                        return Ok(());
-                    }
+        pulsebeam_runtime::try_join!(publisher_ready(&self.sender), async {
+            let updates = self
+                .receiver
+                .updates()
+                .map_err(|_| anyhow!("DATA receiver observer limit"))?;
+            while let Some(state) = updates
+                .next()
+                .map_err(|_| anyhow!("concurrent DATA receiver observation"))?
+                .await
+            {
+                ensure!(
+                    state.error.is_none()
+                        && state.execution_error.is_none()
+                        && state.terminal_error.is_none(),
+                    "DATA receiver was rejected: {state:?}"
+                );
+                if state.execution == PublicationExecution::Installed {
+                    return Ok(());
                 }
-                bail!("DATA publisher closed before installation");
-            },
-            async {
-                let updates = self
-                    .receiver
-                    .updates()
-                    .map_err(|_| anyhow!("DATA receiver observer limit"))?;
-                while let Some(state) = updates
-                    .next()
-                    .map_err(|_| anyhow!("concurrent DATA receiver observation"))?
-                    .await
-                {
-                    ensure!(
-                        state.error.is_none()
-                            && state.execution_error.is_none()
-                            && state.terminal_error.is_none(),
-                        "DATA receiver was rejected: {state:?}"
-                    );
-                    if state.execution == PublicationExecution::Installed {
-                        return Ok(());
-                    }
-                }
-                bail!("DATA receiver closed before installation");
             }
-        )?;
+            bail!("DATA receiver closed before installation");
+        })?;
         Ok(())
     }
 }
@@ -934,6 +934,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
         advertised,
         shutdown.clone(),
         crate::control::controller::OwnershipMode::Standalone,
+        None,
         None,
     ));
     let mut node_observed = false;

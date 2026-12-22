@@ -486,6 +486,7 @@ impl NodeBuilder {
             shutdown,
             ownership_mode,
             relay_node,
+            None,
         )
         .await
     }
@@ -540,7 +541,20 @@ impl NodeBuilder {
         shutdown: CancellationToken,
         ownership_mode: crate::control::controller::OwnershipMode,
         relay_node: Option<crate::log::RelayNode>,
+        member_host: Option<&crate::cluster::fabric::provision::Host>,
     ) -> Result<()> {
+        let publishers = member_host
+            .map(|host| {
+                anyhow::ensure!(
+                    self.provisioned_peers.is_empty()
+                        && self.enrolled_boot.is_none()
+                        && self.region_tree.is_none(),
+                    "a Fabric member cannot also use WAN media links"
+                );
+                host.registrar()
+                    .map_err(|error| anyhow::anyhow!("Fabric application edge: {error:?}"))
+            })
+            .transpose()?;
         let workers = udp_sockets.len();
         anyhow::ensure!(
             workers == self.workers,
@@ -731,7 +745,7 @@ impl NodeBuilder {
             controller_rng,
             socket_commands,
             candidates,
-            None,
+            publishers,
         );
         controller.set_ownership_mode(ownership_mode);
         if let Some(store) = self.publisher_handoff_store {
@@ -957,9 +971,22 @@ impl NodeBuilder {
             });
         }
 
-        // Wait for shutdown
+        // The routing state and session drivers stay on the control thread.
+        // Dropping this future fences endpoint registrations before worker drain.
+        let member_driver = async {
+            match member_host {
+                Some(host) => host.run(shutdown.child_token(), fabric_event).await,
+                None => std::future::pending().await,
+            }
+        };
+        pulsebeam_runtime::pin!(member_driver);
         loop {
             pulsebeam_runtime::select! {
+                result = &mut member_driver => {
+                    result.context("Fabric member stopped")?;
+                    anyhow::ensure!(shutdown.is_cancelled(), "Fabric member stopped unexpectedly");
+                    break;
+                }
                 result = control_tasks.join_next() => match result {
                     Some(result) => { result.context("control service task failed")?; }
                     None => break,
@@ -999,6 +1026,34 @@ impl NodeBuilder {
             return Err(error.into());
         }
         Ok(())
+    }
+}
+
+fn fabric_event(local: u64, event: crate::cluster::fabric::provision::Event<'_>) {
+    use crate::cluster::fabric::{provision::Event, routing::Output};
+    match event {
+        Event::Stopped { remote, error, .. } => {
+            tracing::error!(local, remote, %error, "Fabric adjacency stopped");
+        }
+        Event::Failure(error) => tracing::warn!(local, ?error, "Fabric operation failed"),
+        Event::InterestRefused { error, .. } => {
+            tracing::warn!(local, ?error, "Fabric interest refused");
+        }
+        Event::Control(Output::Fence(error)) => {
+            tracing::warn!(local, ?error, "Fabric association fenced");
+        }
+        Event::Control(Output::Overflow(key)) => tracing::warn!(
+            local,
+            remote = key.peer(),
+            "Fabric ordered output exhausted"
+        ),
+        Event::Control(Output::Stopped(key, _, _, reason)) => tracing::warn!(
+            local,
+            remote = key.peer(),
+            ?reason,
+            "Fabric transmission stopped"
+        ),
+        Event::Control(_) | Event::Delivery(..) => {}
     }
 }
 
