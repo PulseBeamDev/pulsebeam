@@ -1,12 +1,13 @@
 use super::*;
 use crate::{
     cluster::fabric::{
-        edge::{Change, ImportOwners},
+        edge::{Change, Grant as EdgeGrant, ImportOwners},
         interest::Selector,
         provision::{Event, Id},
         routing::Output,
         session::fixture::loopback_pair,
     },
+    entity::{SourceName, TrackPattern, TrackScope},
     fabric::{Control, Import, Packet, subscriber::Subscriber},
 };
 use pulsebeam_core::fabric::{FabricPacket, Header, Profile};
@@ -54,12 +55,12 @@ async fn canceled_and_refused_registrations_never_install_or_use_direct_ingress(
     };
     let lease = registrar.register(source(pending.source())).unwrap();
     assert!(!lease.active());
-    while let Ok(canceled) = registrar.acquire(
-        NonZeroU64::MIN,
-        Selector::new(meta.room.fabric_namespace(), "**".into(), None).unwrap(),
-        None,
-        |_| true,
-    ) {
+    while let Ok(canceled) = registrar.acquire(NonZeroU64::MIN, move |_| {
+        Ok(EdgeGrant::observe(
+            Selector::new(meta.room.fabric_namespace(), "**".into(), None)?,
+            |_| true,
+        ))
+    }) {
         drop(canceled);
     }
     assert!(matches!(
@@ -239,8 +240,22 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
         assert_eq!(activity(&mut publisher_inbox, meta.id, lifetime), None);
         let stop = CancellationToken::new();
         let refused = Cell::new(0);
+        let denied = Cell::new(false);
+        let enumerated = Cell::new(None);
         let run = host.run(NonZeroU16::MIN, stop.clone(), |_, event| match event {
+            Event::Control(Output::Local(Change::Available(ticket)))
+                if ticket.handle == NonZeroU64::MAX =>
+            {
+                assert!(enumerated.replace(Some(ticket)).is_none());
+            }
             Event::Control(Output::Local(_) | Output::Publisher(..)) => {}
+            Event::InterestRefused {
+                error:
+                    crate::cluster::fabric::routing::Error::Interest(
+                        crate::cluster::fabric::interest::Error::Denied,
+                    ),
+                handle,
+            } if handle.get() == u64::MAX - 1 => denied.set(true),
             Event::InterestRefused {
                 error:
                     crate::cluster::fabric::routing::Error::Interest(
@@ -289,21 +304,49 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
         // refusal and asynchronous interest-capacity refusal.
         let registrar = host.registrar(local).unwrap();
         let observe = |n| {
-            registrar.acquire(
-                NonZeroU64::new(n).unwrap(),
-                Selector::new(room.fabric_namespace(), "other".into(), None).unwrap(),
-                None,
-                |_| true,
-            )
+            registrar.acquire(NonZeroU64::new(n).unwrap(), move |_| {
+                Ok(EdgeGrant::observe(
+                    Selector::new(room.fabric_namespace(), "other".into(), None)?,
+                    |_| true,
+                ))
+            })
         };
         let other = Target {
             connection: viewer,
             receiver: Some(2),
         };
-        let capacity = host.router(local).unwrap().interest_capacity();
-        let observers: Vec<_> = (1..capacity)
-            .map(|n| observe(u64::MAX - u64::try_from(n).unwrap()).unwrap())
-            .collect();
+        // All three authorized selectors fit as a unit. Two overlap on
+        // the publication, and none authorizes delivery.
+        let grants: pulsebeam_core::auth::grants::GrantSet =
+            serde_json::from_value(serde_json::json!([
+                {"rooms":["*"],"allow":["discover"],"participant":"participant-1"},
+                {"rooms":["*"],"allow":["discover"],"kind":"audio"},
+                {"rooms":["*"],"allow":["discover"],"kind":"video"}
+            ]))
+            .unwrap();
+        let discovery = grants.clone();
+        let observers = registrar
+            .acquire(NonZeroU64::MAX, move |scope| {
+                Ok(TrackPattern::default().observe(
+                    TrackScope::Project(room.project, scope),
+                    None,
+                    &discovery,
+                    |_, _| true,
+                )?)
+            })
+            .unwrap();
+        let _forbidden = registrar
+            .acquire(NonZeroU64::new(u64::MAX - 1).unwrap(), move |_| {
+                Ok(TrackPattern::default().subscribe(
+                    TrackScope::Room(room),
+                    None,
+                    &grants,
+                    other,
+                    1,
+                    |_, _| true,
+                )?)
+            })
+            .unwrap();
         while let Ok(canceled) = observe(u64::MAX) {
             drop(canceled);
         }
@@ -312,6 +355,17 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
         assert!(!full.is_live());
         assert!(futures_lite::future::poll_once(&mut run).await.is_none());
         assert_eq!(refused.get(), 0);
+        assert!(denied.get());
+        let ticket = enumerated.get().unwrap();
+        assert_eq!(
+            host.router(local)
+                .unwrap()
+                .edge()
+                .resolve(ticket)
+                .unwrap()
+                .id,
+            meta.id.publication_id()
+        );
         subscribe(&mut lifecycle, 2);
         let pending = lifecycle.fabric_subscribers.get(meta.id, other).unwrap();
         assert!(!pending.same_grant(&full));
@@ -326,6 +380,7 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
         assert_eq!(lifecycle.viewers(meta.id).count(), 1);
         assert!(changes.changes().next().is_none());
         drop(observers);
+        assert!(host.router(local).unwrap().edge().resolve(ticket).is_none());
         subscribe(&mut lifecycle, 2);
         assert!(futures_lite::future::poll_once(&mut run).await.is_none());
         let Some(EndpointChange::Install { grant: retry, .. }) = changes.changes().next() else {
@@ -425,6 +480,7 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
     let [(a, mut first), (b, mut second)] =
         connections.map(|connection| control.subscriber(connection, None).unwrap());
     let visible = Cell::new(false);
+    let discovered = Cell::new(None);
     let mask = Cell::new(0);
     let copies = Cell::new(0);
     let right_match = Cell::new(None);
@@ -442,6 +498,7 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
                     let published = router.edge().resolve(ticket).unwrap();
                     assert_eq!(published.id, id);
                     assert_eq!(published.key, "participant-1/audio/audio");
+                    discovered.set(SourceName::resolve(meta.room, published));
                     visible.set(true);
                 }
                 Change::Unavailable(ticket) if ticket.handle == observer => visible.set(false),
@@ -474,14 +531,15 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         }
         progress.notify_one();
     };
-    let select = || {
-        Selector::new(
-            namespace.clone(),
-            "participant-1/audio/audio".into(),
-            Some(id),
-        )
-        .unwrap()
-    };
+    let grants: pulsebeam_core::auth::grants::GrantSet =
+        serde_json::from_value(serde_json::json!([{
+            "rooms": ["*"],
+            "allow": ["discover", "subscribe"],
+            "participant": "participant-1",
+            "kind": "audio",
+            "label": "audio"
+        }]))
+        .unwrap();
     let send = |n: u32| {
         let image = FabricPacket::new(
             Header {
@@ -500,8 +558,16 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
     let scenario = async {
         assert!(audio.origin().worker().claimed());
         let registrar = leaf.registrar(high).unwrap();
+        let discovery = grants.clone();
         let observation = registrar
-            .acquire(observer, select(), None, |_| true)
+            .acquire(observer, move |scope| {
+                Ok(TrackPattern::default().observe(
+                    TrackScope::Project(meta.room.project, scope),
+                    None,
+                    &discovery,
+                    |_, _| true,
+                )?)
+            })
             .unwrap();
         while !visible.get() {
             progress.notified().await;
@@ -511,14 +577,25 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         assert!(leaf.router(high).unwrap().demands().upstream(id).is_none());
         assert!(launched.try_recv().is_err());
         send(1);
+        let name = discovered.get().unwrap();
         let subscribe = |n, connection: ConnectionId| {
+            let grants = grants.clone();
             registrar
-                .acquire(
-                    NonZeroU64::new(n).unwrap(),
-                    select(),
-                    Some((connection.into(), 1)),
-                    |_| true,
-                )
+                .acquire(NonZeroU64::new(n).unwrap(), move |_| {
+                    Ok(TrackPattern {
+                        kind: Some(name.kind),
+                        participant: Some(name.participant),
+                        track: Some(name.track_id),
+                    }
+                    .subscribe(
+                        TrackScope::Room(meta.room),
+                        Some(meta.id),
+                        &grants,
+                        connection.into(),
+                        1,
+                        |_, _| true,
+                    )?)
+                })
                 .unwrap()
         };
         let left = subscribe(2, connections[0]);

@@ -17,6 +17,7 @@ mod tests;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Invalid,
+    Denied,
     UnauthorizedOwner,
     Retired,
     Capacity,

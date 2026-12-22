@@ -680,7 +680,7 @@ mod tests {
         let pattern = TrackPattern::default();
         let subscription = |router: &Routing| {
             pattern.subscribe(
-                TrackScope::Project(project, router),
+                TrackScope::Project(project, router.interest_scope()),
                 None,
                 &grants,
                 target,
@@ -697,7 +697,10 @@ mod tests {
         ));
         assert!(matches!(
             pattern.observe(
-                TrackScope::Project(project, &Routing::isolated(names.clone(), 2, 6)),
+                TrackScope::Project(
+                    project,
+                    Routing::isolated(names.clone(), 2, 6).interest_scope()
+                ),
                 Some(PublicationKey::new(TrackKind::Audio, PublicationId::mint())),
                 &grants,
                 |_, _| true

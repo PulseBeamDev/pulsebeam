@@ -3,7 +3,7 @@ use super::{ParticipantId, ProjectId, ProjectRoomKey, PublicationKey, RoomId, Tr
 use crate::cluster::fabric::{
     edge::{Grant, Publication, Target},
     interest::{Selector, matches_segments},
-    routing::{Input, Routing},
+    routing::{Input, InterestScope},
 };
 use pulsebeam_core::{
     auth::grants::{Action, GrantSet, TrackFilter, TrackKind as GrantKind},
@@ -16,6 +16,16 @@ pub enum TrackRefusal {
     InvalidSelector,
     Denied,
     Capacity,
+}
+
+impl From<TrackRefusal> for crate::cluster::fabric::interest::Error {
+    fn from(refusal: TrackRefusal) -> Self {
+        match refusal {
+            TrackRefusal::InvalidSelector => Self::Invalid,
+            TrackRefusal::Denied => Self::Denied,
+            TrackRefusal::Capacity => Self::Capacity,
+        }
+    }
 }
 
 impl ProjectRoomKey {
@@ -110,7 +120,7 @@ pub struct TrackPattern {
 /// A publication-specific operation always requires one concrete room.
 pub enum TrackScope<'a> {
     Room(ProjectRoomKey),
-    Project(ProjectId, &'a Routing),
+    Project(ProjectId, InterestScope<'a>),
 }
 
 impl TrackPattern {
@@ -205,19 +215,19 @@ impl TrackPattern {
                 }
                 include(room, pulsebeam_core::auth::grants::MAX_GRANTS)?;
             }
-            TrackScope::Project(project, router) => {
+            TrackScope::Project(project, scope) => {
                 if exact.is_some() {
                     return Err(TrackRefusal::InvalidSelector);
                 }
                 let prefix = format!("{project}/");
-                for namespace in router.namespaces() {
+                for namespace in scope.namespaces() {
                     let Some(room) = namespace
                         .strip_prefix(&prefix)
                         .and_then(|s| RoomId::new(s).ok())
                     else {
                         continue;
                     };
-                    include(ProjectRoomKey { project, room }, router.interest_capacity())?;
+                    include(ProjectRoomKey { project, room }, scope.capacity())?;
                 }
             }
         }

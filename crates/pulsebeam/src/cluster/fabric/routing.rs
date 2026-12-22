@@ -164,6 +164,22 @@ impl<E: FnMut(Result<Updates, Error>)> Drop for Lease<'_, E> {
     }
 }
 
+/// Grant expansion can inspect provisioning, never other handles or discovered publications.
+pub struct InterestScope<'a> {
+    transit: &'a Transit,
+    capacity: usize,
+}
+
+impl InterestScope<'_> {
+    pub fn namespaces(&self) -> impl Iterator<Item = &str> {
+        self.transit.namespaces()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+}
+
 pub struct Routing {
     picture_requests: Option<pulsebeam_runtime::sync::mpsc::Receiver<edge::PictureRequest>>,
     region: Region,
@@ -230,12 +246,11 @@ impl Routing {
             transit,
         }
     }
-    pub fn namespaces(&self) -> impl Iterator<Item = &str> {
-        self.transit.namespaces()
-    }
-
-    pub fn interest_capacity(&self) -> usize {
-        self.interests.capacity()
+    pub fn interest_scope(&self) -> InterestScope<'_> {
+        InterestScope {
+            transit: &self.transit,
+            capacity: self.interests.capacity(),
+        }
     }
 
     pub(crate) fn take_picture_requests(

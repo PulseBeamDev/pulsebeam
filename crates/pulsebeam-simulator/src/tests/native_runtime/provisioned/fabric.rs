@@ -186,6 +186,10 @@ async fn exercise(
             {
                 visible.set(false);
             }
+            Event::Control(Output::Local(Change::Revoked(ticket))) if ticket.handle == observer => {
+                assert_eq!(ticket.publication, other);
+                visible.set(false);
+            }
             Event::Control(Output::Local(Change::Revoked(ticket))) => {
                 assert_eq!((ticket.handle, ticket.publication), (viewer, other));
                 revoked.set(true);
@@ -390,24 +394,28 @@ async fn exercise(
             kind: Some(peer.name.kind),
             track: Some(peer.name.track_id),
         };
-        let grants = serde_json::from_value(serde_json::json!([{
-            "rooms": [room.room.as_str()],
-            "allow": ["discover", "subscribe"],
-            "participant": peer.name.participant.as_str(),
-            "label": peer.name.track_id.as_str()
-        }]))?;
+        let grants: pulsebeam_core::auth::grants::GrantSet =
+            serde_json::from_value(serde_json::json!([{
+                "rooms": [room.room.as_str()],
+                "allow": ["discover", "subscribe"],
+                "participant": peer.name.participant.as_str(),
+                "label": peer.name.track_id.as_str()
+            }]))?;
         let permits = move |name, key| name == peer.name && key == peer.key;
         let publisher = host.publish(id, Publisher(source, requests), emit).unwrap();
         let send = |n| send(&publisher, n);
-        let discovery = TrackPattern::default()
-            .observe(
-                TrackScope::Project(room.project, &router()),
-                None,
-                &grants,
-                permits,
-            )
+        let registrar = host.registrar(id).unwrap();
+        let discovery = grants.clone();
+        let observation = registrar
+            .acquire(observer, move |scope| {
+                Ok(TrackPattern::default().observe(
+                    TrackScope::Project(room.project, scope),
+                    None,
+                    &discovery,
+                    permits,
+                )?)
+            })
             .unwrap();
-        submit(Input::Acquire(observer, discovery));
         while !visible.get() {
             progress.notified().await;
         }
@@ -419,21 +427,19 @@ async fn exercise(
         assert!(delivered.borrow().is_empty());
         assert!(router().demands().upstream(other).is_none());
         barrier.wait().await;
-        let allowed = Rc::new(Cell::new(true));
-        let grant = allowed.clone();
-        submit(Input::Acquire(
-            viewer,
-            pattern
-                .subscribe(
+        let (allowed, grant) = tokio::sync::watch::channel(true);
+        let subscription = registrar
+            .acquire(viewer, move |_| {
+                Ok(pattern.subscribe(
                     TrackScope::Room(room),
                     Some(peer.key),
                     &grants,
                     target,
                     1,
-                    move |name, key| grant.get() && permits(name, key),
-                )
-                .unwrap(),
-        ));
+                    move |name, key| *grant.borrow() && permits(name, key),
+                )?)
+            })
+            .unwrap();
         while mask.get() != 1 {
             progress.notified().await;
         }
@@ -538,9 +544,13 @@ async fn exercise(
         feedback(1, &mut pending).await;
         barrier.wait().await;
         if peer.profile == Profile::Opus {
-            submit(Input::Release(viewer));
+            drop(subscription);
+            assert!(!cutoffs.borrow()[1].is_live());
+            while installed.get().is_some() {
+                progress.notified().await;
+            }
         } else {
-            allowed.set(false);
+            allowed.send(false).unwrap();
             submit(Input::Revoke([viewer].into()));
             assert!(revoked.get());
         }
@@ -562,7 +572,10 @@ async fn exercise(
                 .is_some()
         );
         barrier.wait().await;
-        submit(Input::Release(observer));
+        drop(observation);
+        while visible.get() {
+            progress.notified().await;
+        }
         while router()
             .declarations()
             .exported(Port::Peer(fresh), own)

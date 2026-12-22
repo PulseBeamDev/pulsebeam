@@ -4,9 +4,9 @@ use super::{Error, Event, Host, Id, Input, OwnedPacket, PublicationId, Publisher
 use crate::cluster::fabric::{
     Budget,
     demand::Installations,
-    edge::{Grant, Match, OutputCutoff, OutputLifetime, Publication, Target},
-    interest::Selector,
-    routing::{PublisherPicture, PublishingEdge},
+    edge::{Grant, Match, OutputCutoff, OutputLifetime, Target},
+    interest::{self, Selector},
+    routing::{InterestScope, PublisherPicture, PublishingEdge},
 };
 use pulsebeam_core::fabric::Profile;
 use pulsebeam_runtime::{
@@ -273,12 +273,17 @@ impl Registration {
         let local = self.1.local.0.get();
         self.1.acquire_inner(
             handle,
-            selector,
-            Some((target, u32::MAX)),
-            move |publication| {
-                publication.origin == local
-                    && publication.profile == profile
-                    && owner.upgrade().is_some_and(|entry| entry.active())
+            move |_| {
+                Ok(Grant::subscribe(
+                    selector,
+                    target,
+                    u32::MAX,
+                    move |publication| {
+                        publication.origin == local
+                            && publication.profile == profile
+                            && owner.upgrade().is_some_and(|entry| entry.active())
+                    },
+                ))
             },
             Some(LocalOutput {
                 publisher: Shared::downgrade(&self.0),
@@ -292,6 +297,8 @@ impl Registration {
     }
 }
 
+type Authorize = Box<dyn FnOnce(InterestScope<'_>) -> Result<Grant, interest::Error> + Send>;
+
 enum Request {
     Publisher {
         local: Id,
@@ -301,9 +308,7 @@ enum Request {
         local: Id,
         handle: NonZeroU64,
         lease: Weak<()>,
-        selector: Selector,
-        output: Option<(Target, u32)>,
-        permits: Box<dyn Fn(&Publication) -> bool + Send>,
+        authorize: Authorize,
         install: Option<LocalOutput>,
     },
     Select {
@@ -352,24 +357,20 @@ pub struct Registrar {
 }
 
 impl Registrar {
-    /// Queue a preauthorized observation (no output) or subscription. The
-    /// driver emits enumeration and admission failures under this handle.
+    /// Expand endpoint grants on the owning router in registration order.
+    /// All selectors share one admission decision, handle and withdrawal.
     pub fn acquire(
         &self,
         handle: NonZeroU64,
-        selector: Selector,
-        output: Option<(Target, u32)>,
-        permits: impl Fn(&Publication) -> bool + Send + 'static,
+        authorize: impl FnOnce(InterestScope<'_>) -> Result<Grant, interest::Error> + Send + 'static,
     ) -> Result<InterestLease, Refusal> {
-        self.acquire_inner(handle, selector, output, permits, None)
+        self.acquire_inner(handle, authorize, None)
     }
 
     fn acquire_inner(
         &self,
         handle: NonZeroU64,
-        selector: Selector,
-        output: Option<(Target, u32)>,
-        permits: impl Fn(&Publication) -> bool + Send + 'static,
+        authorize: impl FnOnce(InterestScope<'_>) -> Result<Grant, interest::Error> + Send + 'static,
         install: Option<LocalOutput>,
     ) -> Result<InterestLease, Refusal> {
         let lifetime = OutputLifetime::default();
@@ -378,9 +379,7 @@ impl Registrar {
             local: self.local,
             handle,
             lease: lifetime.weak(),
-            selector,
-            output,
-            permits: Box::new(permits),
+            authorize: Box::new(authorize),
         })?;
         Ok(InterestLease {
             handle,
@@ -535,9 +534,7 @@ impl Host {
                 local,
                 handle,
                 lease,
-                selector,
-                output,
-                permits,
+                authorize,
                 mut install,
             } => {
                 if lease.strong_count() == 0 {
@@ -560,13 +557,19 @@ impl Host {
                     );
                     return;
                 }
-                let grant = match output {
-                    Some((target, selection)) => {
-                        Grant::subscribe(selector, target, selection, permits)
+                let result = self.owner(local.0.get()).and_then(|router| {
+                    authorize(router.borrow().interest_scope()).map_err(Error::Interest)
+                });
+                let grant = match result {
+                    Ok(grant) => grant.leased(lease.clone()),
+                    Err(error) => {
+                        emit(local.0.get(), Event::InterestRefused { handle, error });
+                        return;
                     }
-                    None => Grant::observe(selector, permits),
+                };
+                if lease.strong_count() == 0 {
+                    return;
                 }
-                .leased(lease.clone());
                 let local = local.0.get();
                 let result = self.submit(local, Input::Acquire(handle, grant), |owner, event| {
                     if owner == local

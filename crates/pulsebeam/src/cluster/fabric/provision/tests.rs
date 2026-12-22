@@ -509,12 +509,14 @@ async fn interest_leases_fence_held_work_and_release_despite_a_full_controller_q
     let handle = NonZeroU64::MIN;
     let target = pulsebeam_core::identity::ConnectionId::new().into();
     let subscribe = || {
-        registrar.acquire(
-            handle,
-            Selector::new("allowed".into(), "data".into(), Some(p)).unwrap(),
-            Some((target, 1)),
-            |_| true,
-        )
+        registrar.acquire(handle, move |_| {
+            Ok(crate::cluster::fabric::edge::Grant::subscribe(
+                Selector::new("allowed".into(), "data".into(), Some(p))?,
+                target,
+                1,
+                |_| true,
+            ))
+        })
     };
     let mask = || {
         host.router(local)
