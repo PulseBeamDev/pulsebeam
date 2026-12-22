@@ -137,7 +137,7 @@ pub struct OutputCutoff {
     publication: PublicationId,
     target: Target,
     lifetime: std::sync::Weak<()>,
-    selection: u32,
+    demand: Option<u32>,
 }
 
 impl OutputCutoff {
@@ -153,8 +153,15 @@ impl OutputCutoff {
         self.lifetime.strong_count() != 0
     }
 
+    /// Direct endpoint installations have no routed Demand. A whole-stream
+    /// Demand is still a routed output, not a direct encoder attachment.
+    pub fn demand(&self) -> Option<u32> {
+        self.demand
+    }
+
     pub(crate) fn allows(&self, facts: Option<Selection>) -> bool {
-        self.selection == u32::MAX || facts.is_some_and(|s| selected(s, self.selection))
+        self.demand
+            .is_none_or(|mask| facts.is_some_and(|s| selected(s, mask)))
     }
 }
 
@@ -182,13 +189,13 @@ impl OutputLifetime {
         &self,
         publication: PublicationId,
         target: Target,
-        selection: u32,
+        demand: Option<u32>,
     ) -> OutputCutoff {
         OutputCutoff {
             publication,
             target,
             lifetime: std::sync::Arc::downgrade(&self.0),
-            selection,
+            demand,
         }
     }
 }
@@ -221,7 +228,7 @@ impl Choice {
         self.lifetime.get_or_init(OutputLifetime::default).cutoff(
             self.delivery.selected.publication,
             self.delivery.target,
-            self.delivery.selection,
+            Some(self.delivery.selection),
         )
     }
 }

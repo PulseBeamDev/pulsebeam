@@ -1196,6 +1196,12 @@ impl Match {
         }
     }
 
+    // A routed viewer does not know the publisher aggregate. Neither a join,
+    // a replacement binding nor an omitted original establishes picture loss.
+    pub(crate) fn request_direct_entry(&self) -> bool {
+        self.grant().direct() && self.request_refresh()
+    }
+
     pub(crate) fn request_refresh(&self) -> bool {
         let refresh = match &self.0.source.0.refresh {
             Some(RefreshSignal::Endpoint(endpoint)) => endpoint,
@@ -1603,7 +1609,7 @@ impl Installed {
                 if !authority.transition(InstallState::Pending, InstallState::Installed) {
                     return false;
                 }
-                authority.request_refresh();
+                authority.request_direct_entry();
                 true
             }
             Self::Link(branch) => {
@@ -1694,8 +1700,7 @@ impl Fanout {
             if !authority.is_live_at(unix_now) || !authority.grant().allows(self.selection) {
                 continue;
             }
-            if self.gap {
-                authority.request_refresh();
+            if self.gap && authority.request_direct_entry() {
                 self.gap = false;
             }
             let _queued = out.try_send(Delivery {

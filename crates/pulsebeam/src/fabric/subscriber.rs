@@ -41,7 +41,7 @@ impl Subscriber {
         let owner = OutputLifetime::default();
         Self(std::sync::Arc::new(Interest {
             kind: publication.kind(),
-            cutoff: owner.cutoff(publication.publication_id(), connection.into(), u32::MAX),
+            cutoff: owner.cutoff(publication.publication_id(), connection.into(), None),
             _fixture_owner: Some(owner),
         }))
     }
@@ -77,6 +77,10 @@ impl Subscriber {
 
     pub(crate) fn publication(&self) -> PublicationKey {
         PublicationKey::new(self.0.kind, self.0.cutoff.publication())
+    }
+
+    pub(super) fn direct(&self) -> bool {
+        self.0.cutoff.demand().is_none()
     }
 
     pub(super) fn allows(
@@ -157,7 +161,7 @@ impl Interests {
                     let lifetime = OutputLifetime::default();
                     let subscriber = Subscriber::for_output(
                         publication.kind(),
-                        lifetime.cutoff(publication.publication_id(), target, u32::MAX),
+                        lifetime.cutoff(publication.publication_id(), target, None),
                     );
                     entry.insert(Installed {
                         _lifetime: lifetime,

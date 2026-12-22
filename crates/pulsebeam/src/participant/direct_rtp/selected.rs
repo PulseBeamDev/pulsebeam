@@ -297,7 +297,7 @@ pub(super) fn deliver(
         }
     } else {
         if wants_entry {
-            authority.request_refresh();
+            authority.request_direct_entry();
         }
         let active = selector.active.as_mut().filter(|_| source_active)?;
         let target = active.branch.selected_target().index();

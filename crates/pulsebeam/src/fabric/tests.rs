@@ -143,8 +143,8 @@ fn losing_subscription_owner_fences_final_write_without_explicit_release() {
     );
 }
 
-#[test]
-fn changing_fabric_selection_fences_installed_matches_and_queued_writes() {
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() {
     use crate::cluster::fabric::{
         edge::{Change, Grant as Subscription, Target},
         interest::Selector,
@@ -172,7 +172,8 @@ fn changing_fabric_selection_fences_installed_matches_and_queued_writes() {
         })
         .unwrap();
     let (control, actor, driver) = Control::fixture(key);
-    let publisher = actor.publisher(h264(), None).unwrap();
+    let (signal, mut refresh) = RefreshInbox::channel(Waker::noop().clone(), true, false, false);
+    let publisher = actor.publisher(h264(), Some(signal)).unwrap();
     let mut service = ManagedService::without_socket(driver);
     let (sink, mut receiver) = control.subscriber(connection, None).unwrap();
     let [
@@ -212,17 +213,23 @@ fn changing_fabric_selection_fences_installed_matches_and_queued_writes() {
     turn(&mut service);
     let queued = receiver.try_receive().unwrap();
     assert!(old.is_live());
+    assert!(
+        !refresh.take(0, || false),
+        "join requested a publication-wide refresh"
+    );
+    assert!(queued.authority.request_refresh());
     let paused = router.submit(Input::Select(ticket, 0)).unwrap();
     assert!(matches!(paused.0.as_slice(), [
         Output::Local(Change::Uninstall(d)), Output::Publisher(_, 0)
     ] if d == first));
     assert!(!old.is_live());
     assert!(!queued.authority.is_live());
+    assert!(!refresh.take(0, || false), "withdrawn request escaped");
     assert!(router.edge().active(target, ticket).is_none());
-    let resumed = router.submit(Input::Select(ticket, 1)).unwrap();
+    let resumed = router.submit(Input::Select(ticket, u32::MAX)).unwrap();
     let [
         Output::Local(Change::Install(next)),
-        Output::Publisher(_, 1),
+        Output::Publisher(_, u32::MAX),
     ] = resumed.0.as_slice()
     else {
         panic!("{resumed:?}")
@@ -230,7 +237,23 @@ fn changing_fabric_selection_fences_installed_matches_and_queued_writes() {
     let fresh = install(&mut router, *next, 2);
     turn(&mut service);
     assert!(fresh.is_live());
-    assert_eq!(receiver.try_receive().unwrap().packet.position, 2);
+    assert!(
+        !refresh.take(0, || false),
+        "resume requested a publication-wide refresh"
+    );
+    let received = receiver.try_receive().unwrap();
+    assert_eq!(received.packet.position, 2);
+    // A skipped original is not evidence that a picture was lost on this output.
+    publisher.publish(packet(4, None));
+    turn(&mut service);
+    assert!(receiver.try_receive().is_none());
+    pulsebeam_runtime::time::sleep(REORDER_WAIT).await;
+    turn(&mut service);
+    assert_eq!(receiver.try_receive().unwrap().packet.position, 4);
+    assert!(!refresh.take(0, || false));
+    assert!(received.authority.request_refresh());
+    assert!(refresh.take(0, || false));
+    assert!(!refresh.take(0, || false));
     assert!(!old.is_live());
     let _ = router.submit(Input::Release(handle)).unwrap();
     assert!(!fresh.is_live());
