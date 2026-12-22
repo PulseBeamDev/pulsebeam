@@ -419,7 +419,7 @@ REGIONAL_SIMULATIONS = {
         "tests::native_runtime::provisioned::fabric_wan_diamond_converges",
         ("latest-diamond-recover-withdraw",)),
     SIM_PACKAGE + "regional_reliable": RegionalSimulation(
-        "tests::native_runtime::provisioned::provisioned_wan_ordered_repairs_after_relay_eviction",
+        "tests::native_runtime::provisioned::provisioned_wan_ordered_repair_stops_at_relay_cache_miss",
         ("reliable-transit-repair",)),
     SIM_PACKAGE + "regional_unreliable": RegionalSimulation(
         "tests::native_runtime::provisioned::provisioned_wan_delivers_lossy_sdk_fragments",

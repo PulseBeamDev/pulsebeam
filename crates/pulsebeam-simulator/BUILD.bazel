@@ -147,7 +147,7 @@ WORKSPACE_STATUS_ARGS = ["--workspace-status", "$(rootpath %s)" % WORKSPACE_STAT
 
 REGIONAL_TOPIC_CASES = {
     "regional_latest": "tests::native_runtime::provisioned::fabric_wan_diamond_converges",
-    "regional_reliable": "tests::native_runtime::provisioned::provisioned_wan_ordered_repairs_after_relay_eviction",
+    "regional_reliable": "tests::native_runtime::provisioned::provisioned_wan_ordered_repair_stops_at_relay_cache_miss",
     "regional_unreliable": "tests::native_runtime::provisioned::provisioned_wan_delivers_lossy_sdk_fragments",
 }
 

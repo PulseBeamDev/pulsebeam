@@ -140,7 +140,7 @@ fn provisioned_wan_responder_repairs_reliable_sdk_fragments() -> anyhow::Result<
 }
 
 #[test]
-fn provisioned_wan_ordered_repairs_after_relay_eviction() -> anyhow::Result<()> {
+fn provisioned_wan_ordered_repair_stops_at_relay_cache_miss() -> anyhow::Result<()> {
     // The static fixture uses SCTP-carried RTP at the SDK edges. The direct RTP
     // publisher does not seed the private per-record DATA expectation/receipt path.
     prove_provisioned_cluster(
@@ -2146,86 +2146,67 @@ async fn prove_payload(
         use pulsebeam::sim_metrics;
 
         const ANCHOR: &[u8] = b"one live position before the loss probe";
-        const LATER: &[u8] = b"live sequence evidence after the Ordered WAN loss";
         let identity = (TRACK, PUBLISHER, pub_id.as_str());
-        // Anchor the second probe position to a single packet, independent of arrival order.
-        let live_before_anchor = sim_metrics::wan_live_data(live_sender, viewer_ip).0;
-        publication.send(ANCHOR.to_vec()).await?;
-        await_reliable_record(&feed, identity, ANCHOR).await?;
-        let (live_after_anchor, anchor, _) = sim_metrics::wan_live_data(live_sender, viewer_ip);
-        anyhow::ensure!(
-            live_after_anchor == live_before_anchor + 1,
-            "expected exactly one authenticated WAN DATA anchor packet"
-        );
-        let position = anchor
-            .checked_add(2)
-            .context("WAN DATA position exhausted")?;
-        let probe: Vec<_> = initial_payload.iter().map(|&byte| byte ^ 0x80).collect();
-        match data_repair {
-            DataRepair::Wire => sim_metrics::arm_wan_loss(publisher_ip, viewer_ip, position),
-            DataRepair::Eviction { relay } => {
-                sim_metrics::arm_wan_eviction(publisher_ip, relay, viewer_ip, Some(position));
+        // Establish a working RTX path before evicting a different original.
+        let relay = matches!(data_repair, DataRepair::Eviction { .. });
+        for evict in [false, true] {
+            // Anchor each probe to a single packet, independent of arrival order.
+            let live_before_anchor = sim_metrics::wan_live_data(live_sender, viewer_ip).0;
+            publication.send(ANCHOR.to_vec()).await?;
+            await_reliable_record(&feed, identity, ANCHOR).await?;
+            let (live_after_anchor, anchor, _) = sim_metrics::wan_live_data(live_sender, viewer_ip);
+            anyhow::ensure!(
+                live_after_anchor == live_before_anchor + 1,
+                "expected exactly one authenticated WAN DATA anchor packet"
+            );
+            let position = anchor
+                .checked_add(2)
+                .context("WAN DATA position exhausted")?;
+            let mask = if evict { 0x40 } else { 0x80 };
+            let probe: Vec<_> = initial_payload.iter().map(|&byte| byte ^ mask).collect();
+            if evict {
+                sim_metrics::arm_wan_eviction(publisher_ip, live_sender, viewer_ip, Some(position));
+            } else {
+                sim_metrics::arm_wan_loss(live_sender, viewer_ip, position);
             }
-        }
-        let outcome = async {
-            publication.send(probe.clone()).await?;
-            // Offer later sequence evidence without waiting for assembly of the damaged record.
-            tokio::time::timeout(Duration::from_secs(1), async {
-                loop {
-                    match publication.send(LATER.to_vec()).await {
-                        Ok(()) => return anyhow::Ok(()),
-                        Err(pulsebeam_agent_native::ffi::NativeError::Operation { info })
-                            if info.code == core_ffi::ErrorCode::CapacityExceeded =>
-                        {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-            })
-            .await
-            .context("later Ordered WAN record could not be sent")??;
-            let repaired = await_reliable_record(&feed, identity, &probe).await?;
-            let later = await_reliable_record(&feed, identity, LATER).await?;
+            let outcome = check_ordered_loss(&publication, &feed, identity, probe, evict).await;
+            let loss = sim_metrics::take_wan_loss().context("missing Ordered WAN loss probe")?;
             anyhow::ensure!(
-                later > repaired,
-                "Ordered WAN record sequence did not advance"
+                loss.dropped == Some(position)
+                    && loss
+                        .live_bounds_before_repair
+                        .is_some_and(|(low, high)| low < position && position < high),
+                "loss did not expose an interior WAN DATA hole at {position} on authenticated ingress: {loss:?}; SDK: {outcome:?}"
             );
-            Ok(())
-        }
-        .await;
-        let loss = sim_metrics::take_wan_loss().context("missing Ordered WAN loss probe")?;
-        anyhow::ensure!(
-            loss.dropped == Some(position)
-                && loss
-                    .live_bounds_before_repair
-                    .is_some_and(|(low, high)| low < position && position < high),
-            "loss did not expose an interior WAN DATA hole at {position} on authenticated ingress: {loss:?}; SDK: {outcome:?}"
-        );
-        if let DataRepair::Eviction { .. } = data_repair {
+            if evict {
+                // RFC Fabric: a miss ends the request, even for ordered DATA.
+                anyhow::ensure!(
+                    loss.repaired.is_empty()
+                        && loss.eviction.as_ref().is_some_and(|eviction| {
+                            eviction.evicted
+                                && eviction.downstream_nacks > 0
+                                && eviction.downstream_rtx == 0
+                                && eviction.parent_nacks == 0
+                                && !eviction.premature_parent_nack
+                        }),
+                    "relay cache miss escaped its hop: {loss:?}; SDK: {outcome:?}"
+                );
+                outcome.with_context(|| format!("Ordered SDK loss not signaled: {loss:?}"))?;
+                println!("\n[simulation-premise] regional-path reliable-transit-repair");
+                println!("[ordered-relay-eviction] position={position} {loss:?}");
+                viewer.close().await?;
+                origin.close().await?;
+                return Ok(Value::Null);
+            }
             anyhow::ensure!(
-                loss.eviction.as_ref().is_some_and(|eviction| {
-                    eviction.evicted
-                        && eviction.downstream_nacks > 0
-                        && eviction.downstream_rtx == 1
-                        && eviction.coalesced_misses > 0
-                        && eviction.parent_nacks == 1
-                        && !eviction.premature_parent_nack
-                }),
-                "downstream hole did not drive an authorized exact-parent NACK: {loss:?}; SDK: {outcome:?}"
+                loss.repaired.len() == 1 && loss.repaired.contains(&position),
+                "WAN DATA position {position} did not receive exact authenticated RTX: {loss:?}; SDK: {outcome:?}"
             );
-        }
-        anyhow::ensure!(
-            loss.repaired.len() == 1 && loss.repaired.contains(&position),
-            "WAN DATA position {position} did not receive exact authenticated RTX: {loss:?}; SDK: {outcome:?}"
-        );
-        outcome.with_context(|| format!("repaired WAN DATA record did not assemble: {loss:?}"))?;
-        if let DataRepair::Eviction { .. } = data_repair {
-            println!("\n[simulation-premise] regional-path reliable-transit-repair");
-            println!("[ordered-relay-eviction] position={position} {loss:?}");
-            viewer.close().await?;
-            origin.close().await?;
-            return Ok(Value::Null);
+            outcome
+                .with_context(|| format!("repaired WAN DATA record did not assemble: {loss:?}"))?;
+            if !relay {
+                break;
+            }
         }
         let (late, _) = agent_for(
             viewer_ip,
@@ -2466,6 +2447,49 @@ async fn prove_payload(
     Ok(
         json!({"conn": support.connection_id, "pub": pub_id, "project": pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID.to_string(), "jti": renewed.jti.to_string()}),
     )
+}
+
+async fn check_ordered_loss(
+    publication: &pulsebeam_agent_native::ffi::DataPublication,
+    feed: &pulsebeam_agent_native::ffi::DataSubscription,
+    identity: (&str, &str, &str),
+    probe: Vec<u8>,
+    evict: bool,
+) -> anyhow::Result<()> {
+    const LATER: &[u8] = b"live sequence evidence after the Ordered WAN loss";
+    publication.send(probe.clone()).await?;
+    // Offer later sequence evidence without waiting for assembly of the damaged record.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match publication.send(LATER.to_vec()).await {
+                Ok(()) => return anyhow::Ok(()),
+                Err(pulsebeam_agent_native::ffi::NativeError::Operation { info })
+                    if info.code == core_ffi::ErrorCode::CapacityExceeded =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    })
+    .await
+    .context("later Ordered WAN record could not be sent")??;
+    if evict {
+        let next = tokio::time::timeout(Duration::from_secs(3), feed.next()).await?;
+        anyhow::ensure!(
+            matches!(&next, Err(pulsebeam_agent_native::ffi::NativeError::Operation { info })
+                        if info.code == core_ffi::ErrorCode::ContinuityLost),
+            "expected continuity loss instead of a partial or later record: {next:?}"
+        );
+        return Ok(());
+    }
+    let repaired = await_reliable_record(feed, identity, &probe).await?;
+    let later = await_reliable_record(feed, identity, LATER).await?;
+    anyhow::ensure!(
+        later > repaired,
+        "Ordered WAN record sequence did not advance"
+    );
+    Ok(())
 }
 
 async fn await_reliable_record(
