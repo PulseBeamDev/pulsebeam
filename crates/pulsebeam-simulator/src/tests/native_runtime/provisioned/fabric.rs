@@ -1,20 +1,23 @@
 use super::{NATIVE_RUNTIME_SEED, cluster_dir, reserve_subnet, run_sim_or_timeout, subnet_ip};
 use pulsebeam::cluster::fabric::{
-    edge::{Change, Grant, Target},
-    interest::{Port, Selector},
+    edge::{Change, Target},
+    interest::Port,
     provision::{Event, Host, Id},
     routing::{Input, Output},
     session::fixture::simulated_pair,
 };
+use pulsebeam::entity::{ProjectRoomKey, SourceName, TrackPattern};
 use pulsebeam_core::{
     fabric::{FabricPacket, Header, Profile},
-    identity::PublicationId,
+    identity::{
+        ParticipantId, ProjectId, PublicationId, PublicationKey, RoomId, TrackId, TrackKind,
+    },
 };
 use pulsebeam_sim_net::{Path, elapsed, set_pair};
 use std::{
     cell::{Cell, RefCell},
     net::IpAddr,
-    num::{NonZeroU16, NonZeroU64},
+    num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     rc::Rc,
     time::Duration,
 };
@@ -23,6 +26,26 @@ use tokio_util::sync::CancellationToken;
 
 #[test]
 fn fabric_duplex_replaces_stalled_sessions_without_replaying_media() -> anyhow::Result<()> {
+    duplex([(TrackKind::Audio, Profile::Opus); 2])
+}
+
+#[test]
+fn fabric_duplex_video_and_data_keep_observers_after_grant_revocation() -> anyhow::Result<()> {
+    duplex([
+        (TrackKind::Video, Profile::Av1),
+        (TrackKind::Data, Profile::Opaque),
+    ])
+}
+
+#[derive(Clone, Copy)]
+struct Publication {
+    name: SourceName,
+    key: PublicationKey,
+    profile: Profile,
+    payload: &'static [u8],
+}
+
+fn duplex(profiles: [(TrackKind, Profile); 2]) -> anyhow::Result<()> {
     let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
@@ -37,9 +60,29 @@ fn fabric_duplex_replaces_stalled_sessions_without_replaying_media() -> anyhow::
         ..Default::default()
     }
     .hosts(ips)?;
-    let publications = [PublicationId::mint(), PublicationId::mint()];
+    let room = ProjectRoomKey {
+        project: ProjectId::new(),
+        room: RoomId::new("stage").unwrap(),
+    };
+    let publications = [0usize, 1].map(|i| {
+        let (kind, profile) = profiles[i];
+        Publication {
+            name: SourceName {
+                room,
+                participant: ParticipantId::new(["alice", "bob"][i]).unwrap(),
+                kind,
+                track_id: TrackId::new("main").unwrap(),
+            },
+            key: PublicationKey::new(kind, PublicationId::mint()),
+            profile,
+            payload: if i == 0 { b"left" } else { b"right" },
+        }
+    });
     let barrier = Rc::new(Barrier::new(2));
-    for (index, (config, boot)) in peers.into_iter().enumerate() {
+    for (index, (mut config, boot)) in peers.into_iter().enumerate() {
+        config.roster.namespaces = vec![room.fabric_namespace()];
+        // Two local handles and the peer’s distinct name and exact-P interests.
+        config.roster.interests = NonZeroUsize::new(4).unwrap();
         let barrier = barrier.clone();
         sim.start(ips[index], async move {
             let host = config.start(boot).await?;
@@ -55,17 +98,20 @@ async fn exercise(
     host: &Host,
     index: usize,
     ips: [IpAddr; 2],
-    publications: [PublicationId; 2],
+    publications: [Publication; 2],
     barrier: &Barrier,
 ) -> anyhow::Result<()> {
     let (local, remote) = if index == 0 { (1, 2) } else { (2, 1) };
     let id = Id(NonZeroU64::new(local).unwrap());
-    let own = publications[index];
-    let other = publications[1 - index];
+    let source = publications[index];
+    let peer = publications[1 - index];
+    let own = source.key.publication_id();
+    let other = peer.key.publication_id();
     let observer = NonZeroU64::MIN;
     let viewer = NonZeroU64::new(2).unwrap();
     let mask = Cell::new(0);
     let visible = Cell::new(false);
+    let revoked = Cell::new(false);
     let delivered = RefCell::new(Vec::new());
     let progress = Notify::new();
     let emit = |owner, event: Event<'_>| {
@@ -86,11 +132,18 @@ async fn exercise(
             {
                 visible.set(false);
             }
+            Event::Control(Output::Local(Change::Revoked(ticket))) => {
+                assert_eq!((ticket.handle, ticket.publication), (viewer, other));
+                revoked.set(true);
+            }
             Event::Control(Output::Local(Change::Incomplete(_))) => panic!("incomplete discovery"),
             Event::Control(Output::Local(_) | Output::Observed(..)) => (),
             Event::Delivery(d, packet) => {
                 assert_eq!(d.selected.publication, other);
-                assert_eq!(packet.payload, other_payload(remote));
+                assert_eq!(packet.profile, peer.profile);
+                assert!(packet.marker);
+                assert_eq!(packet.payload, peer.payload);
+                assert_eq!(u64::from(packet.timestamp), packet.position.get() * 960);
                 delivered.borrow_mut().push(packet.position.get());
             }
             other => panic!("unexpected Fabric event: {other:?}"),
@@ -101,13 +154,13 @@ async fn exercise(
     let send = |n: u32| {
         let packet = FabricPacket::new(
             Header {
-                profile: Profile::Opus,
+                profile: source.profile,
                 position: n.into(),
                 marker: true,
                 timestamp: n * 960,
             },
             &[],
-            other_payload(local),
+            source.payload,
         )
         .unwrap()
         .copy_payload();
@@ -125,16 +178,17 @@ async fn exercise(
             .unwrap()
     };
     let scenario = async {
-        let selector = Selector::new("a".into(), format!("audio/{remote}"), Some(other)).unwrap();
-        submit(Input::Publish {
-            id: own,
-            namespace: "a".into(),
-            key: format!("audio/{local}"),
-            profile: Profile::Opus,
-        });
+        let room = peer.name.room;
+        let pattern = TrackPattern {
+            participant: Some(peer.name.participant),
+            kind: Some(peer.name.kind),
+            track: Some(peer.name.track_id),
+        };
+        let permits = move |name, key| name == peer.name && key == peer.key;
+        submit(source.name.publish(source.key, source.profile).unwrap());
         submit(Input::Acquire(
             observer,
-            Grant::observe(selector.clone(), |_| true),
+            pattern.observe(room, None, permits).unwrap(),
         ));
         while !visible.get() {
             progress.notified().await;
@@ -147,17 +201,22 @@ async fn exercise(
         assert!(delivered.borrow().is_empty());
         assert!(router().demands().upstream(other).is_none());
         barrier.wait().await;
+        let allowed = Rc::new(Cell::new(true));
+        let grant = allowed.clone();
         submit(Input::Acquire(
             viewer,
-            Grant::subscribe(
-                selector,
-                Target {
-                    consumer: viewer,
-                    output: viewer,
-                },
-                1,
-                |_| true,
-            ),
+            pattern
+                .subscribe(
+                    room,
+                    Some(peer.key),
+                    Target {
+                        consumer: viewer,
+                        output: viewer,
+                    },
+                    1,
+                    move |name, key| grant.get() && permits(name, key),
+                )
+                .unwrap(),
         ));
         while mask.get() != 1 {
             progress.notified().await;
@@ -202,7 +261,13 @@ async fn exercise(
             elapsed() - start - detection
         );
         barrier.wait().await;
-        submit(Input::Release(viewer));
+        if peer.profile == Profile::Opus {
+            submit(Input::Release(viewer));
+        } else {
+            allowed.set(false);
+            submit(Input::Reauthorize);
+            assert!(revoked.get());
+        }
         while mask.get() != 0 {
             progress.notified().await;
         }
@@ -216,6 +281,9 @@ async fn exercise(
                 .is_some()
         );
         barrier.wait().await;
+        if revoked.get() {
+            submit(Input::Release(viewer));
+        }
         submit(Input::Release(observer));
         while router()
             .declarations()
@@ -232,8 +300,4 @@ async fn exercise(
         result = host.run(NonZeroU16::new(32).unwrap(), CancellationToken::new(), emit) => anyhow::bail!("Fabric driver stopped: {result:?}"),
         result = scenario => result,
     }
-}
-
-fn other_payload(owner: u64) -> &'static [u8] {
-    if owner == 1 { b"left" } else { b"right" }
 }
