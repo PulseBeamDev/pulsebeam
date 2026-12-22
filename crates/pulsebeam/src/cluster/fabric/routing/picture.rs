@@ -41,10 +41,45 @@ impl Pending {
     }
 }
 
+/// A publishing edge can defer client feedback. The router alone owns
+/// the live contributors, so even a queued command dies on withdrawal.
+#[derive(Debug)]
+pub struct PublisherPicture {
+    publication: PublicationId,
+    need: Need,
+    lifetime: std::sync::Weak<()>,
+}
+
+/// The publishing edge must check the exact publication and recheck the
+/// command's lifetime if it defers action to the client's worker.
+pub trait PublishingEdge {
+    fn publisher_picture(&self, command: PublisherPicture) -> bool;
+}
+
+impl PublisherPicture {
+    pub fn publication(&self) -> PublicationId {
+        self.publication
+    }
+
+    pub fn need(&self) -> Need {
+        self.need
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.lifetime.strong_count() != 0
+    }
+}
+
+struct PublisherCommand {
+    sent: Instant,
+    pending: Pending,
+    lifetime: edge::OutputLifetime,
+}
+
 #[derive(Default)]
 pub(super) struct Pictures {
     queued: BTreeMap<SessionKey, BTreeMap<Picture, Pending>>,
-    publisher: BTreeMap<(PublicationId, Need), Instant>,
+    publisher: BTreeMap<(PublicationId, Need), PublisherCommand>,
 }
 impl Pictures {
     pub(super) fn recheck(
@@ -73,8 +108,10 @@ impl Pictures {
         demands: &Demands,
         sessions: &mut BTreeMap<SessionKey, Association>,
     ) {
-        self.publisher
-            .retain(|&(id, _), _| matches!(demands.upstream(id), Some((Source::Registration, _))));
+        self.publisher.retain(|&(id, _), command| {
+            matches!(demands.upstream(id), Some((Source::Registration, _)))
+                && command.pending.live(edge, demands)
+        });
         self.queued.retain(|key, _| sessions.contains_key(key));
         for (&key, session) in sessions {
             self.recheck(key, session, edge, demands);
@@ -157,18 +194,27 @@ impl Routing {
         let now = Instant::now();
         match source {
             Source::Registration => {
-                if self
-                    .pictures
-                    .publisher
-                    .get(&(id, need))
-                    .is_some_and(|&sent| {
-                        now.saturating_duration_since(sent) < Duration::from_secs(1)
-                    })
+                let commands = &mut self.pictures.publisher;
+                if let Some(command) = commands.get_mut(&(id, need))
+                    && now.saturating_duration_since(command.sent) < Duration::from_secs(1)
                 {
+                    command.pending.contributors.insert(who);
                     return;
                 }
-                self.pictures.publisher.insert((id, need), now);
-                updates.0.push(Output::Picture(id, need));
+                let command = PublisherCommand {
+                    sent: now,
+                    pending: Pending {
+                        id,
+                        contributors: BTreeSet::from([who]),
+                    },
+                    lifetime: edge::OutputLifetime::default(),
+                };
+                updates.0.push(Output::Picture(PublisherPicture {
+                    publication: id,
+                    need,
+                    lifetime: command.lifetime.weak(),
+                }));
+                commands.insert((id, need), command);
             }
             Source::Remote(Port::Handoff(remote)) => updates.0.push(Output::Handoff(
                 remote,

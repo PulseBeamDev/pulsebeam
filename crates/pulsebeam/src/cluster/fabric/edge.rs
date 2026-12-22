@@ -222,7 +222,7 @@ impl OutputLifetime {
         clippy::disallowed_types,
         reason = "issue a weak cutoff at installation, not on packet delivery"
     )]
-    fn weak(&self) -> std::sync::Weak<()> {
+    pub(super) fn weak(&self) -> std::sync::Weak<()> {
         std::sync::Arc::downgrade(&self.0)
     }
 

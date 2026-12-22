@@ -840,9 +840,13 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                     assert_eq!(owner, c);
                     reverse.set(mask);
                 }
-                Event::Control(Output::Picture(id, need)) => {
-                    assert_eq!((owner, id, profile), (a, sent, Profile::Av1));
-                    pictures.borrow_mut().push(need);
+                Event::Control(Output::Picture(command)) => {
+                    assert!(command.is_live());
+                    assert_eq!(
+                        (owner, command.publication(), profile),
+                        (a, sent, Profile::Av1)
+                    );
+                    pictures.borrow_mut().push(command.need());
                 }
                 Event::Control(Output::Local(change)) => match change {
                     Change::Install(d) if owner == b => {

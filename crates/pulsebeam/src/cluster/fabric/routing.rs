@@ -25,6 +25,7 @@ mod forwarding;
 pub use forwarding::{Media, Recipient};
 mod ordered;
 mod picture;
+pub use picture::{PublisherPicture, PublishingEdge};
 mod udp;
 use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
 pub use udp::SubmissionResult;
@@ -77,7 +78,7 @@ pub enum Output {
     Record(SessionKey, Body),
     Handoff(u64, Handoff),
     Publisher(PublicationId, u32),
-    Picture(PublicationId, Need),
+    Picture(PublisherPicture),
     Fence(demand::Error),
     Overflow(SessionKey),
     Stopped(

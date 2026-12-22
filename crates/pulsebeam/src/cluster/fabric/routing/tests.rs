@@ -749,10 +749,17 @@ async fn only_continuing_contributors_drive_one_upstream_picture_command() {
     ring.apply(E, Input::Select(ring.viewers[&E], 2));
     ring.drain(1);
     let updates = ring.forward_picture(A, R, Need::Refresh).await;
-    assert!(matches!(
-        updates.0.as_slice(),
-        [Output::Picture(P, Need::Refresh)]
-    ));
+    let [Output::Picture(command)] = updates.0.as_slice() else {
+        panic!("{updates:?}")
+    };
+    assert_eq!((command.publication(), command.need()), (P, Need::Refresh));
+    assert!(command.is_live());
+    ring.apply(
+        R,
+        subscribe(Selector::new("a".into(), "camera".into(), Some(P)).unwrap()),
+    );
+    // A second contributor at the publisher must share the existing command.
+    ring.picture(R, Need::Refresh);
     ring.picture(A, Need::Refresh);
     assert!(!ring.pending(A, Need::Refresh));
     ring.picture(A, Need::Loss);
@@ -767,6 +774,18 @@ async fn only_continuing_contributors_drive_one_upstream_picture_command() {
     assert!(!ring.pending(A, Need::Loss));
     pulsebeam_runtime::time::advance(std::time::Duration::from_secs(2)).await;
     assert!(!ring.pending(A, Need::Refresh));
+    ring.drain(2);
+    assert!(command.is_live());
+    ring.apply(E, Input::Release(VIEWER));
+    ring.drain(3);
+    assert!(command.is_live()); // D still uses the same A-R binding.
+    ring.apply(D, Input::Release(VIEWER));
+    ring.drain(4);
+    assert!(command.is_live());
+    ring.apply(R, Input::Select(ring.viewers[&R], 2));
+    assert!(command.is_live());
+    ring.apply(R, Input::Release(VIEWER));
+    assert!(!command.is_live());
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
@@ -842,7 +861,7 @@ async fn paired_gateway_drain_changes_one_crossing_and_fences_pre_drain_selectio
     let delivered = network.forward_picture(D, R, Need::Loss).await;
     assert!(matches!(
         delivered.0.as_slice(),
-        [Output::Picture(P, Need::Loss)]
+        [Output::Picture(command)] if command.publication() == P && command.need() == Need::Loss && command.is_live()
     ));
     network.picture(A, Need::Refresh);
     let updates = network.forward_picture(A, B, Need::Refresh).await;

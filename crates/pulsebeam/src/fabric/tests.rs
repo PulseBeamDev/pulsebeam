@@ -246,14 +246,21 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
     );
     let received = receiver.try_receive().unwrap();
     assert_eq!(received.packet.position, 2);
-    use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
     assert!(!queued.authority.request_loss());
     assert!(received.authority.request_loss());
     let (cutoff, need) = requests.try_recv().unwrap().current().unwrap();
-    assert!(
-        matches!(router.submit(Input::Picture(&cutoff, need)).unwrap().0.as_slice(),
-        [Output::Picture(p, Need::Loss)] if *p == id)
-    );
+    let dispatch = |router: &mut Routing, cutoff: &_, need| {
+        let mut updates = router.submit(Input::Picture(cutoff, need)).unwrap();
+        let Some(Output::Picture(command)) = updates.0.pop() else {
+            panic!("{updates:?}")
+        };
+        assert_eq!((command.publication(), command.need()), (id, need));
+        assert!(publisher.origin().publisher_picture(command));
+    };
+    assert_eq!(need, Need::Loss);
+    dispatch(&mut router, &cutoff, need);
+    assert!(!refresh.take(0, || true));
+    assert!(refresh.take(0, || false));
     // A skipped original is not evidence that a picture was lost on this output.
     publisher.publish(packet(4, None));
     turn(&mut service);
@@ -269,10 +276,9 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
         "routed request bypassed the Fabric owner"
     );
     let (cutoff, need) = requests.try_recv().unwrap().current().unwrap();
-    assert!(
-        matches!(router.submit(Input::Picture(&cutoff, need)).unwrap().0.as_slice(),
-        [Output::Picture(p, Need::Refresh)] if *p == id)
-    );
+    assert_eq!(need, Need::Refresh);
+    dispatch(&mut router, &cutoff, need);
+    assert!(!refresh.take(0, || true));
     assert!(received.authority.request_loss());
     assert!(received.authority.request_refresh());
     assert!(
@@ -286,6 +292,10 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
     assert!(!old.is_live());
     let _ = router.submit(Input::Release(handle)).unwrap();
     assert!(!fresh.is_live());
+    assert!(
+        !refresh.take(0, || false),
+        "retired contributor woke the publisher"
+    );
 }
 
 #[test]

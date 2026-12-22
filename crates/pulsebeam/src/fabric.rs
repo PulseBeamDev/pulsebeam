@@ -34,11 +34,13 @@ use pulsebeam_runtime::{
     time::Instant,
 };
 
+use crate::cluster::fabric::routing::{PublisherPicture, PublishingEdge};
 use crate::{
     control::native::handoff::ExecutionGuard,
     entity::{ConnectionId, PublicationKey},
     link::wan_host::WanTx,
 };
+use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
 use subscriber::Subscriber as Grant;
 use target_demand::{Projection, VersionedUpdate, Viewer};
 
@@ -425,7 +427,21 @@ impl Source {
             signal.wake.wake_by_ref();
         }
     }
+}
 
+impl PublishingEdge for Source {
+    fn publisher_picture(&self, command: PublisherPicture) -> bool {
+        let Some(RefreshSignal::Endpoint(signal)) = &self.0.refresh else {
+            return false;
+        };
+        self.publication().publication_id() == command.publication()
+            && self.emission().peer_refresh
+            && self.authorized()
+            && signal.request(RefreshDemand::Publisher(self.clone(), command))
+    }
+}
+
+impl Source {
     pub(crate) fn peer_refresh(&self, request: crate::link::wan_host::RefreshRequest) -> bool {
         let Some(RefreshSignal::Endpoint(signal)) = &self.0.refresh else {
             return false;
@@ -740,6 +756,7 @@ impl Drop for Publisher {
 }
 
 pub(crate) enum RefreshDemand {
+    Publisher(Source, PublisherPicture),
     Peer(crate::link::wan_host::RefreshRequest),
     Viewer(Match),
 }
@@ -747,6 +764,7 @@ pub(crate) enum RefreshDemand {
 impl RefreshDemand {
     pub(crate) fn live_at(&self, now: Instant) -> bool {
         match self {
+            Self::Publisher(source, command) => command.is_live() && source.authorized(),
             Self::Peer(request) => request.live_at(now),
             Self::Viewer(viewer) => viewer.is_live_at(crate::clock::unix_now()),
         }
@@ -763,7 +781,7 @@ pub(crate) enum RefreshSignal {
     reason = "the signal must not own its inbox through the pending match"
 )]
 pub(crate) struct EndpointSignal {
-    pending: Option<Weak<ArcSwapOption<RefreshDemand>>>,
+    pending: Option<Weak<PictureSlots>>,
     measurements: Option<Sender<Measurement>>,
     repairs: Option<Weak<Sender<RepairRequest>>>,
     wake: Waker,
@@ -771,12 +789,18 @@ pub(crate) struct EndpointSignal {
 
 #[allow(
     clippy::disallowed_types,
-    reason = "one replaceable authority slot per refreshable encoding"
+    reason = "the endpoint is the sole consumer of its feedback slots"
 )]
 pub(crate) struct RefreshInbox {
-    inbox: Option<Arc<ArcSwapOption<RefreshDemand>>>,
+    inbox: Option<Arc<PictureSlots>>,
     measurements: Option<Receiver<Measurement>>,
     repairs: Option<(Arc<Sender<RepairRequest>>, Receiver<RepairRequest>)>,
+}
+
+#[derive(Default)]
+struct PictureSlots {
+    loss: ArcSwapOption<RefreshDemand>,
+    refresh: ArcSwapOption<RefreshDemand>,
 }
 
 pub(crate) struct FabricRefresh {
@@ -810,11 +834,15 @@ impl FabricRefresh {
 impl EndpointSignal {
     #[allow(
         clippy::disallowed_types,
-        reason = "one coalesced request per encoding"
+        reason = "one coalesced request per command kind and encoding"
     )]
     fn request(&self, demand: RefreshDemand) -> bool {
-        let Some(slot) = self.pending.as_ref().and_then(Weak::upgrade) else {
+        let Some(slots) = self.pending.as_ref().and_then(Weak::upgrade) else {
             return false;
+        };
+        let slot = match &demand {
+            RefreshDemand::Publisher(_, command) if command.need() == Need::Loss => &slots.loss,
+            _ => &slots.refresh,
         };
         let now = Instant::now();
         if !demand.live_at(now) {
@@ -844,7 +872,7 @@ impl EndpointSignal {
 impl RefreshInbox {
     #[allow(
         clippy::disallowed_types,
-        reason = "the encoding owns one atomic refresh slot, matches hold only a weak sender"
+        reason = "the encoding owns the feedback slots, matches hold only a weak sender"
     )]
     pub(crate) fn channel(
         wake: Waker,
@@ -860,7 +888,7 @@ impl RefreshInbox {
         let (measurements, reports) = measure
             .then(|| pulsebeam_queue::bounded(NonZeroUsize::MIN))
             .unzip();
-        let inbox = refresh.then(|| Arc::new(ArcSwapOption::empty()));
+        let inbox = refresh.then(|| Arc::new(PictureSlots::default()));
         (
             RefreshSignal::Endpoint(EndpointSignal {
                 pending: inbox.as_ref().map(Arc::downgrade),
@@ -885,24 +913,29 @@ impl RefreshInbox {
     }
 
     pub(crate) fn take(&mut self, unix_now: u64, defer: impl FnOnce() -> bool) -> bool {
-        // A receiver can lose the entry requested at installation. Coalesce
-        // subsequent demand, but recheck its exact authority at dispatch.
+        // The client edge has one refresh action. Keep both authorities
+        // independent until dispatch, since either may have retired.
         let Some(inbox) = &self.inbox else {
             return false;
         };
-        let current = inbox.load();
-        let Some(request) = current.as_ref() else {
-            return false;
-        };
-        let live = match request.as_ref() {
-            RefreshDemand::Peer(peer) => peer.live_at(Instant::now()),
-            RefreshDemand::Viewer(viewer) => viewer.is_live_at(unix_now),
-        };
-        if live && defer() {
-            return false;
+        let mut dispatch = false;
+        let mut defer = Some(defer);
+        for slot in [&inbox.loss, &inbox.refresh] {
+            let current = slot.load();
+            let Some(request) = current.as_ref() else {
+                continue;
+            };
+            let live = match request.as_ref() {
+                RefreshDemand::Viewer(viewer) => viewer.is_live_at(unix_now),
+                demand => demand.live_at(Instant::now()),
+            };
+            if live && defer.take().is_some_and(|blocked| blocked()) {
+                return false;
+            }
+            slot.compare_and_swap(&current, None);
+            dispatch |= live;
         }
-        inbox.compare_and_swap(&current, None);
-        live
+        dispatch
     }
 }
 
@@ -1203,14 +1236,14 @@ impl Match {
     }
 
     pub(crate) fn request_refresh(&self) -> bool {
-        self.request_picture(pulsebeam_transport::dtls_srtp::wan::fabric::Need::Refresh)
+        self.request_picture(Need::Refresh)
     }
 
     pub(crate) fn request_loss(&self) -> bool {
-        self.request_picture(pulsebeam_transport::dtls_srtp::wan::fabric::Need::Loss)
+        self.request_picture(Need::Loss)
     }
 
-    fn request_picture(&self, need: pulsebeam_transport::dtls_srtp::wan::fabric::Need) -> bool {
+    fn request_picture(&self, need: Need) -> bool {
         let cutoff = self.grant().cutoff();
         if cutoff.demand().is_some() {
             if !self.profile().is_video() || !self.is_live_at(crate::clock::unix_now()) {
