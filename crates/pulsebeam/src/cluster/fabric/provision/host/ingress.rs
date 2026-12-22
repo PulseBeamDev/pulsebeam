@@ -23,6 +23,8 @@ type SharedOrigin = Shared<Origin>;
 pub const MAX_AGE: std::time::Duration = std::time::Duration::from_millis(120);
 
 pub trait OriginAuthority: PublishingEdge + Send + Sync + 'static {
+    /// The issuing endpoint owns the immutable name as well as the packet grant.
+    fn declaration(&self) -> Option<Input<'static>>;
     fn can_publish(&self, publication: PublicationId, profile: Profile) -> bool;
     fn accepts_image(&self, _: &OwnedPacket) -> bool {
         true
@@ -173,10 +175,10 @@ impl Host {
     pub fn publish(
         &self,
         local: Id,
-        input: Input<'_>,
         authority: impl OriginAuthority,
         mut emit: impl FnMut(u64, Event<'_>),
     ) -> Result<Ingress, Error> {
+        let input = authority.declaration().ok_or(Error::PublisherDenied)?;
         let Input::Publish { id, profile, .. } = input else {
             return Err(Error::UnexpectedRecord);
         };

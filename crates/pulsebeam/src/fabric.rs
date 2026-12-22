@@ -429,8 +429,8 @@ impl Source {
     }
 }
 
-impl crate::cluster::fabric::provision::OriginAuthority for Source {
-    fn can_publish(
+impl Source {
+    pub(crate) fn can_publish(
         &self,
         publication: pulsebeam_core::identity::PublicationId,
         profile: Profile,
@@ -439,10 +439,6 @@ impl crate::cluster::fabric::provision::OriginAuthority for Source {
             && self.publication().publication_id() == publication
             && self.profile() == profile
             && self.authorized()
-    }
-
-    fn accepts_image(&self, image: &OwnedPacket) -> bool {
-        self.accepts(image)
     }
 }
 
@@ -468,7 +464,7 @@ impl Source {
             && signal.request(RefreshDemand::Peer(request))
     }
 
-    fn accepts(&self, image: &OwnedPacket) -> bool {
+    pub(crate) fn accepts(&self, image: &OwnedPacket) -> bool {
         match self.emission().datagram_limit() {
             Some(limit) => {
                 image.header().profile == Profile::Opaque

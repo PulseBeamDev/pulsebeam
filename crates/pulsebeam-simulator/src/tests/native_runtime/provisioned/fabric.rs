@@ -100,6 +100,9 @@ fn duplex(profiles: [(TrackKind, Profile); 2]) -> anyhow::Result<()> {
 struct Publisher(Publication, tokio::sync::mpsc::Sender<PublisherPicture>);
 
 impl OriginAuthority for Publisher {
+    fn declaration(&self) -> Option<Input<'static>> {
+        self.0.name.publish(self.0.key, self.0.profile)
+    }
     fn can_publish(&self, publication: PublicationId, profile: Profile) -> bool {
         self.0.key.publication_id() == publication && self.0.profile == profile
     }
@@ -394,14 +397,7 @@ async fn exercise(
             "label": peer.name.track_id.as_str()
         }]))?;
         let permits = move |name, key| name == peer.name && key == peer.key;
-        let publisher = host
-            .publish(
-                id,
-                source.name.publish(source.key, source.profile).unwrap(),
-                Publisher(source, requests),
-                emit,
-            )
-            .unwrap();
+        let publisher = host.publish(id, Publisher(source, requests), emit).unwrap();
         let send = |n| send(&publisher, n);
         let discovery = TrackPattern::default()
             .observe(

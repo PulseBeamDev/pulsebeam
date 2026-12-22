@@ -4,6 +4,7 @@ struct Publisher(
     pulsebeam_core::identity::PublicationId,
     pulsebeam_core::fabric::Profile,
     Option<pulsebeam_runtime::sync::mpsc::Sender<crate::cluster::fabric::routing::Need>>,
+    &'static str,
 );
 impl crate::cluster::fabric::routing::PublishingEdge for Publisher {
     fn publisher_picture(
@@ -21,6 +22,14 @@ impl crate::cluster::fabric::routing::PublishingEdge for Publisher {
     }
 }
 impl crate::cluster::fabric::provision::OriginAuthority for Publisher {
+    fn declaration(&self) -> Option<crate::cluster::fabric::routing::Input<'static>> {
+        Some(crate::cluster::fabric::routing::Input::Publish {
+            id: self.0,
+            profile: self.1,
+            namespace: "a".into(),
+            key: self.3.into(),
+        })
+    }
     fn can_publish(
         &self,
         id: pulsebeam_core::identity::PublicationId,
@@ -929,25 +938,17 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
         let subscribe =
             |id, mask| Input::Acquire(viewer, Grant::subscribe(select(id), target, mask, |_| true));
         let scenario = async {
-            let publish = |id, profile| Input::Publish {
-                id,
-                profile,
-                namespace: "a".into(),
-                key: "same/key".into(),
-            };
             let outbound = left
                 .publish(
                     low,
-                    publish(sent, packet.profile),
-                    Publisher(sent, packet.profile, Some(feedback)),
+                    Publisher(sent, packet.profile, Some(feedback), "same/key"),
                     emit,
                 )
                 .unwrap();
             let inbound = right
                 .publish(
                     gateway,
-                    publish(back, reply.profile),
-                    Publisher(back, reply.profile, None),
+                    Publisher(back, reply.profile, None, "same/key"),
                     emit,
                 )
                 .unwrap();

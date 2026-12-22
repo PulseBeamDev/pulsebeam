@@ -136,8 +136,37 @@ impl TrackLifecycleOutcome {
 
 #[derive(Clone)]
 pub(super) struct LocalRtpSource {
+    name: Option<SourceName>,
     encoding: RtpSourceEncoding,
     pub(super) capability: crate::fabric::Source,
+}
+
+impl crate::cluster::fabric::routing::PublishingEdge for LocalRtpSource {
+    fn publisher_picture(
+        &self,
+        command: crate::cluster::fabric::routing::PublisherPicture,
+    ) -> bool {
+        self.capability.publisher_picture(command)
+    }
+}
+
+impl crate::cluster::fabric::provision::OriginAuthority for LocalRtpSource {
+    fn declaration(&self) -> Option<crate::cluster::fabric::routing::Input<'static>> {
+        self.name?
+            .publish(self.capability.publication(), self.capability.profile())
+    }
+
+    fn can_publish(
+        &self,
+        id: crate::entity::PublicationId,
+        profile: pulsebeam_core::fabric::Profile,
+    ) -> bool {
+        self.capability.can_publish(id, profile)
+    }
+
+    fn accepts_image(&self, image: &pulsebeam_core::fabric::OwnedPacket) -> bool {
+        self.capability.accepts(image)
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -294,6 +323,8 @@ impl TrackLifecycle {
             return None;
         }
         let source = LocalRtpSource {
+            name: super::topology::named_track(track)
+                .map(|name| name.in_project(track.meta().room.project)),
             encoding,
             capability,
         };
@@ -1657,9 +1688,118 @@ mod tests {
         }
     }
 
-    #[test]
-    fn publisher_anchor_requires_a_committed_source_and_live_publication() {
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn member_routes_picture_commands_only_to_the_registered_endpoint() {
+        use crate::cluster::fabric::routing::Need;
+        use crate::cluster::fabric::{
+            edge::{Change, Grant as Subscription, Target},
+            interest::Selector,
+            provision::{Event, Id, tests::isolated},
+            routing::{Input, Output},
+        };
+        use crate::fabric::{Control, RefreshInbox};
+        use pulsebeam_core::fabric::{ExtensionKind, Profile};
+        use std::{num::NonZeroU64, task::Waker};
+        let directory = tempfile::tempdir().unwrap();
+        let host = isolated(directory.path(), room(1).fabric_namespace())
+            .await
+            .unwrap();
+        let local = Id(NonZeroU64::MIN);
+        let track = track(TrackKind::Video, 1, 1, "camera");
+        let key = track.id();
+        let id = key.publication_id();
+        let (_control, actor, _driver) = Control::fixture(key);
+        let endpoint = || {
+            let (signal, inbox) = RefreshInbox::channel(Waker::noop().clone(), true, false, false);
+            (
+                actor
+                    .publisher(
+                        Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor])
+                            .unwrap(),
+                        Some(signal),
+                    )
+                    .unwrap(),
+                inbox,
+            )
+        };
+        let subscribe = Subscription::subscribe(
+            Selector::new(
+                room(1).fabric_namespace(),
+                "participant-1/video/camera".into(),
+                Some(id),
+            )
+            .unwrap(),
+            Target::from(ConnectionId::new()),
+            1,
+            |_| true,
+        );
+        host.submit(1, Input::Acquire(NonZeroU64::MIN, subscribe), |_, _| {})
+            .unwrap();
+        let publish = |source| {
+            let mut cutoff = None;
+            let port = host
+                .publish(
+                    local,
+                    LocalRtpSource {
+                        encoding: RtpSourceEncoding {
+                            primary: 1_u32.into(),
+                            rid: None,
+                            payload_type: 96_u8.into(),
+                        },
+                        name: super::super::topology::named_track(&track)
+                            .map(|t| t.in_project(room(1).project)),
+                        capability: source,
+                    },
+                    |_, event| {
+                        if let Event::Control(Output::Local(Change::Install(delivery))) = event {
+                            cutoff = host.router(local).unwrap().edge().cutoff(delivery);
+                        }
+                    },
+                )
+                .unwrap();
+            (port, cutoff.unwrap())
+        };
+        let request = |cutoff: &_, need| {
+            host.submit(1, Input::Picture(cutoff, need), |_, event| {
+                panic!("unexpected callback: {event:?}")
+            })
+            .unwrap();
+        };
+        let (first, mut old) = endpoint();
+        let (initial, previous) = publish(first.source());
+        request(&previous, Need::Loss);
+        assert!(old.take(0, || false));
+        request(&previous, Need::Refresh);
+        host.submit(
+            1,
+            Input::Unpublish(initial.registration().clone()),
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(first.origin().authorized());
+        assert!(!old.take(0, || false));
+        let (next, mut current) = endpoint();
+        let (_port, replacement) = publish(next.source());
+        request(&previous, Need::Loss);
+        assert!(!current.take(0, || false));
+        request(&replacement, Need::Refresh);
+        assert!(current.take(0, || false));
+        assert!(!old.take(0, || false));
+        next.fence();
+        request(&replacement, Need::Loss);
+        assert!(!current.take(0, || false));
+    }
+
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn publisher_anchor_requires_a_committed_source_and_live_publication() {
+        use crate::cluster::fabric::{
+            edge::{Change, Grant},
+            interest::Selector,
+            provision::{Event, Id, tests::isolated},
+            routing::{Error, Input, Output},
+        };
         use pulsebeam_core::fabric::Profile;
+        use std::num::NonZeroU64;
         let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let connection = registry.get_endpoint(endpoint(1, 1)).unwrap().connection_id;
         let mut meta = track(TrackKind::Audio, 1, 1, "audio").meta().clone();
@@ -1672,7 +1812,6 @@ mod tests {
                 .network_publisher(room(1), identity.publication_id, &registry)
                 .map(|publisher| publisher.anchor)
         };
-        assert!(anchor(&lifecycle).is_none());
         assert!(anchor(&lifecycle).is_none());
         let meta = lifecycle.topology.track(identity).unwrap().meta().clone();
         let (_fabric, actor, _driver) = crate::fabric::Control::fixture(meta.id);
@@ -1693,8 +1832,10 @@ mod tests {
                 .is_none()
         );
         let audio = publisher(Profile::Opus);
+        let mut ready = meta.clone();
+        ready.track_id = Some(crate::entity::TrackId::new("not-committed").unwrap());
         lifecycle
-            .set_local_rtp_source_ready(&meta, encoding, audio.source(), &registry)
+            .set_local_rtp_source_ready(&ready, encoding, audio.source(), &registry)
             .unwrap();
         assert_eq!(
             anchor(&lifecycle),
@@ -1710,8 +1851,54 @@ mod tests {
                 .set_local_rtp_source_ready(&meta, encoding, audio.source(), &registry)
                 .is_none()
         );
+        let dir = tempfile::tempdir().unwrap();
+        let namespace = meta.room.fabric_namespace();
+        let host = isolated(dir.path(), namespace.clone()).await.unwrap();
+        let local = Id(NonZeroU64::MIN);
+        let source = lifecycle
+            .local_network_source(
+                lifecycle
+                    .network_source(meta.room, meta.id, &registry)
+                    .unwrap(),
+            )
+            .unwrap()
+            .clone();
+        let observer = Grant::observe(
+            Selector::new(namespace.clone(), "**".into(), None).unwrap(),
+            |_| true,
+        );
+        host.submit(1, Input::Acquire(NonZeroU64::MIN, observer), |_, _| {})
+            .unwrap();
+        let mut visible = false;
+        let port = host
+            .publish(local, source.clone(), |_, event| {
+                if let Event::Control(Output::Local(Change::Available(ticket))) = event {
+                    let router = host.router(local).unwrap();
+                    let publication = router.edge().resolve(ticket).unwrap();
+                    assert_eq!(publication.id, meta.id.publication_id());
+                    assert_eq!(publication.namespace, namespace);
+                    assert_eq!(publication.key, "participant-1/audio/audio");
+                    assert_eq!(publication.profile, Profile::Opus);
+                    visible = true;
+                }
+            })
+            .unwrap();
+        assert!(visible);
+        assert!(
+            host.router(local)
+                .unwrap()
+                .demands()
+                .upstream(meta.id.publication_id())
+                .is_none()
+        );
         drop(audio);
         assert!(anchor(&lifecycle).is_none());
+        host.submit(1, Input::Unpublish(port.registration().clone()), |_, _| {})
+            .unwrap();
+        assert!(matches!(
+            host.publish(local, source, |_, _| panic!("retired worker")),
+            Err(Error::PublisherDenied)
+        ));
         lifecycle
             .unpublish(endpoint(1, 1), identity.publication_id, &registry)
             .unwrap();

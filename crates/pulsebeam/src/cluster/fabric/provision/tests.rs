@@ -280,13 +280,7 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         let ingress = host
             .publish(
                 id(origin),
-                Input::Publish {
-                    id: publication,
-                    namespace: "allowed".into(),
-                    key: "events/x".into(),
-                    profile: packet.header().profile,
-                },
-                Authority(grant),
+                Authority(grant, publication, "events/x", packet.header().profile),
                 &mut emit,
             )
             .unwrap();
@@ -422,12 +416,16 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
     }
 }
 
-pub(crate) async fn isolated(directory: &std::path::Path) -> anyhow::Result<Host> {
-    isolated_with_limit(directory, NonZeroUsize::MIN).await
+pub(crate) async fn isolated(
+    directory: &std::path::Path,
+    namespace: String,
+) -> anyhow::Result<Host> {
+    isolated_with_limit(directory, NonZeroUsize::MIN, namespace).await
 }
 async fn isolated_with_limit(
     directory: &std::path::Path,
     limit: NonZeroUsize,
+    namespace: String,
 ) -> anyhow::Result<Host> {
     let boot = crate::cluster::identity::Identity::allocate(directory)?;
     let (mut roster, _) = manifest();
@@ -435,6 +433,7 @@ async fn isolated_with_limit(
     roster.links.clear();
     roster.gateways.clear();
     roster.declarations = limit;
+    roster.namespaces = vec![namespace];
     MemberConfig {
         roster,
         credentials: vec![],
@@ -443,7 +442,12 @@ async fn isolated_with_limit(
     .await
 }
 
-struct Authority(pulsebeam_runtime::sync::watch::Receiver<bool>);
+struct Authority(
+    pulsebeam_runtime::sync::watch::Receiver<bool>,
+    PublicationId,
+    &'static str,
+    Profile,
+);
 impl crate::cluster::fabric::routing::PublishingEdge for Authority {
     fn publisher_picture(&self, _: crate::cluster::fabric::routing::PublisherPicture) -> bool {
         panic!("unexpected picture request for non-video publication")
@@ -451,6 +455,14 @@ impl crate::cluster::fabric::routing::PublishingEdge for Authority {
 }
 
 impl OriginAuthority for Authority {
+    fn declaration(&self) -> Option<Input<'static>> {
+        Some(Input::Publish {
+            id: self.1,
+            namespace: "allowed".into(),
+            key: self.2.into(),
+            profile: self.3,
+        })
+    }
     fn can_publish(&self, _: PublicationId, _: Profile) -> bool {
         *self.0.borrow()
     }
@@ -464,20 +476,19 @@ async fn dropped_ports_withdraw_silent_and_queued_publishers_despite_full_ingres
         time::Instant,
     };
     let dir = tempfile::tempdir().unwrap();
-    let host = isolated_with_limit(dir.path(), NonZeroUsize::new(3).unwrap())
+    let host = isolated_with_limit(dir.path(), NonZeroUsize::new(3).unwrap(), "allowed".into())
         .await
         .unwrap();
     let (_allowed, grant) = watch::channel(true);
     let register = || {
         host.publish(
             id(1),
-            Input::Publish {
-                id: PublicationId::mint(),
-                namespace: "allowed".into(),
-                key: "data".into(),
-                profile: Profile::Opaque,
-            },
-            Authority(grant.clone()),
+            Authority(
+                grant.clone(),
+                PublicationId::mint(),
+                "data",
+                Profile::Opaque,
+            ),
             |_, _| {},
         )
         .unwrap()
@@ -546,18 +557,14 @@ async fn worker_ingress_rechecks_queued_authority_and_age_before_admission() {
         time::Instant,
     };
     let dir = tempfile::tempdir().unwrap();
-    let host = isolated(dir.path()).await.unwrap();
+    let host = isolated(dir.path(), "allowed".into()).await.unwrap();
     let publication = PublicationId::mint();
-    let declaration = || Input::Publish {
-        id: publication,
-        namespace: "allowed".into(),
-        key: "voice".into(),
-        profile: Profile::Opus,
-    };
+
     let (allowed, grant) = watch::channel(false);
-    let register = || host.publish(id(1), declaration(), Authority(grant.clone()), |_, _| {});
+    let authority = || Authority(grant.clone(), publication, "voice", Profile::Opus);
+    let register = || host.publish(id(1), authority(), |_, _| {});
     assert!(matches!(
-        host.submit(1, declaration(), |_, _| {}),
+        host.submit(1, authority().declaration().unwrap(), |_, _| {}),
         Err(Error::UnexpectedRecord)
     ));
     assert!(matches!(register(), Err(Error::PublisherDenied)));
@@ -611,25 +618,20 @@ async fn worker_ingress_rechecks_queued_authority_and_age_before_admission() {
     subscribe();
     let mut replacement = None;
     let interrupted = host
-        .publish(
-            id(1),
-            declaration(),
-            Authority(grant.clone()),
-            |owner, event| {
-                use crate::cluster::fabric::{edge::Change, routing::Output};
-                if let Event::Control(Output::Local(Change::Available(_))) = event {
-                    let first = host
-                        .router(id(owner))
-                        .unwrap()
-                        .declarations()
-                        .publisher(publication)
-                        .unwrap();
-                    host.submit(owner, Input::Unpublish(first), |_, _| {})
-                        .unwrap();
-                    replacement = Some(register().unwrap());
-                }
-            },
-        )
+        .publish(id(1), authority(), |owner, event| {
+            use crate::cluster::fabric::{edge::Change, routing::Output};
+            if let Event::Control(Output::Local(Change::Available(_))) = event {
+                let first = host
+                    .router(id(owner))
+                    .unwrap()
+                    .declarations()
+                    .publisher(publication)
+                    .unwrap();
+                host.submit(owner, Input::Unpublish(first), |_, _| {})
+                    .unwrap();
+                replacement = Some(register().unwrap());
+            }
+        })
         .unwrap();
     let port = replacement.unwrap();
     assert_eq!(

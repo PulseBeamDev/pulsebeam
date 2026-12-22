@@ -130,13 +130,7 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
     let publisher = origin
         .publish(
             root,
-            Input::Publish {
-                id,
-                namespace: "a".into(),
-                key: "live".into(),
-                profile: packet.header().profile,
-            },
-            Publisher(id, packet.header().profile, None),
+            Publisher(id, packet.header().profile, None, "live"),
             emit,
         )
         .unwrap();
