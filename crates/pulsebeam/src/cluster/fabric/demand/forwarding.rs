@@ -317,7 +317,14 @@ impl Context {
 }
 
 impl<'a> Dispatch<'a, '_> {
-    pub fn visit(self, mut submit: impl FnMut(Destination<'a>, Original<'a>, Priority)) {
+    pub fn visit(self, submit: impl FnMut(Destination<'a>, Original<'a>, Priority)) {
+        self.visit_at(u64::MAX, submit);
+    }
+    pub(in crate::cluster::fabric) fn visit_at(
+        self,
+        frontier: u64,
+        mut submit: impl FnMut(Destination<'a>, Original<'a>, Priority),
+    ) {
         let Some(input) = self.demands.supply_key(self.id) else {
             return;
         };
@@ -340,10 +347,11 @@ impl<'a> Dispatch<'a, '_> {
             let Some(request) = self.demands.child(self.id, port) else {
                 continue;
             };
-            if !self
-                .declarations
-                .exported(port, self.id)
-                .is_some_and(|d| d.declaration_id == request.declaration_id)
+            if request.installed > frontier
+                || !self
+                    .declarations
+                    .exported(port, self.id)
+                    .is_some_and(|d| d.declaration_id == request.declaration_id)
             {
                 continue;
             }

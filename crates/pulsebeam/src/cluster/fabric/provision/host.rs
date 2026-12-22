@@ -112,6 +112,7 @@ impl Plan {
         let member = boot.node_id();
         let incarnation =
             NonZeroU64::new(boot.generation()).context("empty committed Fabric incarnation")?;
+        let ingress = ingress::Queue::new(self.budget, self.declarations.get());
         let mut routers = BTreeMap::new();
         let mut links = BTreeMap::new();
         let mut paths = BTreeMap::<NonZeroU64, Admission>::new();
@@ -119,6 +120,7 @@ impl Plan {
         for (local, neighbors) in prepared {
             let owner = local.0.get();
             let mut router = self.start(local, member, incarnation)?;
+            router.share_installations(ingress.installations.clone());
             for (remote, prepared) in neighbors {
                 let egress = prepared.link.ends[0].egress;
                 let adjacency = prepared.activate(&mut pacers)?;
@@ -150,7 +152,7 @@ impl Plan {
             ensure!(updates.0.is_empty(), "unexpected Fabric startup output");
         }
         Ok(Host {
-            ingress: ingress::Queue::new(self.budget, self.declarations.get()),
+            ingress,
             routers,
             links,
             started: Cell::new(false),
@@ -464,7 +466,7 @@ impl Host {
                     let id = media.publication();
                     let current = media.into_current(&self.owner(local)?.borrow());
                     if let Some((image, recipients)) = current {
-                        self.forward((local, id), &image, recipients, &mut queue, emit)?;
+                        self.forward(u64::MAX, (local, id), &image, recipients, &mut queue, emit)?;
                     }
                 }
                 Event::Control(Output::Picture(command)) => {
@@ -491,8 +493,9 @@ impl Host {
         }
     }
 
-    pub(super) fn originate(
+    pub(super) fn originate_at(
         &self,
+        frontier: u64,
         local: u64,
         publisher: &PublisherCutoff,
         image: &OwnedPacket,
@@ -500,7 +503,8 @@ impl Host {
     ) -> Result<(), Error> {
         let mut packet = image.original().map_err(Error::InvalidPacket)?;
         let mut recipients = Vec::new();
-        let updates = self.owner(local)?.borrow_mut().originate(
+        let updates = self.owner(local)?.borrow_mut().originate_at(
+            frontier,
             publisher,
             packet,
             |recipient, admitted| {
@@ -515,6 +519,7 @@ impl Host {
                 .canonical_image(packet.timestamp)
                 .map_err(Error::InvalidPacket)?;
             self.forward(
+                frontier,
                 (local, publisher.publication()),
                 &image,
                 recipients,
@@ -529,6 +534,7 @@ impl Host {
     // iteratively so the number of boundaries does not set the stack depth.
     fn forward(
         &self,
+        frontier: u64,
         (local, id): (u64, PublicationId),
         image: &OwnedPacket,
         recipients: Vec<Recipient>,
@@ -557,9 +563,10 @@ impl Host {
             let Some(incoming) = target.handoff(from) else {
                 continue;
             };
-            let updates = target.import(id, incoming, declaration_id, packet, |r, _| {
-                pending.push((to, r));
-            })?;
+            let updates =
+                target.import_at(frontier, id, incoming, declaration_id, packet, |r, _| {
+                    pending.push((to, r));
+                })?;
             enqueue(queue, to, updates);
         }
         for (from, recipient) in pending {

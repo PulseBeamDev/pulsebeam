@@ -87,6 +87,15 @@ impl Routing {
         packet: Original<'_>,
         submit: impl FnMut(Recipient, Original<'_>),
     ) -> Result<Updates, Error> {
+        self.originate_at(u64::MAX, publisher, packet, submit)
+    }
+    pub(in crate::cluster::fabric) fn originate_at(
+        &mut self,
+        frontier: u64,
+        publisher: &super::declaration::PublisherCutoff,
+        packet: Original<'_>,
+        submit: impl FnMut(Recipient, Original<'_>),
+    ) -> Result<Updates, Error> {
         if !self.declarations.owns(publisher) {
             return Ok(Updates::default());
         }
@@ -95,7 +104,13 @@ impl Routing {
             .packet_len(packet, false)
             .map_err(Error::InvalidPacket)?;
         let mut updates = Updates::default();
-        self.forward(id, Ingress::Publisher(packet), submit, &mut updates);
+        self.forward(
+            frontier,
+            id,
+            Ingress::Publisher(packet),
+            submit,
+            &mut updates,
+        );
         self.dispatch(updates)
     }
     pub fn import(
@@ -106,9 +121,21 @@ impl Routing {
         packet: Original<'_>,
         submit: impl FnMut(Recipient, Original<'_>),
     ) -> Result<Updates, Error> {
+        self.import_at(u64::MAX, id, key, declaration_id, packet, submit)
+    }
+    pub(in crate::cluster::fabric) fn import_at(
+        &mut self,
+        frontier: u64,
+        id: PublicationId,
+        key: HandoffKey,
+        declaration_id: u64,
+        packet: Original<'_>,
+        submit: impl FnMut(Recipient, Original<'_>),
+    ) -> Result<Updates, Error> {
         let mut updates = Updates::default();
         if self.handoff(key.remote) == Some(key) {
             self.forward(
+                frontier,
                 id,
                 Ingress::Handoff(key, declaration_id, packet),
                 submit,
@@ -120,6 +147,7 @@ impl Routing {
     pub(super) fn relay(&mut self, arrival: Arrival, updates: &mut Updates) {
         let mut recipients = Vec::new();
         self.forward(
+            u64::MAX,
             arrival.id,
             Ingress::Peer(&arrival),
             |recipient, _| recipients.push(recipient),
@@ -134,6 +162,7 @@ impl Routing {
     }
     fn forward(
         &mut self,
+        frontier: u64,
         id: PublicationId,
         input: Ingress<'_>,
         mut submit: impl FnMut(Recipient, Original<'_>),
@@ -164,8 +193,8 @@ impl Routing {
         };
         let Some(dispatch) = dispatch else { return };
         let mut peers = Vec::new();
-        dispatch.visit(|destination, packet, _| match destination {
-            Destination::Local => self.edge.deliver(id, packet, |delivery| {
+        dispatch.visit_at(frontier, |destination, packet, _| match destination {
+            Destination::Local => self.edge.deliver_at(frontier, id, packet, |delivery| {
                 submit(Recipient::Local(delivery), packet);
             }),
             Destination::Handoff {

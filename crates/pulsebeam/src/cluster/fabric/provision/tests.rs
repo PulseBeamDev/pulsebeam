@@ -331,6 +331,12 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
             );
         }
         assert_eq!(mask.get(), 0);
+        let idle = host
+            .router(id(origin))
+            .unwrap()
+            .demands()
+            .installations
+            .current();
         host.submit(leaf, Input::Acquire(viewer, subscribe(viewer)), &mut emit)
             .unwrap();
         host.submit(leaf, Input::Acquire(later, subscribe(later)), &mut emit)
@@ -341,7 +347,7 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         // A client fragment is not an opaque Fabric datagram. Refuse it
         // before either branch spends the position of the next valid image.
         assert!(matches!(
-            host.originate(origin, &publisher, &image(1, false), &mut emit),
+            host.originate_at(u64::MAX, origin, &publisher, &image(1, false), &mut emit),
             Err(crate::cluster::fabric::routing::Error::InvalidPacket(
                 pulsebeam_core::fabric::WireError::Header
             ))
@@ -359,7 +365,15 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
                 Err(Refusal::Invalid(expected))
             );
         }
-        host.originate(origin, &publisher, &packet, &mut emit)
+        host.originate_at(idle, origin, &publisher, &image(0, true), |_, event| {
+            panic!("pre-join {event:?}")
+        })
+        .unwrap();
+        host.originate_at(u64::MAX, origin, &publisher, &image(0, true), |_, event| {
+            panic!("duplicate {event:?}")
+        })
+        .unwrap();
+        host.originate_at(u64::MAX, origin, &publisher, &packet, &mut emit)
             .unwrap();
         host.submit(origin, Input::Release(viewer), &mut emit)
             .unwrap();
@@ -370,10 +384,10 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         host.attachment(origin, 2, true, &mut emit).unwrap();
         assert!(visible.get());
         assert_eq!(mask.get(), 1);
-        host.originate(origin, &publisher, &packet, &mut emit)
+        host.originate_at(u64::MAX, origin, &publisher, &packet, &mut emit)
             .unwrap();
         let second = image(2, true);
-        host.originate(origin, &publisher, &second, &mut emit)
+        host.originate_at(u64::MAX, origin, &publisher, &second, &mut emit)
             .unwrap();
         host.submit(leaf, Input::Release(late_join), &mut emit)
             .unwrap();
@@ -490,20 +504,23 @@ async fn worker_ingress_rechecks_queued_authority_and_age_before_admission() {
         retired.offer(packet(1), Instant::now()),
         Err(Refusal::Inactive)
     );
-    host.submit(
-        1,
-        Input::Acquire(
-            NonZeroU64::MIN,
-            Grant::subscribe(
-                Selector::new("allowed".into(), "voice".into(), Some(publication)).unwrap(),
-                pulsebeam_core::identity::ConnectionId::new().into(),
-                1,
-                |_| true,
+    let subscribe = || {
+        host.submit(
+            1,
+            Input::Acquire(
+                NonZeroU64::MIN,
+                Grant::subscribe(
+                    Selector::new("allowed".into(), "voice".into(), Some(publication)).unwrap(),
+                    pulsebeam_core::identity::ConnectionId::new().into(),
+                    1,
+                    |_| true,
+                ),
             ),
-        ),
-        |_, _| {},
-    )
-    .unwrap();
+            |_, _| {},
+        )
+        .unwrap();
+    };
+    subscribe();
     let mut replacement = None;
     let interrupted = host
         .publish(
@@ -538,7 +555,12 @@ async fn worker_ingress_rechecks_queued_authority_and_age_before_admission() {
     let age = MAX_AGE - Duration::from_millis(1);
     port.offer(packet(2), Instant::now() - age).unwrap();
     pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
-    for n in 3..=8 {
+    // No time passes between the offer, reinstallation and duplicate.
+    port.offer(packet(3), Instant::now()).unwrap();
+    host.submit(1, Input::Release(NonZeroU64::MIN), |_, _| {})
+        .unwrap();
+    subscribe();
+    for n in 3..=7 {
         port.offer(packet(n), Instant::now()).unwrap();
     }
     assert_eq!(port.offer(packet(9), Instant::now()), Err(Refusal::Full));
@@ -549,7 +571,7 @@ async fn worker_ingress_rechecks_queued_authority_and_age_before_admission() {
             panic!("{event:?}")
         };
         delivered.push(packet.header().timestamp);
-        if packet.header().timestamp == 7 {
+        if packet.header().timestamp == 6 {
             allowed.send_replace(false);
         }
     });
@@ -558,7 +580,7 @@ async fn worker_ingress_rechecks_queued_authority_and_age_before_admission() {
         stop.cancel();
     });
     result.unwrap();
-    assert_eq!(delivered, [3, 4, 5, 6, 7]);
+    assert_eq!(delivered, [4, 5, 6]);
     allowed.send_replace(true);
     assert_eq!(
         port.offer(packet(9), Instant::now()),

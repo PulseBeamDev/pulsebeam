@@ -3,6 +3,7 @@
 use super::{Error, Event, Host, Id, Input, OwnedPacket, PublicationId, PublisherCutoff};
 use crate::cluster::fabric::{
     Budget,
+    demand::Installations,
     routing::{PublisherPicture, PublishingEdge},
 };
 use pulsebeam_core::fabric::Profile;
@@ -44,6 +45,7 @@ impl PublishingEdge for Origin {
 }
 
 struct Pending {
+    frontier: u64,
     origin: SharedOrigin,
     image: OwnedPacket,
     arrival: Instant,
@@ -65,6 +67,7 @@ impl Pending {
 }
 
 pub struct Ingress {
+    installations: Installations,
     origin: SharedOrigin,
     budget: Budget,
     sender: mpsc::Sender<Pending>,
@@ -110,6 +113,7 @@ impl Ingress {
 
     pub fn offer(&self, image: OwnedPacket, arrival: Instant) -> Result<(), Refusal> {
         let pending = Pending {
+            frontier: self.installations.current(),
             origin: self.origin.clone(),
             image,
             arrival,
@@ -129,6 +133,7 @@ impl Ingress {
 }
 
 pub(super) struct Queue {
+    pub(super) installations: Installations,
     budget: Budget,
     sender: mpsc::Sender<Pending>,
     receiver: Cell<Option<mpsc::Receiver<Pending>>>,
@@ -138,6 +143,7 @@ impl Queue {
     pub(super) fn new(budget: Budget, declarations: usize) -> Self {
         let (sender, receiver) = mpsc::channel(declarations.saturating_mul(8).min(4096));
         Self {
+            installations: Installations::default(),
             budget,
             sender,
             receiver: Cell::new(Some(receiver)),
@@ -180,6 +186,7 @@ impl Host {
         };
         self.drain(local, updates, &mut emit)?;
         Ok(Ingress {
+            installations: self.ingress.installations.clone(),
             origin,
             budget: self.ingress.budget,
             sender: self.ingress.sender.clone(),
@@ -199,9 +206,13 @@ impl Host {
             while let Some(pending) = receiver.recv().await {
                 if pending.current() {
                     let origin = &pending.origin;
-                    if let Err(error) =
-                        self.originate(origin.local, &origin.publisher, &pending.image, &mut emit)
-                    {
+                    if let Err(error) = self.originate_at(
+                        pending.frontier,
+                        origin.local,
+                        &origin.publisher,
+                        &pending.image,
+                        &mut emit,
+                    ) {
                         emit(origin.local, Event::Failure(error));
                     }
                 }

@@ -252,7 +252,7 @@ impl OutputLifetime {
 struct Choice {
     delivery: Delivery,
     refreshed: bool,
-    installed: bool,
+    installed: Option<NonZeroU64>,
     lifetime: OnceCell<OutputLifetime>,
 }
 
@@ -261,14 +261,14 @@ impl Choice {
         Self {
             delivery,
             refreshed: true,
-            installed: false,
+            installed: None,
             lifetime: OnceCell::new(),
         }
     }
 
     fn uninstall(&mut self, emit: &mut impl FnMut(Change)) {
         self.lifetime.take();
-        if std::mem::take(&mut self.installed) {
+        if self.installed.take().is_some() {
             emit(Change::Uninstall(self.delivery));
         }
     }
@@ -526,8 +526,11 @@ impl Edge {
                         choice.uninstall(&mut emit);
                         choice.delivery.revision = self.generation;
                     }
-                    if !choice.installed && supply.is_some() && choice.delivery.selection != 0 {
-                        choice.installed = true;
+                    if choice.installed.is_none()
+                        && supply.is_some()
+                        && choice.delivery.selection != 0
+                    {
+                        choice.installed = NonZeroU64::new(demands.installations.install());
                         emit(Change::Install(choice.delivery));
                     }
                 }
@@ -552,7 +555,8 @@ impl Edge {
     fn choice(&self, target: Target, publication: PublicationId) -> Option<&Choice> {
         let consumer = self.consumers.get(&publication)?.get(&target.connection)?;
         let choice = consumer.choices.get(&target.receiver)?;
-        (choice.installed && self.resolve(choice.delivery.selected).is_some()).then_some(choice)
+        (choice.installed.is_some() && self.resolve(choice.delivery.selected).is_some())
+            .then_some(choice)
     }
 
     /// A discovery ticket survives receive-binding replacement. Feedback
@@ -583,8 +587,12 @@ impl Edge {
 
     /// Called only for an admitted local branch. Record once per consumer
     /// before visiting any of its independently selected outputs.
-    pub fn deliver(
+    pub fn deliver(&self, id: PublicationId, packet: Original<'_>, submit: impl FnMut(Delivery)) {
+        self.deliver_at(u64::MAX, id, packet, submit);
+    }
+    pub(super) fn deliver_at(
         &self,
+        frontier: u64,
         id: PublicationId,
         packet: Original<'_>,
         mut submit: impl FnMut(Delivery),
@@ -600,7 +608,12 @@ impl Edge {
             }
             for choice in consumer.choices.values() {
                 let delivery = choice.delivery;
-                if selected(packet.dd.selection(), delivery.selection) && self.current(delivery) {
+                if choice
+                    .installed
+                    .is_some_and(|start| start.get() <= frontier)
+                    && selected(packet.dd.selection(), delivery.selection)
+                    && self.current(delivery)
+                {
                     submit(delivery);
                 }
             }

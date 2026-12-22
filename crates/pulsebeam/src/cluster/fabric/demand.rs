@@ -43,6 +43,7 @@ pub struct Changes {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Request {
+    installed: u64,
     pub declaration_id: u64,
     pub selection: u32,
     pub binding: Option<Binding>,
@@ -54,6 +55,7 @@ impl Request {
             selection,
             declaration_id,
             binding,
+            ..
         } = self;
         match source {
             Source::Registration => Change::Publisher(id, selection),
@@ -124,8 +126,29 @@ struct Restriction {
     hold: std::time::Duration,
 }
 
+/// One order across the logical routers of a physical member. An endpoint
+/// samples it before queueing, without reading the routing tables.
+#[allow(
+    clippy::disallowed_types,
+    reason = "one installation sequence shared with endpoint threads per member"
+)]
+#[derive(Clone, Default)]
+pub(super) struct Installations(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl Installations {
+    pub(super) fn current(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(super) fn install(&self) -> u64 {
+        self.0
+            .fetch_add(1, std::sync::atomic::Ordering::Release)
+            .strict_add(1)
+    }
+}
+
 #[derive(Default)]
 pub struct Demands {
+    pub(super) installations: Installations,
     children: BTreeMap<(PublicationId, Port), Request>,
     upstream: BTreeMap<PublicationId, (Source, Request)>,
     incoming: BTreeMap<(SessionKey, u32), PublicationId>,
@@ -251,10 +274,15 @@ impl Demands {
         };
         if selection == 0 {
             self.children.remove(&(id, port));
+        } else if let Some(old) = self.children.get_mut(&(id, port))
+            && old.declaration_id == serial
+        {
+            old.selection = selection;
         } else {
             self.children.insert(
                 (id, port),
                 Request {
+                    installed: self.installations.install(),
                     declaration_id: serial,
                     selection,
                     binding: None,
@@ -318,6 +346,7 @@ impl Demands {
             self.children.insert(
                 (id, port),
                 Request {
+                    installed: self.installations.install(),
                     declaration_id,
                     selection,
                     binding: Some(binding),
@@ -472,6 +501,7 @@ impl Demands {
                 None
             };
             let request = Request {
+                installed: self.installations.install(),
                 declaration_id: supply.record.declaration_id,
                 selection,
                 binding,

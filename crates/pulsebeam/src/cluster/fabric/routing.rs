@@ -266,6 +266,9 @@ impl Routing {
             .open(&mut self.sessions, key, from, bytes, self.budget)
     }
 
+    pub(super) fn share_installations(&mut self, installations: demand::Installations) {
+        self.demands.installations = installations;
+    }
     pub(super) fn share_path(&mut self, peer: u64, path: demand::Admission) {
         self.demands.share_path(peer, path);
     }

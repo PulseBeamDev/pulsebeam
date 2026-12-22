@@ -645,7 +645,11 @@ fn video_fanout_prunes_per_child_and_rechecks_selection_before_sealing() {
     let path = Admission::default();
     demands.share_path(a.peer(), path.clone());
     demands.share_path(b.peer(), path);
+    let mut before_b = 0;
     for (key, mask) in [(a, 1), (b, 2)] {
+        if key == b {
+            before_b = demands.installations.current();
+        }
         demands
             .receive(
                 &declarations,
@@ -732,6 +736,27 @@ fn video_fanout_prunes_per_child_and_rechecks_selection_before_sealing() {
             );
         });
     assert_eq!(sent, [a, b]);
+    // Selection changes preserved A's mapping. B was not installed at offer.
+    let queued = Original {
+        position: 3_u32.into(),
+        ..packet
+    };
+    sent.clear();
+    context
+        .local(&declarations, &demands, queued, Budget::MAX)
+        .unwrap()
+        .visit_at(before_b, |target, _, _| {
+            let forwarding::Destination::Peer(work) = target else {
+                panic!("unexpected output")
+            };
+            sent.push(work.key());
+        });
+    assert_eq!(sent, [a]);
+    assert!(
+        context
+            .local(&declarations, &demands, queued, Budget::MAX)
+            .is_none()
+    );
     let primary = demands
         .child(P, Port::Peer(a))
         .unwrap()
