@@ -321,19 +321,29 @@ impl Host {
                 .borrow_mut()
                 .take_picture_requests()
                 .context("picture driver already started")?;
+            let projections = router.borrow().edge().projection_changes();
             let sink = &sink;
             feedback.push(async move {
-                while let Some(request) = requests.recv().await {
-                    if let Some((cutoff, need)) = request.current()
-                        && let Err(error) =
-                            self.submit(local, Input::Picture(&cutoff, need), |owner, event| {
-                                (sink.borrow_mut())(owner, event);
-                            })
-                    {
+                loop {
+                    let picture = pulsebeam_runtime::select! {
+                        () = projections.notified() => None,
+                        request = requests.recv() => {
+                            let Some(current) = request.context("Fabric picture driver stopped")?.current() else {
+                                continue;
+                            };
+                            Some(current)
+                        }
+                    };
+                    let input = match &picture {
+                        Some((cutoff, need)) => Input::Picture(cutoff, *need),
+                        None => Input::Reauthorize,
+                    };
+                    if let Err(error) = self.submit(local, input, |owner, event| {
+                        (sink.borrow_mut())(owner, event);
+                    }) {
                         (sink.borrow_mut())(local, Event::Failure(error));
                     }
                 }
-                anyhow::bail!("Fabric picture driver stopped")
             });
         }
         let mut sessions = FuturesUnordered::new();

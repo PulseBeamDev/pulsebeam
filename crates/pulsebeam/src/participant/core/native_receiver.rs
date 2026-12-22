@@ -886,7 +886,7 @@ impl Connection {
             .is_some_and(|height| height <= ceiling)
     }
 
-    pub(crate) fn observe_temporal_structure(
+    pub(crate) fn observe_import_structure(
         &self,
         publication: PublicationKey,
         facts: crate::rtp::monitor::StreamFacts,
@@ -894,7 +894,7 @@ impl Connection {
         if let Some(source) = self.native_receivers.sources.get(publication.as_bytes())
             && let Some(video) = source.track.as_video()
         {
-            video.observe_temporal_structure(facts);
+            video.observe_import_structure(facts);
         }
     }
 

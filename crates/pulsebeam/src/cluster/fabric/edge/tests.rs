@@ -200,6 +200,46 @@ fn overlap_resolves_one_choice_per_output_and_one_admission_per_consumer() {
 }
 
 #[test]
+fn prepared_projections_coalesce_without_reinstalling_or_reviving_work() {
+    let mut router = router(2);
+    let _ = router.apply(publish(P)).unwrap();
+    let acquire = || {
+        Input::Acquire(
+            FIRST,
+            Grant::subscribe(selector(Some(P)), TARGET, 7, |_| true).with_local(|_| true),
+        )
+    };
+    let ticket = available(router.apply(acquire()).unwrap());
+    let _ = router.apply(subscribe(SECOND, OTHER, 8)).unwrap();
+    let first = router.edge().active(TARGET, ticket).unwrap();
+    let installed = router.edge().cutoff(first).unwrap();
+    assert_eq!(deliver(&router, 42).len(), 2);
+    let project = |mask| installed.project(NonZeroU32::new(mask).unwrap());
+    project(2);
+    project(17);
+    assert_eq!(installed.demand(), Some(7));
+    let changes = router.apply(Input::Reauthorize).unwrap();
+    assert!(matches!(changes.0.as_slice(), [Output::Publisher(P, 9)]));
+    assert_eq!(installed.demand(), Some(1));
+    assert!(installed.is_live());
+    assert!(deliver(&router, 42).is_empty());
+    assert!(!router.edge().current(first));
+    project(7);
+    let _ = router.apply(Input::Reauthorize).unwrap();
+    assert_eq!(mask(&router, P), 15);
+    assert!(!router.edge().current(first));
+    assert_eq!(router.edge().installed(&installed).unwrap().selection, 7);
+    project(4);
+    let _ = router.apply(Input::Release(FIRST)).unwrap();
+    let next = available(router.apply(acquire()).unwrap());
+    assert!(!installed.is_live());
+    project(1);
+    let _ = router.apply(Input::Reauthorize).unwrap();
+    assert_eq!(router.edge().active(TARGET, next).unwrap().selection, 7);
+    assert_eq!(mask(&router, P), 15);
+}
+
+#[test]
 fn output_identity_keeps_connection_incarnations_and_optional_references_distinct() {
     let mut router = router(3);
     let _ = router.apply(publish(P)).unwrap();

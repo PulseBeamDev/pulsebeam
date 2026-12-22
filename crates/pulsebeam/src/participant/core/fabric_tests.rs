@@ -3366,6 +3366,39 @@ async fn exercise_remote_rtp(
     .await
     .unwrap();
     let high = crate::cluster::fabric::provision::Id(NonZeroU64::new(2).unwrap());
+    let binding = || {
+        let (_, request) = leaf
+            .router(high)
+            .unwrap()
+            .demands()
+            .upstream(publication.publication_id())
+            .unwrap();
+        let binding = request.binding.unwrap();
+        (request.declaration_id, binding.primary, binding.repair)
+    };
+    let structure = source
+        .as_video()
+        .filter(|video| video.guarantees_video_dd)
+        .map(|video| native_structure(!video.uses_spatial_dd()));
+    let mut writer = pulsebeam_core::dd::DependencyDescriptorWriter::new();
+    let mut descriptor = |sequence: u32, enhancement: bool| {
+        structure.as_ref().map(|structure| {
+            let mut dd = pulsebeam_core::dd::DependencyDescriptor {
+                start_of_frame: true,
+                end_of_frame: true,
+                frame_number: u16::try_from(sequence).unwrap(),
+                template_id: u8::from(enhancement),
+                attached_structure: (!enhancement).then(|| Box::new(structure.clone())),
+                frame_dependencies: structure.templates[usize::from(enhancement)].clone(),
+                ..Default::default()
+            };
+            dd.fields.set_custom_dtis(enhancement);
+            let mut raw = vec![0; pulsebeam_core::dd::MAX_DD_LEN];
+            let len = writer.write(&dd, &mut raw).unwrap();
+            raw.truncate(len);
+            raw
+        })
+    };
     let profile = path.origin.with_sink().0.signaling_profile;
     let native = usize::from(profile == SignalingProtocol::State);
     let (_publication, mut activity) =
@@ -3404,7 +3437,9 @@ async fn exercise_remote_rtp(
     let scenario = async {
         assert_eq!(path.apply_changes(&mut changes), ssrcs.len());
         let mut held = Vec::<crate::fabric::Match>::new();
-        for (expected_copies, sequence) in [(1, 100), (2, 103)] {
+        let mut expected_copies = 0;
+        for sequence in [100, 103] {
+            expected_copies += 1;
             while demand.get() == 0 {
                 progress.notified().await;
             }
@@ -3414,11 +3449,17 @@ async fn exercise_remote_rtp(
             assert!(launched.try_recv().is_err());
             tx.clock.monotonic = tx.clock.monotonic.max(Instant::now());
             assert_eq!(path.origin.apply_activity(&mut activity), native);
-            write_direct_video(tx, tx_mid, tx_pt, sequence, None);
-            // No local branch consumes an origin actor slot. Wait for the
-            // receiving member to authenticate this original instead.
-            let (sender, mut sink) = path.origin.with_sink();
-            tx.step_with_sink(sender, None, &mut sink);
+            let installed = binding();
+            if let Some(raw) = descriptor(sequence, false) {
+                // A DD publisher must qualify the descriptor on its source
+                // worker even without a local viewer.
+                publish_direct_video(tx, path, tx_mid, tx_pt, sequence, Some(&raw)).await;
+                path.drive_fabric();
+            } else {
+                write_direct_video(tx, tx_mid, tx_pt, sequence, None);
+                let (sender, mut sink) = path.origin.with_sink();
+                tx.step_with_sink(sender, None, &mut sink);
+            }
             while copies.get() < expected_copies {
                 progress.notified().await;
             }
@@ -3442,10 +3483,58 @@ async fn exercise_remote_rtp(
                 held.iter()
                     .all(|old| !old.is_live() && !old.source().same_installation(live[0].source()))
             );
+            if structure.is_some() {
+                let now = Instant::now();
+                path.receiver().drain_direct_rtp(now);
+                path.receiver().update_downstream_allocations(now);
+                let mid = Mid::from("selected");
+                assert_eq!(
+                    path.receiver()
+                        .direct_selected_target(mid.into(), publication, None),
+                    Some(0)
+                );
+                while demand.get() != 1 {
+                    progress.notified().await;
+                }
+                assert_eq!(binding(), installed);
+                assert_eq!(live[0].grant().cutoff().demand(), Some(1));
+                assert!(live[0].is_live());
+                assert_eq!(path.apply_changes(&mut changes), 0);
+            }
             receive_native_rtp(rx, path, sequence, ssrcs);
             assert_eq!(copies.get(), expected_copies);
             held = live;
             if sequence == 100 {
+                if structure.is_some() {
+                    // A high-only explicit DTI must not consume a WAN index.
+                    // The next base is still admitted on the same output.
+                    for (n, enhancement) in [(101, true), (102, false)] {
+                        tx.clock.monotonic = tx.clock.monotonic.max(Instant::now());
+                        publish_direct_video(
+                            tx,
+                            path,
+                            tx_mid,
+                            tx_pt,
+                            n,
+                            descriptor(n, enhancement).as_deref(),
+                        )
+                        .await;
+                        path.drive_fabric();
+                    }
+                    expected_copies += 1;
+                    let _ = path
+                        .poll_wake(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+                    pulsebeam_runtime::select! {
+                        result = &mut service => panic!("import ended: {result:?}"),
+                        () = std::future::poll_fn(|cx| path.poll_wake(cx)) => {}
+                    }
+                    receive_native_rtp(rx, path, 102, ssrcs);
+                    while copies.get() < expected_copies {
+                        progress.notified().await;
+                    }
+                    assert_eq!(copies.get(), expected_copies);
+                    assert_eq!(binding(), installed);
+                }
                 let left = origin.disable(1, 2, emit).unwrap();
                 let right = leaf.disable(2, 1, emit).unwrap();
                 assert!(held.iter().all(|m| !m.is_live()));
@@ -3761,14 +3850,50 @@ async fn remote_member_video_reaches_native_receivers_across_session_replacement
     .unwrap();
 }
 
+fn native_structure(temporal: bool) -> pulsebeam_core::dd::TemplateDependencyStructure {
+    use pulsebeam_core::dd::{
+        DecodeTargetIndication::{NotPresent, Switch},
+        FrameDependencyTemplate, RenderResolution, TemplateDependencyStructure,
+    };
+    let targets = if temporal { 3 } else { 2 };
+    let base = FrameDependencyTemplate {
+        dtis: std::iter::repeat_n(Switch, usize::from(targets)).collect(),
+        ..Default::default()
+    };
+    let high = FrameDependencyTemplate {
+        spatial_id: u8::from(!temporal),
+        temporal_id: u8::from(temporal),
+        dtis: [NotPresent, Switch]
+            .into_iter()
+            .chain(temporal.then_some(Switch))
+            .collect(),
+        frame_diffs: [1].into_iter().collect(),
+        ..Default::default()
+    };
+    let top = FrameDependencyTemplate {
+        temporal_id: 2,
+        dtis: [NotPresent, NotPresent, Switch].into_iter().collect(),
+        ..high.clone()
+    };
+    TemplateDependencyStructure {
+        decode_target_count: targets,
+        templates: [base, high]
+            .into_iter()
+            .chain(temporal.then_some(top))
+            .collect(),
+        resolutions: [(320, 180), (640, 360)]
+            .into_iter()
+            .take(if temporal { 1 } else { 2 })
+            .map(|(width, height)| RenderResolution { width, height })
+            .collect(),
+        ..Default::default()
+    }
+}
+
 async fn exercise_native_video(route: ChannelPath) {
     use crate::socket::bindings::{DirectRtpFixture, DirectRtpOrigin};
     use pulsebeam_core::{
-        dd::{
-            DecodeTargetIndication::{NotPresent, Switch},
-            DependencyDescriptor, DependencyDescriptorReader, DependencyDescriptorWriter,
-            FrameDependencyTemplate, RenderResolution, TemplateDependencyStructure,
-        },
+        dd::{DependencyDescriptor, DependencyDescriptorReader, DependencyDescriptorWriter},
         fabric::Profile,
     };
     use pulsebeam_proto::state as wire;
@@ -3782,7 +3907,7 @@ async fn exercise_native_video(route: ChannelPath) {
         (Profile::Av1, "video/av1", true),
     ] {
         let direct = matches!(route, ChannelPath::Direct);
-        if !direct && selected {
+        if !direct && profile == Profile::Vp9 {
             continue;
         }
         let temporal = profile == Profile::H264;
@@ -4011,6 +4136,7 @@ async fn exercise_native_video(route: ChannelPath) {
             Some(wire::resource_settings::Receive::Video(
                 wire::VideoReceiveOptions {
                     max_height: selected.then_some(180),
+                    decode_target: (!direct && selected && temporal).then_some(0),
                     ..Default::default()
                 },
             )),
@@ -4123,39 +4249,9 @@ async fn exercise_native_video(route: ChannelPath) {
             assert!(source.refresh_wan_ladder(anchor, None, expires, now));
         }
 
-        let targets = if temporal { 3 } else { 2 };
-        let base = FrameDependencyTemplate {
-            dtis: std::iter::repeat_n(Switch, usize::from(targets)).collect(),
-            ..Default::default()
-        };
-        let high = FrameDependencyTemplate {
-            spatial_id: u8::from(!temporal),
-            temporal_id: u8::from(temporal),
-            dtis: [NotPresent, Switch]
-                .into_iter()
-                .chain(temporal.then_some(Switch))
-                .collect(),
-            frame_diffs: [1].into_iter().collect(),
-            ..Default::default()
-        };
-        let top = FrameDependencyTemplate {
-            temporal_id: 2,
-            dtis: [NotPresent, NotPresent, Switch].into_iter().collect(),
-            ..high.clone()
-        };
-        let mut structure = TemplateDependencyStructure {
-            decode_target_count: targets,
-            templates: [base.clone(), high.clone()]
-                .into_iter()
-                .chain(temporal.then_some(top))
-                .collect(),
-            resolutions: [(320, 180), (640, 360)]
-                .into_iter()
-                .take(if temporal { 1 } else { 2 })
-                .map(|(width, height)| RenderResolution { width, height })
-                .collect(),
-            ..Default::default()
-        };
+        let mut structure = native_structure(temporal);
+        let base = structure.templates[0].clone();
+        let high = structure.templates[1].clone();
         let mut writer = DependencyDescriptorWriter::new();
         // Warm the real allocator over its measured DD window before accepting a picture.
         let fragments = if temporal { 2 } else { 3 };

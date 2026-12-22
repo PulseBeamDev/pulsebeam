@@ -17,9 +17,11 @@ use super::{Match, Output, VideoOutput, admit_channel, scope};
 
 pub(in crate::participant) struct Selector {
     // A Link source already identifies one encoding across its SSRC windows.
-    pub(super) encoding: Option<RtpSourceEncoding>,
+    pub(in crate::participant) encoding: Option<RtpSourceEncoding>,
     active: Option<Selection>,
-    context: Option<(pulsebeam_link::BindingId, ProjectionContext)>,
+    // Fabric selectors are already scoped to one installation. Only
+    // legacy Link inputs also multiplex parent windows within that scope.
+    context: Option<(Option<pulsebeam_link::BindingId>, ProjectionContext)>,
 }
 
 struct Selection {
@@ -79,7 +81,7 @@ impl Selector {
             .filter(|active| !active.branch.awaiting_entry())
             .map(|active| active.branch.selected_target());
         Viewer {
-            parent: Some(parent),
+            parent,
             projection: Projection::viewer(context, desired, incumbent, allowed),
         }
     }
@@ -167,7 +169,7 @@ impl Picture {
         }
         // Only a projected hop can omit the layer carrying the source marker.
         // Local publishers must finish the entire picture before a switch.
-        if last.packet.image.header().marker || last.packet.parent().is_none() {
+        if last.packet.image.header().marker || !last.packet.remote() {
             return last.packet.image.header().marker;
         }
         self.packets
@@ -242,9 +244,12 @@ pub(super) fn deliver(
     };
     let dd = proved_dd(&delivery);
     if let Some(dd) = dd
-        && let Some(parent) = delivery.packet.parent()
+        && (delivery.packet.remote() || authority.grant().cutoff().demand().is_some())
     {
-        let input = parent.path.cutoff.id();
+        let input = delivery
+            .packet
+            .parent()
+            .map(|parent| parent.path.cutoff.id());
         let attachment = dd.qualified.structure_sequence;
         let attached = attachment == delivery.packet.position
             || selector.context.is_some_and(|(previous, context)| {

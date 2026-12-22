@@ -466,10 +466,12 @@ impl VideoTrack {
             })
     }
 
-    // A temporal structure describes one encoding. Spatial costs and target
-    // restrictions still require the measured, leased WAN ladder.
-    pub(crate) fn observe_temporal_structure(&self, facts: StreamFacts) {
-        if !self.guarantees_video_dd || self.uses_spatial_dd() {
+    // An attachment gives the allocator heights, not prices. Without a
+    // measured spatial ladder only the lowest spatial choice is admissible.
+    pub(crate) fn observe_import_structure(&self, facts: StreamFacts) {
+        if !self.guarantees_video_dd
+            || self.uses_spatial_dd() != (facts.temporal_only == Some(false))
+        {
             return;
         }
         let current = self.stats.0.load();
@@ -477,7 +479,7 @@ impl VideoTrack {
             return;
         };
         let mut stats = previous;
-        stats.temporal_only = true;
+        stats.temporal_only = facts.temporal_only == Some(true);
         stats.decode_target_heights = facts.decode_target_heights.unwrap_or_default();
         stats.decode_targets = facts.decode_targets.unwrap_or(1).max(1);
         if stats != previous {

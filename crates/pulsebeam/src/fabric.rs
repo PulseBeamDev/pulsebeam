@@ -1153,7 +1153,7 @@ impl Packet {
         }
     }
 
-    fn remote(&self) -> bool {
+    pub(crate) fn remote(&self) -> bool {
         self.remote
     }
 
@@ -1377,7 +1377,11 @@ impl std::fmt::Debug for Match {
 
 impl Match {
     pub(crate) fn samples_viewer(&self) -> bool {
-        self.source().emission().spatial_targets()
+        let emission = self.source().emission();
+        if self.grant().cutoff().demand().is_some() {
+            return emission.selects_dd_encoding();
+        }
+        emission.spatial_targets()
             && matches!(self.source().0.refresh, Some(RefreshSignal::Link(_)))
     }
 
@@ -1386,6 +1390,14 @@ impl Match {
         reason = "publish only changed allocator snapshots across workers"
     )]
     pub(crate) fn publish_viewer(&self, projection: Option<Viewer>) {
+        if self.grant().cutoff().demand().is_some() {
+            if let Some(viewer) = projection
+                && let Some(mask) = std::num::NonZeroU32::new(viewer.projection.mask())
+            {
+                self.grant().cutoff().project(mask);
+            }
+            return;
+        }
         if self.0.viewer.load().as_deref() != projection.as_ref() {
             self.0.viewer.store(projection.map(Arc::new));
         }

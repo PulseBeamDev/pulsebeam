@@ -732,6 +732,30 @@ async fn stalled_sender_reports_replace_one_receive_binding_and_preserve_admissi
     };
     let before = binding(&ring, A);
     let branch = binding(&ring, B);
+    ring.apply(A, Input::Release(VIEWER));
+    let grant = Grant::subscribe(
+        Selector::new("a".into(), "camera".into(), Some(P)).unwrap(),
+        TARGET,
+        3,
+        |_| true,
+    )
+    .with_import(
+        edge::Publication {
+            id: P,
+            origin: R,
+            namespace: "a".into(),
+            key: "camera".into(),
+            profile: Profile::Av1,
+        },
+        Some,
+        |_, _| true,
+    )
+    .unwrap();
+    ring.apply(A, Input::Acquire(VIEWER, grant));
+    ring.output(A).project(std::num::NonZeroU32::MIN);
+    ring.apply(A, Input::Reauthorize);
+    ring.drain(0);
+    assert_eq!(before.primary, binding(&ring, A).primary);
     let queued = |ring: &Ring, id| {
         let edge = ring.nodes[&id].edge();
         let delivery = edge.active(TARGET, ring.viewers[&id]).unwrap();
@@ -793,6 +817,16 @@ async fn stalled_sender_reports_replace_one_receive_binding_and_preserve_admissi
             && *key==parent && d.primary_ssrc==after.primary && d.selection==1));
     ring.enqueue(A, updates);
     ring.drain(0);
+    // A new receive binding inherits the selected mask, not a narrower grant.
+    retired.project(std::num::NonZeroU32::new(2).unwrap());
+    ring.apply(A, Input::Reauthorize);
+    assert_eq!(replacement.demand(), Some(1));
+    replacement.project(std::num::NonZeroU32::new(2).unwrap());
+    ring.apply(A, Input::Reauthorize);
+    ring.drain(0);
+    assert!(replacement.is_live());
+    assert_eq!(replacement.demand(), Some(2));
+    assert_eq!(after.primary, binding(&ring, A).primary);
     ring.apply(A, Input::Picture(&retired, Need::Loss));
     assert!(!ring.pending(A, Need::Loss));
     ring.apply(A, Input::Picture(&installed, Need::Loss));

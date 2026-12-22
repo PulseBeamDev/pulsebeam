@@ -16,12 +16,13 @@ use pulsebeam_core::{
     identity::ConnectionId,
     rtp_window::Receipts,
 };
-use pulsebeam_runtime::sync::mpsc;
+use pulsebeam_runtime::sync::{Notify, mpsc};
 use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
 use std::{
     cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet},
-    num::{NonZeroU64, NonZeroUsize},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+    sync::atomic::Ordering,
 };
 
 #[cfg(test)]
@@ -245,6 +246,43 @@ struct Import {
     endpoint: std::sync::OnceLock<Box<dyn super::provision::Endpoint + Send + Sync>>,
 }
 
+#[allow(
+    clippy::disallowed_types,
+    reason = "share one projection slot per installed worker and one coalesced wake per router"
+)]
+type Shared<T> = std::sync::Arc<T>;
+
+/// Only the receiver writes requested, only the routing owner commits.
+/// Neither word carries ownership: replacement gets a new slot.
+#[derive(Debug)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "coalesce allocator snapshots without queuing changes or taking locks on submission"
+)]
+struct Projection {
+    requested: std::sync::atomic::AtomicU32,
+    committed: std::sync::atomic::AtomicU32,
+    changed: Shared<Notify>,
+}
+
+impl Projection {
+    fn new(mask: u32, changed: Shared<Notify>) -> Self {
+        Self {
+            requested: mask.into(),
+            committed: mask.into(),
+            changed,
+        }
+    }
+
+    fn request(&self, targets: NonZeroU32) {
+        let mask = targets.get();
+        if self.requested.load(Ordering::Relaxed) != mask {
+            self.requested.store(mask, Ordering::Release);
+            self.changed.notify_one();
+        }
+    }
+}
+
 /// A worker may retain this cutoff with its installed output. It does not
 /// replace endpoint authorization or keep the output alive.
 #[derive(Clone, Debug)]
@@ -254,6 +292,7 @@ pub struct OutputCutoff {
     lifetime: std::sync::Weak<()>,
     lease: Option<std::sync::Weak<()>>,
     import: Option<(std::sync::Weak<Import>, Profile)>,
+    projection: Option<Shared<Projection>>,
     route: Option<(u32, mpsc::WeakSender<PictureRequest>)>,
 }
 
@@ -319,7 +358,19 @@ impl OutputCutoff {
     /// Direct endpoint installations have no routed Demand. A whole-stream
     /// Demand is still a routed output, not a direct encoder attachment.
     pub fn demand(&self) -> Option<u32> {
-        self.route.as_ref().map(|(mask, _)| *mask)
+        self.route.as_ref().map(|(mask, _)| {
+            self.projection
+                .as_ref()
+                .map_or(*mask, |p| p.committed.load(Ordering::Acquire))
+        })
+    }
+
+    pub(crate) fn project(&self, targets: NonZeroU32) {
+        if let Some(slot) = &self.projection
+            && self.is_live()
+        {
+            slot.request(targets);
+        }
     }
 
     pub fn request_picture(
@@ -394,30 +445,60 @@ impl OutputLifetime {
             lifetime: self.weak(),
             lease: None,
             import: None,
+            projection: None,
             route,
         }
     }
 }
 
 struct Choice {
+    // The grant bounds projections across receive-binding replacements.
+    authorized: u32,
     delivery: Delivery,
     refreshed: bool,
     installed: Option<NonZeroU64>,
     lifetime: OnceCell<OutputLifetime>,
+    projection: OnceCell<Shared<Projection>>,
 }
 
 impl Choice {
     fn new(delivery: Delivery) -> Self {
         Self {
+            authorized: delivery.selection,
             delivery,
             refreshed: true,
             installed: None,
             lifetime: OnceCell::new(),
+            projection: OnceCell::new(),
         }
+    }
+
+    fn refresh(&mut self, delivery: Delivery, emit: &mut impl FnMut(Change)) {
+        if self.refreshed {
+            return;
+        }
+        if self.delivery.selected != delivery.selected || self.authorized != delivery.selection {
+            // An explicit grant change fences the worker and its pending snapshot.
+            self.uninstall(emit);
+            *self = Self::new(delivery);
+        } else if let Some(slot) = self.projection.get() {
+            // The allocator may narrow its grant, never suspend or enlarge it.
+            let selection = slot.requested.load(Ordering::Acquire) & self.authorized;
+            if selection != 0 && selection != self.delivery.selection {
+                // Advance the delivery revision but retain the prepared writer.
+                self.delivery = Delivery {
+                    selection,
+                    ..delivery
+                };
+                slot.committed.store(selection, Ordering::Release);
+            }
+        }
+        self.refreshed = true;
     }
 
     fn uninstall(&mut self, emit: &mut impl FnMut(Change)) {
         self.lifetime.take();
+        self.projection.take();
         if self.installed.take().is_some() {
             emit(Change::Uninstall(self.delivery));
         }
@@ -455,6 +536,7 @@ struct Consumer {
 pub struct Edge {
     imports: BTreeMap<PublicationId, ImportSlot>,
     pictures: mpsc::Sender<PictureRequest>,
+    projections: Shared<Notify>,
     // One retained match per declaration slot per handle. Disappearance
     // cannot free a continuing subscription's duplicate history.
     limit: NonZeroUsize,
@@ -469,6 +551,7 @@ impl Edge {
         Self {
             imports: BTreeMap::new(),
             pictures,
+            projections: Shared::default(),
             limit,
             generation: 0,
             handles: BTreeMap::new(),
@@ -476,6 +559,10 @@ impl Edge {
             consumers: BTreeMap::new(),
         }
     }
+    pub(super) fn projection_changes(&self) -> Shared<Notify> {
+        self.projections.clone()
+    }
+
     pub(super) fn retire(&mut self) {
         self.consumers.clear();
         self.imports.clear();
@@ -673,15 +760,7 @@ impl Edge {
                     .choices
                     .entry(target.receiver)
                     .or_insert_with(|| Choice::new(delivery));
-                if !choice.refreshed {
-                    if choice.delivery.selected != delivery.selected
-                        || choice.delivery.selection != delivery.selection
-                    {
-                        choice.uninstall(&mut emit);
-                        *choice = Choice::new(delivery);
-                    }
-                    choice.refreshed = true;
-                }
+                choice.refresh(delivery, &mut emit);
             }
         }
         self.consumers.retain(|&p, consumers| {
@@ -797,9 +876,21 @@ impl Edge {
             return None;
         }
         let mut cutoff = choice.cutoff(&self.pictures);
-        cutoff
-            .lease
-            .clone_from(&self.handles.get(&delivery.selected.handle)?.grant.lease);
+        let grant = &self.handles.get(&delivery.selected.handle)?.grant;
+        cutoff.lease.clone_from(&grant.lease);
+        if grant.install.is_some() {
+            cutoff.projection = Some(
+                choice
+                    .projection
+                    .get_or_init(|| {
+                        Shared::new(Projection::new(
+                            delivery.selection,
+                            self.projections.clone(),
+                        ))
+                    })
+                    .clone(),
+            );
+        }
         if let Some(slot) = self.imports.get(&delivery.selected.publication) {
             cutoff.import = Some((
                 SharedImport::downgrade(&slot.route),
