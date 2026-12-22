@@ -1038,6 +1038,40 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             assert_eq!(copies[1..3], [(a, ssrc, index + 1), (a, ssrc, index + 2)]);
             assert_eq!(copies[3].0, b);
         }
+        let old = right.disable(b, a, emit).unwrap();
+        assert!(right.router(high).unwrap().region().session(a).is_none());
+        assert!(!visible.get());
+        assert_eq!(reverse.get(), 0);
+        while forward.get() != 0 {
+            progress.notified().await;
+        }
+        let ticket = right.disable(b, a, emit).unwrap();
+        assert!(right.restore(old, 1232, 1232).is_err());
+        assert!(right.restore(ticket, 1231, 1232).is_err());
+        assert!(right.restore(ticket, 1232, 1231).is_err());
+        let dial = left.disable(a, b, emit).unwrap();
+        right.restore(ticket, 1232, 1232).unwrap();
+        assert!(right.restore(ticket, 1232, 1232).is_err());
+        left.restore(dial, 1232, 1232).unwrap();
+        while (forward.get(), reverse.get()) != (3, 1) {
+            progress.notified().await;
+        }
+        let renewed = left.router(low).unwrap().region().session(b).unwrap();
+        assert_ne!(session, renewed);
+        left.originate(a, sent, after, emit).unwrap();
+        let fresh = Original {
+            position: 4u32.into(),
+            ..packet
+        };
+        left.originate(a, sent, fresh, emit).unwrap();
+        while arrivals.borrow().len() < 8 || copies.borrow().len() < 6 {
+            progress.notified().await;
+        }
+        arrivals.borrow_mut()[6..].sort_unstable();
+        assert_eq!(
+            arrivals.borrow()[6..],
+            [(c, fresh.position), (b, fresh.position)]
+        );
         left.submit(a, Input::Release(viewer), emit).unwrap();
         for owner in [b, c] {
             right.submit(owner, Input::Release(viewer), emit).unwrap();
@@ -1060,13 +1094,13 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             .router(low)
             .unwrap()
             .declarations()
-            .exported(crate::cluster::fabric::interest::Port::Peer(session), sent)
+            .exported(crate::cluster::fabric::interest::Port::Peer(renewed), sent)
             .is_some()
         {
             pulsebeam_runtime::task::yield_now().await;
         }
-        assert_eq!(arrivals.borrow().len(), 6);
-        assert_eq!(copies.borrow().len(), 4);
+        assert_eq!(arrivals.borrow().len(), 8);
+        assert_eq!(copies.borrow().len(), 6);
     };
     let limit = NonZeroU16::new(32).unwrap();
     timeout(Duration::from_secs(3), async {

@@ -8,8 +8,9 @@ use crate::cluster::fabric::{
 };
 use anyhow::{Context, ensure};
 use pulsebeam_core::fabric::canonical::Original;
+use pulsebeam_runtime::sync::watch;
 use std::{
-    cell::{Ref, RefCell},
+    cell::{Cell, Ref, RefCell},
     collections::{BTreeMap, VecDeque},
     num::{NonZeroU16, NonZeroU64},
 };
@@ -21,9 +22,23 @@ pub enum Event<'a> {
     Failure(Error),
 }
 
+/// An operator verification for an earlier outage cannot clear a later one.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct Withdrawal {
+    local: u64,
+    remote: u64,
+    incarnation: u64,
+    serial: u64,
+}
+
+struct Link {
+    adjacency: Adjacency,
+    disabled: watch::Sender<Option<Withdrawal>>,
+}
 pub struct Host {
+    withdrawal_serial: Cell<u64>,
     routers: BTreeMap<u64, RefCell<Routing>>,
-    links: BTreeMap<(u64, u64), Adjacency>,
+    links: BTreeMap<(u64, u64), Link>,
 }
 
 type Pending = VecDeque<(u64, Output)>;
@@ -45,7 +60,13 @@ impl Plan {
             let router = self.start(local, member, incarnation)?;
             routers.insert(owner, RefCell::new(router));
             for (remote, adjacency) in neighbors {
-                links.insert((owner, remote.0.get()), adjacency);
+                links.insert(
+                    (owner, remote.0.get()),
+                    Link {
+                        adjacency,
+                        disabled: watch::channel(None).0,
+                    },
+                );
             }
         }
         // No local registrations or network sessions exist during activation.
@@ -57,7 +78,11 @@ impl Plan {
                 .map_err(|e| anyhow::anyhow!("Fabric startup: {e:?}"))?;
             ensure!(updates.0.is_empty(), "unexpected Fabric startup output");
         }
-        Ok(Host { routers, links })
+        Ok(Host {
+            routers,
+            links,
+            withdrawal_serial: Cell::new(0),
+        })
     }
 }
 
@@ -72,6 +97,62 @@ impl Host {
         self.links.keys().copied()
     }
 
+    /// Fence delivery synchronously. The supervisor also cancels a provisional
+    /// handshake, blocked TLS write, listener or retry sleep on its next poll.
+    pub fn disable(
+        &self,
+        local: u64,
+        remote: u64,
+        mut emit: impl FnMut(u64, Event<'_>),
+    ) -> anyhow::Result<Withdrawal> {
+        let link = self
+            .links
+            .get(&(local, remote))
+            .context("unknown Fabric neighbor")?;
+        let router = self.routers.get(&local).context("unknown local router")?;
+        let serial = self
+            .withdrawal_serial
+            .get()
+            .checked_add(1)
+            .context("Fabric withdrawal serial exhausted")?;
+        self.withdrawal_serial.set(serial);
+        let ticket = Withdrawal {
+            local,
+            remote,
+            incarnation: router.borrow().region().local().incarnation,
+            serial,
+        };
+        link.disabled.send_replace(Some(ticket));
+        let session = router.borrow().region().session(remote);
+        if let Some(key) = session {
+            let changes = router.borrow_mut().submit(Input::Disconnected(key));
+            changes
+                .and_then(|updates| self.drain(local, updates, &mut emit))
+                .map_err(|e| anyhow::anyhow!("Fabric withdrawal: {e:?}"))?;
+        }
+        Ok(ticket)
+    }
+
+    /// Called by operator authority with verified UDP payload ceilings,
+    /// not by control liveness or receipt of an unsolicited datagram.
+    pub fn restore(&self, ticket: Withdrawal, outbound: u16, inbound: u16) -> anyhow::Result<()> {
+        let link = self
+            .links
+            .get(&(ticket.local, ticket.remote))
+            .context("unknown Fabric neighbor")?;
+        ensure!(
+            *link.disabled.borrow() == Some(ticket),
+            "obsolete Fabric withdrawal"
+        );
+        let ceiling = link.adjacency.neighbor.policy().ceiling.bytes();
+        ensure!(
+            usize::from(outbound.min(inbound)) >= ceiling,
+            "both Fabric directions must support the protected ceiling"
+        );
+        link.disabled.send_replace(None);
+        Ok(())
+    }
+
     pub async fn maintain(
         &self,
         local: u64,
@@ -80,16 +161,30 @@ impl Host {
         mut emit: impl FnMut(u64, Event<'_>),
     ) -> anyhow::Result<()> {
         let router = self.routers.get(&local).context("unknown local router")?;
-        let adjacency = self
+        let link = self
             .links
             .get(&(local, remote))
             .context("unknown Fabric neighbor")?;
-        Routing::maintain(router, adjacency, limit, |result| {
-            if let Err(error) = result.and_then(|updates| self.drain(local, updates, &mut emit)) {
-                emit(local, Event::Failure(error));
+        let mut state = link.disabled.subscribe();
+        loop {
+            if state.borrow_and_update().is_some() {
+                state.changed().await?;
+                continue;
             }
-        })
-        .await
+            let run = Routing::maintain(router, &link.adjacency, limit, |result| {
+                if let Err(error) = result.and_then(|updates| self.drain(local, updates, &mut emit))
+                {
+                    emit(local, Event::Failure(error));
+                }
+            });
+            // Even a disable/restore between two polls must replace the old
+            // generation before the control or UDP driver can run again.
+            pulsebeam_runtime::select! {
+                biased;
+                changed=state.changed()=>changed?,
+                result=run=>return result,
+            }
+        }
     }
 
     pub fn submit(
