@@ -1,5 +1,5 @@
 //! Load a complete member's TLS inputs before opening any Fabric sockets.
-use super::{Adjacency, Id, NodeId, Plan, session};
+use super::{Id, NodeId, Plan, PreparedLink, session};
 use crate::cluster::config::read_identity_file;
 use anyhow::{Context, Result, ensure};
 use rustls::{
@@ -61,6 +61,8 @@ impl Loaded {
     }
 }
 
+pub(super) type Prepared = BTreeMap<Id, BTreeMap<Id, PreparedLink>>;
+
 impl Plan {
     /// Host startup only. All incident links of a logical router share its
     /// leaf and trust store; each peer pin comes from the validated roster.
@@ -68,7 +70,7 @@ impl Plan {
         &self,
         member: NodeId,
         credentials: &[Credentials],
-    ) -> Result<BTreeMap<Id, BTreeMap<Id, Adjacency>>> {
+    ) -> Result<Prepared> {
         let mut files = BTreeMap::new();
         for input in credentials {
             ensure!(

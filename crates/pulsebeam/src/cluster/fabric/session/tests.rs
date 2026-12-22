@@ -480,10 +480,22 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
             })
             .is_err()
         );
-        let client = prepare(&left_files).unwrap();
-        let server = plan.prepare(members[1], &[right_files]).unwrap();
-        let client = &client[&low][&high];
-        let server = &server[&high][&low];
+        let mut client = prepare(&left_files).unwrap();
+        let mut server = plan.prepare(members[1], &[right_files]).unwrap();
+        let client = &client
+            .remove(&low)
+            .unwrap()
+            .remove(&high)
+            .unwrap()
+            .activate(&mut Default::default())
+            .unwrap();
+        let server = &server
+            .remove(&high)
+            .unwrap()
+            .remove(&low)
+            .unwrap()
+            .activate(&mut Default::default())
+            .unwrap();
         let id = PublicationId::mint();
         let boots = [0, 1].map(|i| Boot::allocate_enrolled(dirs[i].path(), members[i]).unwrap());
         let router = |id, boot: &Boot| {
@@ -882,13 +894,12 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
     let old_leaf = manifest.routers[0].certificate_der.clone();
     manifest.declarations = NonZeroUsize::new(8).unwrap();
     manifest.interests = NonZeroUsize::new(8).unwrap();
-    let plan = manifest.validate().unwrap();
-    let left = plan
-        .start_member(client, std::slice::from_ref(&files[0]))
-        .unwrap();
-    let right = plan
-        .start_member(server, std::slice::from_ref(&files[1]))
-        .unwrap();
+    let setup = |credentials: Credentials| crate::cluster::fabric::provision::MemberConfig {
+        roster: manifest.clone(),
+        credentials: vec![credentials],
+    };
+    let left = setup(files[0].clone()).start(client).await.unwrap();
+    let right = setup(files[1].clone()).start(server).await.unwrap();
     assert_eq!(left.router(low).unwrap().region().local().incarnation, 2);
     for id in [high, gateway] {
         assert_eq!(right.router(id).unwrap().region().local().incarnation, 2);

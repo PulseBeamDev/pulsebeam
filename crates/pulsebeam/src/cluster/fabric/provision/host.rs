@@ -60,11 +60,33 @@ fn enqueue(queue: &mut Pending, owner: u64, updates: Updates) {
     queue.extend(updates.0.into_iter().map(|output| (owner, output)));
 }
 
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberConfig {
+    pub roster: super::Manifest,
+    pub credentials: Vec<Credentials>,
+}
+
+impl MemberConfig {
+    pub async fn start(self, boot: MemberBoot) -> anyhow::Result<Host> {
+        let member = boot.node_id();
+        let (plan, prepared) =
+            pulsebeam_runtime::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let plan = self.roster.validate()?;
+                let prepared = plan.prepare(member, &self.credentials)?;
+                Ok((plan, prepared))
+            })
+            .await
+            .context("Fabric provisioning worker failed")??;
+        plan.activate(boot, prepared)
+    }
+}
+
 impl Plan {
-    pub fn start_member(
+    fn activate(
         &self,
         boot: MemberBoot,
-        credentials: &[Credentials],
+        prepared: super::credentials::Prepared,
     ) -> anyhow::Result<Host> {
         let member = boot.node_id();
         let incarnation =
@@ -72,16 +94,13 @@ impl Plan {
         let mut routers = BTreeMap::new();
         let mut links = BTreeMap::new();
         let mut paths = BTreeMap::<NonZeroU64, Admission>::new();
-        for (local, neighbors) in self.prepare(member, credentials)? {
+        let mut pacers = BTreeMap::new();
+        for (local, neighbors) in prepared {
             let owner = local.0.get();
             let mut router = self.start(local, member, incarnation)?;
-            for (remote, adjacency) in neighbors {
-                let egress = self
-                    .links
-                    .get(&(local, remote))
-                    .context("unconfigured Fabric link")?
-                    .ends[0]
-                    .egress;
+            for (remote, prepared) in neighbors {
+                let egress = prepared.link.ends[0].egress;
+                let adjacency = prepared.activate(&mut pacers)?;
                 router.share_path(remote.0.get(), paths.entry(egress).or_default().clone());
                 links.insert(
                     (owner, remote.0.get()),

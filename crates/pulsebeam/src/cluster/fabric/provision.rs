@@ -26,7 +26,7 @@ use std::{
 mod credentials;
 mod host;
 pub use credentials::{Credentials, Loaded};
-pub use host::{Event, Host, Withdrawal};
+pub use host::{Event, Host, MemberConfig, Withdrawal};
 #[cfg(test)]
 mod tests;
 
@@ -158,7 +158,6 @@ impl Regional {
 }
 
 pub struct Plan {
-    egress: BTreeMap<(NodeId, NonZeroU64), Egress>,
     routers: BTreeMap<Id, Router>,
     regions: BTreeMap<NonZeroU64, Regional>,
     links: BTreeMap<(Id, Id), Link>,
@@ -351,10 +350,6 @@ impl Manifest {
             "disconnected Fabric regions"
         );
         Ok(Plan {
-            egress: capacities
-                .into_iter()
-                .map(|(key, (rate, _))| (key, Egress::new(rate, budget)))
-                .collect(),
             routers,
             regions,
             links,
@@ -411,7 +406,12 @@ impl Plan {
             self.transit.clone(),
         ))
     }
-    fn adjacency(&self, local: Id, remote: Id, identity: session::Identity) -> Result<Adjacency> {
+    fn adjacency(
+        &self,
+        local: Id,
+        remote: Id,
+        identity: session::Identity,
+    ) -> Result<PreparedLink> {
         let link = self
             .links
             .get(&(local, remote))
@@ -433,14 +433,32 @@ impl Plan {
             idle: duration(link.idle_ms),
             silence: duration(link.silence_ms),
         };
+        Ok(PreparedLink {
+            link: *link,
+            neighbor: own.neighbor(peer, policy, identity)?,
+        })
+    }
+}
+
+/// Only immutable configuration and authenticated TLS inputs cross into
+/// the reactor. The physical egress timeline belongs to one running member.
+pub(super) struct PreparedLink {
+    link: Link,
+    neighbor: Neighbor,
+}
+
+impl PreparedLink {
+    pub(super) fn activate(self, paths: &mut BTreeMap<NonZeroU64, Egress>) -> Result<Adjacency> {
+        let link = self.link;
+        let a = link.ends[0];
+        let budget = self.neighbor.policy().ceiling;
         Ok(Adjacency {
             local: a.tcp,
-            neighbor: own.neighbor(peer, policy, identity)?,
+            neighbor: self.neighbor,
             limits: SessionLimits {
-                egress: self
-                    .egress
-                    .get(&(own.member, a.egress))
-                    .context("unconfigured egress")?
+                egress: paths
+                    .entry(a.egress)
+                    .or_insert_with(|| Egress::new(a.qualified_bps, budget))
                     .clone(),
                 cost: a.cost,
                 active_ssrcs: link.active_ssrcs.get(),

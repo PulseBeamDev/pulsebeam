@@ -69,6 +69,47 @@ fn manifest() -> (Manifest, rcgen::KeyPair) {
         key,
     )
 }
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn member_config_preserves_unsigned_router_ids_and_requires_the_committed_member() {
+    use crate::cluster::{MemberBoot, identity::Identity};
+    let dir = tempfile::tempdir().unwrap();
+    let boot = Identity::allocate(dir.path()).unwrap();
+    let (router, _) = router(boot.node_id, u64::MAX, 1);
+    let document = format!(
+        r#"
+credentials = []
+[roster]
+ceiling = 1232
+namespaces = ["allowed"]
+normal_bps = 500000
+failover_bps = 500000
+interests = 4
+declarations = 2
+repair = false
+links = []
+gateways = []
+[[roster.routers]]
+id = "18446744073709551615"
+member = "{}"
+region = 1
+name = "{}"
+certificate_der = "{}"
+"#,
+        router.member,
+        router.name,
+        URL_SAFE_NO_PAD.encode(router.certificate_der)
+    );
+    let config: MemberConfig = toml::from_str(&document).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let wrong = Identity::allocate(other.path()).unwrap();
+    assert!(config.clone().start(MemberBoot(wrong)).await.is_err());
+    assert!(Identity::allocate(other.path()).is_ok());
+    let host = config.start(MemberBoot(boot)).await.unwrap();
+    assert!(host.router(id(u64::MAX)).is_some());
+    assert!(host.neighbors().next().is_none());
+    assert!(toml::from_str::<MemberConfig>(&format!("{document}media_pin = 'legacy'")).is_err());
+}
+
 #[test]
 fn high_bit_router_ids_are_not_membership_ids_and_gateway_tables_are_independent() {
     let (config, key) = manifest();
@@ -87,7 +128,11 @@ fn high_bit_router_ids_are_not_membership_ids_and_gateway_tables_are_independent
     let plan = config.clone().validate().unwrap();
     let max: Id = serde_json::from_str("\"18446744073709551615\"").unwrap();
     assert!(serde_json::from_str::<Id>("\"0\"").is_err());
-    let adjacency = plan.adjacency(id(1), max, identity()).unwrap();
+    let adjacency = plan
+        .adjacency(id(1), max, identity())
+        .unwrap()
+        .activate(&mut BTreeMap::new())
+        .unwrap();
     assert_eq!(adjacency.local, config.links[0].ends[0].tcp);
     assert_eq!(adjacency.limits.cost, config.links[0].ends[0].cost);
     assert!(plan.adjacency(id(1), id(3), identity()).is_err());
@@ -103,8 +148,8 @@ fn high_bit_router_ids_are_not_membership_ids_and_gateway_tables_are_independent
     assert!(b.region().local().attachment.is_empty());
 }
 
-#[test]
-fn member_projects_and_forwards_across_two_boundaries_in_both_directions() {
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn member_projects_and_forwards_across_two_boundaries_in_both_directions() {
     use crate::cluster::fabric::{
         edge::{Change, Target},
         routing::Output,
@@ -118,13 +163,18 @@ fn member_projects_and_forwards_across_two_boundaries_in_both_directions() {
     config.routers = [1, 2, 3].map(|n| router(member, n, n).0).to_vec();
     config.links.clear();
     config.gateways = vec![[id(1), id(2)], [id(2), id(3)]];
-    let plan = config.validate().unwrap();
+    let setup = MemberConfig {
+        roster: config,
+        credentials: vec![],
+    };
     for (origin, leaf) in [(1, 3), (3, 1)] {
         let boot =
             crate::cluster::identity::Identity::allocate_enrolled(dir.path(), member).unwrap();
         let generation = boot.generation;
-        let host = plan
-            .start_member(crate::cluster::MemberBoot(boot), &[])
+        let host = setup
+            .clone()
+            .start(crate::cluster::MemberBoot(boot))
+            .await
             .unwrap();
         for router in 1..=3 {
             assert_eq!(
