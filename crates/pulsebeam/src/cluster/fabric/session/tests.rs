@@ -1047,13 +1047,13 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             progress.notified().await;
         }
         let ticket = right.disable(b, a, emit).unwrap();
-        assert!(right.restore(old, 1232, 1232).is_err());
-        assert!(right.restore(ticket, 1231, 1232).is_err());
-        assert!(right.restore(ticket, 1232, 1231).is_err());
+        assert!(right.restore(old, 1232, 1232, emit).is_err());
+        assert!(right.restore(ticket, 1231, 1232, emit).is_err());
+        assert!(right.restore(ticket, 1232, 1231, emit).is_err());
         let dial = left.disable(a, b, emit).unwrap();
-        right.restore(ticket, 1232, 1232).unwrap();
-        assert!(right.restore(ticket, 1232, 1232).is_err());
-        left.restore(dial, 1232, 1232).unwrap();
+        right.restore(ticket, 1232, 1232, emit).unwrap();
+        assert!(right.restore(ticket, 1232, 1232, emit).is_err());
+        left.restore(dial, 1232, 1232, emit).unwrap();
         while (forward.get(), reverse.get()) != (3, 1) {
             progress.notified().await;
         }

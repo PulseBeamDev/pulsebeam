@@ -9,10 +9,7 @@ use super::{
 };
 use pulsebeam_core::fabric::{Profile, canonical::Binding};
 use pulsebeam_transport::dtls_srtp::wan::{Direction, Error as MediaError, fabric::Association};
-use std::{
-    borrow::BorrowMut,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::{borrow::BorrowMut, collections::BTreeMap};
 
 pub mod forwarding;
 
@@ -83,8 +80,46 @@ fn profile(record: &Declare, port: Port) -> Result<Profile, Error> {
     Profile::from_pt(pt).map_err(|_| Error::Invalid(port))
 }
 
+/// Shared by every logical router using one physical member egress.
+#[derive(Clone, Default)]
+pub(super) struct Admission(std::rc::Rc<std::cell::Cell<usize>>);
+
+#[derive(Default)]
+struct Path {
+    stopped: Admission,
+    restriction: Option<Restriction>,
+}
+impl Path {
+    fn blocked(&self) -> bool {
+        self.stopped.0.get() != 0
+    }
+    fn stop(&mut self, hold: std::time::Duration) {
+        let now = pulsebeam_runtime::time::Instant::now();
+        if let Some(limit) = &mut self.restriction {
+            limit.hold = hold.max(
+                limit
+                    .hold
+                    .saturating_sub(now.saturating_duration_since(limit.since)),
+            );
+            limit.since = now;
+        } else {
+            self.stopped.0.set(self.stopped.0.get().saturating_add(1));
+            self.restriction = Some(Restriction { since: now, hold });
+        }
+    }
+    fn requalify(&mut self) -> bool {
+        if let Some(limit) = &self.restriction {
+            if limit.since.elapsed() < limit.hold {
+                return false;
+            }
+            self.restriction = None;
+            self.stopped.0.set(self.stopped.0.get().saturating_sub(1));
+        }
+        true
+    }
+}
+
 struct Restriction {
-    continuing: BTreeSet<(SessionKey, u32)>,
     since: pulsebeam_runtime::time::Instant,
     hold: std::time::Duration,
 }
@@ -95,14 +130,22 @@ pub struct Demands {
     upstream: BTreeMap<PublicationId, (Source, Request)>,
     incoming: BTreeMap<(SessionKey, u32), PublicationId>,
     outgoing: BTreeMap<(SessionKey, u32), PublicationId>,
-    // Snapshot only the continuing bindings when a path trips. Neither a
-    // new SSRC nor a new TLS generation proves UDP service has recovered.
-    restricted: BTreeMap<u64, Restriction>,
+    paths: BTreeMap<u64, Path>,
     outputs: BTreeMap<PublicationId, Vec<Port>>,
     local: BTreeMap<PublicationId, u32>,
 }
 
 impl Demands {
+    pub(super) fn share_path(&mut self, peer: u64, stopped: Admission) {
+        self.paths.insert(
+            peer,
+            Path {
+                stopped,
+                restriction: None,
+            },
+        );
+    }
+
     pub(super) fn has_children(&self, id: PublicationId) -> bool {
         self.outputs.contains_key(&id)
     }
@@ -113,10 +156,8 @@ impl Demands {
     pub fn child(&self, id: PublicationId, port: Port) -> Option<Request> {
         let child = *self.children.get(&(id, port))?;
         if let (Port::Peer(key), Some(binding)) = (port, child.binding)
-            && self
-                .restricted
-                .get(&key.peer())
-                .is_some_and(|limit| !limit.continuing.contains(&(key, binding.primary)))
+            && self.paths.get(&key.peer()).is_some_and(Path::blocked)
+            && !self.outgoing.contains_key(&(key, binding.primary))
         {
             return None;
         }
@@ -138,42 +179,16 @@ impl Demands {
                 (destination == port && (binding.primary == ssrc || binding.repair == Some(ssrc)))
                     .then_some((id, binding))
             })?;
-        let now = pulsebeam_runtime::time::Instant::now();
-        let limit = self
-            .restricted
-            .entry(key.peer())
-            .or_insert_with(|| Restriction {
-                continuing: self
-                    .outgoing
-                    .range((key, 0)..=(key, u32::MAX))
-                    .map(|(&k, _)| k)
-                    .collect(),
-                since: now,
-                hold,
-            });
-        limit.hold = hold.max(
-            limit
-                .hold
-                .saturating_sub(now.saturating_duration_since(limit.since)),
-        );
-        limit.since = now;
+        self.paths.entry(key.peer()).or_default().stop(hold);
         // A stopped repair SSRC does not stop a healthy primary.
         if binding.primary == ssrc {
-            limit.continuing.remove(&(key, ssrc));
+            self.outgoing.remove(&(key, ssrc));
         }
         Some(id)
     }
 
     pub(super) fn requalify(&mut self, peer: u64) -> bool {
-        if self
-            .restricted
-            .get(&peer)
-            .is_some_and(|limit| limit.since.elapsed() < limit.hold)
-        {
-            return false;
-        }
-        self.restricted.remove(&peer);
-        true
+        self.paths.get_mut(&peer).is_none_or(Path::requalify)
     }
 
     /// Drop only the failed receive mapping. The next aggregate installs a
@@ -330,7 +345,9 @@ impl Demands {
         }
         self.local.clone_from(&desired);
         self.outputs.clear();
-        self.outgoing.clear();
+        // Only bindings effective in the preceding projection may continue
+        // on a stopped path. New SSRCs and TLS generations cannot bypass it.
+        let mut outgoing = BTreeMap::new();
         self.children.retain(|&(id, port), request| {
             if declarations
                 .exported(port, id)
@@ -339,14 +356,12 @@ impl Demands {
                 if let Port::Peer(key) = port
                     && let Some(binding) = request.binding
                 {
-                    if self
-                        .restricted
-                        .get(&key.peer())
-                        .is_some_and(|limit| !limit.continuing.contains(&(key, binding.primary)))
+                    if !self.outgoing.contains_key(&(key, binding.primary))
+                        && self.paths.get(&key.peer()).is_some_and(Path::blocked)
                     {
                         return true;
                     }
-                    self.outgoing.insert((key, binding.primary), id);
+                    outgoing.insert((key, binding.primary), id);
                 }
                 self.outputs.entry(id).or_default().push(port);
                 *desired.entry(id).or_default() |= request.selection;
@@ -363,6 +378,7 @@ impl Demands {
             }
             false
         });
+        self.outgoing = outgoing;
         // Stop every obsolete path first, including when allocation of its
         // replacement will fail. Never revive a mapping on a retired source.
         self.upstream.retain(|&id, (source, request)| {

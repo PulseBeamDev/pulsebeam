@@ -3,6 +3,7 @@
 use super::{Adjacency, Credentials, Id, NodeId, Plan, Routing};
 use crate::cluster::fabric::{
     PublicationId,
+    demand::Admission,
     edge::Delivery,
     routing::{Error, Input, Output, Recipient, Updates},
 };
@@ -33,6 +34,7 @@ pub struct Withdrawal {
 
 struct Link {
     adjacency: Adjacency,
+    egress: NonZeroU64,
     disabled: watch::Sender<Option<Withdrawal>>,
 }
 pub struct Host {
@@ -55,19 +57,28 @@ impl Plan {
     ) -> anyhow::Result<Host> {
         let mut routers = BTreeMap::new();
         let mut links = BTreeMap::new();
+        let mut paths = BTreeMap::<NonZeroU64, Admission>::new();
         for (local, neighbors) in self.prepare(member, credentials)? {
             let owner = local.0.get();
-            let router = self.start(local, member, incarnation)?;
-            routers.insert(owner, RefCell::new(router));
+            let mut router = self.start(local, member, incarnation)?;
             for (remote, adjacency) in neighbors {
+                let egress = self
+                    .links
+                    .get(&(local, remote))
+                    .context("unconfigured Fabric link")?
+                    .ends[0]
+                    .egress;
+                router.share_path(remote.0.get(), paths.entry(egress).or_default().clone());
                 links.insert(
                     (owner, remote.0.get()),
                     Link {
                         adjacency,
+                        egress,
                         disabled: watch::channel(None).0,
                     },
                 );
             }
+            routers.insert(owner, RefCell::new(router));
         }
         // No local registrations or network sessions exist during activation.
         for router in routers.values_mut() {
@@ -135,7 +146,13 @@ impl Host {
 
     /// Called by operator authority with verified UDP payload ceilings,
     /// not by control liveness or receipt of an unsolicited datagram.
-    pub fn restore(&self, ticket: Withdrawal, outbound: u16, inbound: u16) -> anyhow::Result<()> {
+    pub fn restore(
+        &self,
+        ticket: Withdrawal,
+        outbound: u16,
+        inbound: u16,
+        mut emit: impl FnMut(u64, Event<'_>),
+    ) -> anyhow::Result<()> {
         let link = self
             .links
             .get(&(ticket.local, ticket.remote))
@@ -158,6 +175,22 @@ impl Host {
             "Fabric circuit breaker hold interval has not elapsed"
         );
         link.disabled.send_replace(None);
+        // A live sibling can already have a pending Demand. It will not
+        // send another copy merely because this path recovered.
+        let mut previous = None;
+        for (&(local, _), other) in &self.links {
+            if other.egress == link.egress && previous != Some(local) {
+                previous = Some(local);
+                let updates = self
+                    .owner(local)
+                    .and_then(|router| router.borrow_mut().resume_admissions());
+                if let Err(error) =
+                    updates.and_then(|updates| self.drain(local, updates, &mut emit))
+                {
+                    emit(local, Event::Failure(error));
+                }
+            }
+        }
         Ok(())
     }
 

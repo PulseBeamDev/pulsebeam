@@ -580,6 +580,31 @@ fn live_demand_replaces_a_complete_pair_at_capacity_and_rejects_reuse() {
 }
 
 #[test]
+fn shared_egress_waits_for_each_failed_neighbor_not_each_source() {
+    use std::time::Duration;
+    let path = Admission::default();
+    let mut a = Path {
+        stopped: path.clone(),
+        restriction: None,
+    };
+    let mut b = Path {
+        stopped: path,
+        restriction: None,
+    };
+    for _ in 0..2 {
+        a.stop(Duration::ZERO);
+    }
+    assert!(b.blocked());
+    b.stop(Duration::ZERO);
+    assert!(a.requalify());
+    assert!(a.requalify());
+    assert!(a.blocked());
+    assert!(b.requalify());
+    assert!(!a.blocked());
+    assert!(!b.blocked());
+}
+
+#[test]
 fn video_fanout_prunes_per_child_and_rechecks_selection_before_sealing() {
     let mut region = Region::new(
         Roster::new(&[1, 2, 3], &[(1, 2), (1, 3)], &[]).unwrap(),
@@ -617,6 +642,9 @@ fn video_fanout_prunes_per_child_and_rechecks_selection_before_sealing() {
     };
     let a = region.session(2).unwrap();
     let b = region.session(3).unwrap();
+    let path = Admission::default();
+    demands.share_path(a.peer(), path.clone());
+    demands.share_path(b.peer(), path);
     for (key, mask) in [(a, 1), (b, 2)] {
         demands
             .receive(
@@ -711,7 +739,7 @@ fn video_fanout_prunes_per_child_and_rechecks_selection_before_sealing() {
         .unwrap()
         .primary;
     assert_eq!(
-        demands.restrict(a, primary, std::time::Duration::from_secs(1)),
+        demands.restrict(a, primary, std::time::Duration::ZERO),
         Some(P)
     );
     assert_eq!(
@@ -720,6 +748,43 @@ fn video_fanout_prunes_per_child_and_rechecks_selection_before_sealing() {
     );
     assert!(demands.child(P, Port::Peer(a)).is_none());
     assert_eq!(demands.child(P, Port::Peer(b)).unwrap().selection, 4);
+    let replace = Demand {
+        primary_ssrc: 0x80000003,
+        ..request(2)
+    };
+    demands
+        .receive(&declarations, b, sessions.get_mut(&b).unwrap(), replace)
+        .unwrap();
+    assert_eq!(
+        single(demands.reconcile(&declarations, [], &mut sessions, false)),
+        Change::Publisher(P, 0)
+    );
+    assert!(demands.child(P, Port::Peer(b)).is_none());
+    demands
+        .receive(
+            &declarations,
+            a,
+            sessions.get_mut(&a).unwrap(),
+            Demand {
+                declaration_id: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(demands.requalify(a.peer()));
+    assert_eq!(
+        single(demands.reconcile(&declarations, [], &mut sessions, false)),
+        Change::Publisher(P, 2)
+    );
+    assert_eq!(
+        demands
+            .child(P, Port::Peer(b))
+            .unwrap()
+            .binding
+            .unwrap()
+            .primary,
+        replace.primary_ssrc
+    );
 }
 
 #[test]

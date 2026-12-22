@@ -223,6 +223,16 @@ impl Routing {
             .open(&mut self.sessions, key, from, bytes, self.budget)
     }
 
+    pub(super) fn share_path(&mut self, peer: u64, path: demand::Admission) {
+        self.demands.share_path(peer, path);
+    }
+
+    pub(super) fn resume_admissions(&mut self) -> Result<Updates, Error> {
+        let mut updates = Updates::default();
+        self.aggregate(&mut updates, None);
+        self.dispatch(updates)
+    }
+
     pub(super) fn requalify(&mut self, peer: u64) -> bool {
         self.region.session(peer).is_none() && self.demands.requalify(peer)
     }
