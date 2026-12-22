@@ -6,6 +6,7 @@ use prost::Message;
 use pulsebeam_core::fabric::canonical::Budget;
 
 pub mod session;
+pub mod topology;
 
 mod wire {
     tonic::include_proto!("pulsebeam.fabric.v0");
@@ -30,6 +31,22 @@ pub enum Error {
 
 fn ordered(ids: &[u64]) -> bool {
     !ids.contains(&0) && ids.iter().is_sorted_by(|a, b| a < b)
+}
+
+impl Links {
+    fn validate(&self) -> Result<(), Error> {
+        (self.owner != 0
+            && self.incarnation != 0
+            && self.serial != 0
+            && ordered(&self.neighbor)
+            && !self.neighbor.contains(&self.owner)
+            && ordered(&self.attachment)
+            && !self.attachment.contains(&self.owner)
+            && (self.cost.is_empty() || self.cost.len() == self.neighbor.len())
+            && self.cost.iter().all(|&c| u16::try_from(c).is_ok()))
+        .then_some(())
+        .ok_or(Error::InvalidLinks)
+    }
 }
 
 fn valid_name(namespace: &str, key: &str, expression: bool) -> bool {
@@ -63,17 +80,7 @@ fn validate(body: &Body) -> Result<(), Error> {
             Ok(())
         }
         Body::Alive(_) => Ok(()),
-        Body::Links(l) => (l.owner != 0
-            && l.incarnation != 0
-            && l.serial != 0
-            && ordered(&l.neighbor)
-            && !l.neighbor.contains(&l.owner)
-            && ordered(&l.attachment)
-            && !l.attachment.contains(&l.owner)
-            && (l.cost.is_empty() || l.cost.len() == l.neighbor.len())
-            && l.cost.iter().all(|&c| u16::try_from(c).is_ok()))
-        .then_some(())
-        .ok_or(Error::InvalidLinks),
+        Body::Links(l) => l.validate(),
         Body::Interest(i) => (i.owner != 0
             && matches!(i.publication_id.len(), 0 | 16)
             && valid_name(&i.namespace_id, &i.expression, i.publication_id.is_empty()))

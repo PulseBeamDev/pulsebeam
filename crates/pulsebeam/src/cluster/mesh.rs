@@ -14,7 +14,7 @@ use super::{MAX_PROVISIONED_PEERS, declarations::Role};
 
 mod exchange;
 mod lifecycle;
-mod search;
+pub(super) mod search;
 #[cfg(not(all(test, feature = "cluster-tests")))]
 pub(crate) use exchange::{Exchange, Outbound};
 
