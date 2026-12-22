@@ -27,7 +27,7 @@ mod ordered;
 mod picture;
 pub use picture::{PublisherPicture, PublishingEdge};
 mod udp;
-use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
+pub use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
 pub use udp::SubmissionResult;
 #[cfg(test)]
 mod tests;

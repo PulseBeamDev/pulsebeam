@@ -3,7 +3,7 @@ use pulsebeam::cluster::fabric::{
     edge::{Change, Target},
     interest::Port,
     provision::{Event, Host, Id},
-    routing::{Input, Output},
+    routing::{Input, Need, Output, PublisherPicture},
     session::fixture::simulated_pair,
 };
 use pulsebeam::entity::{ProjectRoomKey, SourceName, TrackPattern, TrackScope};
@@ -124,6 +124,7 @@ async fn exercise(
     let delivered = RefCell::new(Vec::new());
     let installed = Cell::new(None);
     let cutoffs = RefCell::new(Vec::new());
+    let pictures = RefCell::new(Vec::<PublisherPicture>::new());
     let observed = RefCell::new(Vec::new());
     let channel = PrimaryRtp::new(
         123,
@@ -146,6 +147,17 @@ async fn exercise(
     let emit = |owner, event: Event<'_>| {
         assert_eq!(owner, local);
         match event {
+            Event::Control(Output::Picture(command)) => {
+                assert_eq!((command.publication(), source.profile), (own, Profile::Av1));
+                assert!(command.is_live());
+                assert!(
+                    !pictures
+                        .borrow()
+                        .iter()
+                        .any(|queued| queued.is_live() && queued.need() == command.need())
+                );
+                pictures.borrow_mut().push(command);
+            }
             Event::Control(Output::Publisher(p, m)) => {
                 assert_eq!(p, own);
                 mask.set(m);
@@ -258,6 +270,25 @@ async fn exercise(
         progress.notify_one();
     };
     let submit = |input| host.submit(local, input, emit).unwrap();
+    let feedback = async |generation: usize| {
+        let prior = generation * 2;
+        if peer.profile.is_video() {
+            let cutoff = cutoffs.borrow()[generation].clone();
+            for need in [Need::Loss, Need::Refresh, Need::Loss, Need::Refresh] {
+                assert!(cutoff.request_picture(need, || true));
+            }
+        }
+        if source.profile.is_video() {
+            while pictures.borrow().len() < prior + 2 {
+                progress.notified().await;
+            }
+            let commands = pictures.borrow();
+            assert_eq!(commands.len(), prior + 2);
+            assert!(commands[..prior].iter().all(|command| !command.is_live()));
+            assert!(commands[prior..].iter().all(PublisherPicture::is_live));
+            assert_ne!(commands[prior].need(), commands[prior + 1].need());
+        }
+    };
     let original_times = [const { std::cell::OnceCell::new() }; 2];
     let send = |n: u32| {
         if source.profile == Profile::Opaque {
@@ -395,6 +426,7 @@ async fn exercise(
             progress.notified().await;
         }
         assert!(cutoffs.borrow()[0].is_live());
+        feedback(0).await;
         barrier.wait().await;
         if index == 0 {
             set_pair(ips[0], ips[1], Path::Held)?;
@@ -406,6 +438,8 @@ async fn exercise(
             progress.notified().await;
         }
         let detection = elapsed() - start;
+        assert!(pictures.borrow().iter().all(|command| !command.is_live()));
+        assert!(!cutoffs.borrow()[0].request_picture(Need::Loss, || true));
         assert!(!cutoffs.borrow()[0].is_live());
         assert!((Duration::from_secs(4)..=Duration::from_millis(5100)).contains(&detection));
         assert!(router().region().session(remote).is_none());
@@ -482,6 +516,8 @@ async fn exercise(
         });
         barrier.wait().await;
         assert!(cutoffs.borrow()[1].is_live());
+        feedback(1).await;
+        barrier.wait().await;
         if peer.profile == Profile::Opus {
             submit(Input::Release(viewer));
         } else {
@@ -498,6 +534,8 @@ async fn exercise(
         assert!(visible.get());
         assert!(router().demands().upstream(other).is_none());
         assert!(router().demands().child(own, Port::Peer(fresh)).is_none());
+        assert!(pictures.borrow().iter().all(|command| !command.is_live()));
+        assert!(!cutoffs.borrow()[1].request_picture(Need::Refresh, || true));
         assert!(
             router()
                 .declarations()
