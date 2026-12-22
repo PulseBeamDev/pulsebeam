@@ -1,5 +1,18 @@
 use super::*;
 mod member;
+struct Publisher(
+    pulsebeam_core::identity::PublicationId,
+    pulsebeam_core::fabric::Profile,
+);
+impl crate::cluster::fabric::provision::OriginAuthority for Publisher {
+    fn can_publish(
+        &self,
+        id: pulsebeam_core::identity::PublicationId,
+        profile: pulsebeam_core::fabric::Profile,
+    ) -> bool {
+        self.0 == id && self.1 == profile
+    }
+}
 use super::fixture::identities;
 use crate::cluster::fabric::{Demand, Links};
 use pulsebeam_runtime::{
@@ -908,22 +921,28 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
         let subscribe =
             |id, mask| Input::Acquire(viewer, Grant::subscribe(select(id), target, mask, |_| true));
         let scenario = async {
-            for (host, owner, id, profile) in [
-                (&left, a, sent, packet.profile),
-                (&right, c, back, reply.profile),
-            ] {
-                host.submit(
-                    owner,
-                    Input::Publish {
-                        id,
-                        profile,
-                        namespace: "a".into(),
-                        key: "same/key".into(),
-                    },
+            let publish = |id, profile| Input::Publish {
+                id,
+                profile,
+                namespace: "a".into(),
+                key: "same/key".into(),
+            };
+            let outbound = left
+                .publish(
+                    low,
+                    publish(sent, packet.profile),
+                    Publisher(sent, packet.profile),
                     emit,
                 )
                 .unwrap();
-            }
+            let inbound = right
+                .publish(
+                    gateway,
+                    publish(back, reply.profile),
+                    Publisher(back, reply.profile),
+                    emit,
+                )
+                .unwrap();
             right
                 .submit(
                     c,
@@ -942,20 +961,8 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                 progress.notified().await;
             }
             let session = left.router(low).unwrap().region().session(b).unwrap();
-            let outbound = left
-                .router(low)
-                .unwrap()
-                .declarations()
-                .publisher(sent)
-                .unwrap();
-            let inbound = right
-                .router(gateway)
-                .unwrap()
-                .declarations()
-                .publisher(back)
-                .unwrap();
-            left.originate(a, &outbound, &image(packet), emit).unwrap();
-            right.originate(c, &inbound, &image(reply), emit).unwrap();
+            outbound.offer(image(packet), Instant::now()).unwrap();
+            inbound.offer(image(reply), Instant::now()).unwrap();
             while arrivals.borrow().len() < 3 || copies.borrow().len() < 2 {
                 progress.notified().await;
             }
@@ -998,7 +1005,7 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                 position: 2u32.into(),
                 ..packet
             };
-            left.originate(a, &outbound, &image(during), emit).unwrap();
+            outbound.offer(image(during), Instant::now()).unwrap();
             while arrivals.borrow().len() < 4 {
                 progress.notified().await;
             }
@@ -1036,7 +1043,7 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                 }
                 assert_eq!(*pictures.borrow(), [Need::Loss, Need::Refresh]);
             }
-            left.originate(a, &outbound, &image(after), emit).unwrap();
+            outbound.offer(image(after), Instant::now()).unwrap();
             while arrivals.borrow().len() < 6 || copies.borrow().len() < 4 {
                 progress.notified().await;
             }
@@ -1152,12 +1159,12 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                     [Need::Loss, Need::Refresh, Need::Refresh]
                 );
             }
-            left.originate(a, &outbound, &image(after), emit).unwrap();
+            outbound.offer(image(after), Instant::now()).unwrap();
             let fresh = Original {
                 position: 4u32.into(),
                 ..packet
             };
-            left.originate(a, &outbound, &image(fresh), emit).unwrap();
+            outbound.offer(image(fresh), Instant::now()).unwrap();
             // The repeated original must not consume a transmission on the new
             // association. Only the fresh original crosses, once for both viewers.
             while arrivals.borrow().len() < 8 || copies.borrow().len() < 5 {

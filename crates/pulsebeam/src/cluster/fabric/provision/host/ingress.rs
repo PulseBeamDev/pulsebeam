@@ -1,7 +1,8 @@
 //! Only the member driver mutates routing. An endpoint can offer immutable
 //! originals, never choose a router or registration on a per-packet basis.
-use super::{Event, Host, Id, OwnedPacket, PublicationId, PublisherCutoff};
+use super::{Error, Event, Host, Id, Input, OwnedPacket, PublicationId, PublisherCutoff};
 use crate::cluster::fabric::Budget;
+use pulsebeam_core::fabric::Profile;
 use pulsebeam_runtime::{sync::mpsc, time::Instant};
 use std::cell::Cell;
 
@@ -14,12 +15,16 @@ type SharedOrigin = std::sync::Arc<Origin>;
 pub const MAX_AGE: std::time::Duration = std::time::Duration::from_millis(120);
 
 pub trait OriginAuthority: Send + Sync + 'static {
-    fn permits(&self, publication: PublicationId, image: &OwnedPacket) -> bool;
+    fn can_publish(&self, publication: PublicationId, profile: Profile) -> bool;
+    fn accepts_image(&self, _: &OwnedPacket) -> bool {
+        true
+    }
 }
 
 struct Origin {
     local: u64,
     publisher: PublisherCutoff,
+    profile: Profile,
     authority: Box<dyn OriginAuthority>,
 }
 
@@ -35,10 +40,12 @@ impl Pending {
         now >= self.arrival
             && now.duration_since(self.arrival) < MAX_AGE
             && self.origin.publisher.is_live()
+            && self.image.header().profile == self.origin.profile
             && self
                 .origin
                 .authority
-                .permits(self.origin.publisher.publication(), &self.image)
+                .can_publish(self.origin.publisher.publication(), self.origin.profile)
+            && self.origin.authority.accepts_image(&self.image)
     }
 }
 
@@ -56,6 +63,10 @@ pub enum Refusal {
 }
 
 impl Ingress {
+    pub fn registration(&self) -> &PublisherCutoff {
+        &self.origin.publisher
+    }
+
     /// A complete application datagram, not an inner RTP fragment.
     /// The routing owner stamps its own clock after admission.
     pub fn offer_datagram(
@@ -120,19 +131,37 @@ impl Queue {
 }
 
 impl Host {
-    pub fn ingress(
+    /// Capture the exact installation before dispatching callbacks. A nested
+    /// withdrawal or republication must not transfer this worker to a new owner.
+    pub fn publish(
         &self,
         local: Id,
-        publisher: PublisherCutoff,
+        input: Input<'_>,
         authority: impl OriginAuthority,
-    ) -> Option<Ingress> {
-        if !self.router(local)?.declarations().owns(&publisher) || self.ingress.sender.is_closed() {
-            return None;
+        mut emit: impl FnMut(u64, Event<'_>),
+    ) -> Result<Ingress, Error> {
+        let Input::Publish { id, profile, .. } = input else {
+            return Err(Error::UnexpectedRecord);
+        };
+        if self.ingress.sender.is_closed() || !authority.can_publish(id, profile) {
+            return Err(Error::PublisherDenied);
         }
-        Some(Ingress {
+        let local = local.0.get();
+        let (updates, publisher) = {
+            let mut router = self.owner(local)?.borrow_mut();
+            let updates = router.submit(input)?;
+            let publisher = router
+                .declarations()
+                .publisher(id)
+                .ok_or(Error::PublisherDenied)?;
+            (updates, publisher)
+        };
+        self.drain(local, updates, &mut emit)?;
+        Ok(Ingress {
             origin: SharedOrigin::new(Origin {
-                local: local.0.get(),
+                local,
                 publisher,
+                profile,
                 authority: Box::new(authority),
             }),
             budget: self.ingress.budget,

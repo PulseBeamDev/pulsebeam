@@ -430,15 +430,19 @@ impl Source {
 }
 
 impl crate::cluster::fabric::provision::OriginAuthority for Source {
-    fn permits(
+    fn can_publish(
         &self,
         publication: pulsebeam_core::identity::PublicationId,
-        image: &OwnedPacket,
+        profile: Profile,
     ) -> bool {
         !self.is_imported()
             && self.publication().publication_id() == publication
+            && self.profile() == profile
             && self.authorized()
-            && self.accepts(image)
+    }
+
+    fn accepts_image(&self, image: &OwnedPacket) -> bool {
+        self.accepts(image)
     }
 }
 

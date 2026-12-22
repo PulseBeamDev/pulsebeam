@@ -134,6 +134,7 @@ pub enum Error {
     InvalidSelection,
     InvalidPacket(pulsebeam_core::fabric::WireError),
     UnauthorizedNamespace,
+    PublisherDenied,
 }
 
 #[derive(Clone)]

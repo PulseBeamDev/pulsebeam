@@ -276,23 +276,21 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
             }
             other => panic!("{other:?}"),
         };
-        host.submit(
-            origin,
-            Input::Publish {
-                id: publication,
-                namespace: "allowed".into(),
-                key: "events/x".into(),
-                profile: packet.header().profile,
-            },
-            &mut emit,
-        )
-        .unwrap();
-        let publisher = host
-            .router(id(origin))
-            .unwrap()
-            .declarations()
-            .publisher(publication)
+        let (_guard, grant) = pulsebeam_runtime::sync::watch::channel(true);
+        let ingress = host
+            .publish(
+                id(origin),
+                Input::Publish {
+                    id: publication,
+                    namespace: "allowed".into(),
+                    key: "events/x".into(),
+                    profile: packet.header().profile,
+                },
+                Authority(grant),
+                &mut emit,
+            )
             .unwrap();
+        let publisher = ingress.registration().clone();
         host.submit(
             leaf,
             Input::Acquire(observer, Grant::observe(selector.clone(), |_| true)),
@@ -348,10 +346,6 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
                 pulsebeam_core::fabric::WireError::Header
             ))
         ));
-        let (_guard, grant) = pulsebeam_runtime::sync::watch::channel(true);
-        let ingress = host
-            .ingress(id(origin), publisher.clone(), Authority(grant))
-            .unwrap();
         for (payload, expected) in [
             (&[][..], pulsebeam_core::fabric::WireError::PayloadLength),
             (&[0; 1193][..], pulsebeam_core::fabric::WireError::Oversize),
@@ -416,7 +410,7 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
 
 struct Authority(pulsebeam_runtime::sync::watch::Receiver<bool>);
 impl OriginAuthority for Authority {
-    fn permits(&self, _: PublicationId, _: &pulsebeam_core::fabric::OwnedPacket) -> bool {
+    fn can_publish(&self, _: PublicationId, _: Profile) -> bool {
         *self.0.borrow()
     }
 }
@@ -443,24 +437,27 @@ async fn worker_ingress_rechecks_queued_authority_and_age_before_admission() {
     .await
     .unwrap();
     let publication = PublicationId::mint();
-    let register = || {
-        host.submit(
-            1,
-            Input::Publish {
-                id: publication,
-                namespace: "allowed".into(),
-                key: "voice".into(),
-                profile: Profile::Opus,
-            },
-            |_, _| {},
-        )
-        .unwrap();
+    let declaration = || Input::Publish {
+        id: publication,
+        namespace: "allowed".into(),
+        key: "voice".into(),
+        profile: Profile::Opus,
+    };
+    let (allowed, grant) = watch::channel(false);
+    let register = || host.publish(id(1), declaration(), Authority(grant.clone()), |_, _| {});
+    assert!(matches!(
+        host.submit(1, declaration(), |_, _| {}),
+        Err(Error::UnexpectedRecord)
+    ));
+    assert!(matches!(register(), Err(Error::PublisherDenied)));
+    assert!(
         host.router(id(1))
             .unwrap()
             .declarations()
             .publisher(publication)
-            .unwrap()
-    };
+            .is_none()
+    );
+    allowed.send_replace(true);
     let packet = |n: u32| {
         FabricPacket::new(
             Header {
@@ -475,11 +472,8 @@ async fn worker_ingress_rechecks_queued_authority_and_age_before_admission() {
         .unwrap()
         .copy_payload()
     };
-    let (allowed, grant) = watch::channel(true);
-    let old = register();
-    let retired = host
-        .ingress(id(1), old.clone(), Authority(grant.clone()))
-        .unwrap();
+    let retired = register().unwrap();
+    let old = retired.registration().clone();
     pulsebeam_runtime::time::sleep(MAX_AGE).await;
     retired.offer(packet(1), Instant::now()).unwrap();
     host.submit(1, Input::Unpublish(old), |_, _| {}).unwrap();
@@ -487,10 +481,6 @@ async fn worker_ingress_rechecks_queued_authority_and_age_before_admission() {
         retired.offer(packet(1), Instant::now()),
         Err(Refusal::Inactive)
     );
-    let current = register();
-    let port = host
-        .ingress(id(1), current.clone(), Authority(grant))
-        .unwrap();
     host.submit(
         1,
         Input::Acquire(
@@ -505,14 +495,41 @@ async fn worker_ingress_rechecks_queued_authority_and_age_before_admission() {
         |_, _| {},
     )
     .unwrap();
+    let mut replacement = None;
+    let interrupted = host
+        .publish(
+            id(1),
+            declaration(),
+            Authority(grant.clone()),
+            |owner, event| {
+                use crate::cluster::fabric::{edge::Change, routing::Output};
+                if let Event::Control(Output::Local(Change::Available(_))) = event {
+                    let first = host
+                        .router(id(owner))
+                        .unwrap()
+                        .declarations()
+                        .publisher(publication)
+                        .unwrap();
+                    host.submit(owner, Input::Unpublish(first), |_, _| {})
+                        .unwrap();
+                    replacement = Some(register().unwrap());
+                }
+            },
+        )
+        .unwrap();
+    let port = replacement.unwrap();
+    assert_eq!(
+        interrupted.offer(packet(2), Instant::now()),
+        Err(Refusal::Inactive)
+    );
+    assert_eq!(
+        port.offer_datagram(2u32.into(), b"wrong profile", Instant::now()),
+        Err(Refusal::Inactive)
+    );
     let age = MAX_AGE - Duration::from_millis(1);
     port.offer(packet(2), Instant::now() - age).unwrap();
     pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
-    let (revoke, denied) = watch::channel(true);
-    let denied = host.ingress(id(1), current, Authority(denied)).unwrap();
-    denied.offer(packet(3), Instant::now()).unwrap();
-    revoke.send_replace(false);
-    for n in 4..=8 {
+    for n in 3..=8 {
         port.offer(packet(n), Instant::now()).unwrap();
     }
     assert_eq!(port.offer(packet(9), Instant::now()), Err(Refusal::Full));
@@ -523,15 +540,17 @@ async fn worker_ingress_rechecks_queued_authority_and_age_before_admission() {
             panic!("{event:?}")
         };
         delivered.push(packet.header().timestamp);
-        if packet.header().timestamp == 8 {
-            stop.cancel();
+        if packet.header().timestamp == 7 {
+            allowed.send_replace(false);
         }
     });
-    pulsebeam_runtime::time::timeout(Duration::from_secs(1), driver)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(delivered, [4, 5, 6, 7, 8]);
+    let (result, ()) = pulsebeam_runtime::join!(driver, async {
+        pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
+        stop.cancel();
+    });
+    result.unwrap();
+    assert_eq!(delivered, [3, 4, 5, 6, 7]);
+    allowed.send_replace(true);
     assert_eq!(
         port.offer(packet(9), Instant::now()),
         Err(Refusal::Inactive)

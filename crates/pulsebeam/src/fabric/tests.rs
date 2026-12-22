@@ -187,11 +187,13 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
     };
     let ticket = *ticket;
     use crate::cluster::fabric::provision::OriginAuthority;
-    assert!(publisher.origin().permits(id, &packet(1, None).image));
+    assert!(publisher.origin().can_publish(id, Profile::H264));
+    assert!(!publisher.origin().can_publish(id, Profile::Av1));
+    assert!(publisher.origin().accepts_image(&packet(1, None).image));
     assert!(
         !publisher
             .origin()
-            .permits(publication().publication_id(), &packet(1, None).image)
+            .can_publish(publication().publication_id(), Profile::H264)
     );
     let registration = router.declarations().publisher(id).unwrap();
     let install = |router: &mut Routing, delivery, position| {
@@ -305,7 +307,7 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
         "retired contributor woke the publisher"
     );
     publisher.fence();
-    assert!(!publisher.origin().permits(id, &packet(5, None).image));
+    assert!(!publisher.origin().can_publish(id, Profile::H264));
 }
 
 #[test]

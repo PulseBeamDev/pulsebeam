@@ -372,7 +372,11 @@ impl Host {
     ) -> Result<(), Error> {
         if matches!(
             input,
-            Input::Handoff(..) | Input::Attachments(_) | Input::Record(..) | Input::Disconnected(_)
+            Input::Publish { .. }
+                | Input::Handoff(..)
+                | Input::Attachments(_)
+                | Input::Record(..)
+                | Input::Disconnected(_)
         ) {
             return Err(Error::UnexpectedRecord);
         }
@@ -485,7 +489,7 @@ impl Host {
         }
     }
 
-    pub(in crate::cluster::fabric) fn originate(
+    pub(super) fn originate(
         &self,
         local: u64,
         publisher: &PublisherCutoff,

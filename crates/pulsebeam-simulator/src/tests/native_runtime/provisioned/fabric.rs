@@ -98,12 +98,8 @@ fn duplex(profiles: [(TrackKind, Profile); 2]) -> anyhow::Result<()> {
 }
 
 impl OriginAuthority for Publication {
-    fn permits(
-        &self,
-        publication: PublicationId,
-        image: &pulsebeam_core::fabric::OwnedPacket,
-    ) -> bool {
-        self.key.publication_id() == publication && self.profile == image.header().profile
+    fn can_publish(&self, publication: PublicationId, profile: Profile) -> bool {
+        self.key.publication_id() == publication && self.profile == profile
     }
 }
 
@@ -392,9 +388,14 @@ async fn exercise(
             "label": peer.name.track_id.as_str()
         }]))?;
         let permits = move |name, key| name == peer.name && key == peer.key;
-        submit(source.name.publish(source.key, source.profile).unwrap());
-        let publisher = router().declarations().publisher(own).unwrap();
-        let publisher = host.ingress(id, publisher, source).unwrap();
+        let publisher = host
+            .publish(
+                id,
+                source.name.publish(source.key, source.profile).unwrap(),
+                source,
+                emit,
+            )
+            .unwrap();
         let send = |n| send(&publisher, n);
         let discovery = TrackPattern::default()
             .observe(
