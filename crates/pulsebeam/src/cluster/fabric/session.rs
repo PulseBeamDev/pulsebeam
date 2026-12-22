@@ -12,6 +12,10 @@ use pulsebeam_runtime::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     time::{Duration, Instant, timeout_at},
 };
+use pulsebeam_transport::dtls_srtp::wan::{
+    Limits,
+    fabric::{Association, Role as MediaRole},
+};
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
     client::{Resumption, WebPkiServerVerifier},
@@ -23,6 +27,7 @@ use rustls::{
 };
 use std::net::SocketAddr;
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
+use zeroize::Zeroizing;
 
 #[derive(Clone, Copy)]
 pub struct Router {
@@ -277,7 +282,7 @@ fn exporter_context(client: Router, server: Router) -> [u8; 24] {
 
 impl Session {
     /// Export into the association owner's buffer exactly once, in TLS role order.
-    pub fn export_srtp(&mut self, output: &mut [u8; 56]) -> Result<()> {
+    fn export_srtp(&mut self, output: &mut [u8; 56]) -> Result<()> {
         ensure!(
             !self.exported && Instant::now().duration_since(self.activated) < self.policy.silence,
             "association unavailable"
@@ -300,33 +305,61 @@ impl Session {
         Ok(())
     }
 
+    fn association(&mut self, active: usize, epoch: usize) -> Result<Association> {
+        let mut material = Zeroizing::new([0; 56]);
+        self.export_srtp(&mut material)?;
+        let role = match self.stream {
+            TlsStream::Client(_) => MediaRole::Client,
+            TlsStream::Server(_) => MediaRole::Server,
+        };
+        let limits = Limits {
+            packet_budget: self.policy.ceiling,
+            active_bindings: active,
+            epoch_bindings: epoch,
+        };
+        Association::new(&material, role, self.remote_udp(), limits)
+            .map_err(|error| anyhow::anyhow!("Fabric media setup: {error:?}"))
+    }
+
+    /// The UDP owner borrows the only association. Control failure cancels
+    /// the owner, including pending writes, before another epoch can start.
+    pub async fn run_protected(
+        mut self,
+        active_ssrcs: usize,
+        epoch_ssrcs: usize,
+        output: mpsc::Receiver<Body>,
+        apply: impl FnMut(Body) -> Result<()>,
+        media: impl AsyncFnOnce(&mut Association) -> Result<()>,
+    ) -> Result<()> {
+        let mut association = self.association(active_ssrcs, epoch_ssrcs)?;
+        pulsebeam_runtime::select! {
+            biased;
+            result = self.run(output, apply) => result,
+            result = media(&mut association) => result,
+        }
+    }
+
     pub fn remote_udp(&self) -> SocketAddr {
         SocketAddr::new(self.policy.remote.ip(), self.policy.peer.udp_port.get())
     }
 
     /// The consumer must synchronously validate ordered state or reject it.
-    /// Dropping this future closes the connection and releases the session slot.
-    pub async fn run(
-        self,
+    async fn run(
+        &mut self,
         mut output: mpsc::Receiver<Body>,
         mut apply: impl FnMut(Body) -> Result<()>,
     ) -> Result<()> {
-        let Self {
-            stream,
-            mut inbound,
-            policy,
-            activated,
-            _slot,
-            ..
-        } = self;
-        let (mut reader, mut writer) = split(stream);
+        let policy = self.policy;
+        let activated = self.activated;
+        let inbound = &mut self.inbound;
+        let (mut reader, mut writer) = split(&mut self.stream);
         let receive = async {
             let mut last = activated;
             loop {
                 let due = last
                     .checked_add(policy.silence)
                     .context("silence deadline overflow")?;
-                let record = timeout_at(due, read_frame(&mut reader, &mut inbound))
+                let record = timeout_at(due, read_frame(&mut reader, inbound))
                     .await
                     .context("control silence")??;
                 let now = Instant::now();

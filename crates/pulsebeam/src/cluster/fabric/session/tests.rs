@@ -150,6 +150,150 @@ async fn fresh_mutual_tls_binds_one_export_and_transfers_ordered_frames() {
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
+    use pulsebeam_core::fabric::{
+        Profile,
+        canonical::{Binding, Dependencies, Original, Position},
+    };
+    use pulsebeam_transport::dtls_srtp::wan::Direction;
+    use std::net::UdpSocket;
+
+    let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
+    let (mut client, mut server) = neighbors(listener.local_addr().unwrap(), false, false).unwrap();
+    let left = UdpSocket::bind("[::1]:0").unwrap();
+    let right = UdpSocket::bind("[::1]:0").unwrap();
+    for sock in [&left, &right] {
+        sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    }
+    let client_port = NonZeroU16::new(left.local_addr().unwrap().port()).unwrap();
+    let server_port = NonZeroU16::new(right.local_addr().unwrap().port()).unwrap();
+    client.policy.local.udp_port = client_port;
+    server.policy.peer.udp_port = client_port;
+    server.policy.local.udp_port = server_port;
+    client.policy.peer.udp_port = server_port;
+    let mut old = [None, None];
+    for _ in 0..2 {
+        let (a, b) = pair(&listener, &client, &server).await;
+        let mut b = b.unwrap();
+        let mut remote = b.association(4, 8).unwrap();
+        let (_keep, rx) = mpsc::channel(1);
+        a.unwrap()
+            .run_protected(
+                4,
+                8,
+                rx,
+                |_| Ok(()),
+                async |local| {
+                    let deliver =
+                        |sender: &mut Association,
+                         receiver: &mut Association,
+                         src: &UdpSocket,
+                         dst: &UdpSocket,
+                         previous: &mut Option<(Vec<u8>, Vec<u8>)>| {
+                            let binding = Binding {
+                                profile: Profile::Opus,
+                                primary: receiver.reporter() + 1,
+                                repair: None,
+                            };
+                            receiver.install(Direction::Receive, binding).unwrap();
+                            sender.install(Direction::Send, binding).unwrap();
+                            let peer = sender.peer();
+                            let transmit = |bytes: &[u8]| {
+                                assert_eq!(src.send_to(bytes, peer).unwrap(), bytes.len());
+                                let mut buffer = [0; 1232];
+                                let (len, from) = dst.recv_from(&mut buffer).unwrap();
+                                assert_eq!(from, src.local_addr().unwrap());
+                                (from, buffer.get(..len).unwrap().to_vec())
+                            };
+                            if let Some((rtp, rtcp)) = previous.take() {
+                                let (from, wire) = transmit(&rtp);
+                                assert!(receiver.open_rtp(from, &wire).is_err());
+                                let (from, wire) = transmit(&rtcp);
+                                assert!(receiver.open_rtcp(from, &wire).is_err());
+                            }
+                            let original = Original {
+                                position: Position::new(8).unwrap(),
+                                profile: Profile::Opus,
+                                marker: true,
+                                timestamp: 700,
+                                dd: Dependencies::NONE,
+                                payload: b"voice",
+                            };
+                            let rtp = sender.seal_rtp(binding.primary, original, None).unwrap();
+                            let (from, wire) = transmit(&rtp.bytes);
+                            let clear = receiver.open_rtp(from, &wire).unwrap();
+                            assert_eq!(clear.index, rtp.index);
+                            assert_eq!(
+                                binding.decode(Budget::MAX, &clear.bytes).unwrap().0,
+                                original
+                            );
+                            assert!(receiver.open_rtp(from, &wire).is_err());
+                            let id = sender.reporter().to_be_bytes();
+                            let report = [
+                                [0x80, 201, 0, 1],
+                                id,
+                                [0x81, 202, 0, 2],
+                                id,
+                                [1, 1, b'x', 0],
+                            ]
+                            .concat();
+                            let rtcp = sender.seal_rtcp(&report).unwrap();
+                            let (from, wire) = transmit(&rtcp.bytes);
+                            let clear = receiver.open_rtcp(from, &wire).unwrap();
+                            assert_eq!(clear.index, 0);
+                            assert_eq!(clear.bytes, report);
+                            assert!(receiver.open_rtcp(from, &wire).is_err());
+                            *previous = Some((rtp.bytes, rtcp.bytes));
+                        };
+                    let [forward, reverse] = &mut old;
+                    deliver(local, &mut remote, &left, &right, forward);
+                    deliver(&mut remote, local, &right, &left, reverse);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn control_eof_cancels_media_before_the_session_slot_reopens() {
+    let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
+    let (client, server) = neighbors(listener.local_addr().unwrap(), false, false).unwrap();
+    let (a, b) = pair(&listener, &client, &server).await;
+    let (_keep, rx) = mpsc::channel(1);
+    let (started, ready) = pulsebeam_runtime::sync::oneshot::channel();
+    let (pending, mut cancelled) = pulsebeam_runtime::sync::oneshot::channel::<()>();
+    let running = a.unwrap().run_protected(
+        2,
+        4,
+        rx,
+        |_| Ok(()),
+        async move |media| {
+            assert_eq!(media.reporter(), 1);
+            started.send(()).unwrap();
+            let _pending = pending;
+            std::future::pending().await
+        },
+    );
+    let (closed, ()) = timeout(Duration::from_secs(2), async {
+        pulsebeam_runtime::join!(running, async {
+            ready.await.unwrap();
+            assert!(client.dial().await.is_err());
+            drop(b.unwrap());
+        })
+    })
+    .await
+    .unwrap();
+    assert!(closed.is_err());
+    assert!(matches!(
+        cancelled.try_recv(),
+        Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
+    ));
+    assert_eq!(client.slot.available_permits(), 1);
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn setup_deadline_survives_tls_and_partial_hello() {
     let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
     let (client, server) = neighbors(listener.local_addr().unwrap(), false, false).unwrap();
@@ -192,7 +336,7 @@ async fn outbound_alive_and_inbound_partial_frame_do_not_renew_silence() {
     let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
     let (client, server) = neighbors(listener.local_addr().unwrap(), false, false).unwrap();
     let (a, b) = pair(&listener, &client, &server).await;
-    let a = a.unwrap();
+    let mut a = a.unwrap();
     let mut b = b.unwrap();
     let due = a.activated.checked_add(a.policy.silence).unwrap();
     let (_keep, rx) = mpsc::channel(1);

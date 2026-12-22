@@ -3823,6 +3823,7 @@ dependencies = [
  "utoipa",
  "uuid",
  "vstd",
+ "zeroize",
 ]
 
 [[package]]
