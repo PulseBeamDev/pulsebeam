@@ -92,7 +92,7 @@ async fn pair(
     client: &Neighbor,
     server: &Neighbor,
 ) -> (Result<Session>, Result<Session>) {
-    pulsebeam_runtime::join!(client.dial(), async {
+    pulsebeam_runtime::join!(client.dial(client.policy.remote.ip()), async {
         let (tcp, _) = listener.accept().await?;
         server.accept(tcp, Instant::now()).await
     })
@@ -113,7 +113,7 @@ async fn fresh_mutual_tls_binds_one_export_and_transfers_ordered_frames() {
     for _ in 0..2 {
         let (a, b) = pair(&listener, &client, &server).await;
         let (mut a, mut b) = (a.unwrap(), b.unwrap());
-        assert!(client.dial().await.is_err());
+        assert!(client.dial(client.policy.remote.ip()).await.is_err());
         assert_eq!(a.remote_udp().port(), 5001);
         assert_eq!(b.remote_udp().port(), 5000);
         assert!(a.stream.get_ref().0.nodelay().unwrap() && b.stream.get_ref().0.nodelay().unwrap());
@@ -726,7 +726,7 @@ async fn control_eof_cancels_media_before_the_session_slot_reopens() {
     let (closed, ()) = timeout(Duration::from_secs(2), async {
         pulsebeam_runtime::join!(running, async {
             ready.await.unwrap();
-            assert!(client.dial().await.is_err());
+            assert!(client.dial(client.policy.remote.ip()).await.is_err());
             drop(b.unwrap());
         })
     })
@@ -741,6 +741,71 @@ async fn control_eof_cancels_media_before_the_session_slot_reopens() {
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn maintained_adjacency_rejects_live_duplicates_rekeys_after_eof_and_stops_on_refusal() {
+    use pulsebeam_runtime::sync::Notify;
+    let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client, server) = neighbors(addr, false, false).unwrap();
+    let live = Notify::new();
+    let duplicate_rejected = Notify::new();
+    let mut attempts = 0u32;
+    let mut accepted = 0u32;
+    let mut previous = [0; 56];
+    let mut closed = None;
+    let dial = client.maintain(addr, async |mut session| {
+        attempts = attempts.saturating_add(1);
+        let mut keys = [0; 56];
+        session.export_srtp(&mut keys)?;
+        assert!(keys != previous);
+        previous = keys;
+        if let Some(at) = closed {
+            assert!(Instant::now().saturating_duration_since(at) >= Duration::from_millis(50));
+            anyhow::bail!("ordered state refused");
+        }
+        live.notify_one();
+        let (_tx, rx) = mpsc::channel(1);
+        let result = session.run(rx, |_| Ok(())).await;
+        closed = Some(Instant::now());
+        result
+    });
+    let listen = server.listen(listener, async |mut session| {
+        accepted = accepted.saturating_add(1);
+        if accepted == 1 {
+            duplicate_rejected.notified().await;
+            session.stream.shutdown().await?;
+            return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
+        }
+        Ok(())
+    });
+    let duplicate = async {
+        live.notified().await;
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(server.slot.available_permits(), 0);
+        duplicate_rejected.notify_one();
+    };
+    let (client_result, server_result, ()) =
+        timeout_at(Instant::now() + Duration::from_secs(5), async {
+            pulsebeam_runtime::join!(dial, listen, duplicate)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        client_result.unwrap_err().to_string(),
+        "ordered state refused"
+    );
+    server_result.unwrap();
+    assert_eq!((attempts, accepted), (2, 2));
+    assert_eq!(
+        (
+            client.slot.available_permits(),
+            server.slot.available_permits()
+        ),
+        (1, 1)
+    );
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn setup_deadline_survives_tls_and_partial_hello() {
     let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
     let (client, server) = neighbors(listener.local_addr().unwrap(), false, false).unwrap();
@@ -748,7 +813,7 @@ async fn setup_deadline_survives_tls_and_partial_hello() {
         panic!("expected listener")
     };
     let start = Instant::now();
-    let dial = client.dial();
+    let dial = client.dial(client.policy.remote.ip());
     pulsebeam_runtime::pin!(dial);
     let mut tls = pulsebeam_runtime::select! {
         _ = &mut dial => panic!("activated without peer Hello"),
@@ -776,6 +841,57 @@ async fn setup_deadline_survives_tls_and_partial_hello() {
     assert!(error.to_string().contains("setup expired"));
     assert!(Instant::now() <= due.checked_add(Duration::from_millis(10)).unwrap());
     assert_eq!(client.slot.available_permits(), 1);
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn blocked_output_still_services_complete_input_and_expires_on_partial_progress() {
+    let (client, _) = neighbors("[::1]:1234".parse().unwrap(), false, false).unwrap();
+    let policy = client.policy;
+    let mut inbound = Inbound::new(policy.peer.id, policy.peer.udp_port, policy.ceiling);
+    inbound
+        .accept(Body::Hello(Hello {
+            version: 0,
+            node: policy.peer.id.get(),
+            udp_port: policy.peer.udp_port.get().into(),
+            receive_limit: 1232,
+        }))
+        .unwrap();
+    let record = Body::Links(Links {
+        owner: policy.peer.id.get(),
+        incarnation: 1,
+        serial: 1,
+        ..Default::default()
+    });
+    let (tx, rx) = mpsc::channel(1);
+    tx.try_send(record.clone()).unwrap();
+    // The outgoing prefix alone fills the pipe. Nothing reads it until
+    // after expiry; the other half remains independently writable.
+    let (mut stream, mut peer) = pulsebeam_runtime::io::duplex(4);
+    pulsebeam_runtime::time::pause();
+    let activated = Instant::now();
+    let mut applied = 0usize;
+    let input = async {
+        pulsebeam_runtime::time::sleep(Duration::from_secs(4)).await;
+        write_frame(&mut peer, record.clone()).await.unwrap();
+        pulsebeam_runtime::time::sleep(Duration::from_secs(4)).await;
+        peer.write_all(&[0, 0, 0, 2, 0x12]).await.unwrap();
+    };
+    let (result, ()) = pulsebeam_runtime::join!(
+        control(&mut stream, policy, activated, &mut inbound, rx, |body| {
+            assert_eq!(body, record);
+            applied = applied.saturating_add(1);
+            Ok(())
+        }),
+        input
+    );
+    assert_eq!(result.unwrap_err().to_string(), "control silence");
+    assert_eq!(applied, 1);
+    assert_eq!(tx.capacity(), 1);
+    assert_eq!(
+        peer.read_u32().await.unwrap() as usize,
+        encode(record).unwrap().len().checked_sub(4).unwrap()
+    );
+    assert!((Duration::from_secs(9)..Duration::from_millis(9005)).contains(&activated.elapsed()));
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]

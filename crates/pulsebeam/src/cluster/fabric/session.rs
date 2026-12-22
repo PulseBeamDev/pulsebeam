@@ -1,5 +1,7 @@
 //! One provisioned Fabric adjacency. Ownership traffic is not multiplexed here.
 
+mod lifecycle;
+
 #[cfg(all(test, not(feature = "sim")))]
 mod tests;
 
@@ -172,19 +174,19 @@ impl Neighbor {
         })
     }
 
-    pub async fn dial(&self) -> Result<Session> {
+    async fn dial(&self, local: std::net::IpAddr) -> Result<Session> {
         let Role::Dial(connector, name) = &self.role else {
             anyhow::bail!("higher router cannot dial")
         };
         self.establish(Instant::now(), async {
-            let tcp = TcpStream::connect(self.policy.remote).await?;
+            let tcp = pulsebeam_runtime::net::tcp::connect_from(local, self.policy.remote).await?;
             tcp.set_nodelay(true)?;
             Ok(connector.connect(name.clone(), tcp).await?.into())
         })
         .await
     }
 
-    pub async fn accept(&self, tcp: TcpStream, accepted_at: Instant) -> Result<Session> {
+    async fn accept(&self, tcp: TcpStream, accepted_at: Instant) -> Result<Session> {
         let Role::Listen(acceptor) = &self.role else {
             anyhow::bail!("lower router cannot accept")
         };
@@ -213,7 +215,7 @@ impl Neighbor {
         let deadline = start
             .checked_add(policy.setup)
             .context("setup deadline overflow")?;
-        ensure!(Instant::now() < deadline, "setup expired");
+        lifecycle::before(deadline, "Fabric setup expired")?;
         timeout_at(deadline, async {
             let (mut reader, mut writer) = split(connect.await?);
             let hello = Body::Hello(Hello {
@@ -229,7 +231,7 @@ impl Neighbor {
             )?;
             let stream = reader.unsplit(writer);
             let activated = Instant::now();
-            ensure!(activated < deadline, "setup expired");
+            lifecycle::before(deadline, "Fabric setup expired")?;
             Ok(Session {
                 stream,
                 inbound,
@@ -240,7 +242,7 @@ impl Neighbor {
             })
         })
         .await
-        .context("Fabric setup expired")?
+        .map_err(|_| lifecycle::timeout("Fabric setup expired"))?
     }
 }
 
@@ -363,48 +365,64 @@ impl Session {
     /// The consumer must synchronously validate ordered state or reject it.
     pub(super) async fn run(
         &mut self,
-        mut output: mpsc::Receiver<Body>,
-        mut apply: impl FnMut(Body) -> Result<()>,
+        output: mpsc::Receiver<Body>,
+        apply: impl FnMut(Body) -> Result<()>,
     ) -> Result<()> {
-        let policy = self.policy;
-        let activated = self.activated;
-        let inbound = &mut self.inbound;
-        let (mut reader, mut writer) = split(&mut self.stream);
-        let receive = async {
-            let mut last = activated;
-            loop {
-                let due = last
-                    .checked_add(policy.silence)
-                    .context("silence deadline overflow")?;
-                let record = timeout_at(due, read_frame(&mut reader, inbound))
-                    .await
-                    .context("control silence")??;
-                let now = Instant::now();
-                ensure!(now < due, "control silence");
-                if !matches!(record, Body::Alive(_)) {
-                    apply(record)?;
-                }
-                last = now;
-            }
-        };
-        let send = async {
-            let mut last = activated;
-            loop {
-                let due = last
-                    .checked_add(policy.idle)
-                    .context("idle deadline overflow")?;
-                let frame = match timeout_at(due, output.recv()).await {
-                    Ok(Some(Body::Hello(_) | Body::Alive(_))) => {
-                        anyhow::bail!("reserved session record")
-                    }
-                    Ok(Some(body)) => body,
-                    Ok(None) => return Ok(()),
-                    Err(_) => Body::Alive(Alive {}),
-                };
-                write_frame(&mut writer, frame).await?;
-                last = Instant::now();
-            }
-        };
-        pulsebeam_runtime::select! { result = receive => result, result = send => result }
+        control(
+            &mut self.stream,
+            self.policy,
+            self.activated,
+            &mut self.inbound,
+            output,
+            apply,
+        )
+        .await
     }
+}
+
+async fn control(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    policy: Policy,
+    activated: Instant,
+    inbound: &mut Inbound,
+    mut output: mpsc::Receiver<Body>,
+    mut apply: impl FnMut(Body) -> Result<()>,
+) -> Result<()> {
+    let (mut reader, mut writer) = split(stream);
+    let receive = async {
+        let mut last = activated;
+        loop {
+            let due = last
+                .checked_add(policy.silence)
+                .context("silence deadline overflow")?;
+            let record = timeout_at(due, read_frame(&mut reader, inbound))
+                .await
+                .map_err(|_| lifecycle::timeout("control silence"))??;
+            let now = Instant::now();
+            lifecycle::before(due, "control silence")?;
+            if !matches!(record, Body::Alive(_)) {
+                apply(record)?;
+            }
+            last = now;
+        }
+    };
+    let send = async {
+        let mut last = activated;
+        loop {
+            let due = last
+                .checked_add(policy.idle)
+                .context("idle deadline overflow")?;
+            let frame = match timeout_at(due, output.recv()).await {
+                Ok(Some(Body::Hello(_) | Body::Alive(_))) => {
+                    anyhow::bail!("reserved session record")
+                }
+                Ok(Some(body)) => body,
+                Ok(None) => return Ok(()),
+                Err(_) => Body::Alive(Alive {}),
+            };
+            write_frame(&mut writer, frame).await?;
+            last = Instant::now();
+        }
+    };
+    pulsebeam_runtime::select! { result = receive => result, result = send => result }
 }

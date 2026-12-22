@@ -324,6 +324,19 @@ pub struct Adjacency {
     pub limits: SessionLimits,
 }
 
+impl Adjacency {
+    pub async fn maintain(
+        &self,
+        mut serve: impl AsyncFnMut(session::Session, SessionLimits) -> Result<()>,
+    ) -> Result<()> {
+        self.neighbor
+            .maintain(self.local, async |session| {
+                serve(session, self.limits).await
+            })
+            .await
+    }
+}
+
 impl Plan {
     pub fn start(&self, local: Id, member: NodeId, incarnation: NonZeroU64) -> Result<Routing> {
         let router = self.routers.get(&local).context("unconfigured router")?;

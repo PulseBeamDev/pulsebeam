@@ -59,6 +59,27 @@ impl axum::serve::Listener for TcpListener {
     }
 }
 
+/// Connect from a particular interface without fixing the ephemeral port.
+pub async fn connect_from(local: std::net::IpAddr, remote: SocketAddr) -> io::Result<TcpStream> {
+    #[cfg(feature = "sim")]
+    {
+        if pulsebeam_sim_net::current_ip() != Some(local) {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
+        TcpStream::connect(remote).await
+    }
+    #[cfg(not(feature = "sim"))]
+    {
+        let socket = if local.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()?
+        } else {
+            tokio::net::TcpSocket::new_v6()?
+        };
+        socket.bind(SocketAddr::new(local, 0))?;
+        socket.connect(remote).await
+    }
+}
+
 /// Bind a reusable listener, preferring dual-stack IPv6 on native hosts.
 pub async fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
     #[cfg(feature = "sim")]

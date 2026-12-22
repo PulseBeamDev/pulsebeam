@@ -30,7 +30,7 @@ pub use tokio::{join, main, pin, select, signal, test, try_join};
 /// Async I/O operations used at integration boundaries.
 pub mod io {
     pub use tokio::io::{
-        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, split,
+        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, duplex, split,
     };
 }
 
