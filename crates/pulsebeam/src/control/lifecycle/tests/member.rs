@@ -42,6 +42,7 @@ async fn canceled_and_refused_registrations_never_install_or_use_direct_ingress(
     let pending = publisher();
     let refused = publisher();
     let source = |capability| LocalRtpSource {
+        activity: None,
         capability,
         encoding: RtpSourceEncoding {
             primary: 1_u32.into(),
@@ -111,12 +112,56 @@ async fn canceled_and_refused_registrations_never_install_or_use_direct_ingress(
     );
 }
 
+fn native_endpoint(
+    registry: &mut RoomRegistry,
+    seed: u8,
+) -> (ConnectionId, crate::socket::endpoint::Inbox) {
+    use crate::control::controller::{AuthorizationLease, ownership::ClaimRank};
+    let connection = ConnectionId::new();
+    let (control, changes) = crate::socket::endpoint::Control::pair();
+    registry
+        .commit_ranked_candidate(
+            participant(seed),
+            room(1),
+            (
+                crate::SocketBinding::new(
+                    SocketId::try_from(usize::from(seed - 1)).unwrap(),
+                    seed.into(),
+                ),
+                control,
+            ),
+            ClaimRank::root(connection),
+            SignalingProtocol::State,
+            AuthorizationLease::fixture(room(1).into(), participant(seed)),
+        )
+        .unwrap();
+    (connection, changes)
+}
+
+fn activity(
+    inbox: &mut crate::socket::endpoint::Inbox,
+    publication: PublicationKey,
+    lifetime: crate::keys::PublicationLifetime,
+) -> Option<bool> {
+    let mut effects = inbox.effects();
+    let (
+        ParticipantEffect::LocalDemand {
+            publication_id,
+            active,
+        },
+        key,
+    ) = effects.next()?
+    else {
+        panic!("unexpected publisher effect")
+    };
+    assert_eq!((publication_id, key), (publication, lifetime));
+    assert!(effects.next().is_none());
+    Some(active)
+}
+
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn controller_subscriptions_install_only_after_member_admission_in_either_order() {
-    use crate::{
-        control::controller::{AuthorizationLease, ownership::ClaimRank},
-        socket::{endpoint, participants::EndpointChange},
-    };
+    use crate::socket::participants::EndpointChange;
     for viewer_first in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let room = room(1);
@@ -127,31 +172,8 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
         let local = Id(NonZeroU64::MIN);
         let mut lifecycle = TrackLifecycle::with_publishers(Some(host.registrar(local).unwrap()));
         let mut registry = RoomRegistry::new();
-        let publisher = ConnectionId::new();
-        let viewer = ConnectionId::new();
-        let (control, mut changes) = endpoint::Control::pair();
-        registry
-            .commit_candidate(
-                participant(1),
-                room,
-                crate::SocketBinding::new(SocketId::try_from(0).unwrap(), 1),
-                publisher,
-                SignalingProtocol::Whip,
-            )
-            .unwrap();
-        registry
-            .commit_ranked_candidate(
-                participant(2),
-                room,
-                (
-                    crate::SocketBinding::new(SocketId::try_from(1).unwrap(), 2),
-                    control,
-                ),
-                ClaimRank::root(viewer),
-                SignalingProtocol::State,
-                AuthorizationLease::fixture(room.into(), participant(2)),
-            )
-            .unwrap();
+        let (publisher, mut publisher_inbox) = native_endpoint(&mut registry, 1);
+        let (viewer, mut changes) = native_endpoint(&mut registry, 2);
         let mut meta = track(TrackKind::Audio, 1, 1, "voice").meta().clone();
         meta.connection_id = publisher;
         lifecycle
@@ -179,12 +201,14 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
                     &registry,
                 )
                 .unwrap();
-            assert!(
-                !outcome
-                    .operations
-                    .iter()
-                    .any(|op| matches!(op, TrackLifecycleOperation::Install { .. }))
-            );
+            assert!(!outcome.operations.iter().any(|op| matches!(
+                op,
+                TrackLifecycleOperation::Install { .. }
+                    | TrackLifecycleOperation::ParticipantEffect {
+                        effect: ParticipantEffect::LocalDemand { .. },
+                        ..
+                    }
+            )));
         };
         if viewer_first {
             subscribe(&mut lifecycle);
@@ -211,7 +235,10 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
             subscribe(&mut lifecycle);
         }
         assert!(changes.changes().next().is_none());
-        let run = host.run(NonZeroU16::MIN, CancellationToken::new(), |_, event| {
+        let lifetime = lifecycle.lifetime(meta.id);
+        assert_eq!(activity(&mut publisher_inbox, meta.id, lifetime), None);
+        let stop = CancellationToken::new();
+        let run = host.run(NonZeroU16::MIN, stop.clone(), |_, event| {
             if !matches!(
                 event,
                 Event::Control(Output::Local(_) | Output::Publisher(..))
@@ -225,6 +252,10 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
             panic!("missing member install")
         };
         assert!(changes.changes().next().is_none());
+        assert_eq!(
+            activity(&mut publisher_inbox, meta.id, lifetime),
+            Some(true)
+        );
         assert_eq!(grant.cutoff().demand(), Some(u32::MAX));
         assert!(lifecycle.is_current_fabric_grant(&grant));
         let (sink, mut inbox) = fabric.subscriber(viewer, None).unwrap();
@@ -250,9 +281,16 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
             inbox.try_receive().unwrap().packet.image.payload(),
             b"voice"
         );
-        lifecycle
+        let closed = lifecycle
             .unsubscribe_owned(room, viewer, 1, &registry)
             .unwrap();
+        assert!(!closed.operations.iter().any(|op| matches!(
+            op,
+            TrackLifecycleOperation::ParticipantEffect {
+                effect: ParticipantEffect::LocalDemand { .. },
+                ..
+            }
+        )));
         assert!(!authority.is_live());
         assert!(futures_lite::future::poll_once(&mut run).await.is_none());
         assert!(
@@ -262,14 +300,31 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
                 .upstream(meta.id.publication_id())
                 .is_none()
         );
+        assert_eq!(
+            activity(&mut publisher_inbox, meta.id, lifetime),
+            Some(false)
+        );
+        subscribe(&mut lifecycle);
+        assert!(futures_lite::future::poll_once(&mut run).await.is_none());
+        assert_eq!(
+            activity(&mut publisher_inbox, meta.id, lifetime),
+            Some(true)
+        );
+        stop.cancel();
+        run.await.unwrap();
+        assert_eq!(
+            activity(&mut publisher_inbox, meta.id, lifetime),
+            Some(false)
+        );
     }
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
-    let (_, registry) = setup(&[(1, 1, 0)]);
+    let mut registry = RoomRegistry::new();
+    let (publisher, mut publisher_inbox) = native_endpoint(&mut registry, 1);
     let mut meta = track(TrackKind::Audio, 1, 1, "audio").meta().clone();
-    meta.connection_id = registry.get_endpoint(endpoint(1, 1)).unwrap().connection_id;
+    meta.connection_id = publisher;
     let namespace = meta.room.fabric_namespace();
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let [origin, leaf] = loopback_pair(
@@ -303,6 +358,7 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         .network_source(meta.room, meta.id, &registry)
         .unwrap();
     assert!(lifecycle.local_network_source(track).is_none());
+    let lifetime = lifecycle.lifetime(meta.id);
     let high = Id(NonZeroU64::new(2).unwrap());
     let id = meta.id.publication_id();
     let mut control = Control::new();
@@ -314,6 +370,7 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
     let visible = Cell::new(false);
     let mask = Cell::new(0);
     let copies = Cell::new(0);
+    let right_match = Cell::new(None);
     let progress = Notify::new();
     let emit = |owner, event: Event<'_>| {
         match event {
@@ -337,6 +394,7 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
                     let sink = if d.target.connection == connections[0] {
                         &a
                     } else {
+                        right_match.set(Some(d.selected));
                         &b
                     };
                     imports
@@ -392,6 +450,7 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
             progress.notified().await;
         }
         assert_eq!(mask.get(), 0);
+        assert_eq!(activity(&mut publisher_inbox, meta.id, lifetime), None);
         assert!(leaf.router(high).unwrap().demands().upstream(id).is_none());
         assert!(launched.try_recv().is_err());
         send(1);
@@ -410,6 +469,10 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         while mask.get() != 1 {
             progress.notified().await;
         }
+        assert_eq!(
+            activity(&mut publisher_inbox, meta.id, lifetime),
+            Some(true)
+        );
         let initial = leaf.router(high).unwrap().region().session(1).unwrap();
         let mut driver = launched.try_recv().unwrap();
         assert!(launched.try_recv().is_err());
@@ -440,6 +503,10 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         while mask.get() != 0 {
             progress.notified().await;
         }
+        assert_eq!(
+            activity(&mut publisher_inbox, meta.id, lifetime),
+            Some(false)
+        );
         let dial = origin.disable(1, 2, emit).unwrap();
         leaf.restore(ticket, 1232, 1232, emit).unwrap();
         origin.restore(dial, 1232, 1232, emit).unwrap();
@@ -449,6 +516,10 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         assert_ne!(
             leaf.router(high).unwrap().region().session(1).unwrap(),
             initial
+        );
+        assert_eq!(
+            activity(&mut publisher_inbox, meta.id, lifetime),
+            Some(true)
         );
         send(2);
         send(3);
@@ -467,11 +538,21 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         drop(left);
         assert!(!one.is_live() && two.is_live());
         assert!(two.source().is_live());
+        right.select(right_match.get().unwrap(), u32::MAX).unwrap();
+        while mask.get() != u32::MAX {
+            progress.notified().await;
+        }
+        assert_eq!(activity(&mut publisher_inbox, meta.id, lifetime), None);
+        assert!(!two.is_live() && two.source().is_live());
         drop(right);
         assert!(!two.is_live());
         while mask.get() != 0 {
             progress.notified().await;
         }
+        assert_eq!(
+            activity(&mut publisher_inbox, meta.id, lifetime),
+            Some(false)
+        );
         assert!(!two.is_live() && visible.get());
         assert!(!two.source().is_live());
         assert!(leaf.router(high).unwrap().demands().upstream(id).is_none());

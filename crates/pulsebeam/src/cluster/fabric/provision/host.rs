@@ -73,6 +73,19 @@ pub struct Host {
     _boot: MemberBoot,
 }
 
+/// A controller can outlive cancellation of the member driver.
+struct ActivityGuard<'a>(&'a Host);
+impl Drop for ActivityGuard<'_> {
+    fn drop(&mut self) {
+        for router in self.0.routers.values() {
+            let publishers = router.borrow().declarations().publisher_edges();
+            for edge in publishers.into_iter().filter_map(|weak| weak.upgrade()) {
+                edge.publisher_activity(false);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Pending {
     handoffs: VecDeque<(u64, u64, Handoff)>,
@@ -288,6 +301,7 @@ impl Host {
         emit: impl FnMut(u64, Event<'_>),
     ) -> anyhow::Result<()> {
         ensure!(!self.started.replace(true), "Fabric member already started");
+        let _activity = ActivityGuard(self);
         let sink = RefCell::new(emit);
         let ingress = self.drive_ingress(|owner, event| (sink.borrow_mut())(owner, event))?;
         let mut feedback = FuturesUnordered::new();
@@ -390,7 +404,22 @@ impl Host {
         ) {
             return Err(Error::UnexpectedRecord);
         }
-        let updates = self.owner(local)?.borrow_mut().submit(input)?;
+        let owner = self.owner(local)?;
+        let retiring = if let Input::Unpublish(publisher) = &input {
+            let router = owner.borrow();
+            let declarations = router.declarations();
+            if declarations.owns(publisher) {
+                declarations.feedback(publisher.publication())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let updates = owner.borrow_mut().submit(input)?;
+        if let Some(edge) = retiring.and_then(|weak| weak.upgrade()) {
+            edge.publisher_activity(false);
+        }
         self.drain(local, updates, &mut emit)
     }
 
@@ -496,6 +525,10 @@ impl Host {
                         .filter(|(source, _)| *source == Source::Registration)
                         .map_or(0, |(_, request)| request.selection);
                     if selection == current {
+                        let edge = self.owner(local)?.borrow().declarations().feedback(id);
+                        if let Some(edge) = edge.and_then(|weak| weak.upgrade()) {
+                            edge.publisher_activity(selection != 0 && !self.ingress.closed());
+                        }
                         emit(local, event);
                     }
                 }

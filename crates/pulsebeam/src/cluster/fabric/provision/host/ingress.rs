@@ -84,12 +84,18 @@ struct Origin {
     local: u64,
     publisher: PublisherCutoff,
     profile: Profile,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "last ingress reference can retire on a different worker from demand dispatch"
+    )]
+    demanded: std::sync::atomic::AtomicBool,
     authority: Shared<dyn OriginAuthority>,
     withdrawals: Shared<Notify>,
 }
 
 impl Drop for Origin {
     fn drop(&mut self) {
+        self.publisher_activity(false);
         if self.publisher.is_live() {
             self.withdrawals.notify_one();
         }
@@ -100,6 +106,12 @@ impl PublishingEdge for Origin {
     fn active(&self) -> bool {
         self.authority
             .can_publish(self.publisher.publication(), self.profile)
+    }
+    fn publisher_activity(&self, active: bool) {
+        let active = active && self.publisher.is_live() && self.active();
+        if self.demanded.swap(active, Ordering::Relaxed) != active {
+            self.authority.publisher_activity(active);
+        }
     }
     fn publisher_picture(&self, command: PublisherPicture) -> bool {
         command.is_live()
@@ -414,6 +426,9 @@ pub(super) struct Queue {
 }
 
 impl Queue {
+    pub(super) fn closed(&self) -> bool {
+        self.sender.is_closed()
+    }
     pub(super) fn new(budget: Budget, declarations: usize, interests: usize) -> Self {
         let (sender, receiver) = mpsc::channel(declarations.saturating_mul(8).min(4096));
         let (requests, registrations) =
@@ -485,6 +500,7 @@ impl Host {
                 local,
                 publisher,
                 profile,
+                demanded: Default::default(),
                 authority: authority.clone(),
                 withdrawals: self.ingress.withdrawals.clone(),
             });

@@ -136,12 +136,27 @@ impl TrackLifecycleOutcome {
 
 #[derive(Clone)]
 pub(super) struct LocalRtpSource {
+    activity: Option<(
+        crate::socket::endpoint::Control,
+        crate::keys::PublicationLifetime,
+    )>,
     name: Option<SourceName>,
     encoding: RtpSourceEncoding,
     pub(super) capability: crate::fabric::Source,
 }
 
 impl crate::cluster::fabric::routing::PublishingEdge for LocalRtpSource {
+    fn publisher_activity(&self, active: bool) {
+        if let Some((control, lifetime)) = &self.activity {
+            control.offer(crate::socket::participants::EndpointChange::Effect(
+                ParticipantEffect::LocalDemand {
+                    publication_id: self.capability.publication(),
+                    active,
+                },
+                *lifetime,
+            ));
+        }
+    }
     fn publisher_picture(
         &self,
         command: crate::cluster::fabric::routing::PublisherPicture,
@@ -341,6 +356,14 @@ impl TrackLifecycle {
             return None;
         }
         let source = LocalRtpSource {
+            activity: if self.publishers.is_some() && owner.is_native() {
+                Some((
+                    registry.control(owner.connection_id)?.clone(),
+                    self.topology.lifetime(meta.id),
+                ))
+            } else {
+                None
+            },
             name: super::topology::named_track(track)
                 .map(|name| name.in_project(track.meta().room.project)),
             encoding,
@@ -1244,7 +1267,9 @@ impl TrackLifecycle {
                     }
                 }
             }
-            if active != had_viewers && native_origin {
+            // Member endpoints follow the admitted union, including remote
+            // children, not the controller's pending local subscriptions.
+            if self.publishers.is_none() && active != had_viewers && native_origin {
                 stager.participant(
                     &self.topology,
                     publisher,
@@ -1798,6 +1823,7 @@ mod tests {
                 .publish(
                     local,
                     LocalRtpSource {
+                        activity: None,
                         encoding: RtpSourceEncoding {
                             primary: 42u32.into(),
                             rid: None,
@@ -1978,6 +2004,7 @@ mod tests {
                 .publish(
                     local,
                     LocalRtpSource {
+                        activity: None,
                         encoding: RtpSourceEncoding {
                             primary: 1_u32.into(),
                             rid: None,

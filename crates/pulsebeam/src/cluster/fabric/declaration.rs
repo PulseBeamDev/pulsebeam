@@ -226,6 +226,14 @@ impl Declarations {
             .cloned()
     }
 
+    // Release the routing borrow before calling endpoint code during shutdown.
+    pub(super) fn publisher_edges(&self) -> Vec<std::sync::Weak<dyn PublishingEdge + Send + Sync>> {
+        self.inputs
+            .values()
+            .filter_map(|entry| entry.publisher.as_ref()?.feedback.get().cloned())
+            .collect()
+    }
+
     pub(super) fn abandoned(&self) -> impl Iterator<Item = PublisherCutoff> + '_ {
         self.inputs.iter().filter_map(|(&(id, _), entry)| {
             let owner = entry.publisher.as_ref()?;

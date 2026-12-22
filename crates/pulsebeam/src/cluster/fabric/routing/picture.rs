@@ -57,6 +57,8 @@ pub trait PublishingEdge {
     fn active(&self) -> bool {
         true
     }
+    /// First and last demand across all outputs, independent of mask changes.
+    fn publisher_activity(&self, _active: bool) {}
     fn publisher_picture(&self, command: PublisherPicture) -> bool;
 }
 
