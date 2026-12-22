@@ -365,7 +365,7 @@ impl InterestLease {
     }
 }
 
-type Origins = std::collections::BTreeMap<pulsebeam_core::identity::NodeId, Option<Id>>;
+type Origins = std::collections::BTreeMap<pulsebeam_core::identity::NodeId, Id>;
 
 #[derive(Clone)]
 pub struct Registrar {
@@ -409,11 +409,7 @@ impl Registrar {
     /// Ownership names members, not their logical routers. Never guess
     /// between the two sides of a gateway.
     pub fn origin(&self, member: pulsebeam_core::identity::NodeId) -> Option<Id> {
-        self.origins
-            .get(&member)
-            .copied()
-            .flatten()
-            .filter(|id| *id != self.local)
+        self.origins.get(&member).copied()
     }
 
     pub fn prepare(&self, handle: NonZeroU64) -> (InterestLease, PreparedInterest) {
@@ -472,6 +468,7 @@ impl Registrar {
 }
 
 pub(super) struct Queue {
+    local_edge: Option<Id>,
     origins: Shared<Origins>,
     requests: mpsc::Sender<Request>,
     registrations: Cell<Option<mpsc::Receiver<Request>>>,
@@ -486,16 +483,11 @@ impl Queue {
     pub(super) fn closed(&self) -> bool {
         self.sender.is_closed()
     }
-    pub(super) fn new(plan: &super::Plan) -> Self {
+    pub(super) fn new(plan: &super::Plan, member: pulsebeam_core::identity::NodeId) -> Self {
         let declarations = plan.declarations.get();
         let interests = plan.interests.get();
-        let mut origins = Origins::new();
-        for router in plan.routers.values() {
-            origins
-                .entry(router.member)
-                .and_modify(|entry| *entry = None)
-                .or_insert(Some(router.id));
-        }
+        let mut origins = plan.edges.clone();
+        let local_edge = origins.remove(&member);
         let (sender, receiver) = mpsc::channel(declarations.saturating_mul(8).min(4096));
         let (requests, registrations) =
             mpsc::channel(declarations.saturating_add(interests).min(4096));
@@ -505,6 +497,7 @@ impl Queue {
             installations: Installations::default(),
             withdrawals: Shared::default(),
             budget: plan.budget,
+            local_edge,
             origins: Shared::new(origins),
             sender,
             receiver: Cell::new(Some(receiver)),
@@ -513,8 +506,9 @@ impl Queue {
 }
 
 impl Host {
-    pub fn registrar(&self, local: Id) -> Result<Registrar, Error> {
-        self.owner(local.0.get())?;
+    /// A transit-only member cannot attach an application controller.
+    pub fn registrar(&self) -> Result<Registrar, Error> {
+        let local = self.ingress.local_edge.ok_or(Error::PublisherDenied)?;
         Ok(Registrar {
             local,
             origins: self.ingress.origins.clone(),

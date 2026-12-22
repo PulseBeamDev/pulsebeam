@@ -60,6 +60,9 @@ fn leaf<'de, D: Deserializer<'de>>(input: D) -> Result<CertificateDer<'static>, 
 pub struct Router {
     pub id: Id,
     pub member: NodeId,
+    /// Attach this member's application endpoints here, not to every
+    /// regional forwarding table hosted by the same gateway.
+    pub edge: bool,
     pub region: NonZeroU64,
     pub name: String,
     #[serde(deserialize_with = "leaf")]
@@ -165,6 +168,7 @@ impl Regional {
 
 pub struct Plan {
     routers: BTreeMap<Id, Router>,
+    edges: BTreeMap<NodeId, Id>,
     regions: BTreeMap<NonZeroU64, Regional>,
     links: BTreeMap<(Id, Id), Link>,
     budget: Budget,
@@ -221,10 +225,15 @@ impl Manifest {
         ensure!(!self.routers.is_empty(), "empty Fabric");
         let mut routers = BTreeMap::new();
         let mut regions = BTreeMap::<_, Regional>::new();
+        let mut edges = BTreeMap::new();
         let mut slots = BTreeSet::new();
         let mut certificates = BTreeSet::new();
         for router in self.routers {
             router.verify_leaf()?;
+            ensure!(
+                !router.edge || edges.insert(router.member, router.id).is_none(),
+                "duplicate Fabric application edge for one member"
+            );
             ensure!(
                 certificates.insert(router.certificate_der.as_ref().to_vec())
                     && slots.insert((router.region, router.member)),
@@ -357,6 +366,7 @@ impl Manifest {
         );
         Ok(Plan {
             routers,
+            edges,
             regions,
             links,
             budget,

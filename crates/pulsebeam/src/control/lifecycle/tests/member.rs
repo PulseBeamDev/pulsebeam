@@ -33,7 +33,7 @@ async fn canceled_and_refused_registrations_never_install_or_use_direct_ingress(
         .await
         .unwrap();
     let local = Id(NonZeroU64::MIN);
-    let registrar = host.registrar(local).unwrap();
+    let registrar = host.registrar().unwrap();
     let (_control, actor, _driver) = Control::fixture(meta.id);
     let publisher = || {
         actor
@@ -171,7 +171,7 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
                 .await
                 .unwrap();
         let local = Id(NonZeroU64::MIN);
-        let mut lifecycle = TrackLifecycle::with_publishers(Some(host.registrar(local).unwrap()));
+        let mut lifecycle = TrackLifecycle::with_publishers(Some(host.registrar().unwrap()));
         let mut registry = RoomRegistry::new();
         let (publisher, mut publisher_inbox) = native_endpoint(&mut registry, 1);
         let (viewer, mut changes) = native_endpoint(&mut registry, 2);
@@ -337,7 +337,7 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
         );
         // One healthy output continues through both synchronous queue
         // refusal and asynchronous interest-capacity refusal.
-        let registrar = host.registrar(local).unwrap();
+        let registrar = host.registrar().unwrap();
         let observe = |n| {
             registrar.acquire(NonZeroU64::new(n).unwrap(), move |_| {
                 Ok(EdgeGrant::observe(
@@ -538,12 +538,13 @@ async fn committed_audio_reaches_every_admitted_subscriber_over_one_protected_ho
         dirs.each_ref().map(tempfile::TempDir::path),
         namespace.clone(),
         std::num::NonZeroUsize::new(crate::fabric::MAX_BRANCHES + 2).unwrap(),
+        false,
     )
     .await
     .unwrap();
     let observer = NonZeroU64::MIN;
     let low = Id(NonZeroU64::MIN);
-    let mut lifecycle = TrackLifecycle::with_publishers(Some(origin.registrar(low).unwrap()));
+    let mut lifecycle = TrackLifecycle::with_publishers(Some(origin.registrar().unwrap()));
     lifecycle
         .publish(Track::audio(meta.clone()), &registry)
         .unwrap();
@@ -646,7 +647,7 @@ async fn committed_audio_reaches_every_admitted_subscriber_over_one_protected_ho
     };
     let scenario = async {
         assert!(audio.origin().worker().claimed());
-        let registrar = leaf.registrar(high).unwrap();
+        let registrar = leaf.registrar().unwrap();
         let discovery = grants.clone();
         let observation = registrar
             .acquire(observer, move |scope| {

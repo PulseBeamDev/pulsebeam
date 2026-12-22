@@ -404,7 +404,7 @@ async fn exercise(
         let permits = move |name, key| name == peer.name && key == peer.key;
         let publisher = host.publish(id, Publisher(source, requests), emit).unwrap();
         let send = |n| send(&publisher, n);
-        let registrar = host.registrar(id).unwrap();
+        let registrar = host.registrar().unwrap();
         let discovery = grants.clone();
         let observation = registrar
             .acquire(observer, move |scope| {

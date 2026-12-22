@@ -792,9 +792,11 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
         let link = loopback_link(low, high).await.unwrap();
         let (mut manifest, files) = loopback_manifest(link, &dirs, members, false).unwrap();
         let cert = rcgen::generate_simple_self_signed(vec!["gateway.test".into()]).unwrap();
+        manifest.routers[1].edge = false;
         manifest.routers.push(Provisioned {
             id: gateway,
             member: members[1],
+            edge: true,
             region: gateway.0,
             name: "gateway.test".into(),
             certificate_der: cert.cert.der().clone(),
@@ -809,6 +811,11 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
         };
         let left = setup(files[0].clone()).start(client).await.unwrap();
         let right = setup(files[1].clone()).start(server).await.unwrap();
+        let origin = left.registrar().unwrap();
+        assert_eq!(origin.origin(members[1]), Some(gateway));
+        assert_eq!(origin.origin(members[0]), None);
+        assert_eq!(right.registrar().unwrap().origin(members[0]), Some(low));
+        assert_eq!(right.registrar().unwrap().origin(members[1]), None);
         assert_eq!(left.router(low).unwrap().region().local().incarnation, 2);
         for id in [high, gateway] {
             assert_eq!(right.router(id).unwrap().region().local().incarnation, 2);

@@ -139,7 +139,7 @@ impl Plan {
         let member = boot.node_id();
         let incarnation =
             NonZeroU64::new(boot.generation()).context("empty committed Fabric incarnation")?;
-        let ingress = ingress::Queue::new(self);
+        let ingress = ingress::Queue::new(self, member);
         let mut routers = BTreeMap::new();
         let mut links = BTreeMap::new();
         let mut paths = BTreeMap::<NonZeroU64, Admission>::new();

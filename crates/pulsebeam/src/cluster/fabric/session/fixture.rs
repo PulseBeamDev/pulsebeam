@@ -109,6 +109,7 @@ pub(super) fn manifest(
         Ok(Provisioned {
             id,
             member,
+            edge: true,
             region: NonZeroU64::MIN,
             name: "neighbor.test".into(),
             certificate_der: identity.chain.first().context("missing leaf")?.clone(),
@@ -199,6 +200,7 @@ pub(crate) async fn loopback_pair(
     dirs: [&std::path::Path; 2],
     namespace: String,
     interests: NonZeroUsize,
+    gateway_origin: bool,
 ) -> Result<[crate::cluster::fabric::provision::Host; 2]> {
     let (path, _listeners, _sockets) = reserve_link(
         Id(NonZeroU64::MIN),
@@ -206,8 +208,24 @@ pub(crate) async fn loopback_pair(
     )
     .await?;
     let [(mut a, first), (mut b, second)] = configured_pair(dirs, path)?;
-    a.roster.namespaces = vec![namespace.clone()];
-    b.roster.namespaces = vec![namespace];
+    a.roster.namespaces = vec![namespace];
+    if gateway_origin {
+        let name = "application.test".to_owned();
+        let cert = rcgen::generate_simple_self_signed(vec![name.clone()])?;
+        let edge = Id(NonZeroU64::MAX);
+        let backbone = a.roster.routers.first_mut().context("missing origin")?;
+        backbone.edge = false;
+        a.roster.gateways.push([backbone.id, edge]);
+        a.roster.routers.push(Provisioned {
+            id: edge,
+            member: first.node_id(),
+            edge: true,
+            region: edge.0,
+            name,
+            certificate_der: cert.cert.der().clone(),
+        });
+    }
+    b.roster = a.roster.clone();
     b.roster.interests = interests;
     Ok([a.start(first).await?, b.start(second).await?])
 }

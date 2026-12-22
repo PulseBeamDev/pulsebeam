@@ -17,6 +17,7 @@ fn router(member: NodeId, n: u64, region: u64) -> (Router, rcgen::KeyPair) {
         Router {
             id: id(n),
             member,
+            edge: true,
             region: NonZeroU64::new(region).unwrap(),
             name,
             certificate_der: cert.cert.der().clone(),
@@ -28,7 +29,8 @@ fn manifest() -> (Manifest, rcgen::KeyPair) {
     let (low, key) = router(NodeId::new(), 1, 1);
     let gateway = NodeId::new();
     let (high, _) = router(gateway, u64::MAX, 1);
-    let (other, _) = router(gateway, 3, 2);
+    let (mut other, _) = router(gateway, 3, 2);
+    other.edge = false;
     let bps = NonZeroU64::new(100_000_000).unwrap();
     let end = |router, tcp: &str, udp| End {
         router,
@@ -91,6 +93,7 @@ gateways = []
 [[roster.routers]]
 id = "18446744073709551615"
 member = "{}"
+edge = true
 region = 1
 name = "{}"
 certificate_der = "{}"
@@ -106,7 +109,17 @@ certificate_der = "{}"
     assert!(Identity::allocate(other.path()).is_ok());
     let host = config.start(MemberBoot(boot)).await.unwrap();
     assert!(host.router(id(u64::MAX)).is_some());
+    assert!(host.registrar().is_ok());
     assert!(host.neighbors().next().is_none());
+    drop(host);
+    let transit: MemberConfig =
+        toml::from_str(&document.replace("edge = true", "edge = false")).unwrap();
+    let host = transit
+        .start(MemberBoot(Identity::allocate(dir.path()).unwrap()))
+        .await
+        .unwrap();
+    assert!(host.router(id(u64::MAX)).is_some());
+    assert!(matches!(host.registrar(), Err(Error::PublisherDenied)));
     assert!(toml::from_str::<MemberConfig>(&format!("{document}media_pin = 'legacy'")).is_err());
 }
 
@@ -154,7 +167,12 @@ pub(crate) async fn gateways(directory: &std::path::Path, namespace: String) -> 
         .node_id;
     let (mut config, _) = manifest();
     config.namespaces = vec![namespace];
-    config.routers = [1, 2, 3].map(|n| router(member, n, n).0).to_vec();
+    config.routers = [1, 2, 3]
+        .map(|n| Router {
+            edge: n == 1,
+            ..router(member, n, n).0
+        })
+        .to_vec();
     config.links.clear();
     config.interests = NonZeroUsize::new(8).unwrap();
     config.gateways = vec![[id(1), id(2)], [id(2), id(3)]];
@@ -505,7 +523,7 @@ async fn interest_leases_fence_held_work_and_release_despite_a_full_controller_q
             |_, _| {},
         )
         .unwrap();
-    let registrar = host.registrar(local).unwrap();
+    let registrar = host.registrar().unwrap();
     let handle = NonZeroU64::MIN;
     let target = pulsebeam_core::identity::ConnectionId::new().into();
     let subscribe = || {
@@ -852,6 +870,7 @@ fn invalid_rosters_and_underprovisioned_paths_fail_before_use() {
     reject(|c| c.namespaces.clear());
     reject(|c| c.namespaces.push("allowed".into()));
     reject(|c| c.routers[2].id = id(1));
+    reject(|c| c.routers[2].edge = true);
     reject(|c| c.routers[1].name = "other.test".into());
     reject(|c| c.routers[1].certificate_der = c.routers[0].certificate_der.clone());
     reject(|c| c.routers[2].member = NodeId::new());

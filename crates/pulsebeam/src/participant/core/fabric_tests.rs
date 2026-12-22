@@ -1002,9 +1002,7 @@ async fn exercise_member_data_match(
     mut send: impl FnMut(&mut crate::socket::bindings::FabricRtpFixture, u16, &[u8]),
 ) {
     use crate::cluster::fabric::{
-        provision::{Event, Id},
-        routing::Output,
-        session::fixture::loopback_pair,
+        provision::Event, routing::Output, session::fixture::loopback_pair,
     };
     use pulsebeam_runtime::sync::{CancellationToken, Notify};
     use std::cell::Cell;
@@ -1013,14 +1011,13 @@ async fn exercise_member_data_match(
         dirs.each_ref().map(tempfile::TempDir::path),
         track.meta().room.fabric_namespace(),
         std::num::NonZeroUsize::MIN,
+        true,
     )
     .await
     .unwrap();
-    let low = Id(NonZeroU64::MIN);
-    let high = Id(NonZeroU64::new(2).unwrap());
     let (_publisher, _activity, _) =
         crate::control::lifecycle::TrackLifecycle::fixture_member_subscriptions(
-            origin.registrar(low).unwrap(),
+            origin.registrar().unwrap(),
             track.clone(),
             encoding,
             source,
@@ -1031,7 +1028,7 @@ async fn exercise_member_data_match(
     let reports = fixture.take_reports();
     let (mut release, mut changes) =
         crate::control::controller::ControllerActor::fixture_remote_subscriptions(
-            leaf.registrar(high).unwrap(),
+            leaf.registrar().unwrap(),
             origin.fixture_boot(),
             track,
             fixture.receiver(),
@@ -3355,9 +3352,7 @@ async fn exercise_remote_rtp(
     let expected = &[Some(FIRST_RESOURCE), Some(SECOND_RESOURCE)][..ssrcs.len()];
     let publication = source.id();
     use crate::cluster::fabric::{
-        provision::{Event, Id},
-        routing::Output,
-        session::fixture::loopback_pair,
+        provision::Event, routing::Output, session::fixture::loopback_pair,
     };
     use pulsebeam_runtime::sync::{CancellationToken, Notify};
     use std::cell::Cell;
@@ -3366,18 +3361,18 @@ async fn exercise_remote_rtp(
         dirs.each_ref().map(tempfile::TempDir::path),
         source.meta().room.fabric_namespace(),
         std::num::NonZeroUsize::new(ssrcs.len()).unwrap(),
+        source.as_video().is_some(),
     )
     .await
     .unwrap();
-    let low = Id(NonZeroU64::MIN);
-    let high = Id(NonZeroU64::new(2).unwrap());
+    let high = crate::cluster::fabric::provision::Id(NonZeroU64::new(2).unwrap());
     let profile = path.origin.with_sink().0.signaling_profile;
     let native = usize::from(profile == SignalingProtocol::State);
     let (_publication, mut activity) =
-        path.install_member(origin.registrar(low).unwrap(), source.clone(), [], profile);
+        path.install_member(origin.registrar().unwrap(), source.clone(), [], profile);
     let (mut release, mut changes) =
         crate::control::controller::ControllerActor::fixture_remote_subscriptions(
-            leaf.registrar(high).unwrap(),
+            leaf.registrar().unwrap(),
             origin.fixture_boot(),
             &source,
             path.receiver(),
@@ -3615,7 +3610,7 @@ async fn exercise_native_opus(route: AudioPath) {
     }
     if matches!(route, AudioPath::Member) {
         use crate::cluster::fabric::{
-            provision::{Event, Id, tests::isolated},
+            provision::{Event, tests::isolated},
             routing::Output,
         };
         use pulsebeam_runtime::sync::CancellationToken;
@@ -3623,9 +3618,8 @@ async fn exercise_native_opus(route: AudioPath) {
         let host = isolated(dir.path(), source.meta().room.fabric_namespace())
             .await
             .unwrap();
-        let local = Id(NonZeroU64::MIN);
         let lifecycle = path.install_member(
-            host.registrar(local).unwrap(),
+            host.registrar().unwrap(),
             source.clone(),
             reports,
             SignalingProtocol::Whip,
