@@ -6,7 +6,10 @@ use super::{
     RTP_TAG_BYTES, ReplayLimits, SrtpError, SrtpLayer, SrtpProfile, Stream, Windows, decrypt_rtp,
     rtp_header,
 };
-use pulsebeam_core::fabric::canonical::{Binding, Original, Transmission};
+use pulsebeam_core::fabric::{
+    Profile,
+    canonical::{Binding, Original, Transmission},
+};
 use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroU32};
 
 #[cfg(test)]
@@ -107,6 +110,36 @@ impl Association {
     }
     pub fn reporter(&self) -> u32 {
         self.role.reporter()
+    }
+
+    /// Reserve the receive mapping before the caller can advertise Demand.
+    pub fn allocate(&mut self, profile: Profile, repair: bool) -> Result<Binding, Error> {
+        let primary = self.unused_ssrc(None)?;
+        let binding = Binding {
+            profile,
+            primary,
+            repair: repair
+                .then(|| self.unused_ssrc(Some(primary)))
+                .transpose()?,
+        };
+        self.install(Direction::Receive, binding)?;
+        Ok(binding)
+    }
+
+    fn unused_ssrc(&self, exclude: Option<u32>) -> Result<u32, Error> {
+        let partition = self.role.reporter() & 0x8000_0000;
+        // Bound rejection sampling even if the association is near exhaustion.
+        for _ in 0..32 {
+            let random = getrandom::u32().map_err(|_| Error::Exhausted)?;
+            let candidate = partition | (random & 0x7fff_ffff);
+            if self.role.owns(candidate)
+                && Some(candidate) != exclude
+                && !self.receive.entries.contains_key(&candidate)
+            {
+                return Ok(candidate);
+            }
+        }
+        Err(Error::Exhausted)
     }
 
     /// The child chooses both SSRCs. Install the whole pair or neither.

@@ -40,6 +40,38 @@ fn original(payload: &[u8]) -> Original<'_> {
 }
 
 #[test]
+fn child_allocates_fresh_pairs_and_respects_the_association_history_limit() {
+    for role in [Role::Client, Role::Server] {
+        let mut child = association(role, Budget::MAX);
+        let mut parent = association(role.opposite(), Budget::MAX);
+        let first = child.allocate(Profile::Av1, true).unwrap();
+        let repair = first.repair.unwrap();
+        assert!(role.owns(first.primary) && role.owns(repair));
+        assert_ne!(first.primary, repair);
+        parent.install(Direction::Send, first).unwrap();
+        assert_eq!(
+            child.allocate(Profile::Opus, false).unwrap_err(),
+            Error::Exhausted
+        );
+        child.retire(first.primary);
+        parent.retire(first.primary);
+        assert_eq!(
+            child.allocate(Profile::Av1, true).unwrap_err(),
+            Error::Exhausted
+        );
+        let last = child.allocate(Profile::Opus, false).unwrap();
+        assert!(last.repair.is_none());
+        assert!(![first.primary, repair].contains(&last.primary));
+        parent.install(Direction::Send, last).unwrap();
+        child.retire(last.primary);
+        assert_eq!(
+            child.allocate(Profile::Opus, false).unwrap_err(),
+            Error::Exhausted
+        );
+    }
+}
+
+#[test]
 fn receiver_partition_pair_install_is_atomic_and_retirement_terminal() {
     let mut rx = association(Role::Server, Budget::MAX);
     for primary in [0, 1, 2, 0x8000_0000, 0x8000_0001, u32::MAX] {
