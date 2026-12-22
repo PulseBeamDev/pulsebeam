@@ -431,12 +431,15 @@ impl Host {
         image: &pulsebeam_core::fabric::OwnedPacket,
         mut emit: impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
-        let packet = image.original().map_err(Error::InvalidPacket)?;
+        let mut packet = image.original().map_err(Error::InvalidPacket)?;
         let mut recipients = Vec::new();
-        let updates = self
-            .owner(local)?
-            .borrow_mut()
-            .originate(id, packet, |recipient, _| recipients.push(recipient))?;
+        let updates =
+            self.owner(local)?
+                .borrow_mut()
+                .originate(id, packet, |recipient, admitted| {
+                    packet.timestamp = admitted.timestamp;
+                    recipients.push(recipient);
+                })?;
         let mut queue = Pending::new();
         enqueue(&mut queue, local, updates);
         self.forward((local, id), packet, recipients, &mut queue, &mut emit)?;

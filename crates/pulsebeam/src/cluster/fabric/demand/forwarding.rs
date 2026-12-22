@@ -6,7 +6,7 @@ use super::{
     SessionKey, Source,
 };
 use pulsebeam_core::{
-    fabric::canonical::{Budget, Original, Priority, Transmission},
+    fabric::canonical::{Budget, Original, Priority, RtpAnchor, Transmission},
     packet::RtpPacket,
     rtp_window::Receipts,
 };
@@ -16,6 +16,7 @@ use std::net::SocketAddr;
 pub struct Context {
     id: PublicationId,
     admitted: Receipts<64>,
+    datagram_clock: Option<RtpAnchor>,
 }
 
 /// An authenticated arrival still requires original admission. Retain the
@@ -184,6 +185,7 @@ impl Context {
         Self {
             id,
             admitted: Receipts::default(),
+            datagram_clock: None,
         }
     }
 
@@ -214,7 +216,17 @@ impl Context {
         packet: Original<'a>,
         budget: Budget,
     ) -> Option<Dispatch<'a, 'r>> {
-        self.admit(declarations, demands, Source::Registration, packet, budget)
+        let mut dispatch =
+            self.admit(declarations, demands, Source::Registration, packet, budget)?;
+        if packet.profile == super::Profile::Opaque {
+            use pulsebeam_runtime::rand::{RngCore, os_rng};
+            let now = pulsebeam_runtime::time::Instant::now().into_std();
+            let clock = self.datagram_clock.get_or_insert_with(|| {
+                RtpAnchor::new(now, os_rng().next_u32(), packet.profile.clock_rate())
+            });
+            dispatch.packet.timestamp = clock.timestamp(now);
+        }
+        Some(dispatch)
     }
 
     pub(in crate::cluster::fabric) fn handoff<'a, 'r>(

@@ -13,6 +13,21 @@ mod vectors;
 use vectors::{BARE, IMAGE, LONG, RTX};
 
 #[test]
+fn local_rtp_clock_projects_from_one_anchor_through_rollover() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let clock = super::RtpAnchor::new(start, u32::MAX - 8, Profile::Opaque.clock_rate());
+    assert_eq!(clock.timestamp(start), u32::MAX - 8);
+    assert_eq!(clock.timestamp(start + Duration::from_micros(99)), u32::MAX);
+    assert_eq!(clock.timestamp(start + Duration::from_micros(100)), 0);
+    assert_eq!(clock.timestamp(start + Duration::from_secs(1)), 89_991);
+    assert_eq!(
+        clock.timestamp(start + Duration::from_secs(100_000)),
+        410_065_399
+    );
+}
+
+#[test]
 fn literal_blocks_and_independent_sequences() {
     let (packet, tx) = BINDING.decode(MAX, IMAGE).unwrap();
     assert_eq!(

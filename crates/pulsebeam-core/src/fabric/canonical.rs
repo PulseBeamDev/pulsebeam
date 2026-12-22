@@ -3,6 +3,33 @@ use super::{MAX_UDP_PAYLOAD_BYTES, SRTP_GCM_TAG_BYTES, WireError};
 use crate::packet::{RtpPacket, split_rtx};
 
 use super::Profile;
+use std::time::Instant;
+
+/// A local RTP clock projection. The anchor is not a capture-time or
+/// synchronization claim. Always project from it to avoid cumulative rounding.
+pub struct RtpAnchor {
+    at: Instant,
+    timestamp: u32,
+    rate: u32,
+}
+
+impl RtpAnchor {
+    pub fn new(at: Instant, timestamp: u32, rate: u32) -> Self {
+        Self {
+            at,
+            timestamp,
+            rate,
+        }
+    }
+
+    pub fn timestamp(&self, now: Instant) -> u32 {
+        let nanos = now.saturating_duration_since(self.at).as_nanos();
+        let ticks = nanos.saturating_mul(u128::from(self.rate)) / 1_000_000_000;
+        let [.., a, b, c, d] = ticks.to_be_bytes();
+        self.timestamp
+            .wrapping_add(u32::from_be_bytes([a, b, c, d]))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Position([u8; 6]);

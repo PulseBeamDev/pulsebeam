@@ -13,6 +13,7 @@ use pulsebeam_core::{
         ParticipantId, ProjectId, PublicationId, PublicationKey, RoomId, TrackId, TrackKind,
     },
     rtcp::ccfb::Status,
+    rtp_wire::{ChannelPacket, PrimaryRtp},
 };
 use pulsebeam_sim_net::{Path, elapsed, set_pair, set_path};
 use std::{
@@ -115,6 +116,13 @@ async fn exercise(
     let revoked = Cell::new(false);
     let delivered = RefCell::new(Vec::new());
     let observed = RefCell::new(Vec::new());
+    let channel = PrimaryRtp::new(
+        123,
+        pulsebeam_proto::data_endpoint::SCTP_RTP_PAYLOAD_TYPE,
+        pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES,
+    )
+    .unwrap();
+    let data_offset = Cell::new(None);
     let progress = Notify::new();
     let emit = |owner, event: Event<'_>| {
         assert_eq!(owner, local);
@@ -151,8 +159,24 @@ async fn exercise(
                 assert_eq!(d.selected.publication, other);
                 assert_eq!(packet.profile, peer.profile);
                 assert!(packet.marker);
-                assert_eq!(packet.payload, peer.payload);
-                assert_eq!(u64::from(packet.timestamp), packet.position.get() * 960);
+                if peer.profile == Profile::Opaque {
+                    let inner = channel.parse(packet.payload).unwrap();
+                    assert_eq!(u64::from(inner.sequence), packet.position.get());
+                    assert_eq!(inner.marker, inner.sequence != 5);
+                    assert_eq!(inner.timestamp, 1234);
+                    let (at, body) = inner.payload.split_first_chunk::<4>().unwrap();
+                    assert_eq!(body, peer.payload);
+                    // The application sample is constant. The outer timestamp
+                    // advances at 90 kHz, including across rekey and late RTX.
+                    let ticks = u32::from_be_bytes(*at) * 90;
+                    let offset = packet.timestamp.wrapping_sub(ticks);
+                    if let Some(first) = data_offset.replace(Some(offset)) {
+                        assert_eq!(offset, first);
+                    }
+                } else {
+                    assert_eq!(packet.payload, peer.payload);
+                    assert_eq!(u64::from(packet.timestamp), packet.position.get() * 960);
+                }
                 delivered.borrow_mut().push(packet.position.get());
             }
             other => panic!("unexpected Fabric event: {other:?}"),
@@ -160,7 +184,35 @@ async fn exercise(
         progress.notify_one();
     };
     let submit = |input| host.submit(local, input, emit).unwrap();
+    let original_time = std::cell::OnceCell::new();
     let send = |n: u32| {
+        let mut datagram = Vec::new();
+        let payload = if source.profile == Profile::Opaque {
+            datagram.reserve(channel.wire_budget());
+            let now = || u32::try_from(elapsed().as_millis()).unwrap();
+            let at = if n == 2 {
+                *original_time.get_or_init(now)
+            } else {
+                now()
+            };
+            let mut body = at.to_be_bytes().to_vec();
+            body.extend_from_slice(source.payload);
+            // An SCTP application message is one datagram even when the
+            // channel's own RTP marker denotes a non-final record fragment.
+            assert!(channel.write(
+                ChannelPacket {
+                    sequence: n.try_into().unwrap(),
+                    timestamp: 1234,
+                    marker: n != 5,
+                    payload: &body,
+                    ..Default::default()
+                },
+                &mut datagram
+            ));
+            datagram.as_slice()
+        } else {
+            source.payload
+        };
         let packet = FabricPacket::new(
             Header {
                 profile: source.profile,
@@ -169,7 +221,7 @@ async fn exercise(
                 timestamp: n * 960,
             },
             &[],
-            source.payload,
+            payload,
         )
         .unwrap()
         .copy_payload();

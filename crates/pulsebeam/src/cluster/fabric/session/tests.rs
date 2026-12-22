@@ -511,6 +511,7 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
                         actual,
                         Original {
                             position: position.into(),
+                            timestamp: actual.timestamp,
                             ..packet
                         }
                     );
@@ -879,6 +880,11 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                         actual,
                         Original {
                             position: actual.position,
+                            timestamp: if owner == a {
+                                actual.timestamp
+                            } else {
+                                expected.timestamp
+                            },
                             ..expected
                         }
                     );

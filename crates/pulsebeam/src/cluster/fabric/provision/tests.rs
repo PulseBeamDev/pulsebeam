@@ -218,6 +218,7 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         let subscribe =
             |output| Grant::subscribe(selector.clone(), Target { output, ..target }, 1, |_| true);
         let mut delivered = Vec::new();
+        let mut timestamps = Vec::new();
         let mut emit = |owner, event: Event<'_>| match event {
             Event::Control(Output::Publisher(p, m)) => {
                 assert_eq!((owner, p), (origin, publication));
@@ -233,7 +234,8 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
                     _ => {}
                 }
             }
-            Event::Delivery(_, _) if owner == origin => {
+            Event::Delivery(_, actual) if owner == origin => {
+                timestamps.push(actual.timestamp);
                 // A join downstream during this callback starts with the next original.
                 host.submit(
                     leaf,
@@ -245,6 +247,7 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
             Event::Delivery(delivery, actual) => {
                 assert_eq!((owner, delivery.target.consumer), (leaf, viewer));
                 assert_eq!(actual.payload, packet.payload());
+                timestamps.push(actual.timestamp);
                 delivered.push((delivery.target.output, actual.position));
                 if actual.position == 1u32.into() {
                     // The other output was eligible at admission. Revoke it while
@@ -327,6 +330,8 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
                 .supply(publication)
                 .is_none()
         );
+        assert_eq!(timestamps[0], timestamps[1]);
+        assert_eq!(timestamps[2], timestamps[3]);
         assert_eq!(
             delivered,
             [

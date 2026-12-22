@@ -1,6 +1,7 @@
 //! Per-SSRC RFC 3550 state. The local anchor advances the original RTP clock;
 //! it says nothing about capture time or synchronization with other senders.
 use super::{Association, Datagram, Error, SrtpError};
+use pulsebeam_core::fabric::canonical::RtpAnchor;
 use pulsebeam_core::rtcp::{self, ReportBlock, SenderReport};
 use std::{
     collections::BTreeMap,
@@ -11,24 +12,9 @@ fn ticks(elapsed: Duration, rate: u32) -> u128 {
     elapsed.as_nanos().saturating_mul(u128::from(rate)) / 1_000_000_000
 }
 
-struct Anchor {
-    at: Instant,
-    timestamp: u32,
-    rate: u32,
-}
-
-impl Anchor {
-    fn timestamp(&self, now: Instant) -> u32 {
-        let [.., a, b, c, d] =
-            ticks(now.saturating_duration_since(self.at), self.rate).to_be_bytes();
-        self.timestamp
-            .wrapping_add(u32::from_be_bytes([a, b, c, d]))
-    }
-}
-
 pub(super) struct Sender {
     pub(super) breaker: super::breaker::Breaker,
-    anchor: Anchor,
+    anchor: RtpAnchor,
     packets: u32,
     octets: u32,
 }
@@ -42,11 +28,7 @@ impl Sender {
     ) -> Self {
         Self {
             breaker: super::breaker::Breaker::new(at, intervals),
-            anchor: Anchor {
-                at,
-                timestamp,
-                rate,
-            },
+            anchor: RtpAnchor::new(at, timestamp, rate),
             packets: 0,
             octets: 0,
         }
@@ -99,7 +81,7 @@ pub(super) struct Receiver {
     rate: u32,
     first: Option<u64>,
     received: u64,
-    previous: Option<Anchor>,
+    previous: Option<RtpAnchor>,
     jitter_q4: u64,
     // Each reporting SSRC has its own reception interval (RFC 8108 §5.1).
     baselines: BTreeMap<u32, (u64, u64)>,
@@ -123,11 +105,10 @@ impl Receiver {
     pub(super) fn record(&mut self, at: Instant, index: u64, timestamp: u32) {
         self.first.get_or_insert(index);
         self.received = self.received.saturating_add(1);
-        if let Some(previous) = self.previous.replace(Anchor {
-            at,
-            timestamp,
-            rate: self.rate,
-        }) {
+        if let Some(previous) = self
+            .previous
+            .replace(RtpAnchor::new(at, timestamp, self.rate))
+        {
             let delta = previous
                 .timestamp(at)
                 .wrapping_sub(timestamp)
