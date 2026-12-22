@@ -1057,7 +1057,20 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                 assert_eq!(copies[1..3], [(a, ssrc, index + 1), (a, ssrc, index + 2)]);
                 assert_eq!(copies[3].0, b);
             }
-            let old = right.disable(b, a, emit).unwrap();
+            let dialer = left.operator();
+            let listener = right.operator();
+            // Do not poll the member between these submissions. Cancel the
+            // first caller after enqueue: its credit still belongs to the FIFO.
+            pulsebeam_runtime::select! {
+                biased;
+                _ = listener.status(b, a) => panic!("status completed without the driver"),
+                () = std::future::ready(()) => {}
+            }
+            assert_eq!(
+                listener.costs(b, &[(a, 1)]).await.unwrap_err().to_string(),
+                "Fabric operator busy"
+            );
+            let old = listener.disable(b, a).await.unwrap();
             assert!(right.router(high).unwrap().region().session(a).is_none());
             assert!(!visible.get());
             assert_eq!(reverse.get(), 0);
@@ -1089,8 +1102,10 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             assert_eq!(left.router(low).unwrap().region().local().cost, [73]);
             left.submit(a, Input::Costs(&[(b, 28)]), emit).unwrap();
             let old_material = files[0].load().unwrap();
-            left.revoke(low, emit).unwrap();
-            right.revoke(low, emit).unwrap();
+            dialer.revoke(low).await.unwrap();
+            listener.revoke(low).await.unwrap();
+            assert!(!dialer.status(a, b).await.unwrap().authorized);
+            assert!(!listener.status(b, a).await.unwrap().authorized);
             assert!(left.router(low).unwrap().region().session(b).is_none());
             assert!(right.router(high).unwrap().region().session(a).is_none());
             assert_eq!((forward.get(), reverse.get()), (0, 0));
@@ -1103,21 +1118,31 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             let dial_leaf = next.routers[0].certificate_der.clone();
             let listen_leaf = next.routers[1].certificate_der.clone();
             assert!(
-                left.replace_credential(low, dial_leaf.clone(), &[keys[1].load().unwrap()])
+                dialer
+                    .replace_credential(low, dial_leaf.clone(), vec![keys[1].load().unwrap()])
+                    .await
                     .is_err()
             );
             for host in [&left, &right] {
                 host.revoke(high, emit).unwrap();
             }
-            left.replace_credential(low, dial_leaf.clone(), &[keys[0].load().unwrap()])
+            dialer
+                .replace_credential(low, dial_leaf.clone(), vec![keys[0].load().unwrap()])
+                .await
                 .unwrap();
-            right.replace_credential(low, dial_leaf, &[]).unwrap();
+            listener
+                .replace_credential(low, dial_leaf, vec![])
+                .await
+                .unwrap();
             pulsebeam_runtime::task::yield_now().await;
             assert!(right.router(high).unwrap().region().session(a).is_none());
-            left.replace_credential(high, listen_leaf.clone(), &[keys[0].load().unwrap()])
+            dialer
+                .replace_credential(high, listen_leaf.clone(), vec![keys[0].load().unwrap()])
+                .await
                 .unwrap();
-            right
-                .replace_credential(high, listen_leaf, &[keys[1].load().unwrap()])
+            listener
+                .replace_credential(high, listen_leaf, vec![keys[1].load().unwrap()])
+                .await
                 .unwrap();
             while (forward.get(), reverse.get()) != (3, 1) {
                 progress.notified().await;
@@ -1213,6 +1238,8 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
     })
     .await
     .unwrap();
+        assert!(left.operator().status(a, b).await.is_err());
+        assert!(right.operator().disable(b, a).await.is_err());
         first.finish().await.unwrap();
         second.finish().await.unwrap();
         for dir in &dirs {

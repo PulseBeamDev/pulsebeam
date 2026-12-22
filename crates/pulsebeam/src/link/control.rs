@@ -2,6 +2,7 @@ use std::num::NonZeroU64;
 
 use pulsebeam_core::identity::NodeId;
 
+use crate::cluster::fabric::provision::Operator;
 use crate::control::controller::{ControllerCommand, ControllerSender};
 use crate::entity::{ProjectRoomKey, PublicationKey};
 use pulsebeam_link::LinkError;
@@ -12,11 +13,17 @@ use pulsebeam_runtime::sync::oneshot;
 #[derive(Clone)]
 pub struct Control {
     sender: ControllerSender,
+    fabric: Option<Operator>,
 }
 
 impl Control {
-    pub(crate) fn new(sender: ControllerSender) -> Self {
-        Self { sender }
+    pub(crate) fn new(sender: ControllerSender, fabric: Option<Operator>) -> Self {
+        Self { sender, fabric }
+    }
+
+    /// Boot-scoped administrative access, separate from tenant signaling.
+    pub fn fabric(&self) -> Option<&Operator> {
+        self.fabric.as_ref()
     }
 
     fn submit(&self, command: ControllerCommand) -> Result<(), LinkError> {
@@ -79,7 +86,8 @@ mod tests {
     #[test]
     fn trusted_capability_reports_mailbox_backpressure_and_closure() {
         let (sender, mut receiver) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
-        let control = Control::new(sender);
+        let control = Control::new(sender, None);
+        assert!(control.fabric().is_none());
         let room = ProjectRoomKey {
             project: crate::entity::ProjectId::from_bytes([1; 16]),
             room: crate::entity::RoomId::new("control").unwrap(),

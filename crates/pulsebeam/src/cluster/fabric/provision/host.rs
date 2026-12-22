@@ -24,6 +24,8 @@ pub use ingress::{
     Endpoint, Ingress, InterestLease, LocalSubscription, MAX_AGE, OriginAuthority,
     PreparedInterest, Refusal, Registrar, Registration, Worker,
 };
+mod operator;
+pub use operator::{Operator, PathStatus};
 mod rotation;
 
 #[derive(Debug)]
@@ -66,6 +68,7 @@ struct Link {
 pub struct Host {
     ordered_limit: NonZeroU16,
     ingress: ingress::Queue,
+    operations: operator::Queue,
     started: Cell<bool>,
     withdrawal_serial: Cell<u64>,
     authority: RefCell<rotation::Authority>,
@@ -204,6 +207,7 @@ impl PreparedMember {
         Ok(Host {
             ordered_limit: self.plan.ordered_limit,
             ingress,
+            operations: operator::Queue::new(links.len()),
             routers,
             links,
             started: Cell::new(false),
@@ -337,6 +341,7 @@ impl Host {
         let _endpoints = EndpointGuard(self);
         let sink = RefCell::new(emit);
         let ingress = self.drive_ingress(|owner, event| (sink.borrow_mut())(owner, event))?;
+        let operations = self.drive_operator(|owner, event| (sink.borrow_mut())(owner, event))?;
         let mut feedback = FuturesUnordered::new();
         for (&local, router) in &self.routers {
             let mut requests = router
@@ -379,6 +384,7 @@ impl Host {
             ()=shutdown.cancelled()=>Ok(()),
             Some(result)=sessions.next(),if !sessions.is_empty()=>result,
             Some(result)=feedback.next(),if !feedback.is_empty()=>result,
+            result=operations=>result,
             result=ingress=>result,
         }
     }

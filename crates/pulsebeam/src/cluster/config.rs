@@ -533,8 +533,9 @@ fn parse_hex<const N: usize>(input: &str) -> Option<[u8; N]> {
     Some(bytes)
 }
 
+pub(super) const MAX_DER_BYTES: u64 = 16 * 1024;
+
 pub(super) fn read_identity_file(path: &Path) -> Result<Vec<u8>> {
-    const MAX_DER_BYTES: u64 = 16 * 1024;
     ensure!(
         path.is_absolute(),
         "Link identity files require absolute paths"

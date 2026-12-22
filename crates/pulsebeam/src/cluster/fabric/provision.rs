@@ -28,8 +28,8 @@ mod host;
 pub use credentials::{Credentials, Loaded};
 pub use host::{
     Endpoint, Event, Host, Ingress, InterestLease, LocalSubscription, MAX_AGE, MemberConfig,
-    OriginAuthority, PreparedInterest, PreparedMember, Refusal, Registrar, Registration,
-    Withdrawal, Worker,
+    Operator, OriginAuthority, PathStatus, PreparedInterest, PreparedMember, Refusal, Registrar,
+    Registration, Withdrawal, Worker,
 };
 #[cfg(test)]
 pub(crate) mod tests;

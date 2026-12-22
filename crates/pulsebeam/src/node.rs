@@ -1062,7 +1062,7 @@ impl NodeBuilder {
         anyhow::ensure!(sim_regional_ports.is_empty() && sim_enrolled_ports.is_empty(), "simulated regional port requires a provisioned adjacency");
         controller.set_execution(executor.migration_handle());
         if let Some(ready) = self.link_control {
-            let _ = ready.send(crate::link::Control::new(controller_command_tx.clone()));
+            let _ = ready.send(crate::link::Control::new(controller_command_tx.clone(), member_host.map(crate::cluster::fabric::provision::Host::operator)));
         }
         #[cfg(feature = "sim")]
         if let Some(control) = self.sim_standby_control {

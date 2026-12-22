@@ -429,14 +429,18 @@ async fn exchange(enrolled: bool) -> Result<()> {
             data_a,
             data_b,
         };
-        let reverse = observed(&*low()?, 2).context("missing reverse declaration")?;
-        // Receiver installation is local. A packet captured before Demand
-        // reaches its publisher must not be replayed to the new receiver.
-        while low()?.demands().upstream(id).is_none()
-            || high()?.demands().upstream(reverse).is_none()
-        {
-            pulsebeam_runtime::task::yield_now().await;
-        }
+        // Local receiver installation need not wait for the reverse Declare.
+        // Send only after Demand reaches both publishers: pre-join packets
+        // are not replayed.
+        let reverse = loop {
+            if let Some(reverse) = observed(&*low()?, 2)
+                && low()?.demands().upstream(id).is_some()
+                && high()?.demands().upstream(reverse).is_some()
+            {
+                break reverse;
+            }
+            pulsebeam_runtime::time::sleep(Duration::from_millis(10)).await;
+        };
         data.exchange().await?;
         let idle =
             || {
@@ -472,12 +476,17 @@ async fn exchange(enrolled: bool) -> Result<()> {
             received(&data.data_b.receiver, &data.sender_a, BOTH)
         )?;
         data.data_b.receiver.close().await?;
+        let operator = left.fabric().context("missing trusted Fabric control")?;
+        ensure!(operator.status(1, 2).await?.connected);
+        ensure!(operator.status(2, 1).await.is_err());
         for round in 0..2 {
             let old = low()?
                 .region()
                 .session(2)
                 .context("missing Fabric session")?;
-            let ticket = hosts[0].disable(1, 2, fabric_event)?;
+            let ticket = operator.disable(1, 2).await?;
+            let down = operator.status(1, 2).await?;
+            ensure!(down.authorized && !down.connected && down.withdrawal == Some(ticket));
             while high()?.region().session(1).is_some() {
                 pulsebeam_runtime::task::yield_now().await;
             }
@@ -493,11 +502,17 @@ async fn exchange(enrolled: bool) -> Result<()> {
                     pulsebeam_runtime::time::sleep(Duration::from_millis(10)).await;
                 }
             }
-            hosts[0].restore(ticket, 1232, 1232, fabric_event)?;
+            ensure!(operator.restore(ticket, 1232, 1231).await.is_err());
+            operator.costs(1, &[(2, 13)]).await?;
+            operator.restore(ticket, 1232, 1232).await?;
+            ensure!(operator.restore(ticket, 1232, 1232).await.is_err());
             while low()?.demands().upstream(id).is_none() {
                 pulsebeam_runtime::task::yield_now().await;
             }
             ensure!(low()?.region().session(2).is_some_and(|key| key != old));
+            ensure!(low()?.region().local().cost == [13]);
+            let up = operator.status(1, 2).await?;
+            ensure!(up.authorized && up.connected && up.withdrawal.is_none());
             let probe = format!("replacement session, continuing output {round}").into_bytes();
             data.data_a.sender.send(probe.clone()).await?;
             received(&fanout, &data.sender_a, &probe).await?;

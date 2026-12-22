@@ -149,6 +149,7 @@ async fn branch(host: &Host, id: Id, source: Publication, phases: &Barrier) -> a
                 .unwrap()
         });
         let mut subscription = None;
+        let operator = host.operator();
         let mut disabled = None;
         let mut continuing = None;
         let mut expected_sent = Vec::new();
@@ -186,8 +187,17 @@ async fn branch(host: &Host, id: Id, source: Publication, phases: &Barrier) -> a
                             .unwrap(),
                     );
                 }
-                (2, 2) => disabled = Some(host.disable(2, 4, emit)?),
-                (2, 3) => host.restore(disabled.take().unwrap(), 1232, 1232, emit)?,
+                (2, 2) => {
+                    let ticket = operator.disable(2, 4).await?;
+                    assert_eq!(operator.status(2, 4).await?.withdrawal, Some(ticket));
+                    assert!(operator.status(2, 3).await?.connected);
+                    disabled = Some(ticket);
+                }
+                (2, 3) => {
+                    operator
+                        .restore(disabled.take().unwrap(), 1232, 1232)
+                        .await?
+                }
                 (3, 4) | (4, 5) => drop(subscription.take()),
                 _ => {}
             }
