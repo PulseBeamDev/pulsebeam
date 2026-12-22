@@ -50,16 +50,20 @@ fn association(local: u64, peer: u64) -> Association {
 // ordered directions, including records generated while draining a path.
 struct Ring {
     nodes: BTreeMap<u64, Routing>,
-    queues: BTreeMap<(u64, u64), VecDeque<Body>>,
+    queues: BTreeMap<(u64, u64), VecDeque<Input<'static>>>,
     masks: [u32; 7],
     publisher: u32,
 }
 
 impl Ring {
-    fn new() -> Self {
+    fn connected(
+        edges: &[(u64, u64)],
+        roster: impl Fn(u64) -> Roster,
+        cost: impl Fn(u64, u64) -> u16,
+    ) -> Self {
         let nodes = (A..=R)
             .map(|id| {
-                let roster = Roster::new(&[A, B, C, D, E, R], &EDGES, &[]).unwrap();
+                let roster = roster(id);
                 let region = Region::new(roster, id, NonZeroU64::MIN).unwrap();
                 (
                     id,
@@ -79,19 +83,31 @@ impl Ring {
             masks: [0; 7],
             publisher: 0,
         };
-        for (x, y) in EDGES {
+        let mut pending = Vec::new();
+        for &(x, y) in edges {
             for (from, to) in [(x, y), (y, x)] {
-                let cost = if from == R && to != A { 100 } else { 1 };
+                let cost = cost(from, to);
                 let (_, updates) = ring
                     .nodes
                     .get_mut(&from)
                     .unwrap()
                     .activate(to, cost, association(from, to), |_| 0)
                     .unwrap();
-                ring.enqueue(from, updates);
+                pending.push((from, updates));
             }
         }
+        for (from, updates) in pending {
+            ring.enqueue(from, updates);
+        }
         ring.drain(0);
+        ring
+    }
+    fn new() -> Self {
+        let mut ring = Self::connected(
+            &EDGES,
+            |_| Roster::new(&[A, B, C, D, E, R], &EDGES, &[]).unwrap(),
+            |from, to| if from == R && to != A { 100 } else { 1 },
+        );
         for id in A..=E {
             let selector = Selector::new("a".into(), "camera".into(), None).unwrap();
             ring.apply(id, Input::Acquire(NonZeroU64::MIN, selector.clone()));
@@ -115,11 +131,21 @@ impl Ring {
     fn enqueue(&mut self, from: u64, updates: Updates) {
         for output in updates.0 {
             match output {
-                Output::Record(key, body) => self
-                    .queues
-                    .entry((from, key.peer()))
-                    .or_default()
-                    .push_back(body),
+                Output::Record(key, body) => {
+                    let to = key.peer();
+                    let incoming = self.nodes[&to].region().session(from).unwrap();
+                    self.queues
+                        .entry((from, to))
+                        .or_default()
+                        .push_back(Input::Record(incoming, body));
+                }
+                Output::Handoff(to, record) => {
+                    let incoming = self.nodes[&to].handoff(from).unwrap();
+                    self.queues
+                        .entry((from, to))
+                        .or_default()
+                        .push_back(Input::Handoff(incoming, record));
+                }
                 Output::Publisher(P, mask) => {
                     assert_eq!(from, R);
                     self.publisher = mask;
@@ -144,8 +170,7 @@ impl Ring {
         if queue.is_empty() {
             self.queues.remove(&(from, to));
         }
-        let key = self.nodes[&to].region().session(from).unwrap();
-        self.apply(to, Input::Record(key, record));
+        self.apply(to, record);
     }
     fn path(&mut self, path: &[u64]) {
         for (&from, &to) in path.iter().zip(path.iter().skip(1)) {
@@ -241,6 +266,155 @@ impl Ring {
             let region = &mut self.nodes.get_mut(&id).unwrap().region;
             assert_eq!(region.tree(R).unwrap().parent(id), Some(parent_of(id)));
         }
+    }
+}
+
+#[test]
+fn paired_gateway_drain_changes_one_crossing_and_fences_pre_drain_selections() {
+    use topology::Attachment;
+    let pair = |local, remote| Attachment {
+        local,
+        remote,
+        boundary: NonZeroU64::MIN,
+    };
+    let north = [(A, B), (A, C)];
+    let south = [(R, D), (R, E)];
+    let mut network = Ring::connected(
+        &[north, south].concat(),
+        |id| {
+            if id <= C {
+                Roster::new(&[A, B, C], &north, &[pair(B, D), pair(C, E)])
+            } else {
+                Roster::new(&[D, E, R], &south, &[pair(D, B), pair(E, C)])
+            }
+            .unwrap()
+        },
+        |from, to| if (from, to) == (R, E) { 2 } else { 1 },
+    );
+    for (local, remote) in [(B, D), (D, B), (C, E), (E, C)] {
+        network.apply(local, Input::Attachments(vec![remote]));
+    }
+    network.drain(0);
+    let backbone = network.nodes[&D].region().session(R).unwrap();
+    let selector = Selector::new("a".into(), "camera".into(), None).unwrap();
+    network.masks[1] = 1;
+    network.apply(A, Input::Acquire(VIEWER, selector));
+    network.drain(1);
+    network.apply(
+        R,
+        Input::Publish {
+            id: P,
+            namespace: "a".into(),
+            key: "camera".into(),
+            profile: Profile::Av1,
+        },
+    );
+    network.drain(2);
+    let check = |network: &Ring, active, mask| {
+        assert_eq!(network.publisher, mask);
+        for (local, remote) in [(D, B), (E, C)] {
+            let source = &network.nodes[&local];
+            let destination = &network.nodes[&remote];
+            let handoff = Port::Handoff(remote);
+            assert_eq!(
+                source.declarations().exported(handoff, P).is_some(),
+                active == local
+            );
+            assert_eq!(
+                source.demands().child(P, handoff).map(|r| r.selection),
+                (active == local).then_some(mask)
+            );
+            if local == active {
+                let (from, request) = destination.demands().upstream(P).unwrap();
+                assert_eq!(from, Source::Remote(Port::Handoff(local)));
+                assert!(request.binding.is_none());
+                assert_eq!(request.selection, mask);
+            }
+        }
+        assert_eq!(network.nodes[&D].region().session(R), Some(backbone));
+        assert_eq!(network.nodes[&A].declarations().available().count(), 1);
+    };
+    check(&network, D, 1);
+    let old = network.nodes[&D].handoff(B).unwrap();
+    let old_media = network.nodes[&B].handoff(D).unwrap();
+    let serial = network.nodes[&B]
+        .demands()
+        .upstream(P)
+        .unwrap()
+        .1
+        .declaration_id;
+    let before = network.nodes[&A]
+        .demands()
+        .upstream(P)
+        .unwrap()
+        .1
+        .binding
+        .unwrap();
+    network.masks[1] = 4;
+    network.apply(A, Input::SelectionChanged);
+    network.path(&[A, B]);
+    let delayed = network.queues.remove(&(B, D)).unwrap();
+    assert_eq!(delayed.len(), 1);
+    network.apply(B, Input::Attachments(vec![]));
+    network.apply(D, Input::Attachments(vec![]));
+    network.drain(3);
+    check(&network, E, 4);
+    network.masks[1] = 2;
+    network.apply(A, Input::SelectionChanged);
+    network.drain(4);
+    check(&network, E, 2);
+    network.apply(D, Input::Attachments(vec![B]));
+    network.apply(B, Input::Attachments(vec![D]));
+    network.drain(5);
+    assert_ne!(network.nodes[&D].handoff(B), Some(old));
+    check(&network, D, 2);
+    let after = network.nodes[&A]
+        .demands()
+        .upstream(P)
+        .unwrap()
+        .1
+        .binding
+        .unwrap();
+    assert_ne!(before.primary, after.primary);
+    let packet = pulsebeam_core::fabric::canonical::Original {
+        position: 7_u32.into(),
+        profile: Profile::Av1,
+        marker: true,
+        timestamp: 42,
+        dd: pulsebeam_core::fabric::canonical::Dependencies::NONE,
+        payload: b"held",
+    };
+    let gateway = &network.nodes[&B];
+    let mut context = demand::forwarding::Context::new(P);
+    assert!(
+        gateway
+            .accept_handoff(&mut context, old_media, serial, packet)
+            .is_none()
+    );
+    let fresh = gateway.handoff(D).unwrap();
+    let current = gateway.demands().upstream(P).unwrap().1.declaration_id;
+    assert!(
+        gateway
+            .accept_handoff(&mut context, fresh, current, packet)
+            .is_some()
+    );
+    assert!(
+        gateway
+            .accept_handoff(&mut context, fresh, current, packet)
+            .is_none()
+    );
+    for input in delayed {
+        network.apply(D, input);
+    }
+    assert!(network.queues.is_empty());
+    check(&network, D, 2);
+    network.masks[1] = 0;
+    network.apply(A, Input::Release(VIEWER));
+    network.drain(6);
+    assert_eq!(network.publisher, 0);
+    for router in network.nodes.values() {
+        assert!(router.demands().upstream(P).is_none());
+        assert!(router.declarations().supply(P).is_none());
     }
 }
 

@@ -175,7 +175,7 @@ impl Context {
         self.admit(declarations, demands, Source::Registration, packet, budget)
     }
 
-    pub fn handoff<'a, 'r>(
+    pub(in crate::cluster::fabric) fn handoff<'a, 'r>(
         &mut self,
         declarations: &'r Declarations,
         demands: &'r Demands,

@@ -28,7 +28,7 @@ pub enum Input<'a> {
     Disconnected(SessionKey),
     Costs(&'a [(u64, u16)]),
     Attachments(Vec<u64>),
-    Handoff(u64, Handoff),
+    Handoff(HandoffKey, Handoff),
     Acquire(NonZeroU64, Selector),
     Release(NonZeroU64),
     Publish {
@@ -39,6 +39,16 @@ pub enum Input<'a> {
     },
     Unpublish(PublicationId),
     SelectionChanged,
+}
+
+/// Captured by the paired gateway when enqueueing local work. The same
+/// neighbor after a drain has a different activation, even on a live LAN.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HandoffKey {
+    local: u64,
+    remote: u64,
+    incarnation: u64,
+    serial: u64,
 }
 
 #[derive(Debug)]
@@ -126,6 +136,7 @@ pub struct Routing {
     declarations: Declarations,
     demands: Demands,
     sessions: BTreeMap<SessionKey, Association>,
+    handoffs: BTreeMap<u64, HandoffKey>,
     budget: Budget,
     repair: bool,
 }
@@ -144,6 +155,7 @@ impl Routing {
             declarations: Declarations::new(declarations),
             demands: Demands::default(),
             sessions: BTreeMap::new(),
+            handoffs: BTreeMap::new(),
             budget,
             repair,
         }
@@ -151,11 +163,34 @@ impl Routing {
     pub fn region(&self) -> &Region {
         &self.region
     }
+    pub fn handoff(&self, remote: u64) -> Option<HandoffKey> {
+        self.handoffs.get(&remote).copied()
+    }
     pub fn declarations(&self) -> &Declarations {
         &self.declarations
     }
     pub fn demands(&self) -> &Demands {
         &self.demands
+    }
+
+    pub fn accept_handoff<'a, 'r>(
+        &'r self,
+        context: &mut demand::forwarding::Context,
+        key: HandoffKey,
+        declaration_id: u64,
+        packet: pulsebeam_core::fabric::canonical::Original<'a>,
+    ) -> Option<demand::forwarding::Dispatch<'a, 'r>> {
+        if self.handoff(key.remote) != Some(key) {
+            return None;
+        }
+        context.handoff(
+            &self.declarations,
+            &self.demands,
+            key.remote,
+            declaration_id,
+            packet,
+            self.budget,
+        )
     }
 
     pub fn open(&mut self, key: SessionKey, from: SocketAddr, bytes: &[u8]) -> Option<Arrival> {
@@ -290,6 +325,11 @@ impl Routing {
         {
             return Ok(updates);
         }
+        if let Input::Handoff(key, _) = &input
+            && self.handoff(key.remote) != Some(*key)
+        {
+            return Ok(updates);
+        }
         match input {
             Input::Record(key, Body::Links(links)) => {
                 let change = self.region.receive(key, links).map_err(Error::Topology)?;
@@ -310,6 +350,17 @@ impl Routing {
             }
             Input::Attachments(remotes) => {
                 updates.flood(self.region.attachments(remotes).map_err(Error::Topology)?);
+                let local = self.region.local();
+                self.handoffs
+                    .retain(|id, _| local.attachment.binary_search(id).is_ok());
+                for &remote in &local.attachment {
+                    self.handoffs.entry(remote).or_insert(HandoffKey {
+                        local: local.owner,
+                        remote,
+                        incarnation: local.incarnation,
+                        serial: local.serial,
+                    });
+                }
                 self.project(&mut updates)?;
             }
             Input::Acquire(handle, selector) => {
@@ -332,7 +383,7 @@ impl Routing {
                 );
                 self.declare(&mut updates)?;
             }
-            Input::Handoff(remote, Handoff::Interest(i)) => {
+            Input::Handoff(HandoffKey { remote, .. }, Handoff::Interest(i)) => {
                 updates.interests(
                     self.interests
                         .receive(&mut self.region, Port::Handoff(remote), i)
@@ -367,16 +418,17 @@ impl Routing {
                     .receive(&mut self.region, &self.interests, Port::Peer(key), record)
                     .map_err(Error::Declaration)?,
             ),
-            Input::Handoff(remote, Handoff::Declare(record)) => updates.declarations(
-                self.declarations
-                    .receive(
-                        &mut self.region,
-                        &self.interests,
-                        Port::Handoff(remote),
-                        record,
-                    )
-                    .map_err(Error::Declaration)?,
-            ),
+            Input::Handoff(HandoffKey { remote, .. }, Handoff::Declare(record)) => updates
+                .declarations(
+                    self.declarations
+                        .receive(
+                            &mut self.region,
+                            &self.interests,
+                            Port::Handoff(remote),
+                            record,
+                        )
+                        .map_err(Error::Declaration)?,
+                ),
             Input::Record(key, Body::Demand(record)) => {
                 let association = self.sessions.get_mut(&key).ok_or(Error::UnexpectedRecord)?;
                 self.demands
@@ -384,7 +436,7 @@ impl Routing {
                     .map_err(Error::Demand)?;
             }
             Input::Handoff(
-                remote,
+                HandoffKey { remote, .. },
                 Handoff::Selection {
                     declaration_id,
                     selection,
