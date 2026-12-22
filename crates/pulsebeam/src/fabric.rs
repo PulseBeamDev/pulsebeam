@@ -516,6 +516,10 @@ impl crate::cluster::fabric::provision::Endpoint for Source {
         self.worker()
     }
 
+    fn recheck_outputs(&self) {
+        self.request_sweep();
+    }
+
     fn deliver(&self, image: OwnedPacket, arrival: Instant, audience: Audience) {
         if let Some(lifecycle) = self.0.lifecycle.upgrade()
             && let Some(slot) = IngressSlot::acquire(self)

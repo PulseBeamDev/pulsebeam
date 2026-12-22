@@ -29,6 +29,7 @@ impl Endpoint for Receiver {
     fn worker(&self) -> &Worker {
         &self.worker
     }
+    fn recheck_outputs(&self) {}
     fn deliver(&self, image: pulsebeam_core::fabric::OwnedPacket, _: Instant, audience: Audience) {
         assert!(self.deliveries.try_send((image, audience)).is_ok());
     }

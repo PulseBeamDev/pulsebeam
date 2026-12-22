@@ -60,6 +60,8 @@ impl Worker {
 
 pub trait Endpoint {
     fn worker(&self) -> &Worker;
+    /// Reclaim retired branches even if this supply carries no more traffic.
+    fn recheck_outputs(&self);
     fn deliver(
         &self,
         image: OwnedPacket,

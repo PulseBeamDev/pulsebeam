@@ -462,6 +462,7 @@ impl Routing {
         Ok(())
     }
     fn aggregate(&mut self, updates: &mut Updates, retired: Option<PublicationId>) {
+        let start = updates.0.len();
         self.edge.refresh(&self.declarations, retired, |change| {
             updates.0.push(Output::Local(change));
         });
@@ -469,17 +470,24 @@ impl Routing {
         let pending =
             self.demands
                 .prepare(&self.declarations, local, &mut self.sessions, self.repair);
-        let start = updates.0.len();
         self.edge.bind(&self.demands, |change| {
             updates.0.push(Output::Local(change));
         });
         let mut refused = BTreeSet::new();
         for event in updates.0.iter_mut().skip(start) {
-            if let Output::Local(edge::Change::Install(delivery)) = event
-                && !self.edge.admit(*delivery)
-            {
-                refused.insert(delivery.selected.publication);
-                *event = Output::Refused(delivery.selected.handle);
+            match event {
+                Output::Local(edge::Change::Install(delivery)) if !self.edge.admit(*delivery) => {
+                    refused.insert(delivery.selected.publication);
+                    *event = Output::Refused(delivery.selected.handle);
+                }
+                Output::Local(edge::Change::Uninstall(delivery)) => {
+                    if let Some(endpoint) =
+                        self.edge.imported_endpoint(delivery.selected.publication)
+                    {
+                        endpoint.recheck_outputs();
+                    }
+                }
+                _ => {}
             }
         }
         let corrections = refused.into_iter().map(|id| (id, self.edge.selection(id)));

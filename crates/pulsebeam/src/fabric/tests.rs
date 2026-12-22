@@ -622,12 +622,21 @@ async fn remote_member_shares_one_actor_across_outputs_and_fences_replaced_suppl
         send(3);
         settle().await;
         turn(&mut service);
-        for inbox in [&mut first, &mut second] {
+        let [removed, continuing] = [&mut first, &mut second].map(|inbox| {
             let next = inbox.try_receive().unwrap();
             assert_eq!(next.packet.position, 3);
             assert!(next.authority.is_live());
             assert!(inbox.try_receive().is_none());
-        }
+            next.authority
+        });
+        // The second subscriber keeps the actor alive but no more packets
+        // or new installs should be needed to free the first branch.
+        host.submit(3, Input::Release(NonZeroU64::MIN), install)
+            .unwrap();
+        assert!(!removed.is_live());
+        turn(&mut service);
+        assert_eq!(removed.install_state(), InstallState::Revoked);
+        assert!(continuing.is_live());
         stop.cancel();
     });
     result.unwrap();
