@@ -95,41 +95,22 @@ pub struct RegionalControlConfig {
         )
     )]
     pub(crate) link_cost: NonZeroU16,
-    pub(crate) listen: SocketAddr,
-    pub(crate) endpoint: SocketAddr,
-    pub(crate) peer_name: String,
-    #[cfg_attr(
-        feature = "sim",
-        expect(
-            dead_code,
-            reason = "part of the shared config schema; simulation injects its own regional link settings"
-        )
-    )]
-    pub(crate) certificate_pem: PathBuf,
-    #[cfg_attr(
-        feature = "sim",
-        expect(
-            dead_code,
-            reason = "part of the shared config schema; simulation injects its own regional link settings"
-        )
-    )]
-    pub(crate) private_key_pem: PathBuf,
-    #[cfg_attr(
-        feature = "sim",
-        expect(
-            dead_code,
-            reason = "part of the shared config schema; simulation injects its own regional link settings"
-        )
-    )]
-    pub(crate) peer_ca_pem: PathBuf,
-    #[cfg_attr(
-        feature = "sim",
-        expect(
-            dead_code,
-            reason = "part of the shared config schema; simulation injects its own regional link settings"
-        )
-    )]
-    pub(crate) peer_certificate_der: PathBuf,
+    #[serde(flatten)]
+    pub(crate) tls: OwnershipTls,
+}
+
+/// Pinned ownership channel. Neither its credentials nor its addresses
+/// authorize a Fabric session.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnershipTls {
+    pub listen: SocketAddr,
+    pub endpoint: SocketAddr,
+    pub peer_name: String,
+    pub certificate_pem: PathBuf,
+    pub private_key_pem: PathBuf,
+    pub peer_ca_pem: PathBuf,
+    pub peer_certificate_der: PathBuf,
 }
 
 impl RegionalControlConfig {
@@ -147,6 +128,31 @@ impl RegionalControlConfig {
             "regional adjacency identity or roles do not agree with the region tree"
         );
         Ok(scope)
+    }
+}
+
+impl OwnershipTls {
+    #[cfg(not(feature = "sim"))]
+    pub(crate) fn validate_ports<'a>(ports: impl Iterator<Item = &'a Self>) -> Result<()> {
+        let mut listeners = BTreeSet::new();
+        let mut endpoints = BTreeSet::new();
+        for port in ports {
+            Self::ipv6(port.listen, true).context("ownership listener")?;
+            Self::ipv6(port.endpoint, false).context("ownership endpoint")?;
+            ensure!(
+                rustls::pki_types::DnsName::try_from(port.peer_name.as_str()).is_ok(),
+                "invalid ownership peer DNS name"
+            );
+            ensure!(
+                listeners.insert(port.listen) && endpoints.insert(port.endpoint),
+                "ownership channels require distinct listeners and endpoints"
+            );
+        }
+        ensure!(
+            listeners.is_disjoint(&endpoints),
+            "ownership listeners cannot also be peer endpoints"
+        );
+        Ok(())
     }
 
     pub(crate) fn ipv6(addr: SocketAddr, listen: bool) -> Result<std::net::SocketAddrV6> {
@@ -558,10 +564,10 @@ impl Options {
         let mut control_listeners = BTreeSet::new();
         let mut control_endpoints = BTreeSet::new();
         if regional {
-            RegionalControlConfig::ipv6(self.listen, true).context("cluster.gossip.listen")?;
-            RegionalControlConfig::ipv6(self.advertise, false).context("cluster.advertise_host")?;
+            OwnershipTls::ipv6(self.listen, true).context("cluster.gossip.listen")?;
+            OwnershipTls::ipv6(self.advertise, false).context("cluster.advertise_host")?;
             for &seed in &self.seeds {
-                RegionalControlConfig::ipv6(seed, false).context("cluster.seeds")?;
+                OwnershipTls::ipv6(seed, false).context("cluster.seeds")?;
             }
         }
         for peer in peers {
@@ -597,21 +603,20 @@ impl Options {
                     local_region.get_or_insert(scope) == &scope,
                     "all regional adjacencies must share a local region and role"
                 );
-                RegionalControlConfig::ipv6(peer.listen, false)
-                    .context("cluster.adjacency.listen")?;
-                RegionalControlConfig::ipv6(peer_endpoint, false)
+                OwnershipTls::ipv6(peer.listen, false).context("cluster.adjacency.listen")?;
+                OwnershipTls::ipv6(peer_endpoint, false)
                     .context("cluster.adjacency.peer_endpoint")?;
-                RegionalControlConfig::ipv6(control.listen, true)
+                OwnershipTls::ipv6(control.tls.listen, true)
                     .context("cluster.adjacency.regional_control.listen")?;
-                RegionalControlConfig::ipv6(control.endpoint, false)
+                OwnershipTls::ipv6(control.tls.endpoint, false)
                     .context("cluster.adjacency.regional_control.endpoint")?;
                 ensure!(
-                    control_listeners.insert(control.listen)
-                        && control_endpoints.insert(control.endpoint),
+                    control_listeners.insert(control.tls.listen)
+                        && control_endpoints.insert(control.tls.endpoint),
                     "regional control adjacencies require distinct listeners and endpoints"
                 );
                 ensure!(
-                    !control.peer_name.is_empty() && control.peer_name.len() <= 253,
+                    !control.tls.peer_name.is_empty() && control.tls.peer_name.len() <= 253,
                     "regional control requires a provisioned peer certificate name"
                 );
             }
@@ -728,6 +733,52 @@ fn unique_endpoint(endpoints: impl Iterator<Item = SocketAddr>) -> Result<Socket
 #[cfg(all(test, feature = "cluster-tests"))]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "sim"))]
+    #[test]
+    fn ownership_tls_has_no_media_or_routing_authority() {
+        let text = r#"
+            listen = "[::1]:9400"
+            endpoint = "[::1]:9401"
+            peer_name = "owner.example"
+            certificate_pem = "/tls/owner.pem"
+            private_key_pem = "/tls/owner-key.pem"
+            peer_ca_pem = "/tls/ca.pem"
+            peer_certificate_der = "/tls/peer.der"
+        "#;
+        let port: OwnershipTls = toml::from_str(text).unwrap();
+        for field in [
+            "role = 'edge'",
+            "region = 'test'",
+            "link_cost = 2",
+            "peer_sha256 = 'ab'",
+            "peer_endpoint = '[::1]:9001'",
+        ] {
+            assert!(toml::from_str::<OwnershipTls>(&format!("{text}{field}")).is_err());
+        }
+        OwnershipTls::validate_ports([&port].into_iter()).unwrap();
+        let mut other = port.clone();
+        other.listen.set_port(9402);
+        other.endpoint.set_port(9403);
+        let check =
+            |second: &OwnershipTls| OwnershipTls::validate_ports([&port, second].into_iter());
+        check(&other).unwrap();
+        for (listen, endpoint) in [
+            ("[::1]:9400", "[::1]:9403"),
+            ("[::1]:9402", "[::1]:9401"),
+            ("[::1]:9401", "[::1]:9403"),
+            ("[::1]:9402", "[::1]:9400"),
+            ("[::1]:9402", "[::ffff:127.0.0.1]:9403"),
+            ("[::1]:9402", "[::]:9403"),
+        ] {
+            let mut invalid = other.clone();
+            invalid.listen = listen.parse().unwrap();
+            invalid.endpoint = endpoint.parse().unwrap();
+            assert!(check(&invalid).is_err());
+        }
+        other.peer_name = "bad name".into();
+        assert!(check(&other).is_err());
+    }
 
     #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
     async fn omitted_cluster_is_standalone_and_does_not_touch_data_directory() {
@@ -872,10 +923,10 @@ mod tests {
                 .as_ref()
                 .unwrap();
             assert_eq!(regional.link_cost, super::super::mesh::default_link_cost());
-            assert_eq!(regional.certificate_pem, Path::new("server.pem"));
-            assert_eq!(regional.private_key_pem, Path::new("server-key.pem"));
-            assert_eq!(regional.peer_ca_pem, Path::new("peer-ca.pem"));
-            assert_eq!(regional.peer_certificate_der, Path::new("peer.der"));
+            assert_eq!(regional.tls.certificate_pem, Path::new("server.pem"));
+            assert_eq!(regional.tls.private_key_pem, Path::new("server-key.pem"));
+            assert_eq!(regional.tls.peer_ca_pem, Path::new("peer-ca.pem"));
+            assert_eq!(regional.tls.peer_certificate_der, Path::new("peer.der"));
         }
 
         // V4-mapped addresses are SocketAddr::V6, so the family checks alone

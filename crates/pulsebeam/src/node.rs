@@ -27,7 +27,7 @@ pub use crate::control::controller::SimStandbyControl;
 use crate::socket::driver::SocketService;
 
 #[cfg(not(feature = "sim"))]
-type OwnershipPort = crate::cluster::RegionalControlConfig;
+type OwnershipPort = crate::cluster::OwnershipTls;
 #[cfg(feature = "sim")]
 pub enum OwnershipPort {
     Exact(pulsebeam_runtime::sync::mpsc::Receiver<pulsebeam_link::PeerControl>),
@@ -44,6 +44,8 @@ struct BoundMember<'a> {
 
 impl BoundMember<'_> {
     fn validate(&mut self) -> Result<()> {
+        #[cfg(not(feature = "sim"))]
+        OwnershipPort::validate_ports(self.peers.iter().map(|(_, port)| port))?;
         let boot = self.host.boot();
         if let Some(enrollment) = &self.enrollment {
             anyhow::ensure!(

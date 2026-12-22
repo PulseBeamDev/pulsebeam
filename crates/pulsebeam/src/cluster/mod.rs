@@ -21,8 +21,8 @@ pub(crate) const REGIONAL_FRAME_BYTES: usize =
 
 pub(crate) use config::MAX_PROVISIONED_PEERS;
 pub use config::{
-    EnrolledPeer, Options, ProvisionedPeer, ReceiptPeer, RegionalControlConfig, ServerConfig,
-    Topology,
+    EnrolledPeer, Options, OwnershipTls, ProvisionedPeer, ReceiptPeer, RegionalControlConfig,
+    ServerConfig, Topology,
 };
 #[cfg(not(all(test, feature = "cluster-tests")))]
 pub(crate) use hierarchy::MAX_CATALOG_MEMBERS;
@@ -433,6 +433,7 @@ mod tests {
                     role: Role::Edge,
                     peer_role: Role::Router,
                     link_cost: NonZeroU16::MIN,
+                    tls: OwnershipTls {
                     listen: "[::1]:9020".parse().unwrap(),
                     endpoint: "[::1]:9021".parse().unwrap(),
                     peer_name: "neighbor.test".into(),
@@ -440,6 +441,7 @@ mod tests {
                     private_key_pem: "/unused".into(),
                     peer_ca_pem: "/unused".into(),
                     peer_certificate_der: "/unused".into(),
+                    },
                 }),
                 relay_from: None,
                 protected_egress_bps: None,

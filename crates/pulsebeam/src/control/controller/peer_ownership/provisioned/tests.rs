@@ -274,7 +274,13 @@ async fn prove_regional_lanes() {
     let mut adjacencies = Vec::new();
     for (i, (actor, wan)) in actors.iter_mut().zip([edge_port, router_port]).enumerate() {
         let other = 1 - i;
-        let config = ports[i].clone();
+        let config = RegionalControlConfig {
+            region: REGION.into(),
+            role: ROLES[i],
+            peer_role: ROLES[other],
+            link_cost: NonZeroU16::MIN,
+            tls: ports[i].clone(),
+        };
         let mut spec = EnrolledPeer {
             local: (nodes[i], generation),
             remote: (nodes[other], generation),
@@ -419,15 +425,11 @@ pub(crate) fn control_ports(
     root: &Path,
     dirs: [&Path; 2],
     control_addr: [SocketAddr; 2],
-) -> [RegionalControlConfig; 2] {
+) -> [cluster::OwnershipTls; 2] {
     [0, 1].map(|i| {
         let other = 1 - i;
         let dir = dirs[i];
-        RegionalControlConfig {
-            region: REGION.into(),
-            role: ROLES[i],
-            peer_role: ROLES[other],
-            link_cost: NonZeroU16::MIN,
+        cluster::OwnershipTls {
             listen: control_addr[i],
             endpoint: control_addr[other],
             peer_name: HOSTNAMES[other].into(),

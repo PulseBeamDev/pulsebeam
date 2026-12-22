@@ -264,11 +264,16 @@ async fn a_rejected_ownership_roster_starts_no_neighbor_driver() -> Result<()> {
         paths,
         [listener.local_addr()?, remote_listener.local_addr()?],
     );
-    let mut broken = port.clone();
+    let second_listener = bind_tcp_listener("[::1]:0".parse()?).await?;
+    let second_remote = bind_tcp_listener("[::1]:0".parse()?).await?;
+    let mut second = port.clone();
+    second.listen = second_listener.local_addr()?;
+    second.endpoint = second_remote.local_addr()?;
+    let mut broken = second.clone();
     broken.peer_certificate_der = root.path().join("missing.der");
     for (second, reason) in [
         (broken, "initializing ownership control"),
-        (port.clone(), "invalid additional receipt authority"),
+        (second, "invalid additional receipt authority"),
     ] {
         let mut member = BoundMember {
             host: local,

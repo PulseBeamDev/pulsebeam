@@ -32,9 +32,9 @@ use tonic::{
     transport,
 };
 
-use super::{REGIONAL_FRAME_BYTES, RegionalControlConfig, declarations::Role};
+use super::{OwnershipTls, REGIONAL_FRAME_BYTES, declarations::Role};
 #[cfg(not(all(test, feature = "cluster-tests")))]
-use super::{RegionTree, config::read_identity_file};
+use super::{RegionTree, RegionalControlConfig, config::read_identity_file};
 
 #[allow(
     clippy::disallowed_types,
@@ -233,7 +233,7 @@ struct TlsFiles {
 }
 
 #[cfg(not(all(test, feature = "cluster-tests")))]
-fn read_tls(config: &RegionalControlConfig) -> anyhow::Result<TlsFiles> {
+fn read_tls(config: &OwnershipTls) -> anyhow::Result<TlsFiles> {
     let identity = transport::Identity::from_pem(
         read_identity_file(&config.certificate_pem)?,
         read_identity_file(&config.private_key_pem)?,
@@ -269,11 +269,11 @@ impl Adjacency {
         } else {
             Binding::new(&config.region, identities.0, identities.1)?
         };
-        Self::open_pinned(config, initiator, Handshake::Exact(binding)).await
+        Self::open_pinned(config.tls, initiator, Handshake::Exact(binding)).await
     }
 
     pub(crate) async fn open_ownership(
-        config: RegionalControlConfig,
+        config: OwnershipTls,
         peer: &super::ReceiptPeer,
         enrolled: Option<&super::admission::LocalBoot>,
     ) -> anyhow::Result<Self> {
@@ -302,12 +302,13 @@ impl Adjacency {
             )
             .await;
         }
-        let binding = Binding::with_regions(
-            (&config.region, &config.region),
-            Some(&roster),
-            (peer.local, config.role),
-            (peer.remote, config.peer_role),
-        )?;
+        let realm = URL_SAFE_NO_PAD.encode(roster);
+        let encode =
+            |(node, generation): Generation| format!("{realm}/{node}/{generation}").parse();
+        let binding = Binding {
+            local: encode(peer.local)?,
+            peer: encode(peer.remote)?,
+        };
         Self::open_pinned(
             config,
             peer.local.0 < peer.remote.0,
@@ -334,11 +335,11 @@ impl Adjacency {
                 && slot.roles == (config.role, config.peer_role),
             "regional enrollment does not match local adjacency scope"
         );
-        Self::open_enrolled(config, local, peer, epoch, boot_id, *tree.fingerprint()).await
+        Self::open_enrolled(config.tls, local, peer, epoch, boot_id, *tree.fingerprint()).await
     }
 
     async fn open_enrolled(
-        config: RegionalControlConfig,
+        config: OwnershipTls,
         local: super::mesh::Member,
         peer: NodeId,
         epoch: [u8; 16],
@@ -367,7 +368,7 @@ impl Adjacency {
     }
 
     async fn open_pinned(
-        config: RegionalControlConfig,
+        config: OwnershipTls,
         dial: bool,
         handshake: Handshake,
     ) -> anyhow::Result<Self> {
@@ -382,7 +383,7 @@ impl Adjacency {
             peer_leaf,
         } = files;
         if dial {
-            let endpoint = RegionalControlConfig::ipv6(config.endpoint, false)?;
+            let endpoint = OwnershipTls::ipv6(config.endpoint, false)?;
             Ok(Self::Dial(Box::new(NeighborDialer::new(
                 endpoint,
                 config.peer_name,
@@ -394,7 +395,7 @@ impl Adjacency {
                 handshake,
             )?)))
         } else {
-            let listen = RegionalControlConfig::ipv6(config.listen, true)?;
+            let listen = OwnershipTls::ipv6(config.listen, true)?;
             let listener = NeighborListener::bind(
                 listen,
                 identity,
@@ -541,7 +542,7 @@ impl NeighborDialer {
         identity: transport::Identity,
         handshake: Handshake,
     ) -> anyhow::Result<Self> {
-        RegionalControlConfig::ipv6(remote.into(), false)?;
+        OwnershipTls::ipv6(remote.into(), false)?;
         let endpoint = transport::Endpoint::from_shared(format!("https://{remote}"))?
             .connect_timeout(HANDSHAKE_TIMEOUT);
         let tls = transport::ClientTlsConfig::new()
