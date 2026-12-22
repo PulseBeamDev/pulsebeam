@@ -1700,7 +1700,7 @@ mod tests {
         use crate::cluster::fabric::{
             edge::{Change, Grant as Subscription},
             interest::Selector,
-            provision::{Event, Id, tests::isolated},
+            provision::{Event, Id, tests::gateways},
             routing::{Input, Output},
         };
         use pulsebeam_core::fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile};
@@ -1717,7 +1717,7 @@ mod tests {
         for (kind, emission) in [(TrackKind::Video, video), (TrackKind::Data, layered)] {
             let directory = tempfile::tempdir().unwrap();
             let namespace = room(1).fabric_namespace();
-            let host = isolated(directory.path(), namespace.clone()).await.unwrap();
+            let (host, _) = gateways(directory.path(), namespace.clone()).await;
             let local = Id(NonZeroU64::MIN);
             let track = track(kind, 1, 1, "described");
             let (control, actor, driver) = crate::fabric::Control::fixture(track.id());
@@ -1762,27 +1762,39 @@ mod tests {
             // This idle carrier establishes the source context. A viewer that
             // joins before qualification must not inherit its media.
             send(1, &[0xc0, 0, 10, 0x80, 0, 0x3b, 0x40, 0]);
-            let connection = ConnectionId::new();
-            let (sink, mut inbox) = control.subscriber(connection, None).unwrap();
-            let subscription = Subscription::subscribe(
-                Selector::new(namespace, "**".into(), None).unwrap(),
-                connection.into(),
-                1,
-                |_| true,
-            );
-            host.submit(
-                1,
-                Input::Acquire(NonZeroU64::MIN, subscription),
-                |_, event| {
-                    if let Event::Control(Output::Local(Change::Install(delivery))) = event {
-                        let cutoff = host.router(local).unwrap().edge().cutoff(delivery).unwrap();
-                        control
-                            .try_install(publisher.origin(), &sink, Grant::for_output(kind, cutoff))
-                            .unwrap();
-                    }
-                },
-            )
-            .unwrap();
+            let subscribe = |router: Id,
+                             control: &crate::fabric::Control,
+                             source: &crate::fabric::Source| {
+                let connection = ConnectionId::new();
+                let (sink, inbox) = control.subscriber(connection, None).unwrap();
+                let subscription = Subscription::subscribe(
+                    Selector::new(namespace.clone(), "**".into(), None).unwrap(),
+                    connection.into(),
+                    1,
+                    |_| true,
+                );
+                host.submit(
+                    router.0.get(),
+                    Input::Acquire(NonZeroU64::MIN, subscription),
+                    |owner, event| {
+                        if let Event::Control(Output::Local(Change::Install(delivery))) = event {
+                            assert_eq!(owner, router.0.get());
+                            let cutoff = host
+                                .router(router)
+                                .unwrap()
+                                .edge()
+                                .cutoff(delivery)
+                                .unwrap();
+                            control
+                                .try_install(source, &sink, Grant::for_output(kind, cutoff))
+                                .unwrap();
+                        }
+                    },
+                )
+                .unwrap();
+                inbox
+            };
+            let mut inbox = subscribe(local, &control, publisher.origin());
             send(3, &[0xc0, 0, 11]);
             publisher.padding(2, Instant::now());
             let mut service = ManagedService::without_socket(driver);
@@ -1800,6 +1812,41 @@ mod tests {
                 assert_eq!(received.packet.image.payload(), b"frame");
                 assert!(received.dd.is_some());
                 assert!(inbox.try_receive().is_none());
+
+                // A new regional consumer starts from a fresh carrier and
+                // resolves the next fragment using its own descriptor state.
+                let mut remote = crate::fabric::Control::new();
+                let mut launched = remote.capture_publication_actor();
+                let import = crate::fabric::Import::new(
+                    &remote,
+                    track.id(),
+                    emission,
+                    NonZeroU64::MIN,
+                    None,
+                )
+                .unwrap();
+                let mut remote_service =
+                    ManagedService::without_socket(launched.try_recv().unwrap());
+                let mut across = subscribe(
+                    Id(NonZeroU64::new(3).unwrap()),
+                    &remote,
+                    import.publisher().origin(),
+                );
+                send(4, &[0xc0, 0, 12, 0x80, 0, 0x3b, 0x40, 0]);
+                send(5, &[0xc0, 0, 13]);
+                crate::fabric::turn(&mut service);
+                pulsebeam_runtime::time::sleep(std::time::Duration::from_millis(1)).await;
+                crate::fabric::turn(&mut service);
+                crate::fabric::turn(&mut remote_service);
+                for recipient in [&mut inbox, &mut across] {
+                    for n in [4, 5] {
+                        let received = recipient.try_receive().unwrap();
+                        assert_eq!(received.packet.position, n);
+                        assert_eq!(received.packet.image.payload(), b"frame");
+                        assert_eq!(received.dd.unwrap().frame, n + 8);
+                    }
+                    assert!(recipient.try_receive().is_none());
+                }
                 stop.cancel();
             });
             result.unwrap();

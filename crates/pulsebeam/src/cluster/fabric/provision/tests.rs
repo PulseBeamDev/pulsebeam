@@ -148,11 +148,12 @@ fn high_bit_router_ids_are_not_membership_ids_and_gateway_tables_are_independent
     assert!(b.region().local().attachment.is_empty());
 }
 
-pub(crate) async fn gateways(directory: &std::path::Path) -> (Host, u64) {
+pub(crate) async fn gateways(directory: &std::path::Path, namespace: String) -> (Host, u64) {
     let member = crate::cluster::identity::Identity::allocate(directory)
         .unwrap()
         .node_id;
     let (mut config, _) = manifest();
+    config.namespaces = vec![namespace];
     config.routers = [1, 2, 3].map(|n| router(member, n, n).0).to_vec();
     config.links.clear();
     config.interests = NonZeroUsize::new(8).unwrap();
@@ -177,7 +178,7 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
     use pulsebeam_core::fabric::{FabricPacket, Header};
     let dir = tempfile::tempdir().unwrap();
     for (origin, leaf) in [(1, 3), (3, 1)] {
-        let (host, generation) = gateways(dir.path()).await;
+        let (host, generation) = gateways(dir.path(), "allowed".into()).await;
         for router in 1..=3 {
             assert_eq!(
                 host.router(id(router))

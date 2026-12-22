@@ -510,7 +510,7 @@ async fn remote_member_shares_one_actor_across_outputs_and_fences_replaced_suppl
     };
     use pulsebeam_runtime::sync::{CancellationToken, watch};
     let dir = tempfile::tempdir().unwrap();
-    let (host, _) = gateways(dir.path()).await;
+    let (host, _) = gateways(dir.path(), "allowed".into()).await;
     let key = crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Audio, "voice");
     let id = key.publication_id();
     let leaf = Id(NonZeroU64::new(3).unwrap());
