@@ -1,0 +1,166 @@
+//! A publication has one admission history here, independent of its ingress.
+//! Forward to peer bindings immediately. Local and gateway work carries only
+//! the recipients authorized at admission, never a fresh search at delivery.
+use super::super::demand::forwarding::{Context, Destination};
+use super::{
+    Arrival, Error, HandoffKey, Output, Port, PublicationId, Routing, Updates, edge::Delivery,
+};
+use pulsebeam_core::fabric::canonical::{Original, Priority};
+
+#[derive(Clone, Copy, Debug)]
+pub enum Recipient {
+    Local(Delivery),
+    Handoff {
+        key: HandoffKey,
+        declaration_id: u64,
+    },
+}
+
+#[derive(Debug)]
+pub struct Media {
+    pub(in crate::cluster::fabric) arrival: Arrival,
+    recipients: Vec<Recipient>,
+}
+impl Media {
+    pub fn publication(&self) -> PublicationId {
+        self.arrival.id
+    }
+
+    pub fn deliver(self, router: &Routing, mut submit: impl FnMut(Recipient, Original<'_>)) {
+        let Some(packet) = self.arrival.current(&router.demands, router.budget) else {
+            return;
+        };
+        for recipient in self.recipients {
+            let current = match recipient {
+                Recipient::Local(delivery) => router.edge.current(delivery),
+                Recipient::Handoff {
+                    key,
+                    declaration_id,
+                } => {
+                    router.handoff(key.remote) == Some(key)
+                        && router
+                            .demands
+                            .child(self.arrival.id, Port::Handoff(key.remote))
+                            .is_some_and(|child| {
+                                child.declaration_id == declaration_id
+                                    && packet
+                                        .dd
+                                        .select(child.selection)
+                                        .is_some_and(|d| d.priority != Priority::Prune)
+                            })
+                }
+            };
+            if current {
+                submit(recipient, packet);
+            }
+        }
+    }
+}
+
+enum Ingress<'a> {
+    Publisher(Original<'a>),
+    Peer(&'a Arrival),
+    Handoff(HandoffKey, u64, Original<'a>),
+}
+
+impl Routing {
+    pub fn originate(
+        &mut self,
+        id: PublicationId,
+        packet: Original<'_>,
+        submit: impl FnMut(Recipient, Original<'_>),
+    ) -> Result<Updates, Error> {
+        let mut updates = Updates::default();
+        self.forward(id, Ingress::Publisher(packet), submit, &mut updates);
+        self.dispatch(updates)
+    }
+    pub fn import(
+        &mut self,
+        id: PublicationId,
+        key: HandoffKey,
+        declaration_id: u64,
+        packet: Original<'_>,
+        submit: impl FnMut(Recipient, Original<'_>),
+    ) -> Result<Updates, Error> {
+        let mut updates = Updates::default();
+        if self.handoff(key.remote) == Some(key) {
+            self.forward(
+                id,
+                Ingress::Handoff(key, declaration_id, packet),
+                submit,
+                &mut updates,
+            );
+        }
+        self.dispatch(updates)
+    }
+    pub(super) fn relay(&mut self, arrival: Arrival, updates: &mut Updates) {
+        let mut recipients = Vec::new();
+        self.forward(
+            arrival.id,
+            Ingress::Peer(&arrival),
+            |recipient, _| recipients.push(recipient),
+            updates,
+        );
+        if !recipients.is_empty() {
+            updates.0.push(Output::Media(Media {
+                arrival,
+                recipients,
+            }));
+        }
+    }
+    fn forward(
+        &mut self,
+        id: PublicationId,
+        input: Ingress<'_>,
+        mut submit: impl FnMut(Recipient, Original<'_>),
+        updates: &mut Updates,
+    ) {
+        if self.demands.upstream(id).is_none() {
+            return;
+        }
+        let context = self.admission.entry(id).or_insert_with(|| Context::new(id));
+        let dispatch = match input {
+            Ingress::Publisher(packet) => {
+                context.local(&self.declarations, &self.demands, packet, self.budget)
+            }
+            Ingress::Peer(arrival) => {
+                context.network(&self.declarations, &self.demands, arrival, self.budget)
+            }
+            Ingress::Handoff(key, serial, packet) => context.handoff(
+                &self.declarations,
+                &self.demands,
+                key.remote,
+                serial,
+                packet,
+                self.budget,
+            ),
+        };
+        let Some(dispatch) = dispatch else { return };
+        let mut peers = Vec::new();
+        dispatch.visit(|destination, packet, _| match destination {
+            Destination::Local => self.edge.deliver(id, packet, |delivery| {
+                submit(Recipient::Local(delivery), packet);
+            }),
+            Destination::Handoff {
+                remote,
+                declaration_id,
+            } => {
+                if let Some(key) = self.handoff(remote) {
+                    submit(
+                        Recipient::Handoff {
+                            key,
+                            declaration_id,
+                        },
+                        packet,
+                    );
+                }
+            }
+            Destination::Peer(work) => peers.push(work),
+        });
+        for work in peers {
+            if let Err(Error::Demand(error)) = self.send(work) {
+                updates.0.push(Output::Fence(error));
+            }
+        }
+    }
+}

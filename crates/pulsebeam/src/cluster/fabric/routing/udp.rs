@@ -71,6 +71,7 @@ impl Endpoint {
     fn receive(&self, router: &mut Routing, key: SessionKey) -> anyhow::Result<Updates> {
         let mut updates = Updates::default();
         let mut repairs = Vec::new();
+        let mut arrivals = Vec::new();
         {
             let mut socket = self.socket.borrow_mut();
             let local = socket.local_addr();
@@ -123,10 +124,13 @@ impl Endpoint {
                         continue;
                     };
                     if let Some(arrival) = router.demands.arrival(key, datagram, router.budget) {
-                        updates.0.push(Output::Media(arrival));
+                        arrivals.push(arrival);
                     }
                 }
             }
+        }
+        for arrival in arrivals {
+            router.relay(arrival, &mut updates);
         }
         let updates = router
             .dispatch(updates)

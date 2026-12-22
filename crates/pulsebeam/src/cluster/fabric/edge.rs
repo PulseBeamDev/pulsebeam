@@ -295,6 +295,10 @@ impl Edge {
         });
     }
 
+    pub(super) fn retains(&self, id: PublicationId) -> bool {
+        self.consumers.contains_key(&id)
+    }
+
     pub(super) fn selections(&self) -> impl Iterator<Item = (PublicationId, u32)> + '_ {
         self.consumers.iter().map(|(&id, consumers)| {
             let mask = consumers

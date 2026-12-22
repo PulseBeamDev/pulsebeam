@@ -21,6 +21,8 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
 };
 
+mod forwarding;
+pub use forwarding::{Media, Recipient};
 mod ordered;
 mod picture;
 mod udp;
@@ -75,7 +77,7 @@ pub enum Output {
     Picture(PublicationId, Need),
     Fence(demand::Error),
     Overflow(SessionKey),
-    Media(Arrival),
+    Media(Media),
     Observed(
         SessionKey,
         Vec<pulsebeam_transport::dtls_srtp::wan::fabric::Observation>,
@@ -155,6 +157,7 @@ pub struct Routing {
     edge: Edge,
     declarations: Declarations,
     demands: Demands,
+    admission: BTreeMap<PublicationId, demand::forwarding::Context>,
     pictures: picture::Pictures,
     sessions: BTreeMap<SessionKey, Association>,
     writers: BTreeMap<SessionKey, ordered::Writer>,
@@ -180,6 +183,7 @@ impl Routing {
             edge: Edge::new(declarations),
             declarations: Declarations::new(declarations),
             demands: Demands::default(),
+            admission: BTreeMap::new(),
             pictures: picture::Pictures::default(),
             sessions: BTreeMap::new(),
             writers: BTreeMap::new(),
@@ -204,26 +208,6 @@ impl Routing {
     }
     pub fn demands(&self) -> &Demands {
         &self.demands
-    }
-
-    pub fn accept_handoff<'a, 'r>(
-        &'r self,
-        context: &mut demand::forwarding::Context,
-        key: HandoffKey,
-        declaration_id: u64,
-        packet: pulsebeam_core::fabric::canonical::Original<'a>,
-    ) -> Option<demand::forwarding::Dispatch<'a, 'r>> {
-        if self.handoff(key.remote) != Some(key) {
-            return None;
-        }
-        context.handoff(
-            &self.declarations,
-            &self.demands,
-            key.remote,
-            declaration_id,
-            packet,
-            self.budget,
-        )
     }
 
     #[cfg(test)]
@@ -373,6 +357,8 @@ impl Routing {
         let changes =
             self.demands
                 .reconcile(&self.declarations, local, &mut self.sessions, self.repair);
+        self.admission
+            .retain(|&id, _| self.demands.has_children(id) || self.edge.retains(id));
         self.pictures
             .prune(&self.edge, &self.demands, &mut self.sessions);
         for change in &changes.ordered {

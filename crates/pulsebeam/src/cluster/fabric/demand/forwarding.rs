@@ -38,6 +38,24 @@ impl std::fmt::Debug for Arrival {
     }
 }
 impl Arrival {
+    pub(in crate::cluster::fabric) fn current(
+        &self,
+        demands: &Demands,
+        budget: Budget,
+    ) -> Option<Original<'_>> {
+        let (source, request) = demands.upstream(self.id)?;
+        if source != Source::Remote(Port::Peer(self.key)) {
+            return None;
+        }
+        Some(
+            request
+                .binding?
+                .decode(budget, &self.datagram.bytes)
+                .ok()?
+                .0,
+        )
+    }
+
     pub fn index(&self) -> u64 {
         self.datagram.index
     }
@@ -179,15 +197,14 @@ impl Context {
         if self.id != arrival.id {
             return None;
         }
-        let (source, request) = demands.upstream(self.id)?;
-        if source != Source::Remote(Port::Peer(arrival.key)) {
-            return None;
-        }
-        let (packet, _) = request
-            .binding?
-            .decode(budget, &arrival.datagram.bytes)
-            .ok()?;
-        self.admit(declarations, demands, source, packet, budget)
+        let packet = arrival.current(demands, budget)?;
+        self.admit(
+            declarations,
+            demands,
+            Source::Remote(Port::Peer(arrival.key)),
+            packet,
+            budget,
+        )
     }
 
     pub fn local<'a, 'r>(

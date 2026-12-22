@@ -91,6 +91,10 @@ pub struct Demands {
 }
 
 impl Demands {
+    pub(super) fn has_children(&self, id: PublicationId) -> bool {
+        self.outputs.contains_key(&id)
+    }
+
     pub fn upstream(&self, id: PublicationId) -> Option<(Source, Request)> {
         self.upstream.get(&id).copied()
     }

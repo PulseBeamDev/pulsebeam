@@ -722,25 +722,33 @@ async fn paired_gateway_drain_changes_one_crossing_and_fences_pre_drain_selectio
         dd: pulsebeam_core::fabric::canonical::Dependencies::NONE,
         payload: b"held",
     };
-    let gateway = &network.nodes[&B];
-    let mut context = demand::forwarding::Context::new(P);
-    assert!(
-        gateway
-            .accept_handoff(&mut context, old_media, serial, packet)
-            .is_none()
+    network.apply(
+        B,
+        subscribe(Selector::new("a".into(), "camera".into(), None).unwrap()),
     );
+    network.drain(6);
+    let gateway = network.nodes.get_mut(&B).unwrap();
     let fresh = gateway.handoff(D).unwrap();
     let current = gateway.demands().upstream(P).unwrap().1.declaration_id;
-    assert!(
-        gateway
-            .accept_handoff(&mut context, fresh, current, packet)
-            .is_some()
-    );
-    assert!(
-        gateway
-            .accept_handoff(&mut context, fresh, current, packet)
-            .is_none()
-    );
+    let mut delivered = 0;
+    for (key, sequence, expected) in [
+        (old_media, serial, 0),
+        (old_media, current, 0),
+        (fresh, current, 1),
+        (fresh, current, 1),
+    ] {
+        let updates = gateway
+            .import(P, key, sequence, packet, |recipient, actual| {
+                assert!(matches!(recipient, Recipient::Local(_)));
+                assert_eq!(actual, packet);
+                delivered += 1;
+            })
+            .unwrap();
+        assert!(updates.0.is_empty());
+        assert_eq!(delivered, expected);
+    }
+    network.apply(B, Input::Release(VIEWER));
+    network.drain(7);
     for input in delayed {
         network.apply(D, input);
     }
