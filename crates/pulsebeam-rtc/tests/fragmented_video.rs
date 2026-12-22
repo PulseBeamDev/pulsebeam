@@ -150,7 +150,7 @@ fn stock_native_keyframe_and_rtx_report_fabric_size_with_negotiated_dd() {
             Header {
                 profile: Profile::H264,
                 marker: packet.marker,
-                sequence: u32::from(packet.sequence),
+                position: u32::from(packet.sequence).into(),
                 timestamp: packet.timestamp,
             },
             extensions.as_slice(),
