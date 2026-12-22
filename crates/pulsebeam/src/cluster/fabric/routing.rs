@@ -56,7 +56,7 @@ pub enum Input<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HandoffKey {
     local: u64,
-    remote: u64,
+    pub(super) remote: u64,
     incarnation: u64,
     serial: u64,
 }

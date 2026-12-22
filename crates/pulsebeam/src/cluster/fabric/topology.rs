@@ -298,6 +298,15 @@ impl Region {
         Ok(self.announce())
     }
 
+    pub(super) fn provisioned_attachments(&self) -> Vec<u64> {
+        self.roster
+            .members
+            .get(&self.local.owner)
+            .into_iter()
+            .flat_map(|p| p.attachments.iter().copied())
+            .collect()
+    }
+
     pub fn attachments(&mut self, enabled: Vec<u64>) -> Result<Change<'_>, Error> {
         if enabled == self.local.attachment {
             return Ok(Change::unchanged());

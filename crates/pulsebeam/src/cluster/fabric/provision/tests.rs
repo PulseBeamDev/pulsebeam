@@ -103,6 +103,125 @@ fn high_bit_router_ids_are_not_membership_ids_and_gateway_tables_are_independent
 }
 
 #[test]
+fn member_projects_and_forwards_across_two_boundaries_in_both_directions() {
+    use crate::cluster::fabric::{
+        edge::{Change, Target},
+        routing::Output,
+    };
+    use pulsebeam_core::fabric::canonical::{Dependencies, Original};
+    let member = NodeId::new();
+    let (mut config, _) = manifest();
+    config.routers = [1, 2, 3].map(|n| router(member, n, n).0).to_vec();
+    config.links.clear();
+    config.gateways = vec![[id(1), id(2)], [id(2), id(3)]];
+    let plan = config.validate().unwrap();
+    for (origin, leaf) in [(1, 3), (3, 1)] {
+        let host = plan.start_member(member, NonZeroU64::MIN, &[]).unwrap();
+        let publication = PublicationId::mint();
+        let selector = Selector::new("allowed".into(), "**".into(), None).unwrap();
+        let observer = NonZeroU64::MIN;
+        let viewer = NonZeroU64::new(2).unwrap();
+        let target = Target {
+            consumer: viewer,
+            output: viewer,
+        };
+        let packet = Original {
+            profile: Profile::Opaque,
+            position: 1u32.into(),
+            marker: true,
+            timestamp: 4,
+            dd: Dependencies::NONE,
+            payload: b"first",
+        };
+        let mask = std::cell::Cell::new(0);
+        let visible = std::cell::Cell::new(false);
+        let mut delivered = Vec::new();
+        let mut emit = |owner, event: Event<'_>| match event {
+            Event::Control(Output::Publisher(p, m)) => {
+                assert_eq!((owner, p), (origin, publication));
+                mask.set(m);
+            }
+            Event::Control(Output::Local(change)) => {
+                assert_eq!(owner, leaf);
+                match change {
+                    Change::Available(ticket) if ticket.handle == observer => visible.set(true),
+                    Change::Unavailable(ticket) if ticket.handle == observer => visible.set(false),
+                    Change::Incomplete(_) => panic!(),
+                    _ => {}
+                }
+            }
+            Event::Delivery(delivery, actual) => {
+                assert_eq!((owner, delivery.target), (leaf, target));
+                assert_eq!(actual.payload, packet.payload);
+                delivered.push(actual.position);
+            }
+            other => panic!("{other:?}"),
+        };
+        host.submit(
+            origin,
+            Input::Publish {
+                id: publication,
+                namespace: "allowed".into(),
+                key: "events/x".into(),
+                profile: packet.profile,
+            },
+            &mut emit,
+        )
+        .unwrap();
+        host.submit(
+            leaf,
+            Input::Acquire(observer, Grant::observe(selector.clone(), |_| true)),
+            &mut emit,
+        )
+        .unwrap();
+        assert!(visible.get());
+        assert_eq!(mask.get(), 0);
+        host.submit(
+            leaf,
+            Input::Acquire(viewer, Grant::subscribe(selector, target, 1, |_| true)),
+            &mut emit,
+        )
+        .unwrap();
+        assert_eq!(mask.get(), 1);
+        host.originate(origin, publication, packet, &mut emit)
+            .unwrap();
+        assert!(host.attachment(origin, leaf, false, &mut emit).is_err());
+        host.attachment(origin, 2, false, &mut emit).unwrap();
+        assert!(!visible.get());
+        assert_eq!(mask.get(), 0);
+        host.attachment(origin, 2, true, &mut emit).unwrap();
+        assert!(visible.get());
+        assert_eq!(mask.get(), 1);
+        host.originate(origin, publication, packet, &mut emit)
+            .unwrap();
+        host.originate(
+            origin,
+            publication,
+            Original {
+                position: 2u32.into(),
+                ..packet
+            },
+            &mut emit,
+        )
+        .unwrap();
+        host.submit(leaf, Input::Release(viewer), &mut emit)
+            .unwrap();
+        assert!(visible.get());
+        assert_eq!(mask.get(), 0);
+        host.submit(leaf, Input::Release(observer), &mut emit)
+            .unwrap();
+        assert!(
+            host.router(id(2))
+                .unwrap()
+                .declarations()
+                .supply(publication)
+                .is_none()
+        );
+        assert_eq!(delivered, [1u32.into(), 2u32.into()]);
+    }
+}
+
+#[test]
 fn invalid_rosters_and_underprovisioned_paths_fail_before_use() {
     let (config, _) = manifest();
     let reject = |change: fn(&mut Manifest)| {

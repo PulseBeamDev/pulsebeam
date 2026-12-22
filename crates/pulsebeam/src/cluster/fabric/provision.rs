@@ -23,7 +23,9 @@ use std::{
 };
 
 mod credentials;
+mod host;
 pub use credentials::Credentials;
+pub use host::{Event, Host};
 #[cfg(test)]
 mod tests;
 

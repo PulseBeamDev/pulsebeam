@@ -26,34 +26,40 @@ impl Media {
         self.arrival.id
     }
 
-    pub fn deliver(self, router: &Routing, mut submit: impl FnMut(Recipient, Original<'_>)) {
-        let Some(packet) = self.arrival.current(&router.demands, router.budget) else {
-            return;
-        };
-        for recipient in self.recipients {
-            let current = match recipient {
-                Recipient::Local(delivery) => router.edge.current(delivery),
-                Recipient::Handoff {
-                    key,
-                    declaration_id,
-                } => {
-                    router.handoff(key.remote) == Some(key)
-                        && router
-                            .demands
-                            .child(self.arrival.id, Port::Handoff(key.remote))
-                            .is_some_and(|child| {
-                                child.declaration_id == declaration_id
-                                    && packet
-                                        .dd
-                                        .select(child.selection)
-                                        .is_some_and(|d| d.priority != Priority::Prune)
-                            })
-                }
-            };
-            if current {
+    pub fn deliver(mut self, router: &Routing, mut submit: impl FnMut(Recipient, Original<'_>)) {
+        if let Some((packet, recipients)) = self.take_current(router) {
+            for recipient in recipients {
                 submit(recipient, packet);
             }
         }
+    }
+
+    pub(in crate::cluster::fabric) fn take_current(
+        &mut self,
+        router: &Routing,
+    ) -> Option<(Original<'_>, Vec<Recipient>)> {
+        let packet = self.arrival.current(&router.demands, router.budget)?;
+        let mut recipients = std::mem::take(&mut self.recipients);
+        recipients.retain(|&recipient| match recipient {
+            Recipient::Local(delivery) => router.edge.current(delivery),
+            Recipient::Handoff {
+                key,
+                declaration_id,
+            } => {
+                router.handoff(key.remote) == Some(key)
+                    && router
+                        .demands
+                        .child(self.arrival.id, Port::Handoff(key.remote))
+                        .is_some_and(|child| {
+                            child.declaration_id == declaration_id
+                                && packet
+                                    .dd
+                                    .select(child.selection)
+                                    .is_some_and(|d| d.priority != Priority::Prune)
+                        })
+            }
+        });
+        Some((packet, recipients))
     }
 }
 
