@@ -276,6 +276,36 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         .unwrap();
         assert!(visible.get());
         assert_eq!(mask.get(), 0);
+        // A subscriber can release immediately on discovery. Its withdrawal
+        // must not overtake the initial Demand at either gateway.
+        let mut released = false;
+        host.submit(
+            leaf,
+            Input::Acquire(viewer, subscribe(viewer)),
+            |owner, event| {
+                if let Event::Control(Output::Local(Change::Available(ticket))) = event {
+                    assert_eq!((owner, ticket.handle), (leaf, viewer));
+                    host.submit(leaf, Input::Release(viewer), &mut emit)
+                        .unwrap();
+                    released = true;
+                } else {
+                    emit(owner, event);
+                }
+            },
+        )
+        .unwrap();
+        assert!(released && visible.get());
+        for router in 1..=3 {
+            assert!(
+                host.router(id(router))
+                    .unwrap()
+                    .demands()
+                    .upstream(publication)
+                    .is_none(),
+                "stale Demand at {router}"
+            );
+        }
+        assert_eq!(mask.get(), 0);
         host.submit(leaf, Input::Acquire(viewer, subscribe(viewer)), &mut emit)
             .unwrap();
         host.submit(leaf, Input::Acquire(later, subscribe(later)), &mut emit)

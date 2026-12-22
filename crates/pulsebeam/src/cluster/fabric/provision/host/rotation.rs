@@ -40,7 +40,7 @@ impl Host {
         authority.revoked.insert(id);
         drop(authority);
         let mut result = Ok(());
-        let mut queue = super::Pending::new();
+        let mut queue = super::Pending::default();
         for (&(local, remote), link) in &self.links {
             if local == id.0.get() || remote == id.0.get() {
                 link.state.send_modify(|s| s.authorized = None);

@@ -4,9 +4,10 @@ use super::{Adjacency, Credentials, Id, Plan, Routing};
 use crate::cluster::MemberBoot;
 use crate::cluster::fabric::{
     PublicationId,
+    declaration::Source,
     demand::Admission,
-    edge::Delivery,
-    routing::{Error, Input, Output, Recipient, Updates},
+    edge::{Change, Delivery},
+    routing::{Error, Handoff, Input, Output, Recipient, Updates},
 };
 use anyhow::{Context, ensure};
 use pulsebeam_core::fabric::{
@@ -65,9 +66,19 @@ pub struct Host {
     _boot: MemberBoot,
 }
 
-type Pending = VecDeque<(u64, Output)>;
+#[derive(Default)]
+struct Pending {
+    handoffs: VecDeque<(u64, u64, Handoff)>,
+    events: VecDeque<(u64, Event<'static>)>,
+}
+
 fn enqueue(queue: &mut Pending, owner: u64, updates: Updates) {
-    queue.extend(updates.0.into_iter().map(|output| (owner, output)));
+    for output in updates.0 {
+        match output {
+            Output::Handoff(remote, record) => queue.handoffs.push_back((owner, remote, record)),
+            other => queue.events.push_back((owner, Event::Control(other))),
+        }
+    }
 }
 
 #[derive(Clone, serde::Deserialize)]
@@ -186,7 +197,7 @@ impl Host {
             serial,
         };
         link.state.send_modify(|s| s.withdrawal = Some(ticket));
-        let mut queue = Pending::new();
+        let mut queue = Pending::default();
         self.disconnect(local, remote, &mut queue)?;
         self.flush(queue, &mut emit)
             .map_err(|e| anyhow::anyhow!("Fabric withdrawal: {e:?}"))?;
@@ -351,7 +362,7 @@ impl Host {
         enabled: bool,
         mut emit: impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
-        let mut queue = Pending::new();
+        let mut queue = Pending::default();
         self.set_pair(a, b, enabled, &mut queue)?;
         self.flush(queue, &mut emit)
     }
@@ -389,7 +400,7 @@ impl Host {
         updates: Updates,
         emit: &mut impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
-        let mut queue = Pending::new();
+        let mut queue = Pending::default();
         enqueue(&mut queue, local, updates);
         self.flush(queue, emit)
     }
@@ -398,33 +409,52 @@ impl Host {
         mut queue: Pending,
         emit: &mut impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
-        while let Some((local, output)) = queue.pop_front() {
-            match output {
-                Output::Handoff(remote, record) => {
-                    let target = self.owner(remote)?;
-                    let Some(key) = target.borrow().handoff(local) else {
-                        continue;
-                    };
-                    let result = target.borrow_mut().submit(Input::Handoff(key, record));
-                    match result {
-                        Ok(updates) => enqueue(&mut queue, remote, updates),
-                        Err(error) => {
-                            self.set_pair(local, remote, false, &mut queue)?;
-                            emit(remote, Event::Failure(error));
-                        }
+        // A callback can synchronously submit another transition. Settle the
+        // ordered gateway records first so a nested withdrawal cannot overtake
+        // the declaration or Demand that caused the callback.
+        loop {
+            while let Some((local, remote, record)) = queue.handoffs.pop_front() {
+                let target = self.owner(remote)?;
+                let Some(key) = target.borrow().handoff(local) else {
+                    continue;
+                };
+                let result = target.borrow_mut().submit(Input::Handoff(key, record));
+                match result {
+                    Ok(updates) => enqueue(&mut queue, remote, updates),
+                    Err(error) => {
+                        self.set_pair(local, remote, false, &mut queue)?;
+                        queue.events.push_back((remote, Event::Failure(error)));
                     }
                 }
-                Output::Media(mut media) => {
+            }
+            let Some((local, event)) = queue.events.pop_front() else {
+                return Ok(());
+            };
+            match event {
+                Event::Control(Output::Media(mut media)) => {
                     let id = media.publication();
                     let current = media.take_current(&self.owner(local)?.borrow());
                     if let Some((packet, recipients)) = current {
                         self.forward((local, id), packet, recipients, &mut queue, emit)?;
                     }
                 }
-                other => emit(local, Event::Control(other)),
+                Event::Control(Output::Publisher(id, selection)) => {
+                    let current = self
+                        .owner(local)?
+                        .borrow()
+                        .demands()
+                        .upstream(id)
+                        .filter(|(source, _)| *source == Source::Registration)
+                        .map_or(0, |(_, request)| request.selection);
+                    if selection == current {
+                        emit(local, event);
+                    }
+                }
+                Event::Control(Output::Local(Change::Available(ticket)))
+                    if self.owner(local)?.borrow().edge().resolve(ticket).is_none() => {}
+                other => emit(local, other),
             }
         }
-        Ok(())
     }
 
     pub fn originate(
@@ -482,7 +512,7 @@ impl Host {
                     packet.timestamp = admitted.timestamp;
                     recipients.push(recipient);
                 })?;
-        let mut queue = Pending::new();
+        let mut queue = Pending::default();
         enqueue(&mut queue, local, updates);
         self.forward((local, id), packet, recipients, &mut queue, &mut emit)?;
         self.flush(queue, &mut emit)
