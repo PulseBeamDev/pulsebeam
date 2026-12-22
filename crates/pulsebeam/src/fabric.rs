@@ -338,6 +338,7 @@ impl Control {
             || !sink.is_live()
             || !source.grant_current(now)
             || !sink.state.grant_current(now)
+            || (source.worker().claimed() && grant.cutoff().demand().is_none())
             || !grant.is_live()
         {
             return None;

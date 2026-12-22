@@ -24,9 +24,40 @@ pub(crate) struct Subscriber(std::sync::Arc<Interest>);
 struct Interest {
     kind: TrackKind,
     cutoff: OutputCutoff,
-    routed: OnceLock<OutputCutoff>,
+    routed: OnceLock<Admission>,
     #[cfg(any(test, feature = "transport-conformance"))]
     _fixture_owner: Option<OutputLifetime>,
+}
+
+enum Admission {
+    Installed(OutputCutoff),
+    Refused,
+}
+
+// The queue owns the attempt, not the controller's authorization. A full
+// inbox, failed routing transition or canceled driver drops the callback.
+struct Attempt {
+    grant: Subscriber,
+}
+
+impl Attempt {
+    fn install(self, cutoff: OutputCutoff, install: impl FnOnce(Subscriber)) {
+        let grant = &self.grant;
+        if grant.is_live()
+            && cutoff.is_live()
+            && cutoff.target() == grant.target()
+            && cutoff.publication() == grant.publication().publication_id()
+            && grant.0.routed.set(Admission::Installed(cutoff)).is_ok()
+        {
+            install(grant.clone());
+        }
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        self.grant.0.routed.get_or_init(|| Admission::Refused);
+    }
 }
 
 impl std::fmt::Debug for Interest {
@@ -89,7 +120,10 @@ impl Subscriber {
     }
 
     pub(crate) fn cutoff(&self) -> &OutputCutoff {
-        self.0.routed.get().unwrap_or(&self.0.cutoff)
+        match self.0.routed.get() {
+            Some(Admission::Installed(cutoff)) => cutoff,
+            _ => &self.0.cutoff,
+        }
     }
 
     pub(super) fn allows(
@@ -100,7 +134,16 @@ impl Subscriber {
     }
 
     pub(crate) fn is_live(&self) -> bool {
-        self.0.cutoff.is_live() && self.0.routed.get().is_none_or(OutputCutoff::is_live)
+        self.0.cutoff.is_live()
+            && match self.0.routed.get() {
+                None => true,
+                Some(Admission::Installed(cutoff)) => cutoff.is_live(),
+                Some(Admission::Refused) => false,
+            }
+    }
+
+    fn refused(&self) -> bool {
+        matches!(self.0.routed.get(), Some(Admission::Refused))
     }
 }
 
@@ -135,19 +178,14 @@ impl Interests {
         if !entry.subscriber.same_grant(grant) || entry.member.get().is_some() {
             return None;
         }
+        let attempt = Attempt {
+            grant: grant.clone(),
+        };
         let handle = NonZeroU64::new(self.next_handle.get().checked_add(1)?)?;
         self.next_handle.set(handle.get());
-        let grant = grant.clone();
         let lease = registration
             .subscribe_local(handle, grant.target(), move |cutoff| {
-                if grant.is_live()
-                    && cutoff.is_live()
-                    && cutoff.target() == grant.target()
-                    && cutoff.publication() == grant.publication().publication_id()
-                    && grant.0.routed.set(cutoff).is_ok()
-                {
-                    install(grant);
-                }
+                attempt.install(cutoff, install);
             })
             .ok()?;
         entry.member.set(lease).ok()
@@ -158,10 +196,11 @@ impl Interests {
             .get(&publication)
             .into_iter()
             .flat_map(|grants| grants.values().map(|entry| &entry.subscriber))
+            .filter(|grant| grant.is_live())
     }
 
     pub(crate) fn has_viewers(&self, publication: PublicationKey) -> bool {
-        self.active.contains_key(&publication)
+        self.viewers(publication).next().is_some()
     }
 
     #[cfg(test)]
@@ -192,8 +231,13 @@ impl Interests {
         debug_assert!(authorized.iter().all(|target| range.contains(target)));
         let previous = self.active.entry(publication).or_default();
         let closed = previous
-            .extract_if(range, |connection, _| !authorized.contains(connection))
-            .map(|(_, installed)| installed.subscriber)
+            .extract_if(range, |connection, entry| {
+                !authorized.contains(connection) || entry.subscriber.refused()
+            })
+            // A refused output never reached the writer and needs no receipt.
+            .filter_map(|(_, installed)| {
+                (!installed.subscriber.refused()).then_some(installed.subscriber)
+            })
             .collect();
         let opened = authorized
             .iter()

@@ -186,7 +186,7 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
         let audio = actor
             .publisher(Emission::new(Profile::Opus, &[]).unwrap(), None)
             .unwrap();
-        let subscribe = |lifecycle: &mut TrackLifecycle| {
+        let subscribe = |lifecycle: &mut TrackLifecycle, reference| {
             let outcome = lifecycle
                 .set_owned_subscription(
                     viewer,
@@ -194,7 +194,7 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
                         subscriber: participant(2),
                         source_room: room,
                         lifetime: lifecycle.lifetime(meta.id),
-                        reference: 1,
+                        reference,
                         track: meta.id,
                         enabled: true,
                     },
@@ -211,7 +211,7 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
             )));
         };
         if viewer_first {
-            subscribe(&mut lifecycle);
+            subscribe(&mut lifecycle, 1);
         }
         let ready = lifecycle
             .set_local_rtp_source_ready(
@@ -232,19 +232,23 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
                 .any(|op| matches!(op, TrackLifecycleOperation::Install { .. }))
         );
         if !viewer_first {
-            subscribe(&mut lifecycle);
+            subscribe(&mut lifecycle, 1);
         }
         assert!(changes.changes().next().is_none());
         let lifetime = lifecycle.lifetime(meta.id);
         assert_eq!(activity(&mut publisher_inbox, meta.id, lifetime), None);
         let stop = CancellationToken::new();
-        let run = host.run(NonZeroU16::MIN, stop.clone(), |_, event| {
-            if !matches!(
-                event,
-                Event::Control(Output::Local(_) | Output::Publisher(..))
-            ) {
-                panic!("{event:?}");
-            }
+        let refused = Cell::new(0);
+        let run = host.run(NonZeroU16::MIN, stop.clone(), |_, event| match event {
+            Event::Control(Output::Local(_) | Output::Publisher(..)) => {}
+            Event::InterestRefused {
+                error:
+                    crate::cluster::fabric::routing::Error::Interest(
+                        crate::cluster::fabric::interest::Error::Capacity,
+                    ),
+                ..
+            } => refused.set(refused.get() + 1),
+            other => panic!("{other:?}"),
         });
         pulsebeam_runtime::pin!(run);
         assert!(futures_lite::future::poll_once(&mut run).await.is_none());
@@ -281,6 +285,59 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
             inbox.try_receive().unwrap().packet.image.payload(),
             b"voice"
         );
+        // One healthy output continues through both synchronous queue
+        // refusal and asynchronous interest-capacity refusal.
+        let registrar = host.registrar(local).unwrap();
+        let observe = |n| {
+            registrar.acquire(
+                NonZeroU64::new(n).unwrap(),
+                Selector::new(room.fabric_namespace(), "other".into(), None).unwrap(),
+                None,
+                |_| true,
+            )
+        };
+        let other = Target {
+            connection: viewer,
+            receiver: Some(2),
+        };
+        let capacity = host.router(local).unwrap().interest_capacity();
+        let observers: Vec<_> = (1..capacity)
+            .map(|n| observe(u64::MAX - u64::try_from(n).unwrap()).unwrap())
+            .collect();
+        while let Ok(canceled) = observe(u64::MAX) {
+            drop(canceled);
+        }
+        subscribe(&mut lifecycle, 2);
+        let full = lifecycle.fabric_subscribers.get(meta.id, other).unwrap();
+        assert!(!full.is_live());
+        assert!(futures_lite::future::poll_once(&mut run).await.is_none());
+        assert_eq!(refused.get(), 0);
+        subscribe(&mut lifecycle, 2);
+        let pending = lifecycle.fabric_subscribers.get(meta.id, other).unwrap();
+        assert!(!pending.same_grant(&full));
+        assert!(
+            fabric
+                .try_install(&source, &sink, pending.clone())
+                .is_none()
+        );
+        assert!(futures_lite::future::poll_once(&mut run).await.is_none());
+        assert_eq!(refused.get(), 1);
+        assert!(!pending.is_live() && authority.is_live());
+        assert_eq!(lifecycle.viewers(meta.id).count(), 1);
+        assert!(changes.changes().next().is_none());
+        drop(observers);
+        subscribe(&mut lifecycle, 2);
+        assert!(futures_lite::future::poll_once(&mut run).await.is_none());
+        let Some(EndpointChange::Install { grant: retry, .. }) = changes.changes().next() else {
+            panic!("fresh admission missing")
+        };
+        assert!(retry.is_live() && !retry.same_grant(&pending));
+        assert!(!pending.is_live() && !full.is_live());
+        lifecycle
+            .unsubscribe_owned(room, viewer, 2, &registry)
+            .unwrap();
+        assert!(!retry.is_live() && authority.is_live());
+        assert_eq!(activity(&mut publisher_inbox, meta.id, lifetime), None);
         let closed = lifecycle
             .unsubscribe_owned(room, viewer, 1, &registry)
             .unwrap();
@@ -304,7 +361,7 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
             activity(&mut publisher_inbox, meta.id, lifetime),
             Some(false)
         );
-        subscribe(&mut lifecycle);
+        subscribe(&mut lifecycle, 1);
         assert!(futures_lite::future::poll_once(&mut run).await.is_none());
         assert_eq!(
             activity(&mut publisher_inbox, meta.id, lifetime),
