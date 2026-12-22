@@ -5,6 +5,7 @@ use std::num::{NonZeroU16, NonZeroU64};
 use prost::Message;
 use pulsebeam_core::fabric::canonical::Budget;
 
+pub mod interest;
 pub mod session;
 pub mod topology;
 

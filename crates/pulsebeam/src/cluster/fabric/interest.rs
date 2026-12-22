@@ -1,0 +1,299 @@
+//! Regional Interest inputs and ordered projections. A match is discovery,
+//! not permission to install a media binding.
+
+use super::{
+    Declare, Interest,
+    topology::{Region, SessionKey},
+    valid_name,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::{NonZeroU64, NonZeroUsize},
+};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Invalid,
+    UnauthorizedOwner,
+    Retired,
+    Capacity,
+    DuplicateHandle,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct Selector {
+    namespace: String,
+    expression: String,
+    publication: Option<[u8; 16]>,
+}
+
+impl Selector {
+    pub fn new(
+        namespace: String,
+        expression: String,
+        publication: Option<[u8; 16]>,
+    ) -> Result<Self, Error> {
+        if !valid_name(&namespace, &expression, publication.is_none()) {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            namespace,
+            expression,
+            publication,
+        })
+    }
+
+    pub fn matches(&self, publication: &Declare) -> bool {
+        self.namespace == publication.namespace_id
+            && self
+                .publication
+                .is_none_or(|id| id.as_slice() == publication.publication_id)
+            && valid_name(&publication.namespace_id, &publication.key, false)
+            && glob(
+                self.expression.split('/'),
+                publication.key.split('/'),
+                "**",
+                |pattern, segment| glob(pattern.chars(), segment.chars(), '*', |a, b| a == b),
+            )
+    }
+}
+
+// A wildcard absorbs one more item on mismatch. Only the most recent star
+// needs a restart point, so adjacent whole-segment stars cannot branch.
+fn glob<T: PartialEq + Copy>(
+    mut pattern: impl Iterator<Item = T> + Clone,
+    mut input: impl Iterator<Item = T> + Clone,
+    star: T,
+    matches: impl Fn(T, T) -> bool,
+) -> bool {
+    let mut restart = None;
+    loop {
+        let next = pattern.next();
+        if next.as_ref() == Some(&star) {
+            restart = Some((pattern.clone(), input.clone()));
+            continue;
+        }
+        match (next, input.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if matches(a, b) => continue,
+            _ => {}
+        }
+        let Some((suffix, remaining)) = &mut restart else {
+            return false;
+        };
+        if remaining.next().is_none() {
+            return false;
+        }
+        pattern = suffix.clone();
+        input = remaining.clone();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Port {
+    Peer(SessionKey),
+    /// The foreign logical router on a local gateway handoff.
+    Handoff(u64),
+}
+
+impl Port {
+    fn live(self, region: &Region) -> bool {
+        match self {
+            Self::Peer(key) => region.session(key.peer()) == Some(key),
+            Self::Handoff(remote) => region.local().attachment.binary_search(&remote).is_ok(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Claim {
+    owner: u64,
+    selector: Selector,
+}
+
+impl Claim {
+    fn record(&self, present: bool) -> Interest {
+        Interest {
+            owner: self.owner,
+            namespace_id: self.selector.namespace.clone(),
+            expression: self.selector.expression.clone(),
+            publication_id: self
+                .selector
+                .publication
+                .map_or_else(Vec::new, |id| id.to_vec()),
+            present,
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+#[must_use = "submit in order or retire the affected port"]
+pub struct Changes(pub Vec<(Port, Interest)>);
+
+/// The configured input limit counts local handles and retained peer entries,
+/// even if currently ineligible. Each can project at most once per live port.
+pub struct Interests {
+    capacity: NonZeroUsize,
+    local: BTreeMap<NonZeroU64, Selector>,
+    inputs: BTreeSet<(Port, Claim)>,
+    effective: BTreeSet<Claim>,
+    outputs: BTreeSet<(Port, Claim)>,
+}
+
+impl Interests {
+    pub fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            capacity,
+            local: BTreeMap::new(),
+            inputs: BTreeSet::new(),
+            effective: BTreeSet::new(),
+            outputs: BTreeSet::new(),
+        }
+    }
+
+    fn reserve(&self) -> Result<(), Error> {
+        if self.inputs.len().saturating_add(self.local.len()) >= self.capacity.get() {
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    }
+
+    /// Called after edge authorization. Observation and subscription handles
+    /// with the same selector share one regional contribution, not ownership.
+    pub fn acquire(
+        &mut self,
+        region: &mut Region,
+        handle: NonZeroU64,
+        selector: Selector,
+    ) -> Result<Changes, Error> {
+        if self.local.contains_key(&handle) {
+            return Err(Error::DuplicateHandle);
+        }
+        self.reserve()?;
+        self.local.insert(handle, selector);
+        Ok(self.reconcile(region))
+    }
+    pub fn release(&mut self, region: &mut Region, handle: NonZeroU64) -> Changes {
+        self.local.remove(&handle);
+        self.reconcile(region)
+    }
+
+    pub fn receive(
+        &mut self,
+        region: &mut Region,
+        source: Port,
+        record: Interest,
+    ) -> Result<Changes, Error> {
+        if !source.live(region) {
+            return Err(Error::Retired);
+        }
+        let owner = record.owner;
+        if region.roster().representative(owner).is_none()
+            || matches!(source,Port::Handoff(remote) if owner!=remote)
+        {
+            return Err(Error::UnauthorizedOwner);
+        }
+        let publication = if record.publication_id.is_empty() {
+            None
+        } else {
+            Some(
+                record
+                    .publication_id
+                    .try_into()
+                    .map_err(|_| Error::Invalid)?,
+            )
+        };
+        let selector = Selector::new(record.namespace_id, record.expression, publication)?;
+        if matches!(source, Port::Peer(_))
+            && region.roster().representative(owner) == Some(region.local().owner)
+        {
+            return Ok(Changes::default());
+        }
+        let key = (source, Claim { owner, selector });
+        if record.present {
+            if !self.inputs.contains(&key) {
+                self.reserve()?;
+                self.inputs.insert(key);
+            }
+        } else {
+            self.inputs.remove(&key);
+        }
+        Ok(self.reconcile(region))
+    }
+
+    /// Run after every topology transition, including attachment and session
+    /// loss. Inactive input survives a parent change, never a withdrawal.
+    pub fn reconcile(&mut self, region: &mut Region) -> Changes {
+        let local = region.local().owner;
+        self.inputs.retain(|(port, _)| port.live(region));
+        self.outputs.retain(|(port, _)| port.live(region));
+        self.effective.clear();
+        self.effective
+            .extend(self.local.values().map(|selector| Claim {
+                owner: local,
+                selector: selector.clone(),
+            }));
+        for (source, claim) in &self.inputs {
+            let Some(root) = region.roster().representative(claim.owner) else {
+                continue;
+            };
+            if root != claim.owner && !region.ready(claim.owner) {
+                continue;
+            }
+            if let Port::Peer(peer) = source
+                && region.tree(root).and_then(|tree| tree.parent(local)) != Some(peer.peer())
+            {
+                continue;
+            }
+            self.effective.insert(claim.clone());
+        }
+        let mut desired = BTreeSet::new();
+        for claim in &self.effective {
+            let Some(root) = region.roster().representative(claim.owner) else {
+                continue;
+            };
+            let Some(tree) = region.tree(root) else {
+                continue;
+            };
+            let children: Vec<_> = tree.children(local).collect();
+            for child in children {
+                if let Some(peer) = region.session(child) {
+                    desired.insert((Port::Peer(peer), claim.clone()));
+                }
+            }
+            let supplied_by = region.roster().attachment(claim.owner).map(|p| p.boundary);
+            for &remote in &region.local().attachment {
+                // Exclude every projection from that region, including ones
+                // rooted at another gateway on the same boundary.
+                if region.roster().attachment(remote).map(|p| p.boundary) != supplied_by {
+                    desired.insert((
+                        Port::Handoff(remote),
+                        Claim {
+                            owner: local,
+                            selector: claim.selector.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        let mut changes = Changes::default();
+        for (port, claim) in self.outputs.difference(&desired) {
+            changes.0.push((*port, claim.record(false)));
+        }
+        for (port, claim) in desired.difference(&self.outputs) {
+            changes.0.push((*port, claim.record(true)));
+        }
+        self.outputs = desired;
+        changes
+    }
+
+    pub fn matching_owners(&self, publication: &Declare) -> BTreeSet<u64> {
+        self.effective
+            .iter()
+            .filter_map(|claim| claim.selector.matches(publication).then_some(claim.owner))
+            .collect()
+    }
+}
