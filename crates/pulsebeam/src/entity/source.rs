@@ -176,14 +176,10 @@ impl TrackPattern {
         scope: TrackScope<'_>,
         exact: Option<PublicationKey>,
         grants: &GrantSet,
+        action: Action,
         output: Option<(Target, u32)>,
         permits: impl Fn(SourceName, PublicationKey) -> bool + 'static,
     ) -> Result<Grant, TrackRefusal> {
-        let action = if output.is_some() {
-            Action::Subscribe
-        } else {
-            Action::Discover
-        };
         let mut selectors = BTreeSet::new();
         let mut rooms = BTreeMap::new();
         let mut include = |room: ProjectRoomKey, limit: usize| {
@@ -249,7 +245,18 @@ impl TrackPattern {
         grants: &GrantSet,
         visible: impl Fn(SourceName, PublicationKey) -> bool + 'static,
     ) -> Result<Grant, TrackRefusal> {
-        self.scoped(scope, exact, grants, None, visible)
+        self.scoped(scope, exact, grants, Action::Discover, None, visible)
+    }
+
+    /// Resolve names under Subscribe authority without selecting packets.
+    /// Each resulting receiver still needs a separately authorized exact P.
+    pub fn pending(
+        self,
+        scope: TrackScope<'_>,
+        grants: &GrantSet,
+        visible: impl Fn(SourceName, PublicationKey) -> bool + 'static,
+    ) -> Result<Grant, TrackRefusal> {
+        self.scoped(scope, None, grants, Action::Subscribe, None, visible)
     }
 
     pub fn subscribe(
@@ -261,7 +268,14 @@ impl TrackPattern {
         selection: u32,
         deliver: impl Fn(SourceName, PublicationKey) -> bool + 'static,
     ) -> Result<Grant, TrackRefusal> {
-        self.scoped(scope, exact, grants, Some((target, selection)), deliver)
+        self.scoped(
+            scope,
+            exact,
+            grants,
+            Action::Subscribe,
+            Some((target, selection)),
+            deliver,
+        )
     }
 
     pub(crate) fn matches(&self, name: &SourceName) -> bool {

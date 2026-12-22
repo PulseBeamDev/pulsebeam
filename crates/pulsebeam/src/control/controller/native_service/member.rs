@@ -1,20 +1,17 @@
 use super::*;
 use crate::{
-    cluster::fabric::{
-        edge::{Grant, Publication},
-        provision::InterestLease,
-    },
-    control::lifecycle::TrackLifecycle,
+    cluster::fabric::{edge::Publication, provision::InterestLease},
+    control::lifecycle::{SelectorPage, TrackLifecycle},
+    entity::{PublicationId, TrackScope},
     track::Track,
 };
 use pulsebeam_runtime::sync::watch;
-use std::task::Poll;
+use std::{collections::BTreeMap, task::Poll};
 
-/// A literal Subscribe lookup can precede the first publication. Project its
-/// name without a selection. Only the separately installed receiver names P.
+/// Literal lookups and selectors resolve names, never packet selections.
 pub(super) struct Read {
     _interest: InterestLease,
-    matches: watch::Receiver<Option<Vec<Publication>>>,
+    matches: watch::Receiver<Option<BTreeMap<PublicationId, Publication>>>,
 }
 
 impl Read {
@@ -31,22 +28,47 @@ impl Read {
         {
             return None;
         }
-        let filter = selector.pattern().selector(name.room, None)?;
+        Self::subscribe(lifecycle, selector, lease, || {})
+    }
+
+    fn subscribe(
+        lifecycle: &TrackLifecycle,
+        selector: SubscriptionSelector,
+        lease: &AuthorizationLease,
+        wake: impl Fn() + Send + 'static,
+    ) -> Option<Self> {
+        let project = lease.authority.project_id;
+        if !lease.permissions().admits_selector(project, selector) {
+            return None;
+        }
+        let crate::control::permissions::ResourcePermissions::Grants { grants, .. } =
+            lease.permissions()
+        else {
+            return None;
+        };
+        let grants = grants.clone();
         let expiry = lease.expiry();
         let (interest, prepared) = lifecycle.member_interest()?;
         let (writer, matches) = watch::channel(None);
         prepared
-            .submit(move |_| {
-                Ok(Grant::observe(filter, move |publication| {
+            .submit(move |namespaces| {
+                let scope = match selector.room.literal() {
+                    Some(room) => TrackScope::Room(ProjectRoomKey { project, room }),
+                    None => TrackScope::Project(project, namespaces),
+                };
+                let grant = selector.pattern().pending(scope, &grants, move |_, _| {
                     !expiry.is_expired_at(
                         SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_secs(),
-                    ) && SourceLookupKey::resolve(name.room, publication) == Some(name)
-                })
-                .with_view(move |revision, records| {
-                    writer.send_replace(revision.map(|_| records.cloned().collect()));
+                    )
+                })?;
+                Ok(grant.with_view(move |revision, records| {
+                    writer.send_replace(
+                        revision.map(|_| records.map(|p| (p.id, p.clone())).collect()),
+                    );
+                    wake();
                 }))
             })
             .ok()?;
@@ -56,6 +78,48 @@ impl Read {
         })
     }
 
+    fn take_change(&mut self) -> bool {
+        if matches!(self.matches.has_changed(), Ok(true)) {
+            self.matches.mark_unchanged();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn declared(
+        matches: &BTreeMap<PublicationId, Publication>,
+        lifecycle: &TrackLifecycle,
+        source: &Track,
+    ) -> bool {
+        matches
+            .get(&source.id().publication_id())
+            .and_then(|p| lifecycle.declared_source(source.meta().room, p))
+            .is_some_and(|candidate| candidate.id() == source.id())
+    }
+
+    fn filter_page(
+        &self,
+        lifecycle: &TrackLifecycle,
+        project: ProjectId,
+        page: &mut SelectorPage,
+    ) -> bool {
+        let view = self.matches.borrow();
+        let Some(matches) = view.as_ref().filter(|_| self.active()) else {
+            return false;
+        };
+        page.sources.retain(|(name, id)| {
+            let room = ProjectRoomKey {
+                project,
+                room: name.room,
+            };
+            lifecycle.source_exact(room, *id).is_some_and(|source| {
+                !lifecycle.member_import(source) || Self::declared(matches, lifecycle, source)
+            })
+        });
+        true
+    }
+
     pub(super) fn active(&self) -> bool {
         self.matches.has_changed().is_ok()
     }
@@ -63,7 +127,6 @@ impl Read {
     pub(super) fn resolve<'a>(
         &self,
         lifecycle: &'a TrackLifecycle,
-        name: SourceLookupKey,
         track: Option<&'a Track>,
     ) -> Poll<Option<&'a Track>> {
         if !self.active() {
@@ -74,19 +137,68 @@ impl Read {
             return Poll::Pending;
         };
         match track {
-            Some(track)
-                if matches.iter().any(|publication| {
-                    lifecycle
-                        .declared_source(name.room, publication)
-                        .is_some_and(|candidate| candidate.id() == track.id())
-                }) =>
-            {
-                Poll::Ready(Some(track))
-            }
+            Some(track) if Self::declared(matches, lifecycle, track) => Poll::Ready(Some(track)),
             None if matches.is_empty() => Poll::Ready(None),
             // The ownership image and the declaration arrive independently.
             _ => Poll::Pending,
         }
+    }
+}
+
+impl SourceLookupIndex {
+    pub(super) fn register_member_selectors(
+        &mut self,
+        connection: ConnectionId,
+        lifecycle: &TrackLifecycle,
+        lease: &AuthorizationLease,
+        handoff: &crate::control::native::handoff::ControllerHandoff,
+    ) {
+        for &reference in self.selector_refs.get(&connection).into_iter().flatten() {
+            let owner = (connection, InterestOwner::Resource(reference));
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                self.member_reads.entry(owner)
+                && let Some(&InterestKey::Selector(_, selector)) = self.by_owner.get(&owner)
+                && let Some(read) =
+                    Read::subscribe(lifecycle, selector, lease, handoff.selector_wake())
+            {
+                entry.insert(read);
+            }
+        }
+    }
+
+    pub(super) fn refresh_member_views(
+        &mut self,
+        connection: ConnectionId,
+        session: &mut crate::control::native::NativeSession,
+    ) {
+        for &reference in self.selector_refs.get(&connection).into_iter().flatten() {
+            let owner = (connection, InterestOwner::Resource(reference));
+            if self
+                .member_reads
+                .get_mut(&owner)
+                .is_some_and(Read::take_change)
+            {
+                session.selector_source_changed(reference);
+            }
+        }
+    }
+
+    pub(super) fn filter_member_page(
+        &self,
+        owner: MediaInterestId,
+        project: ProjectId,
+        mut selector: SubscriptionSelector,
+        lifecycle: &TrackLifecycle,
+        page: &mut SelectorPage,
+    ) -> bool {
+        // A changed declaration can be scanned in the same handler turn,
+        // before sync_selectors drops the old registration.
+        selector.project = Component::Any;
+        self.by_owner.get(&owner) == Some(&InterestKey::Selector(project, selector))
+            && self
+                .member_reads
+                .get(&owner)
+                .is_some_and(|read| read.filter_page(lifecycle, project, page))
     }
 }
 
@@ -145,12 +257,9 @@ mod tests {
             let owner = index.read_owner(connection, source, 1, now).unwrap();
             assert_eq!(index.member_reads.len(), 1);
             let read = index.member_reads.get_mut(&owner).unwrap();
-            assert!(read.resolve(&lifecycle, source, None).is_pending());
+            assert!(read.resolve(&lifecycle, None).is_pending());
             read.matches.changed().await.unwrap();
-            assert!(matches!(
-                read.resolve(&lifecycle, source, None),
-                Poll::Ready(None)
-            ));
+            assert!(matches!(read.resolve(&lifecycle, None), Poll::Ready(None)));
             let retry = now + Duration::from_secs(2);
             index.refresh_reads(connection, 1, retry, vec![source], member);
             let next = index

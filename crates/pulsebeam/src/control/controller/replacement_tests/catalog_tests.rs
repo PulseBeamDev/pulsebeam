@@ -1,6 +1,8 @@
 use super::*;
 
 mod lite;
+#[cfg(feature = "transport-conformance")]
+mod member;
 use crate::control::controller::catalog::neighbor;
 use crate::control::native::{ResourcePermissions, handoff};
 use pulsebeam_proto::state as wire;

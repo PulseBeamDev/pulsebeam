@@ -256,6 +256,7 @@ impl SourceLookupIndex {
         if self.by_owner.get(&id).copied() == next {
             return;
         }
+        self.member_reads.remove(&id);
         if let Some(previous) = self.by_owner.remove(&id)
             && let Some(owners) = self.by_source.get_mut(&previous)
         {
@@ -297,6 +298,10 @@ impl SourceLookupIndex {
     }
 
     pub(super) fn revoke_reads(&mut self, connection: ConnectionId) {
+        for &reference in self.selector_refs.get(&connection).into_iter().flatten() {
+            self.member_reads
+                .remove(&(connection, InterestOwner::Resource(reference)));
+        }
         let owners: Vec<_> = self
             .by_owner
             .range(Self::reads(connection))
@@ -857,6 +862,10 @@ impl ControllerActor {
             }
         }
         let revision = meta.authorization.revision();
+        if self.lifecycle.member().is_some() {
+            self.source_lookup_index
+                .refresh_member_views(connection, &mut native.model);
+        }
         let mut reads = Vec::new();
         match refresh
             .map_err(crate::control::native::InputError::from)
@@ -893,7 +902,7 @@ impl ControllerActor {
                                 .read_owner(connection, source, revision, now)
                                 .and_then(|id| self.source_lookup_index.member_reads.get(&id))
                                 .map_or(Poll::Pending, |read| {
-                                    read.resolve(&self.lifecycle, source, track)
+                                    read.resolve(&self.lifecycle, track)
                                 });
                         }
                         if track.is_some() {
@@ -922,11 +931,23 @@ impl ControllerActor {
                             after,
                             &self.core.registry,
                         )?;
-                        page.empty_confirmed = self.regional_selector_empty_confirmed(
-                            (connection, InterestOwner::Resource(reference)),
-                            revision,
-                            now,
-                        );
+                        let owner = (connection, InterestOwner::Resource(reference));
+                        if self.lifecycle.member().is_some() {
+                            if !self.source_lookup_index.filter_member_page(
+                                owner,
+                                project,
+                                selector,
+                                &self.lifecycle,
+                                &mut page,
+                            ) {
+                                page.sources.clear();
+                                page.next = None;
+                                page.empty_confirmed = false;
+                            }
+                        } else {
+                            page.empty_confirmed =
+                                self.regional_selector_empty_confirmed(owner, revision, now);
+                        }
                         Some(page)
                     },
                 )
@@ -959,6 +980,14 @@ impl ControllerActor {
                     project,
                     native.model.selector_interests(),
                 );
+                if self.lifecycle.member().is_some() {
+                    self.source_lookup_index.register_member_selectors(
+                        connection,
+                        &self.lifecycle,
+                        &meta.authorization,
+                        &native.handoff,
+                    );
+                }
                 let deadline = native
                     .model
                     .deadline()

@@ -221,6 +221,13 @@ impl ControllerHandoff {
         self.signal.wake_endpoint();
     }
 
+    pub(in crate::control) fn selector_wake(&self) -> impl Fn() + Send + 'static + use<> {
+        let signal = self.signal.clone();
+        move || {
+            signal.notify();
+        }
+    }
+
     pub(crate) fn schedule(&self) -> bool {
         self.signal.notify()
     }
