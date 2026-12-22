@@ -1,0 +1,239 @@
+use super::{NATIVE_RUNTIME_SEED, cluster_dir, reserve_subnet, run_sim_or_timeout, subnet_ip};
+use pulsebeam::cluster::fabric::{
+    edge::{Change, Grant, Target},
+    interest::{Port, Selector},
+    provision::{Event, Host, Id},
+    routing::{Input, Output},
+    session::fixture::simulated_pair,
+};
+use pulsebeam_core::{
+    fabric::{FabricPacket, Header, Profile},
+    identity::PublicationId,
+};
+use pulsebeam_sim_net::{Path, elapsed, set_pair};
+use std::{
+    cell::{Cell, RefCell},
+    net::IpAddr,
+    num::{NonZeroU16, NonZeroU64},
+    rc::Rc,
+    time::Duration,
+};
+use tokio::sync::{Barrier, Notify};
+use tokio_util::sync::CancellationToken;
+
+#[test]
+fn fabric_duplex_replaces_stalled_sessions_without_replaying_media() -> anyhow::Result<()> {
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
+    crate::sim_rand::set_thread_rng(seed);
+    fastrand::seed(seed);
+    let subnet = reserve_subnet();
+    let ips = [subnet_ip(subnet, 1), subnet_ip(subnet, 2)];
+    let dirs = [cluster_dir()?, cluster_dir()?];
+    let peers = simulated_pair(dirs.each_ref().map(tempfile::TempDir::path), ips)?;
+    let mut sim = pulsebeam_sim_net::Config {
+        seed,
+        stop: Duration::from_secs(25),
+        latency: Duration::from_millis(2)..=Duration::from_millis(6),
+        ..Default::default()
+    }
+    .hosts(ips)?;
+    let publications = [PublicationId::mint(), PublicationId::mint()];
+    let barrier = Rc::new(Barrier::new(2));
+    for (index, (config, boot)) in peers.into_iter().enumerate() {
+        let barrier = barrier.clone();
+        sim.start(ips[index], async move {
+            let host = config.start(boot).await?;
+            exercise(&host, index, ips, publications, &barrier).await?;
+            Ok(())
+        })?;
+    }
+    run_sim_or_timeout(&mut sim, Duration::from_secs(10))
+        .map_err(|e| anyhow::anyhow!("Fabric duplex: {e}"))
+}
+
+async fn exercise(
+    host: &Host,
+    index: usize,
+    ips: [IpAddr; 2],
+    publications: [PublicationId; 2],
+    barrier: &Barrier,
+) -> anyhow::Result<()> {
+    let (local, remote) = if index == 0 { (1, 2) } else { (2, 1) };
+    let id = Id(NonZeroU64::new(local).unwrap());
+    let own = publications[index];
+    let other = publications[1 - index];
+    let observer = NonZeroU64::MIN;
+    let viewer = NonZeroU64::new(2).unwrap();
+    let mask = Cell::new(0);
+    let visible = Cell::new(false);
+    let delivered = RefCell::new(Vec::new());
+    let progress = Notify::new();
+    let emit = |owner, event: Event<'_>| {
+        assert_eq!(owner, local);
+        match event {
+            Event::Control(Output::Publisher(p, m)) => {
+                assert_eq!(p, own);
+                mask.set(m);
+            }
+            Event::Control(Output::Local(Change::Available(ticket)))
+                if ticket.handle == observer =>
+            {
+                assert_eq!(ticket.publication, other);
+                visible.set(true);
+            }
+            Event::Control(Output::Local(Change::Unavailable(ticket)))
+                if ticket.handle == observer =>
+            {
+                visible.set(false);
+            }
+            Event::Control(Output::Local(Change::Incomplete(_))) => panic!("incomplete discovery"),
+            Event::Control(Output::Local(_) | Output::Observed(..)) => (),
+            Event::Delivery(d, packet) => {
+                assert_eq!(d.selected.publication, other);
+                assert_eq!(packet.payload, other_payload(remote));
+                delivered.borrow_mut().push(packet.position.get());
+            }
+            other => panic!("unexpected Fabric event: {other:?}"),
+        }
+        progress.notify_one();
+    };
+    let submit = |input| host.submit(local, input, emit).unwrap();
+    let send = |n: u32| {
+        let packet = FabricPacket::new(
+            Header {
+                profile: Profile::Opus,
+                position: n.into(),
+                marker: true,
+                timestamp: n * 960,
+            },
+            &[],
+            other_payload(local),
+        )
+        .unwrap()
+        .copy_payload();
+        host.originate(local, own, &packet, emit).unwrap();
+    };
+    let router = || host.router(id).unwrap();
+    let session = || router().region().session(remote).unwrap();
+    let binding = || {
+        router()
+            .demands()
+            .upstream(other)
+            .unwrap()
+            .1
+            .binding
+            .unwrap()
+    };
+    let scenario = async {
+        let selector = Selector::new("a".into(), format!("audio/{remote}"), Some(other)).unwrap();
+        submit(Input::Publish {
+            id: own,
+            namespace: "a".into(),
+            key: format!("audio/{local}"),
+            profile: Profile::Opus,
+        });
+        submit(Input::Acquire(
+            observer,
+            Grant::observe(selector.clone(), |_| true),
+        ));
+        while !visible.get() {
+            progress.notified().await;
+        }
+        let old = session();
+        send(1);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(session(), old);
+        assert_eq!(mask.get(), 0);
+        assert!(delivered.borrow().is_empty());
+        assert!(router().demands().upstream(other).is_none());
+        barrier.wait().await;
+        submit(Input::Acquire(
+            viewer,
+            Grant::subscribe(
+                selector,
+                Target {
+                    consumer: viewer,
+                    output: viewer,
+                },
+                1,
+                |_| true,
+            ),
+        ));
+        while mask.get() != 1 {
+            progress.notified().await;
+        }
+        let first = binding();
+        send(2);
+        while delivered.borrow().is_empty() {
+            progress.notified().await;
+        }
+        barrier.wait().await;
+        if index == 0 {
+            set_pair(ips[0], ips[1], Path::Held)?;
+        }
+        barrier.wait().await;
+        let start = elapsed();
+        send(3);
+        while visible.get() || mask.get() != 0 {
+            progress.notified().await;
+        }
+        let detection = elapsed() - start;
+        assert!((Duration::from_secs(4)..=Duration::from_millis(5100)).contains(&detection));
+        assert!(router().region().session(remote).is_none());
+        assert!(router().demands().upstream(other).is_none());
+        barrier.wait().await;
+        if index == 0 {
+            set_pair(ips[0], ips[1], Path::Open)?;
+        }
+        while !visible.get() || mask.get() != 1 {
+            progress.notified().await;
+        }
+        let fresh = session();
+        assert_ne!(old, fresh);
+        assert_ne!(first.primary, binding().primary);
+        send(2);
+        send(4);
+        while delivered.borrow().len() < 2 {
+            progress.notified().await;
+        }
+        assert_eq!(*delivered.borrow(), [2, 4]);
+        println!(
+            "[fabric-duplex] router={local} detection={detection:?} restoration={:?}",
+            elapsed() - start - detection
+        );
+        barrier.wait().await;
+        submit(Input::Release(viewer));
+        while mask.get() != 0 {
+            progress.notified().await;
+        }
+        assert!(visible.get());
+        assert!(router().demands().upstream(other).is_none());
+        assert!(router().demands().child(own, Port::Peer(fresh)).is_none());
+        assert!(
+            router()
+                .declarations()
+                .exported(Port::Peer(fresh), own)
+                .is_some()
+        );
+        barrier.wait().await;
+        submit(Input::Release(observer));
+        while router()
+            .declarations()
+            .exported(Port::Peer(fresh), own)
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(*delivered.borrow(), [2, 4]);
+        barrier.wait().await;
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        result = host.run(NonZeroU16::new(32).unwrap(), CancellationToken::new(), emit) => anyhow::bail!("Fabric driver stopped: {result:?}"),
+        result = scenario => result,
+    }
+}
+
+fn other_payload(owner: u64) -> &'static [u8] {
+    if owner == 1 { b"left" } else { b"right" }
+}

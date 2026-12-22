@@ -1,55 +1,11 @@
 use super::*;
 mod member;
+use super::fixture::identities;
 use crate::cluster::fabric::{Demand, Links};
 use pulsebeam_runtime::{
     net::tcp::{self, TcpListener},
     time::timeout,
 };
-use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
-use rustls::pki_types::PrivatePkcs8KeyDer;
-
-fn identities(wrong_client: bool, wrong_server: bool) -> Result<(Identity, Identity, String)> {
-    let mut ca = CertificateParams::default();
-    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let key = KeyPair::generate()?;
-    let mut roots = RootCertStore::empty();
-    let root = ca.self_signed(&key)?;
-    roots.add(root.der().clone())?;
-    let issuer = Issuer::from_params(&ca, key);
-    let issue = |usage| -> Result<_> {
-        let key = KeyPair::generate()?;
-        let mut params = CertificateParams::new(vec!["neighbor.test".into()])?;
-        params.extended_key_usages.push(usage);
-        let cert = params.signed_by(&key, &issuer)?;
-        Ok((
-            cert.der().clone(),
-            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-        ))
-    };
-    let (a, ak) = issue(ExtendedKeyUsagePurpose::ClientAuth)?;
-    let (b, bk) = issue(ExtendedKeyUsagePurpose::ServerAuth)?;
-    let dial = Identity {
-        chain: vec![a.clone()],
-        key: ak,
-        roots: roots.clone(),
-        peer_leaf: if wrong_server {
-            issue(ExtendedKeyUsagePurpose::ServerAuth)?.0
-        } else {
-            b.clone()
-        },
-    };
-    let listen = Identity {
-        chain: vec![b],
-        key: bk,
-        roots,
-        peer_leaf: if wrong_client {
-            issue(ExtendedKeyUsagePurpose::ClientAuth)?.0
-        } else {
-            a
-        },
-    };
-    Ok((dial, listen, root.pem()))
-}
 
 fn neighbors(
     remote: SocketAddr,
@@ -285,11 +241,9 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
     }
 }
 
-use crate::cluster::fabric::provision::{
-    Credentials, End, Id, Link, Manifest, Router as Provisioned,
-};
+use crate::cluster::fabric::provision::{Credentials, Id, Link, Manifest, Router as Provisioned};
 use crate::cluster::identity::Identity as Boot;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroUsize;
 
 async fn loopback_link(low: Id, high: Id) -> Result<Link> {
     Ok(reserve_link(low, high).await?.0)
@@ -304,33 +258,12 @@ async fn reserve_link(
     let left = UdpSocket::bind("[::1]:0")?;
     let right = UdpSocket::bind("[::1]:0")?;
 
-    let rate = NonZeroU64::new(100_000_000).context("nonzero fixture value")?;
-    let end = |router, tcp, udp: &UdpSocket| -> Result<End> {
-        Ok(End {
-            router,
-            tcp,
-            udp_port: NonZeroU16::new(udp.local_addr()?.port()).context("nonzero fixture value")?,
-            cost: 1,
-            qualified_payload: 1232,
-            egress: NonZeroU64::new(u64::from(udp.local_addr()?.port())).context("egress")?,
-            qualified_bps: rate,
-        })
-    };
     let local = tcp::bind("[::1]:0".parse()?).await?;
-    let link = Link {
-        ends: [
-            end(low, local.local_addr()?, &left)?,
-            end(high, listener.local_addr()?, &right)?,
-        ],
-        session_bps: rate,
-        feedback_ms: NonZeroU32::new(40).context("nonzero fixture value")?,
-        feedback_age_ms: NonZeroU32::new(1000).context("nonzero fixture value")?,
-        setup_ms: NonZeroU32::new(3000).context("nonzero fixture value")?,
-        idle_ms: NonZeroU32::new(1000).context("nonzero fixture value")?,
-        silence_ms: NonZeroU32::new(5000).context("nonzero fixture value")?,
-        active_ssrcs: NonZeroUsize::new(2).context("nonzero fixture value")?,
-        epoch_ssrcs: NonZeroUsize::new(4).context("nonzero fixture value")?,
-    };
+    let link = fixture::link(
+        [low, high],
+        [local.local_addr()?, listener.local_addr()?],
+        [left.local_addr()?.port(), right.local_addr()?.port()],
+    )?;
     Ok((link, [local, listener], [left, right]))
 }
 
@@ -340,80 +273,12 @@ fn loopback_manifest(
     members: [pulsebeam_core::identity::NodeId; 2],
     restart: bool,
 ) -> Result<(Manifest, [Credentials; 2])> {
-    let [low, high] = link.ends.map(|e| e.router);
-    let (dial, listen, root) = identities(false, false)?;
-    let rate = link.session_bps;
-    let entry = |id, member, identity: &Identity| -> Result<Provisioned> {
-        Ok(Provisioned {
-            id,
-            member,
-            region: NonZeroU64::MIN,
-            name: "neighbor.test".into(),
-            certificate_der: identity.chain.first().context("missing leaf")?.clone(),
-        })
-    };
-
-    let manifest = Manifest {
-        ceiling: 1232,
-        namespaces: vec!["a".into()],
-        routers: vec![
-            entry(low, members[0], &dial)?,
-            entry(high, members[1], &listen)?,
-        ],
-        links: vec![link],
-        gateways: vec![],
-        normal_bps: rate,
-        failover_bps: rate,
-        interests: NonZeroUsize::new(3).context("nonzero fixture value")?,
-        declarations: NonZeroUsize::MIN,
-        repair: true,
-    };
-
-    let paths = |dir: &std::path::Path, router| Credentials {
-        router,
-        certificate_pem: dir.join("chain.pem"),
-        private_key_pem: dir.join("key.pem"),
-        peer_ca_pem: dir.join("roots.pem"),
-    };
-
-    if restart {
-        let plan = manifest.clone().validate()?;
-        assert!(
-            plan.prepare(members[0], &[paths(dirs[0].path(), low)])
-                .is_err()
-        );
-        assert!(
-            plan.prepare(members[1], &[paths(dirs[1].path(), high)])
-                .is_err()
-        );
-    }
-    let files = |dir: &std::path::Path, router, identity: &Identity| -> Result<Credentials> {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        let files = paths(dir, router);
-        let pem = |label: &str, bytes: &[u8]| {
-            format!(
-                "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
-                STANDARD.encode(bytes)
-            )
-        };
-        std::fs::write(
-            &files.certificate_pem,
-            pem(
-                "CERTIFICATE",
-                identity.chain.first().context("missing leaf")?.as_ref(),
-            ),
-        )?;
-        std::fs::write(
-            &files.private_key_pem,
-            pem("PRIVATE KEY", identity.key.secret_der()),
-        )?;
-        std::fs::write(&files.peer_ca_pem, &root)?;
-        Ok(files)
-    };
-    let left_files = files(dirs[0].path(), low, &dial)?;
-    let right_files = files(dirs[1].path(), high, &listen)?;
-
-    Ok((manifest, [left_files, right_files]))
+    fixture::manifest(
+        link,
+        dirs.each_ref().map(tempfile::TempDir::path),
+        members,
+        restart,
+    )
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]

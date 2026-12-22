@@ -32,6 +32,7 @@ use crate::tests::{
     },
 };
 
+mod fabric;
 mod public_rtc;
 mod regional;
 

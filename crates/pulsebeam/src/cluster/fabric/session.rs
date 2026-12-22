@@ -3,6 +3,8 @@
 mod lifecycle;
 pub(super) use lifecycle::Renew;
 
+#[cfg(any(test, feature = "sim"))]
+pub mod fixture;
 #[cfg(all(test, not(feature = "sim")))]
 mod tests;
 
