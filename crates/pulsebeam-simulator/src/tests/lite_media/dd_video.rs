@@ -13,7 +13,9 @@ use pulsebeam_agent_lite::{
     bindings::{Forwarding, MediaScope, RtpExtension, RtpPayload},
     media::descriptor::WEBRTC_URI,
 };
-use pulsebeam_core::dd::DependencyDescriptorReader;
+use pulsebeam_core::dd::{
+    DecodeTargetIndication, DependencyDescriptor, DependencyDescriptorReader,
+};
 use pulsebeam_runtime::time::{Instant, sleep_until, timeout};
 use pulsebeam_testdata::wire_capture::{Cursor, PacketKind, descriptor_rtp};
 
@@ -418,6 +420,12 @@ pub(in crate::tests) async fn prove_dd_cadence(
                     (unit.access, unit.data)
                 };
                 if awaiting_entry {
+                    if replace_structure && let Some(structure) = &dd.attached_structure {
+                        ensure!(
+                            structure.decode_target_count == 3,
+                            "VP9 target count changed"
+                        );
+                    }
                     let attached_temporal_id =
                         dd.attached_structure.as_ref().and_then(|structure| {
                             structure
@@ -559,6 +567,44 @@ pub(in crate::tests) enum Replay<'a> {
     ObserveH264(&'a mut dyn FnMut(H264BasePicture) -> Duration),
 }
 
+// Fabric fixes the target slots for the lifetime of a publication. The
+// opening L1T2 capture leaves T2 inactive until the L1T3 keyframe. Give
+// the two structures disjoint template IDs, including on continuations.
+fn replacement_descriptor(
+    reader: &mut DependencyDescriptorReader,
+    bytes: &[u8],
+) -> Result<DependencyDescriptor> {
+    let mut dd = reader.read(bytes).context("VP9 replacement DD")?;
+    let structure = reader.structure().context("VP9 replacement structure")?;
+    ensure!(structure.templates.len() <= 32);
+    let opening = structure.decode_target_count == 2;
+    let offset = match structure.decode_target_count {
+        2 => 0,
+        3 => 32,
+        _ => anyhow::bail!("unexpected VP9 target count"),
+    };
+    dd.template_id = offset + u8::try_from(structure.template_index(dd.template_id))?;
+    if let Some(attached) = dd.attached_structure.as_mut() {
+        attached.template_id_offset = offset;
+        if opening {
+            attached.decode_target_count = 3;
+            for row in &mut attached.templates {
+                row.dtis.push(DecodeTargetIndication::NotPresent);
+            }
+            if attached.chain_count != 0 {
+                attached.decode_target_protected_by.push(0);
+            }
+            dd.active_decode_targets.get_or_insert(0b011);
+        }
+    }
+    if opening {
+        dd.frame_dependencies
+            .dtis
+            .push(DecodeTargetIndication::NotPresent);
+    }
+    Ok(dd)
+}
+
 pub(in crate::tests) async fn replay(
     publisher: &mut Client,
     source: &Source,
@@ -657,9 +703,9 @@ pub(in crate::tests) async fn replay(
                 "capture sequence discontinuity"
             );
             captured_next = Some(rtp.sequence.wrapping_add(1));
-            // Captures can use template DTIs. This publisher advertises the
-            // actual vector on every fragment so even a cold relay can select.
-            let mut dd = if explicit {
+            let descriptor = if matches!(graph, Graph::TemporalReplacement) {
+                Some(replacement_descriptor(&mut capture_dd, rtp.descriptor)?)
+            } else if explicit {
                 let mut descriptor = capture_dd.read(rtp.descriptor).context("capture DD")?;
                 // A selected base stream has gaps in N between pictures.
                 // Repeat the fixed structure at base entry so the existing
@@ -667,7 +713,13 @@ pub(in crate::tests) async fn replay(
                 if descriptor.start_of_frame && descriptor.spatial_id() == 0 {
                     descriptor.attached_structure = capture_dd.structure().cloned().map(Box::new);
                 }
+                // A cold relay needs the actual vector on every fragment.
                 descriptor.fields.set_custom_dtis(true);
+                Some(descriptor)
+            } else {
+                None
+            };
+            let mut dd = if let Some(descriptor) = descriptor {
                 let mut bytes = [0; 255];
                 let len = writer.write(&descriptor, &mut bytes)?;
                 bytes[..len].to_vec()
