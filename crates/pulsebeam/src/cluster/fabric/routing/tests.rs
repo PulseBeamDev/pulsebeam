@@ -113,12 +113,9 @@ impl Ring {
         for &(x, y) in edges {
             for (from, to) in [(x, y), (y, x)] {
                 let cost = cost(from, to);
-                let (_, updates) = ring
-                    .nodes
-                    .get_mut(&from)
-                    .unwrap()
-                    .activate(to, cost, association(from, to))
-                    .unwrap();
+                let router = ring.nodes.get_mut(&from).unwrap();
+                let (_, initial) = router.attach(to, cost, association(from, to)).unwrap();
+                let updates = router.replay(initial).unwrap();
                 pending.push((from, updates));
             }
         }
@@ -392,6 +389,95 @@ impl Ring {
         }
         panic!("scheduled request did not reach next hop");
     }
+}
+
+#[test]
+fn ordered_overflow_fences_only_the_refused_generation_and_preserves_withdrawal_space() {
+    use std::num::NonZeroU16;
+    let mut ring = Ring::new();
+    let node = ring.nodes.get_mut(&A).unwrap();
+    let blocked = node.region.session(B).unwrap();
+    let sibling = node.region.session(E).unwrap();
+    let parent = node.region.session(R).unwrap();
+    let continuing = node
+        .demands
+        .child(P, Port::Peer(sibling))
+        .unwrap()
+        .binding
+        .unwrap()
+        .primary;
+    let upstream = node.demands.upstream(P).unwrap().1.binding.unwrap().primary;
+    let mut readers = BTreeMap::new();
+    for &key in node.sessions.keys() {
+        let limit = if key == blocked {
+            NonZeroU16::MIN
+        } else {
+            NonZeroU16::new(32).unwrap()
+        };
+        let (writer, rx, closed) = ordered::Writer::new(limit);
+        node.writers.insert(key, writer);
+        readers.insert(key, (rx, closed));
+    }
+    let record = Body::Links(node.region.local().clone());
+    let mut withdrawn = node
+        .declarations
+        .exported(Port::Peer(blocked), P)
+        .unwrap()
+        .clone();
+    withdrawn.present = false;
+    let withdrawal = Body::Declare(withdrawn);
+    let updates = node
+        .dispatch(Updates(vec![
+            Output::Record(blocked, record.clone()),
+            Output::Record(blocked, withdrawal.clone()),
+        ]))
+        .unwrap();
+    assert!(updates.0.is_empty());
+    let updates = node
+        .dispatch(Updates(vec![Output::Record(blocked, record.clone())]))
+        .unwrap();
+    assert!(matches!(updates.0.as_slice(),[Output::Overflow(key)] if *key==blocked));
+    let (mut rx, mut closed) = readers.remove(&blocked).unwrap();
+    assert!(matches!(
+        closed.try_recv(),
+        Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
+    ));
+    assert_eq!(rx.try_recv().unwrap(), record);
+    assert_eq!(rx.try_recv().unwrap(), withdrawal);
+    assert!(rx.try_recv().is_err());
+    assert!(node.region.session(B).is_none());
+    assert!(!node.sessions.contains_key(&blocked));
+    assert!(node.demands.child(P, Port::Peer(blocked)).is_none());
+    assert_eq!(
+        node.demands
+            .child(P, Port::Peer(sibling))
+            .unwrap()
+            .binding
+            .unwrap()
+            .primary,
+        continuing
+    );
+    assert_eq!(
+        node.demands.upstream(P).unwrap().1.binding.unwrap().primary,
+        upstream
+    );
+    assert!(
+        matches!(readers.get_mut(&parent).unwrap().0.try_recv(),Ok(Body::Links(l)) if !l.neighbor.contains(&B))
+    );
+    let (fresh, initial) = node.attach(B, 1, association(A, B)).unwrap();
+    let replay = node.replay(initial).unwrap();
+    assert_ne!(fresh, blocked);
+    let (writer, mut reader, _closed) = ordered::Writer::new(NonZeroU16::new(32).unwrap());
+    node.writers.insert(fresh, writer);
+    assert!(
+        node.dispatch(Updates(vec![Output::Record(blocked, record)]))
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert!(reader.try_recv().is_err());
+    assert!(node.dispatch(replay).unwrap().0.is_empty());
+    assert!(matches!(reader.try_recv(), Ok(Body::Links(_))));
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]

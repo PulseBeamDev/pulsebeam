@@ -370,6 +370,7 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
     .unwrap();
     let client = plan.adjacency(low, high, dial).unwrap();
     let server = plan.adjacency(high, low, listen).unwrap();
+    drop(listener);
     let packet = Original {
         position: 1_u32.into(),
         profile: Profile::Opaque,
@@ -392,41 +393,20 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         };
         let first = router(low, &boots[0]);
         let second = router(high, &boots[1]);
-        let (a, b) = pair(&listener, &client.neighbor, &server.neighbor).await;
-        let (origin, edge, tx, rx, home, leaf, out_limits, in_limits) = if reverse {
-            (
-                b.unwrap(),
-                a.unwrap(),
-                &right,
-                &left,
-                second,
-                first,
-                server.limits,
-                client.limits,
-            )
+        let (tx, rx, home, leaf, origin, edge) = if reverse {
+            (&right, &left, second, first, &server, &client)
         } else {
-            (
-                a.unwrap(),
-                b.unwrap(),
-                &left,
-                &right,
-                first,
-                second,
-                client.limits,
-                server.limits,
-            )
+            (&left, &right, first, second, &client, &server)
         };
-        let peer = origin.remote_udp();
-        let home_id = origin.policy.local.id.get();
-        let leaf_id = edge.policy.local.id.get();
-        let (outgoing, home_rx) = mpsc::channel(8);
-        let (incoming, leaf_rx) = mpsc::channel(8);
+        let peer = rx.local_addr().unwrap();
+        let home_id = home.borrow().region().local().owner;
+        let leaf_id = leaf.borrow().region().local().owner;
+        let limit = NonZeroU16::new(8).unwrap();
         let progress = Notify::new();
         let publisher_mask = Cell::new(0);
-        let send = |out: &mpsc::Sender<Body>, updates: Updates| {
+        let send = |updates: Updates| {
             for update in updates.0 {
                 match update {
-                    Output::Record(_, body) => out.try_send(body).unwrap(),
                     Output::Local(_) => {}
                     Output::Publisher(publication, mask) => {
                         assert_eq!(publication, id);
@@ -443,13 +423,12 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         let viewer = NonZeroU64::new(2).unwrap();
         let selector = Selector::new("a".into(), "events/*".into(), None).unwrap();
         let local = |input| {
-            send(&incoming, leaf.borrow_mut().apply(input).unwrap());
+            send(leaf.borrow_mut().submit(input).unwrap());
         };
         let scenario = async {
             send(
-                &outgoing,
                 home.borrow_mut()
-                    .apply(Input::Publish {
+                    .submit(Input::Publish {
                         id,
                         namespace: "a".into(),
                         key: "events/x".into(),
@@ -687,8 +666,8 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         };
         timeout(Duration::from_secs(3),async {
             pulsebeam_runtime::select! {
-                result=Routing::serve(&home,origin,out_limits,home_rx,|changes|send(&outgoing,changes.unwrap()))=>panic!("home stopped: {result:?}"),
-                result=Routing::serve(&leaf,edge,in_limits,leaf_rx,|changes|send(&incoming,changes.unwrap()))=>panic!("leaf stopped: {result:?}"),
+                result=Routing::maintain(&home,origin,limit,|changes|send(changes.unwrap()))=>panic!("home stopped: {result:?}"),
+                result=Routing::maintain(&leaf,edge,limit,|changes|send(changes.unwrap()))=>panic!("leaf stopped: {result:?}"),
                 ()=scenario=>{}
             }
         }).await.unwrap();

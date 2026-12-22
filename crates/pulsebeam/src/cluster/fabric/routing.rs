@@ -9,11 +9,10 @@ use super::{
     edge::{self, Edge, Grant},
     interest::{self, Interests, Port},
     provision::Transit,
-    session::Session,
     topology::{self, Region, SessionKey},
 };
 use pulsebeam_core::fabric::Profile;
-use pulsebeam_runtime::{sync::mpsc, time::Instant};
+use pulsebeam_runtime::time::Instant;
 use pulsebeam_transport::dtls_srtp::wan::fabric::{Association, Control, Datagram, Reporting};
 use std::{
     cell::RefCell,
@@ -22,6 +21,7 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
 };
 
+mod ordered;
 mod picture;
 use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
 #[cfg(test)]
@@ -72,6 +72,7 @@ pub enum Output {
     Publisher(PublicationId, u32),
     Picture(PublicationId, Need),
     Fence(demand::Error),
+    Overflow(SessionKey),
     Local(edge::Change),
 }
 
@@ -133,7 +134,10 @@ struct Lease<'a, E: FnMut(Result<Updates, Error>)> {
 
 impl<E: FnMut(Result<Updates, Error>)> Drop for Lease<'_, E> {
     fn drop(&mut self) {
-        let updates = self.owner.borrow_mut().apply(Input::Disconnected(self.key));
+        let updates = self
+            .owner
+            .borrow_mut()
+            .submit(Input::Disconnected(self.key));
         (self.emit)(updates);
     }
 }
@@ -146,6 +150,7 @@ pub struct Routing {
     demands: Demands,
     pictures: picture::Pictures,
     sessions: BTreeMap<SessionKey, Association>,
+    writers: BTreeMap<SessionKey, ordered::Writer>,
     handoffs: BTreeMap<u64, HandoffKey>,
     budget: Budget,
     repair: bool,
@@ -169,6 +174,7 @@ impl Routing {
             demands: Demands::default(),
             pictures: picture::Pictures::default(),
             sessions: BTreeMap::new(),
+            writers: BTreeMap::new(),
             handoffs: BTreeMap::new(),
             budget,
             repair,
@@ -313,48 +319,9 @@ impl Routing {
             .map_err(Error::Demand)
     }
 
-    /// Bind the only exporter result to this routing generation. The owner
-    /// must enqueue each batch synchronously or fence the refused directions.
-    /// Cancellation drops the lease before the TLS adjacency permit.
-    pub async fn serve(
-        owner: &RefCell<Self>,
-        mut session: Session,
-        limits: SessionLimits,
-        output: mpsc::Receiver<Body>,
-        emit: impl FnMut(Result<Updates, Error>),
-    ) -> anyhow::Result<()> {
-        let policy = session.policy();
-        let peer = policy.peer.id.get();
-        let association =
-            session.association(limits.active_ssrcs, limits.epoch_ssrcs, limits.reporting)?;
-        let (key, updates) = {
-            let mut router = owner.borrow_mut();
-            anyhow::ensure!(
-                policy.local.id.get() == router.region.local().owner
-                    && policy.ceiling == router.budget,
-                "Fabric local policy mismatch"
-            );
-            router
-                .activate(peer, limits.cost, association)
-                .map_err(|e| anyhow::anyhow!("Fabric activation: {e:?}"))?
-        };
-        let mut lease = Lease { owner, key, emit };
-        (lease.emit)(Ok(updates));
-        session
-            .run(output, |body| {
-                let updates = owner
-                    .borrow_mut()
-                    .apply(Input::Record(key, body))
-                    .map_err(|e| anyhow::anyhow!("Fabric input: {e:?}"))?;
-                (lease.emit)(Ok(updates));
-                Ok(())
-            })
-            .await
-    }
-
     /// Called only after the TLS and Hello exchange, with the resulting
     /// association. Session keys are local capabilities, never wire fields.
-    fn activate(
+    fn attach(
         &mut self,
         peer: u64,
         cost: u16,
@@ -367,9 +334,13 @@ impl Routing {
         self.sessions.insert(key, association);
         let mut updates = Updates::default();
         updates.flood(change);
+        Ok((key, updates))
+    }
+
+    fn replay(&mut self, mut updates: Updates) -> Result<Updates, Error> {
         self.project(&mut updates)?;
         self.aggregate(&mut updates, None);
-        Ok((key, updates))
+        Ok(updates)
     }
 
     fn project(&mut self, updates: &mut Updates) -> Result<(), Error> {
@@ -416,7 +387,7 @@ impl Routing {
             }));
     }
 
-    pub fn apply(&mut self, input: Input<'_>) -> Result<Updates, Error> {
+    pub(super) fn apply(&mut self, input: Input<'_>) -> Result<Updates, Error> {
         let mut retired = None;
         let mut updates = Updates::default();
         if let Input::Record(key, _) | Input::Disconnected(key) = &input
@@ -451,6 +422,7 @@ impl Routing {
                 self.project(&mut updates)?;
             }
             Input::Disconnected(key) => {
+                self.writers.remove(&key);
                 self.sessions.remove(&key);
                 updates.flood(self.region.disconnect(key).map_err(Error::Topology)?);
                 self.project(&mut updates)?;
