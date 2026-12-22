@@ -592,11 +592,9 @@ impl NodeBuilder {
             incarnation: membership.incarnation.generation_id,
         };
         let member = if let Some((host, peers)) = application {
-            let boot = host.boot();
+            membership.check_member(host)?;
             anyhow::ensure!(
                 topology == Topology::MultiNode
-                    && boot.node_id() == membership.incarnation.node_id
-                    && boot.generation() == membership.incarnation.generation_id
                     && !peers.is_empty()
                     && membership.handoffs.is_some(),
                 "Fabric edge requires matching membership and receipt authority"

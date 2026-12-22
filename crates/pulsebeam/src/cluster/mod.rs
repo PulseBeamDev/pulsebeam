@@ -432,6 +432,37 @@ impl Service {
         ))
     }
 
+    pub(crate) fn check_member(&self, host: &fabric::provision::Host) -> Result<()> {
+        let boot = host.boot();
+        anyhow::ensure!(
+            boot.node_id() == self.incarnation.node_id
+                && boot.generation() == self.incarnation.generation_id,
+            "Fabric member does not match the committed membership boot"
+        );
+        Ok(())
+    }
+
+    /// Transit members have no client services, controller or receipt authority.
+    pub async fn run_transit(
+        self,
+        host: &fabric::provision::Host,
+        shutdown: CancellationToken,
+        emit: impl FnMut(u64, fabric::provision::Event<'_>),
+    ) -> Result<()> {
+        self.check_member(host)?;
+        anyhow::ensure!(
+            self.handoffs.is_none()
+                && self.boot.is_none()
+                && matches!(
+                    host.registrar(),
+                    Err(fabric::routing::Error::PublisherDenied)
+                ),
+            "an application edge cannot run as a transit member"
+        );
+        self.supervise(host.run(shutdown.child_token(), emit), shutdown)
+            .await
+    }
+
     pub async fn supervise(
         self,
         node: impl std::future::Future<Output = Result<()>>,

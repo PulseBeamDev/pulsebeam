@@ -148,13 +148,32 @@ certificate_der = "{}"
         .unwrap();
     assert_eq!(active.host.boot().generation(), 2);
     assert!(active.membership.handoffs.is_none());
-    active.membership.finish().await.unwrap();
     assert!(active.peers.is_empty());
     assert!(active.host.router(id(u64::MAX)).is_some());
     assert!(matches!(
         active.host.registrar(),
         Err(Error::PublisherDenied)
     ));
+    let shutdown = pulsebeam_runtime::sync::CancellationToken::new();
+    let operator = active.host.operator();
+    let (result, ()) = pulsebeam_runtime::join!(
+        active
+            .membership
+            .run_transit(&active.host, shutdown.clone(), |_, event| panic!(
+                "{event:?}"
+            )),
+        async {
+            assert_eq!(
+                operator.status(u64::MAX, 1).await.unwrap_err().to_string(),
+                "unknown Fabric neighbor"
+            );
+            shutdown.cancel();
+        },
+    );
+    result.unwrap();
+    assert!(operator.status(u64::MAX, 1).await.is_err());
+    drop(active.host);
+    assert_eq!(Identity::allocate(dir.path()).unwrap().generation, 3);
     assert!(toml::from_str::<MemberConfig>(&format!("{document}media_pin = 'legacy'")).is_err());
 }
 

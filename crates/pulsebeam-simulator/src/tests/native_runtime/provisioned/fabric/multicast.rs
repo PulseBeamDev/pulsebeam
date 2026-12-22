@@ -1,5 +1,5 @@
 use super::*;
-use pulsebeam::cluster::fabric::edge::Grant;
+use pulsebeam::cluster::{Deployment, MembershipOptions, Service, fabric::edge::Grant};
 use pulsebeam_core::fabric::canonical::Budget;
 
 // Router 2 has no application edge. Only the receiver grants on 3 and 4
@@ -50,9 +50,36 @@ fn shared_hop_keeps_one_binding_and_one_copy_when_a_branch_reconnects() -> anyho
         config.roster.interests = NonZeroUsize::new(8).unwrap();
         let id = config.roster.routers[index].id;
         let barrier = barrier.clone();
+        let data_dir = dirs[index].path().to_owned();
         sim.start(ips[index], async move {
-            let host = config.start(boot).await?;
-            branch(&host, id, publication, &barrier).await?;
+            let (host, service) = if config.roster.routers[index].edge {
+                (config.start(boot).await?, None)
+            } else {
+                let member = boot.node_id();
+                let generation = boot.generation();
+                drop(boot);
+                let listen = (ips[index], 7946).into();
+                let active = Deployment {
+                    fabric: config,
+                    transit_member: Some(member),
+                    ownership: None,
+                    boot_admission: false,
+                }
+                .prepare()
+                .await?
+                .start(MembershipOptions {
+                    cluster_id: "multicast".into(),
+                    listen,
+                    advertise: listen,
+                    seeds: vec![],
+                    data_dir,
+                })
+                .await?;
+                assert_eq!(active.host.boot().generation(), generation + 1);
+                assert!(active.host.registrar().is_err() && active.peers.is_empty());
+                (active.host, Some(active.membership))
+            };
+            branch(&host, service, id, publication, &barrier).await?;
             Ok(())
         })?;
     }
@@ -60,7 +87,13 @@ fn shared_hop_keeps_one_binding_and_one_copy_when_a_branch_reconnects() -> anyho
         .map_err(|e| anyhow::anyhow!("Fabric multicast: {e}"))
 }
 
-async fn branch(host: &Host, id: Id, source: Publication, phases: &Barrier) -> anyhow::Result<()> {
+async fn branch(
+    host: &Host,
+    service: Option<Service>,
+    id: Id,
+    source: Publication,
+    phases: &Barrier,
+) -> anyhow::Result<()> {
     let local = id.0.get();
     let publication = source.key.publication_id();
     let observer = NonZeroU64::MIN;
@@ -196,7 +229,7 @@ async fn branch(host: &Host, id: Id, source: Publication, phases: &Barrier) -> a
                 (2, 3) => {
                     operator
                         .restore(disabled.take().unwrap(), 1232, 1232)
-                        .await?
+                        .await?;
                 }
                 (3, 4) | (4, 5) => drop(subscription.take()),
                 _ => {}
@@ -295,8 +328,18 @@ async fn branch(host: &Host, id: Id, source: Publication, phases: &Barrier) -> a
         );
         anyhow::Ok(())
     };
+    let shutdown = CancellationToken::new();
+    let driver = async {
+        match service {
+            Some(service) => service.run_transit(host, shutdown.clone(), emit).await,
+            None => host.run(shutdown.clone(), emit).await,
+        }
+    };
+    tokio::pin!(driver);
     tokio::select! {
-        result = host.run(CancellationToken::new(), emit) => anyhow::bail!("Fabric driver stopped: {result:?}"),
-        result = scenario => result,
+        result = &mut driver => anyhow::bail!("Fabric driver stopped: {result:?}"),
+        result = scenario => result?,
     }
+    shutdown.cancel();
+    driver.await
 }
