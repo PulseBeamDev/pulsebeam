@@ -605,6 +605,157 @@ fn shared_egress_waits_for_each_failed_neighbor_not_each_source() {
 }
 
 #[test]
+fn paced_video_rechecks_selection_and_expiry_before_spending_indices() {
+    use forwarding::{Context, Destination, Queue};
+    use std::time::Duration;
+
+    let mut region = Region::new(
+        Roster::new(&[1, 2], &[(1, 2)], &[]).unwrap(),
+        1,
+        NonZeroU64::MIN,
+    )
+    .unwrap();
+    let (key, _) = region.activate(2, 1).unwrap();
+    let _ = region.receive(key, links(2, vec![1])).unwrap();
+    let mut interests = Interests::new(NonZeroUsize::MIN);
+    let _ = interests
+        .receive(&mut region, Port::Peer(key), interest(2))
+        .unwrap();
+    let mut declarations = Declarations::new(NonZeroUsize::MIN);
+    let _ = declarations
+        .publish(
+            &mut region,
+            &interests,
+            P,
+            "a".into(),
+            "camera".into(),
+            Profile::Av1,
+        )
+        .unwrap();
+    let mut sessions = BTreeMap::from([(key, association(Role::Client))]);
+    let mut demands = Demands::default();
+    let request = |selection| Demand {
+        selection,
+        declaration_id: 1,
+        primary_ssrc: 0x80000002,
+        rtx_ssrc: 0,
+    };
+    demands
+        .receive(
+            &declarations,
+            key,
+            sessions.get_mut(&key).unwrap(),
+            request(1),
+        )
+        .unwrap();
+    let _ = demands.reconcile(&declarations, [], &mut sessions, false);
+    let binding = demands.child(P, Port::Peer(key)).unwrap().binding.unwrap();
+    let mut leaf = association(Role::Server);
+    let start = Instant::now();
+    leaf.install(start.into_std(), Direction::Receive, binding)
+        .unwrap();
+
+    let mut queue = Queue::default();
+    let mut context = Context::new(P);
+    let mut sent = Vec::new();
+    let mut offer = |n: u32,
+                     now: Instant,
+                     queue: &mut Queue,
+                     demands: &Demands,
+                     sessions: &mut BTreeMap<_, _>| {
+        let packet = Original {
+            position: n.into(),
+            profile: Profile::Av1,
+            timestamp: n,
+            marker: true,
+            dd: if n == 20 {
+                Dependencies::NONE
+            } else {
+                Dependencies::new(3, &[0xc0, 0, 42, 0x22, 0x60]).unwrap()
+            },
+            payload: &[1; 1100],
+        };
+        let mut sent = None;
+        context
+            .local(&declarations, demands, packet, Budget::MAX)
+            .unwrap()
+            .visit(|to, _, _| {
+                let Destination::Peer(work) = to else {
+                    panic!("only one child")
+                };
+                sent = queue
+                    .offer(now, work, &declarations, demands, sessions)
+                    .unwrap();
+            });
+        sent
+    };
+    for n in 1..=20 {
+        if let Some(packet) = offer(n, start, &mut queue, &demands, &mut sessions) {
+            sent.push((start, packet));
+        }
+    }
+    assert_eq!(sent.len(), 2);
+    while let Some(at) = queue.deadline() {
+        assert!(at < start.checked_add(Duration::from_millis(2)).unwrap());
+        if let Some(wire) = queue
+            .poll(at, &declarations, &demands, &mut sessions)
+            .unwrap()
+        {
+            sent.push((at, wire));
+        }
+    }
+    // Two immediate attempts and sixteen deferred. The last ordinary
+    // packet displaced a discardable fragment without spending its index.
+    assert_eq!(sent.len(), 18);
+    let first = sent[0].1.index;
+    for ((at, wire), n) in sent.into_iter().zip((1..=17).chain([20])) {
+        let clear = leaf
+            .open_rtp(at.into_std(), leaf.peer(), &wire.bytes)
+            .unwrap();
+        let (packet, _) = binding.decode(Budget::MAX, &clear.bytes).unwrap();
+        assert_eq!(packet.position.get(), n);
+    }
+
+    for (delay, n, mask, offset) in [(30, 21_u32, 1, 18), (60, 24, 2, 20)] {
+        let now = start.checked_add(Duration::from_millis(delay)).unwrap();
+        for j in 0..3 {
+            let n = n.strict_add(j);
+            let sent = offer(n, now, &mut queue, &demands, &mut sessions);
+            if j < 2 {
+                assert_eq!(
+                    sent.unwrap().index,
+                    first.strict_add(offset).strict_add(j.into())
+                );
+            } else {
+                assert!(sent.is_none());
+            }
+        }
+        let ready = queue.deadline().unwrap();
+        demands
+            .receive(
+                &declarations,
+                key,
+                sessions.get_mut(&key).unwrap(),
+                request(mask),
+            )
+            .unwrap();
+        let _ = demands.reconcile(&declarations, [], &mut sessions, false);
+        let check = if mask == 1 {
+            now.checked_add(Duration::from_millis(20)).unwrap()
+        } else {
+            ready
+        };
+        assert!(
+            queue
+                .poll(check, &declarations, &demands, &mut sessions)
+                .unwrap()
+                .is_none()
+        );
+        assert!(queue.deadline().is_none());
+    }
+}
+
+#[test]
 fn video_fanout_prunes_per_child_and_rechecks_selection_before_sealing() {
     let mut region = Region::new(
         Roster::new(&[1, 2, 3], &[(1, 2), (1, 3)], &[]).unwrap(),

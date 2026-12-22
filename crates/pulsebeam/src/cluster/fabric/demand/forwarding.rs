@@ -10,8 +10,12 @@ use pulsebeam_core::{
     packet::RtpPacket,
     rtp_window::Receipts,
 };
+use pulsebeam_runtime::time::Instant;
 use pulsebeam_transport::dtls_srtp::wan::fabric::Datagram;
 use std::net::SocketAddr;
+
+mod pacing;
+pub(in crate::cluster::fabric) use pacing::Queue;
 
 pub struct Context {
     id: PublicationId,
@@ -82,7 +86,7 @@ impl Arrival {
 pub(in crate::cluster::fabric) struct SupplyKey {
     source: Source,
     declaration_id: u64,
-    primary: Option<u32>,
+    installed: u64,
 }
 
 impl Demands {
@@ -91,7 +95,7 @@ impl Demands {
         Some(SupplyKey {
             source,
             declaration_id: request.declaration_id,
-            primary: request.binding.map(|b| b.primary),
+            installed: request.installed,
         })
     }
 
@@ -144,8 +148,12 @@ pub enum Destination<'a> {
 /// Non-cloneable permission for one primary. The input and output leases
 /// are checked again before committing a protection attempt.
 pub struct Submission<'a> {
-    id: PublicationId,
+    permit: Permit,
     packet: Original<'a>,
+}
+
+struct Permit {
+    id: PublicationId,
     input: SupplyKey,
     key: SessionKey,
     primary: u32,
@@ -153,7 +161,7 @@ pub struct Submission<'a> {
 
 impl Submission<'_> {
     pub fn key(&self) -> SessionKey {
-        self.key
+        self.permit.key
     }
 
     pub fn protect<A: BorrowMut<Association>>(
@@ -162,36 +170,54 @@ impl Submission<'_> {
         demands: &Demands,
         sessions: &mut BTreeMap<SessionKey, A>,
     ) -> Result<Option<Datagram>, Error> {
-        let port = Port::Peer(self.key);
-        let Some(output) = demands.child(self.id, port) else {
-            return Ok(None);
-        };
-        if Some(self.input) != demands.supply_key(self.id)
-            || !declarations.supply(self.id).is_some_and(|s| {
-                s.source == self.input.source
-                    && s.record.declaration_id == self.input.declaration_id
-            })
-            || !declarations
-                .exported(port, self.id)
-                .is_some_and(|d| d.declaration_id == output.declaration_id)
-            || output.binding.map(|b| b.primary) != Some(self.primary)
-            || !self
-                .packet
-                .dd
-                .select(output.selection)
-                .is_some_and(|d| d.priority != Priority::Prune)
+        if self
+            .permit
+            .priority(self.packet, declarations, demands)
+            .is_none()
         {
             return Ok(None);
         }
+        self.permit.submit(self.packet, Instant::now(), sessions)
+    }
+}
+
+impl Permit {
+    fn priority(
+        &self,
+        packet: Original<'_>,
+        declarations: &Declarations,
+        demands: &Demands,
+    ) -> Option<Priority> {
+        let port = Port::Peer(self.key);
+        let output = demands.child(self.id, port)?;
+        let supply = declarations.supply(self.id)?;
+        if Some(self.input) != demands.supply_key(self.id)
+            || supply.source != self.input.source
+            || supply.record.declaration_id != self.input.declaration_id
+            || declarations.exported(port, self.id)?.declaration_id != output.declaration_id
+            || output.binding?.primary != self.primary
+            || (self.input.source == Source::Registration
+                && declarations
+                    .feedback(self.id)
+                    .is_some_and(|edge| edge.upgrade().is_none_or(|edge| !edge.active())))
+        {
+            return None;
+        }
+        let priority = packet.dd.select(output.selection)?.priority;
+        (priority != Priority::Prune).then_some(priority)
+    }
+
+    fn submit<A: BorrowMut<Association>>(
+        &self,
+        packet: Original<'_>,
+        now: Instant,
+        sessions: &mut BTreeMap<SessionKey, A>,
+    ) -> Result<Option<Datagram>, Error> {
         sessions
             .get_mut(&self.key)
             .ok_or(Error::Missing(self.key))?
             .borrow_mut()
-            .submit_primary(
-                pulsebeam_runtime::time::Instant::now().into_std(),
-                self.primary,
-                self.packet,
-            )
+            .submit_primary(now.into_std(), self.primary, packet)
             .map_err(|e| Error::Media(self.key, e))
     }
 }
@@ -365,11 +391,13 @@ impl<'a> Dispatch<'a, '_> {
                         continue;
                     };
                     Destination::Peer(Submission {
-                        id: self.id,
+                        permit: Permit {
+                            id: self.id,
+                            input,
+                            key,
+                            primary: binding.primary,
+                        },
                         packet: self.packet,
-                        input,
-                        key,
-                        primary: binding.primary,
                     })
                 }
             };

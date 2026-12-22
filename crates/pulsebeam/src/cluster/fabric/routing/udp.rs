@@ -205,13 +205,28 @@ impl Endpoint {
                 .filter(|session| !session.exhausted())
                 .and_then(|session| session.control_deadline(Instant::now().into_std()))
                 .ok_or_else(|| anyhow::anyhow!("Fabric session retired"))?;
+            let control = Instant::from_std(deadline);
+            let next = owner
+                .borrow()
+                .pacing
+                .get(&key)
+                .and_then(super::demand::forwarding::Queue::deadline)
+                .map_or(control, |media| media.min(control));
             pulsebeam_runtime::select! {
                 biased;
-                _=sleep_until(Instant::from_std(deadline))=>{
-                    let report=owner.borrow_mut().poll_control(key,self.ntp())
-                        .map_err(|e|anyhow::anyhow!("Fabric report: {e:?}"))?;
-                    if let Some((_,packet))=report{
-                        self.send(&packet);
+                _=sleep_until(next)=>{
+                    let now = Instant::now();
+                    anyhow::ensure!(now < self.expires.get(), "Fabric credential expired");
+                    if now >= control {
+                        let report=owner.borrow_mut().poll_control(key,self.ntp())
+                            .map_err(|e|anyhow::anyhow!("Fabric report: {e:?}"))?;
+                        if let Some((_,packet))=report{
+                            self.send(&packet);
+                        }
+                    } else {
+                        let updates = owner.borrow_mut().drain_primary(key, now, self)
+                            .map_err(|e|anyhow::anyhow!("Fabric pacing: {e:?}"))?;
+                        if !updates.0.is_empty(){emit(updates);}
                     }
                 }
                 _=self.changed.notified()=>{}
@@ -228,12 +243,51 @@ impl Endpoint {
 }
 
 impl Routing {
+    fn drain_primary(
+        &mut self,
+        key: SessionKey,
+        now: Instant,
+        socket: &Endpoint,
+    ) -> Result<Updates, Error> {
+        let mut updates = Updates::default();
+        if let Some(queue) = self.pacing.get_mut(&key) {
+            match queue.poll(now, &self.declarations, &self.demands, &mut self.sessions) {
+                Ok(Some(packet)) => {
+                    socket.send(&packet);
+                }
+                Ok(None) => self.collect_stops(key, &mut updates),
+                Err(error) => updates.0.push(Output::Fence(error)),
+            }
+        }
+        self.dispatch(updates)
+    }
+
     pub fn send(&mut self, work: Submission<'_>) -> Result<Option<SubmissionResult>, Error> {
         let key = work.key();
         if self.endpoints.get(&key).is_some_and(|s| s.mtu_failed.get()) {
             return Ok(Some(SubmissionResult::Mtu));
         }
-        let Some(packet) = self.protect(work)? else {
+        if !self.sessions.contains_key(&key) {
+            return Ok(None);
+        }
+        let queue = self.pacing.entry(key).or_default();
+        let idle = queue.deadline().is_none();
+        let packet = queue
+            .offer(
+                Instant::now(),
+                work,
+                &self.declarations,
+                &self.demands,
+                &mut self.sessions,
+            )
+            .map_err(Error::Demand)?;
+        let Some(packet) = packet else {
+            if idle
+                && queue.deadline().is_some()
+                && let Some(socket) = self.endpoints.get(&key)
+            {
+                socket.wake();
+            }
             return Ok(None);
         };
         Ok(self.endpoints.get(&key).map(|socket| {

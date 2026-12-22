@@ -1,4 +1,4 @@
-//! Drop rather than queue at the protection boundary. All media on an
+//! Never queue ciphertext at the protection boundary. All media on an
 //! association spends one IP byte budget. Only exact, final observations
 //! affect the originating SSRC's rate and feedback circuit breaker.
 use super::{Association, Datagram, Error, Original, Reporting};
@@ -257,6 +257,16 @@ impl Association {
     pub fn pressure(&self, id: u32) -> Option<Pressure> {
         self.history.governor.flows.get(&id)?.pressure
     }
+    /// Only transient path debt permits deferring an uncommitted primary.
+    /// Recheck admission on wake: reports and sibling sessions also spend it.
+    pub fn pacing_resume(&self, id: u32) -> Option<Instant> {
+        let governor = &self.history.governor;
+        if self.pressure(id) != Some(Pressure::Pacing) {
+            return None;
+        }
+        governor.path.next.max(governor.egress.next.get())
+    }
+
     pub(super) fn stopped(&mut self, now: Instant, id: u32) -> bool {
         if self.halted(now, id) {
             return true;

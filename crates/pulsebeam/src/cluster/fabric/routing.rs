@@ -191,6 +191,7 @@ pub struct Routing {
     admission: BTreeMap<PublicationId, demand::forwarding::Context>,
     pictures: picture::Pictures,
     sessions: BTreeMap<SessionKey, Association>,
+    pacing: BTreeMap<SessionKey, demand::forwarding::Queue>,
     writers: BTreeMap<SessionKey, ordered::Writer>,
     endpoints: BTreeMap<SessionKey, std::rc::Rc<udp::Endpoint>>,
     handoffs: BTreeMap<u64, HandoffKey>,
@@ -239,6 +240,7 @@ impl Routing {
             admission: BTreeMap::new(),
             pictures: picture::Pictures::default(),
             sessions: BTreeMap::new(),
+            pacing: BTreeMap::new(),
             writers: BTreeMap::new(),
             endpoints: BTreeMap::new(),
             handoffs: BTreeMap::new(),
@@ -425,6 +427,7 @@ impl Routing {
         Ok(packet.map(|packet| (session.peer(), packet)))
     }
 
+    #[cfg(all(test, not(feature = "sim")))]
     pub(super) fn protect(&mut self, work: Submission<'_>) -> Result<Option<Datagram>, Error> {
         work.protect(&self.declarations, &self.demands, &mut self.sessions)
             .map_err(Error::Demand)
@@ -584,6 +587,7 @@ impl Routing {
             }
             Input::Disconnected(key) => {
                 self.endpoints.remove(&key);
+                self.pacing.remove(&key);
                 let writer = self.writers.remove(&key);
                 if self.sessions.remove(&key).is_some_and(|s| s.exhausted())
                     && let Some(writer) = writer
