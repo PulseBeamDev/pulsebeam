@@ -168,6 +168,10 @@ impl Interests {
         }
     }
 
+    pub(super) fn capacity(&self) -> usize {
+        self.capacity.get()
+    }
+
     fn reserve(&self, additional: usize) -> Result<(), Error> {
         let used = self.local.values().fold(self.inputs.len(), |total, group| {
             total.saturating_add(group.len())

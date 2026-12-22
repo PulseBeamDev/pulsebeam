@@ -222,6 +222,14 @@ impl Routing {
             transit,
         }
     }
+    pub fn namespaces(&self) -> impl Iterator<Item = &str> {
+        self.transit.namespaces()
+    }
+
+    pub fn interest_capacity(&self) -> usize {
+        self.interests.capacity()
+    }
+
     pub fn edge(&self) -> &Edge {
         &self.edge
     }

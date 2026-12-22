@@ -139,6 +139,9 @@ impl Transit {
         }
         Ok(Self(allowed))
     }
+    pub(super) fn namespaces(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
     pub(super) fn permits(&self, namespace: &str) -> bool {
         self.0.contains(namespace)
     }

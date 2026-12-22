@@ -1,14 +1,22 @@
 //! Application names end here. Fabric treats the namespace and key as opaque UTF-8.
-use super::{ParticipantId, ProjectRoomKey, PublicationKey, TrackId, TrackKind};
+use super::{ParticipantId, ProjectId, ProjectRoomKey, PublicationKey, RoomId, TrackId, TrackKind};
 use crate::cluster::fabric::{
     edge::{Grant, Publication, Target},
     interest::{Selector, matches_segments},
-    routing::Input,
+    routing::{Input, Routing},
 };
 use pulsebeam_core::{
     auth::grants::{Action, GrantSet, TrackFilter, TrackKind as GrantKind},
     fabric::Profile,
 };
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackRefusal {
+    InvalidSelector,
+    Denied,
+    Capacity,
+}
 
 impl ProjectRoomKey {
     /// Application IDs exclude slash and star. No escaping or normalization is needed.
@@ -67,13 +75,13 @@ impl SourceName {
     /// Resolve only in the caller's exact room. An incoming namespace is not
     /// authority to select a different project or to canonicalize aliases.
     pub fn resolve(room: ProjectRoomKey, publication: &Publication) -> Option<Self> {
-        Self::parse(room, &room.fabric_namespace(), publication)
-    }
-
-    fn parse(room: ProjectRoomKey, namespace: &str, publication: &Publication) -> Option<Self> {
-        if publication.namespace != namespace {
+        if publication.namespace != room.fabric_namespace() {
             return None;
         }
+        Self::parse(room, publication)
+    }
+
+    fn parse(room: ProjectRoomKey, publication: &Publication) -> Option<Self> {
         let kind = profile_kind(publication.profile)?;
         let mut parts = publication.key.split('/');
         let participant = ParticipantId::new(parts.next()?).ok()?;
@@ -96,6 +104,13 @@ pub struct TrackPattern {
     pub participant: Option<ParticipantId>,
     pub kind: Option<TrackKind>,
     pub track: Option<TrackId>,
+}
+
+/// A project-wide selector expands only over provisioned application rooms.
+/// A publication-specific operation always requires one concrete room.
+pub enum TrackScope<'a> {
+    Room(ProjectRoomKey),
+    Project(ProjectId, &'a Routing),
 }
 
 impl TrackPattern {
@@ -148,66 +163,98 @@ impl TrackPattern {
 
     fn scoped(
         self,
-        room: ProjectRoomKey,
+        scope: TrackScope<'_>,
         exact: Option<PublicationKey>,
         grants: &GrantSet,
         output: Option<(Target, u32)>,
         permits: impl Fn(SourceName, PublicationKey) -> bool + 'static,
-    ) -> Option<Grant> {
-        // An exact-P request must already name a concrete key, independent
-        // of how narrow today's permissions happen to be.
-        if exact.is_some() {
-            self.selector(room, exact)?;
-        }
+    ) -> Result<Grant, TrackRefusal> {
         let action = if output.is_some() {
             Action::Subscribe
         } else {
             Action::Discover
         };
-        let selectors = grants
-            .track_filters(action, room.room.as_str())
-            .filter_map(|filter| self.intersect(filter))
-            .map(|pattern| pattern.selector(room, exact))
-            .collect::<Option<_>>()?;
-        Grant::scoped(selectors, output, authorize(room, permits))
+        let mut selectors = BTreeSet::new();
+        let mut rooms = BTreeMap::new();
+        let mut include = |room: ProjectRoomKey, limit: usize| {
+            let before = selectors.len();
+            for pattern in grants
+                .track_filters(action, room.room.as_str())
+                .filter_map(|filter| self.intersect(filter))
+            {
+                selectors.insert(
+                    pattern
+                        .selector(room, exact)
+                        .ok_or(TrackRefusal::InvalidSelector)?,
+                );
+                if selectors.len() > limit {
+                    return Err(TrackRefusal::Capacity);
+                }
+            }
+            if selectors.len() != before {
+                rooms.insert(room.fabric_namespace(), room);
+            }
+            Ok(())
+        };
+        match scope {
+            TrackScope::Room(room) => {
+                // Permissions must not turn a wildcard request into a concrete exact-P key.
+                if exact.is_some() {
+                    self.selector(room, exact)
+                        .ok_or(TrackRefusal::InvalidSelector)?;
+                }
+                include(room, pulsebeam_core::auth::grants::MAX_GRANTS)?;
+            }
+            TrackScope::Project(project, router) => {
+                if exact.is_some() {
+                    return Err(TrackRefusal::InvalidSelector);
+                }
+                let prefix = format!("{project}/");
+                for namespace in router.namespaces() {
+                    let Some(room) = namespace
+                        .strip_prefix(&prefix)
+                        .and_then(|s| RoomId::new(s).ok())
+                    else {
+                        continue;
+                    };
+                    include(ProjectRoomKey { project, room }, router.interest_capacity())?;
+                }
+            }
+        }
+        Grant::scoped(selectors, output, move |publication| {
+            rooms
+                .get(&publication.namespace)
+                .and_then(|&room| SourceName::parse(room, publication))
+                .is_some_and(|name| permits(name, PublicationKey::new(name.kind, publication.id)))
+        })
+        .ok_or(TrackRefusal::Denied)
     }
 
     /// The caller binds grants to this project and checks live authority on
     /// each match. Only the authorized intersection contributes interest.
     pub fn observe(
         self,
-        room: ProjectRoomKey,
+        scope: TrackScope<'_>,
         exact: Option<PublicationKey>,
         grants: &GrantSet,
         visible: impl Fn(SourceName, PublicationKey) -> bool + 'static,
-    ) -> Option<Grant> {
-        self.scoped(room, exact, grants, None, visible)
+    ) -> Result<Grant, TrackRefusal> {
+        self.scoped(scope, exact, grants, None, visible)
     }
 
     pub fn subscribe(
         self,
-        room: ProjectRoomKey,
+        scope: TrackScope<'_>,
         exact: Option<PublicationKey>,
         grants: &GrantSet,
         target: Target,
         selection: u32,
         deliver: impl Fn(SourceName, PublicationKey) -> bool + 'static,
-    ) -> Option<Grant> {
-        self.scoped(room, exact, grants, Some((target, selection)), deliver)
+    ) -> Result<Grant, TrackRefusal> {
+        self.scoped(scope, exact, grants, Some((target, selection)), deliver)
     }
 
     pub(crate) fn matches(&self, name: &SourceName) -> bool {
         matches_segments(self.segments().into_iter(), name.segments().into_iter())
-    }
-}
-
-fn authorize(
-    room: ProjectRoomKey,
-    permits: impl Fn(SourceName, PublicationKey) -> bool,
-) -> impl Fn(&Publication) -> bool {
-    let namespace = room.fabric_namespace();
-    move |publication| {
-        SourceName::parse(room, &namespace, publication)
-            .is_some_and(|name| permits(name, PublicationKey::new(name.kind, publication.id)))
     }
 }

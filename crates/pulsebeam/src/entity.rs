@@ -1,5 +1,5 @@
 mod source;
-pub use source::{SourceName, TrackPattern};
+pub use source::{SourceName, TrackPattern, TrackRefusal, TrackScope};
 
 pub(crate) use pulsebeam_core::identity::{
     ConnectionId, IdValidationError, ParticipantId, ProjectId, PublicationId, PublicationKey,

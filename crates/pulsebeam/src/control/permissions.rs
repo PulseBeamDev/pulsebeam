@@ -263,7 +263,7 @@ impl ResourcePermissions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entity::ProjectRoomKey;
+    use crate::entity::{ProjectRoomKey, TrackRefusal, TrackScope};
 
     #[test]
     fn selector_wire_components_parse_as_typed_literals_or_any() {
@@ -429,10 +429,17 @@ mod tests {
         };
         let grant = selector
             .pattern()
-            .subscribe(room, None, &grants, target, 1, move |s, p| {
-                assert_eq!(p.kind(), s.kind);
-                live.borrow().allows_selector_match(project, selector, s)
-            })
+            .subscribe(
+                TrackScope::Room(room),
+                None,
+                &grants,
+                target,
+                1,
+                move |s, p| {
+                    assert_eq!(p.kind(), s.kind);
+                    live.borrow().allows_selector_match(project, selector, s)
+                },
+            )
             .unwrap();
         let initial = router
             .submit(Input::Acquire(NonZeroU64::MIN, grant))
@@ -492,7 +499,7 @@ mod tests {
         };
         let first = PublicationKey::Video(tickets[0].publication);
         let observer = exact
-            .observe(room, Some(first), &grants, move |s, p| {
+            .observe(TrackScope::Room(room), Some(first), &grants, move |s, p| {
                 s == name && p == first
             })
             .unwrap();
@@ -557,14 +564,18 @@ mod tests {
         };
         let subscription = || {
             pattern
-                .subscribe(room, None, &grants, target, 1, |_, _| true)
+                .subscribe(TrackScope::Room(room), None, &grants, target, 1, |_, _| {
+                    true
+                })
                 .unwrap()
         };
         let mut router = Routing::isolated(vec![room.fabric_namespace()], 3, 6);
         let _ = router
             .submit(Input::Acquire(NonZeroU64::MIN, subscription()))
             .unwrap();
-        let discovery = pattern.observe(room, None, &grants, |_, _| true).unwrap();
+        let discovery = pattern
+            .observe(TrackScope::Room(room), None, &grants, |_, _| true)
+            .unwrap();
         let _ = router
             .submit(Input::Acquire(NonZeroU64::MAX, discovery))
             .unwrap();
@@ -617,11 +628,122 @@ mod tests {
             participant: Some(ParticipantId::new("Carol").unwrap()),
             ..pattern
         };
-        assert!(
-            denied
-                .subscribe(room, None, &grants, target, 1, |_, _| true)
-                .is_none()
-        );
+        assert!(matches!(
+            denied.subscribe(TrackScope::Room(room), None, &grants, target, 1, |_, _| {
+                true
+            }),
+            Err(TrackRefusal::Denied)
+        ));
+    }
+
+    #[test]
+    fn project_selector_expands_only_authorized_rooms_and_refuses_partial_scope() {
+        use crate::{
+            cluster::fabric::{
+                edge::Target,
+                routing::{Input, Routing},
+            },
+            entity::{PublicationId, PublicationKey, TrackKind, TrackPattern},
+        };
+        use pulsebeam_core::fabric::Profile;
+        use std::num::NonZeroU64;
+
+        let project = ProjectId::new();
+        let room = |name| ProjectRoomKey {
+            project,
+            room: RoomId::new(name).unwrap(),
+        };
+        let stage = room("stage");
+        let side = room("side");
+        let denied = room("other");
+        let foreign = ProjectRoomKey {
+            project: ProjectId::new(),
+            ..stage
+        };
+        let mut names = [stage, side, denied, foreign]
+            .map(ProjectRoomKey::fabric_namespace)
+            .to_vec();
+        names.push(format!("{project}/stage/alias"));
+        let grants: GrantSet = serde_json::from_value(serde_json::json!([
+            {"rooms":["stage"],"allow":["subscribe"],"participant":"Alice"},
+            {"rooms":["side"],"allow":["subscribe"],"participant":"Bob"},
+            {"rooms":["other"],"allow":["discover"]}
+        ]))
+        .unwrap();
+        let handle = NonZeroU64::MIN;
+        let target = Target {
+            consumer: handle,
+            output: handle,
+        };
+        let pattern = TrackPattern::default();
+        let subscription = |router: &Routing| {
+            pattern.subscribe(
+                TrackScope::Project(project, router),
+                None,
+                &grants,
+                target,
+                1,
+                move |source, _| {
+                    assert!(source.room == stage || source.room == side);
+                    true
+                },
+            )
+        };
+        assert!(matches!(
+            subscription(&Routing::isolated(names.clone(), 1, 6)),
+            Err(TrackRefusal::Capacity)
+        ));
+        assert!(matches!(
+            pattern.observe(
+                TrackScope::Project(project, &Routing::isolated(names.clone(), 2, 6)),
+                Some(PublicationKey::new(TrackKind::Audio, PublicationId::mint())),
+                &grants,
+                |_, _| true
+            ),
+            Err(TrackRefusal::InvalidSelector)
+        ));
+        let mut router = Routing::isolated(names, 2, 6);
+        let grant = subscription(&router).unwrap();
+        let _ = router.submit(Input::Acquire(handle, grant)).unwrap();
+        let mut active = vec![];
+        for (room, name, expected) in [
+            (stage, "Alice", true),
+            (side, "Bob", true),
+            (stage, "Bob", false),
+            (side, "Alice", false),
+            (denied, "Alice", false),
+            (foreign, "Alice", false),
+        ] {
+            let source = SourceName {
+                room,
+                participant: ParticipantId::new(name).unwrap(),
+                kind: TrackKind::Audio,
+                track_id: TrackId::new("mic").unwrap(),
+            };
+            let id = PublicationId::mint();
+            let _ = router
+                .submit(
+                    source
+                        .publish(PublicationKey::new(source.kind, id), Profile::Opus)
+                        .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                router
+                    .declarations()
+                    .supply(id)
+                    .is_some_and(|s| s.local_match),
+                expected
+            );
+            assert_eq!(router.demands().upstream(id).is_some(), expected);
+            if expected {
+                active.push(id);
+            }
+        }
+        let _ = router.submit(Input::Release(handle)).unwrap();
+        for id in active {
+            assert!(router.demands().upstream(id).is_none());
+        }
     }
 
     #[test]

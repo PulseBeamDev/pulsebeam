@@ -6,7 +6,7 @@ use pulsebeam::cluster::fabric::{
     routing::{Input, Output},
     session::fixture::simulated_pair,
 };
-use pulsebeam::entity::{ProjectRoomKey, SourceName, TrackPattern};
+use pulsebeam::entity::{ProjectRoomKey, SourceName, TrackPattern, TrackScope};
 use pulsebeam_core::{
     fabric::{FabricPacket, Header, Profile},
     identity::{
@@ -253,12 +253,15 @@ async fn exercise(
         }]))?;
         let permits = move |name, key| name == peer.name && key == peer.key;
         submit(source.name.publish(source.key, source.profile).unwrap());
-        submit(Input::Acquire(
-            observer,
-            TrackPattern::default()
-                .observe(room, None, &grants, permits)
-                .unwrap(),
-        ));
+        let discovery = TrackPattern::default()
+            .observe(
+                TrackScope::Project(room.project, &router()),
+                None,
+                &grants,
+                permits,
+            )
+            .unwrap();
+        submit(Input::Acquire(observer, discovery));
         while !visible.get() {
             progress.notified().await;
         }
@@ -276,7 +279,7 @@ async fn exercise(
             viewer,
             pattern
                 .subscribe(
-                    room,
+                    TrackScope::Room(room),
                     Some(peer.key),
                     &grants,
                     Target {
