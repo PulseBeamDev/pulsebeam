@@ -191,6 +191,120 @@ fn selected_gateway_overwrites_ingress_and_never_returns_to_the_supplying_region
 }
 
 #[test]
+fn observation_crosses_two_boundaries_and_release_drains_both_directions() {
+    for (publisher, viewer) in [(10, 30), (30, 10)] {
+        let endpoint = |id| {
+            let mut region = Region::new(
+                Roster::new(&[id], &[], &[pair(id, 20)]).unwrap(),
+                id,
+                NonZeroU64::MIN,
+            )
+            .unwrap();
+            assert!(region.attachments(vec![20]).unwrap().changed);
+            region
+        };
+        let mut home = endpoint(publisher);
+        let mut leaf = endpoint(viewer);
+        let pairs = [
+            pair(20, 10),
+            Attachment {
+                boundary: NonZeroU64::new(2).unwrap(),
+                ..pair(20, 30)
+            },
+        ];
+        let mut middle = Region::new(
+            Roster::new(&[20], &[], &pairs).unwrap(),
+            20,
+            NonZeroU64::MIN,
+        )
+        .unwrap();
+        assert!(middle.attachments(vec![10, 30]).unwrap().changed);
+        let [mut hi, mut mi, mut li] = std::array::from_fn(|_| Interests::new(NonZeroUsize::MIN));
+        let [mut hd, mut md, mut ld] =
+            std::array::from_fn(|_| Declarations::new(NonZeroUsize::MIN));
+        let via = Port::Handoff(20);
+        let from_home = Port::Handoff(publisher);
+        let from_leaf = Port::Handoff(viewer);
+        let handle = NonZeroU64::MIN;
+        let selector = Selector::new("a".into(), "robot/**".into(), None).unwrap();
+        assert!(
+            hd.publish(&mut home, &hi, P, "a".into(), KEY.into(), Profile::Opus)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        for present in [true, false] {
+            let observation = if present {
+                li.acquire(&mut leaf, handle, selector.clone()).unwrap()
+            } else {
+                li.release(&mut leaf, handle)
+            };
+            assert_eq!(
+                observation.0,
+                [(
+                    via,
+                    Interest {
+                        present,
+                        ..interest(viewer)
+                    }
+                )]
+            );
+            let projected = mi
+                .receive(&mut middle, from_leaf, observation.0[0].1.clone())
+                .unwrap();
+            assert_eq!(
+                projected.0,
+                [(
+                    from_home,
+                    Interest {
+                        present,
+                        ..interest(20)
+                    }
+                )]
+            );
+            assert!(
+                hi.receive(&mut home, via, projected.0[0].1.clone())
+                    .unwrap()
+                    .0
+                    .is_empty()
+            );
+
+            let first = hd.reconcile(&mut home, &hi).unwrap();
+            assert_eq!(first.0.len(), 1);
+            let (port, record) = first.0.into_iter().next().unwrap();
+            assert_eq!(
+                (port, record.origin, record.ingress, record.present),
+                (via, publisher, publisher, present)
+            );
+            let second = md
+                .receive(&mut middle, &mi, from_home, record.clone())
+                .unwrap();
+            assert_eq!(
+                second.0,
+                [(
+                    from_leaf,
+                    Declare {
+                        ingress: 20,
+                        ..record
+                    }
+                )]
+            );
+            assert!(
+                ld.receive(&mut leaf, &li, via, second.0[0].1.clone())
+                    .unwrap()
+                    .0
+                    .is_empty()
+            );
+            assert_eq!(ld.available().count(), usize::from(present));
+            assert_eq!(md.available().count(), 0);
+            for table in [&hd, &md, &ld] {
+                assert_eq!(table.supply(P).is_some(), present);
+            }
+        }
+    }
+}
+
+#[test]
 fn crossed_withdrawals_cannot_revive_an_inactive_supply_or_reuse_its_id() {
     for withdraw_selected_first in [false, true] {
         let roster = Roster::new(
