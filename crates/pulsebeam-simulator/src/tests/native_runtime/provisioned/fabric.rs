@@ -12,8 +12,9 @@ use pulsebeam_core::{
     identity::{
         ParticipantId, ProjectId, PublicationId, PublicationKey, RoomId, TrackId, TrackKind,
     },
+    rtcp::ccfb::Status,
 };
-use pulsebeam_sim_net::{Path, elapsed, set_pair};
+use pulsebeam_sim_net::{Path, elapsed, set_pair, set_path};
 use std::{
     cell::{Cell, RefCell},
     net::IpAddr,
@@ -113,6 +114,7 @@ async fn exercise(
     let visible = Cell::new(false);
     let revoked = Cell::new(false);
     let delivered = RefCell::new(Vec::new());
+    let observed = RefCell::new(Vec::new());
     let progress = Notify::new();
     let emit = |owner, event: Event<'_>| {
         assert_eq!(owner, local);
@@ -137,7 +139,14 @@ async fn exercise(
                 revoked.set(true);
             }
             Event::Control(Output::Local(Change::Incomplete(_))) => panic!("incomplete discovery"),
-            Event::Control(Output::Local(_) | Output::Observed(..)) => (),
+            Event::Control(Output::Observed(key, reports)) => {
+                observed.borrow_mut().extend(
+                    reports
+                        .into_iter()
+                        .map(|r| (key, r.ssrc, r.index, r.status)),
+                );
+            }
+            Event::Control(Output::Local(_)) => (),
             Event::Delivery(d, packet) => {
                 assert_eq!(d.selected.publication, other);
                 assert_eq!(packet.profile, peer.profile);
@@ -261,6 +270,54 @@ async fn exercise(
             elapsed() - start - detection
         );
         barrier.wait().await;
+        let outgoing = router()
+            .demands()
+            .child(own, Port::Peer(fresh))
+            .unwrap()
+            .binding
+            .unwrap();
+        let repair = outgoing.repair.unwrap();
+        // Lose one committed primary in each direction. Only the protected
+        // retransmission can deliver its original position after the gap.
+        let reports = |ssrc| {
+            observed
+                .borrow()
+                .iter()
+                .filter_map(|&(key, source, index, status)| {
+                    (key == fresh && source == ssrc).then_some((index, status))
+                })
+                .collect::<Vec<_>>()
+        };
+        while reports(outgoing.primary).is_empty() {
+            progress.notified().await;
+        }
+        barrier.wait().await;
+        set_path(ips[index], ips[1 - index], Path::Partitioned)?;
+        send(5);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        set_path(ips[index], ips[1 - index], Path::Open)?;
+        send(6);
+        let gap = elapsed();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while delivered.borrow().len() < 4 {
+                progress.notified().await;
+            }
+            assert_eq!(*delivered.borrow(), [2, 4, 6, 5]);
+            println!(
+                "[fabric-repair] router={local} recovery={:?}",
+                elapsed() - gap
+            );
+            while reports(repair).is_empty() || reports(outgoing.primary).len() < 3 {
+                progress.notified().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "router={local} binding={outgoing:?} delivered={delivered:?} observed={observed:?}"
+            )
+        });
+        barrier.wait().await;
         if peer.profile == Profile::Opus {
             submit(Input::Release(viewer));
         } else {
@@ -292,7 +349,20 @@ async fn exercise(
         {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(*delivered.borrow(), [2, 4]);
+        assert_eq!(*delivered.borrow(), [2, 4, 6, 5]);
+        let primary = reports(outgoing.primary);
+        assert!(
+            matches!(primary.as_slice(), [
+            (a, Status::Received { .. }),
+            (b, Status::NotReceived),
+            (c, Status::Received { .. }),
+        ] if *b == a + 1 && *c == b + 1),
+            "{primary:?}"
+        );
+        assert!(matches!(
+            reports(repair).as_slice(),
+            [(_, Status::Received { .. })]
+        ));
         barrier.wait().await;
         anyhow::Ok(())
     };

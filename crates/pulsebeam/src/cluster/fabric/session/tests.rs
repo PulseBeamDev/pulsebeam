@@ -1028,7 +1028,9 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             ..packet
         };
         left.originate(a, sent, &image(fresh), emit).unwrap();
-        while arrivals.borrow().len() < 8 || copies.borrow().len() < 6 {
+        // The repeated original must not consume a transmission on the new
+        // association. Only the fresh original crosses, once for both viewers.
+        while arrivals.borrow().len() < 8 || copies.borrow().len() < 5 {
             progress.notified().await;
         }
         arrivals.borrow_mut()[6..].sort_unstable();
@@ -1064,7 +1066,8 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             pulsebeam_runtime::task::yield_now().await;
         }
         assert_eq!(arrivals.borrow().len(), 8);
-        assert_eq!(copies.borrow().len(), 6);
+        assert_eq!(copies.borrow().len(), 5);
+        assert_eq!(copies.borrow()[4].0, a);
         left.revoke(low, emit).unwrap();
         assert!(
             left.replace_credential(low, old_leaf, &[old_material])

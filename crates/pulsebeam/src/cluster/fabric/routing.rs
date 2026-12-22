@@ -413,8 +413,15 @@ impl Routing {
         let changes =
             self.demands
                 .reconcile(&self.declarations, local, &mut self.sessions, self.repair);
-        self.admission
-            .retain(|&id, _| self.demands.has_children(id) || self.edge.retains(id));
+        // A publisher outlives its last child, including while a failed
+        // session has no replacement. Do not admit an old original again.
+        self.admission.retain(|&id, _| {
+            self.demands.has_children(id)
+                || self.edge.retains(id)
+                || self
+                    .declarations
+                    .input_live(id, declaration::Source::Registration, 0)
+        });
         self.pictures
             .prune(&self.edge, &self.demands, &mut self.sessions);
         for change in &changes.ordered {
