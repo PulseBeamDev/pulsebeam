@@ -97,6 +97,7 @@ pub(super) struct Receiver {
     // Each reporting SSRC has its own reception interval (RFC 8108 §5.1).
     baselines: BTreeMap<u32, (u64, u64)>,
     last: Option<LastReport>,
+    progress: Option<(Option<u64>, u32)>,
 }
 
 impl Receiver {
@@ -109,6 +110,7 @@ impl Receiver {
             jitter_q4: 0,
             baselines: BTreeMap::new(),
             last: None,
+            progress: None,
         }
     }
     pub(super) fn record(&mut self, at: Instant, index: u64, timestamp: u32) {
@@ -130,15 +132,41 @@ impl Receiver {
                 .saturating_sub(self.jitter_q4.saturating_add(8) / 16);
         }
     }
-    pub(super) fn sender_report(&mut self, at: Instant, index: u32, sr: SenderReport<'_>) {
+    pub(super) fn sender_report(
+        &mut self,
+        at: Instant,
+        index: u32,
+        sr: SenderReport<'_>,
+        high: Option<u64>,
+    ) -> bool {
         if self.last.as_ref().is_some_and(|last| last.index >= index) {
-            return;
+            return false;
         }
         self.last = Some(LastReport {
             index,
             at,
             compact: (sr.ntp_seconds() << 16) | (sr.ntp_fraction() >> 16),
         });
+        // Compare ordered SRs, not elapsed time, N, or failed authentication
+        // attempts. A delayed RTP packet below the high point is not progress.
+        let count = sr.packet_count();
+        let Some((previous, base)) = self.progress else {
+            self.progress = Some((high, count));
+            return false;
+        };
+        if previous != high {
+            self.progress = Some((high, count));
+            return false;
+        }
+        let advanced = count.wrapping_sub(base);
+        // Before the first authenticated packet, F may be anywhere in
+        // the lower half. Wait for evidence of crossing cycle zero.
+        advanced != 0
+            && if high.is_none() {
+                count > 65536
+            } else {
+                advanced >= 32768
+            }
     }
     pub(super) fn rtt(&self, now: Instant, block: ReportBlock) -> Option<Duration> {
         let last = self.last.as_ref()?;

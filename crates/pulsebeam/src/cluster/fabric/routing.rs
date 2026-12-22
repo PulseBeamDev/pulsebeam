@@ -228,6 +228,13 @@ impl Routing {
             .open_rtcp(Instant::now().into_std(), from, bytes)
             .ok()?;
         let mut updates = Updates::default();
+        if let Some(ssrc) = report.stalled_source
+            && self
+                .demands
+                .desynchronize(key, ssrc, self.sessions.get_mut(&key)?)
+        {
+            self.aggregate(&mut updates, None);
+        }
         for &request in &report.pictures {
             self.peer_picture(key, request, &mut updates);
         }

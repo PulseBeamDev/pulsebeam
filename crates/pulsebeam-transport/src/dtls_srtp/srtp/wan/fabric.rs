@@ -478,14 +478,8 @@ impl Association {
             .ok_or(Error::Exhausted)?;
         self.source_exhausted = index == u32::MAX;
         let index = index & 0x7fff_ffff;
-        let (feedback, pictures) = self.correlate(now, index, &bytes)?;
+        let report = self.correlate(now, index, bytes)?;
         self.schedule.observe(sealed.len());
-        Ok(Control {
-            pictures,
-            observations: self.history.apply(now, &feedback),
-            index,
-            bytes,
-            feedback,
-        })
+        Ok(report)
     }
 }

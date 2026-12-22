@@ -85,6 +85,7 @@ pub struct SenderReport<'a> {
     ntp_seconds: u32,
     ntp_fraction: u32,
     rtp_timestamp: u32,
+    packet_count: u32,
     reports: &'a [u8],
 }
 
@@ -109,6 +110,7 @@ impl<'a> SenderReport<'a> {
             ntp_seconds: read_u32(body, 4)?,
             ntp_fraction: read_u32(body, 8)?,
             rtp_timestamp: read_u32(body, 12)?,
+            packet_count: read_u32(body, 16)?,
             reports,
         })
     }
@@ -120,6 +122,9 @@ impl<'a> SenderReport<'a> {
     }
     pub fn ntp_fraction(&self) -> u32 {
         self.ntp_fraction
+    }
+    pub fn packet_count(&self) -> u32 {
+        self.packet_count
     }
     pub fn rtp_timestamp(&self) -> u32 {
         self.rtp_timestamp

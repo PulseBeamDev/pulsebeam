@@ -13,6 +13,48 @@ fn pair(binding: Binding) -> (Association, Association) {
     (tx, rx)
 }
 
+#[test]
+fn startup_loss_and_ongoing_displacement_use_separate_authenticated_limits() {
+    let now = Instant::now();
+    let id = BINDING.primary;
+    let report = |tx: &mut Association, rx: &mut Association, packets| {
+        let clear = pulsebeam_core::rtcp::SenderInfo {
+            seconds: 1,
+            fraction: 0,
+            timestamp: 0,
+            packets,
+            octets: 0,
+        }
+        .compound(id, &[], &tx.cname)
+        .unwrap();
+        let wire = tx.seal_rtcp(&clear).unwrap();
+        rx.open_rtcp(now, rx.peer(), &wire.bytes)
+            .unwrap()
+            .stalled_source
+    };
+    let send = |tx: &mut Association, rx: &mut Association, index| {
+        tx.send.seed(NonZeroU32::new(id).unwrap(), index);
+        let packet = tx.seal_primary(now, id, original(b"payload")).unwrap();
+        rx.open_rtp(now, rx.peer(), &packet.bytes)
+    };
+    let (mut tx, mut rx) = pair(BINDING);
+    assert_eq!(report(&mut tx, &mut rx, 32767), None);
+    assert_eq!(send(&mut tx, &mut rx, 32767 + 32767).unwrap().index, 65534);
+    assert_eq!(report(&mut tx, &mut rx, 32768), None);
+    assert_eq!(send(&mut tx, &mut rx, 65534 + 32767).unwrap().index, 98301);
+    assert_eq!(report(&mut tx, &mut rx, 65535), None);
+    assert_eq!(report(&mut tx, &mut rx, 65535 + 32767), None);
+    assert_eq!(report(&mut tx, &mut rx, 65535 + 32767), None);
+    assert!(send(&mut tx, &mut rx, 98301 + 32769).is_err());
+    assert_eq!(report(&mut tx, &mut rx, 65535 + 32769), Some(id));
+
+    let (mut tx, mut rx) = pair(BINDING);
+    assert_eq!(report(&mut tx, &mut rx, 32768), None);
+    assert!(send(&mut tx, &mut rx, 65536).is_err());
+    assert_eq!(report(&mut tx, &mut rx, 65536), None);
+    assert_eq!(report(&mut tx, &mut rx, 65537), Some(id));
+}
+
 fn block(bytes: &[u8]) -> ReportBlock {
     RtcpCompound::parse(bytes)
         .unwrap()

@@ -297,6 +297,41 @@ impl Ring {
 }
 
 impl Ring {
+    async fn sender_report(&mut self, from: u64, to: u64) -> Updates {
+        let key = self.nodes[&from].region.session(to).unwrap();
+        let remote = self.nodes[&to].region.session(from).unwrap();
+        // Past the maximum randomized trr-int but still an active sender.
+        pulsebeam_runtime::time::advance(std::time::Duration::from_millis(1500)).await;
+        for _ in 0..3 {
+            let at = self.nodes[&from].sessions[&key]
+                .control_deadline(Instant::now().into_std())
+                .unwrap();
+            pulsebeam_runtime::time::advance(
+                at.saturating_duration_since(Instant::now().into_std()),
+            )
+            .await;
+            let Some((addr, wire)) = self
+                .nodes
+                .get_mut(&from)
+                .unwrap()
+                .poll_control(key, 0)
+                .unwrap()
+            else {
+                continue;
+            };
+            let (control, updates) = self
+                .nodes
+                .get_mut(&to)
+                .unwrap()
+                .open_control(remote, addr, &wire.bytes)
+                .unwrap();
+            if control.bytes.get(1) == Some(&200) {
+                return updates;
+            }
+            assert!(updates.0.is_empty());
+        }
+        panic!("missing sender report")
+    }
     fn picture(&mut self, id: u64, need: Need) {
         self.apply(
             id,
@@ -357,6 +392,80 @@ impl Ring {
         }
         panic!("scheduled request did not reach next hop");
     }
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn stalled_sender_reports_replace_one_receive_binding_and_preserve_admission() {
+    use super::super::demand::forwarding::Context;
+    use pulsebeam_core::fabric::canonical::{Dependencies, Original};
+    pulsebeam_runtime::time::pause();
+    let mut ring = Ring::new();
+    let parent = ring.nodes[&A].region.session(R).unwrap();
+    let child = ring.nodes[&R].region.session(A).unwrap();
+    let binding = |ring: &Ring, id| {
+        ring.nodes[&id]
+            .demands
+            .upstream(P)
+            .unwrap()
+            .1
+            .binding
+            .unwrap()
+    };
+    let before = binding(&ring, A);
+    let branch = binding(&ring, B);
+    let send = |ring: &mut Ring, primary| {
+        let session = ring
+            .nodes
+            .get_mut(&R)
+            .unwrap()
+            .sessions
+            .get_mut(&child)
+            .unwrap();
+        let packet = Original {
+            profile: Profile::Av1,
+            position: 42u32.into(),
+            marker: true,
+            timestamp: 900,
+            dd: Dependencies::NONE,
+            payload: b"video",
+        };
+        let wire = session
+            .seal_primary(Instant::now().into_std(), primary, packet)
+            .unwrap();
+        (session.peer(), wire)
+    };
+    let mut context = Context::new(P);
+    let (addr, first) = send(&mut ring, before.primary);
+    let relay = ring.nodes.get_mut(&A).unwrap();
+    let arrival = relay.open(parent, addr, &first.bytes).unwrap();
+    assert!(
+        context
+            .network(&relay.declarations, &relay.demands, &arrival, Budget::MAX)
+            .is_some()
+    );
+    assert!(ring.sender_report(R, A).await.0.is_empty());
+    for _ in 0..32767 {
+        send(&mut ring, before.primary);
+    }
+    let (_, late) = send(&mut ring, before.primary);
+    let updates = ring.sender_report(R, A).await;
+    let after = binding(&ring, A);
+    assert_ne!(after.primary, before.primary);
+    assert_eq!(branch.primary, binding(&ring, B).primary);
+    assert!(
+        matches!(updates.0.as_slice(),[Output::Record(key,Body::Demand(d))] if *key==parent && d.primary_ssrc==after.primary && d.selection==1)
+    );
+    ring.enqueue(A, updates);
+    ring.drain(0);
+    let (_, again) = send(&mut ring, after.primary);
+    let relay = ring.nodes.get_mut(&A).unwrap();
+    assert!(relay.open(parent, addr, &late.bytes).is_none());
+    let arrival = relay.open(parent, addr, &again.bytes).unwrap();
+    assert!(
+        context
+            .network(&relay.declarations, &relay.demands, &arrival, Budget::MAX)
+            .is_none()
+    );
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]

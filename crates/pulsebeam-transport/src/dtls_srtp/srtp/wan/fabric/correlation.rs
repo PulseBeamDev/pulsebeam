@@ -14,6 +14,7 @@ pub struct Control {
     pub feedback: Vec<Feedback>,
     pub observations: Vec<super::Observation>,
     pub pictures: Vec<super::Picture>,
+    pub stalled_source: Option<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -83,10 +84,10 @@ impl Association {
         &mut self,
         now: std::time::Instant,
         index: u32,
-        bytes: &[u8],
-    ) -> Result<(Vec<Feedback>, Vec<super::Picture>), Error> {
+        bytes: Vec<u8>,
+    ) -> Result<Control, Error> {
         const INVALID: SrtpError = SrtpError::InvalidPacket;
-        let mut packets = RtcpCompound::parse(bytes).map_err(|_| INVALID)?;
+        let mut packets = RtcpCompound::parse(&bytes).map_err(|_| INVALID)?;
         let leading = packets.next().ok_or(INVALID)?.map_err(|_| INVALID)?;
         let sender = leading.sender_ssrc().map_err(|_| INVALID)?;
         let reporter = sender == self.role.opposite().reporter();
@@ -150,11 +151,14 @@ impl Association {
         if !cname {
             return Err(INVALID.into());
         }
-        if let Some(sr) = sr
-            && let Some(receiver) = self.receivers.get_mut(&sr.sender_ssrc())
-        {
-            receiver.sender_report(now, index, sr);
-        }
+        let stalled_source = sr.and_then(|sr| {
+            let id = sr.sender_ssrc();
+            let high = self.highest(id);
+            self.receivers
+                .get_mut(&id)?
+                .sender_report(now, index, sr, high)
+                .then_some(id)
+        });
         // Commit as a unit, even when all referenced payloads have already expired.
         if reporter {
             for (ssrc, snapshot) in reports {
@@ -169,7 +173,14 @@ impl Association {
         if let Some(sample) = rtt {
             self.pictures.rtt = Some(sample);
         }
-        Ok((feedback, self.incoming_pictures(pictures)))
+        Ok(Control {
+            pictures: self.incoming_pictures(pictures),
+            observations: self.history.apply(now, &feedback),
+            index,
+            bytes,
+            feedback,
+            stalled_source,
+        })
     }
 
     fn expand(

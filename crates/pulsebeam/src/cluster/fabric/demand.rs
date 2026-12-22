@@ -98,6 +98,38 @@ impl Demands {
         self.children.get(&(id, port)).copied()
     }
 
+    /// Drop only the failed receive mapping. The next aggregate installs a
+    /// fresh pair before emitting one replacement Demand, with no zero gap.
+    pub(super) fn desynchronize(
+        &mut self,
+        key: SessionKey,
+        ssrc: u32,
+        session: &mut Association,
+    ) -> bool {
+        let Some(&id) = self.incoming.get(&(key, ssrc)) else {
+            return false;
+        };
+        let Some((Source::Remote(Port::Peer(parent)), request)) = self.upstream(id) else {
+            return false;
+        };
+        let Some(binding) = request.binding else {
+            return false;
+        };
+        if key != parent || (binding.primary != ssrc && binding.repair != Some(ssrc)) {
+            return false;
+        }
+        self.upstream.remove(&id);
+        self.incoming.remove(&(key, binding.primary));
+        if let Some(repair) = binding.repair {
+            self.incoming.remove(&(key, repair));
+        }
+        session.retire(
+            pulsebeam_runtime::time::Instant::now().into_std(),
+            binding.primary,
+        );
+        true
+    }
+
     pub(super) fn outgoing(&self, key: SessionKey, primary: u32) -> Option<PublicationId> {
         self.outgoing.get(&(key, primary)).copied()
     }
