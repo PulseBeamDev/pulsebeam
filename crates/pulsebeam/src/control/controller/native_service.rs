@@ -5,6 +5,8 @@ use crate::{
 };
 use pulsebeam_proto::state::CloseReason;
 
+mod member;
+
 const NATIVE_BUDGET: usize = 32;
 const MAX_TERMINAL_HANDOFFS: usize = 256;
 const TERMINAL_HANDOFF_TIMEOUT: Duration = Duration::from_millis(100);
@@ -135,6 +137,7 @@ pub(super) struct SourceLookupIndex {
         std::collections::BTreeMap<InterestKey, std::collections::BTreeSet<(ConnectionId, u64)>>,
     by_owner: std::collections::BTreeMap<MediaInterestId, InterestKey>,
     next_read: u64,
+    member_reads: std::collections::BTreeMap<MediaInterestId, member::Read>,
     selector_refs: std::collections::HashMap<ConnectionId, Vec<u64>>,
     wake_queue: std::collections::VecDeque<InterestKey>,
     wake_queued: std::collections::BTreeSet<InterestKey>,
@@ -167,6 +170,10 @@ impl SourceLookupIndex {
         revision: u64,
         now: Instant,
         requested: Vec<SourceLookupKey>,
+        member: Option<(
+            &crate::control::lifecycle::TrackLifecycle,
+            &AuthorizationLease,
+        )>,
     ) -> Option<Instant> {
         let mut deadline = None;
         let mut count = 0_usize;
@@ -184,13 +191,22 @@ impl SourceLookupIndex {
         }
         for id in expired {
             self.by_owner.remove(&id);
+            self.member_reads.remove(&id);
         }
         for source in requested {
+            if let Some(id) = self.read_owner(connection, source, revision, now) {
+                // Do not renew a rejected registration indefinitely. The
+                // original read deadline bounds refusal and admission retry.
+                if self.member_reads.get(&id).is_some_and(member::Read::active)
+                    && let Some(InterestKey::Read { expires, .. }) = self.by_owner.get_mut(&id)
+                    && let Some(until) = now.checked_add(super::regional_routing::ROUTED_READ_TTL)
+                {
+                    *expires = until;
+                }
+                continue;
+            }
             if count >= LOOKUP_WAKE_BUDGET {
                 break;
-            }
-            if self.read_owner(connection, source, revision, now).is_some() {
-                continue;
             }
             let Some(next) = self.next_read.checked_add(1) else {
                 break;
@@ -198,9 +214,16 @@ impl SourceLookupIndex {
             let Some(expires) = now.checked_add(super::regional_routing::ROUTED_READ_TTL) else {
                 break;
             };
+            let owner = (connection, InterestOwner::Read(next));
+            if let Some((lifecycle, lease)) = member {
+                let Some(read) = member::Read::open(lifecycle, source, lease) else {
+                    continue;
+                };
+                self.member_reads.insert(owner, read);
+            }
             self.next_read = next;
             self.by_owner.insert(
-                (connection, InterestOwner::Read(next)),
+                owner,
                 InterestKey::Read {
                     source,
                     grant: revision,
@@ -273,6 +296,18 @@ impl SourceLookupIndex {
         }
     }
 
+    pub(super) fn revoke_reads(&mut self, connection: ConnectionId) {
+        let owners: Vec<_> = self
+            .by_owner
+            .range(Self::reads(connection))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in owners {
+            self.by_owner.remove(&id);
+            self.member_reads.remove(&id);
+        }
+    }
+
     pub(super) fn remove_connection(&mut self, connection: ConnectionId) {
         self.selector_refs.remove(&connection);
         let owners = self
@@ -290,6 +325,7 @@ impl SourceLookupIndex {
                 }
                 InterestOwner::Read(_) => {
                     self.by_owner.remove(&owner);
+                    self.member_reads.remove(&owner);
                 }
             }
         }
@@ -843,12 +879,25 @@ impl ControllerActor {
                         let Some(source) = SourceLookupKey::from_address(project, address) else {
                             return Poll::Pending;
                         };
-                        if let Some(track) = self.lifecycle.resolve_named_source(
+                        let track = self.lifecycle.resolve_named_source(
                             source,
                             connection,
                             &self.core.registry,
-                        ) {
-                            return Poll::Ready(Some(track));
+                        );
+                        if self.lifecycle.member().is_some()
+                            && track.is_none_or(|track| self.lifecycle.member_import(track))
+                        {
+                            reads.push(source);
+                            return self
+                                .source_lookup_index
+                                .read_owner(connection, source, revision, now)
+                                .and_then(|id| self.source_lookup_index.member_reads.get(&id))
+                                .map_or(Poll::Pending, |read| {
+                                    read.resolve(&self.lifecycle, source, track)
+                                });
+                        }
+                        if track.is_some() {
+                            return Poll::Ready(track);
                         }
                         if self.regional_routing.is_none() {
                             return Poll::Ready(None);
@@ -916,8 +965,15 @@ impl ControllerActor {
                     .into_iter()
                     .chain(native.successor_refresh)
                     .chain(
-                        self.source_lookup_index
-                            .refresh_reads(connection, revision, now, reads),
+                        self.source_lookup_index.refresh_reads(
+                            connection,
+                            revision,
+                            now,
+                            reads,
+                            self.lifecycle
+                                .member()
+                                .map(|_| (&self.lifecycle, &meta.authorization)),
+                        ),
                     )
                     .min();
                 if let Some(deadline) = deadline {
@@ -1182,17 +1238,19 @@ mod source_lookup_index_tests {
         };
         let key = SourceLookupKey::from_address(room.project, &address).unwrap();
         let now = Instant::now();
-        let expires = index.refresh_reads(first, 1, now, vec![key, key]).unwrap();
+        let expires = index
+            .refresh_reads(first, 1, now, vec![key, key], None)
+            .unwrap();
         let read = index.read_owner(first, key, 1, now).unwrap();
         assert_eq!(index.by_owner.len(), 1);
         assert!(index.by_source.is_empty());
         assert!(index.read_owner(first, key, 2, now).is_none());
         assert!(index.read_owner(first, key, 1, expires).is_none());
         index.set_owner((first, 1), Some(InterestKey::Exact(key)));
-        index.refresh_reads(first, 1, expires, vec![key]);
+        index.refresh_reads(first, 1, expires, vec![key], None);
         assert_ne!(index.read_owner(first, key, 1, expires).unwrap(), read);
         assert_eq!(index.by_owner.len(), 2);
-        assert_eq!(index.refresh_reads(first, 2, expires, vec![]), None);
+        assert_eq!(index.refresh_reads(first, 2, expires, vec![], None), None);
         index.set_owner((second, 2), Some(InterestKey::Exact(key)));
         index.source_changed(SourceLookupKey {
             room: other_project_room,

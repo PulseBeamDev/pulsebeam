@@ -351,6 +351,17 @@ async fn exchange(enrolled: bool) -> Result<()> {
         ensure!(
             high()?.demands().upstream(id).is_none() && low()?.demands().upstream(id).is_none()
         );
+        // A has no watch. Its pending Subscribe must already reach B before
+        // B publishes, without selecting any packets or inventing a UUID.
+        let future = crate::cluster::fabric::Declare {
+            namespace_id: format!("{}/{ROOM}", *DEVELOPMENT_PROJECT_ID),
+            key: format!("{sender_b}/data/{TOPIC}"),
+            ..Default::default()
+        };
+        while !high()?.interests().matching_owners(&future).contains(&1) {
+            pulsebeam_runtime::time::sleep(Duration::from_millis(10)).await;
+        }
+        ensure!(observed(&*low()?, 2).is_none());
         let data_b = DataLeg::open(&b, &sender_a, TOPIC, DataDelivery::Latest)?;
         pulsebeam_runtime::try_join!(data_a.ready(), data_b.ready())?;
         let data = DualStackData {

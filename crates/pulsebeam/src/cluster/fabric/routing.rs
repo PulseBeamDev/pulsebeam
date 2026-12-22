@@ -259,6 +259,11 @@ impl Routing {
         self.declarations.retire()
     }
 
+    #[cfg(all(test, feature = "transport-conformance"))]
+    pub(crate) fn interests(&self) -> &Interests {
+        &self.interests
+    }
+
     pub fn interest_scope(&self) -> InterestScope<'_> {
         InterestScope {
             transit: &self.transit,

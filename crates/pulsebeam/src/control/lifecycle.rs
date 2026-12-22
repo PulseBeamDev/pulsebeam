@@ -464,6 +464,10 @@ impl TrackLifecycle {
         )
     }
 
+    pub(super) fn member_import(&self, track: &Track) -> bool {
+        matches!(self.direct_source(track), Some(Ingress::Member(..)))
+    }
+
     pub(super) fn declared_source(
         &self,
         room: ProjectRoomKey,

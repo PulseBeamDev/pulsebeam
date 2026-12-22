@@ -225,8 +225,8 @@ pub(crate) async fn loopback_pair(
             certificate_der: cert.cert.der().clone(),
         });
     }
+    a.roster.interests = interests;
     b.roster = a.roster.clone();
-    b.roster.interests = interests;
     Ok([a.start(first).await?, b.start(second).await?])
 }
 
