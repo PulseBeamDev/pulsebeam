@@ -520,19 +520,22 @@ impl Edge {
         (known.available && known.ticket == ticket && handle.grant.permits(&known.publication))
             .then_some(&known.publication)
     }
+    pub(super) fn owns_lease(&self, handle: NonZeroU64, lease: &std::sync::Weak<()>) -> bool {
+        self.handles
+            .get(&handle)
+            .and_then(|handle| handle.grant.lease.as_ref())
+            .is_some_and(|active| active.ptr_eq(lease))
+    }
+
     pub(super) fn owns_selection(&self, ticket: Match, lease: &std::sync::Weak<()>) -> bool {
-        self.handles.get(&ticket.handle).is_some_and(|handle| {
-            handle.grant.output.is_some()
-                && handle
-                    .grant
-                    .lease
-                    .as_ref()
-                    .is_some_and(|active| active.ptr_eq(lease))
-                && handle
-                    .known
-                    .get(&ticket.publication)
-                    .is_some_and(|known| known.ticket == ticket)
-        })
+        self.owns_lease(ticket.handle, lease)
+            && self.handles.get(&ticket.handle).is_some_and(|handle| {
+                handle.grant.output.is_some()
+                    && handle
+                        .known
+                        .get(&ticket.publication)
+                        .is_some_and(|known| known.ticket == ticket)
+            })
     }
 
     pub(super) fn select(&mut self, ticket: Match, selection: u32) -> bool {

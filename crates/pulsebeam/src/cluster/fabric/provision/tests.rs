@@ -562,6 +562,9 @@ async fn interest_leases_fence_held_work_and_release_despite_a_full_controller_q
         let held = installed.take().unwrap();
         assert!(held.is_live());
         let replacement = subscribe().unwrap();
+        while let Ok(canceled) = subscribe() {
+            drop(canceled);
+        }
         assert!(matches!(subscribe(), Err(Refusal::Full)));
         drop(first);
         assert!(!held.is_live());

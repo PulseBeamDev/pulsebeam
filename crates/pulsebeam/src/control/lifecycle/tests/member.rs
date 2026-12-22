@@ -53,6 +53,14 @@ async fn canceled_and_refused_registrations_never_install_or_use_direct_ingress(
     };
     let lease = registrar.register(source(pending.source())).unwrap();
     assert!(!lease.active());
+    while let Ok(canceled) = registrar.acquire(
+        NonZeroU64::MIN,
+        Selector::new(meta.room.fabric_namespace(), "**".into(), None).unwrap(),
+        None,
+        |_| true,
+    ) {
+        drop(canceled);
+    }
     assert!(matches!(
         registrar.register(source(refused.source())),
         Err(Refusal::Full)
@@ -101,6 +109,160 @@ async fn canceled_and_refused_registrations_never_install_or_use_direct_ingress(
             .publisher(meta.id.publication_id())
             .is_none()
     );
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn controller_subscriptions_install_only_after_member_admission_in_either_order() {
+    use crate::{
+        control::controller::{AuthorizationLease, ownership::ClaimRank},
+        socket::{endpoint, participants::EndpointChange},
+    };
+    for viewer_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let room = room(1);
+        let host =
+            crate::cluster::fabric::provision::tests::isolated(dir.path(), room.fabric_namespace())
+                .await
+                .unwrap();
+        let local = Id(NonZeroU64::MIN);
+        let mut lifecycle = TrackLifecycle::with_publishers(Some(host.registrar(local).unwrap()));
+        let mut registry = RoomRegistry::new();
+        let publisher = ConnectionId::new();
+        let viewer = ConnectionId::new();
+        let (control, mut changes) = endpoint::Control::pair();
+        registry
+            .commit_candidate(
+                participant(1),
+                room,
+                crate::SocketBinding::new(SocketId::try_from(0).unwrap(), 1),
+                publisher,
+                SignalingProtocol::Whip,
+            )
+            .unwrap();
+        registry
+            .commit_ranked_candidate(
+                participant(2),
+                room,
+                (
+                    crate::SocketBinding::new(SocketId::try_from(1).unwrap(), 2),
+                    control,
+                ),
+                ClaimRank::root(viewer),
+                SignalingProtocol::State,
+                AuthorizationLease::fixture(room.into(), participant(2)),
+            )
+            .unwrap();
+        let mut meta = track(TrackKind::Audio, 1, 1, "voice").meta().clone();
+        meta.connection_id = publisher;
+        lifecycle
+            .publish(
+                crate::control::native::fixture::audio_track(meta.clone()),
+                &registry,
+            )
+            .unwrap();
+        let (fabric, actor, driver) = Control::fixture(meta.id);
+        let audio = actor
+            .publisher(Emission::new(Profile::Opus, &[]).unwrap(), None)
+            .unwrap();
+        let subscribe = |lifecycle: &mut TrackLifecycle| {
+            let outcome = lifecycle
+                .set_owned_subscription(
+                    viewer,
+                    crate::control::topology::OwnedSubscription {
+                        subscriber: participant(2),
+                        source_room: room,
+                        lifetime: lifecycle.lifetime(meta.id),
+                        reference: 1,
+                        track: meta.id,
+                        enabled: true,
+                    },
+                    &registry,
+                )
+                .unwrap();
+            assert!(
+                !outcome
+                    .operations
+                    .iter()
+                    .any(|op| matches!(op, TrackLifecycleOperation::Install { .. }))
+            );
+        };
+        if viewer_first {
+            subscribe(&mut lifecycle);
+        }
+        let ready = lifecycle
+            .set_local_rtp_source_ready(
+                &meta,
+                RtpSourceEncoding {
+                    primary: 1_u32.into(),
+                    rid: None,
+                    payload_type: 96_u8.into(),
+                },
+                audio.source(),
+                &registry,
+            )
+            .unwrap();
+        assert!(
+            !ready
+                .operations
+                .iter()
+                .any(|op| matches!(op, TrackLifecycleOperation::Install { .. }))
+        );
+        if !viewer_first {
+            subscribe(&mut lifecycle);
+        }
+        assert!(changes.changes().next().is_none());
+        let run = host.run(NonZeroU16::MIN, CancellationToken::new(), |_, event| {
+            if !matches!(
+                event,
+                Event::Control(Output::Local(_) | Output::Publisher(..))
+            ) {
+                panic!("{event:?}");
+            }
+        });
+        pulsebeam_runtime::pin!(run);
+        assert!(futures_lite::future::poll_once(&mut run).await.is_none());
+        let Some(EndpointChange::Install { grant, source, .. }) = changes.changes().next() else {
+            panic!("missing member install")
+        };
+        assert!(changes.changes().next().is_none());
+        assert_eq!(grant.cutoff().demand(), Some(u32::MAX));
+        assert!(lifecycle.is_current_fabric_grant(&grant));
+        let (sink, mut inbox) = fabric.subscriber(viewer, None).unwrap();
+        let authority = fabric.try_install(&source, &sink, grant).unwrap();
+        let mut service = ManagedService::without_socket(driver);
+        crate::fabric::turn(&mut service);
+        let image = FabricPacket::new(
+            Header {
+                position: 1u32.into(),
+                profile: Profile::Opus,
+                marker: true,
+                timestamp: 1,
+            },
+            &[],
+            b"voice".as_slice(),
+        )
+        .unwrap()
+        .copy_payload();
+        audio.publish_rtp(Packet::local(image, 1, Instant::now()).into(), 1);
+        assert!(futures_lite::future::poll_once(&mut run).await.is_none());
+        crate::fabric::turn(&mut service);
+        assert_eq!(
+            inbox.try_receive().unwrap().packet.image.payload(),
+            b"voice"
+        );
+        lifecycle
+            .unsubscribe_owned(room, viewer, 1, &registry)
+            .unwrap();
+        assert!(!authority.is_live());
+        assert!(futures_lite::future::poll_once(&mut run).await.is_none());
+        assert!(
+            host.router(local)
+                .unwrap()
+                .demands()
+                .upstream(meta.id.publication_id())
+                .is_none()
+        );
+    }
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]

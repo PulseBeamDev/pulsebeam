@@ -1,4 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
+use crate::cluster::fabric::provision::{InterestLease, Registration};
+use std::{
+    cell::{Cell, OnceCell},
+    collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
+    num::NonZeroU64,
+    sync::OnceLock,
+};
 
 pub(crate) use crate::cluster::fabric::edge::Target;
 use crate::{
@@ -18,6 +24,7 @@ pub(crate) struct Subscriber(std::sync::Arc<Interest>);
 struct Interest {
     kind: TrackKind,
     cutoff: OutputCutoff,
+    routed: OnceLock<OutputCutoff>,
     #[cfg(any(test, feature = "transport-conformance"))]
     _fixture_owner: Option<OutputLifetime>,
 }
@@ -41,6 +48,7 @@ impl Subscriber {
         let owner = OutputLifetime::default();
         Self(std::sync::Arc::new(Interest {
             kind: publication.kind(),
+            routed: OnceLock::new(),
             cutoff: owner.cutoff(publication.publication_id(), connection.into(), None),
             _fixture_owner: Some(owner),
         }))
@@ -54,6 +62,7 @@ impl Subscriber {
         Self(std::sync::Arc::new(Interest {
             kind,
             cutoff,
+            routed: OnceLock::new(),
             #[cfg(any(test, feature = "transport-conformance"))]
             _fixture_owner: None,
         }))
@@ -80,28 +89,30 @@ impl Subscriber {
     }
 
     pub(crate) fn cutoff(&self) -> &OutputCutoff {
-        &self.0.cutoff
+        self.0.routed.get().unwrap_or(&self.0.cutoff)
     }
 
     pub(super) fn allows(
         &self,
         selection: Option<pulsebeam_core::fabric::canonical::Selection>,
     ) -> bool {
-        self.0.cutoff.allows(selection)
+        self.cutoff().allows(selection)
     }
 
     pub(crate) fn is_live(&self) -> bool {
-        self.0.cutoff.is_live()
+        self.0.cutoff.is_live() && self.0.routed.get().is_none_or(OutputCutoff::is_live)
     }
 }
 
 struct Installed {
     _lifetime: OutputLifetime,
+    member: OnceCell<InterestLease>,
     subscriber: Subscriber,
 }
 
 #[derive(Default)]
 pub(crate) struct Interests {
+    next_handle: Cell<u64>,
     active: HashMap<PublicationKey, BTreeMap<Target, Installed>>,
 }
 
@@ -111,6 +122,37 @@ pub(crate) struct Change {
 }
 
 impl Interests {
+    pub(crate) fn route_local(
+        &self,
+        registration: &Registration,
+        grant: &Subscriber,
+        install: impl FnOnce(Subscriber) + Send + 'static,
+    ) -> Option<()> {
+        let entry = self
+            .active
+            .get(&grant.publication())?
+            .get(&grant.target())?;
+        if !entry.subscriber.same_grant(grant) || entry.member.get().is_some() {
+            return None;
+        }
+        let handle = NonZeroU64::new(self.next_handle.get().checked_add(1)?)?;
+        self.next_handle.set(handle.get());
+        let grant = grant.clone();
+        let lease = registration
+            .subscribe_local(handle, grant.target(), move |cutoff| {
+                if grant.is_live()
+                    && cutoff.is_live()
+                    && cutoff.target() == grant.target()
+                    && cutoff.publication() == grant.publication().publication_id()
+                    && grant.0.routed.set(cutoff).is_ok()
+                {
+                    install(grant);
+                }
+            })
+            .ok()?;
+        entry.member.set(lease).ok()
+    }
+
     pub(crate) fn viewers(&self, publication: PublicationKey) -> impl Iterator<Item = &Subscriber> {
         self.active
             .get(&publication)
@@ -165,6 +207,7 @@ impl Interests {
                     );
                     entry.insert(Installed {
                         _lifetime: lifetime,
+                        member: OnceCell::new(),
                         subscriber: subscriber.clone(),
                     });
                     Some(subscriber)

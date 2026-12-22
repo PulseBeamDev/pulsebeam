@@ -4,7 +4,7 @@ use super::{Error, Event, Host, Id, Input, OwnedPacket, PublicationId, Publisher
 use crate::cluster::fabric::{
     Budget,
     demand::Installations,
-    edge::{Grant, Match, OutputLifetime, Publication, Target},
+    edge::{Grant, Match, OutputCutoff, OutputLifetime, Publication, Target},
     interest::Selector,
     routing::{PublisherPicture, PublishingEdge},
 };
@@ -218,18 +218,65 @@ impl Ingress {
 /// The controller owns this lease. The inbox must not keep the publishing
 /// source alive or commit a request withdrawn before the member's turn.
 #[must_use]
-pub struct Registration(Shared<Entry>);
+pub struct Registration(Shared<Entry>, Registrar);
 
 struct Entry {
     authority: Shared<dyn OriginAuthority>,
     port: OnceLock<Shared<Ingress>>,
 }
 
-impl Registration {
-    pub fn active(&self) -> bool {
-        self.0.port.get().is_some_and(|port| {
+impl Entry {
+    fn active(&self) -> bool {
+        self.port.get().is_some_and(|port| {
             port.registration().is_live() && port.origin.active() && !port.sender.is_closed()
         })
+    }
+}
+
+struct LocalOutput {
+    publisher: Weak<Entry>,
+    install: Box<dyn FnOnce(OutputCutoff) + Send>,
+}
+
+impl Registration {
+    /// The publisher request precedes this request on the same FIFO. A
+    /// replacement with an identical name cannot inherit its subscribers.
+    pub fn subscribe_local(
+        &self,
+        handle: NonZeroU64,
+        target: Target,
+        install: impl FnOnce(OutputCutoff) + Send + 'static,
+    ) -> Result<InterestLease, Refusal> {
+        let Some(Input::Publish {
+            id,
+            namespace,
+            key,
+            profile,
+        }) = self.0.authority.declaration()
+        else {
+            return Err(Refusal::Inactive);
+        };
+        let selector = Selector::new(namespace, key, Some(id)).map_err(|_| Refusal::Inactive)?;
+        let owner = Shared::downgrade(&self.0);
+        let local = self.1.local.0.get();
+        self.1.acquire_inner(
+            handle,
+            selector,
+            Some((target, u32::MAX)),
+            move |publication| {
+                publication.origin == local
+                    && publication.profile == profile
+                    && owner.upgrade().is_some_and(|entry| entry.active())
+            },
+            Some(LocalOutput {
+                publisher: Shared::downgrade(&self.0),
+                install: Box::new(install),
+            }),
+        )
+    }
+
+    pub fn active(&self) -> bool {
+        self.0.active()
     }
 }
 
@@ -245,6 +292,7 @@ enum Request {
         selector: Selector,
         output: Option<(Target, u32)>,
         permits: Box<dyn Fn(&Publication) -> bool + Send>,
+        install: Option<LocalOutput>,
     },
     Select {
         local: Id,
@@ -301,8 +349,20 @@ impl Registrar {
         output: Option<(Target, u32)>,
         permits: impl Fn(&Publication) -> bool + Send + 'static,
     ) -> Result<InterestLease, Refusal> {
+        self.acquire_inner(handle, selector, output, permits, None)
+    }
+
+    fn acquire_inner(
+        &self,
+        handle: NonZeroU64,
+        selector: Selector,
+        output: Option<(Target, u32)>,
+        permits: impl Fn(&Publication) -> bool + Send + 'static,
+        install: Option<LocalOutput>,
+    ) -> Result<InterestLease, Refusal> {
         let lifetime = OutputLifetime::default();
         self.enqueue(Request::Acquire {
+            install,
             local: self.local,
             handle,
             lease: lifetime.weak(),
@@ -339,7 +399,7 @@ impl Registrar {
             local: self.local,
             entry: Shared::downgrade(&entry),
         })?;
-        Ok(Registration(entry))
+        Ok(Registration(entry, self.clone()))
     }
 }
 
@@ -354,9 +414,10 @@ pub(super) struct Queue {
 }
 
 impl Queue {
-    pub(super) fn new(budget: Budget, declarations: usize) -> Self {
+    pub(super) fn new(budget: Budget, declarations: usize, interests: usize) -> Self {
         let (sender, receiver) = mpsc::channel(declarations.saturating_mul(8).min(4096));
-        let (requests, registrations) = mpsc::channel(declarations.min(4096));
+        let (requests, registrations) =
+            mpsc::channel(declarations.saturating_add(interests).min(4096));
         Self {
             requests,
             registrations: Cell::new(Some(registrations)),
@@ -461,8 +522,26 @@ impl Host {
                 selector,
                 output,
                 permits,
+                mut install,
             } => {
                 if lease.strong_count() == 0 {
+                    return;
+                }
+                // Never announce a local interest for a refused or already
+                // withdrawn registration, not even for one routing turn.
+                if install.as_ref().is_some_and(|request| {
+                    !request
+                        .publisher
+                        .upgrade()
+                        .is_some_and(|publisher| publisher.active())
+                }) {
+                    emit(
+                        local.0.get(),
+                        Event::InterestRefused {
+                            handle,
+                            error: Error::PublisherDenied,
+                        },
+                    );
                     return;
                 }
                 let grant = match output {
@@ -471,10 +550,46 @@ impl Host {
                     }
                     None => Grant::observe(selector, permits),
                 }
-                .leased(lease);
+                .leased(lease.clone());
                 let local = local.0.get();
-                if let Err(error) = self.submit(local, Input::Acquire(handle, grant), &mut emit) {
+                let result = self.submit(local, Input::Acquire(handle, grant), |owner, event| {
+                    if owner == local
+                        && let Event::Control(super::Output::Local(super::Change::Install(
+                            delivery,
+                        ))) = &event
+                        && delivery.selected.handle == handle
+                        && let Some(install) = install.take()
+                    {
+                        let cutoff = self
+                            .owner(local)
+                            .ok()
+                            .and_then(|router| router.borrow().edge().cutoff(*delivery));
+                        if let Some(cutoff) = cutoff {
+                            (install.install)(cutoff);
+                        }
+                        return;
+                    }
+                    emit(owner, event);
+                });
+                if let Err(error) = result {
                     emit(local, Event::InterestRefused { handle, error });
+                } else if install.is_some()
+                    && self
+                        .owner(local)
+                        .is_ok_and(|router| router.borrow().edge().owns_lease(handle, &lease))
+                {
+                    // A local publication must already be present. Never
+                    // retain an orphan interest waiting for a replacement.
+                    if let Err(error) = self.submit(local, Input::Release(handle), &mut emit) {
+                        emit(local, Event::Failure(error));
+                    }
+                    emit(
+                        local,
+                        Event::InterestRefused {
+                            handle,
+                            error: Error::PublisherDenied,
+                        },
+                    );
                 }
             }
             Request::Select {

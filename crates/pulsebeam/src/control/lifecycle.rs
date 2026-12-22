@@ -364,7 +364,16 @@ impl TrackLifecycle {
         sources.try_push(source.clone()).ok()?;
         let mut outcome = TrackLifecycleOutcome::default();
         for grant in self.fabric_subscribers.viewers(identity.publication_id) {
-            Self::stage_install(track, grant, &source, &mut outcome);
+            Self::stage_install(
+                track,
+                grant,
+                &source,
+                &mut outcome,
+                publication
+                    .registration
+                    .as_ref()
+                    .map(|r| (r, &self.fabric_subscribers, registry)),
+            );
         }
         Some(outcome)
     }
@@ -1222,7 +1231,16 @@ impl TrackLifecycle {
             if let Some(publication) = self.local_rtp_sources.get(&identity) {
                 for grant in change.opened {
                     for source in &publication.sources {
-                        Self::stage_install(track, &grant, source, &mut stager);
+                        Self::stage_install(
+                            track,
+                            &grant,
+                            source,
+                            &mut stager,
+                            publication
+                                .registration
+                                .as_ref()
+                                .map(|r| (r, &self.fabric_subscribers, registry)),
+                        );
                     }
                 }
             }
@@ -1245,6 +1263,11 @@ impl TrackLifecycle {
         grant: &Grant,
         source: &LocalRtpSource,
         stager: &mut TrackLifecycleOutcome,
+        routed: Option<(
+            &crate::cluster::fabric::provision::Registration,
+            &crate::fabric::subscriber::Interests,
+            &RoomRegistry,
+        )>,
     ) {
         let selected_encoding = (grant.target().receiver.is_some()
             && track.described()
@@ -1260,6 +1283,24 @@ impl TrackLifecycle {
                     && layer.rid == source.encoding.rid
             })
         {
+            return;
+        }
+        if let Some((registration, interests, registry)) = routed {
+            if let Some(endpoint) = registry.control(grant.connection()).cloned() {
+                let source = source.capability.clone();
+                if interests
+                    .route_local(registration, grant, move |grant| {
+                        endpoint.offer(crate::socket::participants::EndpointChange::install(
+                            grant,
+                            source,
+                            selected_encoding,
+                        ));
+                    })
+                    .is_none()
+                {
+                    tracing::warn!("member subscription admission refused");
+                }
+            }
             return;
         }
         stager.operations.push(TrackLifecycleOperation::Install {
