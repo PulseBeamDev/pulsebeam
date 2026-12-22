@@ -418,6 +418,9 @@ impl Input {
         if let Some(missing) = missing {
             let expires = match packet.parent() {
                 Some(_) => packet.repair_deadline(),
+                // A known gap can be filled by authenticated hop repair well
+                // after an individual ingress packet's queue budget expires.
+                None if packet.remote() && high.is_some() => packet.repair_deadline(),
                 None if packet.remote() || origin.initial_sequence.is_some() => {
                     packet.live_deadline()
                 }

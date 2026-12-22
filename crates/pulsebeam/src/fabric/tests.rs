@@ -1047,9 +1047,12 @@ fn member_data_accepts_a_reordered_first_prefix_only_for_the_original_audience()
     let next = start + MAX_AGE;
     assert_eq!(observe(65_538, next, 2), Some((65_538, false, 2, 2)));
     assert_eq!(
-        observe(65_537, next + REORDER_WAIT, 3),
+        observe(65_537, next + MAX_AGE, 3),
         Some((65_537, true, 2, 2))
     );
+    let end = next + MAX_REPAIR_LIFETIME;
+    assert_eq!(observe(65_540, end, 3), Some((65_540, false, 3, 3)));
+    assert_eq!(observe(65_539, end + MAX_REPAIR_LIFETIME, 3), None);
 }
 
 #[test]
