@@ -23,7 +23,9 @@ use std::{
 
 mod ordered;
 mod picture;
+mod udp;
 use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
+pub use udp::SubmissionResult;
 #[cfg(test)]
 mod tests;
 
@@ -73,6 +75,11 @@ pub enum Output {
     Picture(PublicationId, Need),
     Fence(demand::Error),
     Overflow(SessionKey),
+    Media(Arrival),
+    Observed(
+        SessionKey,
+        Vec<pulsebeam_transport::dtls_srtp::wan::fabric::Observation>,
+    ),
     Local(edge::Change),
 }
 
@@ -151,6 +158,7 @@ pub struct Routing {
     pictures: picture::Pictures,
     sessions: BTreeMap<SessionKey, Association>,
     writers: BTreeMap<SessionKey, ordered::Writer>,
+    endpoints: BTreeMap<SessionKey, std::rc::Rc<udp::Endpoint>>,
     handoffs: BTreeMap<u64, HandoffKey>,
     budget: Budget,
     repair: bool,
@@ -175,6 +183,7 @@ impl Routing {
             pictures: picture::Pictures::default(),
             sessions: BTreeMap::new(),
             writers: BTreeMap::new(),
+            endpoints: BTreeMap::new(),
             handoffs: BTreeMap::new(),
             budget,
             repair,
@@ -217,12 +226,13 @@ impl Routing {
         )
     }
 
-    pub fn open(&mut self, key: SessionKey, from: SocketAddr, bytes: &[u8]) -> Option<Arrival> {
+    #[cfg(test)]
+    fn open(&mut self, key: SessionKey, from: SocketAddr, bytes: &[u8]) -> Option<Arrival> {
         self.demands
             .open(&mut self.sessions, key, from, bytes, self.budget)
     }
 
-    pub fn open_control(
+    fn open_control(
         &mut self,
         key: SessionKey,
         from: SocketAddr,
@@ -258,7 +268,7 @@ impl Routing {
     }
 
     /// A timer for a disconnected epoch must not drive its replacement.
-    pub fn poll_control(
+    fn poll_control(
         &mut self,
         key: SessionKey,
         ntp: u64,
@@ -274,7 +284,7 @@ impl Routing {
         Ok(batch.packet.map(|packet| (session.peer(), packet)))
     }
 
-    pub fn repair(
+    pub(super) fn repair(
         &mut self,
         key: SessionKey,
         primary: u32,
@@ -314,7 +324,7 @@ impl Routing {
         Ok(packet.map(|packet| (session.peer(), packet)))
     }
 
-    pub fn protect(&mut self, work: Submission<'_>) -> Result<Option<Datagram>, Error> {
+    pub(super) fn protect(&mut self, work: Submission<'_>) -> Result<Option<Datagram>, Error> {
         work.protect(&self.declarations, &self.demands, &mut self.sessions)
             .map_err(Error::Demand)
     }
@@ -365,6 +375,13 @@ impl Routing {
                 .reconcile(&self.declarations, local, &mut self.sessions, self.repair);
         self.pictures
             .prune(&self.edge, &self.demands, &mut self.sessions);
+        for change in &changes.ordered {
+            if let demand::Change::Peer(key, _) = change
+                && let Some(endpoint) = self.endpoints.get(key)
+            {
+                endpoint.wake();
+            }
+        }
         updates
             .0
             .extend(changes.failures.into_iter().map(Output::Fence));
@@ -422,6 +439,7 @@ impl Routing {
                 self.project(&mut updates)?;
             }
             Input::Disconnected(key) => {
+                self.endpoints.remove(&key);
                 self.writers.remove(&key);
                 self.sessions.remove(&key);
                 updates.flood(self.region.disconnect(key).map_err(Error::Topology)?);
@@ -523,6 +541,9 @@ impl Routing {
                         .map_err(Error::Declaration)?,
                 ),
             Input::Record(key, Body::Demand(record)) => {
+                if let Some(endpoint) = self.endpoints.get(&key) {
+                    endpoint.wake();
+                }
                 let association = self.sessions.get_mut(&key).ok_or(Error::UnexpectedRecord)?;
                 self.demands
                     .receive(&self.declarations, key, association, record)

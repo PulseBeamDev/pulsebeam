@@ -1,0 +1,195 @@
+//! One nonfragmenting socket per provisioned adjacency. Only the active
+//! control lease can submit a datagram. Never retain ciphertext for retries.
+use super::super::provision::Adjacency;
+use super::{Error, Instant, Output, Routing, SessionKey, Submission, Updates};
+use pulsebeam_runtime::{sync::Notify, time::sleep_until};
+use pulsebeam_transport::dtls_srtp::wan::fabric::{Datagram, Ecn, Feedback};
+use pulsebeam_udp::{BindOptions, SendStop, UdpSocket};
+use std::{cell::RefCell, future::poll_fn, io, net::SocketAddr, num::NonZeroU16};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmissionResult {
+    Submitted { index: u64, bytes: usize },
+    Blocked,
+    Mtu,
+    Failed,
+}
+
+pub(super) struct Endpoint {
+    socket: RefCell<UdpSocket>,
+    remote: SocketAddr,
+    changed: Notify,
+    origin: Instant,
+}
+
+impl Endpoint {
+    pub(super) async fn bind(adjacency: &Adjacency) -> anyhow::Result<Self> {
+        let policy = adjacency.neighbor.policy();
+        let mut options = BindOptions::new(SocketAddr::new(
+            adjacency.local.ip(),
+            policy.local.udp_port.get(),
+        ));
+        options.max_datagram_bytes = policy.ceiling.bytes();
+        options.nonfragmenting_max_datagram_bytes = Some(NonZeroU16::try_from(u16::try_from(
+            policy.ceiling.bytes(),
+        )?)?);
+        options.receive_ecn = true;
+        #[cfg(feature = "sim")]
+        let bound = pulsebeam_runtime::net::bind_directed_udp_socket(options).await?;
+        #[cfg(not(feature = "sim"))]
+        let bound = pulsebeam_udp::bind(options).await?;
+        Ok(Self {
+            socket: RefCell::new(bound.activate()?),
+            remote: SocketAddr::new(policy.remote.ip(), policy.peer.udp_port.get()),
+            changed: Notify::new(),
+            origin: Instant::now(),
+        })
+    }
+    pub(super) fn wake(&self) {
+        self.changed.notify_one();
+    }
+    fn send(&self, packet: &Datagram) -> SubmissionResult {
+        let report = self
+            .socket
+            .borrow_mut()
+            .try_send_one(self.remote, &packet.bytes, None, false);
+        match (report.accepted, report.stop) {
+            (1, _) => SubmissionResult::Submitted {
+                index: packet.index,
+                bytes: packet.bytes.len(),
+            },
+            (_, Some(SendStop::Blocked)) => SubmissionResult::Blocked,
+            (_, Some(stop)) if stop.is_path_mtu_error() => SubmissionResult::Mtu,
+            _ => SubmissionResult::Failed,
+        }
+    }
+    // Relative NTP clock, not a claim about the source's capture clock.
+    fn ntp(&self) -> u64 {
+        let t = self.origin.elapsed();
+        (t.as_secs() << 32) | ((u64::from(t.subsec_nanos()) << 32) / 1_000_000_000)
+    }
+    fn receive(&self, router: &mut Routing, key: SessionKey) -> anyhow::Result<Updates> {
+        let mut updates = Updates::default();
+        let mut repairs = Vec::new();
+        {
+            let mut socket = self.socket.borrow_mut();
+            let local = socket.local_addr();
+            let batch = match socket.try_recv_batch() {
+                Ok(batch) => batch,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    return Ok(updates);
+                }
+                Err(e) => return Err(e.into()),
+            };
+            for packet in batch.iter() {
+                if packet.source != self.remote || packet.destination != local {
+                    continue;
+                }
+                if matches!(packet.payload.get(1), Some(192..=223)) {
+                    let Some((report, mut changes)) =
+                        router.open_control(key, packet.source, packet.payload)
+                    else {
+                        continue;
+                    };
+                    updates.0.append(&mut changes.0);
+                    if !report.observations.is_empty() {
+                        updates.0.push(Output::Observed(key, report.observations));
+                    }
+                    repairs.extend(report.feedback.into_iter().filter_map(|f| match f {
+                        Feedback::Nack { ssrc, index } => Some((ssrc, index)),
+                        _ => None,
+                    }));
+                } else {
+                    let ecn = packet.ecn.map(|e| match e {
+                        pulsebeam_udp::Ecn::NotEct => Ecn::NotEct,
+                        pulsebeam_udp::Ecn::Ect0 => Ecn::Ect0,
+                        pulsebeam_udp::Ecn::Ect1 => Ecn::Ect1,
+                        pulsebeam_udp::Ecn::Ce => Ecn::Ce,
+                    });
+                    let Some(session) = router.sessions.get_mut(&key) else {
+                        break;
+                    };
+                    let Ok(datagram) = session.open_rtp_with_ecn(
+                        packet.received_at.monotonic.into_std(),
+                        packet.source,
+                        packet.payload,
+                        ecn,
+                    ) else {
+                        continue;
+                    };
+                    if let Some(arrival) = router.demands.arrival(key, datagram, router.budget) {
+                        updates.0.push(Output::Media(arrival));
+                    }
+                }
+            }
+        }
+        let updates = router
+            .dispatch(updates)
+            .map_err(|e| anyhow::anyhow!("Fabric feedback: {e:?}"))?;
+        for (ssrc, index) in repairs {
+            if let Some((_, packet)) = router
+                .repair(key, ssrc, index, |_| true)
+                .map_err(|e| anyhow::anyhow!("Fabric repair: {e:?}"))?
+            {
+                self.send(&packet);
+            }
+        }
+        Ok(updates)
+    }
+    pub(super) async fn drive(
+        &self,
+        owner: &RefCell<Routing>,
+        key: SessionKey,
+        mut emit: impl FnMut(Updates),
+    ) -> anyhow::Result<()> {
+        loop {
+            let deadline = owner
+                .borrow()
+                .sessions
+                .get(&key)
+                .and_then(|session| session.control_deadline(Instant::now().into_std()))
+                .ok_or_else(|| anyhow::anyhow!("Fabric session retired"))?;
+            pulsebeam_runtime::select! {
+                biased;
+                _=sleep_until(Instant::from_std(deadline))=>{
+                    let report=owner.borrow_mut().poll_control(key,self.ntp())
+                        .map_err(|e|anyhow::anyhow!("Fabric report: {e:?}"))?;
+                    if let Some((_,packet))=report{
+                        self.send(&packet);
+                    }
+                }
+                _=self.changed.notified()=>{}
+                ready=poll_fn(|cx|self.socket.borrow().poll_readable(cx))=>{
+                    ready?;
+                    let updates=self.receive(&mut owner.borrow_mut(),key)?;
+                    if !updates.0.is_empty(){emit(updates);}
+                }
+            }
+            pulsebeam_runtime::task::yield_now().await;
+        }
+    }
+}
+
+impl Routing {
+    pub fn send(&mut self, work: Submission<'_>) -> Result<Option<SubmissionResult>, Error> {
+        let key = work.key();
+        let Some(packet) = self.protect(work)? else {
+            return Ok(None);
+        };
+        Ok(self.endpoints.get(&key).map(|socket| socket.send(&packet)))
+    }
+
+    #[cfg(all(test, not(feature = "sim")))]
+    pub(in crate::cluster::fabric) fn release_delayed(
+        &self,
+        key: SessionKey,
+        packet: &Datagram,
+    ) -> Option<SubmissionResult> {
+        self.endpoints.get(&key).map(|socket| socket.send(packet))
+    }
+}

@@ -25,6 +25,7 @@ mod schedule;
 mod statistics;
 pub use collection::Reporting;
 pub use correlation::{Control, Feedback};
+pub use pulsebeam_feedback::Ecn;
 pub use reports::Batch;
 use reports::Metrics;
 use statistics::{Receiver, Sender};
@@ -402,6 +403,16 @@ impl Association {
         from: SocketAddr,
         sealed: &[u8],
     ) -> Result<Datagram, Error> {
+        self.open_rtp_with_ecn(now, from, sealed, None)
+    }
+
+    pub fn open_rtp_with_ecn(
+        &mut self,
+        now: Instant,
+        from: SocketAddr,
+        sealed: &[u8],
+        ecn: Option<Ecn>,
+    ) -> Result<Datagram, Error> {
         self.check_source(from, sealed)?;
         let header = rtp_header(sealed, RTP_TAG_BYTES)?;
         let previous = self.highest(header.ssrc);
@@ -415,7 +426,8 @@ impl Association {
             .ok_or(Error::Binding)?
             .record(now, index, header.timestamp);
         self.received = self.received.checked_add(1).ok_or(Error::Exhausted)?;
-        self.collection.observe(now, header.ssrc, index, previous)?;
+        self.collection
+            .observe(now, header.ssrc, index, previous, ecn)?;
         self.schedule.rtp(now, header.ssrc);
         self.source_exhausted = index == MAX_SRTP_INDEX - 1;
         Ok(Datagram { index, bytes })

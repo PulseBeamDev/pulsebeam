@@ -87,13 +87,14 @@ impl Collection {
         ssrc: u32,
         index: u64,
         previous: Option<u64>,
+        ecn: Option<super::Ecn>,
     ) -> Result<(), Error> {
         let source = self.sources.get_mut(&ssrc).ok_or(Error::Binding)?;
         let receipt = Receipt {
             space: SpaceId(u64::from(ssrc)),
             packet: PacketId(index),
             arrived_at: now.saturating_duration_since(self.start),
-            ecn: None,
+            ecn,
             tag: 0,
         };
         source
@@ -171,7 +172,12 @@ impl Collection {
                 } else {
                     fresh = true;
                     statuses.push(Status::Received {
-                        ecn: 0,
+                        ecn: match receipt.ecn {
+                            None | Some(super::Ecn::NotEct) => 0,
+                            Some(super::Ecn::Ect1) => 1,
+                            Some(super::Ecn::Ect0) => 2,
+                            Some(super::Ecn::Ce) => 3,
+                        },
                         arrival_offset: ArrivalOffset::from_delay(age),
                     });
                 }

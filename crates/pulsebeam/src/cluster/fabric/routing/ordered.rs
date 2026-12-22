@@ -1,9 +1,10 @@
 //! Deliver a projection in order or synchronously remove the failed session.
 //! A new TLS generation never inherits the old generation's pending output.
 use super::super::{provision::Adjacency, session::Session};
+use super::udp::Endpoint;
 use super::{Body, Error, Input, Lease, Output, Routing, SessionLimits, Updates, demand};
 use pulsebeam_runtime::sync::{mpsc, oneshot};
-use std::{cell::RefCell, collections::VecDeque, num::NonZeroU16};
+use std::{cell::RefCell, collections::VecDeque, num::NonZeroU16, rc::Rc};
 
 pub(super) struct Writer {
     output: mpsc::Sender<Body>,
@@ -84,9 +85,10 @@ impl Routing {
         limit: NonZeroU16,
         mut emit: impl FnMut(Result<Updates, Error>),
     ) -> anyhow::Result<()> {
+        let endpoint = Rc::new(Endpoint::bind(adjacency).await?);
         adjacency
             .maintain(async |session, limits| {
-                Self::serve(owner, session, limits, limit, &mut emit).await
+                Self::serve(owner, session, limits, limit, &endpoint, &mut emit).await
             })
             .await
     }
@@ -96,6 +98,7 @@ impl Routing {
         mut session: Session,
         limits: SessionLimits,
         limit: NonZeroU16,
+        endpoint: &Rc<Endpoint>,
         emit: impl FnMut(Result<Updates, Error>),
     ) -> anyhow::Result<()> {
         let policy = session.policy();
@@ -114,6 +117,7 @@ impl Routing {
                 .attach(peer, limits.cost, association)
                 .map_err(|e| anyhow::anyhow!("Fabric activation: {e:?}"))?;
             router.writers.insert(key, writer);
+            router.endpoints.insert(key, endpoint.clone());
             (key, updates)
         };
         let mut lease = Lease { owner, key, emit };
@@ -126,12 +130,13 @@ impl Routing {
                 .map_err(|e| anyhow::anyhow!("Fabric replay: {e:?}"))?
         };
         (lease.emit)(Ok(initial));
+        let emit = RefCell::new(&mut lease.emit);
         let run = session.run(output, |body| {
             let updates = owner
                 .borrow_mut()
                 .submit(Input::Record(key, body))
                 .map_err(|e| anyhow::anyhow!("Fabric input: {e:?}"))?;
-            (lease.emit)(Ok(updates));
+            (emit.borrow_mut())(Ok(updates));
             anyhow::ensure!(
                 owner.borrow().writers.contains_key(&key),
                 "Fabric output fenced"
@@ -142,6 +147,7 @@ impl Routing {
             biased;
             _=closed=>anyhow::bail!("Fabric ordered output fenced (limit {limit})"),
             result=run=>result,
+            result=endpoint.drive(owner,key,|updates|(emit.borrow_mut())(Ok(updates)))=>result,
         }
     }
 }

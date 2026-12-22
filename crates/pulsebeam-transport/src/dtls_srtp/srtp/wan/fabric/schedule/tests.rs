@@ -219,6 +219,43 @@ fn suppression_bounds_idle_traffic_and_does_not_delay_early_feedback_or_flush_sp
 }
 
 #[test]
+fn protected_feedback_reports_socket_ecn_for_each_authenticated_arrival() {
+    use super::super::Ecn;
+    let start = Instant::now();
+    let mut tx = peer(Role::Client, start);
+    let mut rx = peer(Role::Server, start);
+    let binding = rx.allocate(start, Profile::Opus, false).unwrap();
+    tx.install(start, Direction::Send, binding).unwrap();
+    for mark in [
+        None,
+        Some(Ecn::NotEct),
+        Some(Ecn::Ect1),
+        Some(Ecn::Ect0),
+        Some(Ecn::Ce),
+    ] {
+        let wire = tx.seal_primary(start, binding.primary, original()).unwrap();
+        rx.open_rtp_with_ecn(start, rx.peer(), &wire.bytes, mark)
+            .unwrap();
+        assert!(
+            rx.open_rtp_with_ecn(start, rx.peer(), &wire.bytes, Some(Ecn::Ce))
+                .is_err()
+        );
+    }
+    let now = start + Duration::from_millis(40);
+    let wire = rx.poll_control(now, 0).unwrap().packet.unwrap();
+    let report = tx.open_rtcp(now, tx.peer(), &wire.bytes).unwrap();
+    let marks = report
+        .observations
+        .iter()
+        .map(|o| match o.status {
+            Status::Received { ecn, .. } => ecn,
+            Status::NotReceived => panic!(),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(marks, [0, 0, 1, 2, 3]);
+}
+
+#[test]
 fn only_unfilled_primary_transmission_gaps_trigger_one_nack() {
     let start = Instant::now();
     let mut tx = peer(Role::Client, start);

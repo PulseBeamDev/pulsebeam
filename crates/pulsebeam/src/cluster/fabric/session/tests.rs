@@ -285,6 +285,7 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() {
+    use crate::cluster::fabric::routing::SubmissionResult;
     use crate::cluster::fabric::{
         PublicationId,
         demand::forwarding::{Context, Destination},
@@ -300,7 +301,6 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
     };
     use pulsebeam_core::rtcp::ccfb::Status;
     use pulsebeam_runtime::sync::Notify;
-    use pulsebeam_transport::dtls_srtp::wan::fabric::Feedback;
     use std::{
         cell::{Cell, RefCell},
         net::UdpSocket,
@@ -370,7 +370,7 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
     .unwrap();
     let client = plan.adjacency(low, high, dial).unwrap();
     let server = plan.adjacency(high, low, listen).unwrap();
-    drop(listener);
+    drop((listener, left, right));
     let packet = Original {
         position: 1_u32.into(),
         profile: Profile::Opaque,
@@ -393,12 +393,13 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         };
         let first = router(low, &boots[0]);
         let second = router(high, &boots[1]);
-        let (tx, rx, home, leaf, origin, edge) = if reverse {
-            (&right, &left, second, first, &server, &client)
+        let (home, leaf, origin, edge) = if reverse {
+            (second, first, &server, &client)
         } else {
-            (&left, &right, first, second, &client, &server)
+            (first, second, &client, &server)
         };
-        let peer = rx.local_addr().unwrap();
+        let arrivals = RefCell::new(std::collections::VecDeque::new());
+        let observations = RefCell::new(Vec::new());
         let home_id = home.borrow().region().local().owner;
         let leaf_id = leaf.borrow().region().local().owner;
         let limit = NonZeroU16::new(8).unwrap();
@@ -408,6 +409,8 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
             for update in updates.0 {
                 match update {
                     Output::Local(_) => {}
+                    Output::Media(arrival) => arrivals.borrow_mut().push_back(arrival),
+                    Output::Observed(_, items) => observations.borrow_mut().extend(items),
                     Output::Publisher(publication, mask) => {
                         assert_eq!(publication, id);
                         publisher_mask.set(mask);
@@ -444,7 +447,7 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
                 progress.notified().await;
             }
             let child = home.borrow().region().session(leaf_id).unwrap();
-            let parent = leaf.borrow().region().session(home_id).unwrap();
+            assert!(leaf.borrow().region().session(home_id).is_some());
             assert_eq!(publisher_mask.get(), 0);
             assert!(leaf.borrow().demands().upstream(id).is_none());
             assert!(
@@ -483,16 +486,22 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
                         });
                 }
                 assert_eq!(pending.len(), 1);
-                home.borrow_mut()
-                    .protect(pending.pop().unwrap())
-                    .unwrap()
-                    .unwrap()
+                pending.pop().unwrap()
             };
-            let wire = send_original(1);
-            assert_eq!(tx.send_to(&wire.bytes, peer).unwrap(), wire.bytes.len());
-            let mut data = [0; 1232];
-            let (n, from) = rx.recv_from(&mut data).unwrap();
-            let arrival = leaf.borrow_mut().open(parent, from, &data[..n]).unwrap();
+            let receive = async || loop {
+                if let Some(arrival) = arrivals.borrow_mut().pop_front() {
+                    break arrival;
+                }
+                progress.notified().await;
+            };
+            let first = send_original(1);
+            let Some(SubmissionResult::Submitted { index, bytes }) =
+                home.borrow_mut().send(first).unwrap()
+            else {
+                panic!("first packet refused")
+            };
+            let arrival = receive().await;
+            assert_eq!(arrival.index(), index);
             {
                 let router = leaf.borrow();
                 let mut delivered = 0;
@@ -514,73 +523,41 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
                     });
                 assert_eq!(delivered, 1);
             }
-            let feedback = async || {
-                let mut data = [0; 1232];
-                loop {
-                    let (deadline, key) = leaf.borrow().control_deadline().unwrap();
-                    assert_eq!(key, parent);
-                    pulsebeam_runtime::time::sleep_until(deadline).await;
-                    let Some((address, packet)) =
-                        leaf.borrow_mut().poll_control(key, 42 << 16).unwrap()
-                    else {
-                        continue;
-                    };
-                    assert_eq!(
-                        rx.send_to(&packet.bytes, address).unwrap(),
-                        packet.bytes.len()
-                    );
-                    let (n, from) = tx.recv_from(&mut data).unwrap();
-                    let (report, updates) = home
-                        .borrow_mut()
-                        .open_control(child, from, &data[..n])
-                        .unwrap();
-                    assert!(updates.0.is_empty());
-                    if report.feedback.is_empty() {
-                        continue;
-                    }
+            while observations.borrow().is_empty() {
+                progress.notified().await;
+            }
+            {
+                let observed = observations.borrow();
+                assert_eq!(observed.len(), 1);
+                assert_eq!(
+                    (
+                        observed[0].index,
+                        observed[0].ssrc,
+                        observed[0].protected_bytes
+                    ),
+                    (index, arrival.ssrc, bytes)
+                );
+                assert!(matches!(observed[0].status, Status::Received { .. }));
+            }
 
-                    break report;
-                }
-            };
-            let report = feedback().await;
-            assert!(
-                matches!(report.feedback.as_slice(),[Feedback::Metric{ssrc,index,timestamp:42,status:Status::Received{..}}] if *ssrc==arrival.ssrc && *index==wire.index)
-            );
-            assert_eq!(report.observations.len(), 1);
-            assert_eq!(report.observations[0].protected_bytes, wire.bytes.len());
-
-            let lost = send_original(2);
+            // Withhold one committed send. The host must schedule a NACK
+            // and send the repair without any application feedback pump.
+            let held = send_original(2);
+            let lost = home.borrow_mut().protect(held).unwrap().unwrap();
             let next = send_original(3);
-            assert_eq!(tx.send_to(&next.bytes, peer).unwrap(), next.bytes.len());
-            let (n, from) = rx.recv_from(&mut data).unwrap();
-            leaf.borrow_mut().open(parent, from, &data[..n]).unwrap();
-            let report = feedback().await;
-            assert_eq!(
-                report.feedback,
-                [Feedback::Nack {
-                    ssrc: arrival.ssrc,
-                    index: lost.index
-                }]
-            );
-            let (address, repair) = home
-                .borrow_mut()
-                .repair(child, arrival.ssrc, lost.index, |size| {
-                    size <= Budget::MAX.bytes()
-                })
-                .unwrap()
-                .unwrap();
+            assert!(matches!(
+                home.borrow_mut().send(next).unwrap(),
+                Some(SubmissionResult::Submitted { .. })
+            ));
+            let third = receive().await;
+            assert_eq!(third.index(), lost.index.checked_add(1).unwrap());
+            let repaired = receive().await;
             assert!(
                 home.borrow_mut()
                     .repair(child, arrival.ssrc, lost.index, |_| true)
                     .unwrap()
                     .is_none()
             );
-            assert_eq!(
-                tx.send_to(&repair.bytes, address).unwrap(),
-                repair.bytes.len()
-            );
-            let (n, from) = rx.recv_from(&mut data).unwrap();
-            let repaired = leaf.borrow_mut().open(parent, from, &data[..n]).unwrap();
             assert_ne!(repaired.ssrc, arrival.ssrc);
             assert_eq!(
                 repaired.transmission.osn,
@@ -610,9 +587,11 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
                     });
                 assert_eq!(deliveries, 1);
             }
-            assert_eq!(tx.send_to(&lost.bytes, peer).unwrap(), lost.bytes.len());
-            let (n, from) = rx.recv_from(&mut data).unwrap();
-            let late = leaf.borrow_mut().open(parent, from, &data[..n]).unwrap();
+            assert!(matches!(
+                home.borrow().release_delayed(child, &lost),
+                Some(SubmissionResult::Submitted { .. })
+            ));
+            let late = receive().await;
             {
                 let router = leaf.borrow();
                 assert!(
@@ -621,6 +600,9 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
                         .is_none()
                 );
             }
+            let unsent = send_original(4);
+            let delayed = send_original(5);
+            let old_wire = home.borrow_mut().protect(delayed).unwrap().unwrap();
             local(Input::Release(viewer));
             while publisher_mask.get() != 0 {
                 progress.notified().await;
@@ -652,17 +634,41 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
             while publisher_mask.get() != 1 {
                 progress.notified().await;
             }
-            assert_ne!(
-                leaf.borrow()
-                    .demands()
-                    .upstream(id)
-                    .unwrap()
-                    .1
-                    .binding
-                    .unwrap()
-                    .primary,
-                arrival.ssrc
-            );
+            let replacement = leaf
+                .borrow()
+                .demands()
+                .upstream(id)
+                .unwrap()
+                .1
+                .binding
+                .unwrap()
+                .primary;
+            assert_ne!(replacement, arrival.ssrc);
+            assert!(home.borrow_mut().send(unsent).unwrap().is_none());
+            assert!(matches!(
+                home.borrow().release_delayed(child, &old_wire),
+                Some(SubmissionResult::Submitted { .. })
+            ));
+            let fresh = send_original(6);
+            assert!(matches!(
+                home.borrow_mut().send(fresh).unwrap(),
+                Some(SubmissionResult::Submitted { .. })
+            ));
+            let received = receive().await;
+            assert_eq!(received.ssrc, replacement);
+            let router = leaf.borrow();
+            consumer
+                .network(
+                    router.declarations(),
+                    router.demands(),
+                    &received,
+                    Budget::MAX,
+                )
+                .unwrap()
+                .visit(|destination, actual, _| {
+                    assert!(matches!(destination, Destination::Local));
+                    assert_eq!(actual.position, 6_u32.into());
+                });
         };
         timeout(Duration::from_secs(3),async {
             pulsebeam_runtime::select! {

@@ -197,6 +197,9 @@ impl Routing {
                 if !session.request_picture(now.into_std(), request) {
                     return;
                 }
+                if let Some(endpoint) = self.endpoints.get(&key) {
+                    endpoint.wake();
+                }
                 let queue = self.pictures.queued.entry(key).or_default();
                 if !pending {
                     queue.remove(&request);

@@ -174,6 +174,10 @@ impl Neighbor {
         })
     }
 
+    pub(super) fn policy(&self) -> Policy {
+        self.policy
+    }
+
     async fn dial(&self, local: std::net::IpAddr) -> Result<Session> {
         let Role::Dial(connector, name) = &self.role else {
             anyhow::bail!("higher router cannot dial")

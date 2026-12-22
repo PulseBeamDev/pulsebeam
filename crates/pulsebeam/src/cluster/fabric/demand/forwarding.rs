@@ -28,6 +28,15 @@ pub struct Arrival {
     datagram: Datagram,
 }
 
+impl std::fmt::Debug for Arrival {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Arrival")
+            .field("key", &self.key)
+            .field("ssrc", &self.ssrc)
+            .field("index", &self.index())
+            .finish_non_exhaustive()
+    }
+}
 impl Arrival {
     pub fn index(&self) -> u64 {
         self.datagram.index
@@ -52,6 +61,15 @@ impl Demands {
                 bytes,
             )
             .ok()?;
+        self.arrival(key, datagram, budget)
+    }
+
+    pub(in crate::cluster::fabric) fn arrival(
+        &self,
+        key: SessionKey,
+        datagram: Datagram,
+        budget: Budget,
+    ) -> Option<Arrival> {
         let ssrc = RtpPacket::parse(&datagram.bytes).ok()?.ssrc();
         let &id = self.incoming.get(&(key, ssrc))?;
         let binding = self.upstream(id)?.1.binding?;
