@@ -87,6 +87,9 @@ impl Routing {
         packet: Original<'_>,
         submit: impl FnMut(Recipient, Original<'_>),
     ) -> Result<Updates, Error> {
+        self.budget
+            .packet_len(packet, false)
+            .map_err(Error::InvalidPacket)?;
         let mut updates = Updates::default();
         self.forward(id, Ingress::Publisher(packet), submit, &mut updates);
         self.dispatch(updates)

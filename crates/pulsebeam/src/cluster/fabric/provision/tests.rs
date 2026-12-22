@@ -198,12 +198,12 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
             consumer: viewer,
             output: viewer,
         };
-        let image = |position: u32| {
+        let image = |position: u32, marker| {
             FabricPacket::new(
                 Header {
                     profile: Profile::Opaque,
                     position: position.into(),
-                    marker: true,
+                    marker,
                     timestamp: 4,
                 },
                 &[],
@@ -212,7 +212,7 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
             .unwrap()
             .copy_payload()
         };
-        let packet = image(1);
+        let packet = image(1, true);
         let mask = std::cell::Cell::new(0);
         let visible = std::cell::Cell::new(false);
         let subscribe =
@@ -280,6 +280,23 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         host.submit(origin, Input::Acquire(viewer, subscribe(viewer)), &mut emit)
             .unwrap();
         assert_eq!(mask.get(), 1);
+        // A client fragment is not an opaque Fabric datagram. Refuse it
+        // before either branch spends the position of the next valid image.
+        assert!(matches!(
+            host.originate(origin, publication, &image(1, false), &mut emit),
+            Err(crate::cluster::fabric::routing::Error::InvalidPacket(
+                pulsebeam_core::fabric::WireError::Header
+            ))
+        ));
+        let oversized = FabricPacket::new(packet.header(), &[], [0u8; 1193].as_slice())
+            .unwrap()
+            .copy_payload();
+        assert!(matches!(
+            host.originate(origin, publication, &oversized, &mut emit),
+            Err(crate::cluster::fabric::routing::Error::InvalidPacket(
+                pulsebeam_core::fabric::WireError::Oversize
+            ))
+        ));
         host.originate(origin, publication, &packet, &mut emit)
             .unwrap();
         host.submit(origin, Input::Release(viewer), &mut emit)
@@ -293,7 +310,7 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         assert_eq!(mask.get(), 1);
         host.originate(origin, publication, &packet, &mut emit)
             .unwrap();
-        host.originate(origin, publication, &image(2), &mut emit)
+        host.originate(origin, publication, &image(2, true), &mut emit)
             .unwrap();
         host.submit(leaf, Input::Release(late_join), &mut emit)
             .unwrap();

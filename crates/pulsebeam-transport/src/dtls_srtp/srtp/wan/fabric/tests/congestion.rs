@@ -130,6 +130,14 @@ fn primary_and_one_shot_repair_share_path_debt_without_spending_refused_indices(
     let (mut tx, mut rx, a, _) = pair(now, true);
     let id = a.primary;
     let packet = original(&[7; 1150]);
+    let wrong = Original {
+        profile: Profile::Opus,
+        ..packet
+    };
+    assert!(matches!(
+        tx.submit_primary(now, id, wrong),
+        Err(Error::Binding)
+    ));
     let lost = tx.submit_primary(now, id, packet).unwrap().unwrap();
     let next = tx.submit_primary(now, id, packet).unwrap().unwrap();
     rx.open_rtp(now, rx.peer(), &next.bytes).unwrap();

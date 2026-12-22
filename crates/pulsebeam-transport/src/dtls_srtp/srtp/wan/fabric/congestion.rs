@@ -289,9 +289,14 @@ impl Association {
         let bytes = self
             .limits
             .packet_budget
-            .protected_len(packet.dd, packet.payload.len(), false)
+            .packet_len(packet, false)
             .map_err(|_| Error::Binding)?;
-        if !self.bindings.contains_key(&primary) || self.role.owns(primary) {
+        if self.role.owns(primary)
+            || self
+                .bindings
+                .get(&primary)
+                .is_none_or(|binding| binding.profile != packet.profile)
+        {
             return Err(Error::Binding);
         }
         if self.reserve_media(now, primary, bytes).is_err() {

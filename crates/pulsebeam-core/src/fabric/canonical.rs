@@ -166,6 +166,15 @@ impl Budget {
         Ok(Sizes { primary, repair })
     }
 
+    /// Validate a normalized original before spending admission or pacing state.
+    pub fn packet_len(self, packet: Original<'_>, repair: bool) -> Result<usize, WireError> {
+        packet.profile.payload_types()?;
+        if packet.profile == Profile::Opaque && !packet.marker {
+            return Err(WireError::Header);
+        }
+        self.protected_len(packet.dd, packet.payload.len(), repair)
+    }
+
     pub fn protected_len(
         self,
         dd: Dependencies<'_>,
@@ -229,14 +238,11 @@ impl Binding {
         if packet.profile != self.profile {
             return Err(WireError::PayloadType);
         }
-        if self.profile == Profile::Opaque && !packet.marker {
-            return Err(WireError::Header);
-        }
         let repair = tx.osn.is_some();
         let (ssrc, pt) = self.stream(repair)?;
         let dd = packet.dd;
         let size = budget
-            .protected_len(dd, packet.payload.len(), repair)?
+            .packet_len(packet, repair)?
             .strict_sub(SRTP_GCM_TAG_BYTES);
         let length = u8::try_from(dd.bytes.len()).map_err(|_| WireError::ExtensionValue)?;
         let words =

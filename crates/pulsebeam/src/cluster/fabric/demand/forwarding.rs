@@ -255,9 +255,7 @@ impl Context {
         {
             return None;
         }
-        budget
-            .protected_len(packet.dd, packet.payload.len(), false)
-            .ok()?;
+        budget.packet_len(packet, false).ok()?;
         self.admitted
             .record(packet.position.get())
             .then_some(Dispatch {
