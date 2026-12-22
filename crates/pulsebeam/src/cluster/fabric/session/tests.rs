@@ -13,6 +13,14 @@ fn neighbors(
     wrong_server: bool,
 ) -> Result<(Neighbor, Neighbor)> {
     let (dial, listen, _) = identities(wrong_client, wrong_server)?;
+    with_identities(remote, dial, listen)
+}
+
+fn with_identities(
+    remote: SocketAddr,
+    dial: Identity,
+    listen: Identity,
+) -> Result<(Neighbor, Neighbor)> {
     let client = Router {
         id: NonZeroU64::new(10).context("nonzero fixture")?,
         udp_port: NonZeroU16::new(5000).context("nonzero fixture")?,
@@ -1187,6 +1195,58 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             assert_eq!(Boot::allocate(dir.path()).unwrap().generation, 3);
         }
     }
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn client_certificate_expiry_bounds_both_roles_and_cancels_protected_media() {
+    use std::time::SystemTime;
+    let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issue = |expiry| {
+        let (dial, listen, _) = fixture::issue_identities(false, false, Some(expiry))?;
+        with_identities(addr, dial, listen)
+    };
+    assert!(issue(SystemTime::now() - Duration::from_secs(60)).is_err());
+    let (client, server) = issue(SystemTime::now() + Duration::from_secs(600)).unwrap();
+    assert_eq!(client.not_after, server.not_after);
+    let (a, b) = pair(&listener, &client, &server).await;
+    let mut a = a.unwrap();
+    let mut b = b.unwrap();
+    // Expiry, not silence, must retire the active client. Keep the peer
+    // connected and delay its exporter until after the same credential lapses.
+    a.policy.idle = Duration::from_secs(700);
+    a.policy.silence = Duration::from_secs(800);
+    b.policy.silence = a.policy.silence;
+    pulsebeam_runtime::time::pause();
+    let remaining = a.expires.duration_since(Instant::now());
+    assert!((Duration::from_secs(540)..=Duration::from_secs(600)).contains(&remaining));
+    let (_keep, rx) = mpsc::channel(1);
+    let (held, mut cancelled) = pulsebeam_runtime::sync::oneshot::channel::<()>();
+    let error = a
+        .run_protected(
+            2,
+            4,
+            Reporting::new(NonZeroU64::new(100_000).unwrap(), 1, 120).unwrap(),
+            rx,
+            |_| Ok(()),
+            async move |_| {
+                let _held = held;
+                std::future::pending().await
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Fabric credential expired");
+    assert_eq!(client.slot.available_permits(), 1);
+    assert!(matches!(
+        cancelled.try_recv(),
+        Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
+    ));
+    pulsebeam_runtime::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        b.export_srtp(&mut [0; 56]).unwrap_err().to_string(),
+        "Fabric credential expired"
+    );
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]

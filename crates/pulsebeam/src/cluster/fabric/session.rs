@@ -113,6 +113,7 @@ impl ClientCertVerifier for ClientPin {
 
 pub struct Neighbor {
     policy: Policy,
+    not_after: std::time::SystemTime,
     role: Role,
     #[allow(
         clippy::disallowed_types,
@@ -138,6 +139,10 @@ impl Neighbor {
             "invalid peer address"
         );
         ensure!(!identity.peer_leaf.is_empty(), "missing peer identity");
+        let not_after = lifecycle::not_after(&identity.chain)?.min(lifecycle::not_after(
+            std::slice::from_ref(&identity.peer_leaf),
+        )?);
+        lifecycle::expiry(not_after)?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let roots = Arc::new(identity.roots);
         let versions = &[&rustls::version::TLS13];
@@ -173,6 +178,7 @@ impl Neighbor {
         Ok(Self {
             role,
             policy,
+            not_after,
             slot: Arc::new(Semaphore::new(1)),
         })
     }
@@ -224,6 +230,12 @@ impl Neighbor {
             .context("setup deadline overflow")?;
         lifecycle::before(deadline, "Fabric setup expired")?;
         let (stream, inbound) = exchange(policy, deadline, connect).await?;
+        let peer = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .context("missing peer chain")?;
+        let expires = lifecycle::expiry(self.not_after.min(lifecycle::not_after(peer)?))?;
         let activated = Instant::now();
         lifecycle::before(deadline, "Fabric setup expired")?;
         Ok(Session {
@@ -231,6 +243,7 @@ impl Neighbor {
             inbound,
             policy,
             activated,
+            expires,
             exported: false,
             _slot: slot,
         })
@@ -267,6 +280,7 @@ pub struct Session {
     inbound: Inbound,
     policy: Policy,
     activated: Instant,
+    pub(super) expires: Instant,
     exported: bool,
     _slot: OwnedSemaphorePermit,
 }
@@ -301,6 +315,7 @@ fn exporter_context(client: Router, server: Router) -> [u8; 24] {
 impl Session {
     /// Export into the association owner's buffer exactly once, in TLS role order.
     fn export_srtp(&mut self, output: &mut [u8; 56]) -> Result<()> {
+        ensure!(Instant::now() < self.expires, "Fabric credential expired");
         ensure!(
             !self.exported && Instant::now().duration_since(self.activated) < self.policy.silence,
             "association unavailable"
@@ -384,15 +399,15 @@ impl Session {
         output: mpsc::Receiver<Body>,
         apply: impl FnMut(Body) -> Result<()>,
     ) -> Result<()> {
-        control(
-            &mut self.stream,
-            self.policy,
-            self.activated,
-            &mut self.inbound,
-            output,
-            apply,
-        )
-        .await
+        ensure!(Instant::now() < self.expires, "Fabric credential expired");
+        pulsebeam_runtime::select! {
+            biased;
+            _ = pulsebeam_runtime::time::sleep_until(self.expires) =>
+                anyhow::bail!("Fabric credential expired"),
+            result = control(
+                &mut self.stream, self.policy, self.activated, &mut self.inbound, output, apply,
+            ) => result,
+        }
     }
 }
 

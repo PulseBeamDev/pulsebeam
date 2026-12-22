@@ -70,6 +70,7 @@ uuid = "1.23.2"
 prost = "0.14.4"
 rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs"] }
+x509-parser = { version = "0.18", default-features = false }
 tokio-stream = "0.1.18"
 tonic = { version = "0.14.9", default-features = false, features = ["codegen", "router", "transport", "tls-aws-lc"] }
 tonic-prost = "0.14.9"

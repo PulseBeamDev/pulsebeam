@@ -3833,6 +3833,7 @@ dependencies = [
  "utoipa",
  "uuid",
  "vstd",
+ "x509-parser",
  "zeroize",
 ]
 

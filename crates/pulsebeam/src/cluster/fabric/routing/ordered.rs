@@ -112,6 +112,7 @@ impl Routing {
         let association = session
             .association(limits.active_ssrcs, limits.epoch_ssrcs, limits.reporting)?
             .with_egress(limits.egress);
+        endpoint.expires.set(session.expires);
         let (writer, output, mut closed) = Writer::new(limit);
         let (key, updates) = {
             let mut router = owner.borrow_mut();

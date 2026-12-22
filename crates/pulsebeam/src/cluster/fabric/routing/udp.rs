@@ -26,6 +26,7 @@ pub(super) struct Endpoint {
     remote: SocketAddr,
     changed: Notify,
     mtu_failed: Cell<bool>,
+    pub(super) expires: Cell<Instant>,
     origin: Instant,
 }
 
@@ -50,6 +51,7 @@ impl Endpoint {
             remote: SocketAddr::new(policy.remote.ip(), policy.peer.udp_port.get()),
             changed: Notify::new(),
             mtu_failed: Cell::new(false),
+            expires: Cell::new(Instant::now()),
             origin: Instant::now(),
         })
     }
@@ -71,6 +73,10 @@ impl Endpoint {
     fn send(&self, packet: &Datagram) -> SubmissionResult {
         if self.mtu_failed.get() {
             return SubmissionResult::Mtu;
+        }
+        // A publisher can run before the control timer is polled.
+        if Instant::now() >= self.expires.get() {
+            return SubmissionResult::Failed;
         }
         let report = self
             .socket
@@ -188,6 +194,10 @@ impl Endpoint {
     ) -> anyhow::Result<()> {
         loop {
             self.check_path()?;
+            anyhow::ensure!(
+                Instant::now() < self.expires.get(),
+                "Fabric credential expired"
+            );
             let deadline = owner
                 .borrow()
                 .sessions
@@ -207,6 +217,7 @@ impl Endpoint {
                 _=self.changed.notified()=>{}
                 ready=poll_fn(|cx|self.socket.borrow().poll_readable(cx))=>{
                     ready?;
+                    anyhow::ensure!(Instant::now() < self.expires.get(), "Fabric credential expired");
                     let updates=self.receive(&mut owner.borrow_mut(),key)?;
                     if !updates.0.is_empty(){emit(updates);}
                 }

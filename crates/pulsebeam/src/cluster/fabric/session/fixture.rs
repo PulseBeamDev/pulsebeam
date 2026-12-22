@@ -11,6 +11,14 @@ pub(super) fn identities(
     wrong_client: bool,
     wrong_server: bool,
 ) -> Result<(Identity, Identity, String)> {
+    issue_identities(wrong_client, wrong_server, None)
+}
+
+pub(super) fn issue_identities(
+    wrong_client: bool,
+    wrong_server: bool,
+    client_expiry: Option<std::time::SystemTime>,
+) -> Result<(Identity, Identity, String)> {
     let mut ca = CertificateParams::default();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let key = KeyPair::generate()?;
@@ -21,6 +29,11 @@ pub(super) fn identities(
     let issue = |usage| -> Result<_> {
         let key = KeyPair::generate()?;
         let mut params = CertificateParams::new(vec!["neighbor.test".into()])?;
+        if matches!(usage, ExtendedKeyUsagePurpose::ClientAuth)
+            && let Some(expiry) = client_expiry
+        {
+            params.not_after = expiry.into();
+        }
         params.extended_key_usages.push(usage);
         let cert = params.signed_by(&key, &issuer)?;
         Ok((

@@ -1,12 +1,42 @@
 //! A provisioned adjacency owns one attempt at a time. Cancellation drops
 //! the active session (including its routing lease) or the pending retry.
 use super::{Duration, Instant, Neighbor, Result, Role, Session, SocketAddr};
+use anyhow::Context;
 use pulsebeam_runtime::{
     net::tcp::{self, TcpListener},
     rand::{RngCore, os_rng},
     time::sleep,
 };
+use rustls::pki_types::CertificateDer;
 use std::io::{self, ErrorKind};
+use std::time::SystemTime;
+
+// WebPKI validates the chain at handshake. Its verdict does not schedule
+// retirement of a live TLS stream or the SRTP keys exported from it.
+pub(super) fn not_after(chain: &[CertificateDer<'_>]) -> Result<SystemTime> {
+    let mut earliest = None;
+    for der in chain {
+        let (rest, cert) = x509_parser::parse_x509_certificate(der)
+            .map_err(|_| anyhow::anyhow!("invalid Fabric certificate"))?;
+        anyhow::ensure!(rest.is_empty(), "trailing Fabric certificate data");
+        let seconds = u64::try_from(cert.validity().not_after.timestamp())?;
+        earliest = Some(seconds.min(earliest.unwrap_or(seconds)));
+    }
+    SystemTime::UNIX_EPOCH
+        .checked_add(Duration::from_secs(earliest.context("empty Fabric chain")?))
+        .context("Fabric certificate expiry overflow")
+}
+
+pub(super) fn expiry(not_after: SystemTime) -> Result<Instant> {
+    let now = Instant::now();
+    let remaining = not_after
+        .duration_since(SystemTime::now())
+        .ok()
+        .filter(|d| !d.is_zero())
+        .context("Fabric credential expired")?;
+    now.checked_add(remaining)
+        .context("Fabric credential deadline overflow")
+}
 
 pub(super) fn timeout(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::TimedOut, message)
