@@ -4,6 +4,9 @@ use crate::cluster::fabric::{
     topology::{Attachment, Roster},
 };
 
+const P: PublicationId =
+    PublicationId::from_bytes(0x019a01bd1e2770008000000000000001_u128.to_be_bytes());
+
 fn publication(key: &str) -> Declare {
     Declare {
         declaration_id: 1,
@@ -12,7 +15,7 @@ fn publication(key: &str) -> Declare {
         key: key.into(),
         primary_pt: 96,
         present: true,
-        publication_id: vec![1; 16],
+        publication_id: P.as_bytes().to_vec(),
         ingress: 0,
     }
 }
@@ -64,11 +67,11 @@ fn whole_key_and_exact_publication_filters_are_independent() {
     for invalid in ["", "/cam", "cam/", "a//b", "ab**c", "***", "a\0b"] {
         assert!(Selector::new("a".into(), invalid.into(), None).is_err());
     }
-    assert!(Selector::new("a".into(), "robot/*".into(), Some([1; 16])).is_err());
+    assert!(Selector::new("a".into(), "robot/*".into(), Some(P)).is_err());
     assert!(Selector::new("a".repeat(129), "cam".into(), None).is_err());
     assert!(Selector::new("a".into(), "é".repeat(513), None).is_err());
     assert!(Selector::new("a".repeat(128), "é".repeat(512), None).is_ok());
-    let exact = Selector::new("a".into(), "robot/cam".into(), Some([1; 16])).unwrap();
+    let exact = Selector::new("a".into(), "robot/cam".into(), Some(P)).unwrap();
     let p = publication("robot/cam");
     assert!(exact.matches(&p));
     assert!(!exact.matches(&Declare {

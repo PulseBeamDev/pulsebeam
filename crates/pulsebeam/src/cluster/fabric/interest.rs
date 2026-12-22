@@ -2,7 +2,7 @@
 //! not permission to install a media binding.
 
 use super::{
-    Declare, Interest,
+    Declare, Interest, PublicationId,
     topology::{Region, SessionKey},
     valid_name,
 };
@@ -27,16 +27,18 @@ pub enum Error {
 pub struct Selector {
     namespace: String,
     expression: String,
-    publication: Option<[u8; 16]>,
+    publication: Option<PublicationId>,
 }
 
 impl Selector {
     pub fn new(
         namespace: String,
         expression: String,
-        publication: Option<[u8; 16]>,
+        publication: Option<PublicationId>,
     ) -> Result<Self, Error> {
-        if !valid_name(&namespace, &expression, publication.is_none()) {
+        if !valid_name(&namespace, &expression, publication.is_none())
+            || publication.is_some_and(|id| super::publication_id(id.as_bytes()).is_none())
+        {
             return Err(Error::Invalid);
         }
         Ok(Self {
@@ -50,7 +52,7 @@ impl Selector {
         self.namespace == publication.namespace_id
             && self
                 .publication
-                .is_none_or(|id| id.as_slice() == publication.publication_id)
+                .is_none_or(|id| id.as_bytes().as_slice() == publication.publication_id)
             && valid_name(&publication.namespace_id, &publication.key, false)
             && glob(
                 self.expression.split('/'),
@@ -100,7 +102,7 @@ pub enum Port {
 }
 
 impl Port {
-    fn live(self, region: &Region) -> bool {
+    pub(super) fn live(self, region: &Region) -> bool {
         match self {
             Self::Peer(key) => region.session(key.peer()) == Some(key),
             Self::Handoff(remote) => region.local().attachment.binary_search(&remote).is_ok(),
@@ -123,7 +125,7 @@ impl Claim {
             publication_id: self
                 .selector
                 .publication
-                .map_or_else(Vec::new, |id| id.to_vec()),
+                .map_or_else(Vec::new, |id| id.as_bytes().to_vec()),
             present,
         }
     }
@@ -199,12 +201,7 @@ impl Interests {
         let publication = if record.publication_id.is_empty() {
             None
         } else {
-            Some(
-                record
-                    .publication_id
-                    .try_into()
-                    .map_err(|_| Error::Invalid)?,
-            )
+            Some(super::publication_id(&record.publication_id).ok_or(Error::Invalid)?)
         };
         let selector = Selector::new(record.namespace_id, record.expression, publication)?;
         if matches!(source, Port::Peer(_))

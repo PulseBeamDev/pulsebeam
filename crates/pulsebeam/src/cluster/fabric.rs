@@ -3,8 +3,9 @@
 use std::num::{NonZeroU16, NonZeroU64};
 
 use prost::Message;
-use pulsebeam_core::fabric::canonical::Budget;
+use pulsebeam_core::{fabric::canonical::Budget, identity::PublicationId};
 
+pub mod declaration;
 pub mod interest;
 pub mod session;
 pub mod topology;
@@ -28,6 +29,23 @@ pub enum Error {
     InvalidInterest,
     InvalidDeclare,
     InvalidDemand,
+}
+
+fn publication_id(bytes: &[u8]) -> Option<PublicationId> {
+    PublicationId::try_from_bytes(bytes.try_into().ok()?).ok()
+}
+
+impl Declare {
+    fn validate(&self) -> Result<PublicationId, Error> {
+        if self.declaration_id == 0
+            || self.origin == 0
+            || !(96..=127).contains(&self.primary_pt)
+            || !valid_name(&self.namespace_id, &self.key, false)
+        {
+            return Err(Error::InvalidDeclare);
+        }
+        publication_id(&self.publication_id).ok_or(Error::InvalidDeclare)
+    }
 }
 
 fn ordered(ids: &[u64]) -> bool {
@@ -83,17 +101,11 @@ fn validate(body: &Body) -> Result<(), Error> {
         Body::Alive(_) => Ok(()),
         Body::Links(l) => l.validate(),
         Body::Interest(i) => (i.owner != 0
-            && matches!(i.publication_id.len(), 0 | 16)
+            && (i.publication_id.is_empty() || publication_id(&i.publication_id).is_some())
             && valid_name(&i.namespace_id, &i.expression, i.publication_id.is_empty()))
         .then_some(())
         .ok_or(Error::InvalidInterest),
-        Body::Declare(d) => (d.declaration_id != 0
-            && d.origin != 0
-            && d.publication_id.len() == 16
-            && (96..=127).contains(&d.primary_pt)
-            && valid_name(&d.namespace_id, &d.key, false))
-        .then_some(())
-        .ok_or(Error::InvalidDeclare),
+        Body::Declare(d) => d.validate().map(|_| ()),
         Body::Demand(d) => (d.declaration_id != 0)
             .then_some(())
             .ok_or(Error::InvalidDemand),

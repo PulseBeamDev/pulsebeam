@@ -140,7 +140,9 @@ fn structural_rules_apply_to_decoded_values_in_both_directions() {
     let declare = Declare {
         declaration_id: 1,
         origin: 1,
-        publication_id: vec![1; 16],
+        publication_id: 0x019a01bd1e2770008000000000000001_u128
+            .to_be_bytes()
+            .to_vec(),
         namespace_id: "room".into(),
         key: "robot/camera".into(),
         primary_pt: 127,
@@ -165,8 +167,12 @@ fn structural_rules_apply_to_decoded_values_in_both_directions() {
             ..links
         }),
         Body::Interest(Interest {
-            publication_id: vec![1; 16],
+            publication_id: declare.publication_id.clone(),
             ..interest
+        }),
+        Body::Declare(Declare {
+            publication_id: vec![1; 16],
+            ..declare.clone()
         }),
         Body::Declare(Declare {
             key: "a/**".into(),
