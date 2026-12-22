@@ -825,6 +825,11 @@ impl Connection {
             }
         } else if receiver.direct.remove(&authority.id()).is_none()
             || receiver.direct.values().any(crate::fabric::Match::is_live)
+            // Waiting would make the client discard the installed channel's
+            // receive state. Its first replacement packet can beat a later
+            // Live observation on the independent control stream.
+            || matches!(&receiver.transport, ReceiveTransport::Sctp { paused: Some(channel), .. }
+                if channel.owner.is_live() && grant.belongs_to(&channel.owner))
         {
             return;
         }

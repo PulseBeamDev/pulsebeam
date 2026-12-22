@@ -1133,6 +1133,11 @@ async fn exercise_member_data_match(
             // replacement overtake the endpoint's pending sweep.
             if index != 1 {
                 drop(owner.settle_direct_installs());
+                assert_eq!(
+                    fabric_observation(control, owner, Some(track)),
+                    None,
+                    "supply loss must not withdraw the continuing DATA channel"
+                );
                 assert!(matches!(
                     owner.transport.data_channel_installation(installation),
                     Some(pulsebeam_rtc::DataChannelInstallationState::Open { .. })
