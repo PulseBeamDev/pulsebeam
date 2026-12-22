@@ -393,7 +393,7 @@ pub(crate) fn issue_control_identities(root: &Path, dirs: [&Path; 2]) {
     }
 }
 
-fn actor(publishers: Option<cluster::fabric::provision::Registrar>) -> ControllerActor {
+pub(crate) fn actor(publishers: Option<cluster::fabric::provision::Registrar>) -> ControllerActor {
     let (command_tx, _commands) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
     ControllerActor::new(
         pulsebeam_runtime::rand::seeded_rng(50),

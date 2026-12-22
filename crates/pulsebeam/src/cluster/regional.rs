@@ -124,7 +124,7 @@ enum Handshake {
 }
 
 #[derive(Clone)]
-enum Sessions {
+pub(crate) enum Sessions {
     Exact(mpsc::Sender<PeerControl>),
     Boot(mpsc::Sender<BootSession>),
 }
@@ -429,7 +429,7 @@ impl Adjacency {
             .await
     }
 
-    async fn run_adjacency(
+    pub(crate) async fn run_adjacency(
         self,
         origin: Instant,
         sessions: Sessions,

@@ -74,18 +74,14 @@ impl BoundMember<'_> {
         #[cfg(feature = "sim")]
         let _ = origin;
         let admissions = if let Some(boot) = self.enrollment {
-            #[cfg(feature = "sim")]
-            if let Some(report) = report.take() {
-                let _ = report.send(SimRegionalBoot {
-                    generation: boot.member.generation,
-                    boot_id: boot.boot_id,
-                });
-            }
             let (tx, rx) = mpsc::channel(self.peers.len());
             Some((boot, tx, rx))
         } else {
             None
         };
+        // An earlier neighbor must not authenticate while a later pin or
+        // receipt authority can still invalidate the roster.
+        let mut drivers = Vec::with_capacity(self.peers.len());
         for (spec, port) in self.peers {
             #[cfg(not(feature = "sim"))]
             let sessions = {
@@ -96,20 +92,21 @@ impl BoundMember<'_> {
                 )
                 .await
                 .context("initializing ownership control")?;
-                if let Some((_, tx, _)) = &admissions {
-                    tasks.spawn(adjacency.run_boot(origin, tx.clone(), shutdown.child_token()));
-                    None
+                use crate::cluster::regional::Sessions;
+                let (delivery, sessions) = if let Some((_, tx, _)) = &admissions {
+                    (Sessions::Boot(tx.clone()), None)
                 } else {
                     let (tx, rx) = mpsc::channel(1);
-                    tasks.spawn(adjacency.run(origin, tx, shutdown.child_token()));
-                    Some(rx)
-                }
+                    (Sessions::Exact(tx), Some(rx))
+                };
+                drivers.push(adjacency.run_adjacency(origin, delivery, shutdown.child_token()));
+                sessions
             };
             #[cfg(feature = "sim")]
             let sessions = match (port, &admissions) {
                 (OwnershipPort::Exact(sessions), None) => Some(sessions),
                 (OwnershipPort::Enrolled(sessions), Some((_, tx, _))) => {
-                    tasks.spawn(run_sim_enrolled_sessions(
+                    drivers.push(run_sim_enrolled_sessions(
                         spec.remote.0,
                         sessions,
                         tx.clone(),
@@ -125,7 +122,17 @@ impl BoundMember<'_> {
             drop(tx);
             let (admitted, results) = mpsc::channel(rx.max_capacity());
             controller.set_regional_boot_admissions(results)?;
+            #[cfg(feature = "sim")]
+            if let Some(report) = report.take() {
+                let _ = report.send(SimRegionalBoot {
+                    generation: boot.member.generation,
+                    boot_id: boot.boot_id,
+                });
+            }
             tasks.spawn(boot.admit_sessions(rx, admitted, None, shutdown.child_token()));
+        }
+        for driver in drivers {
+            tasks.spawn(driver);
         }
         Ok(())
     }

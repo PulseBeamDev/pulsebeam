@@ -227,6 +227,71 @@ fn observed(
     PublicationId::try_from_bytes(record.publication_id.as_slice().try_into().ok()?).ok()
 }
 
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn a_rejected_ownership_roster_starts_no_neighbor_driver() -> Result<()> {
+    use crate::cluster::ReceiptPeer;
+    use crate::control::controller::peer_ownership::provisioned::tests::{
+        actor, control_ports, issue_control_identities,
+    };
+    use pulsebeam_core::auth::ApiSigningKey;
+    let root = tempfile::tempdir()?;
+    let dirs = ["a", "b"].map(|name| root.path().join(name));
+    let paths = dirs.each_ref().map(std::path::PathBuf::as_path);
+    issue_control_identities(root.path(), paths);
+    let [a, b] = loopback_pair(paths, "stage".into(), NonZeroUsize::MIN, false).await?;
+    let (local, remote) = if a.boot().node_id() < b.boot().node_id() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    let spec = || ReceiptPeer {
+        local: (
+            local.boot().node_id(),
+            NonZeroU64::try_from(local.boot().generation()).unwrap(),
+        ),
+        remote: (
+            remote.boot().node_id(),
+            NonZeroU64::try_from(remote.boot().generation()).unwrap(),
+        ),
+        authority_epoch: [4; 16],
+        receipt_key: ApiSigningKey::from_seed([11; 32]),
+        peer_receipt_key: ApiSigningKey::from_seed([12; 32]).public_key(),
+    };
+    let listener = bind_tcp_listener("[::1]:0".parse()?).await?;
+    let remote_listener = bind_tcp_listener("[::1]:0".parse()?).await?;
+    let [port, _] = control_ports(
+        root.path(),
+        paths,
+        [listener.local_addr()?, remote_listener.local_addr()?],
+    );
+    let mut broken = port.clone();
+    broken.peer_certificate_der = root.path().join("missing.der");
+    for (second, reason) in [
+        (broken, "initializing ownership control"),
+        (port.clone(), "invalid additional receipt authority"),
+    ] {
+        let member = BoundMember {
+            host: local,
+            peers: vec![(spec(), port.clone()), (spec(), second)],
+            enrollment: None,
+        };
+        member.validate()?;
+        let mut controller = actor(Some(local.registrar().unwrap()));
+        let mut tasks = JoinSet::new();
+        let result = member
+            .start_ownership(
+                &mut controller,
+                &mut tasks,
+                pulsebeam_runtime::time::Instant::now(),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(result.unwrap_err().to_string(), reason);
+        assert!(tasks.is_empty());
+    }
+    Ok(())
+}
+
 async fn exchange(enrolled: bool) -> Result<()> {
     use crate::cluster::{ReceiptPeer, fabric::provision::Host as MemberHost};
     use crate::control::controller::peer_ownership::provisioned::tests::{
