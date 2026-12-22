@@ -288,7 +288,11 @@ struct Windows {
 }
 
 enum Stream {
-    Send { first: u64, counter: Counter },
+    Send {
+        first: u64,
+        anchor: u64,
+        counter: Counter,
+    },
     Receive(Box<Receipts<64>>),
 }
 
@@ -310,8 +314,10 @@ impl Windows {
                 let mut random = [0; 2];
                 getrandom::fill(&mut random).map_err(|_| Error::Exhausted)?;
                 let counter = Counter::new(u16::from_be_bytes(random));
+                let first = counter.peek().ok_or(Error::Exhausted)?;
                 Stream::Send {
-                    first: counter.peek().ok_or(Error::Exhausted)?,
+                    first,
+                    anchor: first,
                     counter,
                 }
             }
@@ -345,7 +351,7 @@ impl Windows {
     }
 
     fn sent_index(&self, ssrc: u32, sequence: u16) -> Option<u64> {
-        let Stream::Send { counter, first } = self.entries.get(&ssrc)?.as_ref()? else {
+        let Stream::Send { counter, first, .. } = self.entries.get(&ssrc)?.as_ref()? else {
             return None;
         };
         let highest = counter.peek().unwrap_or(1 << 48).checked_sub(1)?;
@@ -384,10 +390,16 @@ impl Windows {
 
     #[cfg(test)]
     fn seed(&mut self, ssrc: NonZeroU32, index: u64) {
-        let Some(Stream::Send { counter, first }) = self.active_mut(ssrc.get()) else {
+        let Some(Stream::Send {
+            counter,
+            first,
+            anchor,
+        }) = self.active_mut(ssrc.get())
+        else {
             panic!("not installed")
         };
         *first = index;
+        *anchor = index;
         *counter = Counter::at(index);
     }
 }

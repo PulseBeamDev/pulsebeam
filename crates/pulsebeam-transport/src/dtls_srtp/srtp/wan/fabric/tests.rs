@@ -196,6 +196,8 @@ fn srtcp_uses_the_full_provisioned_ceiling_and_rejects_failed_authentication() {
     }
 }
 
+mod correlation;
+
 #[test]
 fn committed_protection_attempts_exhaust_the_whole_direction() {
     let rr = [

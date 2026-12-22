@@ -12,6 +12,9 @@ use pulsebeam_core::fabric::{
 };
 use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroU32};
 
+mod correlation;
+pub use correlation::{Control, Feedback};
+
 #[cfg(test)]
 mod tests;
 
@@ -49,6 +52,7 @@ pub struct Association {
     sent: u64,
     received: u64,
     received_reports: u32,
+    last_snapshot: Option<u32>,
     source_exhausted: bool,
     bindings: BTreeMap<u32, Binding>,
 }
@@ -100,6 +104,7 @@ impl Association {
             sent: 0,
             received: 0,
             received_reports: 0,
+            last_snapshot: None,
             source_exhausted: false,
             bindings: BTreeMap::new(),
         })
@@ -221,10 +226,20 @@ impl Association {
         } else {
             binding.primary
         };
-        let Some(Stream::Send { counter, .. }) = self.send.active_mut(id) else {
+        let Some(Stream::Send {
+            counter, anchor, ..
+        }) = self.send.active_mut(id)
+        else {
             return Err(Error::Binding);
         };
         let index = counter.peek().ok_or(Error::Exhausted)?;
+        if index
+            .checked_sub(*anchor)
+            .is_none_or(|delta| delta >= 1 << 32)
+        {
+            self.source_exhausted = true;
+            return Err(Error::Exhausted);
+        }
         let [.., hi, lo] = index.to_be_bytes();
         let tx = Transmission {
             sequence: u16::from_be_bytes([hi, lo]),
@@ -314,7 +329,7 @@ impl Association {
         })
     }
 
-    pub fn open_rtcp(&mut self, from: SocketAddr, sealed: &[u8]) -> Result<Datagram, Error> {
+    pub fn open_rtcp(&mut self, from: SocketAddr, sealed: &[u8]) -> Result<Control, Error> {
         self.check_source(from, sealed)?;
         if sealed.len() < 8 + RTCP_TRAILER_BYTES {
             return Err(SrtpError::InvalidPacket.into());
@@ -333,9 +348,12 @@ impl Association {
             .checked_add(1)
             .ok_or(Error::Exhausted)?;
         self.source_exhausted = index == u32::MAX;
-        Ok(Datagram {
-            index: u64::from(index & 0x7fff_ffff),
+        let index = index & 0x7fff_ffff;
+        let feedback = self.correlate(index, &bytes)?;
+        Ok(Control {
+            index,
             bytes,
+            feedback,
         })
     }
 }

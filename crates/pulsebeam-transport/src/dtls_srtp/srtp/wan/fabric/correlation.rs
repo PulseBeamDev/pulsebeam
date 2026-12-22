@@ -1,0 +1,197 @@
+//! Lift only against the leading reporter RR, never against a cache or the latest send.
+use super::{Association, Error, SrtpError, Stream};
+use pulsebeam_core::{
+    packet::{PacketError, RtcpCompound},
+    rtcp::{FeedbackPacket, ccfb::Status},
+};
+use std::collections::BTreeMap;
+
+#[derive(Debug)]
+pub struct Control {
+    pub index: u32,
+    pub bytes: Vec<u8>,
+    pub feedback: Vec<Feedback>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Feedback {
+    Metric {
+        ssrc: u32,
+        index: u64,
+        timestamp: u32,
+        status: Status,
+    },
+    Nack {
+        ssrc: u32,
+        index: u64,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct Snapshot {
+    first: u64,
+    high: u64,
+}
+
+impl Snapshot {
+    fn lift(self, sequence: u16) -> Result<u64, PacketError> {
+        let delta = self.high.wrapping_sub(u64::from(sequence)) & 0xffff;
+        self.high
+            .checked_sub(delta)
+            .filter(|x| *x >= self.first)
+            .ok_or(PacketError::InvalidValue)
+    }
+    fn offset(self, start: u64, offset: u64) -> Result<u64, PacketError> {
+        start
+            .checked_add(offset)
+            .filter(|x| *x <= self.high)
+            .ok_or(PacketError::InvalidValue)
+    }
+}
+
+type Reports = BTreeMap<u32, Option<Snapshot>>;
+
+impl Association {
+    fn snapshot(&self, ssrc: u32, h: u32) -> Result<Option<Snapshot>, PacketError> {
+        let Some(Some(Stream::Send {
+            first,
+            anchor,
+            counter,
+        })) = self.send.entries.get(&ssrc)
+        else {
+            return Ok(None);
+        };
+        let next = counter.peek().ok_or(PacketError::InvalidValue)?;
+        if next == *first {
+            return Ok(None);
+        }
+        let delta = u64::from(h).wrapping_sub(*anchor) & 0xffff_ffff;
+        let high = anchor
+            .checked_add(delta)
+            .filter(|x| *x < next)
+            .ok_or(PacketError::InvalidValue)?;
+        Ok(Some(Snapshot {
+            first: *first,
+            high,
+        }))
+    }
+
+    pub(super) fn correlate(&mut self, index: u32, bytes: &[u8]) -> Result<Vec<Feedback>, Error> {
+        const INVALID: SrtpError = SrtpError::InvalidPacket;
+        let mut packets = RtcpCompound::parse(bytes).map_err(|_| INVALID)?;
+        let leading = packets.next().ok_or(INVALID)?.map_err(|_| INVALID)?;
+        let sender = leading.sender_ssrc().map_err(|_| INVALID)?;
+        let reporter = sender == self.role.opposite().reporter();
+        if reporter && self.last_snapshot.is_some_and(|last| index <= last) {
+            return Err(SrtpError::Replay.into());
+        }
+        let mut reports = Reports::new();
+        if let Some(rr) = leading.receiver_report().map_err(|_| INVALID)? {
+            if reporter {
+                for block in rr.reports() {
+                    let snapshot = self
+                        .snapshot(block.ssrc, block.highest_sequence)
+                        .map_err(|_| INVALID)?;
+                    if reports.insert(block.ssrc, snapshot).is_some() {
+                        return Err(INVALID.into());
+                    }
+                }
+            }
+        } else {
+            leading
+                .sender_report()
+                .map_err(|_| INVALID)?
+                .ok_or(INVALID)?;
+        }
+        let mut cname = false;
+        let mut feedback = Vec::new();
+        for packet in packets {
+            let packet = packet.map_err(|_| INVALID)?;
+            if let Some(sdes) = packet.sdes().map_err(|_| INVALID)? {
+                cname |= sdes.chunks().any(|chunk| {
+                    chunk.ssrc() == sender
+                        && chunk
+                            .items()
+                            .any(|item| item.kind() == 1 && !item.value().is_empty())
+                });
+            }
+            if let Some(item) = packet.feedback().map_err(|_| INVALID)? {
+                self.expand(&reports, sender, item, &mut feedback)
+                    .map_err(|_| INVALID)?;
+            }
+        }
+        if !cname {
+            return Err(INVALID.into());
+        }
+        // Commit as a unit, even when all referenced payloads have already expired.
+        if reporter {
+            for (ssrc, snapshot) in reports {
+                if let Some(snapshot) = snapshot
+                    && let Some(Stream::Send { anchor, .. }) = self.send.active_mut(ssrc)
+                {
+                    *anchor = snapshot.high;
+                }
+            }
+            self.last_snapshot = Some(index);
+        }
+        Ok(feedback)
+    }
+
+    fn expand(
+        &self,
+        reports: &Reports,
+        sender: u32,
+        item: FeedbackPacket<'_>,
+        out: &mut Vec<Feedback>,
+    ) -> Result<(), PacketError> {
+        let paired = |source, ssrc| {
+            if source != sender || source != self.role.opposite().reporter() {
+                return Err(PacketError::InvalidValue);
+            }
+            reports.get(&ssrc).copied().ok_or(PacketError::InvalidValue)
+        };
+        match item {
+            FeedbackPacket::Ccfb(report) => {
+                for block in report.blocks() {
+                    let ssrc = block.ssrc;
+                    if block.statuses().len() == 0 {
+                        continue;
+                    }
+                    let Some(snapshot) = paired(report.sender_ssrc, ssrc)? else {
+                        continue;
+                    };
+                    let start = snapshot.lift(block.begin_sequence)?;
+                    for (offset, status) in (0_u64..).zip(block.statuses()) {
+                        let index = snapshot.offset(start, offset)?;
+                        out.push(Feedback::Metric {
+                            ssrc,
+                            index,
+                            timestamp: report.timestamp,
+                            status,
+                        });
+                    }
+                }
+            }
+            FeedbackPacket::Nack(nack) => {
+                let ssrc = nack.media_ssrc();
+                let Some(snapshot) = paired(nack.sender_ssrc(), ssrc)? else {
+                    return Ok(());
+                };
+                let repair = self.bindings.get(&ssrc).is_some_and(|b| b.repair.is_some());
+                for (pid, mask) in nack.pairs() {
+                    let start = snapshot.lift(pid)?;
+                    for sequence in pulsebeam_core::packet::GenericNack::pair_sequences((pid, mask))
+                    {
+                        let index =
+                            snapshot.offset(start, u64::from(sequence.wrapping_sub(pid)))?;
+                        if repair {
+                            out.push(Feedback::Nack { ssrc, index });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
