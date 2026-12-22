@@ -1,11 +1,10 @@
 //! Authenticated peer media. The association resolves the publication and
 //! restores RTX framing before delivering a normalized primary.
 
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::NonZeroU32;
 
 use super::{
-    Extension, ExtensionKind, FabricPacket, Header, OwnedPacket, Profile, SRTP_GCM_TAG_BYTES,
-    WireError,
+    ExtensionKind, FabricPacket, OwnedPacket, Profile, WireError,
     canonical::{Binding, Budget, Transmission},
 };
 
@@ -95,25 +94,9 @@ impl MediaBinding {
 
     /// The received RTP sequence names a transmission, not a publication position.
     pub fn decode(self, bytes: &[u8]) -> Result<(u16, OwnedPacket), WireError> {
-        let (original, tx) = self.binding().decode(Budget::MAX, bytes)?;
-        let dd = (original.dd.count() != 0).then_some(Extension {
-            kind: ExtensionKind::DependencyDescriptor,
-            value: original.dd.bytes(),
-        });
-        let mut packet = FabricPacket::new(
-            Header {
-                profile: original.profile,
-                marker: original.marker,
-                position: original.position,
-                timestamp: original.timestamp,
-            },
-            dd.as_slice(),
-            bytes::Bytes::copy_from_slice(original.payload),
-        )?;
-        packet.target_count = original.dd.count();
-        packet.wan_received_bytes = u16::try_from(bytes.len().strict_add(SRTP_GCM_TAG_BYTES))
-            .ok()
-            .and_then(NonZeroU16::new);
+        let (packet, tx) =
+            self.binding()
+                .decode_image(Budget::MAX, bytes, bytes::Bytes::copy_from_slice)?;
         Ok((tx.sequence, packet))
     }
 

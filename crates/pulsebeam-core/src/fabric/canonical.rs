@@ -1,6 +1,10 @@
 //! Fabric v0 normalized originals and per-binding RTP images (Fabric RFC §11).
-use super::{MAX_UDP_PAYLOAD_BYTES, SRTP_GCM_TAG_BYTES, WireError};
+use super::{
+    Extension, ExtensionKind, Header, MAX_UDP_PAYLOAD_BYTES, OwnedPacket, SRTP_GCM_TAG_BYTES,
+    WireError,
+};
 use crate::packet::{RtpPacket, split_rtx};
+use bytes::Bytes;
 
 use super::Profile;
 use std::time::Instant;
@@ -226,6 +230,41 @@ pub struct Original<'a> {
     pub payload: &'a [u8],
 }
 
+impl OwnedPacket {
+    /// Retain only canonical fields on an in-process Fabric crossing. Local
+    /// transport extensions and byte counters are not part of the original.
+    pub fn canonical_image(&self, timestamp: u32) -> Result<Self, WireError> {
+        let mut original = self.original()?;
+        original.timestamp = timestamp;
+        original.image(self.shared_payload())
+    }
+}
+
+impl Original<'_> {
+    fn image(self, payload: Bytes) -> Result<OwnedPacket, WireError> {
+        let dd = (self.dd.count() != 0).then_some(Extension {
+            kind: ExtensionKind::DependencyDescriptor,
+            value: self.dd.bytes(),
+        });
+        let mut packet = OwnedPacket::new(
+            Header {
+                profile: self.profile,
+                marker: self.marker,
+                position: self.position,
+                timestamp: self.timestamp,
+            },
+            dd.as_slice(),
+            payload,
+        )?;
+        packet.target_count = self.dd.count();
+        Ok(packet)
+    }
+
+    pub fn copy_packet(self) -> Result<OwnedPacket, WireError> {
+        self.image(Bytes::copy_from_slice(self.payload))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Transmission {
     pub sequence: u16,
@@ -306,6 +345,30 @@ impl Binding {
         out.put_slice(packet.payload);
         debug_assert!(out.is_empty());
         Ok(size)
+    }
+
+    /// Keep the authenticated allocation for endpoint fanout. The payload
+    /// excludes the RTX OSN, but the received size includes it and the tag.
+    pub fn decode_owned(
+        self,
+        budget: Budget,
+        bytes: Bytes,
+    ) -> Result<(OwnedPacket, Transmission), WireError> {
+        self.decode_image(budget, &bytes, |payload| bytes.slice_ref(payload))
+    }
+
+    pub(super) fn decode_image(
+        self,
+        budget: Budget,
+        bytes: &[u8],
+        retain: impl FnOnce(&[u8]) -> Bytes,
+    ) -> Result<(OwnedPacket, Transmission), WireError> {
+        let (original, tx) = self.decode(budget, bytes)?;
+        let mut packet = original.image(retain(original.payload))?;
+        let protected = u16::try_from(bytes.len().strict_add(SRTP_GCM_TAG_BYTES))
+            .map_err(|_| WireError::Oversize)?;
+        packet.wan_received_bytes = std::num::NonZeroU16::new(protected);
+        Ok((packet, tx))
     }
 
     /// Decode after authentication and transport replay checks.

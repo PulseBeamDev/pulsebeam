@@ -28,6 +28,25 @@ fn local_rtp_clock_projects_from_one_anchor_through_rollover() {
 }
 
 #[test]
+fn endpoint_images_share_authenticated_payload_and_account_for_the_actual_transmission() {
+    for wire in [BARE, IMAGE, RTX, LONG] {
+        let bytes = Bytes::copy_from_slice(wire);
+        let (expected, transmission) = BINDING.decode(MAX, &bytes).unwrap();
+        let (image, tx) = BINDING.decode_owned(MAX, bytes.clone()).unwrap();
+        assert_eq!(tx, transmission);
+        assert_eq!(image.original().unwrap(), expected);
+        assert_eq!(image.payload().as_ptr(), expected.payload.as_ptr());
+        assert_eq!(
+            usize::from(image.wan_received_bytes().unwrap().get()),
+            wire.len() + 16
+        );
+        let local = expected.copy_packet().unwrap();
+        assert!(image.same_content(&local));
+        assert_eq!(local.wan_received_bytes(), None);
+    }
+}
+
+#[test]
 fn literal_blocks_and_independent_sequences() {
     let (packet, tx) = BINDING.decode(MAX, IMAGE).unwrap();
     assert_eq!(

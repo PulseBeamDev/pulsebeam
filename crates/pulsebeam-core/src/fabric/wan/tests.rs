@@ -1,4 +1,5 @@
 use super::*;
+use crate::fabric::{Extension, Header};
 
 #[test]
 fn peer_binding_carries_source_gaps_without_spending_a_hop_sequence() {
