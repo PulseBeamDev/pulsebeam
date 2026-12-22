@@ -1,10 +1,12 @@
+mod multicast;
+
 use super::{NATIVE_RUNTIME_SEED, cluster_dir, reserve_subnet, run_sim_or_timeout, subnet_ip};
 use pulsebeam::cluster::fabric::{
     edge::{Change, Target},
     interest::Port,
     provision::{Event, Host, Id, Ingress, OriginAuthority},
     routing::{Input, Need, Output, PublisherPicture, PublishingEdge},
-    session::fixture::simulated_pair,
+    session::fixture::simulated_region,
 };
 use pulsebeam::entity::{ProjectRoomKey, SourceName, TrackPattern, TrackScope};
 use pulsebeam_agent_core::{DataDelivery, jitter::Limits, message};
@@ -55,7 +57,7 @@ fn duplex(profiles: [(TrackKind, Profile); 2]) -> anyhow::Result<()> {
     let subnet = reserve_subnet();
     let ips = [subnet_ip(subnet, 1), subnet_ip(subnet, 2)];
     let dirs = [cluster_dir()?, cluster_dir()?];
-    let peers = simulated_pair(dirs.each_ref().map(tempfile::TempDir::path), ips)?;
+    let peers = simulated_region(dirs.each_ref().map(tempfile::TempDir::path), ips, &[(0, 1)])?;
     let mut sim = pulsebeam_sim_net::Config {
         seed,
         stop: Duration::from_secs(25),

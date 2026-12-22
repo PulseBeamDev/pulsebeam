@@ -1,24 +1,28 @@
 //! The same roster, leaf issuance and file-based credentials on loopback and simulated hosts.
-use super::{Context, Identity, NonZeroU16, NonZeroU64, Result, RootCertStore, SocketAddr};
+use super::{Context, NonZeroU16, NonZeroU64, Result, SocketAddr};
+#[cfg(not(feature = "sim"))]
+use super::{Identity, RootCertStore};
 use crate::cluster::fabric::provision::{
     Credentials, End, Id, Link, Manifest, Router as Provisioned,
 };
+use pulsebeam_core::identity::NodeId;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
+#[cfg(not(feature = "sim"))]
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::Path;
 
-pub(super) fn identities(
-    wrong_client: bool,
-    wrong_server: bool,
-) -> Result<(Identity, Identity, String)> {
+#[cfg(not(feature = "sim"))]
+pub(super) fn identities(wrong_client: bool, wrong_server: bool) -> Result<(Identity, Identity)> {
     issue_identities(wrong_client, wrong_server, None)
 }
 
+#[cfg(not(feature = "sim"))]
 pub(super) fn issue_identities(
     wrong_client: bool,
     wrong_server: bool,
     client_expiry: Option<std::time::SystemTime>,
-) -> Result<(Identity, Identity, String)> {
+) -> Result<(Identity, Identity)> {
     let mut ca = CertificateParams::default();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let key = KeyPair::generate()?;
@@ -63,7 +67,7 @@ pub(super) fn issue_identities(
             a
         },
     };
-    Ok((dial, listen, root.pem()))
+    Ok((dial, listen))
 }
 
 pub(super) fn link(
@@ -96,34 +100,51 @@ pub(super) fn link(
     })
 }
 
-pub(super) fn manifest(
-    link: Link,
-    dirs: [&std::path::Path; 2],
-    members: [pulsebeam_core::identity::NodeId; 2],
+fn region(
+    members: &[(Id, NodeId, &Path)],
+    links: Vec<Link>,
     restart: bool,
-) -> Result<(Manifest, [Credentials; 2])> {
-    let [low, high] = link.ends.map(|e| e.router);
-    let (dial, listen, root) = identities(false, false)?;
-    let rate = link.session_bps;
-    let entry = |id, member, identity: &Identity| -> Result<Provisioned> {
-        Ok(Provisioned {
+) -> Result<(Manifest, Vec<Credentials>)> {
+    let mut ca = CertificateParams::default();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let key = KeyPair::generate()?;
+    let root = ca.self_signed(&key)?.pem();
+    let issuer = Issuer::from_params(&ca, key);
+    let rate = links.first().context("missing fixture link")?.session_bps;
+    let mut routers = Vec::new();
+    let mut files = Vec::new();
+    let mut leaves = Vec::new();
+    for &(id, member, dir) in members {
+        let name = "neighbor.test".to_owned();
+        let mut params = CertificateParams::new(vec![name.clone()])?;
+        // A branch can accept one session and dial another.
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let key = KeyPair::generate()?;
+        let cert = params.signed_by(&key, &issuer)?;
+        routers.push(Provisioned {
             id,
             member,
             edge: true,
             region: NonZeroU64::MIN,
-            name: "neighbor.test".into(),
-            certificate_der: identity.chain.first().context("missing leaf")?.clone(),
-        })
-    };
-
+            name,
+            certificate_der: cert.der().clone(),
+        });
+        files.push(Credentials {
+            router: id,
+            certificate_pem: dir.join("chain.pem"),
+            private_key_pem: dir.join("key.pem"),
+            peer_ca_pem: dir.join("roots.pem"),
+        });
+        leaves.push((cert, key));
+    }
     let manifest = Manifest {
         ceiling: 1232,
         namespaces: vec!["a".into()],
-        routers: vec![
-            entry(low, members[0], &dial)?,
-            entry(high, members[1], &listen)?,
-        ],
-        links: vec![link],
+        routers,
+        links,
         gateways: vec![],
         normal_bps: rate,
         failover_bps: rate,
@@ -131,46 +152,33 @@ pub(super) fn manifest(
         declarations: NonZeroUsize::MIN,
         repair: true,
     };
-
-    let paths = |dir: &std::path::Path, router| Credentials {
-        router,
-        certificate_pem: dir.join("chain.pem"),
-        private_key_pem: dir.join("key.pem"),
-        peer_ca_pem: dir.join("roots.pem"),
-    };
-
     if restart {
         let plan = manifest.clone().validate()?;
-        assert!(plan.prepare(members[0], &[paths(dirs[0], low)]).is_err());
-        assert!(plan.prepare(members[1], &[paths(dirs[1], high)]).is_err());
+        for ((_, member, _), input) in members.iter().zip(&files) {
+            assert!(plan.prepare(*member, std::slice::from_ref(input)).is_err());
+        }
     }
-    let files = |dir: &std::path::Path, router, identity: &Identity| -> Result<Credentials> {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        let files = paths(dir, router);
-        let pem = |label: &str, bytes: &[u8]| {
-            format!(
-                "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
-                STANDARD.encode(bytes)
-            )
-        };
-        std::fs::write(
-            &files.certificate_pem,
-            pem(
-                "CERTIFICATE",
-                identity.chain.first().context("missing leaf")?.as_ref(),
-            ),
-        )?;
-        std::fs::write(
-            &files.private_key_pem,
-            pem("PRIVATE KEY", identity.key.secret_der()),
-        )?;
-        std::fs::write(&files.peer_ca_pem, &root)?;
-        Ok(files)
-    };
-    let left_files = files(dirs[0], low, &dial)?;
-    let right_files = files(dirs[1], high, &listen)?;
+    for (input, (cert, key)) in files.iter().zip(leaves) {
+        std::fs::write(&input.certificate_pem, cert.pem())?;
+        std::fs::write(&input.private_key_pem, key.serialize_pem())?;
+        std::fs::write(&input.peer_ca_pem, &root)?;
+    }
+    Ok((manifest, files))
+}
 
-    Ok((manifest, [left_files, right_files]))
+#[cfg(not(feature = "sim"))]
+pub(super) fn manifest(
+    link: Link,
+    dirs: [&Path; 2],
+    members: [NodeId; 2],
+    restart: bool,
+) -> Result<(Manifest, [Credentials; 2])> {
+    let entries = [
+        (link.ends[0].router, members[0], dirs[0]),
+        (link.ends[1].router, members[1], dirs[1]),
+    ];
+    let (roster, files) = region(&entries, vec![link], restart)?;
+    Ok((roster, files.try_into().ok().context("pair credentials")?))
 }
 
 #[cfg(all(test, not(feature = "sim")))]
@@ -207,7 +215,7 @@ pub(crate) async fn loopback_pair(
         Id(NonZeroU64::new(2).context("second router")?),
     )
     .await?;
-    let [(mut a, first), (mut b, second)] = configured_pair(dirs, path)?;
+    let [(mut a, first), (mut b, second)] = configured(dirs, vec![path])?;
     a.roster.namespaces = vec![namespace];
     if gateway_origin {
         let name = "application.test".to_owned();
@@ -230,49 +238,70 @@ pub(crate) async fn loopback_pair(
     Ok([a.start(first).await?, b.start(second).await?])
 }
 
+#[cfg(any(feature = "sim", not(feature = "cluster-tests")))]
+type Configured = (
+    crate::cluster::fabric::provision::MemberConfig,
+    crate::cluster::MemberBoot,
+);
+
+#[cfg(any(feature = "sim", not(feature = "cluster-tests")))]
+fn fixture_id(index: usize) -> Result<Id> {
+    Ok(Id(NonZeroU64::try_from(u64::try_from(
+        index.checked_add(1).context("fixture router ID")?,
+    )?)?))
+}
+
 #[cfg(feature = "sim")]
-pub fn simulated_pair(
-    dirs: [&std::path::Path; 2],
-    ips: [std::net::IpAddr; 2],
-) -> Result<
-    [(
-        crate::cluster::fabric::provision::MemberConfig,
-        crate::cluster::MemberBoot,
-    ); 2],
-> {
-    let ids = [
-        Id(NonZeroU64::MIN),
-        Id(NonZeroU64::new(2).context("second router")?),
-    ];
-    configured_pair(
-        dirs,
-        link(ids, ips.map(|ip| SocketAddr::new(ip, 7443)), [7444, 7444])?,
-    )
+pub fn simulated_region<const N: usize>(
+    dirs: [&Path; N],
+    ips: [std::net::IpAddr; N],
+    edges: &[(usize, usize)],
+) -> Result<[Configured; N]> {
+    let mut links = Vec::new();
+    let mut ports = (7443..u16::MAX).step_by(2);
+    for &(a, b) in edges {
+        let port = ports.next().context("fixture TCP port")?;
+        let endpoint = |index: usize| -> Result<_> {
+            Ok(SocketAddr::new(
+                *ips.get(index).context("fixture node")?,
+                port,
+            ))
+        };
+        links.push(link(
+            [fixture_id(a)?, fixture_id(b)?],
+            [endpoint(a)?, endpoint(b)?],
+            [port.checked_add(1).context("UDP port")?; 2],
+        )?);
+    }
+    configured(dirs, links)
 }
 
 #[cfg(any(feature = "sim", not(feature = "cluster-tests")))]
-fn configured_pair(
-    dirs: [&std::path::Path; 2],
-    path: Link,
-) -> Result<
-    [(
-        crate::cluster::fabric::provision::MemberConfig,
-        crate::cluster::MemberBoot,
-    ); 2],
-> {
+fn configured<const N: usize>(dirs: [&Path; N], links: Vec<Link>) -> Result<[Configured; N]> {
     use crate::cluster::{MemberBoot, fabric::provision::MemberConfig, identity::Identity as Boot};
-    let [a, b] = dirs;
-    let boots = [
-        MemberBoot(Boot::allocate(a)?),
-        MemberBoot(Boot::allocate(b)?),
-    ];
-    let (mut roster, peers) =
-        manifest(path, dirs, boots.each_ref().map(MemberBoot::node_id), false)?;
+    let mut boots = Vec::new();
+    let mut members = Vec::new();
+    for (index, dir) in dirs.into_iter().enumerate() {
+        let boot = MemberBoot(Boot::allocate(dir)?);
+        members.push((fixture_id(index)?, boot.node_id(), dir));
+        boots.push(boot);
+    }
+    let (mut roster, files) = region(&members, links, false)?;
     roster.declarations = NonZeroUsize::new(2).context("duplex publications")?;
-    let [left, right] = peers.map(|c| MemberConfig {
-        roster: roster.clone(),
-        credentials: vec![c],
-    });
-    let [a, b] = boots;
-    Ok([(left, a), (right, b)])
+    boots
+        .into_iter()
+        .zip(files)
+        .map(|(boot, input)| {
+            (
+                MemberConfig {
+                    roster: roster.clone(),
+                    credentials: vec![input],
+                },
+                boot,
+            )
+        })
+        .collect::<Vec<_>>()
+        .try_into()
+        .ok()
+        .context("member credentials")
 }

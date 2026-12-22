@@ -50,7 +50,7 @@ fn neighbors(
     wrong_client: bool,
     wrong_server: bool,
 ) -> Result<(Neighbor, Neighbor)> {
-    let (dial, listen, _) = identities(wrong_client, wrong_server)?;
+    let (dial, listen) = identities(wrong_client, wrong_server)?;
     with_identities(remote, dial, listen)
 }
 
@@ -1228,7 +1228,7 @@ async fn client_certificate_expiry_bounds_both_roles_and_cancels_protected_media
     let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let issue = |expiry| {
-        let (dial, listen, _) = fixture::issue_identities(false, false, Some(expiry))?;
+        let (dial, listen) = fixture::issue_identities(false, false, Some(expiry))?;
         with_identities(addr, dial, listen)
     };
     assert!(issue(SystemTime::now() - Duration::from_secs(60)).is_err());
