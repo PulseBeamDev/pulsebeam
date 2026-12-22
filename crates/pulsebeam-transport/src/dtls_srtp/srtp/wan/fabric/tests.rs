@@ -116,41 +116,43 @@ fn primary_and_repair_share_a_key_but_not_a_sequence_or_replay_window() {
                 let payload = vec![0xa5; budget.bytes() - overhead];
                 let oversized = vec![0xa5; payload.len() + 1];
                 assert!(matches!(
-                    tx.seal_rtp(BINDING.primary, original(&oversized), osn),
+                    tx.seal_rtp(Instant::now(), BINDING.primary, original(&oversized), osn),
                     Err(Error::Protection(SrtpError::OutputTooLarge))
                 ));
                 let sealed = tx
-                    .seal_rtp(BINDING.primary, original(&payload), osn)
+                    .seal_rtp(Instant::now(), BINDING.primary, original(&payload), osn)
                     .unwrap();
                 assert_eq!(sealed.bytes.len(), budget.bytes());
                 assert_eq!(sealed.index, index);
                 assert!(
-                    rx.open_rtp("[::1]:5001".parse().unwrap(), &sealed.bytes)
+                    rx.open_rtp(Instant::now(), "[::1]:5001".parse().unwrap(), &sealed.bytes)
                         .is_err()
                 );
                 let mut bad = sealed.bytes.clone();
                 *bad.last_mut().unwrap() ^= 1;
-                assert!(rx.open_rtp(rx.peer(), &bad).is_err());
-                let opened = rx.open_rtp(rx.peer(), &sealed.bytes).unwrap();
+                assert!(rx.open_rtp(Instant::now(), rx.peer(), &bad).is_err());
+                let opened = rx
+                    .open_rtp(Instant::now(), rx.peer(), &sealed.bytes)
+                    .unwrap();
                 assert_eq!(opened.index, index);
                 let (packet, wire) = BINDING.decode(budget, &opened.bytes).unwrap();
                 assert_eq!(packet, original(&payload));
                 assert_eq!(wire.osn, osn);
                 assert!(matches!(
-                    rx.open_rtp(rx.peer(), &sealed.bytes),
+                    rx.open_rtp(Instant::now(), rx.peer(), &sealed.bytes),
                     Err(Error::Protection(SrtpError::Replay))
                 ));
             }
         }
         assert_eq!(tx.sent, 4);
         let late = tx
-            .seal_rtp(BINDING.primary, original(b"late"), None)
+            .seal_rtp(Instant::now(), BINDING.primary, original(b"late"), None)
             .unwrap();
         tx.retire(BINDING.primary);
         rx.retire(BINDING.primary);
-        assert!(rx.open_rtp(rx.peer(), &late.bytes).is_err());
+        assert!(rx.open_rtp(Instant::now(), rx.peer(), &late.bytes).is_err());
         assert!(
-            tx.seal_rtp(BINDING.primary, original(b"late"), None)
+            tx.seal_rtp(Instant::now(), BINDING.primary, original(b"late"), None)
                 .is_err()
         );
     }
@@ -186,18 +188,24 @@ fn srtcp_uses_the_full_provisioned_ceiling_and_rejects_failed_authentication() {
         let later = tx.seal_rtcp(&report).unwrap();
         let mut corrupt = later.bytes.clone();
         corrupt[9] ^= 1;
-        assert!(rx.open_rtcp(rx.peer(), &corrupt).is_err());
+        assert!(rx.open_rtcp(Instant::now(), rx.peer(), &corrupt).is_err());
         assert_eq!(rx.received_reports, 0);
-        let opened = rx.open_rtcp(rx.peer(), &later.bytes).unwrap();
+        let opened = rx
+            .open_rtcp(Instant::now(), rx.peer(), &later.bytes)
+            .unwrap();
         assert_eq!(opened.bytes, report);
         assert_eq!(opened.index, 1);
-        assert!(rx.open_rtcp(rx.peer(), &later.bytes).is_err());
+        assert!(
+            rx.open_rtcp(Instant::now(), rx.peer(), &later.bytes)
+                .is_err()
+        );
         assert_eq!(rx.received_reports, 1);
     }
 }
 
 mod correlation;
 mod reports;
+mod statistics;
 
 #[test]
 fn committed_protection_attempts_exhaust_the_whole_direction() {
@@ -208,10 +216,11 @@ fn committed_protection_attempts_exhaust_the_whole_direction() {
     tx.install(Direction::Send, BINDING).unwrap();
     tx.sent = MAX_SRTP_INDEX - 2;
     let first = tx
-        .seal_rtp(BINDING.primary, original(b"first"), None)
+        .seal_rtp(Instant::now(), BINDING.primary, original(b"first"), None)
         .unwrap();
     let repair = tx
         .seal_rtp(
+            Instant::now(),
             BINDING.primary,
             original(b"first"),
             Some(u16::try_from(first.index).unwrap()),
@@ -227,7 +236,7 @@ fn committed_protection_attempts_exhaust_the_whole_direction() {
         MAX_SRTP_INDEX - 1,
     );
     let last = tx
-        .seal_rtp(BINDING.primary, original(b"last"), None)
+        .seal_rtp(Instant::now(), BINDING.primary, original(b"last"), None)
         .unwrap();
     assert_eq!(last.index, MAX_SRTP_INDEX - 1);
     assert!(tx.exhausted());
@@ -236,7 +245,7 @@ fn committed_protection_attempts_exhaust_the_whole_direction() {
     tx.install(Direction::Send, BINDING).unwrap();
     tx.crypto.tx_rtcp_packets = MAX_SRTCP_PACKETS;
     assert!(matches!(
-        tx.seal_rtp(BINDING.primary, original(b"next"), None),
+        tx.seal_rtp(Instant::now(), BINDING.primary, original(b"next"), None),
         Err(Error::Exhausted)
     ));
 }

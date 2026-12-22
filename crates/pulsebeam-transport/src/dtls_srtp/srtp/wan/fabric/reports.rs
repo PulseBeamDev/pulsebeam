@@ -4,10 +4,10 @@ use pulsebeam_core::rtcp::{
     self, ReportBlock,
     ccfb::{Encoder, Status},
 };
+use std::time::Instant;
 
 pub struct Metrics<'a> {
-    /// Current reception statistics. The association supplies the authenticated H.
-    pub report: ReportBlock,
+    pub ssrc: u32,
     pub first: u64,
     pub statuses: &'a [Status],
 }
@@ -30,23 +30,57 @@ impl Association {
         Ok(packet)
     }
 
-    pub fn seal_idle(&mut self) -> Result<Datagram, Error> {
-        self.seal_rtcp(&self.receiver_compound(&[])?)
-    }
-
-    fn current_report(&self, mut report: ReportBlock) -> Option<(ReportBlock, u64)> {
-        let Stream::Receive(seen) = self.receive.entries.get(&report.ssrc)?.as_ref()? else {
+    fn highest(&self, ssrc: u32) -> Option<u64> {
+        let Stream::Receive(seen) = self.receive.entries.get(&ssrc)?.as_ref()? else {
             return None;
         };
-        let high = seen.highest()?;
-        let [.., a, b, c, d] = high.to_be_bytes();
-        report.highest_sequence = u32::from_be_bytes([a, b, c, d]);
-        Some((report, high))
+        seen.highest()
+    }
+
+    fn current_report(&self, now: Instant, ssrc: u32) -> Option<(ReportBlock, u64)> {
+        let high = self.highest(ssrc)?;
+        Some((self.receivers.get(&ssrc)?.report(now, ssrc, high)?, high))
+    }
+
+    fn protect_reports(
+        &mut self,
+        compound: &[u8],
+        reports: &[ReportBlock],
+    ) -> Result<Datagram, Error> {
+        let packet = self.seal_rtcp(compound)?;
+        for block in reports {
+            if let Some(high) = self.highest(block.ssrc)
+                && let Some(receiver) = self.receivers.get_mut(&block.ssrc)
+            {
+                receiver.commit(high);
+            }
+        }
+        Ok(packet)
+    }
+
+    /// A regular report follows the same interval accounting as early feedback.
+    pub fn seal_receiver_report(
+        &mut self,
+        now: Instant,
+        sources: &[u32],
+    ) -> Result<Datagram, Error> {
+        if sources.len() > 31 {
+            return Err(SrtpError::OutputTooLarge.into());
+        }
+        let mut reports = Vec::with_capacity(sources.len());
+        for &ssrc in sources {
+            if reports.iter().any(|block: &ReportBlock| block.ssrc == ssrc) {
+                return Err(Error::Binding);
+            }
+            reports.push(self.current_report(now, ssrc).ok_or(Error::Binding)?.0);
+        }
+        let compound = self.receiver_compound(&reports)?;
+        self.protect_reports(&compound, &reports)
     }
 
     /// Recheck every full position in a sorted batch before building PID/BLP pairs.
-    pub fn seal_nack(&mut self, report: ReportBlock, missing: &[u64]) -> Result<Batch, Error> {
-        let Some((report, high)) = self.current_report(report).filter(|(r, _)| {
+    pub fn seal_nack(&mut self, now: Instant, ssrc: u32, missing: &[u64]) -> Result<Batch, Error> {
+        let Some((report, high)) = self.current_report(now, ssrc).filter(|(r, _)| {
             self.bindings
                 .get(&r.ssrc)
                 .is_some_and(|b| b.repair.is_some())
@@ -102,13 +136,18 @@ impl Association {
             compound.extend(mask.to_be_bytes());
         }
         Ok(Batch {
-            packet: Some(self.seal_rtcp(&compound)?),
+            packet: Some(self.protect_reports(&compound, &[report])?),
             complete,
             prefix: 0,
         })
     }
 
-    pub fn seal_metrics(&mut self, timestamp: u32, ranges: &[Metrics<'_>]) -> Result<Batch, Error> {
+    pub fn seal_metrics(
+        &mut self,
+        now: Instant,
+        timestamp: u32,
+        ranges: &[Metrics<'_>],
+    ) -> Result<Batch, Error> {
         // RR header, SDES with a 16-byte CNAME, FMT 11 header and timestamp.
         let mut remaining = self
             .limits
@@ -123,7 +162,7 @@ impl Association {
             prefix: 0,
         };
         for range in ranges.iter().take(31) {
-            let Some((report, high)) = self.current_report(range.report) else {
+            let Some((report, high)) = self.current_report(now, range.ssrc) else {
                 batch.complete = batch.complete.saturating_add(1);
                 continue;
             };
@@ -174,7 +213,7 @@ impl Association {
                     .finish(timestamp)
                     .map_err(|_| SrtpError::InvalidPacket)?,
             );
-            batch.packet = Some(self.seal_rtcp(&compound)?);
+            batch.packet = Some(self.protect_reports(&compound, &reports)?);
         }
         Ok(batch)
     }

@@ -50,7 +50,7 @@ fn report(blocks: &[(u32, u32)]) -> Vec<u8> {
 
 fn open(tx: &mut Association, rx: &mut Association, plain: &[u8]) -> Result<Control, Error> {
     let wire = rx.seal_rtcp(plain).unwrap();
-    tx.open_rtcp(tx.peer(), &wire.bytes)
+    tx.open_rtcp(Instant::now(), tx.peer(), &wire.bytes)
 }
 
 #[test]
@@ -69,7 +69,7 @@ fn repeated_highest_lifts_both_wraps_and_rejects_reordered_snapshots() {
         [wrap - 1, wrap, wrap + 2].map(|index| Feedback::Nack { ssrc: MEDIA, index })
     );
     assert!(matches!(
-        tx.open_rtcp(tx.peer(), &older.bytes),
+        tx.open_rtcp(Instant::now(), tx.peer(), &older.bytes),
         Err(Error::Protection(SrtpError::Replay))
     ));
     let mut split = report(&[(MEDIA, 4)]);
@@ -149,13 +149,15 @@ fn anchor_bound_stops_before_commit_unless_a_report_advances_it() {
     for progress in [false, true] {
         let (mut tx, mut rx) = pair(10, last);
         assert_eq!(
-            tx.seal_rtp(MEDIA, original(b"last"), None).unwrap().index,
+            tx.seal_rtp(Instant::now(), MEDIA, original(b"last"), None)
+                .unwrap()
+                .index,
             last
         );
         if progress {
             open(&mut tx, &mut rx, &report(&[(MEDIA, 11)])).unwrap();
         }
-        let attempt = tx.seal_rtp(MEDIA, original(b"next"), None);
+        let attempt = tx.seal_rtp(Instant::now(), MEDIA, original(b"next"), None);
         if progress {
             assert_eq!(attempt.unwrap().index, last + 1);
         } else {

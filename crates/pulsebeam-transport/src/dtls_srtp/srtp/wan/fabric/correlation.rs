@@ -76,7 +76,12 @@ impl Association {
         }))
     }
 
-    pub(super) fn correlate(&mut self, index: u32, bytes: &[u8]) -> Result<Vec<Feedback>, Error> {
+    pub(super) fn correlate(
+        &mut self,
+        now: std::time::Instant,
+        index: u32,
+        bytes: &[u8],
+    ) -> Result<Vec<Feedback>, Error> {
         const INVALID: SrtpError = SrtpError::InvalidPacket;
         let mut packets = RtcpCompound::parse(bytes).map_err(|_| INVALID)?;
         let leading = packets.next().ok_or(INVALID)?.map_err(|_| INVALID)?;
@@ -86,6 +91,7 @@ impl Association {
             return Err(SrtpError::Replay.into());
         }
         let mut reports = Reports::new();
+        let sr = leading.sender_report().map_err(|_| INVALID)?;
         if let Some(rr) = leading.receiver_report().map_err(|_| INVALID)? {
             if reporter {
                 for block in rr.reports() {
@@ -97,11 +103,8 @@ impl Association {
                     }
                 }
             }
-        } else {
-            leading
-                .sender_report()
-                .map_err(|_| INVALID)?
-                .ok_or(INVALID)?;
+        } else if sr.is_none() {
+            return Err(INVALID.into());
         }
         let mut cname = false;
         let mut feedback = Vec::new();
@@ -122,6 +125,11 @@ impl Association {
         }
         if !cname {
             return Err(INVALID.into());
+        }
+        if let Some(sr) = sr
+            && let Some(receiver) = self.receivers.get_mut(&sr.sender_ssrc())
+        {
+            receiver.sender_report(now, index, sr);
         }
         // Commit as a unit, even when all referenced payloads have already expired.
         if reporter {

@@ -14,8 +14,11 @@ use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroU32};
 
 mod correlation;
 mod reports;
+mod statistics;
 pub use correlation::{Control, Feedback};
 pub use reports::{Batch, Metrics};
+use statistics::{Receiver, Sender};
+use std::time::Instant;
 
 #[cfg(test)]
 mod tests;
@@ -58,6 +61,8 @@ pub struct Association {
     cname: [u8; 16],
     source_exhausted: bool,
     bindings: BTreeMap<u32, Binding>,
+    senders: BTreeMap<u32, Sender>,
+    receivers: BTreeMap<u32, Receiver>,
 }
 
 #[derive(Debug)]
@@ -120,6 +125,8 @@ impl Association {
             last_snapshot: None,
             source_exhausted: false,
             bindings: BTreeMap::new(),
+            senders: BTreeMap::new(),
+            receivers: BTreeMap::new(),
         })
     }
 
@@ -186,6 +193,15 @@ impl Association {
             windows.active = windows.active.saturating_sub(1);
             return Err(error);
         }
+        if matches!(direction, Direction::Receive) {
+            for id in [Some(binding.primary), binding.repair]
+                .into_iter()
+                .flatten()
+            {
+                self.receivers
+                    .insert(id, Receiver::new(binding.profile.clock_rate()));
+            }
+        }
         self.bindings.insert(binding.primary, binding);
         Ok(())
     }
@@ -208,10 +224,14 @@ impl Association {
             };
             match direction {
                 Direction::Receive => {
+                    self.receivers.remove(&id);
                     self.receive.retire(ssrc);
                     self.crypto.receive.rtcp_rx_last.remove(&id);
                 }
-                Direction::Send => self.send.retire(ssrc),
+                Direction::Send => {
+                    self.senders.remove(&id);
+                    self.send.retire(ssrc);
+                }
             }
         }
     }
@@ -226,6 +246,7 @@ impl Association {
 
     pub fn seal_rtp(
         &mut self,
+        now: Instant,
         primary: u32,
         packet: Original<'_>,
         osn: Option<u16>,
@@ -275,10 +296,15 @@ impl Association {
         let index = counter.spend().ok_or(Error::Exhausted)?;
         self.source_exhausted = counter.peek().is_none();
         self.sent = self.sent.checked_add(1).ok_or(Error::Exhausted)?;
-        Ok(Datagram {
-            index,
-            bytes: self.crypto.seal_rtp(clear, index)?,
-        })
+        let bytes = self.crypto.seal_rtp(clear, index)?;
+        let octets = u32::try_from(packet.payload.len())
+            .map_err(|_| Error::Binding)?
+            .saturating_add(if osn.is_some() { 2 } else { 0 });
+        self.senders
+            .entry(id)
+            .or_insert_with(|| Sender::new(now, packet.timestamp, packet.profile.clock_rate()))
+            .record(octets);
+        Ok(Datagram { index, bytes })
     }
 
     fn check_source(&self, from: SocketAddr, bytes: &[u8]) -> Result<(), Error> {
@@ -294,7 +320,12 @@ impl Association {
         Ok(())
     }
 
-    pub fn open_rtp(&mut self, from: SocketAddr, sealed: &[u8]) -> Result<Datagram, Error> {
+    pub fn open_rtp(
+        &mut self,
+        now: Instant,
+        from: SocketAddr,
+        sealed: &[u8],
+    ) -> Result<Datagram, Error> {
         self.check_source(from, sealed)?;
         let header = rtp_header(sealed, RTP_TAG_BYTES)?;
         let (index, bytes) = self
@@ -302,6 +333,10 @@ impl Association {
             .admit_receive(header.ssrc, header.sequence, |index| {
                 decrypt_rtp(&mut self.crypto.rx, sealed, &header, index)
             })?;
+        self.receivers
+            .get_mut(&header.ssrc)
+            .ok_or(Error::Binding)?
+            .record(now, index, header.timestamp);
         self.received = self.received.checked_add(1).ok_or(Error::Exhausted)?;
         self.source_exhausted = index == MAX_SRTP_INDEX - 1;
         Ok(Datagram { index, bytes })
@@ -342,7 +377,12 @@ impl Association {
         })
     }
 
-    pub fn open_rtcp(&mut self, from: SocketAddr, sealed: &[u8]) -> Result<Control, Error> {
+    pub fn open_rtcp(
+        &mut self,
+        now: Instant,
+        from: SocketAddr,
+        sealed: &[u8],
+    ) -> Result<Control, Error> {
         self.check_source(from, sealed)?;
         if sealed.len() < 8 + RTCP_TRAILER_BYTES {
             return Err(SrtpError::InvalidPacket.into());
@@ -362,7 +402,7 @@ impl Association {
             .ok_or(Error::Exhausted)?;
         self.source_exhausted = index == u32::MAX;
         let index = index & 0x7fff_ffff;
-        let feedback = self.correlate(index, &bytes)?;
+        let feedback = self.correlate(now, index, &bytes)?;
         Ok(Control {
             index,
             bytes,

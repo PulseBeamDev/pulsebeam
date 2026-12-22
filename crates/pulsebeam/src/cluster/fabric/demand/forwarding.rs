@@ -46,7 +46,11 @@ impl Demands {
         let datagram = sessions
             .get_mut(&key)?
             .borrow_mut()
-            .open_rtp(from, bytes)
+            .open_rtp(
+                pulsebeam_runtime::time::Instant::now().into_std(),
+                from,
+                bytes,
+            )
             .ok()?;
         let ssrc = RtpPacket::parse(&datagram.bytes).ok()?.ssrc();
         let &id = self.incoming.get(&(key, ssrc))?;
@@ -121,7 +125,12 @@ impl Submission<'_> {
             .get_mut(&self.key)
             .ok_or(Error::Missing(self.key))?
             .borrow_mut()
-            .seal_rtp(self.primary, self.packet, None)
+            .seal_rtp(
+                pulsebeam_runtime::time::Instant::now().into_std(),
+                self.primary,
+                self.packet,
+                None,
+            )
             .map(Some)
             .map_err(|e| Error::Media(self.key, e))
     }

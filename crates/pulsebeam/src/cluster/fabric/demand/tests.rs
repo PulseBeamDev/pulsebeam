@@ -5,6 +5,7 @@ use crate::cluster::fabric::{
     topology::{Region, Roster},
 };
 use pulsebeam_core::fabric::canonical::{Budget, Dependencies, Original};
+use pulsebeam_runtime::time::Instant;
 use pulsebeam_transport::dtls_srtp::wan::{Limits, fabric::Role};
 use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -141,7 +142,9 @@ fn shared_route_installs_before_first_packet_and_last_release_keeps_discovery() 
         dd: Dependencies::NONE,
         payload: b"hello",
     };
-    let sealed = origin.seal_rtp(binding.primary, packet, None).unwrap();
+    let sealed = origin
+        .seal_rtp(Instant::now().into_std(), binding.primary, packet, None)
+        .unwrap();
     use forwarding::{Context, Destination};
     let mut context = Context::new(P);
     let from = sessions[&parent].peer();
@@ -169,7 +172,9 @@ fn shared_route_installs_before_first_packet_and_last_release_keeps_discovery() 
                         .protect(&declarations, &demands, &mut sessions)
                         .unwrap()
                         .unwrap();
-                    let clear = leaf.open_rtp(leaf.peer(), &sent.bytes).unwrap();
+                    let clear = leaf
+                        .open_rtp(Instant::now().into_std(), leaf.peer(), &sent.bytes)
+                        .unwrap();
                     assert_eq!(branch.decode(Budget::MAX, &clear.bytes).unwrap().0, packet);
                     copies.1 += 1;
                 }
@@ -178,7 +183,12 @@ fn shared_route_installs_before_first_packet_and_last_release_keeps_discovery() 
         });
     assert_eq!(copies, (1, 1));
     let repair = origin
-        .seal_rtp(binding.primary, packet, Some(arrival.transmission.sequence))
+        .seal_rtp(
+            Instant::now().into_std(),
+            binding.primary,
+            packet,
+            Some(arrival.transmission.sequence),
+        )
         .unwrap();
     let repaired = demands
         .open(&mut sessions, parent, from, &repair.bytes, Budget::MAX)
@@ -211,7 +221,9 @@ fn shared_route_installs_before_first_packet_and_last_release_keeps_discovery() 
         position: 43_u32.into(),
         ..packet
     };
-    let held = origin.seal_rtp(binding.primary, next, None).unwrap();
+    let held = origin
+        .seal_rtp(Instant::now().into_std(), binding.primary, next, None)
+        .unwrap();
     let pending = demands
         .open(&mut sessions, parent, from, &held.bytes, Budget::MAX)
         .unwrap();
@@ -225,7 +237,9 @@ fn shared_route_installs_before_first_packet_and_last_release_keeps_discovery() 
             };
             queued = Some(work);
         });
-    let late = origin.seal_rtp(binding.primary, packet, None).unwrap();
+    let late = origin
+        .seal_rtp(Instant::now().into_std(), binding.primary, packet, None)
+        .unwrap();
     demands
         .receive(
             &declarations,
@@ -242,7 +256,10 @@ fn shared_route_installs_before_first_packet_and_last_release_keeps_discovery() 
         zero
     );
     let rx = sessions.get_mut(&parent).unwrap();
-    assert!(rx.open_rtp(rx.peer(), &late.bytes).is_err());
+    assert!(
+        rx.open_rtp(Instant::now().into_std(), rx.peer(), &late.bytes)
+            .is_err()
+    );
     assert!(
         queued
             .unwrap()
@@ -354,7 +371,9 @@ fn cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media() {
         payload: b"in flight",
     };
     let mut context = forwarding::Context::new(P);
-    let initial = origin.seal_rtp(first.primary_ssrc, packet, None).unwrap();
+    let initial = origin
+        .seal_rtp(Instant::now().into_std(), first.primary_ssrc, packet, None)
+        .unwrap();
     let from = sessions[&direct].peer();
     let arrival = demands
         .open(&mut sessions, direct, from, &initial.bytes, Budget::MAX)
@@ -364,7 +383,9 @@ fn cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media() {
             .network(&declarations, &demands, &arrival, Budget::MAX)
             .is_some()
     );
-    let delayed = origin.seal_rtp(first.primary_ssrc, packet, None).unwrap();
+    let delayed = origin
+        .seal_rtp(Instant::now().into_std(), first.primary_ssrc, packet, None)
+        .unwrap();
     origin.retire(first.primary_ssrc);
     let mut alternate = association(Role::Client);
     for (cost, old, new) in [(10, direct, via), (1, via, direct)] {
@@ -396,7 +417,10 @@ fn cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media() {
             assert_ne!(first.rtx_ssrc, fresh.rtx_ssrc);
         }
         let rx = sessions.get_mut(&direct).unwrap();
-        assert!(rx.open_rtp(rx.peer(), &delayed.bytes).is_err());
+        assert!(
+            rx.open_rtp(Instant::now().into_std(), rx.peer(), &delayed.bytes)
+                .is_err()
+        );
         let sender = if new == direct {
             &mut origin
         } else {
@@ -408,7 +432,9 @@ fn cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media() {
                 demands.upstream(P).unwrap().1.binding.unwrap(),
             )
             .unwrap();
-        let duplicate = sender.seal_rtp(fresh.primary_ssrc, packet, None).unwrap();
+        let duplicate = sender
+            .seal_rtp(Instant::now().into_std(), fresh.primary_ssrc, packet, None)
+            .unwrap();
         let arrival = demands
             .open(&mut sessions, new, from, &duplicate.bytes, Budget::MAX)
             .unwrap();
@@ -421,7 +447,9 @@ fn cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media() {
             position: if new == direct { 44_u32 } else { 43_u32 }.into(),
             ..packet
         };
-        let wire = sender.seal_rtp(fresh.primary_ssrc, next, None).unwrap();
+        let wire = sender
+            .seal_rtp(Instant::now().into_std(), fresh.primary_ssrc, next, None)
+            .unwrap();
         let arrival = demands
             .open(&mut sessions, new, from, &wire.bytes, Budget::MAX)
             .unwrap();
