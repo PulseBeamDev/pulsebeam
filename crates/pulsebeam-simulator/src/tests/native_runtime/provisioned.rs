@@ -197,11 +197,6 @@ fn provisioned_wan_h264_whole_preserves_encoded_units() -> anyhow::Result<()> {
 }
 
 #[test]
-fn provisioned_wan_vp8_whole_preserves_encoded_units() -> anyhow::Result<()> {
-    prove_provisioned_lite(LiteCase::Whole(Capture::Vp8))
-}
-
-#[test]
 fn provisioned_wan_av1_whole_preserves_encoded_units() -> anyhow::Result<()> {
     prove_provisioned_lite(LiteCase::Whole(Capture::Av1))
 }
@@ -267,14 +262,13 @@ fn prove_provisioned_lite(case: LiteCase) -> anyhow::Result<()> {
             Some((fixture, [source, a, b, sink])),
         )
     } else {
-        let (sim, hosts) = provisioned_video_pair(
+        let (mut sim, hosts) = video_pair(
             seed,
             Duration::from_millis(5),
             Duration::from_secs(20),
-            root.path(),
-            RoutingFixture::Direct,
             None,
         )?;
+        fabric::install_pair(&mut sim, root.path(), [hosts[0], hosts[1]], seed, "stage")?;
         (sim, hosts, None)
     };
     let key = pulsebeam_server::insecure_dev_api_key()?;
@@ -383,15 +377,8 @@ fn provisioned_video_pair(
     routing: RoutingFixture<'_>,
     extra_host: Option<IpAddr>,
 ) -> anyhow::Result<(pulsebeam_sim_net::Driver, [IpAddr; 3])> {
-    let subnet = reserve_subnet();
-    let [publisher, viewer, client] = [1, 2, 3].map(|host| subnet_ip(subnet, host));
-    let mut sim = pulsebeam_sim_net::Config {
-        seed,
-        stop: duration,
-        latency: latency..=latency,
-        ..Default::default()
-    }
-    .hosts([publisher, viewer, client].into_iter().chain(extra_host))?;
+    let (mut sim, hosts @ [publisher, viewer, _]) =
+        video_pair(seed, latency, duration, extra_host)?;
     install_nodes(
         &mut sim,
         root,
@@ -401,6 +388,24 @@ fn provisioned_video_pair(
         None,
         routing,
     )?;
+    Ok((sim, hosts))
+}
+
+fn video_pair(
+    seed: u64,
+    latency: Duration,
+    duration: Duration,
+    extra_host: Option<IpAddr>,
+) -> anyhow::Result<(pulsebeam_sim_net::Driver, [IpAddr; 3])> {
+    let subnet = reserve_subnet();
+    let [publisher, viewer, client] = [1, 2, 3].map(|host| subnet_ip(subnet, host));
+    let sim = pulsebeam_sim_net::Config {
+        seed,
+        stop: duration,
+        latency: latency..=latency,
+        ..Default::default()
+    }
+    .hosts([publisher, viewer, client].into_iter().chain(extra_host))?;
     Ok((sim, [publisher, viewer, client]))
 }
 
@@ -409,13 +414,14 @@ fn prove_provisioned_av1(dd: bool, latency: Duration) -> anyhow::Result<()> {
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = crate::tests::native_runtime::cluster_dir()?;
-    let (mut sim, [publisher, viewer, client]) = provisioned_video_pair(
-        seed,
-        latency,
-        Duration::from_secs(20),
+    let (mut sim, [publisher, viewer, client]) =
+        video_pair(seed, latency, Duration::from_secs(20), None)?;
+    fabric::install_pair(
+        &mut sim,
         root.path(),
-        RoutingFixture::Direct,
-        None,
+        [publisher, viewer],
+        seed,
+        "native-state-av1",
     )?;
     sim.start(client, async move {
         crate::tests::native_state::av1::prove_warm_wan_av1(

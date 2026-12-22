@@ -171,8 +171,13 @@ fn lite_key_picture_vp9_targets_decode_complete_pictures() {
 }
 
 #[test]
+fn lite_whole_vp8_preserves_encoded_units() {
+    run_media_witness(|_| Scenario::WholeVideo(whole_video::Capture::Vp8));
+}
+
+#[test]
 fn lite_whole_vp9_preserves_encoded_units() {
-    run_media_witness(|_| Scenario::WholeVp9);
+    run_media_witness(|_| Scenario::WholeVideo(whole_video::Capture::Vp9));
 }
 
 #[test]
@@ -710,7 +715,7 @@ enum Scenario {
     StockAv1Whole {
         host: std::net::IpAddr,
     },
-    WholeVp9,
+    WholeVideo(whole_video::Capture),
     SpatialVp9Bandwidth(Box<SpatialVp9Bandwidth>),
     Opus,
     PairedAudio,
@@ -863,10 +868,10 @@ async fn witness(scenario: Scenario) -> Result<()> {
             ).await?;
             return completed.send(trace).map_err(|_| anyhow::anyhow!("video comparator closed"));
         }
-        if let Scenario::WholeVp9 = scenario {
+        if let Scenario::WholeVideo(capture) = scenario {
             let endpoint = whole_video::Endpoint { placement: address, edge };
             return whole_video::prove_whole_video(
-                whole_video::Capture::Vp9, edge.ip(), [endpoint; 2], &credential, &subscriber_token,
+                capture, edge.ip(), [endpoint; 2], &credential, &subscriber_token,
             ).await;
         }
         if let Scenario::StockAv1Whole { host } = scenario {

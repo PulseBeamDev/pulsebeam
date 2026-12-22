@@ -132,24 +132,40 @@ pub struct Service {
 }
 
 /// Preflight must finish before allocating the next durable incarnation.
-pub struct PreparedDeployment {
+pub struct PreparedDeployment<C = OwnershipChannel> {
     boot: BootPolicy,
     fabric: fabric::provision::PreparedMember,
-    peers: Vec<(ReceiptPeer, OwnershipChannel)>,
+    peers: Vec<(ReceiptPeer, C)>,
 }
 
-pub struct ActiveDeployment {
+pub struct ActiveDeployment<C = OwnershipChannel> {
     pub membership: Service,
     pub host: fabric::provision::Host,
-    pub peers: Vec<(ReceiptPeer, OwnershipChannel)>,
+    pub peers: Vec<(ReceiptPeer, C)>,
 }
 
-impl PreparedDeployment {
+impl<C> PreparedDeployment<C> {
+    #[cfg(feature = "sim")]
+    pub(crate) async fn simulated_edge(
+        config: fabric::provision::MemberConfig,
+        peers: Vec<(ReceiptPeer, C)>,
+        enrolled: bool,
+    ) -> Result<Self> {
+        ReceiptPeer::validate(&peers, &config.roster)?;
+        let (member, boot) = BootPolicy::edge(&peers, enrolled)?;
+        let fabric = config.prepare(member).await?;
+        Ok(Self {
+            boot,
+            fabric,
+            peers,
+        })
+    }
+
     pub async fn enroll(&self, data_dir: PathBuf) -> Result<()> {
         self.boot.clone().enroll(data_dir).await
     }
 
-    pub async fn start(self, options: MembershipOptions) -> Result<ActiveDeployment> {
+    pub async fn start(self, options: MembershipOptions) -> Result<ActiveDeployment<C>> {
         self.fabric.check_gossip(options.listen)?;
         let (membership, boot) = options.start(self.boot).await?;
         Ok(ActiveDeployment {
@@ -170,19 +186,8 @@ impl Deployment {
     fn preflight(self) -> Result<PreparedDeployment> {
         let (member, boot, peers) = match (self.ownership, self.transit_member) {
             (Some(owner), None) => {
-                let member = owner.local_node;
                 let peers = owner.load(&self.fabric.roster)?;
-                let (first, _) = peers.first().context("missing ownership peer")?;
-                let boot = if self.boot_admission {
-                    BootPolicy::Enrolled {
-                        local: first.local,
-                        epoch: first.authority_epoch,
-                        direct: peers.iter().map(|(peer, _)| peer.remote).collect(),
-                        discovered: Vec::new(),
-                    }
-                } else {
-                    BootPolicy::Fixed(first.local)
-                };
+                let (member, boot) = BootPolicy::edge(&peers, self.boot_admission)?;
                 (member, boot, peers)
             }
             (None, Some(member)) => {
@@ -279,6 +284,24 @@ impl Options {
 }
 
 impl BootPolicy {
+    fn edge<C>(
+        peers: &[(ReceiptPeer, C)],
+        enrolled: bool,
+    ) -> Result<(pulsebeam_membership::NodeId, Self)> {
+        let (first, _) = peers.first().context("missing ownership peer")?;
+        let boot = if enrolled {
+            Self::Enrolled {
+                local: first.local,
+                epoch: first.authority_epoch,
+                direct: peers.iter().map(|(peer, _)| peer.remote).collect(),
+                discovered: Vec::new(),
+            }
+        } else {
+            Self::Fixed(first.local)
+        };
+        Ok((first.local.0, boot))
+    }
+
     async fn enroll(self, data_dir: PathBuf) -> Result<()> {
         anyhow::ensure!(
             !data_dir.as_os_str().is_empty(),

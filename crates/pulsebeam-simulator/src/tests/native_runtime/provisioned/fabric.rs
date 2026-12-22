@@ -29,6 +29,88 @@ use std::{
 use tokio::sync::{Barrier, Notify};
 use tokio_util::sync::CancellationToken;
 
+pub(super) fn install_pair(
+    sim: &mut pulsebeam_sim_net::Driver,
+    root: &std::path::Path,
+    ips: [IpAddr; 2],
+    seed: u64,
+    room: &str,
+) -> anyhow::Result<()> {
+    use pulsebeam::cluster::{MembershipOptions, ReceiptPeer};
+    use pulsebeam_core::auth::{ApiSigningKey, DEVELOPMENT_PROJECT_ID};
+
+    let dirs = ["publisher", "viewer"].map(|name| root.join(name));
+    let configs = simulated_region(
+        dirs.each_ref().map(std::path::PathBuf::as_path),
+        ips,
+        &[(0, 1)],
+    )?;
+    let slots = configs.each_ref().map(|(_, boot)| {
+        (
+            boot.node_id(),
+            NonZeroU64::new(boot.generation())
+                .unwrap()
+                .checked_add(1)
+                .unwrap(),
+        )
+    });
+    let keys = [11, 12].map(|n| ApiSigningKey::from_seed([n; 32]));
+    let (bridge, ports) = super::regional::ControlBridge::pair();
+    let mut bridge = Some(bridge);
+    let room = ProjectRoomKey {
+        project: *DEVELOPMENT_PROJECT_ID,
+        room: RoomId::new(room).unwrap(),
+    };
+    for (i, ((mut config, boot), port)) in configs.into_iter().zip(ports).enumerate() {
+        drop(boot);
+        config.roster.namespaces = vec![room.fabric_namespace()];
+        config.roster.interests = NonZeroUsize::new(16).unwrap();
+        config.roster.declarations = NonZeroUsize::new(8).unwrap();
+        let link = &mut config.roster.links[0];
+        for end in &mut link.ends {
+            end.udp_port = std::num::NonZeroU16::new(7443).unwrap();
+        }
+        link.active_ssrcs = NonZeroUsize::new(4).unwrap();
+        link.epoch_ssrcs = NonZeroUsize::new(8).unwrap();
+        let listen = (ips[i], 7946).into();
+        let options = MembershipOptions {
+            cluster_id: "video".into(),
+            listen,
+            advertise: listen,
+            seeds: vec![],
+            data_dir: dirs[i].clone(),
+        };
+        let receipt = ReceiptPeer {
+            local: slots[i],
+            remote: slots[1 - i],
+            authority_epoch: [91; 16],
+            receipt_key: keys[i].clone(),
+            peer_receipt_key: keys[1 - i].public_key(),
+        };
+        let boot = RefCell::new(Some((config, options, receipt, port, bridge.take())));
+        sim.serve(ips[i], move || {
+            let (config, options, receipt, port, mut bridge) =
+                boot.take().expect("fixed generation");
+            async move {
+                if let Some(bridge) = &mut bridge {
+                    bridge.connect();
+                }
+                let node =
+                    super::sfu_node_builder(ips[i], pulsebeam_runtime::rand::seeded_rng(seed), 1);
+                node.run_sim_edge(
+                    options,
+                    config,
+                    vec![(receipt, pulsebeam::node::OwnershipPort::Exact(port))],
+                    CancellationToken::new(),
+                )
+                .await
+                .map_err(Into::into)
+            }
+        })?;
+    }
+    Ok(())
+}
+
 #[test]
 fn fabric_duplex_replaces_stalled_sessions_without_replaying_media() -> anyhow::Result<()> {
     duplex([(TrackKind::Audio, Profile::Opus); 2])

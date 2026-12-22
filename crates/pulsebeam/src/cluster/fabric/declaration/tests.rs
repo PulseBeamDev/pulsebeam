@@ -52,6 +52,46 @@ fn links(owner: u64, neighbors: &[u64], attachment: &[u64]) -> Links {
 }
 
 #[test]
+fn optional_video_profiles_are_not_supplies_but_still_follow_session_order() {
+    let roster = Roster::new(&[10, 11], &[(10, 11)], &[]).unwrap();
+    let mut region = Region::new(roster, 11, NonZeroU64::MIN).unwrap();
+    let (key, _) = region.activate(10, 1).unwrap();
+    let _ = region.receive(key, links(10, &[11], &[])).unwrap();
+    let port = Port::Peer(key);
+    let mut interests = Interests::new(NonZeroUsize::MIN);
+    let _ = interests
+        .acquire(
+            &mut region,
+            NonZeroU64::MIN,
+            Selector::new("a".into(), "**".into(), None).unwrap(),
+        )
+        .unwrap();
+    let mut declarations = Declarations::new(NonZeroUsize::MIN);
+    for (seq, profile) in [(1, Profile::Vp8), (2, Profile::Vp9)] {
+        assert_eq!(
+            declarations.publish(&mut region, &interests, P, "a".into(), KEY.into(), profile),
+            Err(Error::Invalid)
+        );
+        let mut record = Declare {
+            primary_pt: profile as u32,
+            ..imported(0, seq)
+        };
+        let _ = declarations
+            .receive(&mut region, &interests, port, record.clone())
+            .unwrap();
+        assert!(declarations.supply(P).is_none());
+        record.present = false;
+        let _ = declarations
+            .receive(&mut region, &interests, port, record)
+            .unwrap();
+    }
+    let _ = declarations
+        .receive(&mut region, &interests, port, imported(0, 3))
+        .unwrap();
+    assert_eq!(declarations.available().next(), Some(&imported(0, 3)));
+}
+
+#[test]
 fn rfc_equal_cost_crossings_follow_the_publication_not_the_key_or_arrival_order() {
     assert_eq!(score(P, 51), 0x72e7a507ad07e1a8);
     assert_eq!(score(P, 52), 0x5c73167f508b995b);

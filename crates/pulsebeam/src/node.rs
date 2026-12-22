@@ -574,6 +574,45 @@ impl NodeBuilder {
             .await
     }
 
+    /// Only the authenticated ownership carrier is supplied by the simulator.
+    /// The member binds its own TCP, TLS, SRTP and client sockets.
+    #[cfg(feature = "sim")]
+    pub async fn run_sim_edge(
+        self,
+        membership: crate::cluster::MembershipOptions,
+        config: crate::cluster::fabric::provision::MemberConfig,
+        peers: Vec<(crate::cluster::ReceiptPeer, OwnershipPort)>,
+        shutdown: CancellationToken,
+    ) -> Result<()> {
+        use crate::cluster::{PreparedDeployment, Topology};
+        anyhow::ensure!(
+            self.cluster.is_none()
+                && self.sim_regional_ports.is_empty()
+                && self.sim_enrolled_ports.is_empty(),
+            "conflicting simulated cluster authorities"
+        );
+        let enrolled = peers
+            .iter()
+            .all(|(_, port)| matches!(port, OwnershipPort::Enrolled(_)));
+        anyhow::ensure!(
+            peers
+                .iter()
+                .all(|(_, port)| matches!(port, OwnershipPort::Enrolled(_)) == enrolled),
+            "mixed ownership boot policies"
+        );
+        let deployment = PreparedDeployment::simulated_edge(config, peers, enrolled).await?;
+        let udp = self.bind_client_udp().await?;
+        let active = deployment.start(membership).await?;
+        self.run_joined(
+            udp,
+            shutdown,
+            active.membership,
+            Topology::MultiNode,
+            Some((&active.host, active.peers)),
+        )
+        .await
+    }
+
     async fn run_joined(
         self,
         udp: ClientUdp,

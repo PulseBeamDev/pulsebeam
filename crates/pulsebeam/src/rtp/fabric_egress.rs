@@ -212,7 +212,7 @@ impl SenderLeg {
         #[cfg(feature = "sim")]
         let av1 = packet.1.header().profile == Profile::Av1;
         #[cfg(feature = "sim")]
-        let wan_av1 = av1 && packet.2.ingress.is_some();
+        let wan_av1 = av1 && packet.1.wan_received_bytes().is_some();
         self.project_write(rtc, at, scope, source, packet, |rtc, write, policy| {
             #[cfg(feature = "sim")]
             let av1_dd = av1
@@ -261,7 +261,13 @@ impl SenderLeg {
         } else {
             0
         };
+        #[cfg(feature = "sim")]
+        let mut wan_av1 = 0_usize;
         for (position, image, evidence) in packets {
+            #[cfg(feature = "sim")]
+            if av1 != 0 && image.wan_received_bytes().is_some() {
+                wan_av1 = wan_av1.strict_add(1);
+            }
             staged.project_write(
                 rtc,
                 at,
@@ -290,6 +296,10 @@ impl SenderLeg {
         )
         .map_err(AdmissionError::Rtc)?;
         *self = staged;
+        #[cfg(feature = "sim")]
+        for _ in 0..wan_av1 {
+            crate::sim_metrics::record_routing_counter("fabric_rtp_av1_wan_enqueued");
+        }
         #[cfg(feature = "sim")]
         for _ in 0..av1 {
             crate::sim_metrics::record_routing_counter("fabric_rtp_av1_dd_enqueued");

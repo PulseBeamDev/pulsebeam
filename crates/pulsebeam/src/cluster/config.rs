@@ -70,21 +70,6 @@ impl OwnershipConfig {
             "invalid ownership peer count"
         );
         OwnershipTls::validate_ports(self.peers.iter().map(|peer| &peer.tls))?;
-        let authority_epoch = self.authority_epoch;
-        ensure!(
-            authority_epoch != [0; 16],
-            "empty ownership authority epoch"
-        );
-        let mut edges: BTreeSet<_> = roster
-            .routers
-            .iter()
-            .filter(|r| r.edge)
-            .map(|r| r.member)
-            .collect();
-        ensure!(
-            edges.remove(&self.local_node),
-            "ownership issuer requires a local application edge"
-        );
         let local_routers: BTreeSet<_> = roster
             .routers
             .iter()
@@ -92,18 +77,10 @@ impl OwnershipConfig {
             .map(|r| r.id)
             .collect();
         let receipt_key = read_receipt_key(&self.receipt_key_file)?;
-        let mut keys = BTreeSet::from([*receipt_key.public_key().as_bytes()]);
-        self.peers
+        let peers = self
+            .peers
             .into_iter()
             .map(|peer| {
-                ensure!(
-                    edges.remove(&peer.node),
-                    "missing or repeated ownership application edge"
-                );
-                ensure!(
-                    keys.insert(*peer.receipt_key.as_bytes()),
-                    "ownership receipt keys must be distinct"
-                );
                 ensure!(
                     !roster
                         .links
@@ -119,14 +96,62 @@ impl OwnershipConfig {
                     ReceiptPeer {
                         local: (self.local_node, self.local_generation),
                         remote: (peer.node, peer.generation),
-                        authority_epoch,
+                        authority_epoch: self.authority_epoch,
                         receipt_key: receipt_key.clone(),
                         peer_receipt_key: peer.receipt_key,
                     },
                     peer.tls,
                 ))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        ReceiptPeer::validate(&peers, roster)?;
+        Ok(peers)
+    }
+}
+
+impl ReceiptPeer {
+    pub(super) fn validate<T>(
+        peers: &[(Self, T)],
+        roster: &super::fabric::provision::Manifest,
+    ) -> Result<()> {
+        let (first, _) = peers.first().context("missing ownership peer")?;
+        ensure!(
+            peers.len() <= MAX_PROVISIONED_PEERS,
+            "too many ownership peers"
+        );
+        ensure!(
+            first.authority_epoch != [0; 16],
+            "empty ownership authority epoch"
+        );
+        let mut edges: BTreeSet<_> = roster
+            .routers
+            .iter()
+            .filter(|r| r.edge)
+            .map(|r| r.member)
+            .collect();
+        ensure!(
+            edges.remove(&first.local.0),
+            "ownership issuer requires a local application edge"
+        );
+        let issuer = first.receipt_key.public_key();
+        let mut keys = BTreeSet::from([*issuer.as_bytes()]);
+        for (peer, _) in peers {
+            ensure!(
+                peer.local == first.local
+                    && peer.authority_epoch == first.authority_epoch
+                    && peer.receipt_key.public_key() == issuer,
+                "inconsistent local ownership issuer"
+            );
+            ensure!(
+                edges.remove(&peer.remote.0),
+                "missing or repeated ownership application edge"
+            );
+            ensure!(
+                keys.insert(*peer.peer_receipt_key.as_bytes()),
+                "ownership receipt keys must be distinct"
+            );
+        }
+        Ok(())
     }
 }
 

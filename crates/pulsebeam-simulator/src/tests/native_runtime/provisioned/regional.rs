@@ -163,8 +163,7 @@ impl Fixture {
     pub(super) fn ports(&mut self, count: usize, edges: &[(usize, usize)]) -> Vec<Vec<Port>> {
         let mut ports: Vec<Vec<_>> = (0..count).map(|_| Vec::new()).collect();
         for (&(left, right), costs) in edges.iter().zip(&self.costs) {
-            let (left_tx, left_rx) = mpsc::channel(1);
-            let (right_tx, right_rx) = mpsc::channel(1);
+            let (bridge, [left_rx, right_rx]) = ControlBridge::pair();
             ports[left].push((
                 right,
                 (self.roles[left], self.roles[right]),
@@ -177,11 +176,7 @@ impl Fixture {
                 costs[1].clone(),
                 right_rx,
             ));
-            self.streams.push(ControlBridge {
-                ports: [left_tx, right_tx],
-                counts: ControlCounts::default(),
-                task: None,
-            });
+            self.streams.push(bridge);
         }
         ports
     }
@@ -195,14 +190,26 @@ struct ControlTally {
     bytes: u64,
 }
 
-struct ControlBridge {
+pub(super) struct ControlBridge {
     ports: [mpsc::Sender<PeerControl>; 2],
     counts: ControlCounts,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ControlBridge {
-    fn connect(&mut self) {
+    pub(super) fn pair() -> (Self, [mpsc::Receiver<PeerControl>; 2]) {
+        let [(a, left), (b, right)] = std::array::from_fn(|_| mpsc::channel(1));
+        (
+            Self {
+                ports: [a, b],
+                counts: ControlCounts::default(),
+                task: None,
+            },
+            [left, right],
+        )
+    }
+
+    pub(super) fn connect(&mut self) {
         let [left, right] = self.ports.each_ref().map(|port| {
             let (peer, stream) =
                 StreamControl::new_authenticated(NonZeroUsize::new(64 * 1024).unwrap());
