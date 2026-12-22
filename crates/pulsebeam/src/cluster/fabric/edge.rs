@@ -64,18 +64,50 @@ impl Publication {
     }
 }
 
+type InstallImport = Box<dyn Fn(&Edge, OutputCutoff) -> bool>;
+
 /// The endpoint authorizes the selector before installation. Its predicate
 /// additionally authorizes each present or future match for this operation.
 pub struct Grant {
     pub(super) selectors: std::rc::Rc<[Selector]>,
     output: Option<(Target, u32)>,
     permits: Box<dyn Fn(&Publication) -> bool>,
+    import: Option<InstallImport>,
     lease: Option<std::sync::Weak<()>>,
 }
 impl Grant {
     pub(super) fn leased(mut self, lease: std::sync::Weak<()>) -> Self {
         self.lease = Some(lease);
         self
+    }
+
+    /// Bind an already authorized, exact subscription to a prepared endpoint.
+    /// The member runs this for the first supply and for every replacement.
+    pub fn with_import<T: 'static>(
+        mut self,
+        expected: Publication,
+        create: impl Fn(NonZeroU64) -> Option<T> + 'static,
+        install: impl Fn(&T, OutputCutoff) -> bool + 'static,
+    ) -> Result<Self, super::interest::Error> {
+        if self.import.is_some()
+            || self.output.is_none()
+            || !matches!(&*self.selectors, [selector] if selector.identifies(expected.id, &expected.namespace, &expected.key))
+        {
+            return Err(super::interest::Error::Invalid);
+        }
+        if !self.permits(&expected) {
+            return Err(super::interest::Error::Denied);
+        }
+        let permits = self.permits;
+        let profile = expected.profile;
+        self.permits = Box::new(move |p| p == &expected && permits(p));
+        self.import = Some(Box::new(move |edge, cutoff| {
+            edge.install_import(&cutoff, profile, &create, |actor| {
+                install(actor, cutoff.clone()).then_some(())
+            })
+            .is_some()
+        }));
+        Ok(self)
     }
 
     fn abandoned(&self) -> bool {
@@ -97,6 +129,7 @@ impl Grant {
             selectors: selectors.into_iter().collect(),
             output,
             permits: Box::new(permits),
+            import: None,
             lease: None,
         })
     }
@@ -106,6 +139,7 @@ impl Grant {
             selectors: [selector].into(),
             output: None,
             permits: Box::new(visible),
+            import: None,
             lease: None,
         }
     }
@@ -119,6 +153,7 @@ impl Grant {
             selectors: [selector].into(),
             output: Some((target, selection)),
             permits: Box::new(deliver),
+            import: None,
             lease: None,
         }
     }
@@ -755,9 +790,19 @@ impl Edge {
         }
         Some(cutoff)
     }
+
+    pub(super) fn admit(&self, delivery: Delivery) -> Option<bool> {
+        let grant = &self.handles.get(&delivery.selected.handle)?.grant;
+        let Some(install) = &grant.import else {
+            return self.current(delivery).then_some(true);
+        };
+        let cutoff = self.cutoff(delivery)?;
+        Some(install(self, cutoff))
+    }
+
     /// A supply can outlive its first subscriber. Commit its actor only
     /// after the first accepted output, then reuse it until the supply ends.
-    pub fn install_import<T: 'static, R>(
+    pub(super) fn install_import<T: 'static, R>(
         &self,
         cutoff: &OutputCutoff,
         profile: Profile,
@@ -769,7 +814,7 @@ impl Edge {
         if profile != *expected
             || !cutoff.is_live()
             || !route.ptr_eq(&SharedImport::downgrade(&slot.route))
-            || !self.current(self.installed(cutoff)?)
+            || self.installed(cutoff).is_none()
         {
             return None;
         }

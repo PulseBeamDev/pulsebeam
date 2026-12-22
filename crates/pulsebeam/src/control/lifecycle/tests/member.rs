@@ -497,7 +497,8 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
     let [(a, mut first), (b, mut second)] =
         connections.map(|connection| control.subscriber(connection, None).unwrap());
     let visible = Cell::new(false);
-    let discovered = Cell::new(None);
+    let discovered = std::cell::RefCell::new(None);
+    let refused = Cell::new(false);
     let mask = Cell::new(0);
     let copies = Cell::new(0);
     let right_match = Cell::new(None);
@@ -515,35 +516,27 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
                     let published = router.edge().resolve(ticket).unwrap();
                     assert_eq!(published.id, id);
                     assert_eq!(published.key, "participant-1/audio/audio");
-                    discovered.set(SourceName::resolve(meta.room, published));
+                    discovered.replace(Some(published.clone()));
                     visible.set(true);
                 }
                 Change::Unavailable(ticket) if ticket.handle == observer => visible.set(false),
                 Change::Install(d) => {
-                    let cutoff = leaf.router(high).unwrap().edge().cutoff(d).unwrap();
-                    let grant = Subscriber::for_output(TrackKind::Audio, cutoff.clone());
-                    let sink = if d.target.connection == connections[0] {
-                        &a
-                    } else {
+                    if d.target.connection == connections[1] {
                         right_match.set(Some(d.selected));
-                        &b
-                    };
-                    leaf.router(high)
-                        .unwrap()
-                        .edge()
-                        .install_import(
-                            &cutoff,
-                            emission.profile(),
-                            |incarnation| {
-                                Import::new(&control, meta.id, emission, incarnation, None)
-                            },
-                            |owner| control.try_install(owner.publisher().origin(), sink, grant),
-                        )
-                        .unwrap();
+                    } else {
+                        assert_eq!(d.target.connection, connections[0]);
+                    }
                 }
                 Change::Incomplete(_) => panic!("unexpected incomplete view"),
                 _ => {}
             },
+            Event::InterestRefused {
+                handle,
+                error:
+                    crate::cluster::fabric::routing::Error::Interest(
+                        crate::cluster::fabric::interest::Error::OutputRefused,
+                    ),
+            } if handle.get() == 4 => refused.set(true),
             other => panic!("unexpected member output: {other:?}"),
         }
         progress.notify_one();
@@ -594,29 +587,57 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         assert!(leaf.router(high).unwrap().demands().upstream(id).is_none());
         assert!(launched.try_recv().is_err());
         send(1);
-        let name = discovered.get().unwrap();
-        let subscribe = |n, connection: ConnectionId| {
+        let remote = discovered.borrow().clone().unwrap();
+        let name = SourceName::resolve(meta.room, &remote).unwrap();
+        let subscribe = |n, connection: ConnectionId, sink: &crate::fabric::Sink| {
             let grants = grants.clone();
+            let remote = remote.clone();
+            let factory = control.clone();
+            let control = control.clone();
+            let sink = sink.clone();
             registrar
                 .acquire(NonZeroU64::new(n).unwrap(), move |_| {
-                    Ok(TrackPattern {
+                    TrackPattern {
                         kind: Some(name.kind),
                         participant: Some(name.participant),
                         track: Some(name.track_id),
                     }
                     .subscribe(
-                        TrackScope::Room(meta.room),
+                        TrackScope::Room(name.room),
                         Some(meta.id),
                         &grants,
                         connection.into(),
                         1,
                         |_, _| true,
-                    )?)
+                    )?
+                    .with_import(
+                        remote,
+                        move |incarnation| {
+                            Import::new(&factory, meta.id, emission, incarnation, None)
+                        },
+                        move |owner, cutoff| {
+                            let grant = Subscriber::for_output(name.kind, cutoff);
+                            control
+                                .try_install(owner.publisher().origin(), &sink, grant)
+                                .is_some()
+                        },
+                    )
                 })
                 .unwrap()
         };
-        let left = subscribe(2, connections[0]);
-        let right = subscribe(3, connections[1]);
+        let left = subscribe(2, connections[0], &a);
+        let retired = ConnectionId::new();
+        let (closed, inbox) = control.subscriber(retired, None).unwrap();
+        drop(inbox);
+        let rejected = subscribe(4, retired, &closed);
+        while !refused.get() {
+            progress.notified().await;
+        }
+        drop(rejected);
+        let right = subscribe(3, connections[1], &b);
+        while right_match.get().is_none() {
+            progress.notified().await;
+        }
         while mask.get() != 1 {
             progress.notified().await;
         }

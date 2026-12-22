@@ -21,6 +21,7 @@ pub enum Error {
     UnauthorizedOwner,
     Retired,
     Capacity,
+    OutputRefused,
     DuplicateHandle,
 }
 
@@ -47,6 +48,10 @@ impl Selector {
             expression,
             publication,
         })
+    }
+
+    pub(super) fn identifies(&self, id: PublicationId, namespace: &str, key: &str) -> bool {
+        self.publication == Some(id) && self.namespace == namespace && self.expression == key
     }
 
     pub(super) fn namespace(&self) -> &str {

@@ -444,6 +444,57 @@ fn scoped_handle_projects_all_filters_atomically_and_enumerates_overlap_once() {
 }
 
 #[test]
+fn import_requires_the_exact_authorized_output_and_rechecks_its_immutable_publication() {
+    let published = Publication {
+        id: P,
+        origin: 2,
+        namespace: "room".into(),
+        key: "camera".into(),
+        profile: Profile::Av1,
+    };
+    let bind =
+        |grant: Grant| grant.with_import(published.clone(), Some, |_, _| panic!("no supply"));
+    for invalid in [
+        Grant::observe(selector(Some(P)), |_| true),
+        Grant::subscribe(selector(None), TARGET, 1, |_| true),
+        Grant::subscribe(selector(Some(Q)), TARGET, 1, |_| true),
+        Grant::subscribe(
+            Selector::new("other".into(), "camera".into(), Some(P)).unwrap(),
+            TARGET,
+            1,
+            |_| true,
+        ),
+        Grant::subscribe(
+            Selector::new("room".into(), "mic".into(), Some(P)).unwrap(),
+            TARGET,
+            1,
+            |_| true,
+        ),
+    ] {
+        assert!(matches!(bind(invalid), Err(interest::Error::Invalid)));
+    }
+    let live = Rc::new(Cell::new(false));
+    let grant = || {
+        let live = live.clone();
+        Grant::subscribe(selector(Some(P)), TARGET, 1, move |_| live.get())
+    };
+    assert!(matches!(bind(grant()), Err(interest::Error::Denied)));
+    live.set(true);
+    let exact = bind(grant()).unwrap();
+    assert!(exact.permits(&published));
+    assert!(!exact.permits(&Publication {
+        origin: 3,
+        ..published.clone()
+    }));
+    assert!(!exact.permits(&Publication {
+        profile: Profile::H264,
+        ..published.clone()
+    }));
+    live.set(false);
+    assert!(!exact.permits(&published));
+}
+
+#[test]
 fn refused_subscription_does_not_change_observation_or_install_partial_demand() {
     let mut router = router(1);
     let _ = router.apply(publish(P)).unwrap();
