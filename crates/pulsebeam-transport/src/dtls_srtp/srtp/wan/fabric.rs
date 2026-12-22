@@ -12,7 +12,9 @@ use pulsebeam_core::fabric::{
 };
 use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroU32};
 
+mod breaker;
 mod collection;
+pub use breaker::Trip;
 mod congestion;
 pub use congestion::Pressure;
 mod correlation;
@@ -394,10 +396,16 @@ impl Association {
         let octets = u32::try_from(packet.payload.len())
             .map_err(|_| Error::Binding)?
             .saturating_add(if osn.is_some() { 2 } else { 0 });
-        self.senders
-            .entry(id)
-            .or_insert_with(|| Sender::new(now, packet.timestamp, packet.profile.clock_rate()))
-            .record(octets);
+        let sender = self.senders.entry(id).or_insert_with(|| {
+            Sender::new(
+                now,
+                packet.timestamp,
+                packet.profile.clock_rate(),
+                self.schedule.breaker_intervals(false),
+            )
+        });
+        sender.record(octets);
+        sender.breaker.sent(now, index, packet, bytes.len());
         Ok(Datagram { index, bytes })
     }
 

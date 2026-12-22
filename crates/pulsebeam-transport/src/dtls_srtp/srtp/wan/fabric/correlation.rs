@@ -2,7 +2,7 @@
 use super::{Association, Error, SrtpError, Stream};
 use pulsebeam_core::{
     packet::{PacketError, RtcpCompound},
-    rtcp::{FeedbackPacket, ccfb::Status},
+    rtcp::{FeedbackPacket, ReceiverReport, ReportBlock, SenderReport, ccfb::Status},
 };
 use std::collections::BTreeMap;
 
@@ -33,6 +33,7 @@ pub enum Feedback {
 
 #[derive(Clone, Copy)]
 struct Snapshot {
+    block: ReportBlock,
     first: u64,
     high: u64,
 }
@@ -56,7 +57,8 @@ impl Snapshot {
 type Reports = BTreeMap<u32, Option<Snapshot>>;
 
 impl Association {
-    fn snapshot(&self, ssrc: u32, h: u32) -> Result<Option<Snapshot>, PacketError> {
+    fn snapshot(&self, block: ReportBlock) -> Result<Option<Snapshot>, PacketError> {
+        let (ssrc, h) = (block.ssrc, block.highest_sequence);
         let Some(Some(Stream::Send {
             first,
             anchor,
@@ -75,6 +77,7 @@ impl Association {
             .filter(|x| *x < next)
             .ok_or(PacketError::InvalidValue)?;
         Ok(Some(Snapshot {
+            block,
             first: *first,
             high,
         }))
@@ -95,30 +98,25 @@ impl Association {
             return Err(SrtpError::Replay.into());
         }
         let mut reports = Reports::new();
-        let mut rtt = None;
         let mut pictures = Vec::new();
         let sr = leading.sender_report().map_err(|_| INVALID)?;
-        if let Some(rr) = leading.receiver_report().map_err(|_| INVALID)? {
-            if reporter {
-                for block in rr.reports() {
-                    let snapshot = self
-                        .snapshot(block.ssrc, block.highest_sequence)
-                        .map_err(|_| INVALID)?;
-                    if snapshot.is_some()
-                        && let Some(sample) = self
-                            .receivers
-                            .get(&block.ssrc)
-                            .and_then(|r| r.rtt(now, block))
-                    {
-                        rtt = Some(sample);
-                    }
-                    if reports.insert(block.ssrc, snapshot).is_some() {
-                        return Err(INVALID.into());
-                    }
-                }
-            }
-        } else if sr.is_none() {
+        let rr = leading.receiver_report().map_err(|_| INVALID)?;
+        if sr.is_none() && rr.is_none() {
             return Err(INVALID.into());
+        }
+        for block in rr
+            .iter()
+            .flat_map(ReceiverReport::reports)
+            .chain(sr.iter().flat_map(SenderReport::reports))
+        {
+            let snapshot = match self.snapshot(block) {
+                Ok(value) => value,
+                Err(_) if !reporter => continue,
+                Err(_) => return Err(INVALID.into()),
+            };
+            if reports.insert(block.ssrc, snapshot).is_some() {
+                return Err(INVALID.into());
+            }
         }
         let mut cname = false;
         let mut feedback = Vec::new();
@@ -151,6 +149,24 @@ impl Association {
         if !cname {
             return Err(INVALID.into());
         }
+        // Report blocks in SRs and early RRs also inform the safety
+        // limits, but only the ordered reporter RR can move a lift anchor.
+        let intervals = self.schedule.breaker_intervals(sr.is_some());
+        for snapshot in reports.values().flatten() {
+            let block = snapshot.block;
+            let sample = self
+                .receivers
+                .get(&block.ssrc)
+                .and_then(|r| r.rtt(now, block));
+            if let Some(source) = self.senders.get_mut(&block.ssrc) {
+                source
+                    .breaker
+                    .receive(now, snapshot.high, block.fraction_lost, sample, intervals);
+            }
+            if let Some(sample) = sample {
+                self.pictures.rtt = Some(sample);
+            }
+        }
         let stalled_source = sr.and_then(|sr| {
             let id = sr.sender_ssrc();
             let high = self.highest(id);
@@ -169,9 +185,6 @@ impl Association {
                 }
             }
             self.last_snapshot = Some(index);
-        }
-        if let Some(sample) = rtt {
-            self.pictures.rtt = Some(sample);
         }
         Ok(Control {
             pictures: self.incoming_pictures(pictures),

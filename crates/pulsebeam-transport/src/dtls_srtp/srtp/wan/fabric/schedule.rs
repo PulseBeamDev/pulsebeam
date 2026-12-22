@@ -211,6 +211,16 @@ impl Schedule {
             bandwidth: self.session_bps,
         }
     }
+    pub(super) fn breaker_intervals(&self, remote_sender: bool) -> super::breaker::Intervals {
+        let share = self.share();
+        let receiver = share.interval(remote_sender, self.mean());
+        super::breaker::Intervals {
+            td: share.interval(true, self.mean()),
+            receiver,
+            regular: receiver.max(TRR),
+        }
+    }
+
     fn expire(&mut self, now: Instant) {
         while let Some((&at, &count)) = self.retiring.first_key_value()
             && at <= now

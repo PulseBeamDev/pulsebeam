@@ -27,14 +27,21 @@ impl Anchor {
 }
 
 pub(super) struct Sender {
+    pub(super) breaker: super::breaker::Breaker,
     anchor: Anchor,
     packets: u32,
     octets: u32,
 }
 
 impl Sender {
-    pub(super) fn new(at: Instant, timestamp: u32, rate: u32) -> Self {
+    pub(super) fn new(
+        at: Instant,
+        timestamp: u32,
+        rate: u32,
+        intervals: super::breaker::Intervals,
+    ) -> Self {
         Self {
+            breaker: super::breaker::Breaker::new(at, intervals),
             anchor: Anchor {
                 at,
                 timestamp,

@@ -149,6 +149,152 @@ fn explicit_loss_and_ecn_marks_back_off_but_overlapping_corrections_count_once()
 }
 
 #[test]
+fn authenticated_unchanged_rr_stops_only_a_source_with_unreported_progress() {
+    let start = Instant::now();
+    let (mut tx, mut rx, a, b) = pair(start, false);
+    let b = b.unwrap();
+    for id in [a.primary, b.primary] {
+        let first = tx
+            .submit_primary(start, id, original(b"x"))
+            .unwrap()
+            .unwrap();
+        rx.open_rtp(start, rx.peer(), &first.bytes).unwrap();
+    }
+    tx.submit_primary(start, a.primary, original(b"lost"))
+        .unwrap()
+        .unwrap();
+    for n in 0..=5 {
+        let now = start + Duration::from_millis(n);
+        let rr = rx
+            .seal_regular(now, 0, rx.reporter(), false, &[a.primary, b.primary])
+            .unwrap();
+        tx.open_rtcp(now, tx.peer(), &rr.bytes).unwrap();
+        assert!(tx.open_rtcp(now, tx.peer(), &rr.bytes).is_err());
+        assert_eq!(
+            tx.circuit_breaker(a.primary),
+            (n == 5).then_some(Trip::MediaTimeout)
+        );
+        assert_eq!(tx.circuit_breaker(b.primary), None);
+    }
+    let now = start + Duration::from_millis(10);
+    assert!(
+        tx.submit_primary(now, a.primary, original(b"x"))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(tx.pressure(a.primary), Some(Pressure::Stopped));
+    assert!(
+        tx.submit_primary(now, b.primary, original(b"x"))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn rtcp_timeout_requires_matching_reports_and_does_not_expire_a_pause() {
+    let start = Instant::now();
+    let (mut tx, mut rx, a, b) = pair(start, false);
+    let b = b.unwrap();
+    for id in [a.primary, b.primary] {
+        let sent = tx.seal_primary(start, id, original(b"first")).unwrap();
+        rx.open_rtp(start, rx.peer(), &sent.bytes).unwrap();
+    }
+    for n in 1..15 {
+        let now = start + Duration::from_secs(n);
+        tx.seal_primary(now, a.primary, original(b"silent"))
+            .unwrap();
+        let report = rx
+            .seal_regular(now, 0, rx.reporter(), false, &[b.primary])
+            .unwrap();
+        tx.open_rtcp(now, tx.peer(), &report.bytes).unwrap();
+        assert!(!tx.halted(now, a.primary));
+    }
+    assert!(tx.halted(start + Duration::from_secs(15), a.primary));
+    assert_eq!(tx.circuit_breaker(a.primary), Some(Trip::ReportTimeout));
+    assert!(!tx.halted(start + Duration::from_secs(60), b.primary));
+}
+
+#[test]
+fn congestion_compares_duration_weighted_report_loss_with_sender_rate() {
+    for (rate, trip) in [(100, false), (500, true)] {
+        let start = Instant::now();
+        let (mut tx, mut rx, a, _) = pair(start, false);
+        let id = a.primary;
+        // Isolate the RTCP safety limit from faster CCFB shedding.
+        for second in 1..=4 {
+            let now = start + Duration::from_secs(second);
+            for n in 0..rate {
+                let time = now - Duration::from_micros((rate - n) * 1_000_000 / rate);
+                let wire = tx.seal_primary(time, id, original(b"x")).unwrap();
+                if n % 4 != 0 {
+                    rx.open_rtp(time, rx.peer(), &wire.bytes).unwrap();
+                }
+            }
+            let sent = now - Duration::from_millis(100);
+            let sr = tx.seal_sender_report(sent, second << 32, id, &[]).unwrap();
+            rx.open_rtcp(now, rx.peer(), &sr.bytes).unwrap();
+            let rr = rx
+                .seal_regular(now, 0, rx.reporter(), false, &[id])
+                .unwrap();
+            tx.open_rtcp(now, tx.peer(), &rr.bytes).unwrap();
+            if second < 4 {
+                assert_eq!(tx.circuit_breaker(id), None);
+            }
+        }
+        assert_eq!(tx.circuit_breaker(id), trip.then_some(Trip::Congestion));
+    }
+}
+
+#[test]
+fn early_reports_extend_but_never_shorten_a_running_media_timeout() {
+    use super::super::breaker::{Breaker, Intervals};
+    let now = Instant::now();
+    let timing = Intervals {
+        td: Duration::from_millis(20),
+        receiver: Duration::from_millis(20),
+        regular: Duration::from_secs(1),
+    };
+    let mut circuit = Breaker::new(now, timing);
+    circuit.sent(now, 1, original(b"a"), 100);
+    circuit.receive(now, 1, 0, None, timing);
+    let at = now + Duration::from_millis(40);
+    circuit.sent(at, 2, original(b"b"), 100);
+    circuit.receive(at, 1, 0, None, timing);
+    let slower = Intervals {
+        receiver: Duration::from_millis(50),
+        ..timing
+    };
+    for n in 2..=10 {
+        circuit.receive(at + Duration::from_millis(n), 1, 0, None, slower);
+        assert_eq!(circuit.trip, (n == 10).then_some(Trip::MediaTimeout));
+    }
+}
+
+#[test]
+fn a_short_loss_spike_and_a_sustained_loss_report_have_different_weight() {
+    use super::super::breaker::{Breaker, Intervals};
+    let start = Instant::now();
+    let timing = Intervals {
+        td: Duration::from_secs(1),
+        receiver: Duration::from_secs(1),
+        regular: Duration::from_secs(1),
+    };
+    for (loss, trip) in [(1, false), (3, true)] {
+        let mut circuit = Breaker::new(start, timing);
+        circuit.sent(start, 0, original(b"a"), 100);
+        circuit.receive(start, 0, 0, Some(Duration::from_millis(100)), timing);
+        for index in 1..=500 {
+            let now = start + Duration::from_millis(index * 2);
+            circuit.sent(now, index, original(b"a"), 100);
+            if let Some(n) = [5, 10, 500].iter().position(|&i| i == index) {
+                circuit.receive(now, index, if loss == n + 1 { 64 } else { 0 }, None, timing);
+            }
+        }
+        assert_eq!(circuit.trip, trip.then_some(Trip::Congestion));
+    }
+}
+
+#[test]
 fn sliding_position_limit_sheds_tiny_packets_and_halves_after_missing_feedback() {
     let start = Instant::now();
     let (mut tx, _, a, _) = pair(start, false);

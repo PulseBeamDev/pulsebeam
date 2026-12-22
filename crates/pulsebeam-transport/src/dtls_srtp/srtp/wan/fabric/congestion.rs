@@ -180,8 +180,13 @@ impl Association {
     ) -> Result<(), Pressure> {
         self.history.expire(now);
         let positions = self.feedback_capacity();
+        let halted = self.halted(now, id);
         let governor = &mut self.history.governor;
-        let result = governor.reserve(now, id, bytes, positions);
+        let result = if halted {
+            Err(Pressure::Stopped)
+        } else {
+            governor.reserve(now, id, bytes, positions)
+        };
         if let Some(flow) = governor.flows.get_mut(&id) {
             flow.pressure = result.err();
         }
@@ -192,6 +197,9 @@ impl Association {
         self.history.governor.flows.get(&id)?.pressure
     }
     pub(super) fn stopped(&mut self, now: Instant, id: u32) -> bool {
+        if self.halted(now, id) {
+            return true;
+        }
         let governor = &mut self.history.governor;
         let Some(flow) = governor.flows.get_mut(&id) else {
             return false;
