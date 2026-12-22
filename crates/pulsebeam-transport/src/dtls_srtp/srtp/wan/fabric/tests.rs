@@ -25,6 +25,8 @@ fn association(role: Role, budget: Budget) -> Association {
             packet_budget: budget,
             ..LIMITS
         },
+        Instant::now(),
+        std::num::NonZeroU64::new(100_000_000).unwrap(),
     )
     .unwrap()
 }
@@ -44,28 +46,40 @@ fn child_allocates_fresh_pairs_and_respects_the_association_history_limit() {
     for role in [Role::Client, Role::Server] {
         let mut child = association(role, Budget::MAX);
         let mut parent = association(role.opposite(), Budget::MAX);
-        let first = child.allocate(Profile::Av1, true).unwrap();
+        let first = child.allocate(Instant::now(), Profile::Av1, true).unwrap();
         let repair = first.repair.unwrap();
         assert!(role.owns(first.primary) && role.owns(repair));
         assert_ne!(first.primary, repair);
-        parent.install(Direction::Send, first).unwrap();
+        parent
+            .install(Instant::now(), Direction::Send, first)
+            .unwrap();
         assert_eq!(
-            child.allocate(Profile::Opus, false).unwrap_err(),
+            child
+                .allocate(Instant::now(), Profile::Opus, false)
+                .unwrap_err(),
             Error::Exhausted
         );
-        child.retire(first.primary);
-        parent.retire(first.primary);
+        child.retire(Instant::now(), first.primary);
+        parent.retire(Instant::now(), first.primary);
         assert_eq!(
-            child.allocate(Profile::Av1, true).unwrap_err(),
+            child
+                .allocate(Instant::now(), Profile::Av1, true)
+                .unwrap_err(),
             Error::Exhausted
         );
-        let last = child.allocate(Profile::Opus, false).unwrap();
+        let last = child
+            .allocate(Instant::now(), Profile::Opus, false)
+            .unwrap();
         assert!(last.repair.is_none());
         assert!(![first.primary, repair].contains(&last.primary));
-        parent.install(Direction::Send, last).unwrap();
-        child.retire(last.primary);
+        parent
+            .install(Instant::now(), Direction::Send, last)
+            .unwrap();
+        child.retire(Instant::now(), last.primary);
         assert_eq!(
-            child.allocate(Profile::Opus, false).unwrap_err(),
+            child
+                .allocate(Instant::now(), Profile::Opus, false)
+                .unwrap_err(),
             Error::Exhausted
         );
     }
@@ -76,20 +90,35 @@ fn receiver_partition_pair_install_is_atomic_and_retirement_terminal() {
     let mut rx = association(Role::Server, Budget::MAX);
     for primary in [0, 1, 2, 0x8000_0000, 0x8000_0001, u32::MAX] {
         assert_eq!(
-            rx.install(Direction::Receive, Binding { primary, ..BINDING }),
+            rx.install(
+                Instant::now(),
+                Direction::Receive,
+                Binding { primary, ..BINDING }
+            ),
             Err(Error::Binding)
         );
     }
-    assert_eq!(rx.install(Direction::Send, BINDING), Err(Error::Binding));
-    rx.install(Direction::Receive, BINDING).unwrap();
-    rx.retire(BINDING.primary);
-    assert_eq!(rx.install(Direction::Receive, BINDING), Err(Error::Binding));
+    assert_eq!(
+        rx.install(Instant::now(), Direction::Send, BINDING),
+        Err(Error::Binding)
+    );
+    rx.install(Instant::now(), Direction::Receive, BINDING)
+        .unwrap();
+    rx.retire(Instant::now(), BINDING.primary);
+    assert_eq!(
+        rx.install(Instant::now(), Direction::Receive, BINDING),
+        Err(Error::Binding)
+    );
     let fresh = Binding {
         primary: 0x8000_0002,
         ..BINDING
     };
-    assert_eq!(rx.install(Direction::Receive, fresh), Err(Error::Binding));
+    assert_eq!(
+        rx.install(Instant::now(), Direction::Receive, fresh),
+        Err(Error::Binding)
+    );
     rx.install(
+        Instant::now(),
         Direction::Receive,
         Binding {
             repair: None,
@@ -106,8 +135,10 @@ fn primary_and_repair_share_a_key_but_not_a_sequence_or_replay_window() {
         let budget = Budget::new(ceiling).unwrap();
         let mut tx = association(Role::Client, budget);
         let mut rx = association(Role::Server, budget);
-        tx.install(Direction::Send, BINDING).unwrap();
-        rx.install(Direction::Receive, BINDING).unwrap();
+        tx.install(Instant::now(), Direction::Send, BINDING)
+            .unwrap();
+        rx.install(Instant::now(), Direction::Receive, BINDING)
+            .unwrap();
         for id in [BINDING.primary, u32::MAX] {
             tx.send.seed(NonZeroU32::new(id).unwrap(), 65535);
         }
@@ -148,8 +179,8 @@ fn primary_and_repair_share_a_key_but_not_a_sequence_or_replay_window() {
         let late = tx
             .seal_rtp(Instant::now(), BINDING.primary, original(b"late"), None)
             .unwrap();
-        tx.retire(BINDING.primary);
-        rx.retire(BINDING.primary);
+        tx.retire(Instant::now(), BINDING.primary);
+        rx.retire(Instant::now(), BINDING.primary);
         assert!(rx.open_rtp(Instant::now(), rx.peer(), &late.bytes).is_err());
         assert!(
             tx.seal_rtp(Instant::now(), BINDING.primary, original(b"late"), None)
@@ -213,7 +244,8 @@ fn committed_protection_attempts_exhaust_the_whole_direction() {
         0x80, 201, 0, 1, 0, 0, 0, 1, 0x81, 202, 0, 2, 0, 0, 0, 1, 1, 1, b'x', 0,
     ];
     let mut tx = association(Role::Client, Budget::MAX);
-    tx.install(Direction::Send, BINDING).unwrap();
+    tx.install(Instant::now(), Direction::Send, BINDING)
+        .unwrap();
     tx.sent = MAX_SRTP_INDEX - 2;
     let first = tx
         .seal_rtp(Instant::now(), BINDING.primary, original(b"first"), None)
@@ -230,7 +262,8 @@ fn committed_protection_attempts_exhaust_the_whole_direction() {
     assert!(tx.exhausted());
     assert!(matches!(tx.seal_rtcp(&rr), Err(Error::Exhausted)));
     let mut tx = association(Role::Client, Budget::MAX);
-    tx.install(Direction::Send, BINDING).unwrap();
+    tx.install(Instant::now(), Direction::Send, BINDING)
+        .unwrap();
     tx.send.seed(
         NonZeroU32::new(BINDING.primary).unwrap(),
         MAX_SRTP_INDEX - 1,
@@ -242,7 +275,8 @@ fn committed_protection_attempts_exhaust_the_whole_direction() {
     assert!(tx.exhausted());
     assert!(matches!(tx.seal_rtcp(&rr), Err(Error::Exhausted)));
     let mut tx = association(Role::Client, Budget::MAX);
-    tx.install(Direction::Send, BINDING).unwrap();
+    tx.install(Instant::now(), Direction::Send, BINDING)
+        .unwrap();
     tx.crypto.tx_rtcp_packets = MAX_SRTCP_PACKETS;
     assert!(matches!(
         tx.seal_rtp(Instant::now(), BINDING.primary, original(b"next"), None),

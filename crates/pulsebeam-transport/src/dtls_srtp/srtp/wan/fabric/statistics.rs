@@ -49,7 +49,7 @@ impl Sender {
 
 impl Association {
     /// The caller samples NTP and the monotonic clock for the same instant.
-    pub fn seal_sender_report(
+    pub(super) fn seal_sender_report(
         &mut self,
         now: Instant,
         ntp: u64,

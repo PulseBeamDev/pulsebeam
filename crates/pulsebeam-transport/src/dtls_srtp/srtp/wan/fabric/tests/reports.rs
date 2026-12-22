@@ -12,8 +12,10 @@ fn source(tx: &mut Association, rx: &mut Association, id: u32, high: u64) {
         repair: None,
         ..BINDING
     };
-    tx.install(Direction::Send, binding).unwrap();
-    rx.install(Direction::Receive, binding).unwrap();
+    tx.install(Instant::now(), Direction::Send, binding)
+        .unwrap();
+    rx.install(Instant::now(), Direction::Receive, binding)
+        .unwrap();
     tx.send.seed(NonZeroU32::new(id).unwrap(), 0);
     let Some(Stream::Send { counter, .. }) = tx.send.active_mut(id) else {
         panic!()
@@ -48,6 +50,8 @@ fn appendix_b_batches_pack_complete_sources_and_round_trip_every_metric() {
                     epoch_bindings: 100,
                     packet_budget: Budget::new(budget).unwrap(),
                 },
+                Instant::now(),
+                std::num::NonZeroU64::new(100_000_000).unwrap(),
             )
             .unwrap()
         };
@@ -106,8 +110,10 @@ fn appendix_b_batches_pack_complete_sources_and_round_trip_every_metric() {
 fn delayed_nack_pairs_unchanged_authenticated_highest_and_excludes_old_aliases() {
     let mut tx = association(Role::Client, Budget::MAX);
     let mut rx = association(Role::Server, Budget::MAX);
-    tx.install(Direction::Send, BINDING).unwrap();
-    rx.install(Direction::Receive, BINDING).unwrap();
+    tx.install(Instant::now(), Direction::Send, BINDING)
+        .unwrap();
+    rx.install(Instant::now(), Direction::Receive, BINDING)
+        .unwrap();
     let id = BINDING.primary;
     tx.send.seed(NonZeroU32::new(id).unwrap(), 65530);
     for index in 65530..=65540 {

@@ -309,7 +309,12 @@ impl Session {
         self.policy
     }
 
-    pub(super) fn association(&mut self, active: usize, epoch: usize) -> Result<Association> {
+    pub(super) fn association(
+        &mut self,
+        active: usize,
+        epoch: usize,
+        session_bps: std::num::NonZeroU64,
+    ) -> Result<Association> {
         let mut material = Zeroizing::new([0; 56]);
         self.export_srtp(&mut material)?;
         let role = match self.stream {
@@ -321,8 +326,15 @@ impl Session {
             active_bindings: active,
             epoch_bindings: epoch,
         };
-        Association::new(&material, role, self.remote_udp(), limits)
-            .map_err(|error| anyhow::anyhow!("Fabric media setup: {error:?}"))
+        Association::new(
+            &material,
+            role,
+            self.remote_udp(),
+            limits,
+            self.activated.into_std(),
+            session_bps,
+        )
+        .map_err(|error| anyhow::anyhow!("Fabric media setup: {error:?}"))
     }
 
     /// The UDP owner borrows the only association. Control failure cancels
@@ -331,11 +343,12 @@ impl Session {
         mut self,
         active_ssrcs: usize,
         epoch_ssrcs: usize,
+        session_bps: std::num::NonZeroU64,
         output: mpsc::Receiver<Body>,
         apply: impl FnMut(Body) -> Result<()>,
         media: impl AsyncFnOnce(&mut Association) -> Result<()>,
     ) -> Result<()> {
-        let mut association = self.association(active_ssrcs, epoch_ssrcs)?;
+        let mut association = self.association(active_ssrcs, epoch_ssrcs, session_bps)?;
         pulsebeam_runtime::select! {
             biased;
             result = self.run(output, apply) => result,

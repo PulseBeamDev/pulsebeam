@@ -60,6 +60,8 @@ fn association(local: u64, peer: u64) -> Association {
             active_bindings: 2,
             epoch_bindings: 64,
         },
+        pulsebeam_runtime::time::Instant::now().into_std(),
+        std::num::NonZeroU64::new(100_000_000).unwrap(),
     )
     .unwrap()
 }

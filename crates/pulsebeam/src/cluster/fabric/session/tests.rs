@@ -163,7 +163,7 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
     use pulsebeam_core::rtcp::ccfb::{ArrivalOffset, Status};
     use pulsebeam_transport::dtls_srtp::wan::{
         Direction,
-        fabric::{Feedback, Metrics},
+        fabric::{Feedback, Metrics, Pending},
     };
     use std::net::UdpSocket;
 
@@ -184,15 +184,19 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
     for _ in 0..2 {
         let (a, b) = pair(&listener, &client, &server).await;
         let mut b = b.unwrap();
-        let mut remote = b.association(4, 8).unwrap();
+        let mut remote = b
+            .association(4, 8, NonZeroU64::new(100_000).unwrap())
+            .unwrap();
         let (_keep, rx) = mpsc::channel(1);
         a.unwrap()
             .run_protected(
                 4,
                 8,
+                NonZeroU64::new(100_000).unwrap(),
                 rx,
                 |_| Ok(()),
                 async |local| {
+                    let now = Instant::now().into_std();
                     let deliver =
                         |sender: &mut Association,
                          receiver: &mut Association,
@@ -204,8 +208,8 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
                                 primary: receiver.reporter() + 1,
                                 repair: None,
                             };
-                            receiver.install(Direction::Receive, binding).unwrap();
-                            sender.install(Direction::Send, binding).unwrap();
+                            receiver.install(now, Direction::Receive, binding).unwrap();
+                            sender.install(now, Direction::Send, binding).unwrap();
                             assert_eq!(sender.peer(), dst.local_addr().unwrap());
                             assert_eq!(receiver.peer(), src.local_addr().unwrap());
                             let transmit = |src: &UdpSocket, dst: &UdpSocket, bytes: &[u8]| {
@@ -220,17 +224,9 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
                             };
                             if let Some((rtp, rtcp)) = previous.take() {
                                 let (from, wire) = transmit(src, dst, &rtp);
-                                assert!(
-                                    receiver
-                                        .open_rtp(Instant::now().into_std(), from, &wire)
-                                        .is_err()
-                                );
+                                assert!(receiver.open_rtp(now, from, &wire).is_err());
                                 let (from, wire) = transmit(dst, src, &rtcp);
-                                assert!(
-                                    sender
-                                        .open_rtcp(Instant::now().into_std(), from, &wire)
-                                        .is_err()
-                                );
+                                assert!(sender.open_rtcp(now, from, &wire).is_err());
                             }
                             let original = Original {
                                 position: Position::new(8).unwrap(),
@@ -241,49 +237,36 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
                                 payload: b"voice",
                             };
                             let rtp = sender
-                                .seal_rtp(
-                                    Instant::now().into_std(),
-                                    binding.primary,
-                                    original,
-                                    None,
-                                )
+                                .seal_rtp(now, binding.primary, original, None)
                                 .unwrap();
                             let (from, wire) = transmit(src, dst, &rtp.bytes);
-                            let clear = receiver
-                                .open_rtp(Instant::now().into_std(), from, &wire)
-                                .unwrap();
+                            let clear = receiver.open_rtp(now, from, &wire).unwrap();
                             assert_eq!(clear.index, rtp.index);
                             assert_eq!(
                                 binding.decode(Budget::MAX, &clear.bytes).unwrap().0,
                                 original
                             );
-                            assert!(
-                                receiver
-                                    .open_rtp(Instant::now().into_std(), from, &wire)
-                                    .is_err()
-                            );
+                            assert!(receiver.open_rtp(now, from, &wire).is_err());
                             let status = Status::Received {
                                 ecn: 0,
                                 arrival_offset: ArrivalOffset::Ticks(1),
                             };
 
                             let rtcp = receiver
-                                .seal_metrics(
-                                    Instant::now().into_std(),
-                                    42,
-                                    &[Metrics {
+                                .poll_control(
+                                    now,
+                                    42 << 16,
+                                    Pending::Metrics(&[Metrics {
                                         ssrc: binding.primary,
                                         first: rtp.index,
                                         statuses: &[status],
-                                    }],
+                                    }]),
                                 )
                                 .unwrap()
                                 .packet
                                 .unwrap();
                             let (from, wire) = transmit(dst, src, &rtcp.bytes);
-                            let clear = sender
-                                .open_rtcp(Instant::now().into_std(), from, &wire)
-                                .unwrap();
+                            let clear = sender.open_rtcp(now, from, &wire).unwrap();
                             assert_eq!(clear.index, 0);
                             assert_eq!(
                                 clear.feedback,
@@ -294,11 +277,7 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
                                     status
                                 }]
                             );
-                            assert!(
-                                sender
-                                    .open_rtcp(Instant::now().into_std(), from, &wire)
-                                    .is_err()
-                            );
+                            assert!(sender.open_rtcp(now, from, &wire).is_err());
                             *previous = Some((rtp.bytes, rtcp.bytes));
                         };
                     let [forward, reverse] = &mut old;
@@ -623,6 +602,7 @@ async fn control_eof_cancels_media_before_the_session_slot_reopens() {
     let running = a.unwrap().run_protected(
         2,
         4,
+        NonZeroU64::new(100_000).unwrap(),
         rx,
         |_| Ok(()),
         async move |media| {

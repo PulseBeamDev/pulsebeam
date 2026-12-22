@@ -21,6 +21,8 @@ fn association(role: Role) -> Association {
             epoch_bindings: 12,
             packet_budget: Budget::MAX,
         },
+        pulsebeam_runtime::time::Instant::now().into_std(),
+        std::num::NonZeroU64::new(100_000_000).unwrap(),
     )
     .unwrap()
 }
@@ -133,7 +135,13 @@ fn shared_route_installs_before_first_packet_and_last_release_keeps_discovery() 
         (binding.primary, binding.repair),
         (first.primary_ssrc, Some(first.rtx_ssrc))
     );
-    origin.install(Direction::Send, binding).unwrap();
+    origin
+        .install(
+            pulsebeam_runtime::time::Instant::now().into_std(),
+            Direction::Send,
+            binding,
+        )
+        .unwrap();
     let packet = Original {
         position: 42_u32.into(),
         profile: Profile::Opus,
@@ -157,7 +165,12 @@ fn shared_route_installs_before_first_packet_and_last_release_keeps_discovery() 
         .unwrap()
         .binding
         .unwrap();
-    leaf.install(Direction::Receive, branch).unwrap();
+    leaf.install(
+        pulsebeam_runtime::time::Instant::now().into_std(),
+        Direction::Receive,
+        branch,
+    )
+    .unwrap();
     let mut copies = (0, 0);
     context
         .network(&declarations, &demands, &arrival, Budget::MAX)
@@ -358,6 +371,7 @@ fn cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media() {
     let mut origin = association(Role::Client);
     origin
         .install(
+            pulsebeam_runtime::time::Instant::now().into_std(),
             Direction::Send,
             demands.upstream(P).unwrap().1.binding.unwrap(),
         )
@@ -386,7 +400,10 @@ fn cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media() {
     let delayed = origin
         .seal_rtp(Instant::now().into_std(), first.primary_ssrc, packet, None)
         .unwrap();
-    origin.retire(first.primary_ssrc);
+    origin.retire(
+        pulsebeam_runtime::time::Instant::now().into_std(),
+        first.primary_ssrc,
+    );
     let mut alternate = association(Role::Client);
     for (cost, old, new) in [(10, direct, via), (1, via, direct)] {
         assert!(region.costs(&[(1, cost)]).unwrap().changed);
@@ -428,6 +445,7 @@ fn cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media() {
         };
         sender
             .install(
+                pulsebeam_runtime::time::Instant::now().into_std(),
                 Direction::Send,
                 demands.upstream(P).unwrap().1.binding.unwrap(),
             )

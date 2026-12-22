@@ -167,7 +167,10 @@ impl Demands {
             return Ok(());
         }
         if let Some(old) = self.children.remove(&(id, port)).and_then(|r| r.binding) {
-            association.retire(old.primary);
+            association.retire(
+                pulsebeam_runtime::time::Instant::now().into_std(),
+                old.primary,
+            );
         }
         if selection != 0 {
             let binding = Binding {
@@ -176,7 +179,11 @@ impl Demands {
                 profile: profile(record, port)?,
             };
             association
-                .install(Direction::Send, binding)
+                .install(
+                    pulsebeam_runtime::time::Instant::now().into_std(),
+                    Direction::Send,
+                    binding,
+                )
                 .map_err(|e| Error::Media(key, e))?;
             self.children.insert(
                 (id, port),
@@ -221,7 +228,10 @@ impl Demands {
                 && let Some(binding) = request.binding
                 && let Some(media) = sessions.get_mut(&key)
             {
-                media.borrow_mut().retire(binding.primary);
+                media.borrow_mut().retire(
+                    pulsebeam_runtime::time::Instant::now().into_std(),
+                    binding.primary,
+                );
             }
             false
         });
@@ -239,7 +249,10 @@ impl Demands {
                 && let Some(binding) = request.binding
                 && let Some(media) = sessions.get_mut(&key)
             {
-                media.borrow_mut().retire(binding.primary);
+                media.borrow_mut().retire(
+                    pulsebeam_runtime::time::Instant::now().into_std(),
+                    binding.primary,
+                );
             }
             if let Source::Remote(Port::Peer(key)) = *source
                 && let Some(binding) = request.binding
@@ -281,7 +294,11 @@ impl Demands {
                         .get_mut(&key)
                         .ok_or(Error::Missing(key))?
                         .borrow_mut()
-                        .allocate(profile, repair)
+                        .allocate(
+                            pulsebeam_runtime::time::Instant::now().into_std(),
+                            profile,
+                            repair,
+                        )
                         .map_err(|e| Error::Media(key, e))
                 });
                 match installed {

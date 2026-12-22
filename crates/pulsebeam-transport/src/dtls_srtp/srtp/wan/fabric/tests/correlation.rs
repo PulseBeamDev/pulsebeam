@@ -12,7 +12,8 @@ const REPORTER: u32 = Role::Server.reporter();
 
 fn pair(first: u64, next: u64) -> (Association, Association) {
     let mut tx = association(Role::Client, Budget::MAX);
-    tx.install(Direction::Send, BINDING).unwrap();
+    tx.install(Instant::now(), Direction::Send, BINDING)
+        .unwrap();
     for id in [MEDIA, u32::MAX] {
         tx.send.seed(NonZeroU32::new(id).unwrap(), first);
         let Some(Stream::Send { counter, .. }) = tx.send.active_mut(id) else {
@@ -139,7 +140,7 @@ fn invalid_last_position_or_pair_rolls_back_all_sources() {
             }
         ]
     );
-    tx.retire(MEDIA);
+    tx.retire(Instant::now(), MEDIA);
     assert!(open(&mut tx, &mut rx, &good).unwrap().feedback.is_empty());
 }
 

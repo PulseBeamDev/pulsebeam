@@ -112,6 +112,7 @@ pub enum Error {
 
 #[derive(Clone, Copy)]
 pub struct SessionLimits {
+    pub session_bps: NonZeroU64,
     pub cost: u16,
     pub active_ssrcs: usize,
     pub epoch_ssrcs: usize,
@@ -225,7 +226,8 @@ impl Routing {
     ) -> anyhow::Result<()> {
         let policy = session.policy();
         let peer = policy.peer.id.get();
-        let association = session.association(limits.active_ssrcs, limits.epoch_ssrcs)?;
+        let association =
+            session.association(limits.active_ssrcs, limits.epoch_ssrcs, limits.session_bps)?;
         let (key, updates) = {
             let mut router = owner.borrow_mut();
             anyhow::ensure!(

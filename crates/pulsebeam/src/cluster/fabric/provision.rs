@@ -305,7 +305,6 @@ pub struct Adjacency {
     pub local: SocketAddr,
     pub neighbor: Neighbor,
     pub limits: SessionLimits,
-    pub session_bps: NonZeroU64,
 }
 
 impl Plan {
@@ -367,8 +366,8 @@ impl Plan {
                 cost: a.cost,
                 active_ssrcs: link.active_ssrcs.get(),
                 epoch_ssrcs: link.epoch_ssrcs.get(),
+                session_bps: link.session_bps,
             },
-            session_bps: link.session_bps,
         })
     }
 }

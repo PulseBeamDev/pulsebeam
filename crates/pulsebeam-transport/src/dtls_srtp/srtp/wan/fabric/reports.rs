@@ -30,7 +30,7 @@ impl Association {
         Ok(packet)
     }
 
-    fn highest(&self, ssrc: u32) -> Option<u64> {
+    pub(super) fn highest(&self, ssrc: u32) -> Option<u64> {
         let Stream::Receive(seen) = self.receive.entries.get(&ssrc)?.as_ref()? else {
             return None;
         };
@@ -59,7 +59,7 @@ impl Association {
     }
 
     /// A regular report follows the same interval accounting as early feedback.
-    pub fn seal_receiver_report(
+    pub(super) fn seal_receiver_report(
         &mut self,
         now: Instant,
         sources: &[u32],
@@ -79,7 +79,12 @@ impl Association {
     }
 
     /// Recheck every full position in a sorted batch before building PID/BLP pairs.
-    pub fn seal_nack(&mut self, now: Instant, ssrc: u32, missing: &[u64]) -> Result<Batch, Error> {
+    pub(super) fn seal_nack(
+        &mut self,
+        now: Instant,
+        ssrc: u32,
+        missing: &[u64],
+    ) -> Result<Batch, Error> {
         let Some((report, high)) = self.current_report(now, ssrc).filter(|(r, _)| {
             self.bindings
                 .get(&r.ssrc)
@@ -142,7 +147,7 @@ impl Association {
         })
     }
 
-    pub fn seal_metrics(
+    pub(super) fn seal_metrics(
         &mut self,
         now: Instant,
         timestamp: u32,

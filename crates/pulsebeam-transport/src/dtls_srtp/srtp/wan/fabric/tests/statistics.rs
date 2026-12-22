@@ -5,8 +5,10 @@ use std::time::Duration;
 fn pair(binding: Binding) -> (Association, Association) {
     let mut tx = association(Role::Client, Budget::MAX);
     let mut rx = association(Role::Server, Budget::MAX);
-    tx.install(Direction::Send, binding).unwrap();
-    rx.install(Direction::Receive, binding).unwrap();
+    tx.install(Instant::now(), Direction::Send, binding)
+        .unwrap();
+    rx.install(Instant::now(), Direction::Receive, binding)
+        .unwrap();
     tx.send.seed(NonZeroU32::new(binding.primary).unwrap(), 100);
     (tx, rx)
 }
@@ -77,7 +79,7 @@ fn independent_sender_counts_and_clocks_include_osn_but_not_rtp_headers() {
             assert_eq!(chunk.ssrc(), ssrc);
             assert_eq!(chunk.items().next().unwrap().value(), tx.cname);
         }
-        tx.retire(primary);
+        tx.retire(Instant::now(), primary);
         for id in [primary, repair] {
             assert!(tx.seal_sender_report(at, ntp, id).is_err());
         }
@@ -150,6 +152,6 @@ fn reception_intervals_survive_replay_reordered_sr_and_delayed_nack() {
         ),
         (102, 0, 0)
     );
-    rx.retire(id);
+    rx.retire(Instant::now(), id);
     assert!(rx.seal_receiver_report(later, &[id]).is_err());
 }

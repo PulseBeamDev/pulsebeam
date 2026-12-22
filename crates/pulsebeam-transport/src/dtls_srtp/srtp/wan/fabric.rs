@@ -14,9 +14,11 @@ use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroU32};
 
 mod correlation;
 mod reports;
+mod schedule;
 mod statistics;
 pub use correlation::{Control, Feedback};
 pub use reports::{Batch, Metrics};
+pub use schedule::Pending;
 use statistics::{Receiver, Sender};
 use std::time::Instant;
 
@@ -48,6 +50,7 @@ impl Role {
 }
 
 pub struct Association {
+    schedule: schedule::Schedule,
     role: Role,
     peer: SocketAddr,
     limits: Limits,
@@ -78,6 +81,8 @@ impl Association {
         role: Role,
         peer: SocketAddr,
         limits: Limits,
+        activated: Instant,
+        session_bps: std::num::NonZeroU64,
     ) -> Result<Self, Error> {
         if limits.active_bindings == 0
             || limits.active_bindings > limits.epoch_bindings
@@ -112,6 +117,12 @@ impl Association {
                 .ok_or(Error::Exhausted)?;
         }
         Ok(Self {
+            schedule: schedule::Schedule::new(
+                activated,
+                session_bps,
+                role.reporter(),
+                peer.is_ipv6(),
+            )?,
             cname,
             role,
             peer,
@@ -138,7 +149,12 @@ impl Association {
     }
 
     /// Reserve the receive mapping before the caller can advertise Demand.
-    pub fn allocate(&mut self, profile: Profile, repair: bool) -> Result<Binding, Error> {
+    pub fn allocate(
+        &mut self,
+        now: Instant,
+        profile: Profile,
+        repair: bool,
+    ) -> Result<Binding, Error> {
         let primary = self.unused_ssrc(None)?;
         let binding = Binding {
             profile,
@@ -147,7 +163,7 @@ impl Association {
                 .then(|| self.unused_ssrc(Some(primary)))
                 .transpose()?,
         };
-        self.install(Direction::Receive, binding)?;
+        self.install(now, Direction::Receive, binding)?;
         Ok(binding)
     }
 
@@ -168,7 +184,12 @@ impl Association {
     }
 
     /// The child chooses both SSRCs. Install the whole pair or neither.
-    pub fn install(&mut self, direction: Direction, binding: Binding) -> Result<(), Error> {
+    pub fn install(
+        &mut self,
+        now: Instant,
+        direction: Direction,
+        binding: Binding,
+    ) -> Result<(), Error> {
         if self.exhausted() {
             return Err(Error::Exhausted);
         }
@@ -202,11 +223,20 @@ impl Association {
                     .insert(id, Receiver::new(binding.profile.clock_rate()));
             }
         }
+        for id in [Some(binding.primary), binding.repair]
+            .into_iter()
+            .flatten()
+        {
+            if let Err(error) = self.schedule.add(now, id, direction) {
+                self.source_exhausted = true;
+                return Err(error);
+            }
+        }
         self.bindings.insert(binding.primary, binding);
         Ok(())
     }
 
-    pub fn retire(&mut self, primary: u32) {
+    pub fn retire(&mut self, now: Instant, primary: u32) {
         let Some(binding) = self.bindings.remove(&primary) else {
             return;
         };
@@ -222,6 +252,7 @@ impl Association {
             let Some(ssrc) = NonZeroU32::new(id) else {
                 continue;
             };
+            self.schedule.retire(now, id);
             match direction {
                 Direction::Receive => {
                     self.receivers.remove(&id);
@@ -297,6 +328,7 @@ impl Association {
         self.source_exhausted = counter.peek().is_none();
         self.sent = self.sent.checked_add(1).ok_or(Error::Exhausted)?;
         let bytes = self.crypto.seal_rtp(clear, index)?;
+        self.schedule.rtp(now, id);
         let octets = u32::try_from(packet.payload.len())
             .map_err(|_| Error::Binding)?
             .saturating_add(if osn.is_some() { 2 } else { 0 });
@@ -338,6 +370,7 @@ impl Association {
             .ok_or(Error::Binding)?
             .record(now, index, header.timestamp);
         self.received = self.received.checked_add(1).ok_or(Error::Exhausted)?;
+        self.schedule.rtp(now, header.ssrc);
         self.source_exhausted = index == MAX_SRTP_INDEX - 1;
         Ok(Datagram { index, bytes })
     }
@@ -371,10 +404,9 @@ impl Association {
             .check_limit(Some(self.limits.packet_budget.bytes()))?;
         self.crypto.reserve_output(layout)?;
         let index = u64::from(self.crypto.tx_rtcp_packets);
-        Ok(Datagram {
-            index,
-            bytes: self.crypto.seal_rtcp(compound)?,
-        })
+        let bytes = self.crypto.seal_rtcp(compound)?;
+        self.schedule.observe(bytes.len());
+        Ok(Datagram { index, bytes })
     }
 
     pub fn open_rtcp(
@@ -403,6 +435,7 @@ impl Association {
         self.source_exhausted = index == u32::MAX;
         let index = index & 0x7fff_ffff;
         let feedback = self.correlate(now, index, &bytes)?;
+        self.schedule.observe(sealed.len());
         Ok(Control {
             index,
             bytes,
