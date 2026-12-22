@@ -69,6 +69,8 @@ impl LiveInput {
     }
 }
 
+mod datagram;
+pub(crate) use datagram::channel_image;
 mod emission;
 pub(crate) use emission::Emission;
 mod history;
@@ -626,6 +628,16 @@ impl PublicationActor {
             return None;
         }
         Some(Publisher {
+            datagram_clock: (upstream.is_none() && emission.datagram_limit().is_some()).then(
+                || {
+                    use pulsebeam_runtime::rand::{RngCore, os_rng};
+                    pulsebeam_core::fabric::canonical::RtpAnchor::new(
+                        Instant::now().into_std(),
+                        os_rng().next_u32(),
+                        Profile::Opaque.clock_rate(),
+                    )
+                },
+            ),
             actor: self.clone(),
             source: Source(Arc::new(Origin {
                 key: scope.gate.fabric.allocate()?,
@@ -651,6 +663,7 @@ impl Drop for LifecycleSender {
 }
 
 pub(crate) struct Publisher {
+    datagram_clock: Option<pulsebeam_core::fabric::canonical::RtpAnchor>,
     source: Source,
     actor: PublicationActor,
 }
@@ -663,8 +676,18 @@ impl Publisher {
     pub(crate) fn publish(&self, packet: SharedPacket) {
         if self.source.is_imported() == packet.parent().is_some()
             && packet.image.header().position.get() == packet.position
-            && packet.image.rtp_plaintext_len() <= self.source.0.packet_budget
-            && self.source.emission().accepts(&packet.image)
+            && match self.source.emission().datagram_limit() {
+                Some(limit) => {
+                    packet.image.header().profile == Profile::Opaque
+                        && packet.image.header().marker
+                        && packet.image.extensions().next().is_none()
+                        && packet.image.payload().len() <= usize::from(limit)
+                }
+                None => {
+                    packet.image.rtp_plaintext_len() <= self.source.0.packet_budget
+                        && self.source.emission().accepts(&packet.image)
+                }
+            }
             && let Some(slot) = IngressSlot::acquire(&self.source)
         {
             let _ = self
@@ -2075,6 +2098,13 @@ impl Driver {
         };
         // Imported N gaps can be intentional selection, not picture loss.
         let gap = released && packet.parent().is_none() && publication.has_gap_before(&packet, now);
+        let emission = publication.source.emission();
+        if emission.datagram_limit().is_some() {
+            let Some(client) = emission.client_image(&packet.image) else {
+                return;
+            };
+            SharedPacket::make_mut(&mut packet).image = client;
+        }
         let Ok((projected, dd, fills_hole)) = publication.history.observe(
             &mut packet,
             &mut frontier,

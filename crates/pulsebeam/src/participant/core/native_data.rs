@@ -81,21 +81,7 @@ struct DirectDataSource {
 }
 
 impl DirectDataSource {
-    fn publish(&mut self, packet: pulsebeam_rtc::ChannelPacket<'_>, at: Instant) {
-        use pulsebeam_core::fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile};
-        let mut extensions = arrayvec::ArrayVec::<_, 2>::new();
-        if let Some(value) = packet.descriptor {
-            extensions.push(Extension {
-                kind: ExtensionKind::DependencyDescriptor,
-                value,
-            });
-        }
-        if let Some(value) = packet.capture_time {
-            extensions.push(Extension {
-                kind: ExtensionKind::AbsoluteCaptureTime,
-                value,
-            });
-        }
+    fn publish(&mut self, packet: pulsebeam_rtc::ChannelPacket<'_>, message: &[u8], at: Instant) {
         let Some(position) = self.high.map_or_else(
             || Some(u64::from(packet.sequence)),
             |high| pulsebeam_core::rtp_serial::extend_u16(packet.sequence, high).ok(),
@@ -105,16 +91,19 @@ impl DirectDataSource {
         let Some(original) = pulsebeam_core::fabric::canonical::Position::new(position) else {
             return;
         };
-        let Ok(image) = FabricPacket::new(
-            Header {
-                profile: Profile::Opaque,
-                position: original,
-                marker: packet.marker,
-                timestamp: packet.timestamp,
-            },
-            &extensions,
-            packet.payload,
-        ) else {
+        if self
+            .publisher
+            .origin()
+            .emission()
+            .datagram_limit()
+            .is_some()
+        {
+            self.high = Some(self.high.map_or(position, |high| high.max(position)));
+            self.publisher
+                .publish_datagram(original, at, message.to_vec());
+            return;
+        }
+        let Some(image) = crate::fabric::channel_image(original, packet, packet.payload) else {
             return;
         };
         self.high = Some(self.high.map_or(position, |high| high.max(position)));
@@ -832,7 +821,7 @@ impl Connection {
             {
                 return;
             }
-            source.publish(packet, Instant::now());
+            source.publish(packet, message, Instant::now());
         }
     }
 

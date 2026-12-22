@@ -279,7 +279,8 @@ impl BoundFabricIngress {
             self.latest = Some((packet.position, packet.arrival));
             self.timing = timing;
         }
-        self.publisher.publish(packet);
+        self.publisher
+            .publish_rtp(packet, self.ingress.primary_ssrc());
         Ok(())
     }
 }

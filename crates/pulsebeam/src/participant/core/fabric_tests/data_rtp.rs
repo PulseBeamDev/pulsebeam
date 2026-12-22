@@ -258,7 +258,10 @@ fn exercise_channel_pressure(described: bool) {
             bytes::Bytes::copy_from_slice(&[u8::from(marker), 77, 78]),
         )
         .unwrap();
-        publisher.publish(fabric::Packet::local(image, sequence.into(), Instant::now()).into());
+        publisher.publish_rtp(
+            fabric::Packet::local(image, sequence.into(), Instant::now()).into(),
+            501,
+        );
         turn();
     };
     if described {

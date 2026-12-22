@@ -466,6 +466,63 @@ async fn relay_admits_once_in_arrival_order_before_edge_reordering() {
 }
 
 #[test]
+fn portable_data_keeps_the_inner_record_boundary_across_transit_and_local_fanout() {
+    use crate::link::wan_host::SendFixture;
+    use pulsebeam_core::fabric::{FabricPacket, Header, wan::MediaBinding};
+    use pulsebeam_proto::state::{DataDelivery, DataTrack};
+
+    let key = crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Data, "topic");
+    let (control, actor, driver) = Control::fixture(key);
+    let mut service = ManagedService::without_socket(driver);
+    let emission = Emission::opaque(DataTrack::topic(DataDelivery::Ordered)).unwrap();
+    let publisher = actor.publisher(emission, None).unwrap();
+    let source = publisher.source();
+    let binding = MediaBinding::new(
+        Profile::Opaque,
+        1,
+        std::num::NonZeroU32::MIN,
+        emission.wire_profile().1,
+    )
+    .unwrap();
+    let (mut wire, peer, template) = SendFixture::new(binding, Instant::now() + MAX_AGE);
+    let writer = wire.publisher(peer, &template);
+    let (result, mut receipt) = oneshot::channel();
+    source.export(writer, result);
+    let (sink, mut receiver) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let _authority = control
+        .try_install(&source, &sink, grant(&source, &sink))
+        .unwrap();
+    turn(&mut service);
+    assert!(receipt.try_recv().unwrap());
+
+    for (n, marker) in [(65535u32, false), (65536, true)] {
+        let header = Header {
+            position: n.into(),
+            marker,
+            timestamp: 77,
+            profile: Profile::Opaque,
+        };
+        let image = FabricPacket::new(header, &[], bytes::Bytes::from_static(b"fragment")).unwrap();
+        let original: SharedPacket = Packet::local(image, n.into(), Instant::now()).into();
+        publisher.publish_rtp(original.clone(), 42);
+        turn(&mut service);
+        let (position, forwarded) = wire.take_packet().unwrap();
+        assert_eq!(position, u64::from(n));
+        assert!(forwarded.header().marker);
+        assert_eq!(
+            forwarded.payload().len(),
+            12 + original.image.payload().len()
+        );
+        let received = receiver.try_receive().unwrap();
+        assert_eq!(received.packet.image.header(), header);
+        assert_eq!(received.packet.image.payload(), original.image.payload());
+        assert_eq!(emission.client_image(&forwarded).unwrap().header(), header);
+        assert!(receiver.try_receive().is_none());
+        assert!(wire.take().is_none());
+    }
+}
+
+#[test]
 fn local_viewers_share_one_peer_copy_even_with_a_saturated_sibling() {
     use crate::link::wan_host::SendFixture;
     use pulsebeam_core::fabric::wan::MediaBinding;

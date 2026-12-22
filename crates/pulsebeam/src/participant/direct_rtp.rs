@@ -510,7 +510,14 @@ impl Inbox {
                         _ => false,
                     }
                 {
-                    owner.restore_repair(now, *miss, delivery.packet.image.payload());
+                    let emission = authority.source().emission();
+                    if parent.is_some() && emission.datagram_limit().is_some() {
+                        if let Some(image) = emission.client_image(&delivery.packet.image) {
+                            owner.restore_repair(now, *miss, image.payload());
+                        }
+                    } else {
+                        owner.restore_repair(now, *miss, delivery.packet.image.payload());
+                    }
                 }
                 continue;
             }
