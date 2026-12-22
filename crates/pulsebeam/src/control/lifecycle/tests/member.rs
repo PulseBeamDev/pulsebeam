@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     cluster::fabric::{
-        edge::{Change, Grant as EdgeGrant, ImportOwners},
+        edge::{Change, Grant as EdgeGrant},
         interest::Selector,
         provision::{Event, Id},
         routing::Output,
@@ -493,7 +493,6 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
     let id = meta.id.publication_id();
     let mut control = Control::new();
     let mut launched = control.capture_publication_actor();
-    let imports = std::cell::RefCell::new(ImportOwners::default());
     let connections = [ConnectionId::new(), ConnectionId::new()];
     let [(a, mut first), (b, mut second)] =
         connections.map(|connection| control.subscriber(connection, None).unwrap());
@@ -529,9 +528,10 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
                         right_match.set(Some(d.selected));
                         &b
                     };
-                    imports
-                        .borrow_mut()
-                        .install(
+                    leaf.router(high)
+                        .unwrap()
+                        .edge()
+                        .install_import(
                             &cutoff,
                             emission.profile(),
                             |incarnation| {
@@ -541,7 +541,6 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
                         )
                         .unwrap();
                 }
-                Change::Uninstall(d) => imports.borrow_mut().uninstall(d.selected.publication),
                 Change::Incomplete(_) => panic!("unexpected incomplete view"),
                 _ => {}
             },
@@ -684,7 +683,6 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         let two = receive(&mut second, 3);
         assert_ne!(held.source().incarnation(), one.source().incarnation());
         assert!(!held.source().same_installation(one.source()));
-        imports.borrow_mut().uninstall(id);
         assert!(one.source().is_live());
         assert!(one.source().same_installation(two.source()));
         drop(left);

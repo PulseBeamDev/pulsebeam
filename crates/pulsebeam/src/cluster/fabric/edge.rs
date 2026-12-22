@@ -183,7 +183,14 @@ impl Audience {
     clippy::disallowed_types,
     reason = "shared only by the routing owner and its output installation callbacks"
 )]
-type ImportSlot = std::sync::Arc<Import>;
+type SharedImport = std::sync::Arc<Import>;
+
+struct ImportSlot {
+    route: SharedImport,
+    // The member owns the application actor, not the workers retaining
+    // weak cutoffs. Only installation needs its concrete type.
+    actor: OnceCell<Box<dyn std::any::Any>>,
+}
 
 struct Import {
     supply: SupplyKey,
@@ -214,61 +221,6 @@ pub(crate) struct PictureRequest {
 impl PictureRequest {
     pub(crate) fn current(self) -> Option<(OutputCutoff, Need)> {
         (self.cutoff.is_live() && (self.authorized)()).then_some((self.cutoff, self.need))
-    }
-}
-
-/// One logical router's endpoint actors. A supply can outlive its first
-/// subscriber. Keep only a weak reference to that supply, never a viewer.
-pub struct ImportOwners<T> {
-    active: BTreeMap<PublicationId, (std::sync::Weak<Import>, T)>,
-}
-
-impl<T> Default for ImportOwners<T> {
-    fn default() -> Self {
-        Self {
-            active: BTreeMap::new(),
-        }
-    }
-}
-
-impl<T> ImportOwners<T> {
-    /// Run on Uninstall. A delayed event cannot release a live replacement.
-    pub fn uninstall(&mut self, id: PublicationId) {
-        if self
-            .active
-            .get(&id)
-            .is_some_and(|(slot, _)| slot.strong_count() == 0)
-        {
-            self.active.remove(&id);
-        }
-    }
-
-    /// Run on Install. Start the actor lazily and commit it only after the
-    /// first output has been admitted. Never share across logical routers.
-    pub fn install<R>(
-        &mut self,
-        cutoff: &OutputCutoff,
-        profile: Profile,
-        create: impl FnOnce(NonZeroU64) -> Option<T>,
-        install: impl FnOnce(&T) -> Option<R>,
-    ) -> Option<R> {
-        let (slot, expected) = cutoff.import.as_ref()?;
-        if profile != *expected || !cutoff.is_live() {
-            return None;
-        }
-        let incarnation = slot.upgrade()?.incarnation;
-        let id = cutoff.publication;
-        self.uninstall(id);
-        if let Some((installed, owner)) = self.active.get(&id) {
-            if !slot.ptr_eq(installed) {
-                return None;
-            }
-            return install(owner);
-        }
-        let owner = create(incarnation)?;
-        let result = install(&owner)?;
-        self.active.insert(id, (slot.clone(), owner));
-        Some(result)
     }
 }
 
@@ -703,7 +655,7 @@ impl Edge {
 
     pub(super) fn bind(&mut self, demands: &Demands, mut emit: impl FnMut(Change)) {
         self.imports.retain(|id, slot| {
-            self.consumers.contains_key(id) && Some(slot.supply) == demands.supply_key(*id)
+            self.consumers.contains_key(id) && Some(slot.route.supply) == demands.supply_key(*id)
         });
         for (&id, consumers) in &mut self.consumers {
             let supply = demands.supply_key(id);
@@ -736,12 +688,13 @@ impl Edge {
                     Some((super::declaration::Source::Remote(_), _))
                 )
             {
-                self.imports.entry(id).or_insert_with(|| {
-                    ImportSlot::new(Import {
+                self.imports.entry(id).or_insert_with(|| ImportSlot {
+                    route: SharedImport::new(Import {
                         supply,
                         incarnation,
                         endpoint: Default::default(),
-                    })
+                    }),
+                    actor: OnceCell::new(),
                 });
             }
         }
@@ -796,17 +749,44 @@ impl Edge {
             .clone_from(&self.handles.get(&delivery.selected.handle)?.grant.lease);
         if let Some(slot) = self.imports.get(&delivery.selected.publication) {
             cutoff.import = Some((
-                ImportSlot::downgrade(slot),
+                SharedImport::downgrade(&slot.route),
                 self.resolve(delivery.selected)?.profile,
             ));
         }
         Some(cutoff)
     }
+    /// A supply can outlive its first subscriber. Commit its actor only
+    /// after the first accepted output, then reuse it until the supply ends.
+    pub fn install_import<T: 'static, R>(
+        &self,
+        cutoff: &OutputCutoff,
+        profile: Profile,
+        create: impl FnOnce(NonZeroU64) -> Option<T>,
+        install: impl FnOnce(&T) -> Option<R>,
+    ) -> Option<R> {
+        let (route, expected) = cutoff.import.as_ref()?;
+        let slot = self.imports.get(&cutoff.publication)?;
+        if profile != *expected
+            || !cutoff.is_live()
+            || !route.ptr_eq(&SharedImport::downgrade(&slot.route))
+            || !self.current(self.installed(cutoff)?)
+        {
+            return None;
+        }
+        if let Some(actor) = slot.actor.get() {
+            return install(actor.downcast_ref()?);
+        }
+        let actor = create(slot.route.incarnation)?;
+        let result = install(&actor)?;
+        slot.actor.set(Box::new(actor)).ok()?;
+        Some(result)
+    }
+
     pub(super) fn imported_endpoint(
         &self,
         id: PublicationId,
     ) -> Option<&dyn super::provision::Endpoint> {
-        Some(self.imports.get(&id)?.endpoint.get()?.as_ref())
+        Some(self.imports.get(&id)?.route.endpoint.get()?.as_ref())
     }
     pub fn current(&self, delivery: Delivery) -> bool {
         let target = delivery.target;
