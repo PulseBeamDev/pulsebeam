@@ -656,6 +656,21 @@ async fn stalled_sender_reports_replace_one_receive_binding_and_preserve_admissi
     };
     let before = binding(&ring, A);
     let branch = binding(&ring, B);
+    let queued = |id| {
+        let edge = ring.nodes[&id].edge();
+        let delivery = edge
+            .active(
+                Target {
+                    consumer: VIEWER,
+                    output: VIEWER,
+                },
+                ring.viewers[&id],
+            )
+            .unwrap();
+        (delivery, edge.cutoff(delivery).unwrap())
+    };
+    let (held, retired) = queued(A);
+    let (continuing, installed) = queued(B);
     let send = |ring: &mut Ring, primary| {
         let session = ring
             .nodes
@@ -695,6 +710,10 @@ async fn stalled_sender_reports_replace_one_receive_binding_and_preserve_admissi
     let after = binding(&ring, A);
     assert_ne!(after.primary, before.primary);
     assert_eq!(branch.primary, binding(&ring, B).primary);
+    assert!(!retired.is_live());
+    assert!(!ring.nodes[&A].edge().current(held));
+    assert!(installed.is_live());
+    assert!(ring.nodes[&B].edge().current(continuing));
     assert!(
         matches!(updates.0.as_slice(),[Output::Record(key,Body::Demand(d))] if *key==parent && d.primary_ssrc==after.primary && d.selection==1)
     );

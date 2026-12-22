@@ -153,9 +153,25 @@ fn overlap_resolves_one_choice_per_output_and_one_admission_per_consumer() {
     let held = *sent.iter().find(|d| d.target == TARGET).unwrap();
     assert_eq!(held.selected, first);
     assert!(router.edge().current(held));
+    let installed = router.edge().cutoff(held).unwrap();
+    let sibling = router
+        .edge()
+        .cutoff(*sent.iter().find(|d| d.target == b).unwrap())
+        .unwrap();
+    let _ = router.apply(Input::Select(first, 1)).unwrap();
+    assert!(installed.is_live());
     let _ = router.apply(Input::Select(first, 16)).unwrap();
     assert!(!router.edge().current(held));
+    assert!(!installed.is_live());
+    assert!(sibling.is_live());
     assert_eq!(mask(&router, P), 26);
+    let _ = router.apply(Input::Select(first, 1)).unwrap();
+    assert!(
+        !router.edge().current(held),
+        "reverting a mask revived held work"
+    );
+    assert!(router.edge().cutoff(held).is_none());
+    assert!(!installed.is_live());
     let _ = router.apply(Input::Release(FIRST)).unwrap();
     assert!(router.edge().resolve(first).is_none());
     assert_eq!(mask(&router, P), 14);
@@ -163,6 +179,9 @@ fn overlap_resolves_one_choice_per_output_and_one_admission_per_consumer() {
     assert!(deliver(&router, 43).iter().any(|d| d.selected == second));
     let _ = router.apply(publish(Q)).unwrap();
     assert_eq!(mask(&router, Q), 10);
+    assert!(sibling.is_live());
+    drop(router);
+    assert!(!sibling.is_live());
 }
 
 #[test]
@@ -185,11 +204,14 @@ fn revocation_fences_queued_work_and_reacquisition_cannot_restore_old_authority(
         .unwrap();
     let sent = deliver(&router, 42);
     let held = *sent.iter().find(|d| d.target == TARGET).unwrap();
+    let queued = router.edge().cutoff(held).unwrap();
     allowed.set(false);
     assert!(router.edge().resolve(old).is_none());
+    assert!(router.edge().cutoff(held).is_none());
     assert!(!router.edge().current(held));
     assert_eq!(deliver(&router, 43).len(), 1);
     let changes = router.apply(Input::Reauthorize).unwrap();
+    assert!(!queued.is_live());
     assert!(
         matches!(changes.0.as_slice(),[Output::Local(Change::Revoked(t)),Output::Publisher(P,1)] if *t==old)
     );

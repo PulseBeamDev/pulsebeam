@@ -78,7 +78,23 @@ impl Arrival {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::cluster::fabric) struct SupplyKey {
+    source: Source,
+    declaration_id: u64,
+    primary: Option<u32>,
+}
+
 impl Demands {
+    pub(in crate::cluster::fabric) fn supply_key(&self, id: PublicationId) -> Option<SupplyKey> {
+        let (source, request) = self.upstream(id)?;
+        Some(SupplyKey {
+            source,
+            declaration_id: request.declaration_id,
+            primary: request.binding.map(|b| b.primary),
+        })
+    }
+
     pub fn open<A: BorrowMut<Association>>(
         &self,
         sessions: &mut BTreeMap<SessionKey, A>,
@@ -130,7 +146,7 @@ pub enum Destination<'a> {
 pub struct Submission<'a> {
     id: PublicationId,
     packet: Original<'a>,
-    input: (Source, u64, Option<u32>),
+    input: SupplyKey,
     key: SessionKey,
     primary: u32,
 }
@@ -146,21 +162,14 @@ impl Submission<'_> {
         demands: &Demands,
         sessions: &mut BTreeMap<SessionKey, A>,
     ) -> Result<Option<Datagram>, Error> {
-        let Some((source, current)) = demands.upstream(self.id) else {
-            return Ok(None);
-        };
         let port = Port::Peer(self.key);
         let Some(output) = demands.child(self.id, port) else {
             return Ok(None);
         };
-        if self.input
-            != (
-                source,
-                current.declaration_id,
-                current.binding.map(|b| b.primary),
-            )
+        if Some(self.input) != demands.supply_key(self.id)
             || !declarations.supply(self.id).is_some_and(|s| {
-                s.source == source && s.record.declaration_id == current.declaration_id
+                s.source == self.input.source
+                    && s.record.declaration_id == self.input.declaration_id
             })
             || !declarations
                 .exported(port, self.id)
@@ -309,14 +318,9 @@ impl Context {
 
 impl<'a> Dispatch<'a, '_> {
     pub fn visit(self, mut submit: impl FnMut(Destination<'a>, Original<'a>, Priority)) {
-        let Some((source, current)) = self.demands.upstream(self.id) else {
+        let Some(input) = self.demands.supply_key(self.id) else {
             return;
         };
-        let input = (
-            source,
-            current.declaration_id,
-            current.binding.map(|b| b.primary),
-        );
         let mut send = |destination, mask| {
             if let Some(decision) = self.packet.dd.select(mask)
                 && decision.priority != Priority::Prune

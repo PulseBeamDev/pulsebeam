@@ -116,6 +116,7 @@ async fn exercise(
     let visible = Cell::new(false);
     let revoked = Cell::new(false);
     let delivered = RefCell::new(Vec::new());
+    let cutoffs = RefCell::new(Vec::new());
     let observed = RefCell::new(Vec::new());
     let channel = PrimaryRtp::new(
         123,
@@ -168,6 +169,11 @@ async fn exercise(
             Event::Control(Output::Local(_)) => (),
             Event::Delivery(d, image) => {
                 let packet = image.original().unwrap();
+                if matches!(packet.position.get(), 2 | 4) {
+                    cutoffs
+                        .borrow_mut()
+                        .push(host.router(id).unwrap().edge().cutoff(d).unwrap());
+                }
                 // Only N=5 crossed as RTX. Account for its OSN and tag even
                 // though the endpoint sees the normalized primary payload.
                 assert_eq!(
@@ -376,6 +382,7 @@ async fn exercise(
         while delivered.borrow().is_empty() {
             progress.notified().await;
         }
+        assert!(cutoffs.borrow()[0].is_live());
         barrier.wait().await;
         if index == 0 {
             set_pair(ips[0], ips[1], Path::Held)?;
@@ -387,6 +394,7 @@ async fn exercise(
             progress.notified().await;
         }
         let detection = elapsed() - start;
+        assert!(!cutoffs.borrow()[0].is_live());
         assert!((Duration::from_secs(4)..=Duration::from_millis(5100)).contains(&detection));
         assert!(router().region().session(remote).is_none());
         assert!(router().demands().upstream(other).is_none());
@@ -406,6 +414,8 @@ async fn exercise(
             progress.notified().await;
         }
         assert_eq!(*delivered.borrow(), [2, 4]);
+        assert!(!cutoffs.borrow()[0].is_live());
+        assert!(cutoffs.borrow()[1].is_live());
         println!(
             "[fabric-duplex] router={local} detection={detection:?} restoration={:?}",
             elapsed() - start - detection
@@ -459,6 +469,7 @@ async fn exercise(
             )
         });
         barrier.wait().await;
+        assert!(cutoffs.borrow()[1].is_live());
         if peer.profile == Profile::Opus {
             submit(Input::Release(viewer));
         } else {
@@ -466,6 +477,7 @@ async fn exercise(
             submit(Input::Revoke([viewer].into()));
             assert!(revoked.get());
         }
+        assert!(!cutoffs.borrow()[1].is_live());
         while mask.get() != 0 {
             progress.notified().await;
         }

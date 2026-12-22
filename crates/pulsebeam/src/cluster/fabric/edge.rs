@@ -2,7 +2,11 @@
 //! Interest and one union per publication, never a consumer or output ID.
 
 use super::{
-    Declare, PublicationId, declaration::Declarations, interest::Selector, publication_id,
+    Declare, PublicationId,
+    declaration::Declarations,
+    demand::{Demands, forwarding::SupplyKey},
+    interest::Selector,
+    publication_id,
 };
 use pulsebeam_core::{
     fabric::{
@@ -12,7 +16,7 @@ use pulsebeam_core::{
     rtp_window::Receipts,
 };
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet},
     num::{NonZeroU64, NonZeroUsize},
 };
@@ -111,6 +115,48 @@ pub struct Delivery {
     pub target: Target,
     pub selected: Match,
     pub selection: u32,
+    revision: u64,
+}
+
+/// A worker may retain this cutoff with its installed output. It does not
+/// replace endpoint authorization or keep the output alive.
+#[derive(Clone, Debug)]
+pub struct OutputCutoff(std::sync::Weak<()>);
+
+impl OutputCutoff {
+    pub fn is_live(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
+struct Choice {
+    delivery: Delivery,
+    refreshed: bool,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "sole strong owner of the immutable output lifetime; workers hold only weak cutoffs"
+    )]
+    lifetime: OnceCell<std::sync::Arc<()>>,
+}
+
+impl Choice {
+    fn new(delivery: Delivery) -> Self {
+        Self {
+            delivery,
+            refreshed: true,
+            lifetime: OnceCell::new(),
+        }
+    }
+
+    #[allow(
+        clippy::disallowed_types,
+        reason = "allocate once on installation, not on packet delivery"
+    )]
+    fn cutoff(&self) -> OutputCutoff {
+        OutputCutoff(std::sync::Arc::downgrade(
+            self.lifetime.get_or_init(|| std::sync::Arc::new(())),
+        ))
+    }
 }
 
 struct Known {
@@ -129,7 +175,8 @@ struct Handle {
 #[derive(Default)]
 struct Consumer {
     admitted: RefCell<Receipts<64>>,
-    choices: BTreeMap<NonZeroU64, Delivery>,
+    choices: BTreeMap<NonZeroU64, Choice>,
+    supply: Option<SupplyKey>,
 }
 
 pub struct Edge {
@@ -211,10 +258,11 @@ impl Edge {
         mut emit: impl FnMut(Change),
     ) {
         let mut retained = BTreeSet::new();
-        for consumers in self.consumers.values_mut() {
-            for consumer in consumers.values_mut() {
-                consumer.choices.clear();
-            }
+        // Reserve a distinct revision for output changes in this projection,
+        // including a binding replacement after Demand reconciliation.
+        let revision = self.generation.checked_add(1);
+        if let Some(next) = revision {
+            self.generation = next;
         }
         for &id in &self.acquisition_order {
             let Some(handle) = self.handles.get_mut(&id) else {
@@ -236,7 +284,7 @@ impl Edge {
                 }
                 known.available || grant.output.is_some()
             });
-            let mut incomplete = false;
+            let mut incomplete = revision.is_none() && grant.output.is_some();
             for record in declarations
                 .available()
                 .filter(|d| grant.selectors.iter().any(|selector| selector.matches(d)))
@@ -291,7 +339,7 @@ impl Edge {
                 handle.incomplete = incomplete;
                 handle.initial = false;
             }
-            let Some((target, _)) = grant.output else {
+            let (Some((target, _)), Some(revision)) = (grant.output, revision) else {
                 continue;
             };
             for (&p, known) in &handle.known {
@@ -309,15 +357,47 @@ impl Edge {
                     target,
                     selected: known.ticket,
                     selection: known.selection,
+                    revision,
                 };
                 // Earliest authorized handle wins, including on reappearance.
-                consumer.choices.entry(target.output).or_insert(delivery);
+                let choice = consumer
+                    .choices
+                    .entry(target.output)
+                    .or_insert_with(|| Choice::new(delivery));
+                if !choice.refreshed {
+                    if choice.delivery.selected != delivery.selected
+                        || choice.delivery.selection != delivery.selection
+                    {
+                        *choice = Choice::new(delivery);
+                    }
+                    choice.refreshed = true;
+                }
             }
         }
         self.consumers.retain(|&p, consumers| {
-            consumers.retain(|&consumer, _| retained.contains(&(p, consumer)));
+            consumers.retain(|&id, consumer| {
+                consumer
+                    .choices
+                    .retain(|_, choice| std::mem::take(&mut choice.refreshed));
+                retained.contains(&(p, id))
+            });
             !consumers.is_empty()
         });
+    }
+
+    pub(super) fn bind(&mut self, demands: &Demands) {
+        for (&id, consumers) in &mut self.consumers {
+            let supply = demands.supply_key(id);
+            for consumer in consumers.values_mut() {
+                if consumer.supply != supply {
+                    consumer.supply = supply;
+                    for choice in consumer.choices.values_mut() {
+                        choice.delivery.revision = self.generation;
+                        choice.lifetime.take();
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn retains(&self, id: PublicationId) -> bool {
@@ -329,20 +409,28 @@ impl Edge {
             let mask = consumers
                 .values()
                 .flat_map(|consumer| consumer.choices.values())
-                .fold(0, |mask, d| mask | d.selection);
+                .fold(0, |mask, choice| mask | choice.delivery.selection);
             (id, mask)
         })
     }
 
-    /// Recheck a held delivery immediately before endpoint submission.
-    pub(super) fn active(&self, target: Target, ticket: Match) -> Option<Delivery> {
-        let delivery = self
+    fn choice(&self, target: Target, ticket: Match) -> Option<&Choice> {
+        let choice = self
             .consumers
             .get(&ticket.publication)?
             .get(&target.consumer)?
             .choices
             .get(&target.output)?;
-        (delivery.selected == ticket && self.resolve(ticket).is_some()).then_some(*delivery)
+        (choice.delivery.selected == ticket && self.resolve(ticket).is_some()).then_some(choice)
+    }
+
+    pub(super) fn active(&self, target: Target, ticket: Match) -> Option<Delivery> {
+        Some(self.choice(target, ticket)?.delivery)
+    }
+
+    pub fn cutoff(&self, delivery: Delivery) -> Option<OutputCutoff> {
+        let choice = self.choice(delivery.target, delivery.selected)?;
+        (choice.delivery == delivery).then(|| choice.cutoff())
     }
     pub fn current(&self, delivery: Delivery) -> bool {
         let target = delivery.target;
@@ -366,7 +454,8 @@ impl Edge {
             {
                 continue;
             }
-            for &delivery in consumer.choices.values() {
+            for choice in consumer.choices.values() {
+                let delivery = choice.delivery;
                 if packet
                     .dd
                     .select(delivery.selection)
