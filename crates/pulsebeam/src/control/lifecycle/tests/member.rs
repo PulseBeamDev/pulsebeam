@@ -422,8 +422,26 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
             activity(&mut publisher_inbox, meta.id, lifetime),
             Some(true)
         );
+        let Some(EndpointChange::Install {
+            grant: queued,
+            source,
+            ..
+        }) = changes.changes().next()
+        else {
+            panic!("missing queued installation");
+        };
+        assert!(queued.is_live());
         stop.cancel();
         run.await.unwrap();
+        assert!(!queued.is_live());
+        assert!(fabric.try_install(&source, &sink, queued).is_none());
+        assert!(
+            host.router(local)
+                .unwrap()
+                .demands()
+                .upstream(meta.id.publication_id())
+                .is_none()
+        );
         assert_eq!(
             activity(&mut publisher_inbox, meta.id, lifetime),
             Some(false)

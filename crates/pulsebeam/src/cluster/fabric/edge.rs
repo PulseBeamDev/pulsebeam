@@ -478,6 +478,13 @@ impl Edge {
             consumers: BTreeMap::new(),
         }
     }
+    pub(super) fn retire(&mut self) {
+        self.consumers.clear();
+        self.imports.clear();
+        self.handles.clear();
+        self.acquisition_order.clear();
+    }
+
     pub(super) fn acquire(&mut self, handle: NonZeroU64, grant: Grant) {
         self.acquisition_order.push(handle);
         self.handles.insert(

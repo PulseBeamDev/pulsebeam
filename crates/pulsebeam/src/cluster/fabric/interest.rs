@@ -169,6 +169,10 @@ impl Interests {
         }
     }
 
+    pub(super) fn retire(&mut self) {
+        *self = Self::new(self.capacity);
+    }
+
     pub(super) fn capacity(&self) -> usize {
         self.capacity.get()
     }

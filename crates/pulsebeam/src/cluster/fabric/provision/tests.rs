@@ -658,6 +658,17 @@ async fn dropped_ports_withdraw_silent_and_queued_publishers_despite_full_ingres
     });
     let (result, ()) = pulsebeam_runtime::join!(driver, async {
         pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
+        assert!(continuing.registration().is_live());
+        assert_eq!(
+            host.router(id(1))
+                .unwrap()
+                .demands()
+                .upstream(continuing.registration().publication())
+                .unwrap()
+                .1
+                .selection,
+            1
+        );
         stop.cancel();
     });
     result.unwrap();
@@ -668,16 +679,13 @@ async fn dropped_ports_withdraw_silent_and_queued_publishers_despite_full_ingres
         assert!(retired.contains(&p.publication()));
         assert!(cleared.contains(&p.publication()));
     }
-    assert!(continuing.registration().is_live());
-    assert_eq!(
+    assert!(!continuing.registration().is_live());
+    assert!(
         host.router(id(1))
             .unwrap()
             .demands()
             .upstream(continuing.registration().publication())
-            .unwrap()
-            .1
-            .selection,
-        1
+            .is_none()
     );
 }
 

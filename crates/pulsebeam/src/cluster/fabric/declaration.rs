@@ -227,10 +227,12 @@ impl Declarations {
     }
 
     // Release the routing borrow before calling endpoint code during shutdown.
-    pub(super) fn publisher_edges(&self) -> Vec<std::sync::Weak<dyn PublishingEdge + Send + Sync>> {
-        self.inputs
-            .values()
-            .filter_map(|entry| entry.publisher.as_ref()?.feedback.get().cloned())
+    pub(super) fn retire(&mut self) -> Vec<std::sync::Weak<dyn PublishingEdge + Send + Sync>> {
+        let previous = std::mem::replace(self, Self::new(self.capacity));
+        previous
+            .inputs
+            .into_values()
+            .filter_map(|entry| entry.publisher?.feedback.into_inner())
             .collect()
     }
 

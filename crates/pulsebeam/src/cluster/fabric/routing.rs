@@ -246,6 +246,18 @@ impl Routing {
             transit,
         }
     }
+
+    // Terminal, after the session drivers have gone. Fence retained output
+    // cutoffs without depending on a final successful projection or write.
+    pub(super) fn retire(&mut self) -> Vec<std::sync::Weak<dyn PublishingEdge + Send + Sync>> {
+        self.edge.retire();
+        self.interests.retire();
+        self.demands = Demands::default();
+        self.admission.clear();
+        self.pictures = picture::Pictures::default();
+        self.declarations.retire()
+    }
+
     pub fn interest_scope(&self) -> InterestScope<'_> {
         InterestScope {
             transit: &self.transit,

@@ -74,11 +74,11 @@ pub struct Host {
 }
 
 /// A controller can outlive cancellation of the member driver.
-struct ActivityGuard<'a>(&'a Host);
-impl Drop for ActivityGuard<'_> {
+struct EndpointGuard<'a>(&'a Host);
+impl Drop for EndpointGuard<'_> {
     fn drop(&mut self) {
         for router in self.0.routers.values() {
-            let publishers = router.borrow().declarations().publisher_edges();
+            let publishers = router.borrow_mut().retire();
             for edge in publishers.into_iter().filter_map(|weak| weak.upgrade()) {
                 edge.publisher_activity(false);
             }
@@ -301,7 +301,7 @@ impl Host {
         emit: impl FnMut(u64, Event<'_>),
     ) -> anyhow::Result<()> {
         ensure!(!self.started.replace(true), "Fabric member already started");
-        let _activity = ActivityGuard(self);
+        let _endpoints = EndpointGuard(self);
         let sink = RefCell::new(emit);
         let ingress = self.drive_ingress(|owner, event| (sink.borrow_mut())(owner, event))?;
         let mut feedback = FuturesUnordered::new();
@@ -394,14 +394,16 @@ impl Host {
         input: Input<'_>,
         mut emit: impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
-        if matches!(
-            input,
-            Input::Publish { .. }
-                | Input::Handoff(..)
-                | Input::Attachments(_)
-                | Input::Record(..)
-                | Input::Disconnected(_)
-        ) {
+        if self.ingress.closed()
+            || matches!(
+                input,
+                Input::Publish { .. }
+                    | Input::Handoff(..)
+                    | Input::Attachments(_)
+                    | Input::Record(..)
+                    | Input::Disconnected(_)
+            )
+        {
             return Err(Error::UnexpectedRecord);
         }
         let owner = self.owner(local)?;
