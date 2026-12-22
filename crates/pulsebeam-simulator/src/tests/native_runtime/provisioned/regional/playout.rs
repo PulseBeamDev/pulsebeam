@@ -5,8 +5,8 @@ use pulsebeam_agent_native::{
     DecodedVideoObserver, EncodedVideoObservation, EncodedVideoObserver, NativeReceiverInfo,
     OutputFrame, ReceiveMode,
 };
-use pulsebeam_core::fabric::ExtensionKind;
 use pulsebeam_core::identity::PublicationKey;
+use pulsebeam_core::packet::RtpPacket;
 use pulsebeam_runtime::{
     net::shaper::observe_directed_udp,
     time::{sleep, timeout},
@@ -93,43 +93,14 @@ struct WanMarker {
     at: Duration,
 }
 
-// WAN SRTP leaves the RTP header and its extension block clear. The canonical
-// DD is first (ID 2). Join its end-of-picture identity on the exact two sockets.
+// Join the clear DD end-of-picture identity on the exact two sockets.
+// ID 1 precedes the descriptor, even on a repeat transmission.
 fn wan_marker(bytes: &[u8]) -> Option<(u16, WanMarker)> {
-    let [
-        0x90,
-        pt,
-        _,
-        _,
-        a,
-        b,
-        c,
-        d,
-        _,
-        _,
-        _,
-        _,
-        profile_hi,
-        profile_lo,
-        hi,
-        lo,
-        ext @ ..,
-    ] = bytes
-    else {
-        return None;
-    };
-    if pt & 0xe0 != 0xe0 {
+    let packet = RtpPacket::parse(bytes).ok()?;
+    if !packet.marker() || !matches!(packet.payload_type(), 102 | 103) {
         return None;
     }
-    let ext = ext.get(..usize::from(u16::from_be_bytes([*hi, *lo])) * 4)?;
-    let id = ExtensionKind::DependencyDescriptor as u8;
-    let dd = match ([*profile_hi, *profile_lo], ext) {
-        ([0xbe, 0xde], [header, rest @ ..]) if header >> 4 == id => {
-            rest.get(..usize::from(header & 15) + 1)?
-        }
-        ([0x10, 0], [kind, len, rest @ ..]) if *kind == id => rest.get(..usize::from(*len))?,
-        _ => return None,
-    };
+    let dd = packet.extensions().ok()?.find(|ext| ext.id() == 2)?.value();
     let [flags, high, low, ..] = dd else {
         return None;
     };
@@ -137,7 +108,7 @@ fn wan_marker(bytes: &[u8]) -> Option<(u16, WanMarker)> {
         (
             u16::from_be_bytes([*high, *low]),
             WanMarker {
-                timestamp: u32::from_be_bytes([*a, *b, *c, *d]),
+                timestamp: packet.timestamp(),
                 at: elapsed(),
             },
         )

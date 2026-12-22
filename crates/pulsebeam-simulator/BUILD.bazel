@@ -304,7 +304,7 @@ py_test(
         "$(rootpath :sim_binary)",
         "--exact",
         "--seed", "1",
-        "--filter", "tests::native_runtime::provisioned::provisioned_wan_shared_hop_keeps_opus_and_vp9_base_playing",
+        "--filter", "tests::native_runtime::provisioned::provisioned_wan_shared_hop_keeps_opus_and_av1_base_playing",
     ] + INCIDENT_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,
     size = "small",

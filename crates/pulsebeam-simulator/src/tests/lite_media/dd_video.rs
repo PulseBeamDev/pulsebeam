@@ -553,6 +553,7 @@ pub(in crate::tests) enum Replay<'a> {
     Layered(Instant, &'a mut paired::Encoder),
     Responsive(Graph),
     OnDemand(Graph),
+    ExplicitTargets(Graph),
     OnRefresh(Graph),
     /// Record generation independently of delivery. The observer may hold a base picture.
     ObserveH264(&'a mut dyn FnMut(H264BasePicture) -> Duration),
@@ -565,11 +566,12 @@ pub(in crate::tests) async fn replay(
 ) -> Result<()> {
     // Start on actual demand, not at publication. Otherwise the first
     // picture has to catch up for the entire regional installation delay.
-    if matches!(mode, Replay::OnDemand(_) | Replay::ObserveH264(_)) {
+    let explicit = matches!(mode, Replay::ExplicitTargets(_));
+    if explicit || matches!(mode, Replay::OnDemand(_) | Replay::ObserveH264(_)) {
         lite::refresh(publisher, source.scope).await?;
     }
     let wait_for_refresh = matches!(mode, Replay::OnRefresh(_));
-    let interrupt = matches!(mode, Replay::OnDemand(_) | Replay::Responsive(_));
+    let interrupt = explicit || matches!(mode, Replay::OnDemand(_) | Replay::Responsive(_));
     let mut observation = None;
     let mut encoder = None;
     let (graph, start) = match mode {
@@ -578,9 +580,10 @@ pub(in crate::tests) async fn replay(
             encoder = Some(observer);
             (Graph::InterLayer, at)
         }
-        Replay::Responsive(graph) | Replay::OnDemand(graph) | Replay::OnRefresh(graph) => {
-            (graph, Instant::now())
-        }
+        Replay::ExplicitTargets(graph)
+        | Replay::Responsive(graph)
+        | Replay::OnDemand(graph)
+        | Replay::OnRefresh(graph) => (graph, Instant::now()),
         Replay::ObserveH264(observe) => {
             observation = Some((pulsebeam_sim_net::elapsed(), observe));
             (Graph::H264Temporal, Instant::now())
@@ -603,6 +606,7 @@ pub(in crate::tests) async fn replay(
         let mut last_picture = None;
         let mut pictures_sent = 0;
         let mut capture_dd = DependencyDescriptorReader::new();
+        let mut writer = pulsebeam_core::dd::DependencyDescriptorWriter::new();
         let (wire, index, layers) = graph.capture(picture_offset);
         let mut capture =
             Cursor::new(wire, index).map_err(|_| anyhow::anyhow!("VP9 capture index"))?;
@@ -619,7 +623,7 @@ pub(in crate::tests) async fn replay(
             let timestamp = rtp
                 .timestamp
                 .wrapping_add(picture_offset.wrapping_mul(3000));
-            let mut mark_base = false;
+            let mut base_entry = None;
             if last_picture != Some(rtp.timestamp) {
                 // Finish the current picture before answering a real refresh.
                 // Start the next capture at its keyframe without resetting RTP.
@@ -644,7 +648,7 @@ pub(in crate::tests) async fn replay(
                         });
                         refresh_pending |=
                             pace_until(publisher, source.scope, generated + hold).await?;
-                        mark_base = true;
+                        base_entry = Some(dd);
                     }
                 }
             }
@@ -653,7 +657,23 @@ pub(in crate::tests) async fn replay(
                 "capture sequence discontinuity"
             );
             captured_next = Some(rtp.sequence.wrapping_add(1));
-            let mut dd = rtp.descriptor.to_vec();
+            // Captures can use template DTIs. This publisher advertises the
+            // actual vector on every fragment so even a cold relay can select.
+            let mut dd = if explicit {
+                let mut descriptor = capture_dd.read(rtp.descriptor).context("capture DD")?;
+                // A selected base stream has gaps in N between pictures.
+                // Repeat the fixed structure at base entry so the existing
+                // receiving edge can resume without assuming loss was pruning.
+                if descriptor.start_of_frame && descriptor.spatial_id() == 0 {
+                    descriptor.attached_structure = capture_dd.structure().cloned().map(Box::new);
+                }
+                descriptor.fields.set_custom_dtis(true);
+                let mut bytes = [0; 255];
+                let len = writer.write(&descriptor, &mut bytes)?;
+                bytes[..len].to_vec()
+            } else {
+                rtp.descriptor.to_vec()
+            };
             let mut payload = rtp.payload.to_vec();
             if picture_offset != 0 {
                 let picture_shift = low16(picture_offset);
@@ -671,7 +691,7 @@ pub(in crate::tests) async fn replay(
                 encoder.packet(timestamp, &dd, &mut payload, refresh_pending)?;
                 refresh_pending = false;
             }
-            if mark_base {
+            if let Some(mut base) = base_entry {
                 // The WAN preserves the DD picture number; the native RTP
                 // egress has its own timestamp space. Carry the same identity
                 // in a non-VCL NAL to join actual receiver callbacks.
@@ -683,8 +703,15 @@ pub(in crate::tests) async fn replay(
                         encoding: "L1T3/T0".into(),
                     },
                 );
-                let mut first_dd = dd.clone();
-                first_dd[0] &= !0x40; // The original last packet still owns frame end.
+                // The base-only path omits enhancement positions. Reannounce
+                // the fixed structure on its first packet, without changing
+                // the DD identity or the original last packet's end flag.
+                base.frame_number = u16::from_be_bytes([dd[1], dd[2]]);
+                base.end_of_frame = false;
+                base.attached_structure = capture_dd.structure().cloned().map(Box::new);
+                let mut first_dd = vec![0; 255];
+                let size = writer.write(&base, &mut first_dd)?;
+                first_dd.truncate(size);
                 refresh_pending |= send_capture_packet(
                     publisher,
                     source.scope,

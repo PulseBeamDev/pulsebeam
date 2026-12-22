@@ -428,36 +428,41 @@ fn prove_provisioned_av1(dd: bool, latency: Duration) -> anyhow::Result<()> {
 
 #[test]
 fn provisioned_wan_vp9_remote_only_cold_start() -> anyhow::Result<()> {
-    prove_vp9_cold_start(Vp9Path::Direct)
+    prove_spatial_cold_start(SpatialPath::Direct)
 }
 
 #[test]
 fn regional_wan_vp9_remote_only_cold_start() -> anyhow::Result<()> {
-    prove_vp9_cold_start(Vp9Path::Regional)
+    prove_spatial_cold_start(SpatialPath::Regional)
 }
 
 #[test]
-fn provisioned_wan_shared_hop_keeps_opus_and_vp9_base_playing() -> anyhow::Result<()> {
-    prove_vp9_cold_start(Vp9Path::SharedHop)
+fn provisioned_wan_shared_hop_keeps_opus_and_av1_base_playing() -> anyhow::Result<()> {
+    prove_spatial_cold_start(SpatialPath::SharedHop)
 }
 
 #[test]
 fn provisioned_wan_vp9_viewer_socket_isolation() -> anyhow::Result<()> {
-    prove_vp9_cold_start(Vp9Path::ViewerIsolation)
+    prove_spatial_cold_start(SpatialPath::ViewerIsolation)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Vp9Path {
+enum SpatialPath {
     Direct,
     Regional,
     SharedHop,
     ViewerIsolation,
 }
 
-fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
-    let routed = path == Vp9Path::Regional;
-    let shared_hop = path == Vp9Path::SharedHop;
-    let isolation = path == Vp9Path::ViewerIsolation;
+fn prove_spatial_cold_start(path: SpatialPath) -> anyhow::Result<()> {
+    let routed = path == SpatialPath::Regional;
+    let shared_hop = path == SpatialPath::SharedHop;
+    let publisher_name = if shared_hop {
+        "av1-source"
+    } else {
+        "vp9-source"
+    };
+    let isolation = path == SpatialPath::ViewerIsolation;
     let run_for = if isolation {
         65
     } else if shared_hop {
@@ -466,7 +471,7 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
         20
     };
     use crate::tests::{
-        lite_media::dd_video::{Replay, connect_publisher, replay},
+        lite_media::dd_video::{Replay, connect_dd_publisher, replay},
         native_state::spatial_vp9::{Check, check_viewer_isolation, receive},
     };
 
@@ -501,14 +506,19 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
             &serde_json::from_value(
                 json!([{"rooms":["stage"],"allow":["join","publish","discover"]}]),
             )?,
-            "vp9-source",
+            publisher_name,
             expires,
         )?;
-        connect_publisher(
+        connect_dd_publisher(
             (ingress, 7070).into(),
             client,
             (ingress, 3478).into(),
             &token.token,
+            if shared_hop {
+                pulsebeam_agent_core::media::units::Codec::Av1
+            } else {
+                pulsebeam_agent_core::media::units::Codec::Vp9
+            },
         )
         .await
     };
@@ -552,7 +562,12 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
         let (mut publisher, source) = connect(client).await?;
         let publication = source.id.clone();
         let counter = pulsebeam::sim_metrics::routing_counter;
-        let before = counter("fabric_rtp_vp9_wan_enqueued");
+        let enqueued = if shared_hop {
+            "fabric_rtp_av1_wan_enqueued"
+        } else {
+            "fabric_rtp_vp9_wan_enqueued"
+        };
+        let before = counter(enqueued);
         let host = NativeHost::bind(client)?;
         let (audio_started, audio_ready) = tokio::sync::oneshot::channel();
         let audio_progress = AudioProgress::default();
@@ -567,7 +582,7 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
                 host.clone(),
                 &publication,
                 Check::ColdStart {
-                    publisher: "vp9-source",
+                    publisher: publisher_name,
                     track: "spatial-camera",
                     prove_relay_projection: routed,
                     shared_hop: shared_hop.then_some(wan),
@@ -588,7 +603,7 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
             observe_shared_hop_opus(&host, ingress, egress, audio_started, &audio_progress).await
         };
         let mode = if shared_hop {
-            Replay::OnDemand(Graph::InterLayer)
+            Replay::ExplicitTargets(Graph::Av1Spatial)
         } else {
             Replay::OnRefresh(Graph::InterLayer)
         };
@@ -606,13 +621,13 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
             },
             result = audio => result?,
         }
-        if counter("fabric_rtp_vp9_wan_enqueued") <= before {
-            return Err("VP9 did not cross the WAN".into());
+        if counter(enqueued) <= before {
+            return Err("spatial video did not cross the WAN".into());
         }
         Ok(())
     })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(run_for + 5))
-        .map_err(|error| anyhow::anyhow!("VP9 WAN scenario: {error:#}"))
+        .map_err(|error| anyhow::anyhow!("spatial WAN scenario: {error:#}"))
 }
 
 async fn observe_shared_hop_budget((from, to): (SocketAddr, SocketAddr)) -> anyhow::Result<()> {
@@ -621,9 +636,9 @@ async fn observe_shared_hop_budget((from, to): (SocketAddr, SocketAddr)) -> anyh
     let counters = || {
         [
             "fabric_wan_spatial_budget_published",
-            "fabric_wan_vp9_over_budget_ladder",
-            "fabric_wan_vp9_excluded_target_bps_sum",
-            "fabric_wan_vp9_applied_share_bps_sum",
+            "fabric_wan_spatial_over_budget_ladder",
+            "fabric_wan_spatial_excluded_target_bps_sum",
+            "fabric_wan_spatial_applied_share_bps_sum",
         ]
         .map(pulsebeam::sim_metrics::routing_counter)
     };
@@ -645,7 +660,7 @@ async fn observe_shared_hop_budget((from, to): (SocketAddr, SocketAddr)) -> anyh
                          observations={restricted}"
                     );
                     tracing::debug!(published, restricted, excluded_bps, share_bps, bytes,
-                        "shared WAN squeeze published feedback and restricted over-budget VP9 targets");
+                        "shared WAN squeeze published feedback and restricted over-budget spatial targets");
                     return Ok(());
                 }
                 last = bytes;
@@ -655,7 +670,7 @@ async fn observe_shared_hop_budget((from, to): (SocketAddr, SocketAddr)) -> anyh
     })
     .await
     .with_context(|| {
-        format!("no oversubscribed VP9 target budget on the shaped WAN hop: {start:?} -> {:?}; link={:?}", counters(), directed_stats(from, to))
+        format!("no oversubscribed spatial target budget on the shaped WAN hop: {start:?} -> {:?}; link={:?}", counters(), directed_stats(from, to))
     })?
 }
 
@@ -890,7 +905,7 @@ fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()
     })?;
     anyhow::ensure!(
         counter("fabric_rtp_vp9_wan_enqueued") > before,
-        "no VP9 RTP took the windowed WAN path to the RTC sender"
+        "no VP9 RTP reached the RTC sender over the WAN"
     );
     Ok(())
 }
@@ -951,6 +966,19 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
                 runtime.join("standby".into())?;
                 Ok((runtime.clone(), Agent::from_runtime(runtime), signed.token))
             };
+            let ingress = std::rc::Rc::new(Cell::new((0_usize, 0_usize)));
+            let observed = ingress.clone();
+            let _wire =
+                pulsebeam_runtime::net::shaper::observe_directed_udp(move |from, to, bytes| {
+                    if from.ip() == ips[0]
+                        && to.ip() == ips[2]
+                        && let Ok(packet) = pulsebeam_core::packet::RtpPacket::parse(bytes)
+                        && packet.payload_type() == 102
+                    {
+                        let (packets, markers) = observed.get();
+                        observed.set((packets + 1, markers + usize::from(packet.marker())));
+                    }
+                });
             let (owner_runtime, owner, owner_token) = make_agent(0, "owner", true)?;
             let (encoder_runtime, encoder, encoder_token) = make_agent(1, "encoder", true)?;
             let (_, viewer, _) = make_agent(2, "viewer", false)?;
@@ -1066,7 +1094,16 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
                             .await
                     },
                 )
-                .context("decode initial WAN outputs")?;
+                .with_context(|| {
+                    format!(
+                        "decode initial WAN outputs; direct H264 packets and markers: {:?}",
+                        ingress.get()
+                    )
+                })?;
+                anyhow::ensure!(
+                    ingress.get().1 >= 2,
+                    "expected two marked H264 primaries on the owner path"
+                );
                 let grant = json!({
                     "operation": "grant",
                     "publication": {"video": first_id.as_str()},

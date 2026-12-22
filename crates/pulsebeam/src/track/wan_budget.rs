@@ -82,9 +82,12 @@ impl Lease {
             .filter(|&cost| cost > self.bps)
         {
             use crate::sim_metrics::{record_routing_counter, record_routing_work};
-            record_routing_counter("fabric_wan_vp9_over_budget_ladder");
-            record_routing_work("fabric_wan_vp9_excluded_target_bps_sum", cost as usize);
-            record_routing_work("fabric_wan_vp9_applied_share_bps_sum", self.bps as usize);
+            record_routing_counter("fabric_wan_spatial_over_budget_ladder");
+            record_routing_work("fabric_wan_spatial_excluded_target_bps_sum", cost as usize);
+            record_routing_work(
+                "fabric_wan_spatial_applied_share_bps_sum",
+                self.bps as usize,
+            );
         }
         admitted
     }

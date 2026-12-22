@@ -103,7 +103,11 @@ async fn connect_viewer(
             };
             let rtx = codec(b"rtx")?;
             for name in codec_names {
-                let rtp_name: &[u8] = if *name == "vp9" { b"VP9" } else { b"H264" };
+                let rtp_name: &[u8] = match *name {
+                    "vp9" => b"VP9",
+                    "av1" => b"AV1",
+                    _ => b"H264",
+                };
                 let codecs = [codec(rtp_name)?, rtx];
                 let receiver = session.publish_video(
                     peer,
@@ -169,7 +173,7 @@ async fn connect_viewer(
         .map(|((transceiver, binding), name)| {
             anyhow::ensure!(
                 binding.complete()
-                    && (*name != "vp9"
+                    && (*name == "h264"
                         || binding
                             .extensions
                             .iter()
@@ -325,10 +329,26 @@ pub(in crate::tests) async fn receive(
     } else {
         1
     };
-    let (mut viewer, outputs) =
-        connect_viewer(address, host, "vp9-viewer", &vec!["vp9"; slots]).await?;
+    let codec = if matches!(
+        check,
+        Check::ColdStart {
+            shared_hop: Some(_),
+            ..
+        }
+    ) {
+        "av1"
+    } else {
+        "vp9"
+    };
+    let (mut viewer, outputs) = connect_viewer(
+        address,
+        host,
+        &format!("{codec}-viewer"),
+        &vec![codec; slots],
+    )
+    .await?;
     let mut outputs = outputs.into_iter();
-    let (binding, sink) = outputs.next().context("missing initial VP9 slot")?;
+    let (binding, sink) = outputs.next().context("missing initial video slot")?;
     let reference = 1;
     let ceiling = matches!(
         check,
@@ -354,7 +374,7 @@ pub(in crate::tests) async fn receive(
             viewer.install(reference, reference, &spec).await
         })
         .await
-        .context("VP9 logical subscription did not install")??
+        .context("spatial video subscription did not install")??
     } else {
         viewer.install(reference, reference, &spec).await?
     };
@@ -535,7 +555,7 @@ pub(in crate::tests) async fn receive(
             }
             expect_height(
                 viewer.playback(sink),
-                "remote-only VP9 startup",
+                "remote-only spatial video startup",
                 720,
                 Duration::from_secs(10),
                 false,
@@ -571,11 +591,11 @@ pub(in crate::tests) async fn receive(
                 )
                 .await
                 .with_context(|| {
-                    format!("maximum decoded VP9 gap during squeeze: {worst_gap:?}")
+                    format!("maximum decoded video gap during squeeze: {worst_gap:?}")
                 })?;
                 anyhow::ensure!(
                     worst_gap < Duration::from_millis(450),
-                    "VP9 playback stalled during the WAN squeeze: gap={worst_gap:?}"
+                    "video playback stalled during the WAN squeeze: gap={worst_gap:?}"
                 );
             }
             Ok(())
@@ -1366,6 +1386,7 @@ async fn check_shared_hop_squeeze(
             "fabric_network_vp9_receive",
             "fabric_network_vp9_branch_offer",
             "fabric_rtp_vp9_wan_enqueued",
+            "fabric_rtp_av1_wan_enqueued",
         ]
         .map(pulsebeam::sim_metrics::routing_counter)
     };
@@ -1384,12 +1405,12 @@ async fn check_shared_hop_squeeze(
             let current = counters();
             let gap = now - last_frame;
             if gap >= Duration::from_millis(100) {
-                let delta = std::array::from_fn::<_, 3, _>(|i| {
+                let delta = std::array::from_fn::<_, 4, _>(|i| {
                     current[i].saturating_sub(last_frame_counters[i])
                 });
                 tracing::debug!(?gap, elapsed = ?(now - start), first_height = frame.height,
-                    wan_receives = delta[0], branch_offers = delta[1], rtc_enqueued = delta[2],
-                    ?stats, "VP9 decode resumed during WAN squeeze");
+                    vp9_receives = delta[0], vp9_branch_offers = delta[1], vp9_enqueued = delta[2],
+                    av1_enqueued = delta[3], ?stats, "video decode resumed during WAN squeeze");
             }
             last_frame_counters = current;
             last_frame = now;
@@ -1397,7 +1418,7 @@ async fn check_shared_hop_squeeze(
                 180 => 0,
                 360 => 1,
                 720 => 2,
-                height => anyhow::bail!("unexpected decoded VP9 height {height}"),
+                height => anyhow::bail!("unexpected decoded video height {height}"),
             };
             heights[index] += 1;
             if index == 0 && now - start >= RAMP {
@@ -1416,7 +1437,7 @@ async fn check_shared_hop_squeeze(
                     && u128::from(bytes) <= cap
                     && heights[0] - first_base >= 10
                     && stats.dropped_overflow == before.dropped_overflow,
-                "expected sustained decoded VP9 base without overflow at the directed wire-byte cap; bytes={bytes}/{cap}; heights={heights:?}; link={before:?} -> {stats:?}"
+                "expected sustained decoded base without overflow at the directed wire-byte cap; bytes={bytes}/{cap}; heights={heights:?}; link={before:?} -> {stats:?}"
             );
             break;
         }
