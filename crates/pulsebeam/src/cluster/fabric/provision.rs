@@ -91,6 +91,7 @@ pub struct Link {
     pub session_bps: NonZeroU64,
     pub feedback_ms: NonZeroU32,
     pub feedback_age_ms: NonZeroU32,
+    pub reorder_ms: Option<NonZeroU32>,
     pub setup_ms: NonZeroU32,
     #[serde(default = "default_idle")]
     pub idle_ms: NonZeroU32,
@@ -101,12 +102,18 @@ pub struct Link {
 }
 impl Link {
     fn reporting(self) -> Result<pulsebeam_transport::dtls_srtp::wan::fabric::Reporting> {
-        pulsebeam_transport::dtls_srtp::wan::fabric::Reporting::new(
+        let reporting = pulsebeam_transport::dtls_srtp::wan::fabric::Reporting::new(
             self.session_bps,
             self.feedback_ms.get(),
             self.feedback_age_ms.get(),
         )
-        .context("invalid Fabric feedback interval or age")
+        .context("invalid Fabric feedback interval or age")?;
+        match self.reorder_ms {
+            Some(ms) => reporting
+                .with_reorder(Duration::from_millis(ms.get().into()))
+                .context("Fabric reordering interval must be shorter than feedback retention"),
+            None => Ok(reporting),
+        }
     }
 }
 fn default_idle() -> NonZeroU32 {

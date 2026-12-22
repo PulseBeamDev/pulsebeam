@@ -13,6 +13,49 @@ fn pair(now: Instant) -> (Association, Association) {
 }
 
 #[test]
+fn qualified_reordering_waits_for_late_primaries_without_delaying_metrics() {
+    let mut tx = association(Role::Client, Budget::MAX);
+    let mut rx = association(Role::Server, Budget::MAX);
+    let now = Instant::now();
+    let wait = Duration::from_millis(100);
+    let policy = rx.collection.policy;
+    assert!(policy.with_reorder(Duration::ZERO).is_none());
+    assert!(policy.with_reorder(policy.max_age).is_none());
+    rx.collection.policy = policy.with_reorder(wait).unwrap();
+    tx.install(now, Direction::Send, BINDING).unwrap();
+    rx.install(now, Direction::Receive, BINDING).unwrap();
+    let id = BINDING.primary;
+    let [first, late, lost, last] =
+        std::array::from_fn(|_| tx.seal_primary(now, id, original(b"sample")).unwrap());
+    for sent in [first, last] {
+        rx.open_rtp(now, rx.peer(), &sent.bytes).unwrap();
+    }
+    let metrics = now + policy.interval;
+    assert_eq!(rx.collection.next(now), Some((metrics, None)));
+    let wire = rx.poll_control(metrics, 0).unwrap().packet.unwrap();
+    let report = tx.open_rtcp(metrics, tx.peer(), &wire.bytes).unwrap();
+    assert!(
+        !report.feedback.is_empty()
+            && report
+                .feedback
+                .iter()
+                .all(|f| matches!(f, Feedback::Metric { .. }))
+    );
+    let before = now + wait - Duration::from_millis(1);
+    rx.open_rtp(before, rx.peer(), &late.bytes).unwrap();
+    assert_eq!(rx.collection.next(before), Some((now + wait, Some(id))));
+    let wire = rx.poll_control(now + wait, 0).unwrap().packet.unwrap();
+    let request = tx.open_rtcp(now + wait, tx.peer(), &wire.bytes).unwrap();
+    assert_eq!(
+        request.feedback,
+        [Feedback::Nack {
+            ssrc: id,
+            index: lost.index
+        }]
+    );
+}
+
+#[test]
 fn repair_consumes_one_exact_nack_and_rechecks_selection_authority_age_and_budget() {
     let start = Instant::now();
     let (mut tx, mut rx) = pair(start);

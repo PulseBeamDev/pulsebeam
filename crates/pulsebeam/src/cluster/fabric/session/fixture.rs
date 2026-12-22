@@ -90,6 +90,7 @@ pub(super) fn link(
     Ok(Link {
         ends: [end(low, a, left)?, end(high, b, right)?],
         session_bps: rate,
+        reorder_ms: None,
         feedback_ms: NonZeroU32::new(40).context("nonzero fixture value")?,
         feedback_age_ms: NonZeroU32::new(1000).context("nonzero fixture value")?,
         setup_ms: NonZeroU32::new(3000).context("nonzero fixture value")?,

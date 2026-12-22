@@ -19,6 +19,7 @@ pub struct Reporting {
     pub(super) session_bps: NonZeroU64,
     pub(super) interval: Duration,
     pub(super) max_age: Duration,
+    reorder: Duration,
 }
 
 impl Reporting {
@@ -29,7 +30,13 @@ impl Reporting {
             session_bps,
             interval,
             max_age,
+            reorder: Timing::REORDER,
         })
+    }
+
+    /// Wait for the qualified path's reordering horizon, independently of CCFB.
+    pub fn with_reorder(self, reorder: Duration) -> Option<Self> {
+        (!reorder.is_zero() && reorder < self.max_age).then_some(Self { reorder, ..self })
     }
 }
 
@@ -56,7 +63,7 @@ impl Source {
             .map_err(|_| Error::Exhausted)?;
         let gaps = repairable.then(|| {
             NackSchedule::new(Timing {
-                reorder: Timing::REORDER,
+                reorder: policy.reorder,
                 retry: Duration::ZERO,
                 attempts: 1,
             })
