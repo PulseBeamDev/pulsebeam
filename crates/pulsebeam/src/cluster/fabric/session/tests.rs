@@ -1219,6 +1219,113 @@ async fn maintained_adjacency_rejects_live_duplicates_rekeys_after_eof_and_stops
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn setup_timeout_releases_the_slot_during_connect_and_tls() {
+    let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
+    let (client, server) = neighbors(listener.local_addr().unwrap(), false, false).unwrap();
+    pulsebeam_runtime::time::pause();
+    let start = Instant::now();
+    let Err(error) = client.establish(start, std::future::pending()).await else {
+        panic!("activated during connect")
+    };
+    assert!(error.to_string().contains("setup expired"));
+    assert!(start.elapsed() >= client.policy.setup);
+    assert_eq!(client.slot.available_permits(), 1);
+    pulsebeam_runtime::time::resume();
+    let (raw, accepted) = pulsebeam_runtime::join!(
+        tcp::connect_from(client.policy.remote.ip(), client.policy.remote),
+        listener.accept()
+    );
+    let _silent_peer = raw.unwrap();
+    let (tcp, _) = accepted.unwrap();
+    pulsebeam_runtime::time::pause();
+    let accepted_at = Instant::now();
+    pulsebeam_runtime::time::advance(Duration::from_secs(2)).await;
+    let Err(error) = server.accept(tcp, accepted_at).await else {
+        panic!("activated during TLS")
+    };
+    assert!(error.to_string().contains("setup expired"));
+    assert!((server.policy.setup..Duration::from_millis(3005)).contains(&accepted_at.elapsed()));
+    assert_eq!(server.slot.available_permits(), 1);
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn setup_requires_both_hellos_before_the_original_deadline() {
+    use pulsebeam_runtime::time::{pause, sleep};
+    #[derive(Debug, Clone, Copy)]
+    enum Stall {
+        Withhold,
+        Prefix,
+        Trickle,
+        Write,
+        Invalid,
+    }
+    let (client, _) = neighbors("[::1]:1234".parse().unwrap(), false, false).unwrap();
+    let policy = client.policy;
+    pause();
+    for stall in [
+        Stall::Withhold,
+        Stall::Prefix,
+        Stall::Trickle,
+        Stall::Write,
+        Stall::Invalid,
+    ] {
+        let start = Instant::now();
+        let deadline = start.checked_add(policy.setup).unwrap();
+        let (stream, mut peer) = pulsebeam_runtime::io::duplex(4);
+        let setup = exchange(policy, deadline, async {
+            sleep(Duration::from_secs(2)).await;
+            Ok(stream)
+        });
+        let other = async {
+            use prost::Message;
+            let body = Body::Hello(Hello {
+                version: u32::from(matches!(stall, Stall::Invalid)),
+                node: policy.peer.id.get(),
+                udp_port: policy.peer.udp_port.get().into(),
+                receive_limit: 1232,
+            });
+            let message = super::super::wire::Envelope { body: Some(body) };
+            let mut hello = u32::try_from(message.encoded_len())
+                .unwrap()
+                .to_be_bytes()
+                .to_vec();
+            message.encode(&mut hello).unwrap();
+            if matches!(stall, Stall::Write | Stall::Invalid) {
+                // Do not drain the local Hello. Its prefix fills the pipe.
+                peer.write_all(&hello).await.unwrap();
+                return;
+            }
+            let mut input = Inbound::new(policy.local.id, policy.local.udp_port, policy.ceiling);
+            read_frame(&mut peer, &mut input).await.unwrap();
+            if matches!(stall, Stall::Withhold) {
+                return;
+            }
+            peer.write_all(&hello[..4]).await.unwrap();
+            if matches!(stall, Stall::Trickle) {
+                for byte in &hello[4..8] {
+                    sleep(Duration::from_millis(200)).await;
+                    peer.write_all(&[*byte]).await.unwrap();
+                }
+            }
+        };
+        let (result, ()) = pulsebeam_runtime::join!(setup, other);
+        let Err(error) = result else {
+            panic!("activated: {stall:?}")
+        };
+        if matches!(stall, Stall::Invalid) {
+            assert!(error.to_string().contains("invalid incoming record"));
+            assert!(Instant::now() < deadline);
+        } else {
+            assert!(
+                error.to_string().contains("setup expired"),
+                "{stall:?}: {error}"
+            );
+            assert!((policy.setup..Duration::from_millis(3005)).contains(&start.elapsed()));
+        }
+    }
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn setup_deadline_survives_tls_and_partial_hello() {
     let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
     let (client, server) = neighbors(listener.local_addr().unwrap(), false, false).unwrap();

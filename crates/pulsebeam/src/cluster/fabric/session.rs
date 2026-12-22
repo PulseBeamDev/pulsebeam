@@ -221,34 +221,43 @@ impl Neighbor {
             .checked_add(policy.setup)
             .context("setup deadline overflow")?;
         lifecycle::before(deadline, "Fabric setup expired")?;
-        timeout_at(deadline, async {
-            let (mut reader, mut writer) = split(connect.await?);
-            let hello = Body::Hello(Hello {
-                version: 0,
-                node: policy.local.id.get(),
-                udp_port: policy.local.udp_port.get().into(),
-                receive_limit: u32::try_from(policy.ceiling.bytes())?,
-            });
-            let mut inbound = Inbound::new(policy.peer.id, policy.peer.udp_port, policy.ceiling);
-            pulsebeam_runtime::try_join!(
-                write_frame(&mut writer, hello),
-                read_frame(&mut reader, &mut inbound)
-            )?;
-            let stream = reader.unsplit(writer);
-            let activated = Instant::now();
-            lifecycle::before(deadline, "Fabric setup expired")?;
-            Ok(Session {
-                stream,
-                inbound,
-                policy,
-                activated,
-                exported: false,
-                _slot: slot,
-            })
+        let (stream, inbound) = exchange(policy, deadline, connect).await?;
+        let activated = Instant::now();
+        lifecycle::before(deadline, "Fabric setup expired")?;
+        Ok(Session {
+            stream,
+            inbound,
+            policy,
+            activated,
+            exported: false,
+            _slot: slot,
         })
-        .await
-        .map_err(|_| lifecycle::timeout("Fabric setup expired"))?
     }
+}
+
+// The deadline starts before TCP/TLS and is not renewed by either Hello.
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    policy: Policy,
+    deadline: Instant,
+    connect: impl Future<Output = Result<S>>,
+) -> Result<(S, Inbound)> {
+    timeout_at(deadline, async {
+        let (mut reader, mut writer) = split(connect.await?);
+        let hello = Body::Hello(Hello {
+            version: 0,
+            node: policy.local.id.get(),
+            udp_port: policy.local.udp_port.get().into(),
+            receive_limit: u32::try_from(policy.ceiling.bytes())?,
+        });
+        let mut inbound = Inbound::new(policy.peer.id, policy.peer.udp_port, policy.ceiling);
+        pulsebeam_runtime::try_join!(
+            write_frame(&mut writer, hello),
+            read_frame(&mut reader, &mut inbound)
+        )?;
+        Ok((reader.unsplit(writer), inbound))
+    })
+    .await
+    .map_err(|_| lifecycle::timeout("Fabric setup expired"))?
 }
 
 pub struct Session {
