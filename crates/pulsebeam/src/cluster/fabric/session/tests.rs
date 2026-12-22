@@ -7,11 +7,7 @@ use pulsebeam_runtime::{
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 
-fn neighbors(
-    remote: SocketAddr,
-    wrong_client: bool,
-    wrong_server: bool,
-) -> Result<(Neighbor, Neighbor)> {
+fn identities(wrong_client: bool, wrong_server: bool) -> Result<(Identity, Identity)> {
     let mut ca = CertificateParams::default();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let key = KeyPair::generate()?;
@@ -30,24 +26,6 @@ fn neighbors(
     };
     let (a, ak) = issue(ExtendedKeyUsagePurpose::ClientAuth)?;
     let (b, bk) = issue(ExtendedKeyUsagePurpose::ServerAuth)?;
-    let client = Router {
-        id: NonZeroU64::new(10).context("nonzero fixture")?,
-        udp_port: NonZeroU16::new(5000).context("nonzero fixture")?,
-    };
-    let server = Router {
-        id: NonZeroU64::new(20).context("nonzero fixture")?,
-        udp_port: NonZeroU16::new(5001).context("nonzero fixture")?,
-    };
-    let policy = Policy {
-        local: client,
-        peer: server,
-        remote,
-        ceiling: Budget::MAX,
-        setup: Duration::from_secs(3),
-        idle: Duration::from_secs(1),
-        silence: Duration::from_secs(5),
-    };
-    let name = ServerName::try_from("neighbor.test")?;
     let dial = Identity {
         chain: vec![a.clone()],
         key: ak,
@@ -68,6 +46,33 @@ fn neighbors(
             a
         },
     };
+    Ok((dial, listen))
+}
+
+fn neighbors(
+    remote: SocketAddr,
+    wrong_client: bool,
+    wrong_server: bool,
+) -> Result<(Neighbor, Neighbor)> {
+    let (dial, listen) = identities(wrong_client, wrong_server)?;
+    let client = Router {
+        id: NonZeroU64::new(10).context("nonzero fixture")?,
+        udp_port: NonZeroU16::new(5000).context("nonzero fixture")?,
+    };
+    let server = Router {
+        id: NonZeroU64::new(20).context("nonzero fixture")?,
+        udp_port: NonZeroU16::new(5001).context("nonzero fixture")?,
+    };
+    let policy = Policy {
+        local: client,
+        peer: server,
+        remote,
+        ceiling: Budget::MAX,
+        setup: Duration::from_secs(3),
+        idle: Duration::from_secs(1),
+        silence: Duration::from_secs(5),
+    };
+    let name = ServerName::try_from("neighbor.test")?;
     Ok((
         Neighbor::new(policy, dial, name.clone())?,
         Neighbor::new(
@@ -263,9 +268,10 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         demand::forwarding::{Context, Destination},
         edge::{Grant, Target},
         interest::{Port, Selector},
-        routing::{Input, Output, Routing, SessionLimits, Updates},
-        topology::{Region, Roster},
+        provision::{End, Id, Link, Manifest, Router as Provisioned},
+        routing::{Input, Output, Routing, Updates},
     };
+    use crate::cluster::identity::Identity as Boot;
     use pulsebeam_core::fabric::{
         Profile,
         canonical::{Dependencies, Original},
@@ -274,20 +280,70 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
     use std::{
         cell::{Cell, RefCell},
         net::UdpSocket,
-        num::NonZeroUsize,
+        num::{NonZeroU32, NonZeroUsize},
     };
 
     let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
-    let (mut client, mut server) = neighbors(listener.local_addr().unwrap(), false, false).unwrap();
+    let (dial, listen) = identities(false, false).unwrap();
     let left = UdpSocket::bind("[::1]:0").unwrap();
     let right = UdpSocket::bind("[::1]:0").unwrap();
     for sock in [&left, &right] {
         sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     }
-    client.policy.local.udp_port = NonZeroU16::new(left.local_addr().unwrap().port()).unwrap();
-    server.policy.peer = client.policy.local;
-    server.policy.local.udp_port = NonZeroU16::new(right.local_addr().unwrap().port()).unwrap();
-    client.policy.peer = server.policy.local;
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let members = dirs
+        .each_ref()
+        .map(|dir| Boot::allocate(dir.path()).unwrap().node_id);
+    let low = Id(NonZeroU64::MIN);
+    let high = Id(NonZeroU64::MAX);
+    let entry = |id, member, identity: &Identity| Provisioned {
+        id,
+        member,
+        region: NonZeroU64::MIN,
+        name: "neighbor.test".into(),
+        certificate_der: identity.chain[0].clone(),
+    };
+    let rate = NonZeroU64::new(10_000_000).unwrap();
+    let end = |router, tcp, udp: &UdpSocket| End {
+        router,
+        tcp,
+        udp_port: NonZeroU16::new(udp.local_addr().unwrap().port()).unwrap(),
+        cost: 1,
+        qualified_payload: 1232,
+        qualified_bps: rate,
+    };
+    let local = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
+    let link = Link {
+        ends: [
+            end(low, local.local_addr().unwrap(), &left),
+            end(high, listener.local_addr().unwrap(), &right),
+        ],
+        session_bps: rate,
+        setup_ms: NonZeroU32::new(3000).unwrap(),
+        idle_ms: NonZeroU32::new(1000).unwrap(),
+        silence_ms: NonZeroU32::new(5000).unwrap(),
+        active_ssrcs: NonZeroUsize::new(2).unwrap(),
+        epoch_ssrcs: NonZeroUsize::new(8).unwrap(),
+    };
+    let plan = Manifest {
+        ceiling: 1232,
+        namespaces: vec!["a".into()],
+        routers: vec![
+            entry(low, members[0], &dial),
+            entry(high, members[1], &listen),
+        ],
+        links: vec![link],
+        gateways: vec![],
+        normal_bps: rate,
+        failover_bps: rate,
+        interests: NonZeroUsize::new(2).unwrap(),
+        declarations: NonZeroUsize::MIN,
+        repair: true,
+    }
+    .validate()
+    .unwrap();
+    let client = plan.adjacency(low, high, dial).unwrap();
+    let server = plan.adjacency(high, low, listen).unwrap();
     let packet = Original {
         position: 1_u32.into(),
         profile: Profile::Opaque,
@@ -298,30 +354,42 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
     };
     for reverse in [false, true] {
         let id = PublicationId::mint();
-        let (a, b) = pair(&listener, &client, &server).await;
-        let (origin, edge, tx, rx) = if reverse {
-            (b.unwrap(), a.unwrap(), &right, &left)
-        } else {
-            (a.unwrap(), b.unwrap(), &left, &right)
+        let boots = [0, 1].map(|i| Boot::allocate_enrolled(dirs[i].path(), members[i]).unwrap());
+        let router = |id, boot: &Boot| {
+            let incarnation = NonZeroU64::new(boot.generation).unwrap();
+            let routing = plan.start(id, boot.node_id, incarnation).unwrap();
+            assert_eq!(
+                routing.region().local().incarnation,
+                if reverse { 3 } else { 2 }
+            );
+            RefCell::new(routing)
         };
-        let router = |session: &Session| {
-            let region = Region::new(
-                Roster::new(&[10, 20], &[(10, 20)], &[]).unwrap(),
-                session.policy.local.id.get(),
-                NonZeroU64::MIN,
+        let first = router(low, &boots[0]);
+        let second = router(high, &boots[1]);
+        let (a, b) = pair(&listener, &client.neighbor, &server.neighbor).await;
+        let (origin, edge, tx, rx, home, leaf, out_limits, in_limits) = if reverse {
+            (
+                b.unwrap(),
+                a.unwrap(),
+                &right,
+                &left,
+                second,
+                first,
+                server.limits,
+                client.limits,
             )
-            .unwrap();
-            RefCell::new(Routing::new(
-                region,
-                NonZeroUsize::new(2).unwrap(),
-                NonZeroUsize::MIN,
-                Budget::MAX,
-                true,
-                crate::cluster::fabric::provision::Transit::new(vec!["a".into()]).unwrap(),
-            ))
+        } else {
+            (
+                a.unwrap(),
+                b.unwrap(),
+                &left,
+                &right,
+                first,
+                second,
+                client.limits,
+                server.limits,
+            )
         };
-        let home = router(&origin);
-        let leaf = router(&edge);
         let peer = origin.remote_udp();
         let home_id = origin.policy.local.id.get();
         let leaf_id = edge.policy.local.id.get();
@@ -342,11 +410,6 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
                 }
             }
             progress.notify_one();
-        };
-        let limits = SessionLimits {
-            cost: 1,
-            active_ssrcs: 2,
-            epoch_ssrcs: 8,
         };
         let mut publisher = Context::new(id);
         let mut consumer = Context::new(id);
@@ -485,8 +548,8 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         };
         timeout(Duration::from_secs(3),async {
             pulsebeam_runtime::select! {
-                result=Routing::serve(&home,origin,limits,home_rx,|changes|send(&outgoing,changes.unwrap()))=>panic!("home stopped: {result:?}"),
-                result=Routing::serve(&leaf,edge,limits,leaf_rx,|changes|send(&incoming,changes.unwrap()))=>panic!("leaf stopped: {result:?}"),
+                result=Routing::serve(&home,origin,out_limits,home_rx,|changes|send(&outgoing,changes.unwrap()))=>panic!("home stopped: {result:?}"),
+                result=Routing::serve(&leaf,edge,in_limits,leaf_rx,|changes|send(&incoming,changes.unwrap()))=>panic!("leaf stopped: {result:?}"),
                 ()=scenario=>{}
             }
         }).await.unwrap();
