@@ -160,6 +160,8 @@ impl Change<'_> {
 pub struct Region {
     roster: Roster,
     local: Links,
+    // Operator revisions belong to the router, not to a TLS generation.
+    revised_costs: BTreeMap<u64, u16>,
     sessions: BTreeMap<u64, SessionKey>,
     remote: BTreeMap<u64, Links>,
     trees: BTreeMap<u64, Tree>,
@@ -180,6 +182,7 @@ impl Region {
                 serial: 1,
                 ..Default::default()
             },
+            revised_costs: BTreeMap::new(),
             sessions: BTreeMap::new(),
             remote: BTreeMap::new(),
             trees: BTreeMap::new(),
@@ -241,7 +244,8 @@ impl Region {
             return Err(Error::DuplicateSession);
         };
         next.neighbor.insert(index, peer);
-        next.cost.insert(index, u32::from(cost));
+        let offer = self.revised_costs.get(&peer).copied().unwrap_or(cost);
+        next.cost.insert(index, u32::from(offer));
         self.commit(next)?;
         let key = SessionKey {
             local: self.local.owner,
@@ -277,25 +281,37 @@ impl Region {
         Ok(self.announce())
     }
 
-    /// Apply all changes in a configuration revision in one Links record.
+    /// Advertise live changes together. An offline offer first appears
+    /// when the configured neighbor becomes active.
     pub fn costs(&mut self, offers: &[(u64, u16)]) -> Result<Change<'_>, Error> {
         let mut next = self.local.clone();
-        let mut seen = BTreeSet::new();
+        let local = self
+            .roster
+            .members
+            .get(&next.owner)
+            .ok_or(Error::Unauthorized)?;
+        let mut revision = BTreeMap::new();
         for &(peer, cost) in offers {
-            if !seen.insert(peer) {
+            if !local.neighbors.contains(&peer) {
+                return Err(Error::Unauthorized);
+            }
+            if revision.insert(peer, cost).is_some() {
                 return Err(Error::InvalidSnapshot);
             }
-            let index = next
-                .neighbor
-                .binary_search(&peer)
-                .map_err(|_| Error::Unauthorized)?;
-            *next.cost.get_mut(index).ok_or(Error::InvalidSnapshot)? = u32::from(cost);
+            if let Ok(index) = next.neighbor.binary_search(&peer) {
+                *next.cost.get_mut(index).ok_or(Error::InvalidSnapshot)? = u32::from(cost);
+            }
         }
-        if self.local == next {
-            return Ok(Change::unchanged());
+        let changed = self.local != next;
+        if changed {
+            self.commit(next)?;
         }
-        self.commit(next)?;
-        Ok(self.announce())
+        self.revised_costs.extend(revision);
+        Ok(if changed {
+            self.announce()
+        } else {
+            Change::unchanged()
+        })
     }
 
     pub(super) fn provisioned_attachments(&self) -> Vec<u64> {

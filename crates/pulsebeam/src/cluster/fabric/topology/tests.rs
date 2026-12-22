@@ -200,6 +200,32 @@ fn cheapest_tree_uses_unsigned_immediate_parent_not_whole_path() {
 }
 
 #[test]
+fn cost_revisions_cover_offline_neighbors_without_advertising_them() {
+    let roster = Roster::new(&[1, 2, 3], &[(1, 2), (1, 3)], &[]).unwrap();
+    let mut region = Region::new(roster, 1, NonZeroU64::MIN).unwrap();
+    let (two, _) = region.activate(2, 70).unwrap();
+    let before = region.local().clone();
+    assert!(region.costs(&[(3, 9), (3, 1)]).is_err());
+    assert!(!region.costs(&[(3, 20)]).unwrap().changed);
+    assert_eq!(region.local(), &before);
+    assert!(region.costs(&[(2, 5), (3, 10), (4, 2)]).is_err());
+    assert_eq!(region.local(), &before);
+    let (_, update) = region.activate(3, 80).unwrap();
+    assert_eq!(update.deliveries.len(), 2);
+    assert!(
+        update
+            .deliveries
+            .iter()
+            .all(|(_, links)| links.cost == [70, 20])
+    );
+    assert!(region.costs(&[(2, 0), (3, 15)]).unwrap().changed);
+    assert!(region.disconnect(two).unwrap().changed);
+    let (fresh, _) = region.activate(2, 70).unwrap();
+    assert_ne!(fresh, two);
+    assert_eq!(region.local().cost, [0, 15]);
+}
+
+#[test]
 fn committed_boot_generation_supersedes_exhausted_local_serial() {
     use crate::cluster::identity::Identity;
     let dir = tempfile::tempdir().unwrap();

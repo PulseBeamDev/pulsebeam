@@ -1024,6 +1024,15 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             assert!(right.restore(ticket, 1231, 1232, emit).is_err());
             assert!(right.restore(ticket, 1232, 1231, emit).is_err());
             let dial = left.disable(a, b, emit).unwrap();
+            left.submit(a, Input::Costs(&[(b, 73)]), emit).unwrap();
+            assert!(
+                left.router(low)
+                    .unwrap()
+                    .region()
+                    .local()
+                    .neighbor
+                    .is_empty()
+            );
             right.restore(ticket, 1232, 1232, emit).unwrap();
             assert!(right.restore(ticket, 1232, 1232, emit).is_err());
             left.restore(dial, 1232, 1232, emit).unwrap();
@@ -1032,6 +1041,8 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             }
             let restored = left.router(low).unwrap().region().session(b).unwrap();
             assert_ne!(session, restored);
+            assert_eq!(left.router(low).unwrap().region().local().cost, [73]);
+            left.submit(a, Input::Costs(&[(b, 28)]), emit).unwrap();
             let old_material = files[0].load().unwrap();
             left.revoke(low, emit).unwrap();
             right.revoke(low, emit).unwrap();
@@ -1068,6 +1079,17 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             }
             let renewed = left.router(low).unwrap().region().session(b).unwrap();
             assert_ne!(restored, renewed);
+            assert_eq!(left.router(low).unwrap().region().local().cost, [28]);
+            assert_eq!(
+                right
+                    .router(high)
+                    .unwrap()
+                    .region()
+                    .snapshot(a)
+                    .unwrap()
+                    .cost,
+                [28]
+            );
             assert_ne!(gateway_ticket.get().unwrap(), restored_ticket);
             // A retired viewing ticket cannot request a picture on the new
             // association. The replacement must accept its own first FIR.
