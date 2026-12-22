@@ -53,6 +53,11 @@ impl Routing {
         let mut delivered = Updates::default();
         while let Some(output) = pending.pop_front() {
             let failed = match output {
+                Output::Refused(handle) => {
+                    pending.extend(self.apply(Input::Release(handle))?.0);
+                    delivered.0.push(Output::Refused(handle));
+                    continue;
+                }
                 Output::Record(key, body) => {
                     if !self.sessions.contains_key(&key) {
                         continue;

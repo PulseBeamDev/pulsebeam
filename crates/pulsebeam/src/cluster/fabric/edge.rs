@@ -751,13 +751,20 @@ impl Edge {
     }
 
     pub(super) fn selections(&self) -> impl Iterator<Item = (PublicationId, u32)> + '_ {
-        self.consumers.iter().map(|(&id, consumers)| {
-            let mask = consumers
-                .values()
-                .flat_map(|consumer| consumer.choices.values())
-                .fold(0, |mask, choice| mask | choice.delivery.selection);
-            (id, mask)
-        })
+        self.consumers
+            .iter()
+            .map(|(&id, consumers)| (id, Self::mask(consumers)))
+    }
+
+    fn mask(consumers: &BTreeMap<ConnectionId, Consumer>) -> u32 {
+        consumers
+            .values()
+            .flat_map(|consumer| consumer.choices.values())
+            .fold(0, |mask, choice| mask | choice.delivery.selection)
+    }
+
+    pub(super) fn selection(&self, id: PublicationId) -> u32 {
+        self.consumers.get(&id).map_or(0, Self::mask)
     }
 
     fn choice(&self, target: Target, publication: PublicationId) -> Option<&Choice> {
@@ -802,13 +809,32 @@ impl Edge {
         Some(cutoff)
     }
 
-    pub(super) fn admit(&self, delivery: Delivery) -> Option<bool> {
-        let grant = &self.handles.get(&delivery.selected.handle)?.grant;
-        let Some(install) = &grant.install else {
-            return self.current(delivery).then_some(true);
+    pub(super) fn admit(&mut self, delivery: Delivery) -> bool {
+        let Some(install) = self
+            .handles
+            .get(&delivery.selected.handle)
+            .and_then(|h| h.grant.install.as_ref())
+        else {
+            return true;
         };
-        let cutoff = self.cutoff(delivery)?;
-        Some(install(self, cutoff))
+        if self
+            .cutoff(delivery)
+            .is_some_and(|cutoff| install(self, cutoff))
+        {
+            return true;
+        }
+        // Only exact grants install a worker. Remove its contribution before
+        // the ordered Interest withdrawal can trigger another projection.
+        let id = delivery.selected.publication;
+        self.release(delivery.selected.handle);
+        if let Some(consumer) = self
+            .consumers
+            .get_mut(&id)
+            .and_then(|c| c.get_mut(&delivery.target.connection))
+        {
+            consumer.choices.remove(&delivery.target.receiver);
+        }
+        false
     }
 
     /// A supply can outlive its first subscriber. Commit its actor only

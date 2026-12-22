@@ -93,6 +93,7 @@ pub enum Output {
         Vec<pulsebeam_transport::dtls_srtp::wan::fabric::Observation>,
     ),
     Local(edge::Change),
+    Refused(NonZeroU64),
 }
 
 #[derive(Debug, Default)]
@@ -465,12 +466,26 @@ impl Routing {
             updates.0.push(Output::Local(change));
         });
         let local = self.edge.selections();
-        let changes =
+        let pending =
             self.demands
-                .reconcile(&self.declarations, local, &mut self.sessions, self.repair);
+                .prepare(&self.declarations, local, &mut self.sessions, self.repair);
+        let start = updates.0.len();
         self.edge.bind(&self.demands, |change| {
             updates.0.push(Output::Local(change));
         });
+        let mut refused = BTreeSet::new();
+        for event in updates.0.iter_mut().skip(start) {
+            if let Output::Local(edge::Change::Install(delivery)) = event
+                && !self.edge.admit(*delivery)
+            {
+                refused.insert(delivery.selected.publication);
+                *event = Output::Refused(delivery.selected.handle);
+            }
+        }
+        let corrections = refused.into_iter().map(|id| (id, self.edge.selection(id)));
+        let changes =
+            self.demands
+                .commit(pending, &self.declarations, &mut self.sessions, corrections);
         // A publisher outlives its last child, including while a failed
         // session has no replacement. Do not admit an old original again.
         self.admission.retain(|&id, _| {

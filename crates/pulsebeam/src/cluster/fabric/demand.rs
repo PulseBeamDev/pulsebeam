@@ -146,6 +146,12 @@ impl Installations {
     }
 }
 
+#[must_use]
+pub(super) struct Pending {
+    desired: BTreeMap<PublicationId, u32>,
+    changes: Changes,
+}
+
 #[derive(Default)]
 pub struct Demands {
     pub(super) installations: Installations,
@@ -356,8 +362,7 @@ impl Demands {
         Ok(())
     }
 
-    /// Reconcile after each ordered declaration or request transition. `local`
-    /// contains only authorized selections after resolving overlapping handles.
+    #[cfg(test)]
     pub fn reconcile<A: BorrowMut<Association>>(
         &mut self,
         declarations: &Declarations,
@@ -365,6 +370,80 @@ impl Demands {
         sessions: &mut BTreeMap<SessionKey, A>,
         repair: bool,
     ) -> Changes {
+        let pending = self.prepare(declarations, local, sessions, repair);
+        self.commit(pending, declarations, sessions, [])
+    }
+
+    fn stop_obsolete<A: BorrowMut<Association>>(
+        &mut self,
+        desired: &BTreeMap<PublicationId, u32>,
+        declarations: &Declarations,
+        sessions: &mut BTreeMap<SessionKey, A>,
+        changes: &mut Changes,
+    ) {
+        // Stop every obsolete path first, including when allocation of its
+        // replacement will fail. Never revive a mapping on a retired source.
+        self.upstream.retain(|&id, (source, request)| {
+            if desired.contains_key(&id)
+                && declarations.supply(id).is_some_and(|s| {
+                    s.source == *source && s.record.declaration_id == request.declaration_id
+                })
+            {
+                return true;
+            }
+            // A continuing child may keep its SSRC across an ingress change.
+            // Its old plaintext must not be repairable under the new supply.
+            for &port in self.outputs.get(&id).into_iter().flatten() {
+                if let Port::Peer(key) = port
+                    && let Some(binding) = self.children.get(&(id, port)).and_then(|r| r.binding)
+                    && let Some(session) = sessions.get_mut(&key)
+                {
+                    session.borrow_mut().discard_repairs(binding.primary);
+                }
+            }
+            if let Source::Remote(Port::Peer(key)) = *source
+                && let Some(binding) = request.binding
+                && let Some(media) = sessions.get_mut(&key)
+            {
+                media.borrow_mut().retire(
+                    pulsebeam_runtime::time::Instant::now().into_std(),
+                    binding.primary,
+                );
+            }
+            if let Source::Remote(Port::Peer(key)) = *source
+                && let Some(binding) = request.binding
+            {
+                self.incoming.remove(&(key, binding.primary));
+                if let Some(repair) = binding.repair {
+                    self.incoming.remove(&(key, repair));
+                }
+            }
+            if request.selection != 0
+                && (*source == Source::Registration
+                    || declarations.input_live(id, *source, request.declaration_id))
+            {
+                changes.ordered.push(
+                    Request {
+                        selection: 0,
+                        binding: None,
+                        ..*request
+                    }
+                    .change(id, *source),
+                );
+            }
+            false
+        });
+    }
+
+    // A receiver needs its mapping to install the output. Keep the last
+    // advertised mask until admission, including zero for a fresh mapping.
+    pub(super) fn prepare<A: BorrowMut<Association>>(
+        &mut self,
+        declarations: &Declarations,
+        local: impl IntoIterator<Item = (PublicationId, u32)>,
+        sessions: &mut BTreeMap<SessionKey, A>,
+        repair: bool,
+    ) -> Pending {
         let mut changes = Changes::default();
         let mut desired = BTreeMap::<PublicationId, u32>::new();
         for (id, selection) in local {
@@ -408,67 +487,13 @@ impl Demands {
             false
         });
         self.outgoing = outgoing;
-        // Stop every obsolete path first, including when allocation of its
-        // replacement will fail. Never revive a mapping on a retired source.
-        self.upstream.retain(|&id, (source, request)| {
-            if desired.contains_key(&id)
-                && declarations.supply(id).is_some_and(|s| {
-                    s.source == *source && s.record.declaration_id == request.declaration_id
-                })
-            {
-                return true;
-            }
-            // A continuing child may keep its SSRC across an ingress change.
-            // Its old plaintext must not be repairable under the new supply.
-            for &port in self.outputs.get(&id).into_iter().flatten() {
-                if let Port::Peer(key) = port
-                    && let Some(binding) = self.children.get(&(id, port)).and_then(|r| r.binding)
-                    && let Some(session) = sessions.get_mut(&key)
-                {
-                    session.borrow_mut().discard_repairs(binding.primary);
-                }
-            }
-            if let Source::Remote(Port::Peer(key)) = *source
-                && let Some(binding) = request.binding
-                && let Some(media) = sessions.get_mut(&key)
-            {
-                media.borrow_mut().retire(
-                    pulsebeam_runtime::time::Instant::now().into_std(),
-                    binding.primary,
-                );
-            }
-            if let Source::Remote(Port::Peer(key)) = *source
-                && let Some(binding) = request.binding
-            {
-                self.incoming.remove(&(key, binding.primary));
-                if let Some(repair) = binding.repair {
-                    self.incoming.remove(&(key, repair));
-                }
-            }
-            if *source == Source::Registration
-                || declarations.input_live(id, *source, request.declaration_id)
-            {
-                changes.ordered.push(
-                    Request {
-                        selection: 0,
-                        binding: None,
-                        ..*request
-                    }
-                    .change(id, *source),
-                );
-            }
-            false
-        });
-        for (id, selection) in desired {
+        self.stop_obsolete(&desired, declarations, sessions, &mut changes);
+        for &id in desired.keys() {
             let Some(supply) = declarations.supply(id) else {
                 continue;
             };
             let source = supply.source;
-            if let Some((_, request)) = self.upstream.get_mut(&id) {
-                if request.selection != selection {
-                    request.selection = selection;
-                    changes.ordered.push(request.change(id, source));
-                }
+            if self.upstream.contains_key(&id) {
                 continue;
             }
             let binding = if let Source::Remote(Port::Peer(key)) = source {
@@ -503,12 +528,58 @@ impl Demands {
             let request = Request {
                 installed: self.installations.install(),
                 declaration_id: supply.record.declaration_id,
-                selection,
+                selection: 0,
                 binding,
             };
             self.upstream.insert(id, (source, request));
-            changes.ordered.push(request.change(id, source));
         }
-        changes
+        Pending { desired, changes }
+    }
+
+    pub(super) fn commit<A: BorrowMut<Association>>(
+        &mut self,
+        mut pending: Pending,
+        declarations: &Declarations,
+        sessions: &mut BTreeMap<SessionKey, A>,
+        corrections: impl IntoIterator<Item = (PublicationId, u32)>,
+    ) -> Changes {
+        let mut retired = false;
+        for (id, mask) in corrections {
+            if mask == 0 {
+                self.local.remove(&id);
+            } else {
+                self.local.insert(id, mask);
+            }
+            let selection = self
+                .outputs
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .filter_map(|&port| self.children.get(&(id, port)))
+                .fold(mask, |total, child| total | child.selection);
+            if selection == 0 {
+                pending.desired.remove(&id);
+                retired = true;
+            } else {
+                pending.desired.insert(id, selection);
+            }
+        }
+        if retired {
+            self.stop_obsolete(
+                &pending.desired,
+                declarations,
+                sessions,
+                &mut pending.changes,
+            );
+        }
+        for (id, selection) in pending.desired {
+            if let Some((source, request)) = self.upstream.get_mut(&id)
+                && request.selection != selection
+            {
+                request.selection = selection;
+                pending.changes.ordered.push(request.change(id, *source));
+            }
+        }
+        pending.changes
     }
 }

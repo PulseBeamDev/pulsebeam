@@ -96,6 +96,13 @@ fn enqueue(queue: &mut Pending, owner: u64, updates: Updates) {
     for output in updates.0 {
         match output {
             Output::Handoff(remote, record) => queue.handoffs.push_back((owner, remote, record)),
+            Output::Refused(handle) => queue.events.push_back((
+                owner,
+                Event::InterestRefused {
+                    handle,
+                    error: Error::Interest(crate::cluster::fabric::interest::Error::OutputRefused),
+                },
+            )),
             other => queue.events.push_back((owner, Event::Control(other))),
         }
     }
@@ -534,28 +541,8 @@ impl Host {
                         emit(local, event);
                     }
                 }
-                Event::Control(Output::Local(Change::Install(delivery))) => {
-                    let owner = self.owner(local)?;
-                    let accepted = owner.borrow().edge().admit(delivery);
-                    match accepted {
-                        None => continue,
-                        Some(true) => emit(local, event),
-                        Some(false) => {
-                            let handle = delivery.selected.handle;
-                            let updates = owner.borrow_mut().submit(Input::Release(handle))?;
-                            enqueue(&mut queue, local, updates);
-                            queue.events.push_back((
-                                local,
-                                Event::InterestRefused {
-                                    handle,
-                                    error: Error::Interest(
-                                        crate::cluster::fabric::interest::Error::OutputRefused,
-                                    ),
-                                },
-                            ));
-                        }
-                    }
-                }
+                Event::Control(Output::Local(Change::Install(delivery)))
+                    if !self.owner(local)?.borrow().edge().current(delivery) => {}
                 Event::Control(Output::Local(Change::Available(ticket)))
                     if self.owner(local)?.borrow().edge().resolve(ticket).is_none() => {}
                 other => emit(local, other),

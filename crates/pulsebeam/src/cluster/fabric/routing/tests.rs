@@ -457,6 +457,69 @@ impl Ring {
 }
 
 #[test]
+fn refused_import_never_contributes_to_ordered_demand() {
+    let mut ring = Ring::new();
+    let router = ring.nodes.get_mut(&D).unwrap();
+    for existing in [true, false] {
+        if !existing {
+            let _ = router.apply(Input::Release(VIEWER)).unwrap();
+        }
+        let snapshot = |r: &Routing| {
+            r.demands.upstream(P).map(|(source, r)| {
+                (
+                    source,
+                    r.selection,
+                    r.binding.map(|b| (b.primary, b.repair)),
+                )
+            })
+        };
+        let before = snapshot(router);
+        assert_eq!(before.is_some(), existing);
+        let grant = Grant::subscribe(
+            Selector::new("a".into(), "camera".into(), Some(P)).unwrap(),
+            Target {
+                receiver: Some(7),
+                ..TARGET
+            },
+            2,
+            |_| true,
+        )
+        .with_import(
+            edge::Publication {
+                id: P,
+                origin: R,
+                namespace: "a".into(),
+                key: "camera".into(),
+                profile: Profile::Av1,
+            },
+            Some,
+            |_, _| false,
+        )
+        .unwrap();
+        let updates = router
+            .apply(Input::Acquire(NonZeroU64::new(2).unwrap(), grant))
+            .unwrap();
+        assert!(
+            !updates
+                .0
+                .iter()
+                .any(|event| matches!(event, Output::Record(_, Body::Demand(_)))),
+            "{updates:?}"
+        );
+        assert!(
+            updates
+                .0
+                .iter()
+                .any(|event| matches!(event, Output::Refused(handle) if handle.get()==2))
+        );
+        assert_eq!(before, snapshot(router));
+        let _ = router
+            .apply(Input::Release(NonZeroU64::new(2).unwrap()))
+            .unwrap();
+    }
+}
+
+#[test]
 fn ordered_overflow_fences_only_the_refused_generation_and_preserves_withdrawal_space() {
     use std::num::NonZeroU16;
     let mut ring = Ring::new();
