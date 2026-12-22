@@ -6,8 +6,8 @@ from pathlib import Path
 
 TRANSFORMS = {
     "fanout": ("src/fabric.rs",
-               ".range_mut((Excluded(self.through), Included(self.frontier)))\n            .take(*budget)",
-               ".range_mut((Excluded(self.through), Included(self.frontier)))\n            .take((*budget).min(1))"),
+               ".range_mut((Excluded(self.through), Included(self.frontier.applied)))\n            .take(*budget)",
+               ".range_mut((Excluded(self.through), Included(self.frontier.applied)))\n            .take((*budget).min(1))"),
     "materialization": ("src/control/controller.rs",
                         "InstallObservation(receipt).applied(self.pending.incarnation())",
                         "InstallObservation(receipt.or_else(|| Some(self.pending.incarnation()))).applied(self.pending.incarnation())"),
