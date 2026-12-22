@@ -693,6 +693,7 @@ impl ControllerActor {
         ownership_entropy: pulsebeam_runtime::rand::Rng,
         socket_commands: Vec<mailbox::Sender<SocketCommand>>,
         candidates: Vec<LocalCandidate>,
+        publishers: Option<crate::cluster::fabric::provision::Registrar>,
     ) -> Self {
         let socket_count = socket_commands.len();
         let (native_ready_tx, native_ready_rx) =
@@ -708,7 +709,7 @@ impl ControllerActor {
             cluster_id: 0,
             node_id: 0,
             egress_ready: false,
-            lifecycle: TrackLifecycle::new(),
+            lifecycle: TrackLifecycle::with_publishers(publishers),
             command_backlog: CommandBacklog::new(socket_commands),
             authorization_expiries: BTreeSet::new(),
             deletion_tx,

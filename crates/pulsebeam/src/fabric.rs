@@ -779,8 +779,8 @@ impl Publisher {
         {
             return;
         }
-        let member = if let Some(member) = self.source.worker().assigned() {
-            let Some(port) = member.upgrade() else {
+        let member = if self.source.worker().claimed() {
+            let Some(port) = self.source.worker().assigned().and_then(Weak::upgrade) else {
                 return;
             };
             // A client DD has no Fabric target count until source history
@@ -806,10 +806,13 @@ impl Publisher {
     }
 
     pub(crate) fn padding(&self, position: u64, arrival: Instant) {
-        if let Some(member) = self.source.worker().assigned()
+        if self.source.worker().claimed()
             && (!self.source.emission().carries_video_dd()
-                || !member
-                    .upgrade()
+                || !self
+                    .source
+                    .worker()
+                    .assigned()
+                    .and_then(Weak::upgrade)
                     .is_some_and(|port| port.registration().is_live()))
         {
             return;
@@ -2219,7 +2222,7 @@ impl Driver {
             || !packet.live(now)
             || (!source.is_imported()
                 && (media.audience.is_some() || media.slot.member.is_some())
-                    != source.worker().assigned().is_some())
+                    != source.worker().claimed())
             || packet.remote() != source.is_imported()
         {
             return;

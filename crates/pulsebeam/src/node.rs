@@ -731,6 +731,7 @@ impl NodeBuilder {
             controller_rng,
             socket_commands,
             candidates,
+            None,
         );
         controller.set_ownership_mode(ownership_mode);
         if let Some(store) = self.publisher_handoff_store {

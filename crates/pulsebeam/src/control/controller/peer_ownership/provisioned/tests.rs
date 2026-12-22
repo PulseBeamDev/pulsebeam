@@ -288,6 +288,7 @@ fn actor() -> ControllerActor {
         pulsebeam_runtime::rand::seeded_rng(50),
         vec![command_tx],
         vec![],
+        None,
     )
 }
 

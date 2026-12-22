@@ -22,10 +22,103 @@ use std::{
 };
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
-    let (mut lifecycle, registry) = setup(&[(1, 1, 0)]);
+async fn canceled_and_refused_registrations_never_install_or_use_direct_ingress() {
+    use crate::cluster::fabric::provision::{Refusal, tests::isolated};
+    let (_, registry) = setup(&[(1, 1, 0)]);
     let mut meta = track(TrackKind::Audio, 1, 1, "audio").meta().clone();
     meta.connection_id = registry.get_endpoint(endpoint(1, 1)).unwrap().connection_id;
+    let directory = tempfile::tempdir().unwrap();
+    let host = isolated(directory.path(), meta.room.fabric_namespace())
+        .await
+        .unwrap();
+    let local = Id(NonZeroU64::MIN);
+    let registrar = host.registrar(local).unwrap();
+    let (_control, actor, _driver) = Control::fixture(meta.id);
+    let publisher = || {
+        actor
+            .publisher(Emission::new(Profile::Opus, &[]).unwrap(), None)
+            .unwrap()
+    };
+    let pending = publisher();
+    let refused = publisher();
+    let source = |capability| LocalRtpSource {
+        capability,
+        encoding: RtpSourceEncoding {
+            primary: 1_u32.into(),
+            rid: None,
+            payload_type: 96_u8.into(),
+        },
+        name: crate::control::topology::named_track(&Track::audio(meta.clone()))
+            .map(|name| name.in_project(meta.room.project)),
+    };
+    let lease = registrar.register(source(pending.source())).unwrap();
+    assert!(!lease.active());
+    assert!(matches!(
+        registrar.register(source(refused.source())),
+        Err(Refusal::Full)
+    ));
+    for audio in [&pending, &refused] {
+        let before = audio.origin().available_ingress();
+        let image = FabricPacket::new(
+            Header {
+                position: 1_u32.into(),
+                profile: Profile::Opus,
+                marker: true,
+                timestamp: 1,
+            },
+            &[],
+            b"voice".as_slice(),
+        )
+        .unwrap()
+        .copy_payload();
+        audio.publish_rtp(Packet::local(image, 1, Instant::now()).into(), 1);
+        assert_eq!(audio.origin().available_ingress(), before);
+    }
+    drop(lease);
+    let driver = host.run(NonZeroU16::MIN, CancellationToken::new(), |_, e| {
+        panic!("{e:?}")
+    });
+    pulsebeam_runtime::pin!(driver);
+    assert!(futures_lite::future::poll_once(&mut driver).await.is_none());
+    assert!(pending.origin().worker().assigned().is_none());
+    assert!(
+        host.router(local)
+            .unwrap()
+            .declarations()
+            .publisher(meta.id.publication_id())
+            .is_none()
+    );
+    let replacement = publisher();
+    let current = registrar.register(source(replacement.source())).unwrap();
+    assert!(futures_lite::future::poll_once(&mut driver).await.is_none());
+    assert!(current.active());
+    drop(current);
+    assert!(futures_lite::future::poll_once(&mut driver).await.is_none());
+    assert!(
+        host.router(local)
+            .unwrap()
+            .declarations()
+            .publisher(meta.id.publication_id())
+            .is_none()
+    );
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
+    let (_, registry) = setup(&[(1, 1, 0)]);
+    let mut meta = track(TrackKind::Audio, 1, 1, "audio").meta().clone();
+    meta.connection_id = registry.get_endpoint(endpoint(1, 1)).unwrap().connection_id;
+    let namespace = meta.room.fabric_namespace();
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let [origin, leaf] = loopback_pair(
+        dirs.each_ref().map(tempfile::TempDir::path),
+        namespace.clone(),
+    )
+    .await
+    .unwrap();
+    let observer = NonZeroU64::MIN;
+    let low = Id(NonZeroU64::MIN);
+    let mut lifecycle = TrackLifecycle::with_publishers(Some(origin.registrar(low).unwrap()));
     lifecycle
         .publish(Track::audio(meta.clone()), &registry)
         .unwrap();
@@ -47,17 +140,7 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
     let track = lifecycle
         .network_source(meta.room, meta.id, &registry)
         .unwrap();
-    let source = lifecycle.local_network_source(track).unwrap().clone();
-    let namespace = meta.room.fabric_namespace();
-    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let [origin, leaf] = loopback_pair(
-        dirs.each_ref().map(tempfile::TempDir::path),
-        namespace.clone(),
-    )
-    .await
-    .unwrap();
-    let observer = NonZeroU64::MIN;
-    let low = Id(NonZeroU64::MIN);
+    assert!(lifecycle.local_network_source(track).is_none());
     let high = Id(NonZeroU64::new(2).unwrap());
     let id = meta.id.publication_id();
     let mut control = Control::new();
@@ -130,7 +213,7 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         audio.publish_rtp(Packet::local(image, n.into(), Instant::now()).into(), 1);
     };
     let scenario = async {
-        let _port = origin.publish(low, source, emit).unwrap();
+        assert!(audio.origin().worker().claimed());
         leaf.submit(
             2,
             Input::Acquire(observer, Grant::observe(select(), |_| true)),
@@ -218,6 +301,19 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
             .is_some()
         {
             progress.notified().await;
+        }
+        lifecycle
+            .unpublish(endpoint(1, 1), meta.id, &registry)
+            .unwrap();
+        assert!(!audio.origin().authorized());
+        while origin
+            .router(low)
+            .unwrap()
+            .declarations()
+            .publisher(id)
+            .is_some()
+        {
+            pulsebeam_runtime::task::yield_now().await;
         }
     };
     let stop = CancellationToken::new();

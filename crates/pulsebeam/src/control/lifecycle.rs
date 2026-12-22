@@ -188,23 +188,36 @@ fn same_ingress_track(existing: &Track, offered: &Track) -> bool {
         })
 }
 
+#[derive(Default)]
+struct LocalPublication {
+    sources: arrayvec::ArrayVec<LocalRtpSource, { crate::track::MAX_SIMULCAST_LAYERS }>,
+    // Only the controller owns this lease, never an exported source clone.
+    registration: Option<crate::cluster::fabric::provision::Registration>,
+}
+
 pub(crate) struct TrackLifecycle {
     topology: TrackTopology,
     ingress: HashMap<TrackAncestry, pulsebeam_link::NetworkId>,
     transit: HashSet<TrackAncestry>,
     routed_ingress: HashMap<TrackAncestry, RoutedIngress>,
-    local_rtp_sources: HashMap<
-        TrackAncestry,
-        arrayvec::ArrayVec<LocalRtpSource, { crate::track::MAX_SIMULCAST_LAYERS }>,
-    >,
+    publishers: Option<crate::cluster::fabric::provision::Registrar>,
+    local_rtp_sources: HashMap<TrackAncestry, LocalPublication>,
     fabric_subscribers: crate::fabric::subscriber::Interests,
     draining: HashMap<PublicationKey, WriterReceipts>,
     generation: u64,
 }
 
 impl TrackLifecycle {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_publishers(None)
+    }
+
+    pub(super) fn with_publishers(
+        publishers: Option<crate::cluster::fabric::provision::Registrar>,
+    ) -> Self {
         Self {
+            publishers,
             topology: TrackTopology::default(),
             ingress: HashMap::new(),
             transit: HashSet::new(),
@@ -317,7 +330,8 @@ impl TrackLifecycle {
         {
             return None;
         }
-        let sources = self.local_rtp_sources.entry(identity).or_default();
+        let publication = self.local_rtp_sources.entry(identity).or_default();
+        let sources = &mut publication.sources;
         if (track.kind() != TrackKind::Video && !sources.is_empty())
             || sources.iter().any(|source| {
                 source.encoding.primary == encoding.primary
@@ -332,6 +346,21 @@ impl TrackLifecycle {
             encoding,
             capability,
         };
+        if let Some(publishers) = &self.publishers {
+            if publication.registration.is_some()
+                || sources.is_full()
+                || source.name.is_none()
+                || !emission.supports_wan_rtp()
+            {
+                source.capability.fence();
+                return None;
+            }
+            let Ok(registration) = publishers.register(source.clone()) else {
+                source.capability.fence();
+                return None;
+            };
+            publication.registration = Some(registration);
+        }
         sources.try_push(source.clone()).ok()?;
         let mut outcome = TrackLifecycleOutcome::default();
         for grant in self.fabric_subscribers.viewers(identity.publication_id) {
@@ -590,8 +619,8 @@ impl TrackLifecycle {
         let withdraw_import = self.ingress_scope(identity);
         self.stage_track_removal(identity, registry, &mut stager);
 
-        if let Some(sources) = self.local_rtp_sources.remove(&identity) {
-            for source in sources {
+        if let Some(publication) = self.local_rtp_sources.remove(&identity) {
+            for source in publication.sources {
                 source.capability.fence();
             }
         }
@@ -655,11 +684,11 @@ impl TrackLifecycle {
                 pulsebeam_core::auth::grants::Action::Publish,
                 None,
                 track,
-            ) && let Some(sources) = self
+            ) && let Some(publication) = self
                 .local_rtp_sources
                 .get(&TrackAncestry::from_track(track))
             {
-                for source in sources {
+                for source in &publication.sources {
                     source.capability.fence();
                 }
             }
@@ -730,11 +759,13 @@ impl TrackLifecycle {
     }
 
     pub(super) fn local_network_source(&self, track: &Track) -> Option<&LocalRtpSource> {
-        let [source] = self
+        let publication = self
             .local_rtp_sources
-            .get(&TrackAncestry::from_track(track))?
-            .as_slice()
-        else {
+            .get(&TrackAncestry::from_track(track))?;
+        if publication.registration.is_some() {
+            return None;
+        }
+        let [source] = publication.sources.as_slice() else {
             return None;
         };
         (source.capability.is_live() && source.capability.emission().supports_wan_rtp())
@@ -1188,9 +1219,9 @@ impl TrackLifecycle {
                 stager.withdraw_import = self.ingress_scope(identity);
             }
         } else {
-            if let Some(sources) = self.local_rtp_sources.get(&identity) {
+            if let Some(publication) = self.local_rtp_sources.get(&identity) {
                 for grant in change.opened {
-                    for source in sources {
+                    for source in &publication.sources {
                         Self::stage_install(track, &grant, source, &mut stager);
                     }
                 }

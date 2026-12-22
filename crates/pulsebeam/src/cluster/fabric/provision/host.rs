@@ -20,7 +20,9 @@ use std::{
 use tokio_stream::StreamExt;
 
 mod ingress;
-pub use ingress::{Endpoint, Ingress, MAX_AGE, OriginAuthority, Refusal, Worker};
+pub use ingress::{
+    Endpoint, Ingress, MAX_AGE, OriginAuthority, Refusal, Registrar, Registration, Worker,
+};
 mod rotation;
 
 #[derive(Debug)]

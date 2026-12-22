@@ -27,8 +27,8 @@ mod credentials;
 mod host;
 pub use credentials::{Credentials, Loaded};
 pub use host::{
-    Endpoint, Event, Host, Ingress, MAX_AGE, MemberConfig, OriginAuthority, Refusal, Withdrawal,
-    Worker,
+    Endpoint, Event, Host, Ingress, MAX_AGE, MemberConfig, OriginAuthority, Refusal, Registrar,
+    Registration, Withdrawal, Worker,
 };
 #[cfg(test)]
 pub(crate) mod tests;

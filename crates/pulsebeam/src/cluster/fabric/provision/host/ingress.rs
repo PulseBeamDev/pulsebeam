@@ -38,6 +38,12 @@ pub struct Worker {
 }
 
 impl Worker {
+    /// A claimed worker cannot use direct delivery, including while its
+    /// controller request is pending or after the member has stopped.
+    pub fn claimed(&self) -> bool {
+        self.claimed.load(Ordering::Acquire)
+    }
+
     pub fn assigned(&self) -> Option<&Weak<Ingress>> {
         self.port.get()
     }
@@ -206,7 +212,61 @@ impl Ingress {
     }
 }
 
+/// The controller owns this lease. The inbox must not keep the publishing
+/// source alive or commit a request withdrawn before the member's turn.
+#[must_use]
+pub struct Registration(Shared<Entry>);
+
+struct Entry {
+    authority: Shared<dyn OriginAuthority>,
+    port: OnceLock<Shared<Ingress>>,
+}
+
+impl Registration {
+    pub fn active(&self) -> bool {
+        self.0.port.get().is_some_and(|port| {
+            port.registration().is_live() && port.origin.active() && !port.sender.is_closed()
+        })
+    }
+}
+
+struct Request {
+    local: Id,
+    entry: Weak<Entry>,
+}
+
+#[derive(Clone)]
+pub struct Registrar {
+    local: Id,
+    requests: mpsc::Sender<Request>,
+}
+
+impl Registrar {
+    pub fn register(&self, authority: impl OriginAuthority) -> Result<Registration, Refusal> {
+        let endpoint = authority.endpoint().ok_or(Refusal::Inactive)?;
+        if endpoint.worker().claimed.swap(true, Ordering::AcqRel) {
+            return Err(Refusal::Inactive);
+        }
+        let entry = Shared::new(Entry {
+            authority: Shared::new(authority),
+            port: OnceLock::new(),
+        });
+        self.requests
+            .try_send(Request {
+                local: self.local,
+                entry: Shared::downgrade(&entry),
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => Refusal::Full,
+                mpsc::error::TrySendError::Closed(_) => Refusal::Inactive,
+            })?;
+        Ok(Registration(entry))
+    }
+}
+
 pub(super) struct Queue {
+    requests: mpsc::Sender<Request>,
+    registrations: Cell<Option<mpsc::Receiver<Request>>>,
     withdrawals: Shared<Notify>,
     pub(super) installations: Installations,
     budget: Budget,
@@ -217,7 +277,10 @@ pub(super) struct Queue {
 impl Queue {
     pub(super) fn new(budget: Budget, declarations: usize) -> Self {
         let (sender, receiver) = mpsc::channel(declarations.saturating_mul(8).min(4096));
+        let (requests, registrations) = mpsc::channel(declarations.min(4096));
         Self {
+            requests,
+            registrations: Cell::new(Some(registrations)),
             installations: Installations::default(),
             withdrawals: Shared::default(),
             budget,
@@ -228,6 +291,14 @@ impl Queue {
 }
 
 impl Host {
+    pub fn registrar(&self, local: Id) -> Result<Registrar, Error> {
+        self.owner(local.0.get())?;
+        Ok(Registrar {
+            local,
+            requests: self.ingress.requests.clone(),
+        })
+    }
+
     /// Capture the exact installation before dispatching callbacks. A nested
     /// withdrawal or republication must not transfer this worker to a new owner.
     pub fn publish(
@@ -236,6 +307,25 @@ impl Host {
         authority: impl OriginAuthority,
         mut emit: impl FnMut(u64, Event<'_>),
     ) -> Result<Shared<Ingress>, Error> {
+        let authority = Shared::new(authority);
+        let worker = authority.endpoint().map(Endpoint::worker);
+        if worker.is_some_and(|w| w.claimed.swap(true, Ordering::AcqRel)) {
+            return Err(Error::PublisherDenied);
+        }
+        let (port, updates) = self.install(local, authority.clone()).inspect_err(|_| {
+            if let Some(worker) = worker {
+                worker.claimed.store(false, Ordering::Release);
+            }
+        })?;
+        self.drain(local.0.get(), updates, &mut emit)?;
+        Ok(port)
+    }
+
+    fn install(
+        &self,
+        local: Id,
+        authority: Shared<dyn OriginAuthority>,
+    ) -> Result<(Shared<Ingress>, super::Updates), Error> {
         let input = authority.declaration().ok_or(Error::PublisherDenied)?;
         let Input::Publish { id, profile, .. } = input else {
             return Err(Error::UnexpectedRecord);
@@ -244,18 +334,10 @@ impl Host {
             return Err(Error::PublisherDenied);
         }
         let local = local.0.get();
-        let authority = Shared::new(authority);
         let worker = authority.endpoint().map(Endpoint::worker);
         let (updates, origin) = {
             let mut router = self.owner(local)?.borrow_mut();
-            if worker.is_some_and(|w| w.claimed.swap(true, Ordering::AcqRel)) {
-                return Err(Error::PublisherDenied);
-            }
-            let updates = router.submit(input).inspect_err(|_| {
-                if let Some(worker) = worker {
-                    worker.claimed.store(false, Ordering::Release);
-                }
-            })?;
+            let updates = router.submit(input)?;
             let declarations = router.declarations();
             let publisher = declarations.publisher(id).ok_or(Error::PublisherDenied)?;
             let origin = SharedOrigin::new(Origin {
@@ -286,8 +368,23 @@ impl Host {
                 worker.recheck();
             }
         }
-        self.drain(local, updates, &mut emit)?;
-        Ok(ingress)
+        Ok((ingress, updates))
+    }
+
+    fn register(&self, Request { local, entry }: Request, mut emit: impl FnMut(u64, Event<'_>)) {
+        let Some(entry) = entry.upgrade() else {
+            return;
+        };
+        let result = self
+            .install(local, entry.authority.clone())
+            .and_then(|(port, updates)| {
+                entry.port.set(port).map_err(|_| Error::PublisherDenied)?;
+                drop(entry);
+                self.drain(local.0.get(), updates, &mut emit)
+            });
+        if let Err(error) = result {
+            emit(local.0.get(), Event::Failure(error));
+        }
     }
 
     fn withdraw_abandoned(&self, mut emit: impl FnMut(u64, Event<'_>)) {
@@ -312,6 +409,11 @@ impl Host {
             .receiver
             .take()
             .ok_or_else(|| anyhow::anyhow!("Fabric ingress already started"))?;
+        let mut registrations = self
+            .ingress
+            .registrations
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Fabric registration already started"))?;
         Ok(async move {
             loop {
                 let pending = pulsebeam_runtime::select! {
@@ -319,6 +421,13 @@ impl Host {
                     () = self.ingress.withdrawals.notified() => {
                         self.withdraw_abandoned(&mut emit);
                         continue;
+                    }
+                    request = registrations.recv() => {
+                        self.register(request.ok_or_else(|| anyhow::anyhow!("Fabric registration stopped"))?, &mut emit);
+                        // A continuous stream of controller requests must
+                        // not starve media already waiting on this member.
+                        let Ok(packet) = receiver.try_recv() else { continue };
+                        packet
                     }
                     packet = receiver.recv() => packet.ok_or_else(||anyhow::anyhow!("Fabric ingress stopped"))?,
                 };
