@@ -390,7 +390,7 @@ fn wan_rtp_admission_matrix_distinguishes_whole_stream_and_dd() {
 }
 
 #[test]
-fn client_data_constraints_must_be_representable_on_the_peer() {
+fn whole_datagrams_preserve_client_clock_and_capture_time_at_the_edges() {
     use pulsebeam_proto::state::DataTrack;
     let mut facts = DataTrack {
         clock_rate: 90_000,
@@ -399,9 +399,11 @@ fn client_data_constraints_must_be_representable_on_the_peer() {
     };
     assert!(Emission::opaque(facts).unwrap().supports_wan_rtp());
     facts.clock_rate = 48_000;
-    assert!(!Emission::opaque(facts).unwrap().supports_wan_rtp());
-    facts.clock_rate = 90_000;
+    assert!(Emission::opaque(facts).unwrap().supports_wan_rtp());
     facts.require_capture_time = true;
+    assert!(Emission::opaque(facts).unwrap().supports_wan_rtp());
+    facts.dependency_descriptor = true;
+    facts.require_descriptor = true;
     assert!(!Emission::opaque(facts).unwrap().supports_wan_rtp());
 }
 

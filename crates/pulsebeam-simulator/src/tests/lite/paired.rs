@@ -508,8 +508,8 @@ async fn compare_audio(
         ..Default::default()
     }));
     for &(from, to) in &path.peers {
-        // Give the first datagram propagation delay too. Two 68-byte packets
-        // then share a delivery tick without bypassing serialization or queueing.
+        // With propagation delay both datagrams share a delivery tick
+        // without bypassing serialization or queueing.
         shaper::set_directed_link(
             from,
             to,
@@ -680,7 +680,20 @@ async fn compare_audio(
                 "missing receiver progress: {rr:?}"
             );
         }
-        assert_eq!(stock.writes, custom.writes, "hop {hop}");
+        if hop < path.endpoints.len() {
+            assert_eq!(stock.writes, custom.writes, "client hop {hop}");
+        } else {
+            // Both carry 32 bytes of samples. The canonical primary costs
+            // 40 protected bytes; DATA also carries the 12-byte client header.
+            // Its marker ends a datagram and its admission clock is 90 kHz.
+            assert_eq!(stock.writes.len(), custom.writes.len());
+            for (index, (&opus, &data)) in stock.writes.iter().zip(&custom.writes).enumerate() {
+                let n = u16::try_from(index)?;
+                let i = u32::from(n);
+                assert_eq!(opus, (opus.0, 72, n, i * 960, i == 0, 0), "hop {hop}");
+                assert_eq!(data, (opus.0, 84, n, i * 1800, true, 0), "hop {hop}");
+            }
+        }
         ensure!(
             stock.writes.len() == COUNT as usize,
             "hop {hop}: {} writes",

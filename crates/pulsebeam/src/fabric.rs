@@ -681,7 +681,8 @@ impl Publisher {
                     packet.image.header().profile == Profile::Opaque
                         && packet.image.header().marker
                         && packet.image.extensions().next().is_none()
-                        && packet.image.payload().len() <= usize::from(limit)
+                        && packet.image.payload().len()
+                            <= usize::from(limit).min(self.source.0.packet_budget)
                 }
                 None => {
                     packet.image.rtp_plaintext_len() <= self.source.0.packet_budget

@@ -471,23 +471,10 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
         else {
             return;
         };
-        publisher.publish(
-            fabric::Packet::local(
-                FabricPacket::new(
-                    Header {
-                        profile: Profile::Opaque,
-                        position: u32::from(rtp.sequence).into(),
-                        marker: rtp.marker,
-                        timestamp: rtp.timestamp,
-                    },
-                    &[],
-                    bytes::Bytes::copy_from_slice(rtp.payload),
-                )
-                .unwrap(),
-                rtp.sequence.into(),
-                Instant::now(),
-            )
-            .into(),
+        publisher.publish_datagram(
+            u32::from(rtp.sequence).into(),
+            Instant::now(),
+            message.to_vec(),
         );
     };
     let wrong_pt = wire(pulsebeam_proto::data_endpoint::SctpRtpScope {

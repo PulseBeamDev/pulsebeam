@@ -249,6 +249,11 @@ impl WanSource {
     pub(in crate::control) fn packet_timing(
         self,
     ) -> Option<pulsebeam_clock::deadline::PacketTiming> {
+        // A client projection describes the inner RTP clock, not the
+        // independent Fabric admission timestamps used by the WAN receiver.
+        if self.publisher.emission.datagram_limit().is_some() {
+            return None;
+        }
         let point = self.timing?;
         let quality = match point.quality {
             0 => Quality::Acquiring,

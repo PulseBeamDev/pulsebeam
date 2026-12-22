@@ -1292,11 +1292,11 @@ async fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
     let authority = control
         .try_install(&source, &sink, grant(&source, &sink))
         .unwrap();
-    publisher.publish(record(1, limit + 1));
-    publisher.publish(record(1, limit));
+    publisher.publish_rtp(record(1, limit + 1), 42);
+    publisher.publish_rtp(record(1, limit), 42);
     turn(&mut service);
     assert!(subscriber.try_receive().is_none());
-    publisher.publish(record(0, limit));
+    publisher.publish_rtp(record(0, limit), 42);
     turn(&mut service);
     assert_eq!(subscriber.try_receive().unwrap().packet.position, 0);
     let held = subscriber.try_receive().unwrap();
@@ -1304,7 +1304,7 @@ async fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
     assert_eq!(held.packet.image.rtp_plaintext_len(), limit);
     // Thirty-one queued or prefetched packets and one active fanout.
     for position in 2..=32 {
-        publisher.publish(record(position, limit));
+        publisher.publish_rtp(record(position, limit), 42);
     }
     assert!(IngressSlot::acquire(&source).is_none());
     authority.revoke();

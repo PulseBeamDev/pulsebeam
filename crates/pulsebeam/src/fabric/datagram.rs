@@ -15,8 +15,13 @@ use pulsebeam_runtime::time::Instant;
 impl Emission {
     pub(crate) fn datagram_limit(self) -> Option<u16> {
         // Layered DATA uses the verified descriptor and picture boundary path.
+        if self.profile() != Profile::Opaque || self.selects_dd_encoding() {
+            return None;
+        }
+        // A UDP-only client has no SCTP limit. Its complete application RTP
+        // message is still subject to the independent protected WAN budget.
         self.portable_bytes
-            .filter(|_| self.profile() == Profile::Opaque && !self.selects_dd_encoding())
+            .or_else(|| u16::try_from(pulsebeam_core::fabric::MAX_GCM_RTP_BYTES).ok())
     }
 
     fn channel(self, ssrc: u32) -> Option<PrimaryRtp> {

@@ -687,15 +687,35 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         )
         .unwrap();
     assert!(tx.try_send(Instant::now(), deadline, start + 1, old_packet));
+    // The replacement has a client viewer in addition to the relay.
+    // Its application datagram carries the original client RTP message.
+    use pulsebeam_core::rtp_wire::{ChannelPacket, PrimaryRtp};
+    let mut message = Vec::with_capacity(512);
+    let inner = ChannelPacket {
+        sequence: 0x8000,
+        timestamp: 77,
+        marker: false,
+        payload: b"arbitrary bytes",
+        ..Default::default()
+    };
+    assert!(
+        PrimaryRtp::new(
+            42,
+            pulsebeam_proto::data_endpoint::SCTP_RTP_PAYLOAD_TYPE,
+            512
+        )
+        .unwrap()
+        .write(inner, &mut message)
+    );
     let (opaque, _) = producer()
         .admit_datagram(
             Instant::now().into_std(),
             Dependencies::NONE,
-            bytes::Bytes::from_static(b"arbitrary bytes"),
+            message.into(),
         )
         .unwrap();
     let _replacement = replacement_source
-        .export_fixture(replacement_tx, opaque.clone())
+        .export_fixture(replacement_tx, opaque)
         .unwrap();
     pulsebeam_runtime::time::timeout(timeout, actor.wait_import())
         .await
@@ -708,7 +728,13 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         replacement_binding
     );
     assert_eq!(held.packet.position, start);
-    assert!(held.packet.image.same_content(&opaque));
+    let expected = crate::fabric::channel_image(
+        Position::new(start).unwrap(),
+        inner,
+        bytes::Bytes::from_static(inner.payload),
+    )
+    .unwrap();
+    assert!(held.packet.image.same_content(&expected));
     assert!(held.packet.live(Instant::now()));
     assert!(viewer.try_receive().is_none());
     links.close_peer(peer);
