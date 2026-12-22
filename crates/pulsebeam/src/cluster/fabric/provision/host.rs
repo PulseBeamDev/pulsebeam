@@ -21,8 +21,8 @@ use tokio_stream::StreamExt;
 
 mod ingress;
 pub use ingress::{
-    Endpoint, Ingress, InterestLease, LocalSubscription, MAX_AGE, OriginAuthority, Refusal,
-    Registrar, Registration, Worker,
+    Endpoint, Ingress, InterestLease, LocalSubscription, MAX_AGE, OriginAuthority,
+    PreparedInterest, Refusal, Registrar, Registration, Worker,
 };
 mod rotation;
 
@@ -139,8 +139,7 @@ impl Plan {
         let member = boot.node_id();
         let incarnation =
             NonZeroU64::new(boot.generation()).context("empty committed Fabric incarnation")?;
-        let ingress =
-            ingress::Queue::new(self.budget, self.declarations.get(), self.interests.get());
+        let ingress = ingress::Queue::new(self);
         let mut routers = BTreeMap::new();
         let mut links = BTreeMap::new();
         let mut paths = BTreeMap::<NonZeroU64, Admission>::new();

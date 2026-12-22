@@ -251,9 +251,7 @@ impl Entry {
 /// mailbox nor the member queue owns the publisher or subscriber lifetime.
 #[must_use]
 pub struct LocalSubscription {
-    registrar: Registrar,
-    handle: NonZeroU64,
-    lease: Weak<()>,
+    interest: PreparedInterest,
     publisher: Weak<Entry>,
     target: Target,
 }
@@ -276,18 +274,12 @@ impl LocalSubscription {
         else {
             return Err(Refusal::Inactive);
         };
-        if self.lease.strong_count() == 0 {
-            return Err(Refusal::Inactive);
-        }
         let selector = Selector::new(namespace, key, Some(id)).map_err(|_| Refusal::Inactive)?;
         let owner = self.publisher;
-        let local = self.registrar.local;
-        self.registrar.enqueue(Request::Acquire {
-            handle: self.handle,
-            lease: self.lease,
-            local,
-            publisher: Some(owner.clone()),
-            authorize: Box::new(move |_| {
+        let local = self.interest.registrar.local;
+        self.interest.enqueue(
+            Some(owner.clone()),
+            Box::new(move |_| {
                 Ok(
                     Grant::subscribe(selector, self.target, u32::MAX, move |publication| {
                         publication.origin == local.0.get()
@@ -297,7 +289,7 @@ impl LocalSubscription {
                     .with_local(install),
                 )
             }),
-        })
+        )
     }
 }
 
@@ -307,22 +299,13 @@ impl Registration {
         handle: NonZeroU64,
         target: Target,
     ) -> (InterestLease, LocalSubscription) {
-        let lifetime = OutputLifetime::default();
+        let (lease, interest) = self.1.prepare(handle);
         let subscription = LocalSubscription {
-            registrar: self.1.clone(),
-            handle,
-            lease: lifetime.weak(),
+            interest,
             publisher: Shared::downgrade(&self.0),
             target,
         };
-        (
-            InterestLease {
-                handle,
-                registrar: self.1.clone(),
-                lifetime: Some(lifetime),
-            },
-            subscription,
-        )
+        (lease, subscription)
     }
 
     pub fn active(&self) -> bool {
@@ -382,14 +365,74 @@ impl InterestLease {
     }
 }
 
+type Origins = std::collections::BTreeMap<pulsebeam_core::identity::NodeId, Option<Id>>;
+
 #[derive(Clone)]
 pub struct Registrar {
     local: Id,
+    origins: Shared<Origins>,
     requests: mpsc::Sender<Request>,
     withdrawals: Shared<Notify>,
 }
 
+/// A worker can submit only while the controller still owns this lease.
+#[must_use]
+pub struct PreparedInterest {
+    registrar: Registrar,
+    handle: NonZeroU64,
+    lease: Weak<()>,
+}
+
+impl PreparedInterest {
+    pub fn submit(
+        self,
+        authorize: impl FnOnce(InterestScope<'_>) -> Result<Grant, interest::Error> + Send + 'static,
+    ) -> Result<(), Refusal> {
+        self.enqueue(None, Box::new(authorize))
+    }
+
+    fn enqueue(self, publisher: Option<Weak<Entry>>, authorize: Authorize) -> Result<(), Refusal> {
+        if self.lease.strong_count() == 0 {
+            return Err(Refusal::Inactive);
+        }
+        self.registrar.enqueue(Request::Acquire {
+            publisher,
+            local: self.registrar.local,
+            handle: self.handle,
+            lease: self.lease,
+            authorize,
+        })
+    }
+}
+
 impl Registrar {
+    /// Ownership names members, not their logical routers. Never guess
+    /// between the two sides of a gateway.
+    pub fn origin(&self, member: pulsebeam_core::identity::NodeId) -> Option<Id> {
+        self.origins
+            .get(&member)
+            .copied()
+            .flatten()
+            .filter(|id| *id != self.local)
+    }
+
+    pub fn prepare(&self, handle: NonZeroU64) -> (InterestLease, PreparedInterest) {
+        let lifetime = OutputLifetime::default();
+        let interest = PreparedInterest {
+            registrar: self.clone(),
+            handle,
+            lease: lifetime.weak(),
+        };
+        (
+            InterestLease {
+                handle,
+                registrar: self.clone(),
+                lifetime: Some(lifetime),
+            },
+            interest,
+        )
+    }
+
     /// Expand endpoint grants on the owning router in registration order.
     /// All selectors share one admission decision, handle and withdrawal.
     pub fn acquire(
@@ -397,19 +440,9 @@ impl Registrar {
         handle: NonZeroU64,
         authorize: impl FnOnce(InterestScope<'_>) -> Result<Grant, interest::Error> + Send + 'static,
     ) -> Result<InterestLease, Refusal> {
-        let lifetime = OutputLifetime::default();
-        self.enqueue(Request::Acquire {
-            publisher: None,
-            local: self.local,
-            handle,
-            lease: lifetime.weak(),
-            authorize: Box::new(authorize),
-        })?;
-        Ok(InterestLease {
-            handle,
-            registrar: self.clone(),
-            lifetime: Some(lifetime),
-        })
+        let (lease, interest) = self.prepare(handle);
+        interest.submit(authorize)?;
+        Ok(lease)
     }
 
     fn enqueue(&self, request: Request) -> Result<(), Refusal> {
@@ -439,6 +472,7 @@ impl Registrar {
 }
 
 pub(super) struct Queue {
+    origins: Shared<Origins>,
     requests: mpsc::Sender<Request>,
     registrations: Cell<Option<mpsc::Receiver<Request>>>,
     withdrawals: Shared<Notify>,
@@ -452,7 +486,16 @@ impl Queue {
     pub(super) fn closed(&self) -> bool {
         self.sender.is_closed()
     }
-    pub(super) fn new(budget: Budget, declarations: usize, interests: usize) -> Self {
+    pub(super) fn new(plan: &super::Plan) -> Self {
+        let declarations = plan.declarations.get();
+        let interests = plan.interests.get();
+        let mut origins = Origins::new();
+        for router in plan.routers.values() {
+            origins
+                .entry(router.member)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(router.id));
+        }
         let (sender, receiver) = mpsc::channel(declarations.saturating_mul(8).min(4096));
         let (requests, registrations) =
             mpsc::channel(declarations.saturating_add(interests).min(4096));
@@ -461,7 +504,8 @@ impl Queue {
             registrations: Cell::new(Some(registrations)),
             installations: Installations::default(),
             withdrawals: Shared::default(),
-            budget,
+            budget: plan.budget,
+            origins: Shared::new(origins),
             sender,
             receiver: Cell::new(Some(receiver)),
         }
@@ -473,6 +517,7 @@ impl Host {
         self.owner(local.0.get())?;
         Ok(Registrar {
             local,
+            origins: self.ingress.origins.clone(),
             requests: self.ingress.requests.clone(),
             withdrawals: self.ingress.withdrawals.clone(),
         })
