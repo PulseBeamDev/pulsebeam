@@ -1308,6 +1308,9 @@ mod tests {
         track::TrackMeta,
     };
 
+    #[cfg(not(feature = "sim"))]
+    mod member;
+
     fn room(seed: u8) -> ProjectRoomKey {
         let name = match seed {
             1 => "lifecycle-1",

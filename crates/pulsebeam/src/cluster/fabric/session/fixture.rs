@@ -172,10 +172,68 @@ pub(super) fn manifest(
     Ok((manifest, [left_files, right_files]))
 }
 
+#[cfg(all(test, not(feature = "sim")))]
+use pulsebeam_runtime::net::tcp::{self, TcpListener};
+
+#[cfg(all(test, not(feature = "sim")))]
+pub(super) async fn reserve_link(
+    low: Id,
+    high: Id,
+) -> Result<(Link, [TcpListener; 2], [std::net::UdpSocket; 2])> {
+    use std::net::UdpSocket;
+    let listener = tcp::bind("[::1]:0".parse()?).await?;
+    let left = UdpSocket::bind("[::1]:0")?;
+    let right = UdpSocket::bind("[::1]:0")?;
+
+    let local = tcp::bind("[::1]:0".parse()?).await?;
+    let link = link(
+        [low, high],
+        [local.local_addr()?, listener.local_addr()?],
+        [left.local_addr()?.port(), right.local_addr()?.port()],
+    )?;
+    Ok((link, [local, listener], [left, right]))
+}
+
+#[cfg(all(test, not(any(feature = "sim", feature = "cluster-tests"))))]
+pub(crate) async fn loopback_pair(
+    dirs: [&std::path::Path; 2],
+    namespace: String,
+) -> Result<[crate::cluster::fabric::provision::Host; 2]> {
+    let (path, _listeners, _sockets) = reserve_link(
+        Id(NonZeroU64::MIN),
+        Id(NonZeroU64::new(2).context("second router")?),
+    )
+    .await?;
+    let [(mut a, first), (mut b, second)] = configured_pair(dirs, path)?;
+    a.roster.namespaces = vec![namespace.clone()];
+    b.roster.namespaces = vec![namespace];
+    Ok([a.start(first).await?, b.start(second).await?])
+}
+
 #[cfg(feature = "sim")]
 pub fn simulated_pair(
     dirs: [&std::path::Path; 2],
     ips: [std::net::IpAddr; 2],
+) -> Result<
+    [(
+        crate::cluster::fabric::provision::MemberConfig,
+        crate::cluster::MemberBoot,
+    ); 2],
+> {
+    let ids = [
+        Id(NonZeroU64::MIN),
+        Id(NonZeroU64::new(2).context("second router")?),
+    ];
+    configured_pair(
+        dirs,
+        link(ids, ips.map(|ip| SocketAddr::new(ip, 7443)), [7444, 7444])?,
+    )
+}
+
+#[cfg(any(feature = "sim", not(feature = "cluster-tests")))]
+fn configured_pair(
+    dirs: [&std::path::Path; 2],
+    path: Link,
 ) -> Result<
     [(
         crate::cluster::fabric::provision::MemberConfig,
@@ -188,11 +246,6 @@ pub fn simulated_pair(
         MemberBoot(Boot::allocate(a)?),
         MemberBoot(Boot::allocate(b)?),
     ];
-    let ids = [
-        Id(NonZeroU64::MIN),
-        Id(NonZeroU64::new(2).context("second router")?),
-    ];
-    let path = link(ids, ips.map(|ip| SocketAddr::new(ip, 7443)), [7444, 7444])?;
     let (mut roster, peers) =
         manifest(path, dirs, boots.each_ref().map(MemberBoot::node_id), false)?;
     roster.declarations = NonZeroUsize::new(2).context("duplex publications")?;

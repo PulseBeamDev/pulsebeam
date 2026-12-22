@@ -295,23 +295,7 @@ async fn loopback_link(low: Id, high: Id) -> Result<Link> {
     Ok(reserve_link(low, high).await?.0)
 }
 
-async fn reserve_link(
-    low: Id,
-    high: Id,
-) -> Result<(Link, [TcpListener; 2], [std::net::UdpSocket; 2])> {
-    use std::net::UdpSocket;
-    let listener = tcp::bind("[::1]:0".parse()?).await?;
-    let left = UdpSocket::bind("[::1]:0")?;
-    let right = UdpSocket::bind("[::1]:0")?;
-
-    let local = tcp::bind("[::1]:0".parse()?).await?;
-    let link = fixture::link(
-        [low, high],
-        [local.local_addr()?, listener.local_addr()?],
-        [left.local_addr()?.port(), right.local_addr()?.port()],
-    )?;
-    Ok((link, [local, listener], [left, right]))
-}
+use super::fixture::reserve_link;
 
 fn loopback_manifest(
     link: Link,

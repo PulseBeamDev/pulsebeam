@@ -904,6 +904,7 @@ rust_test(
         "link::wan_host::tests::",
         "wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_close",
         "regional_control_is_ready_before_pinned_wan_media_delivery",
+        "control::lifecycle::tests::member::",
         "h264_dd_repair_and_structure_change_decode_on_nonfragmenting_udp",
         "dd_free_h264_repairs_at_exact_protected_ceiling_on_participant_udp",
         "maximum_control_packets_cross_capped_dtls13_udp",
