@@ -37,6 +37,32 @@ use chitchat::transport::UdpSocket;
 use pulsebeam_membership::{Config, Incarnation, Membership, Metadata};
 use pulsebeam_runtime::sync::CancellationToken;
 use pulsebeam_runtime::task::JoinHandle;
+use std::{net::SocketAddr, num::NonZeroU64, path::PathBuf};
+
+type Slot = (pulsebeam_membership::NodeId, NonZeroU64);
+
+#[derive(Clone)]
+pub(crate) enum BootPolicy {
+    Local,
+    Fixed(Slot),
+    Enrolled {
+        local: Slot,
+        epoch: [u8; 16],
+        direct: Vec<Slot>,
+        discovered: Vec<Slot>,
+    },
+}
+
+/// Membership owns the durable incarnation, not the transport or its credentials.
+#[derive(Clone)]
+pub(crate) struct Startup {
+    pub(crate) cluster_id: String,
+    pub(crate) listen: SocketAddr,
+    pub(crate) advertise: SocketAddr,
+    pub(crate) seeds: Vec<SocketAddr>,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) boot: BootPolicy,
+}
 
 // Keep the identity lease with the socket, including cancelled startup. Field
 // order ensures the socket closes before its lease can be released.
@@ -89,23 +115,6 @@ impl MemberBoot {
     pub fn generation(&self) -> u64 {
         self.0.generation
     }
-
-    #[cfg(all(test, not(any(feature = "sim", feature = "cluster-tests"))))]
-    pub(crate) fn enroll_fixture(
-        &self,
-        directory: &std::path::Path,
-        epoch: [u8; 16],
-        remote: (pulsebeam_membership::NodeId, std::num::NonZeroU64),
-    ) -> Result<admission::LocalBoot> {
-        generation_floor::Store::enroll(directory, &self.0, epoch, [remote], [])?;
-        admission::LocalBoot::new(
-            mesh::Member {
-                node: self.node_id(),
-                generation: self.generation().try_into()?,
-            },
-            generation_floor::Store::open(directory, &self.0, epoch)?,
-        )
-    }
 }
 
 pub(crate) struct Service {
@@ -135,112 +144,138 @@ impl Options {
             .collect()
     }
 
+    fn startup(self) -> Result<Startup> {
+        self.validate_topology()?;
+        #[cfg(feature = "sim")]
+        anyhow::ensure!(
+            self.topology == Topology::SingleNode
+                || ((!self.ownership_peers.is_empty() || !self.enrolled_peers.is_empty())
+                    && self.seeds.is_empty()),
+            "multi-node simulation requires provisioned ownership and no gossip seeds"
+        );
+        let boot = if let Some(first) = self.enrolled_peers.first() {
+            BootPolicy::Enrolled {
+                local: first.local,
+                epoch: first.authority_epoch,
+                direct: self.enrolled_peers.iter().map(|peer| peer.remote).collect(),
+                discovered: self.discovered_slots(first.local.0),
+            }
+        } else {
+            self.ownership_peers
+                .first()
+                .map_or(BootPolicy::Local, |first| BootPolicy::Fixed(first.local))
+        };
+        Ok(Startup {
+            cluster_id: self.cluster_id,
+            listen: self.listen,
+            advertise: self.advertise,
+            seeds: self.seeds,
+            data_dir: self.data_dir,
+            boot,
+        })
+    }
+
     /// Create initial admission floors while offline. Never replaces existing floors.
     pub async fn enroll_regional_boots(self) -> Result<()> {
-        self.validate_topology()?;
-        let peer = self
-            .enrolled_peers
-            .first()
-            .context("enrollment requires cluster.boot_admission = true")?;
-        let (local, epoch) = (peer.local.0, peer.authority_epoch);
-        let discovered = self.discovered_slots(local);
+        self.startup()?.enroll().await
+    }
+}
+
+impl Startup {
+    pub(crate) async fn enroll(self) -> Result<()> {
+        let BootPolicy::Enrolled {
+            local,
+            epoch,
+            direct,
+            discovered,
+        } = self.boot
+        else {
+            anyhow::bail!("enrollment requires cluster.boot_admission = true");
+        };
         pulsebeam_runtime::task::spawn_blocking(move || {
-            let identity = identity::Identity::lock_enrolled(&self.data_dir, local)?;
-            let slots = self.enrolled_peers.iter().map(|peer| peer.remote);
-            generation_floor::Store::enroll(&self.data_dir, &identity, epoch, slots, discovered)?;
+            let identity = identity::Identity::lock_enrolled(&self.data_dir, local.0)?;
+            generation_floor::Store::enroll(&self.data_dir, &identity, epoch, direct, discovered)?;
             Ok(())
         })
         .await
         .context("regional enrollment worker failed")?
     }
-}
 
-impl Service {
-    pub async fn start(options: Options) -> Result<(Self, MemberBoot)> {
-        options.validate_topology()?;
-        #[cfg(feature = "sim")]
-        anyhow::ensure!(
-            options.topology == Topology::SingleNode
-                || ((!options.ownership_peers.is_empty() || !options.enrolled_peers.is_empty())
-                    && options.seeds.is_empty()),
-            "multi-node simulation requires provisioned ownership and no gossip seeds"
-        );
-        let data_dir = options.data_dir.clone();
-        let expected = options.ownership_peers.first().map(|peer| peer.local);
-        let enrollment = options.enrolled_peers.first().map(|first| {
-            (
-                first.local,
-                first.authority_epoch,
-                options
-                    .enrolled_peers
-                    .iter()
-                    .map(|peer| peer.remote)
-                    .collect::<Vec<_>>(),
-                options.discovered_slots(first.local.0),
-            )
-        });
+    pub(crate) async fn start(self) -> Result<(Service, MemberBoot)> {
         let (identity, boot) = pulsebeam_runtime::task::spawn_blocking(move || -> Result<_> {
-            if let Some((local, epoch, slots, discovered)) = enrollment {
-                let identity = identity::Identity::allocate_enrolled(&data_dir, local.0)?;
-                let generation = std::num::NonZeroU64::new(identity.generation)
-                    .context("empty committed boot generation")?;
-                anyhow::ensure!(
-                    generation >= local.1,
-                    "committed identity is below regional enrollment"
-                );
-                let store = generation_floor::Store::open(&data_dir, &identity, epoch)?;
-                store.check_slots(slots, discovered)?;
-                let boot = admission::LocalBoot::new(
-                    mesh::Member {
-                        node: local.0,
-                        generation,
-                    },
-                    store,
-                )?;
-                return Ok((identity, Some(boot)));
-            }
-            let identity = match expected {
-                Some(expected) => identity::Identity::allocate_provisioned(&data_dir, expected),
-                None => identity::Identity::allocate(&data_dir),
-            }?;
+            let identity = match self.boot {
+                BootPolicy::Local => identity::Identity::allocate(&self.data_dir)?,
+                BootPolicy::Fixed(expected) => {
+                    identity::Identity::allocate_provisioned(&self.data_dir, expected)?
+                }
+                BootPolicy::Enrolled {
+                    local,
+                    epoch,
+                    direct,
+                    discovered,
+                } => {
+                    let identity = identity::Identity::allocate_enrolled(&self.data_dir, local.0)?;
+                    let generation = NonZeroU64::new(identity.generation)
+                        .context("empty committed boot generation")?;
+                    anyhow::ensure!(
+                        generation >= local.1,
+                        "committed identity is below regional enrollment"
+                    );
+                    let store = generation_floor::Store::open(&self.data_dir, &identity, epoch)?;
+                    store.check_slots(direct, discovered)?;
+                    let boot = admission::LocalBoot::new(
+                        mesh::Member {
+                            node: local.0,
+                            generation,
+                        },
+                        store,
+                    )?;
+                    return Ok((identity, Some(boot)));
+                }
+            };
             Ok((identity, None))
         })
         .await
         .context("membership identity worker failed")??;
         #[cfg(not(feature = "sim"))]
         let socket: Box<dyn Socket> = Box::new(
-            UdpSocket::open(options.listen)
+            UdpSocket::open(self.listen)
                 .await
                 .context("binding gossip UDP")?,
         );
         #[cfg(feature = "sim")]
         let socket = chitchat::transport::Transport::open(
             &chitchat::transport::ChannelTransport::default(),
-            options.listen,
+            self.listen,
         )
         .await?;
-        let (mut service, member) = Self::start_bound(options, identity, socket).await?;
-        service.boot = boot;
-        Ok((service, member))
+        let config = Config {
+            cluster_id: self.cluster_id,
+            incarnation: Incarnation {
+                node_id: identity.node_id,
+                generation_id: identity.generation,
+                gossip_advertise_addr: self.advertise,
+            },
+            listen_addr: self.listen,
+            seeds: self.seeds,
+            metadata: Metadata::new(),
+        };
+        Service::start_bound(config, identity, boot, socket).await
+    }
+}
+
+impl Service {
+    pub async fn start(options: Options) -> Result<(Self, MemberBoot)> {
+        options.startup()?.start().await
     }
 
     async fn start_bound(
-        options: Options,
+        config: Config,
         identity: identity::Identity,
+        boot: Option<admission::LocalBoot>,
         socket: Box<dyn Socket>,
     ) -> Result<(Self, MemberBoot)> {
-        let incarnation = Incarnation {
-            node_id: identity.node_id,
-            generation_id: identity.generation,
-            gossip_advertise_addr: options.advertise,
-        };
-        let config = Config {
-            cluster_id: options.cluster_id,
-            incarnation: incarnation.clone(),
-            listen_addr: options.listen,
-            seeds: options.seeds,
-            metadata: Metadata::new(),
-        };
+        let incarnation = config.incarnation.clone();
         let socket = Box::new(IdentitySocket {
             inner: socket,
             _identity: identity.retain_lock()?,
@@ -258,7 +293,7 @@ impl Service {
                 task: Some(task),
                 #[cfg(all(test, feature = "cluster-tests"))]
                 observations,
-                boot: None,
+                boot,
             },
             MemberBoot(identity),
         ))
@@ -463,17 +498,16 @@ mod tests {
             let identity = identity::Identity::allocate(dir.path()).unwrap();
             let id = identity.node_id;
             assert_eq!(identity.generation, generation);
-            let options = Options {
+            let config = Config {
                 cluster_id: "udp-smoke".into(),
-                topology: Topology::MultiNode,
-                listen,
-                advertise: listen,
+                incarnation: Incarnation {
+                    node_id: id,
+                    generation_id: generation,
+                    gossip_advertise_addr: listen,
+                },
+                listen_addr: listen,
                 seeds: vec![seed],
-                data_dir: dir.path().to_owned(),
-                ownership_peers: Vec::new(),
-                enrolled_peers: Vec::new(),
-                region_tree: None,
-                protected_base_stream_bps: None,
+                metadata: Metadata::new(),
             };
             let socket = ProbeSocket {
                 inner: socket,
@@ -481,7 +515,7 @@ mod tests {
                 generation,
                 failure,
             };
-            let (service, member) = Service::start_bound(options, identity, Box::new(socket))
+            let (service, member) = Service::start_bound(config, identity, None, Box::new(socket))
                 .await
                 .unwrap();
             drop(member);

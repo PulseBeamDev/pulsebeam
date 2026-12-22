@@ -37,41 +37,106 @@ async fn regional_control_is_ready_before_pinned_wan_media_delivery() {
         .expect("regional control and pinned WAN delivery deadline");
 }
 
+pub(crate) async fn ownership_members(
+    dirs: [&Path; 2],
+    namespace: String,
+    enrolled: bool,
+) -> anyhow::Result<
+    [(
+        cluster::Service,
+        cluster::fabric::provision::Host,
+        ReceiptPeer,
+    ); 2],
+> {
+    use cluster::{BootPolicy, Startup, fabric::session::fixture::loopback_config};
+    let [(a, first), (b, second)] =
+        loopback_config(dirs, namespace, NonZeroUsize::new(8).unwrap(), false).await?;
+    // Provision the next startup, never inject the fixture's live boot.
+    let slots = [first, second].map(|boot| {
+        (
+            boot.node_id(),
+            NonZeroU64::new(boot.generation())
+                .unwrap()
+                .checked_add(1)
+                .unwrap(),
+        )
+    });
+    let keys = [11, 12].map(|n| ApiSigningKey::from_seed([n; 32]));
+    let start = async |i: usize, config: cluster::fabric::provision::MemberConfig| {
+        let peer = ReceiptPeer {
+            local: slots[i],
+            remote: slots[1 - i],
+            authority_epoch: EPOCH,
+            receipt_key: keys[i].clone(),
+            peer_receipt_key: keys[1 - i].public_key(),
+        };
+        let listen = std::net::UdpSocket::bind("[::1]:0")?.local_addr()?;
+        let startup = Startup {
+            cluster_id: REGION.into(),
+            listen,
+            advertise: listen,
+            seeds: vec![],
+            data_dir: dirs[i].to_owned(),
+            boot: if enrolled {
+                BootPolicy::Enrolled {
+                    local: peer.local,
+                    epoch: peer.authority_epoch,
+                    direct: vec![peer.remote],
+                    discovered: vec![],
+                }
+            } else {
+                BootPolicy::Fixed(peer.local)
+            },
+        };
+        if enrolled {
+            startup.clone().enroll().await?;
+            if i == 0 {
+                // A later incarnation must work with the original enrollment.
+                let (service, boot) = startup.clone().start().await?;
+                assert_eq!(boot.generation(), peer.local.1.get());
+                service.finish().await?;
+                drop(boot);
+            }
+        }
+        let (service, boot) = startup.start().await?;
+        assert_eq!(
+            boot.generation(),
+            peer.local.1.get() + u64::from(enrolled && i == 0)
+        );
+        let host = config.start(boot).await?;
+        anyhow::Ok((service, host, peer))
+    };
+    Ok([start(0, a).await?, start(1, b).await?])
+}
+
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn admitted_ownership_boot_fences_the_old_lane_even_if_the_new_lane_closed() {
-    use cluster::{admission::BootSession, fabric::session::fixture::loopback_pair};
+    use cluster::admission::BootSession;
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let [local, remote] = loopback_pair(
+    let [(mut service, local, peer), (other, remote, _)] = ownership_members(
         dirs.each_ref().map(tempfile::TempDir::path),
         "test".into(),
-        NonZeroUsize::new(2).unwrap(),
-        false,
+        true,
     )
     .await
     .unwrap();
     let node = remote.boot().node_id();
     let first = NonZeroU64::new(remote.boot().generation()).unwrap();
     let next = first.checked_add(1).unwrap();
-    let peer = ReceiptPeer {
-        local: (
-            local.boot().node_id(),
-            NonZeroU64::new(local.boot().generation()).unwrap(),
-        ),
-        remote: (node, first),
-        authority_epoch: EPOCH,
-        receipt_key: ApiSigningKey::from_seed([1; 32]),
-        peer_receipt_key: ApiSigningKey::from_seed([2; 32]).public_key(),
-    };
-    let boot = local
-        .boot()
-        .enroll_fixture(dirs[0].path(), EPOCH, peer.remote)
-        .unwrap();
+    let boot = service.boot.take().unwrap();
     let mut roster = [(peer, ())];
+    let minimum = roster[0].0.local.1;
     roster[0].0.authority_epoch = [3; 16];
-    assert!(boot.check_ownership(&roster).is_err());
+    assert!(boot.bind_ownership(&mut roster).is_err());
+    assert_eq!(roster[0].0.local.1, minimum);
     roster[0].0.authority_epoch = EPOCH;
-    boot.check_ownership(&roster).unwrap();
+    roster[0].0.local.1 = boot.member.generation.checked_add(1).unwrap();
+    assert!(boot.bind_ownership(&mut roster).is_err());
+    roster[0].0.local.1 = minimum;
+    boot.bind_ownership(&mut roster).unwrap();
     let [(peer, ())] = roster;
+    assert_eq!(peer.local.1, boot.member.generation);
+    assert!(peer.local.1 > minimum);
     let (tx, candidates) = mpsc::channel(4);
     let (proofs, mut admissions) = mpsc::channel(4);
     let offer = |generation, pin| {
@@ -130,6 +195,8 @@ async fn admitted_ownership_boot_fences_the_old_lane_even_if_the_new_lane_closed
     actor.drive_provisioned_peers(later + transfer::RETRY);
     assert!(actor.peer_ownership.active_session(node, next).is_some());
     assert!(actor.peer_ownership.session_origin(sibling).is_ok());
+    service.finish().await.unwrap();
+    other.finish().await.unwrap();
 }
 
 async fn prove_regional_lanes() {

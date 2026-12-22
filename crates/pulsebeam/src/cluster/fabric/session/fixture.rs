@@ -210,6 +210,18 @@ pub(crate) async fn loopback_pair(
     interests: NonZeroUsize,
     gateway_origin: bool,
 ) -> Result<[crate::cluster::fabric::provision::Host; 2]> {
+    let [(a, first), (b, second)] =
+        loopback_config(dirs, namespace, interests, gateway_origin).await?;
+    Ok([a.start(first).await?, b.start(second).await?])
+}
+
+#[cfg(all(test, not(any(feature = "sim", feature = "cluster-tests"))))]
+pub(crate) async fn loopback_config(
+    dirs: [&Path; 2],
+    namespace: String,
+    interests: NonZeroUsize,
+    gateway_origin: bool,
+) -> Result<[Configured; 2]> {
     let (path, _listeners, _sockets) = reserve_link(
         Id(NonZeroU64::MIN),
         Id(NonZeroU64::new(2).context("second router")?),
@@ -235,7 +247,7 @@ pub(crate) async fn loopback_pair(
     }
     a.roster.interests = interests;
     b.roster = a.roster.clone();
-    Ok([a.start(first).await?, b.start(second).await?])
+    Ok([(a, first), (b, second)])
 }
 
 #[cfg(any(feature = "sim", not(feature = "cluster-tests")))]

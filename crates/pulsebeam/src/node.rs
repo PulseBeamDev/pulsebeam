@@ -43,8 +43,16 @@ struct BoundMember<'a> {
 }
 
 impl BoundMember<'_> {
-    fn validate(&self) -> Result<()> {
+    fn validate(&mut self) -> Result<()> {
         let boot = self.host.boot();
+        if let Some(enrollment) = &self.enrollment {
+            anyhow::ensure!(
+                enrollment.member.node == boot.node_id()
+                    && enrollment.member.generation.get() == boot.generation(),
+                "ownership enrollment does not match the committed Fabric boot"
+            );
+            enrollment.bind_ownership(&mut self.peers)?;
+        }
         anyhow::ensure!(
             self.peers.len() <= crate::cluster::MAX_PROVISIONED_PEERS
                 && self
@@ -54,9 +62,6 @@ impl BoundMember<'_> {
                         && spec.local.1.get() == boot.generation()),
             "ownership roster does not match the committed Fabric boot"
         );
-        if let Some(enrollment) = &self.enrollment {
-            enrollment.check_ownership(&self.peers)?;
-        }
         Ok(())
     }
 
@@ -653,10 +658,10 @@ impl NodeBuilder {
         shutdown: CancellationToken,
         ownership_mode: crate::control::controller::OwnershipMode,
         relay_node: Option<crate::log::RelayNode>,
-        member: Option<BoundMember<'_>>,
+        mut member: Option<BoundMember<'_>>,
     ) -> Result<()> {
         let member_host = member.as_ref().map(|member| member.host);
-        if let Some(bound) = &member {
+        if let Some(bound) = &mut member {
             bound.validate()?;
         }
         let publishers = member_host

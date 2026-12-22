@@ -74,17 +74,23 @@ impl LocalBoot {
     }
 
     #[cfg(not(all(test, feature = "cluster-tests")))]
-    pub(crate) fn check_ownership<T>(&self, peers: &[(super::ReceiptPeer, T)]) -> Result<()> {
+    pub(crate) fn bind_ownership<T>(&self, peers: &mut [(super::ReceiptPeer, T)]) -> Result<()> {
         anyhow::ensure!(
             !peers.is_empty()
                 && peers.iter().all(|(peer, _)| {
-                    peer.local == (self.member.node, self.member.generation)
+                    peer.local.0 == self.member.node
+                        && peer.local.1 <= self.member.generation
                         && peer.authority_epoch == self.store.epoch()
                 }),
             "ownership enrollment does not match local boot and epoch"
         );
         self.store
-            .check_slots(peers.iter().map(|(peer, _)| peer.remote), [])
+            .check_slots(peers.iter().map(|(peer, _)| peer.remote), [])?;
+        // Enrollment pins a minimum, but receipts always name this committed boot.
+        for (peer, _) in peers {
+            peer.local.1 = self.member.generation;
+        }
+        Ok(())
     }
 
     pub(crate) async fn admit_sessions(

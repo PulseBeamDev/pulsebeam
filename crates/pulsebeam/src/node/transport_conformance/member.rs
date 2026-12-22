@@ -270,7 +270,7 @@ async fn a_rejected_ownership_roster_starts_no_neighbor_driver() -> Result<()> {
         (broken, "initializing ownership control"),
         (port.clone(), "invalid additional receipt authority"),
     ] {
-        let member = BoundMember {
+        let mut member = BoundMember {
             host: local,
             peers: vec![(spec(), port.clone()), (spec(), second)],
             enrollment: None,
@@ -293,23 +293,23 @@ async fn a_rejected_ownership_roster_starts_no_neighbor_driver() -> Result<()> {
 }
 
 async fn exchange(enrolled: bool) -> Result<()> {
-    use crate::cluster::{ReceiptPeer, fabric::provision::Host as MemberHost};
     use crate::control::controller::peer_ownership::provisioned::tests::{
-        control_ports, issue_control_identities,
+        control_ports, issue_control_identities, ownership_members,
     };
-    use pulsebeam_core::auth::ApiSigningKey;
     let root = tempfile::tempdir()?;
     let dirs = ["a", "b"].map(|name| root.path().join(name));
     let paths = dirs.each_ref().map(std::path::PathBuf::as_path);
     issue_control_identities(root.path(), paths);
-    let hosts = loopback_pair(
+    let [
+        (mut first_service, first_host, left),
+        (mut second_service, second_host, right),
+    ] = ownership_members(
         paths,
         format!("{}/{ROOM}", *DEVELOPMENT_PROJECT_ID),
-        NonZeroUsize::try_from(8_usize)?,
-        false,
+        enrolled,
     )
     .await?;
-    let keys = [11, 12].map(|n| ApiSigningKey::from_seed([n; 32]));
+    let hosts = [first_host, second_host];
     let loopback = "[::1]:0".parse()?;
     let reservations = [
         bind_tcp_listener(loopback).await?,
@@ -320,48 +320,16 @@ async fn exchange(enrolled: bool) -> Result<()> {
         paths,
         [reservations[0].local_addr()?, reservations[1].local_addr()?],
     );
-    let identity = |host: &MemberHost| {
-        let boot = host.boot();
-        anyhow::Ok((boot.node_id(), NonZeroU64::try_from(boot.generation())?))
+    let first_member = BoundMember {
+        host: &hosts[0],
+        peers: vec![(left, first_port)],
+        enrollment: first_service.boot.take(),
     };
-    let [first_id, second_id] = [identity(&hosts[0])?, identity(&hosts[1])?];
-    let member = |host, port, local, remote, key: &ApiSigningKey, peer: &ApiSigningKey| {
-        let spec = ReceiptPeer {
-            local,
-            remote,
-            authority_epoch: [4; 16],
-            receipt_key: key.clone(),
-            peer_receipt_key: peer.public_key(),
-        };
-        BoundMember {
-            host,
-            peers: vec![(spec, port)],
-            enrollment: None,
-        }
+    let second_member = BoundMember {
+        host: &hosts[1],
+        peers: vec![(right, second_port)],
+        enrollment: second_service.boot.take(),
     };
-    let mut first_member = member(
-        &hosts[0], first_port, first_id, second_id, &keys[0], &keys[1],
-    );
-    let mut second_member = member(
-        &hosts[1],
-        second_port,
-        second_id,
-        first_id,
-        &keys[1],
-        &keys[0],
-    );
-    if enrolled {
-        first_member.enrollment = Some(
-            hosts[0]
-                .boot()
-                .enroll_fixture(paths[0], [4; 16], second_id)?,
-        );
-        second_member.enrollment = Some(
-            hosts[1]
-                .boot()
-                .enroll_fixture(paths[1], [4; 16], first_id)?,
-        );
-    }
     let stop = CancellationToken::new();
     let (first, addr_a, control_a, node_a) = bind_sdk(first_member, stop.clone()).await?;
     let (second, addr_b, control_b, node_b) = bind_sdk(second_member, stop.clone()).await?;
@@ -525,7 +493,12 @@ async fn exchange(enrolled: bool) -> Result<()> {
         }
         anyhow::Ok(())
     };
-    let nodes = async { pulsebeam_runtime::try_join!(node_a, node_b) };
+    let nodes = async {
+        pulsebeam_runtime::try_join!(
+            first_service.supervise(node_a, stop.clone()),
+            second_service.supervise(node_b, stop.clone())
+        )
+    };
     pulsebeam_runtime::pin!(nodes);
     let result = pulsebeam_runtime::select! {
         result = &mut nodes => bail!("nodes exited before exchange: {result:?}"),
