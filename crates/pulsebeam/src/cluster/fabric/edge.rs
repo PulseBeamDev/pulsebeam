@@ -70,8 +70,24 @@ pub struct Grant {
     pub(super) selectors: std::rc::Rc<[Selector]>,
     output: Option<(Target, u32)>,
     permits: Box<dyn Fn(&Publication) -> bool>,
+    lease: Option<std::sync::Weak<()>>,
 }
 impl Grant {
+    pub(super) fn leased(mut self, lease: std::sync::Weak<()>) -> Self {
+        self.lease = Some(lease);
+        self
+    }
+
+    fn abandoned(&self) -> bool {
+        self.lease
+            .as_ref()
+            .is_some_and(|lease| lease.strong_count() == 0)
+    }
+
+    fn permits(&self, p: &Publication) -> bool {
+        !self.abandoned() && (self.permits)(p)
+    }
+
     pub(crate) fn scoped(
         selectors: BTreeSet<Selector>,
         output: Option<(Target, u32)>,
@@ -81,6 +97,7 @@ impl Grant {
             selectors: selectors.into_iter().collect(),
             output,
             permits: Box::new(permits),
+            lease: None,
         })
     }
 
@@ -89,6 +106,7 @@ impl Grant {
             selectors: [selector].into(),
             output: None,
             permits: Box::new(visible),
+            lease: None,
         }
     }
     pub fn subscribe(
@@ -101,6 +119,7 @@ impl Grant {
             selectors: [selector].into(),
             output: Some((target, selection)),
             permits: Box::new(deliver),
+            lease: None,
         }
     }
 }
@@ -180,6 +199,7 @@ pub struct OutputCutoff {
     publication: PublicationId,
     target: Target,
     lifetime: std::sync::Weak<()>,
+    lease: Option<std::sync::Weak<()>>,
     import: Option<(std::sync::Weak<Import>, Profile)>,
     route: Option<(u32, mpsc::WeakSender<PictureRequest>)>,
 }
@@ -292,6 +312,10 @@ impl OutputCutoff {
 
     pub fn is_live(&self) -> bool {
         self.lifetime.strong_count() != 0
+            && self
+                .lease
+                .as_ref()
+                .is_none_or(|lease| lease.strong_count() != 0)
     }
 
     /// Direct endpoint installations have no routed Demand. A whole-stream
@@ -370,6 +394,7 @@ impl OutputLifetime {
             publication,
             target,
             lifetime: self.weak(),
+            lease: None,
             import: None,
             route,
         }
@@ -465,6 +490,13 @@ impl Edge {
             },
         );
     }
+    pub(super) fn abandoned(&self) -> BTreeSet<NonZeroU64> {
+        self.handles
+            .iter()
+            .filter_map(|(&id, h)| h.grant.abandoned().then_some(id))
+            .collect()
+    }
+
     pub(super) fn release(&mut self, handle: NonZeroU64) {
         self.handles.remove(&handle);
         self.acquisition_order.retain(|&id| id != handle);
@@ -485,9 +517,24 @@ impl Edge {
     pub fn resolve(&self, ticket: Match) -> Option<&Publication> {
         let handle = self.handles.get(&ticket.handle)?;
         let known = handle.known.get(&ticket.publication)?;
-        (known.available && known.ticket == ticket && (handle.grant.permits)(&known.publication))
+        (known.available && known.ticket == ticket && handle.grant.permits(&known.publication))
             .then_some(&known.publication)
     }
+    pub(super) fn owns_selection(&self, ticket: Match, lease: &std::sync::Weak<()>) -> bool {
+        self.handles.get(&ticket.handle).is_some_and(|handle| {
+            handle.grant.output.is_some()
+                && handle
+                    .grant
+                    .lease
+                    .as_ref()
+                    .is_some_and(|active| active.ptr_eq(lease))
+                && handle
+                    .known
+                    .get(&ticket.publication)
+                    .is_some_and(|known| known.ticket == ticket)
+        })
+    }
+
     pub(super) fn select(&mut self, ticket: Match, selection: u32) -> bool {
         let Some(handle) = self.handles.get_mut(&ticket.handle) else {
             return false;
@@ -497,7 +544,7 @@ impl Edge {
         };
         if handle.grant.output.is_none()
             || known.ticket != ticket
-            || !(handle.grant.permits)(&known.publication)
+            || !handle.grant.permits(&known.publication)
         {
             return false;
         }
@@ -528,7 +575,7 @@ impl Edge {
                     emit(Change::Retired(known.ticket));
                     return false;
                 }
-                if !(grant.permits)(&known.publication) {
+                if !grant.permits(&known.publication) {
                     emit(Change::Revoked(known.ticket));
                     return false;
                 }
@@ -552,7 +599,7 @@ impl Edge {
                 let Some(publication) = Publication::from_record(record) else {
                     continue;
                 };
-                if !(grant.permits)(&publication) {
+                if !grant.permits(&publication) {
                     continue;
                 }
                 if let Some(known) = handle.known.get(&p) {
@@ -734,6 +781,9 @@ impl Edge {
             return None;
         }
         let mut cutoff = choice.cutoff(&self.pictures);
+        cutoff
+            .lease
+            .clone_from(&self.handles.get(&delivery.selected.handle)?.grant.lease);
         if let Some(slot) = self.imports.get(&delivery.selected.publication) {
             cutoff.import = Some((
                 ImportSlot::downgrade(slot),

@@ -4,6 +4,8 @@ use super::{Error, Event, Host, Id, Input, OwnedPacket, PublicationId, Publisher
 use crate::cluster::fabric::{
     Budget,
     demand::Installations,
+    edge::{Grant, Match, OutputLifetime, Publication, Target},
+    interest::Selector,
     routing::{PublisherPicture, PublishingEdge},
 };
 use pulsebeam_core::fabric::Profile;
@@ -13,6 +15,7 @@ use pulsebeam_runtime::{
 };
 use std::{
     cell::Cell,
+    num::NonZeroU64,
     sync::{OnceLock, Weak, atomic::Ordering},
 };
 
@@ -230,18 +233,99 @@ impl Registration {
     }
 }
 
-struct Request {
-    local: Id,
-    entry: Weak<Entry>,
+enum Request {
+    Publisher {
+        local: Id,
+        entry: Weak<Entry>,
+    },
+    Acquire {
+        local: Id,
+        handle: NonZeroU64,
+        lease: Weak<()>,
+        selector: Selector,
+        output: Option<(Target, u32)>,
+        permits: Box<dyn Fn(&Publication) -> bool + Send>,
+    },
+    Select {
+        local: Id,
+        lease: Weak<()>,
+        ticket: Match,
+        selection: u32,
+    },
+}
+
+/// The controller owns the only strong lifetime. Release must not need
+/// capacity on the same queue used to announce new interests.
+#[must_use]
+pub struct InterestLease {
+    handle: NonZeroU64,
+    registrar: Registrar,
+    lifetime: Option<OutputLifetime>,
+}
+
+impl Drop for InterestLease {
+    fn drop(&mut self) {
+        drop(self.lifetime.take());
+        self.registrar.withdrawals.notify_one();
+    }
+}
+
+impl InterestLease {
+    pub fn select(&self, ticket: Match, selection: u32) -> Result<(), Refusal> {
+        if ticket.handle != self.handle {
+            return Err(Refusal::Inactive);
+        }
+        self.registrar.enqueue(Request::Select {
+            local: self.registrar.local,
+            lease: self.lifetime.as_ref().ok_or(Refusal::Inactive)?.weak(),
+            ticket,
+            selection,
+        })
+    }
 }
 
 #[derive(Clone)]
 pub struct Registrar {
     local: Id,
     requests: mpsc::Sender<Request>,
+    withdrawals: Shared<Notify>,
 }
 
 impl Registrar {
+    /// Queue a preauthorized observation (no output) or subscription. The
+    /// driver emits enumeration and admission failures under this handle.
+    pub fn acquire(
+        &self,
+        handle: NonZeroU64,
+        selector: Selector,
+        output: Option<(Target, u32)>,
+        permits: impl Fn(&Publication) -> bool + Send + 'static,
+    ) -> Result<InterestLease, Refusal> {
+        let lifetime = OutputLifetime::default();
+        self.enqueue(Request::Acquire {
+            local: self.local,
+            handle,
+            lease: lifetime.weak(),
+            selector,
+            output,
+            permits: Box::new(permits),
+        })?;
+        Ok(InterestLease {
+            handle,
+            registrar: self.clone(),
+            lifetime: Some(lifetime),
+        })
+    }
+
+    fn enqueue(&self, request: Request) -> Result<(), Refusal> {
+        self.requests
+            .try_send(request)
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => Refusal::Full,
+                mpsc::error::TrySendError::Closed(_) => Refusal::Inactive,
+            })
+    }
+
     pub fn register(&self, authority: impl OriginAuthority) -> Result<Registration, Refusal> {
         let endpoint = authority.endpoint().ok_or(Refusal::Inactive)?;
         if endpoint.worker().claimed.swap(true, Ordering::AcqRel) {
@@ -251,15 +335,10 @@ impl Registrar {
             authority: Shared::new(authority),
             port: OnceLock::new(),
         });
-        self.requests
-            .try_send(Request {
-                local: self.local,
-                entry: Shared::downgrade(&entry),
-            })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => Refusal::Full,
-                mpsc::error::TrySendError::Closed(_) => Refusal::Inactive,
-            })?;
+        self.enqueue(Request::Publisher {
+            local: self.local,
+            entry: Shared::downgrade(&entry),
+        })?;
         Ok(Registration(entry))
     }
 }
@@ -296,6 +375,7 @@ impl Host {
         Ok(Registrar {
             local,
             requests: self.ingress.requests.clone(),
+            withdrawals: self.ingress.withdrawals.clone(),
         })
     }
 
@@ -371,7 +451,60 @@ impl Host {
         Ok((ingress, updates))
     }
 
-    fn register(&self, Request { local, entry }: Request, mut emit: impl FnMut(u64, Event<'_>)) {
+    fn register(&self, request: Request, mut emit: impl FnMut(u64, Event<'_>)) {
+        match request {
+            Request::Publisher { local, entry } => self.register_publisher(local, entry, emit),
+            Request::Acquire {
+                local,
+                handle,
+                lease,
+                selector,
+                output,
+                permits,
+            } => {
+                if lease.strong_count() == 0 {
+                    return;
+                }
+                let grant = match output {
+                    Some((target, selection)) => {
+                        Grant::subscribe(selector, target, selection, permits)
+                    }
+                    None => Grant::observe(selector, permits),
+                }
+                .leased(lease);
+                let local = local.0.get();
+                if let Err(error) = self.submit(local, Input::Acquire(handle, grant), &mut emit) {
+                    emit(local, Event::InterestRefused { handle, error });
+                }
+            }
+            Request::Select {
+                local,
+                lease,
+                ticket,
+                selection,
+            } => {
+                if lease.strong_count() == 0
+                    || !self
+                        .router(local)
+                        .is_some_and(|router| router.edge().owns_selection(ticket, &lease))
+                {
+                    return;
+                }
+                let local = local.0.get();
+                if let Err(error) = self.submit(local, Input::Select(ticket, selection), &mut emit)
+                {
+                    emit(local, Event::Failure(error));
+                }
+            }
+        }
+    }
+
+    fn register_publisher(
+        &self,
+        local: Id,
+        entry: Weak<Entry>,
+        mut emit: impl FnMut(u64, Event<'_>),
+    ) {
         let Some(entry) = entry.upgrade() else {
             return;
         };
@@ -391,6 +524,12 @@ impl Host {
         // One wake covers all abandoned ports, independently of media
         // capacity. Release the router borrow before reentrant callbacks.
         for (&local, router) in &self.routers {
+            let handles = router.borrow().edge().abandoned();
+            if !handles.is_empty()
+                && let Err(error) = self.submit(local, Input::Revoke(handles), &mut emit)
+            {
+                emit(local, Event::Failure(error));
+            }
             let abandoned: Vec<_> = router.borrow().declarations().abandoned().collect();
             for publisher in abandoned {
                 if let Err(error) = self.submit(local, Input::Unpublish(publisher), &mut emit) {

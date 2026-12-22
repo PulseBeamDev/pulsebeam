@@ -488,6 +488,114 @@ impl OriginAuthority for Authority {
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn interest_leases_fence_held_work_and_release_despite_a_full_controller_queue() {
+    use crate::cluster::fabric::{edge::Change, interest, routing::Output};
+    use pulsebeam_runtime::sync::{CancellationToken, watch};
+    use std::cell::{Cell, RefCell};
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = isolated(dir.path(), "allowed".into()).await.unwrap();
+    let local = id(1);
+    let p = PublicationId::mint();
+    let (_allowed, authority) = watch::channel(true);
+    let _publisher = host
+        .publish(
+            local,
+            Authority(authority, p, "data", Profile::Opaque),
+            |_, _| {},
+        )
+        .unwrap();
+    let registrar = host.registrar(local).unwrap();
+    let handle = NonZeroU64::MIN;
+    let target = pulsebeam_core::identity::ConnectionId::new().into();
+    let subscribe = || {
+        registrar.acquire(
+            handle,
+            Selector::new("allowed".into(), "data".into(), Some(p)).unwrap(),
+            Some((target, 1)),
+            |_| true,
+        )
+    };
+    let mask = || {
+        host.router(local)
+            .unwrap()
+            .demands()
+            .upstream(p)
+            .map_or(0, |(_, request)| request.selection)
+    };
+    let ticket = Cell::new(None);
+    let installed = RefCell::new(None);
+    let refused = Cell::new(false);
+    let stop = CancellationToken::new();
+    let driver = host.run(NonZeroU16::MIN, stop.clone(), |_, event| match event {
+        Event::Control(Output::Local(Change::Available(t))) => ticket.set(Some(t)),
+        Event::Control(Output::Local(Change::Install(d))) => {
+            *installed.borrow_mut() = host.router(local).unwrap().edge().cutoff(d);
+        }
+        Event::Control(Output::Local(_) | Output::Publisher(..)) => {}
+        Event::InterestRefused {
+            handle: h,
+            error: Error::Interest(interest::Error::DuplicateHandle),
+        } if h == handle => refused.set(true),
+        other => panic!("{other:?}"),
+    });
+    let (result, ()) = pulsebeam_runtime::join!(driver, async {
+        let settle = || pulsebeam_runtime::time::sleep(Duration::from_millis(1));
+        drop(subscribe().unwrap());
+        settle().await;
+        assert!(ticket.get().is_none());
+        let first = subscribe().unwrap();
+        settle().await;
+        let original = ticket.get().unwrap();
+        assert_eq!(mask(), 1);
+        let duplicate = subscribe().unwrap();
+        settle().await;
+        assert!(refused.get());
+        duplicate.select(original, 0).unwrap();
+        settle().await;
+        assert_eq!(mask(), 1);
+        first.select(original, 0).unwrap();
+        settle().await;
+        assert_eq!(mask(), 0);
+        first.select(original, 1).unwrap();
+        settle().await;
+        let held = installed.take().unwrap();
+        assert!(held.is_live());
+        let replacement = subscribe().unwrap();
+        assert!(matches!(subscribe(), Err(Refusal::Full)));
+        drop(first);
+        assert!(!held.is_live());
+        assert!(
+            host.router(local)
+                .unwrap()
+                .edge()
+                .resolve(original)
+                .is_none()
+        );
+        settle().await;
+        let current = ticket.get().unwrap();
+        assert_ne!(current, original);
+        replacement.select(original, 0).unwrap();
+        settle().await;
+        assert_eq!(mask(), 1);
+        assert!(installed.borrow().as_ref().unwrap().is_live());
+        replacement.select(current, 0).unwrap();
+        drop(replacement);
+        settle().await;
+        assert_eq!(mask(), 0);
+        assert!(
+            host.router(local)
+                .unwrap()
+                .edge()
+                .resolve(current)
+                .is_none()
+        );
+        stop.cancel();
+    });
+    result.unwrap();
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn dropped_ports_withdraw_silent_and_queued_publishers_despite_full_ingress() {
     use crate::cluster::fabric::{edge::Change, routing::Output};
     use pulsebeam_runtime::{

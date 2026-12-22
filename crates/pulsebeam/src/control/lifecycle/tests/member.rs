@@ -1,10 +1,10 @@
 use super::*;
 use crate::{
     cluster::fabric::{
-        edge::{Change, Grant, ImportOwners},
+        edge::{Change, ImportOwners},
         interest::Selector,
         provision::{Event, Id},
-        routing::{Input, Output},
+        routing::Output,
         session::fixture::loopback_pair,
     },
     fabric::{Control, Import, Packet, subscriber::Subscriber},
@@ -222,12 +222,10 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
     };
     let scenario = async {
         assert!(audio.origin().worker().claimed());
-        leaf.submit(
-            2,
-            Input::Acquire(observer, Grant::observe(select(), |_| true)),
-            emit,
-        )
-        .unwrap();
+        let registrar = leaf.registrar(high).unwrap();
+        let observation = registrar
+            .acquire(observer, select(), None, |_| true)
+            .unwrap();
         while !visible.get() {
             progress.notified().await;
         }
@@ -235,18 +233,18 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         assert!(leaf.router(high).unwrap().demands().upstream(id).is_none());
         assert!(launched.try_recv().is_err());
         send(1);
-        let handles = [NonZeroU64::new(2).unwrap(), NonZeroU64::new(3).unwrap()];
-        for (handle, connection) in handles.into_iter().zip(connections) {
-            leaf.submit(
-                2,
-                Input::Acquire(
-                    handle,
-                    Grant::subscribe(select(), connection.into(), 1, |_| true),
-                ),
-                emit,
-            )
-            .unwrap();
-        }
+        let subscribe = |n, connection: ConnectionId| {
+            registrar
+                .acquire(
+                    NonZeroU64::new(n).unwrap(),
+                    select(),
+                    Some((connection.into(), 1)),
+                    |_| true,
+                )
+                .unwrap()
+        };
+        let left = subscribe(2, connections[0]);
+        let right = subscribe(3, connections[1]);
         while mask.get() != 1 {
             progress.notified().await;
         }
@@ -304,17 +302,18 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         imports.borrow_mut().uninstall(id);
         assert!(one.source().is_live());
         assert!(one.source().same_installation(two.source()));
-        leaf.submit(2, Input::Release(handles[0]), emit).unwrap();
+        drop(left);
         assert!(!one.is_live() && two.is_live());
         assert!(two.source().is_live());
-        leaf.submit(2, Input::Release(handles[1]), emit).unwrap();
+        drop(right);
+        assert!(!two.is_live());
         while mask.get() != 0 {
             progress.notified().await;
         }
         assert!(!two.is_live() && visible.get());
         assert!(!two.source().is_live());
         assert!(leaf.router(high).unwrap().demands().upstream(id).is_none());
-        leaf.submit(2, Input::Release(observer), emit).unwrap();
+        drop(observation);
         while leaf
             .router(high)
             .unwrap()

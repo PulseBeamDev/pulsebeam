@@ -21,7 +21,8 @@ use tokio_stream::StreamExt;
 
 mod ingress;
 pub use ingress::{
-    Endpoint, Ingress, MAX_AGE, OriginAuthority, Refusal, Registrar, Registration, Worker,
+    Endpoint, Ingress, InterestLease, MAX_AGE, OriginAuthority, Refusal, Registrar, Registration,
+    Worker,
 };
 mod rotation;
 
@@ -30,6 +31,10 @@ pub enum Event<'a> {
     Control(Output),
     Delivery(Delivery, &'a OwnedPacket),
     Failure(Error),
+    InterestRefused {
+        handle: NonZeroU64,
+        error: Error,
+    },
     Stopped {
         remote: u64,
         ticket: Withdrawal,
