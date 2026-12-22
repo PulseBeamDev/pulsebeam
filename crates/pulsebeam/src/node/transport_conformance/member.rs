@@ -13,7 +13,7 @@ use pulsebeam_core::{
         KeyRegistryEntry,
     },
     fabric::Profile,
-    identity::ConnectionId,
+    identity::{ConnectionId, PublicationId},
 };
 use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -24,16 +24,15 @@ async fn node_registers_silent_sdk_publication_and_fences_it_on_shutdown() -> Re
         .await
 }
 
-async fn exercise() -> Result<()> {
-    let namespace = format!("{}/{ROOM}", *DEVELOPMENT_PROJECT_ID);
-    let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
-    let [origin, leaf] = loopback_pair(
-        dirs.each_ref().map(tempfile::TempDir::path),
-        namespace.clone(),
-        NonZeroUsize::try_from(2_usize)?,
-        false,
-    )
-    .await?;
+async fn bind_sdk<'a>(
+    member: BoundMember<'a>,
+    stop: CancellationToken,
+) -> Result<(
+    String,
+    SocketAddr,
+    pulsebeam_runtime::sync::oneshot::Receiver<crate::link::Control>,
+    impl Future<Output = Result<()>> + 'a,
+)> {
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", http.local_addr()?);
     let builder = NodeBuilder::new()
@@ -50,20 +49,51 @@ async fn exercise() -> Result<()> {
         )?);
     let sockets = bind_udp_sockets("[::]:0".parse()?, None, 1, builder.udp_mode).await?;
     let remote = Family::V4.address(sockets.first().context("UDP listener")?.local_addr().port());
-    let stop = CancellationToken::new();
-    let node = builder.run_bound(
+    let (tx, control) = pulsebeam_runtime::sync::oneshot::channel();
+    let mode = if member.peers.is_empty() {
+        crate::control::controller::OwnershipMode::Standalone
+    } else {
+        crate::control::controller::OwnershipMode::Unavailable
+    };
+    let node = builder.with_provisioned_link_control(tx).run_bound(
         sockets,
         vec![remote],
-        stop.clone(),
-        crate::control::controller::OwnershipMode::Standalone,
+        stop,
+        mode,
         None,
-        Some(&origin),
+        Some(member),
     );
-    let agent = Agent::spawn(
-        config(&endpoint, "member-publisher")?,
+    Ok((endpoint, remote, control, Box::pin(node)))
+}
+
+async fn agent(endpoint: &str, participant: &str) -> Result<Agent> {
+    Ok(Agent::spawn(
+        config(endpoint, participant)?,
         Host::new(Box::new(reqwest::Client::new())).with_loopback_interfaces(),
     )
+    .await?)
+}
+
+async fn exercise() -> Result<()> {
+    let namespace = format!("{}/{ROOM}", *DEVELOPMENT_PROJECT_ID);
+    let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
+    let [origin, leaf] = loopback_pair(
+        dirs.each_ref().map(tempfile::TempDir::path),
+        namespace.clone(),
+        NonZeroUsize::try_from(2_usize)?,
+        false,
+    )
     .await?;
+    let stop = CancellationToken::new();
+    let (endpoint, remote, _control, node) = bind_sdk(
+        BoundMember {
+            host: &origin,
+            peers: vec![],
+        },
+        stop.clone(),
+    )
+    .await?;
+    let agent = agent(&endpoint, "member-publisher").await?;
     let observer = NonZeroU64::MIN;
     let subscriber = NonZeroU64::try_from(2_u64)?;
     let selector = Selector::new(namespace, "*/data/*".into(), None)
@@ -169,4 +199,225 @@ async fn exercise() -> Result<()> {
         .await
         .context("SDK close deadline")??;
     Ok(())
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn ownership_peers_admit_sdk_clients_and_exchange_fabric_data() -> Result<()> {
+    pulsebeam_runtime::task::LocalSet::new()
+        .run_until(exchange())
+        .await
+}
+
+fn observed(
+    router: &crate::cluster::fabric::routing::Routing,
+    origin: u64,
+) -> Option<PublicationId> {
+    let record = router
+        .declarations()
+        .available()
+        .find(|d| d.origin == origin)?;
+    PublicationId::try_from_bytes(record.publication_id.as_slice().try_into().ok()?).ok()
+}
+
+async fn exchange() -> Result<()> {
+    use crate::cluster::{ReceiptPeer, fabric::provision::Host as MemberHost};
+    use crate::control::controller::peer_ownership::provisioned::tests::{
+        control_ports, issue_control_identities,
+    };
+    use pulsebeam_core::auth::ApiSigningKey;
+    let root = tempfile::tempdir()?;
+    let dirs = ["a", "b"].map(|name| root.path().join(name));
+    let paths = dirs.each_ref().map(std::path::PathBuf::as_path);
+    issue_control_identities(root.path(), paths);
+    let hosts = loopback_pair(
+        paths,
+        format!("{}/{ROOM}", *DEVELOPMENT_PROJECT_ID),
+        NonZeroUsize::try_from(8_usize)?,
+        false,
+    )
+    .await?;
+    let keys = [11, 12].map(|n| ApiSigningKey::from_seed([n; 32]));
+    let loopback = "[::1]:0".parse()?;
+    let reservations = [
+        bind_tcp_listener(loopback).await?,
+        bind_tcp_listener(loopback).await?,
+    ];
+    let [first_port, second_port] = control_ports(
+        root.path(),
+        paths,
+        [reservations[0].local_addr()?, reservations[1].local_addr()?],
+    );
+    let identity = |host: &MemberHost| {
+        let boot = host.boot();
+        anyhow::Ok((boot.node_id(), NonZeroU64::try_from(boot.generation())?))
+    };
+    let [first_id, second_id] = [identity(&hosts[0])?, identity(&hosts[1])?];
+    let member = |host, port, local, remote, key: &ApiSigningKey, peer: &ApiSigningKey| {
+        let spec = ReceiptPeer {
+            local,
+            remote,
+            authority_epoch: [4; 16],
+            receipt_key: key.clone(),
+            peer_receipt_key: peer.public_key(),
+        };
+        BoundMember {
+            host,
+            peers: vec![(spec, port)],
+        }
+    };
+    let first_member = member(
+        &hosts[0], first_port, first_id, second_id, &keys[0], &keys[1],
+    );
+    let second_member = member(
+        &hosts[1],
+        second_port,
+        second_id,
+        first_id,
+        &keys[1],
+        &keys[0],
+    );
+    let stop = CancellationToken::new();
+    let (first, addr_a, control_a, node_a) = bind_sdk(first_member, stop.clone()).await?;
+    let (second, addr_b, control_b, node_b) = bind_sdk(second_member, stop.clone()).await?;
+    let a = agent(&first, "alice").await?;
+    let b = agent(&second, "bob").await?;
+    let c = agent(&second, "carol").await?;
+    drop(reservations);
+    let leaf_id = Id(NonZeroU64::try_from(2_u64)?);
+    let low = || hosts[0].router(Id(NonZeroU64::MIN)).context("origin");
+    let high = || hosts[1].router(leaf_id).context("leaf");
+    let scenario = async {
+        let (left, right) = pulsebeam_runtime::try_join!(control_a, control_b)?;
+        while !matches!(left.ownership_ready().await, Ok(true))
+            || !matches!(right.ownership_ready().await, Ok(true))
+        {
+            pulsebeam_runtime::time::sleep(Duration::from_millis(10)).await;
+        }
+        pulsebeam_runtime::try_join!(a.connect(), b.connect(), c.connect())?;
+        a.join(ROOM.into())?;
+        b.join(ROOM.into())?;
+        c.join(ROOM.into())?;
+        let (pair_a, pair_b, _) = pulsebeam_runtime::try_join!(
+            ready(&a, addr_a, None, Protocol::Udp),
+            ready(&b, addr_b, None, Protocol::Udp),
+            ready(&c, addr_b, None, Protocol::Udp)
+        )?;
+        let sender_a = a.snapshot().participant_id.context("missing A")?;
+        let sender_b = b.snapshot().participant_id.context("missing B")?;
+        let observer = NonZeroU64::MAX;
+        let interest = Selector::new(
+            format!("{}/{ROOM}", *DEVELOPMENT_PROJECT_ID),
+            "*/data/*".into(),
+            None,
+        )
+        .map_err(|e| anyhow!("DATA selector: {e:?}"))?;
+        hosts[1]
+            .submit(
+                2,
+                Input::Acquire(observer, Grant::observe(interest, |p| p.origin == 1)),
+                fabric_event,
+            )
+            .map_err(|e| anyhow!("observation: {e:?}"))?;
+        let data_a = DataLeg::open(&a, &sender_b, TOPIC, DataDelivery::Latest)?;
+        let id = loop {
+            if let Some(id) = observed(&*high()?, 1) {
+                break id;
+            }
+            pulsebeam_runtime::task::yield_now().await;
+        };
+        ensure!(
+            high()?.demands().upstream(id).is_none() && low()?.demands().upstream(id).is_none()
+        );
+        let data_b = DataLeg::open(&b, &sender_a, TOPIC, DataDelivery::Latest)?;
+        pulsebeam_runtime::try_join!(data_a.ready(), data_b.ready())?;
+        let data = DualStackData {
+            pair_a,
+            pair_b,
+            sender_a,
+            sender_b,
+            data_a,
+            data_b,
+        };
+        data.exchange().await?;
+        let reverse = observed(&*low()?, 2).context("missing reverse declaration")?;
+        let idle =
+            || {
+                let a = low()?;
+                let b = high()?;
+                anyhow::Ok([id, reverse].into_iter().all(|p| {
+                    a.demands().upstream(p).is_none() && b.demands().upstream(p).is_none()
+                }))
+            };
+        let old = low()?
+            .region()
+            .session(2)
+            .context("missing Fabric session")?;
+        let active = || {
+            high()
+                .ok()?
+                .demands()
+                .upstream(id)
+                .and_then(|(_, request)| {
+                    request
+                        .binding
+                        .map(|b| (request.declaration_id, b.primary, b.repair))
+                })
+        };
+        let binding = active().context("missing binding")?;
+        let fanout = c
+            .room(ROOM.into())?
+            .participant(data.sender_a.clone())?
+            .data(TOPIC.into())?
+            .subscribe()?;
+        receiver_ready(&fanout).await?;
+        ensure!(active() == Some(binding));
+        const BOTH: &[u8] = b"one upstream copy, two local receivers";
+        data.data_a.sender.send(BOTH.to_vec()).await?;
+        pulsebeam_runtime::try_join!(
+            received(&fanout, &data.sender_a, BOTH),
+            received(&data.data_b.receiver, &data.sender_a, BOTH)
+        )?;
+        data.data_b.receiver.close().await?;
+        let ticket = hosts[0].disable(1, 2, fabric_event)?;
+        while high()?.region().session(1).is_some() {
+            pulsebeam_runtime::task::yield_now().await;
+        }
+        ensure!(idle()?);
+        ensure!(
+            matches!(left.ownership_ready().await, Ok(true))
+                && matches!(right.ownership_ready().await, Ok(true))
+        );
+        hosts[0].restore(ticket, 1232, 1232, fabric_event)?;
+        while low()?.demands().upstream(id).is_none() {
+            pulsebeam_runtime::task::yield_now().await;
+        }
+        ensure!(low()?.region().session(2).is_some_and(|key| key != old));
+        const AGAIN: &[u8] = b"replacement session, continuing output";
+        data.data_a.sender.send(AGAIN.to_vec()).await?;
+        received(&fanout, &data.sender_a, AGAIN).await?;
+        pulsebeam_runtime::try_join!(data.data_a.receiver.close(), fanout.close())?;
+        while !idle()? || low()?.declarations().supply(reverse).is_some() {
+            pulsebeam_runtime::task::yield_now().await;
+        }
+        ensure!(high()?.declarations().supply(id).is_some());
+        hosts[1]
+            .submit(2, Input::Release(observer), fabric_event)
+            .map_err(|e| anyhow!("observer release: {e:?}"))?;
+        while high()?.declarations().supply(id).is_some() {
+            pulsebeam_runtime::task::yield_now().await;
+        }
+        anyhow::Ok(())
+    };
+    let nodes = async { pulsebeam_runtime::try_join!(node_a, node_b) };
+    pulsebeam_runtime::pin!(nodes);
+    let result = pulsebeam_runtime::select! {
+        result = &mut nodes => bail!("nodes exited before exchange: {result:?}"),
+        result = pulsebeam_runtime::time::timeout(CONNECT, scenario) => result.context("two-member SDK deadline"),
+    };
+    stop.cancel();
+    pulsebeam_runtime::time::timeout(CLEANUP, nodes)
+        .await
+        .context("node drain deadline")??;
+    close_agents(&[a, b, c]).await?;
+    result?
 }

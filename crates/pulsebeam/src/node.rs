@@ -26,6 +26,16 @@ use crate::control::controller::ControllerActor;
 pub use crate::control::controller::SimStandbyControl;
 use crate::socket::driver::SocketService;
 
+#[cfg(not(feature = "sim"))]
+type OwnershipPort = crate::cluster::RegionalControlConfig;
+#[cfg(feature = "sim")]
+type OwnershipPort = pulsebeam_runtime::sync::mpsc::Receiver<pulsebeam_link::PeerControl>;
+
+struct BoundMember<'a> {
+    host: &'a crate::cluster::fabric::provision::Host,
+    peers: Vec<(crate::cluster::ReceiptPeer, OwnershipPort)>,
+}
+
 /// Defines how a service listener is acquired.
 enum ListenerSource {
     /// Bind to this address internally.
@@ -541,8 +551,11 @@ impl NodeBuilder {
         shutdown: CancellationToken,
         ownership_mode: crate::control::controller::OwnershipMode,
         relay_node: Option<crate::log::RelayNode>,
-        member_host: Option<&crate::cluster::fabric::provision::Host>,
+        member: Option<BoundMember<'_>>,
     ) -> Result<()> {
+        let (member_host, ownership) = member.map_or((None, Vec::new()), |member| {
+            (Some(member.host), member.peers)
+        });
         let publishers = member_host
             .map(|host| {
                 anyhow::ensure!(
@@ -550,6 +563,15 @@ impl NodeBuilder {
                         && self.enrolled_boot.is_none()
                         && self.region_tree.is_none(),
                     "a Fabric member cannot also use WAN media links"
+                );
+                let boot = host.boot();
+                anyhow::ensure!(
+                    ownership.len() <= crate::cluster::MAX_PROVISIONED_PEERS
+                        && ownership
+                            .iter()
+                            .all(|(spec, _)| spec.local.0 == boot.node_id()
+                                && spec.local.1.get() == boot.generation()),
+                    "ownership roster does not match the committed Fabric boot"
                 );
                 host.registrar()
                     .map_err(|error| anyhow::anyhow!("Fabric application edge: {error:?}"))
@@ -605,7 +627,6 @@ impl NodeBuilder {
         }
 
         let mut tcp_service = None;
-        let mut boot_results = Vec::new();
         let result: Result<()> = async {
         let mut tcp_rxs = Vec::with_capacity(workers);
         let mut tcp_txs = Vec::new();
@@ -730,7 +751,7 @@ impl NodeBuilder {
             socket_commands.push(socket_command_tx);
         }
 
-        control_tasks.spawn(global_clock.run(clock_updates, shutdown.child_token()));
+        control_tasks.spawn(ignore(global_clock.run(clock_updates, shutdown.child_token())));
 
         if let Some(ctx) = internal_ctx {
             control_tasks.spawn(ignore(ctx.serve_internal_http(shutdown.child_token())));
@@ -754,6 +775,22 @@ impl NodeBuilder {
         controller.set_links(links, clock_origin);
         if let Some(node) = relay_node {
             controller.set_link_node(node);
+        }
+        for (spec, port) in ownership {
+            #[cfg(not(feature = "sim"))]
+            let sessions = {
+                let adjacency = crate::cluster::regional::Adjacency::open(
+                    port, spec.local, spec.remote, None,
+                )
+                .await
+                .context("initializing ownership control")?;
+                let (sender, receiver) = pulsebeam_runtime::sync::mpsc::channel(1);
+                control_tasks.spawn(adjacency.run(clock_origin, sender, shutdown.child_token()));
+                receiver
+            };
+            #[cfg(feature = "sim")]
+            let sessions = port;
+            controller.add_ownership_peer(spec, sessions)?;
         }
         let mut link_ids = workers..usize::MAX;
         let member = |(node, generation)| crate::cluster::mesh::Member { node, generation };
@@ -819,28 +856,15 @@ impl NodeBuilder {
                     peer.local.1 = boot.member.generation;
                     controller.add_enrolled_ownership_peer(peer, provisioner, credentials, scope.roles, cost)?;
                 }
-                let (report, result) = pulsebeam_runtime::sync::oneshot::channel();
-                boot_results.push(result);
-                let sender = candidates.clone();
-                let cancel = shutdown.clone();
-                control_tasks.spawn(async move {
-                    #[cfg(not(feature = "sim"))]
-                    let result = adjacency.run_boot(clock_origin, sender, cancel.child_token()).await;
-                    #[cfg(feature = "sim")]
-                    let result = run_sim_enrolled_sessions(remote, sessions, sender, cancel.child_token()).await;
-                    if result.is_err() { cancel.cancel(); }
-                    let _ = report.send(result);
-                });
+                #[cfg(not(feature = "sim"))]
+                control_tasks.spawn(adjacency.run_boot(clock_origin, candidates.clone(), shutdown.child_token()));
+                #[cfg(feature = "sim")]
+                control_tasks.spawn(run_sim_enrolled_sessions(
+                    remote, sessions, candidates.clone(), shutdown.child_token(),
+                ));
             }
             drop(candidates);
-            let (report, result) = pulsebeam_runtime::sync::oneshot::channel();
-            boot_results.push(result);
-            let cancel = shutdown.clone();
-            control_tasks.spawn(async move {
-                let result = boot.admit_sessions(candidate_rx, admitted, Some(discovery), cancel.child_token()).await;
-                if result.is_err() { cancel.cancel(); }
-                let _ = report.send(result);
-            });
+            control_tasks.spawn(boot.admit_sessions(candidate_rx, admitted, Some(discovery), shutdown.child_token()));
         }
         #[cfg(feature = "sim")]
         let mut sim_regional_ports = self.sim_regional_ports;
@@ -859,13 +883,7 @@ impl NodeBuilder {
                 .await
                 .context("initializing regional control adjacency")?;
                 let (sender, receiver) = pulsebeam_runtime::sync::mpsc::channel(1);
-                let shutdown = shutdown.clone();
-                control_tasks.spawn(async move {
-                    if let Err(error) = adjacency.run(clock_origin, sender, shutdown.child_token()).await {
-                        tracing::error!(%error, "regional control service failed");
-                        shutdown.cancel();
-                    }
-                });
+                control_tasks.spawn(adjacency.run(clock_origin, sender, shutdown.child_token()));
                 Some(crate::cluster::mesh::Port { sessions: receiver, roles, cost })
             } else { None };
             #[cfg(feature = "sim")]
@@ -919,15 +937,9 @@ impl NodeBuilder {
         if let Some(listener) = self.operator_listener {
             let registry = self.key_registry.clone().context("operator socket requires a key registry")?;
             let sender = controller_command_tx.clone();
-            let shutdown = shutdown.clone();
-            control_tasks.spawn(async move {
-                if let Err(error) = crate::control::controller::operator::serve(
-                    listener, registry, sender, shutdown.child_token(),
-                ).await {
-                    tracing::error!(%error, "ownership socket failed");
-                    shutdown.cancel();
-                }
-            });
+            control_tasks.spawn(crate::control::controller::operator::serve(
+                listener, registry, sender, shutdown.child_token(),
+            ));
         }
 
         if let Some(source) = self.http_api {
@@ -968,6 +980,7 @@ impl NodeBuilder {
                 if let Err(e) = api_server.await {
                     tracing::error!("http server error: {e}");
                 }
+                Ok(())
             });
         }
 
@@ -988,7 +1001,7 @@ impl NodeBuilder {
                     break;
                 }
                 result = control_tasks.join_next() => match result {
-                    Some(result) => { result.context("control service task failed")?; }
+                    Some(result) => { result.context("control service task failed")??; }
                     None => break,
                 },
                 _ = shutdown.cancelled() => {
@@ -1003,7 +1016,10 @@ impl NodeBuilder {
         shutdown.cancel();
         let mut control_error = None;
         while let Some(result) = control_tasks.join_next().await {
-            if let Err(error) = result {
+            if let Err(error) = result
+                .context("draining control task")
+                .and_then(|result| result)
+            {
                 control_error.get_or_insert(error);
             }
         }
@@ -1016,16 +1032,7 @@ impl NodeBuilder {
         result?;
         tcp_result?;
         data_result?;
-        for result in boot_results {
-            result
-                .await
-                .context("regional boot service stopped without reporting")?
-                .context("regional boot service failed")?;
-        }
-        if let Some(error) = control_error {
-            return Err(error.into());
-        }
-        Ok(())
+        control_error.map_or(Ok(()), Err)
     }
 }
 
@@ -1157,8 +1164,9 @@ fn udp_advertisement(
     }
 }
 
-async fn ignore<T>(fut: impl Future<Output = T>) {
+async fn ignore<T>(fut: impl Future<Output = T>) -> Result<()> {
     let _ = fut.await;
+    Ok(())
 }
 
 mod internal {

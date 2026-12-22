@@ -95,6 +95,11 @@ async fn prove_regional_lanes() {
         edge_reservation.local_addr().unwrap(),
         router_reservation.local_addr().unwrap(),
     ];
+    let ports = control_ports(
+        root.path(),
+        options.each_ref().map(|o| o.data_dir.as_path()),
+        control_addr,
+    );
     let stop = CancellationToken::new();
     let mut actors = [actor(), actor()];
     let [edge, router] = &mut actors;
@@ -107,20 +112,7 @@ async fn prove_regional_lanes() {
     let mut adjacencies = Vec::new();
     for (i, (actor, wan)) in actors.iter_mut().zip([edge_port, router_port]).enumerate() {
         let other = 1 - i;
-        let dir = &options[i].data_dir;
-        let config = RegionalControlConfig {
-            region: REGION.into(),
-            role: ROLES[i],
-            peer_role: ROLES[other],
-            link_cost: NonZeroU16::MIN,
-            listen: control_addr[i],
-            endpoint: control_addr[other],
-            peer_name: HOSTNAMES[other].into(),
-            certificate_pem: dir.join("control.pem"),
-            private_key_pem: dir.join("control-key.pem"),
-            peer_ca_pem: root.path().join("ca.pem"),
-            peer_certificate_der: options[other].data_dir.join("control.der"),
-        };
+        let config = ports[i].clone();
         let mut spec = EnrolledPeer {
             local: (nodes[i], generation),
             remote: (nodes[other], generation),
@@ -261,7 +253,31 @@ async fn prove_regional_lanes() {
     }
 }
 
-fn issue_control_identities(root: &Path, dirs: [&Path; 2]) {
+pub(crate) fn control_ports(
+    root: &Path,
+    dirs: [&Path; 2],
+    control_addr: [SocketAddr; 2],
+) -> [RegionalControlConfig; 2] {
+    [0, 1].map(|i| {
+        let other = 1 - i;
+        let dir = dirs[i];
+        RegionalControlConfig {
+            region: REGION.into(),
+            role: ROLES[i],
+            peer_role: ROLES[other],
+            link_cost: NonZeroU16::MIN,
+            listen: control_addr[i],
+            endpoint: control_addr[other],
+            peer_name: HOSTNAMES[other].into(),
+            certificate_pem: dir.join("control.pem"),
+            private_key_pem: dir.join("control-key.pem"),
+            peer_ca_pem: root.join("ca.pem"),
+            peer_certificate_der: dirs[other].join("control.der"),
+        }
+    })
+}
+
+pub(crate) fn issue_control_identities(root: &Path, dirs: [&Path; 2]) {
     let mut ca = CertificateParams::default();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let key = KeyPair::generate().unwrap();
@@ -331,6 +347,7 @@ fn open_media(actor: &mut ControllerActor) -> (NetworkId, PeerControl) {
     let peer = &mut actor.provisioned_peers[0];
     let links = actor.links.as_mut().unwrap();
     let (network, lane) = peer.transport.open(links, peer.mesh_member()).unwrap();
+    let network = network.unwrap();
     assert!(lane.is_ready());
     assert!(links.is_wan_peer(network));
     (network, lane)

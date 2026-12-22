@@ -21,6 +21,27 @@ use super::{
 
 pub(crate) const MAX_PROVISIONED_PEERS: usize = 16;
 
+/// Receipt authority is pinned to the committed boot, not to a media session.
+pub struct ReceiptPeer {
+    pub local: (NodeId, NonZeroU64),
+    pub remote: (NodeId, NonZeroU64),
+    pub authority_epoch: [u8; 16],
+    pub receipt_key: ApiSigningKey,
+    pub peer_receipt_key: ApiPublicKey,
+}
+
+impl<T> From<ProvisionedPeer<T>> for ReceiptPeer {
+    fn from(peer: ProvisionedPeer<T>) -> Self {
+        Self {
+            local: peer.local,
+            remote: peer.remote,
+            authority_epoch: peer.authority_epoch,
+            receipt_key: peer.receipt_key,
+            peer_receipt_key: peer.peer_receipt_key,
+        }
+    }
+}
+
 /// Identities pinned for one ownership Link. Never reuse a DTLS
 /// private key across committed incarnations or between nodes.
 #[derive(Clone)]

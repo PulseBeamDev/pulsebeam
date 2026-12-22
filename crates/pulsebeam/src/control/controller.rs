@@ -248,6 +248,9 @@ struct AuthorizationExpiryWork {
 
 #[derive(Debug)]
 pub enum ControllerCommand {
+    InspectOwnership {
+        reply: oneshot::Sender<bool>,
+    },
     InspectMediaProtection {
         room: ProjectRoomKey,
         publication: PublicationKey,
@@ -948,6 +951,11 @@ impl ControllerActor {
 
     fn process_command(&mut self, command: ControllerCommand) -> Option<RequiredAction> {
         match command {
+            ControllerCommand::InspectOwnership { reply } => {
+                let ready = matches!(&self.receipt_trust,Some(ownership::receipt::Authority::Provisioned(trust)) if self.provisioned_claim_views_ready(trust,Instant::now()));
+                let _ = reply.send(ready);
+                None
+            }
             ControllerCommand::InspectMediaProtection {
                 room,
                 publication,

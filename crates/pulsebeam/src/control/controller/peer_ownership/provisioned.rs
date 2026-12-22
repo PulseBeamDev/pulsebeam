@@ -30,7 +30,7 @@ use super::{
 
 use crate::{
     cluster::{
-        EnrolledPeer, ProvisionedPeer,
+        EnrolledPeer, ProvisionedPeer, ReceiptPeer,
         admission::{AdmittedBoot, MediaCredentials},
         declarations::{Declaration, Exchange, Finalized, Kind, Role},
         mesh,
@@ -50,7 +50,7 @@ const REFRESH: Duration = Duration::from_secs(3);
 const REOPEN: Duration = Duration::from_secs(1);
 const LIVENESS: Duration = Duration::from_secs(15);
 const FRAME_TTL: Duration = Duration::from_millis(450);
-const WAN_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(450);
+const IMAGE_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(450);
 const RECEIVE_BUDGET: usize = 16;
 
 pub(in crate::control) struct Peer {
@@ -66,6 +66,7 @@ pub(in crate::control) struct Peer {
 enum Transport {
     #[cfg(test)]
     CatalogFixture,
+    Ownership(mpsc::Receiver<PeerControl>),
     Wan(WanHost),
     Regional {
         port: ControlPort,
@@ -115,11 +116,17 @@ impl Transport {
         &mut self,
         links: &mut crate::control::link::Links,
         remote: mesh::Member,
-    ) -> Result<(NetworkId, PeerControl), pulsebeam_link::LinkError> {
+    ) -> Result<(Option<NetworkId>, PeerControl), pulsebeam_link::LinkError> {
         use pulsebeam_link::LinkError;
         match self {
             #[cfg(test)]
             Self::CatalogFixture => Err(LinkError::Closed),
+            Self::Ownership(sessions) => sessions
+                .try_recv()
+                .ok()
+                .filter(PeerControl::is_ready)
+                .map(|lane| (None, lane))
+                .ok_or(LinkError::Closed),
             Self::Wan(media) => {
                 let id = links.reserve_wan_peer()?;
                 let (commands, lane) = media.host.open(
@@ -131,7 +138,7 @@ impl Transport {
                 links
                     .attach_wan_host(commands, remote, Carriage::Ownership)
                     .map_err(|_| LinkError::Capacity)?;
-                Ok((id, lane))
+                Ok((Some(id), lane))
             }
             Self::Regional { port, media } => {
                 let lane = port.take_lane().ok_or(LinkError::Closed)?;
@@ -144,7 +151,7 @@ impl Transport {
                 links
                     .attach_wan_host(commands, remote, Carriage::Ownership)
                     .map_err(|_| LinkError::Capacity)?;
-                Ok((id, lane))
+                Ok((Some(id), lane))
             }
         }
     }
@@ -161,7 +168,7 @@ pub(in crate::control::controller) async fn check_direct_renewal(
         std::num::NonZeroUsize::new(32 * 1024).unwrap(),
     );
     let start = Instant::now();
-    let mut assoc = Association::new(network, lane, None, start, start);
+    let mut assoc = Association::new(Some(network), lane, None, start, start);
     assoc.session = Some(session);
     assoc.remote_wan = Some((
         start,
@@ -206,7 +213,7 @@ pub(in crate::control::controller) async fn check_direct_renewal(
 #[cfg(test)]
 mod mesh_refinement;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 type WanSample = (
     (crate::entity::ProjectRoomKey, PublisherAnchor),
     oneshot::Receiver<Option<crate::fabric::PublisherPosition>>,
@@ -248,7 +255,7 @@ impl Renewals {
 }
 
 struct Association {
-    network: NetworkId,
+    network: Option<NetworkId>,
     lane: PeerControl,
     declarations: Option<Exchange>,
     mesh_outbound: Option<mesh::Outbound>,
@@ -271,12 +278,12 @@ struct Association {
     interest_after: Option<(EndpointKey, Option<PublicationKey>)>,
     interest_owner: Option<InterestCursor>,
     renewals: Renewals,
-    wan_refresh: WanRefresh,
+    image_refresh: ImageRefresh,
     refresh: Instant,
     live_until: Instant,
 }
 
-struct WanRefresh {
+struct ImageRefresh {
     announce: bool,
     announce_after: Instant,
     pull: bool,
@@ -284,7 +291,7 @@ struct WanRefresh {
     retired: Vec<[u8; 4]>,
 }
 
-impl WanRefresh {
+impl ImageRefresh {
     fn new(now: Instant) -> Self {
         Self {
             announce: false,
@@ -355,13 +362,15 @@ impl Peer {
     ) -> bool {
         self.association.as_ref().is_some_and(|association| {
             association.can_deliver_target_sample(now)
-                && links.poll_wan_target_samples(association.network, now, cx)
+                && association
+                    .network
+                    .is_some_and(|network| links.poll_wan_target_samples(network, now, cx))
         })
     }
 
     pub(in crate::control::controller) fn ownership_changed(&mut self) {
         if let Some(association) = &mut self.association {
-            association.wan_refresh.announce = true;
+            association.image_refresh.announce = true;
         }
     }
 
@@ -395,7 +404,7 @@ impl Peer {
         association
             .mesh_outbound
             .is_some()
-            .then_some(association.network)
+            .then_some(association.network?)
     }
 
     fn live_mesh_link(&self, now: Instant) -> Option<(mesh::Member, NonZeroU16)> {
@@ -413,7 +422,9 @@ impl Peer {
         }) {
             // An expired authority view still invalidates the routes it established.
             if let Some(assoc) = self.association.take() {
-                actor.close_link_peer(assoc.network);
+                if let Some(network) = assoc.network {
+                    actor.close_link_peer(network);
+                }
                 if let Some(session) = assoc.session {
                     let _ = actor.close_ownership_peer(session);
                 }
@@ -426,14 +437,15 @@ impl Peer {
                 && assoc.lane.is_ready()
             {
                 assoc.drain_control(actor, self.remote, session, &mut self.last_revision, now);
-                if assoc.can_deliver_target_sample(now)
+                if let Some(network) = assoc.network
+                    && assoc.can_deliver_target_sample(now)
                     && actor.receipt_trust.as_ref().is_some_and(Authority::ready)
                     && actor
                         .links
                         .as_ref()
-                        .is_some_and(|links| links.wan_target_sample_ready(assoc.network, now))
+                        .is_some_and(|links| links.wan_target_sample_ready(network, now))
                 {
-                    actor.drive_wan_target_demands(assoc.network, &assoc.lane, assoc.epoch, now);
+                    actor.drive_wan_target_demands(network, &assoc.lane, assoc.epoch, now);
                 }
             }
             return;
@@ -476,7 +488,7 @@ impl Peer {
 
 impl Association {
     fn new(
-        network: NetworkId,
+        network: Option<NetworkId>,
         lane: PeerControl,
         declarations: Option<Exchange>,
         epoch: Instant,
@@ -506,7 +518,7 @@ impl Association {
             interest_after: None,
             interest_owner: None,
             renewals: Renewals::default(),
-            wan_refresh: WanRefresh::new(now),
+            image_refresh: ImageRefresh::new(now),
             refresh: now,
             live_until: now.checked_add(LIVENESS).unwrap_or(now),
         }
@@ -648,6 +660,15 @@ impl Association {
         now: Instant,
     ) {
         self.pending_image = None;
+        if self.network.is_none() {
+            if let Some(Authority::Provisioned(trust)) = &actor.receipt_trust
+                && let Ok(snapshot) = actor.local_endpoint_snapshot()
+                && let Ok(bytes) = wire::encode_claims(revision, trust.checkpoint(), &snapshot)
+            {
+                self.sender.set_image(now, bytes);
+            }
+            return;
+        }
         if let Ok(snapshot) = actor.local_endpoint_snapshot()
             && let Some(expires) = now.checked_add(FRAME_TTL)
         {
@@ -787,11 +808,11 @@ impl Association {
                     .map(Into::into)
                     .collect(),
                 sources: wan_sources.clone(),
-                retired: self.wan_refresh.retired.clone(),
+                retired: self.image_refresh.retired.clone(),
             },
         );
         tracing::debug!(
-            network = self.network.epoch(), revision, endpoints = snapshot.len(),
+            network = ?self.network.map(NetworkId::epoch), revision, endpoints = snapshot.len(),
             sources = wan_sources.len(), exports = self.exports.len(), acks = self.local_wan_receipts.len(),
             bytes = ?image.as_ref().map(Vec::len), "WAN ownership image produced"
         );
@@ -830,16 +851,17 @@ impl Association {
         demand: super::target_demand::Demand,
         now: Instant,
     ) {
+        let Some(network) = self.network else { return };
         let direct =
             self.wan_sends
-                .live_output(actor, self.network, demand.label, demand.incarnation, now);
+                .live_output(actor, network, demand.label, demand.incarnation, now);
         let regional = actor
             .regional_routing
             .as_ref()
-            .and_then(|routing| routing.target_output(actor, self.network, demand, now));
+            .and_then(|routing| routing.target_output(actor, network, demand, now));
         demand.dispatch(
             actor,
-            self.network,
+            network,
             &self.lane,
             self.epoch,
             now,
@@ -853,7 +875,7 @@ impl Association {
         expires_at: LinkTime,
         now: Instant,
     ) -> bool {
-        let Some((_, views)) = &self.remote_wan else {
+        let (Some(network_id), Some((_, views))) = (self.network, &self.remote_wan) else {
             return false;
         };
         let wall = super::SystemTime::now();
@@ -899,7 +921,7 @@ impl Association {
                     .chain(std::iter::once(None))
                     .map(move |source| (endpoint, source))
             });
-        let want_probe = !self.reader.pending(now) && now >= self.wan_refresh.pull_after;
+        let want_probe = !self.reader.pending(now) && now >= self.image_refresh.pull_after;
         let mut probe = false;
         let mut batch = Vec::new();
         let mut frames = 0_usize;
@@ -913,7 +935,7 @@ impl Association {
                     continue;
                 };
                 if track.meta().origin != endpoint.participant
-                    || actor.lifecycle.direct_ingress(track) != Some(self.network)
+                    || actor.lifecycle.direct_ingress(track) != Some(network_id)
                     || actor
                         .peer_ownership
                         .session_endpoints_from(session, Included(endpoint))
@@ -934,7 +956,7 @@ impl Association {
                 let Some((track, Some(network))) = candidate else {
                     continue;
                 };
-                if network != self.network
+                if network != network_id
                     || self.renewals.owners.contains_key(&(endpoint, track.id()))
                 {
                     continue;
@@ -1043,17 +1065,18 @@ impl Association {
             let Some(bytes) = self.lane.try_recv() else {
                 break;
             };
-            if self
-                .declarations
-                .as_mut()
-                .is_some_and(|exchange| exchange.receive(&bytes, now))
+            if self.network.is_some()
+                && self
+                    .declarations
+                    .as_mut()
+                    .is_some_and(|exchange| exchange.receive(&bytes, now))
             {
                 continue;
             }
             if self.receive_mesh(actor.regional_mesh.as_mut(), &bytes, now) {
                 continue;
             }
-            if super::super::regional_routing::recognizes(&bytes) {
+            if self.network.is_some() && super::super::regional_routing::recognizes(&bytes) {
                 if self.mesh_outbound.is_some()
                     && let Some(routing) = &mut actor.regional_routing
                 {
@@ -1068,7 +1091,7 @@ impl Association {
                 }
                 continue;
             }
-            if neighbor::recognizes(&bytes) {
+            if self.network.is_some() && neighbor::recognizes(&bytes) {
                 if actor.regional_routing.is_none()
                     && let Some(declarations) = &self.declarations
                 {
@@ -1111,9 +1134,11 @@ impl Association {
                 }
                 continue;
             }
-            if actor.receipt_trust.as_ref().is_some_and(Authority::ready) {
+            if let Some(network) = self.network
+                && actor.receipt_trust.as_ref().is_some_and(Authority::ready)
+            {
                 if let Some(budget) = super::target_demand::Budget::decode(&bytes) {
-                    actor.receive_wan_video_budget(self.network, budget, now);
+                    actor.receive_wan_video_budget(network, budget, now);
                     continue;
                 }
                 if let Some(demand) = super::target_demand::Demand::decode(&bytes) {
@@ -1122,7 +1147,7 @@ impl Association {
                 }
             }
             match Frame::decode(&bytes) {
-                Some(Frame::WanImageChanged) => self.wan_refresh.pull = true,
+                Some(Frame::ImageChanged) => self.image_refresh.pull = true,
                 Some(Frame::Pull(pull)) => {
                     if !sampled
                         && self.sender.needs_image(pull)
@@ -1131,7 +1156,7 @@ impl Association {
                     {
                         sampled = true;
                         *last_revision = revision.get();
-                        tracing::debug!(?remote, revision, "WAN ownership pull received");
+                        tracing::debug!(?remote, revision, "ownership pull received");
                         self.start_ownership_image(actor, revision, now);
                     }
                     for frame in self.sender.respond(now, pull) {
@@ -1141,21 +1166,43 @@ impl Association {
                     }
                 }
                 Some(Frame::Chunk(chunk)) => {
-                    if let Some((bytes, deadline)) = self.reader.receive(now, chunk)
-                        && let Ok(image) = wire::decode_wan(&bytes)
-                        && self.lane.is_ready()
-                        && actor.links.is_some()
-                        && actor
-                            .apply_ownership_snapshot(
-                                session,
+                    let Some((bytes, deadline)) = self.reader.receive(now, chunk) else {
+                        continue;
+                    };
+                    if !self.lane.is_ready() {
+                        continue;
+                    }
+                    let (revision, authority, endpoints, media) =
+                        if let Some(network) = self.network {
+                            let Ok(image) = wire::decode_wan(&bytes) else {
+                                continue;
+                            };
+                            (
                                 image.revision,
+                                image.authority,
                                 image.endpoints,
-                                deadline,
-                                Some(image.authority),
+                                Some((network, image.wan)),
                             )
-                            .is_ok()
+                        } else {
+                            let Ok((revision, authority, endpoints)) = wire::decode_claims(&bytes)
+                            else {
+                                continue;
+                            };
+                            (revision, authority, endpoints, None)
+                        };
+                    if actor
+                        .apply_ownership_snapshot(
+                            session,
+                            revision,
+                            endpoints,
+                            deadline,
+                            Some(authority),
+                        )
+                        .is_err()
                     {
-                        let mut wan = image.wan;
+                        continue;
+                    }
+                    if let Some((network, mut wan)) = media {
                         let mut sources = wan.sources.into_vec();
                         sources.retain(|source| {
                             actor.receipt_trust.as_ref().is_some_and(|trust| {
@@ -1164,17 +1211,12 @@ impl Association {
                         });
                         wan.sources = sources.into_boxed_slice();
                         if let Some(links) = &mut actor.links
-                            && links.accept_wan_retirements(self.network, &wan.retired)
+                            && links.accept_wan_retirements(network, &wan.retired)
                         {
                             self.sender.invalidate();
-                            self.wan_refresh.announce = true;
-                            self.local_wan_receipts = links.wan_offers(self.network);
+                            self.image_refresh.announce = true;
+                            self.local_wan_receipts = links.wan_offers(network);
                         }
-                        tracing::debug!(
-                            ?remote,
-                            revision = image.revision,
-                            "WAN ownership image installed"
-                        );
                         if now < deadline {
                             for source in &wan.sources {
                                 source.record_timing_quality();
@@ -1182,15 +1224,16 @@ impl Association {
                         }
                         self.remote_wan = Some((deadline, wan));
                         self.awaiting_wan_refresh = false;
-                        // A pull started before a partition may complete with
-                        // less than a refresh interval left on its original cut.
-                        let remaining = deadline.saturating_duration_since(now);
-                        self.refresh = remaining
-                            .checked_div(2)
-                            .and_then(|half| now.checked_add(REFRESH.min(half)))
-                            .unwrap_or(now);
-                        self.live_until = now.checked_add(LIVENESS).unwrap_or(now);
                     }
+                    tracing::debug!(?remote, revision, "ownership image installed");
+                    // A pull started before a partition may complete with
+                    // less than a refresh interval left on its original cut.
+                    let remaining = deadline.saturating_duration_since(now);
+                    self.refresh = remaining
+                        .checked_div(2)
+                        .and_then(|half| now.checked_add(REFRESH.min(half)))
+                        .unwrap_or(now);
+                    self.live_until = now.checked_add(LIVENESS).unwrap_or(now);
                 }
                 None => {}
             }
@@ -1204,8 +1247,80 @@ impl Association {
             .map(LinkTime)
     }
 
+    fn refresh_media(
+        &mut self,
+        actor: &mut ControllerActor,
+        remote: (NodeId, NonZeroU64),
+        session: Session,
+        network: NetworkId,
+        now: Instant,
+    ) {
+        if self.awaiting_wan_refresh {
+            // Existing media can drain on its bounded leases, but an expired
+            // receive must not be re-advertised on the replacement stream.
+            self.local_wan_receipts = actor
+                .links
+                .as_mut()
+                .map_or_else(Box::default, |links| links.wan_offers(network));
+        } else {
+            let sources = self
+                .remote_wan
+                .as_ref()
+                .map(|(deadline, image)| (*deadline, image.sources.as_ref()));
+            let regional_peer = self.mesh_outbound.as_ref().map(|_| mesh::Member {
+                node: remote.0,
+                generation: remote.1,
+            });
+            super::relay::reconcile_wan_receives(
+                actor,
+                network,
+                session,
+                regional_peer,
+                sources,
+                now,
+            );
+            let acknowledged = self
+                .remote_wan
+                .as_ref()
+                .map(|(deadline, image)| (*deadline, image.routes.as_ref()));
+            self.wan_sends.step(
+                actor,
+                network,
+                &self.exports,
+                &self.local_wan_sources,
+                acknowledged,
+                now,
+            );
+            if actor.receipt_trust.as_ref().is_some_and(Authority::ready) {
+                actor.drive_wan_target_demands(network, &self.lane, self.epoch, now);
+            }
+            let offers = actor
+                .links
+                .as_mut()
+                .map_or_else(Box::default, |links| links.wan_offers(network));
+            if self
+                .local_wan_receipts
+                .iter()
+                .any(|ack| !offers.contains(ack))
+            {
+                self.sender.invalidate();
+            }
+            if self.local_wan_receipts != offers {
+                self.image_refresh.announce = true;
+            }
+            self.local_wan_receipts = offers;
+            let retired = self.wan_retired_labels();
+            if self.image_refresh.retired != retired {
+                self.image_refresh.announce |= !retired.is_empty();
+                self.image_refresh.retired = retired;
+            }
+        }
+    }
+
     fn accepts_direct_interest(&self, actor: &ControllerActor) -> bool {
-        self.mesh_outbound.is_none() && actor.receipt_trust.as_ref().is_some_and(Authority::ready)
+        self.network.is_some()
+            && self.mesh_outbound.is_none()
+            && actor.receipt_trust.as_ref().is_some_and(Authority::ready)
     }
 
     fn step(
@@ -1228,105 +1343,50 @@ impl Association {
         let session = if let Some(session) = self.session {
             session
         } else {
-            let session = match actor.open_ownership_peer(remote.0, remote.1, Some(self.network)) {
+            let session = match actor.open_ownership_peer(remote.0, remote.1, self.network) {
                 Ok(session) => session,
                 Err(error) => {
-                    tracing::debug!(?remote, ?error, "WAN ownership open rejected");
+                    tracing::debug!(?remote, ?error, "ownership open rejected");
                     return;
                 }
             };
-            tracing::debug!(?remote, "WAN ownership opened");
+            tracing::debug!(?remote, "ownership opened");
             self.session = Some(session);
             session
         };
         let Some(expires_at) = self.reply_deadline(now) else {
             return;
         };
-        if self.awaiting_wan_refresh {
-            // Existing media can drain on its bounded leases, but an expired
-            // receive must not be re-advertised on the replacement stream.
-            self.local_wan_receipts = actor
-                .links
-                .as_mut()
-                .map_or_else(Box::default, |links| links.wan_offers(self.network));
-        } else {
-            let sources = self
-                .remote_wan
-                .as_ref()
-                .map(|(deadline, image)| (*deadline, image.sources.as_ref()));
-            let regional_peer = self.mesh_outbound.as_ref().map(|_| mesh::Member {
-                node: remote.0,
-                generation: remote.1,
-            });
-            super::relay::reconcile_wan_receives(
-                actor,
-                self.network,
-                session,
-                regional_peer,
-                sources,
-                now,
-            );
-            let acknowledged = self
-                .remote_wan
-                .as_ref()
-                .map(|(deadline, image)| (*deadline, image.routes.as_ref()));
-            self.wan_sends.step(
-                actor,
-                self.network,
-                &self.exports,
-                &self.local_wan_sources,
-                acknowledged,
-                now,
-            );
-            if actor.receipt_trust.as_ref().is_some_and(Authority::ready) {
-                actor.drive_wan_target_demands(self.network, &self.lane, self.epoch, now);
-            }
-            let offers = actor
-                .links
-                .as_mut()
-                .map_or_else(Box::default, |links| links.wan_offers(self.network));
-            if self
-                .local_wan_receipts
-                .iter()
-                .any(|ack| !offers.contains(ack))
-            {
-                self.sender.invalidate();
-            }
-            if self.local_wan_receipts != offers {
-                self.wan_refresh.announce = true;
-            }
-            self.local_wan_receipts = offers;
-            let retired = self.wan_retired_labels();
-            if self.wan_refresh.retired != retired {
-                self.wan_refresh.announce |= !retired.is_empty();
-                self.wan_refresh.retired = retired;
-            }
-            if self.wan_refresh.announce
-                && now >= self.wan_refresh.announce_after
-                && self
-                    .lane
-                    .try_send(transfer::WAN_IMAGE_CHANGED.into(), expires_at)
-                    .is_ok()
-            {
-                self.wan_refresh.announce = false;
-                self.wan_refresh.announce_after =
-                    now.checked_add(WAN_REFRESH_MIN_INTERVAL).unwrap_or(now);
-            }
+        if let Some(network) = self.network {
+            self.refresh_media(actor, remote, session, network, now);
+        }
+        if !self.awaiting_wan_refresh
+            && self.image_refresh.announce
+            && now >= self.image_refresh.announce_after
+            && self
+                .lane
+                .try_send(transfer::IMAGE_CHANGED.into(), expires_at)
+                .is_ok()
+        {
+            self.image_refresh.announce = false;
+            self.image_refresh.announce_after =
+                now.checked_add(IMAGE_REFRESH_MIN_INTERVAL).unwrap_or(now);
         }
         self.flush_ownership_image(actor, now);
         let probe = self.accepts_direct_interest(actor)
             && self.send_direct_interests(actor, expires_at, now);
         // Schedule the local pull before responding to the peer's bulk window.
         // Both directions remain bounded even when media or the peer is stalled.
-        if self.wan_refresh.pull && now >= self.wan_refresh.pull_after {
-            self.wan_refresh.pull = false;
-            self.wan_refresh.pull_after = now.checked_add(WAN_REFRESH_MIN_INTERVAL).unwrap_or(now);
+        if self.image_refresh.pull && now >= self.image_refresh.pull_after {
+            self.image_refresh.pull = false;
+            self.image_refresh.pull_after =
+                now.checked_add(IMAGE_REFRESH_MIN_INTERVAL).unwrap_or(now);
             // A replacement grant may have invalidated the image in the current round.
             let _ = self.reader.start(now);
         } else if probe || (now >= self.refresh && !self.reader.pending(now)) {
             if probe {
-                self.wan_refresh.pull_after =
-                    now.checked_add(WAN_REFRESH_MIN_INTERVAL).unwrap_or(now);
+                self.image_refresh.pull_after =
+                    now.checked_add(IMAGE_REFRESH_MIN_INTERVAL).unwrap_or(now);
             }
             let _ = self.reader.start(now);
         }
@@ -1345,7 +1405,7 @@ impl Association {
                 .send(&self.lane, expires_at, &mut self.standby_cursor);
         }
         self.drain_control(actor, remote, session, last_revision, now);
-        if actor.regional_routing.is_none() {
+        if self.network.is_some() && actor.regional_routing.is_none() {
             self.drive_catalog_reads(actor, remote, expires_at, now);
         }
         if let Some(exchange) = &mut self.declarations {
@@ -1399,7 +1459,7 @@ impl ControllerActor {
         let remote = (remote, NonZeroU64::MIN);
         let mut peer = Peer::new(remote, Transport::CatalogFixture, None, now);
         let mut association = Association::new(
-            network,
+            Some(network),
             lane,
             Some(Exchange::new(roles.0, roles.1)),
             now,
@@ -1467,11 +1527,40 @@ impl ControllerActor {
         )
     }
 
+    pub(crate) fn add_ownership_peer(
+        &mut self,
+        spec: ReceiptPeer,
+        sessions: mpsc::Receiver<PeerControl>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.lifecycle
+                .member()
+                .and_then(|member| member.origin(spec.remote.0))
+                .is_some(),
+            "ownership peer has no provisioned Fabric origin"
+        );
+        self.register_receipt_peer(spec, Transport::Ownership(sessions), None)
+    }
+
     fn register_provisioned_peer<T>(
         &mut self,
         spec: ProvisionedPeer<T>,
         transport: Transport,
     ) -> anyhow::Result<()> {
+        let relay_from = spec.relay_from;
+        self.register_receipt_peer(spec.into(), transport, relay_from)
+    }
+
+    fn register_receipt_peer(
+        &mut self,
+        spec: ReceiptPeer,
+        transport: Transport,
+        relay_from: Option<NodeId>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            spec.authority_epoch != [0; 16],
+            "empty ownership authority epoch"
+        );
         let issuer = |(node, incarnation)| Issuer {
             trust_domain: spec.authority_epoch,
             node,
@@ -1525,7 +1614,7 @@ impl ControllerActor {
         self.provisioned_peers.push(Peer::new(
             spec.remote,
             transport,
-            spec.relay_from,
+            relay_from,
             Instant::now(),
         ));
         Ok(())
@@ -1576,7 +1665,9 @@ impl ControllerActor {
             if let Some(session) = old.session {
                 let _ = self.close_ownership_peer(session);
             }
-            self.close_link_peer(old.network);
+            if let Some(network) = old.network {
+                self.close_link_peer(network);
+            }
         }
         Ok(())
     }
@@ -1650,7 +1741,9 @@ impl ControllerActor {
                 if now >= *deadline || regional != upstream.mesh_outbound.is_some() {
                     continue;
                 }
-                let network = upstream.network;
+                let Some(network) = upstream.network else {
+                    continue;
+                };
                 for &source in &image.sources {
                     if advertisements.len() >= super::relay::LIMIT {
                         break;
@@ -1775,7 +1868,7 @@ impl ControllerActor {
             if withdrew {
                 outbound.sender.invalidate();
             }
-            outbound.wan_refresh.announce |= withdrew
+            outbound.image_refresh.announce |= withdrew
                 || advertisements.iter().any(|new| {
                     !outbound
                         .transit_advertisements

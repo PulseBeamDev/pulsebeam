@@ -26,6 +26,14 @@ impl Control {
         })
     }
 
+    /// Whether every pinned ownership peer has a current, unblocked claim
+    /// view. This is a readiness observation, not permission to admit a client.
+    pub async fn ownership_ready(&self) -> Result<bool, LinkError> {
+        let (reply, result) = oneshot::channel();
+        self.submit(ControllerCommand::InspectOwnership { reply })?;
+        result.await.map_err(|_| LinkError::Closed)
+    }
+
     /// Whether this exact publication currently qualifies for regional warm
     /// base protection at this node. False means not admitted for protection.
     /// This snapshot does not authorize a new subscription or switch paths.

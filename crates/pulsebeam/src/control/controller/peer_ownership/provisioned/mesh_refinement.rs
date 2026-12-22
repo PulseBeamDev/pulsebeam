@@ -39,7 +39,7 @@ async fn regional_mesh_adapter_edges() {
         .reserve_network_id()
         .unwrap();
     let (old, mut retired) = lane();
-    let mut assoc = Association::new(network, old, None, now, now);
+    let mut assoc = Association::new(Some(network), old, None, now, now);
     let mut local = mesh::Exchange::new(a, roles.0, now);
     let links = BTreeMap::from([(b, NonZeroU16::MIN)]);
     local.reconcile(links.clone(), now);

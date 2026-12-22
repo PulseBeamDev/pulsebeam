@@ -83,10 +83,10 @@ fn expired_or_superseded_round_cannot_apply_a_delayed_complete_image() {
 #[test]
 fn invalid_lengths_and_conflicting_duplicates_do_not_produce_an_image() {
     assert!(matches!(
-        Frame::decode(&WAN_IMAGE_CHANGED),
-        Some(Frame::WanImageChanged)
+        Frame::decode(&IMAGE_CHANGED),
+        Some(Frame::ImageChanged)
     ));
-    assert!(Frame::decode(&[VERSION, WAN_IMAGE_CHANGED[1], 0]).is_none());
+    assert!(Frame::decode(&[VERSION, IMAGE_CHANGED[1], 0]).is_none());
     let now = Instant::now();
     let mut reader = Reader::default();
     let mut sender = Sender::default();

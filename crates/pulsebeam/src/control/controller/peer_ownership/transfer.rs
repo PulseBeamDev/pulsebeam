@@ -12,7 +12,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const VERSION: u8 = 1;
 const PULL: u8 = 1;
 const CHUNK: u8 = 2;
-pub(super) const WAN_IMAGE_CHANGED: [u8; 2] = [VERSION, 3];
+pub(super) const IMAGE_CHANGED: [u8; 2] = [VERSION, 3];
 const HEADER: usize = 16;
 const CHUNK_BYTES: usize = CONTROL_FRAME_BYTES - HEADER;
 const WINDOW: usize = 8;
@@ -27,7 +27,7 @@ pub(super) struct Pull {
 pub(super) enum Frame<'a> {
     Pull(Pull),
     Chunk(Chunk<'a>),
-    WanImageChanged,
+    ImageChanged,
 }
 
 pub(super) struct Chunk<'a> {
@@ -46,8 +46,8 @@ impl<'a> Frame<'a> {
         if input.first().copied()? != VERSION || input.len() > CONTROL_FRAME_BYTES {
             return None;
         }
-        if input == WAN_IMAGE_CHANGED {
-            return Some(Self::WanImageChanged);
+        if input == IMAGE_CHANGED {
+            return Some(Self::ImageChanged);
         }
         let round = NonZeroU64::new(u64::from_be_bytes(read_int(input, 2)?))?;
         match input.get(1).copied()? {

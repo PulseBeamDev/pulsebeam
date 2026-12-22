@@ -21,7 +21,8 @@ pub(crate) const REGIONAL_FRAME_BYTES: usize =
 
 pub(crate) use config::MAX_PROVISIONED_PEERS;
 pub use config::{
-    EnrolledPeer, Options, ProvisionedPeer, RegionalControlConfig, ServerConfig, Topology,
+    EnrolledPeer, Options, ProvisionedPeer, ReceiptPeer, RegionalControlConfig, ServerConfig,
+    Topology,
 };
 #[cfg(not(all(test, feature = "cluster-tests")))]
 pub(crate) use hierarchy::MAX_CATALOG_MEMBERS;

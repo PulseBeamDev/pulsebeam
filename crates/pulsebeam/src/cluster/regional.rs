@@ -229,21 +229,18 @@ pub(crate) enum Adjacency {
 struct TlsFiles {
     identity: transport::Identity,
     ca_pem: Vec<u8>,
-    peer_leaf: Option<Box<[u8]>>,
+    peer_leaf: Box<[u8]>,
 }
 
 #[cfg(not(all(test, feature = "cluster-tests")))]
-fn read_tls(config: &RegionalControlConfig, pin_leaf: bool) -> anyhow::Result<TlsFiles> {
+fn read_tls(config: &RegionalControlConfig) -> anyhow::Result<TlsFiles> {
     let identity = transport::Identity::from_pem(
         read_identity_file(&config.certificate_pem)?,
         read_identity_file(&config.private_key_pem)?,
     );
     let ca_pem = read_identity_file(&config.peer_ca_pem)?;
-    let peer_leaf = if pin_leaf {
-        Some(read_identity_file(&config.peer_certificate_der)?.into_boxed_slice())
-    } else {
-        None
-    };
+    let peer_leaf = read_identity_file(&config.peer_certificate_der)?.into_boxed_slice();
+    anyhow::ensure!(!peer_leaf.is_empty(), "neighbor TLS leaf pin is empty");
     Ok(TlsFiles {
         identity,
         ca_pem,
@@ -272,37 +269,7 @@ impl Adjacency {
         } else {
             Binding::new(&config.region, identities.0, identities.1)?
         };
-        let (
-            TlsFiles {
-                identity,
-                ca_pem,
-                peer_leaf,
-            },
-            config,
-        ) = task::spawn_blocking(move || {
-            let files = read_tls(&config, !initiator)?;
-            Ok::<_, anyhow::Error>((files, config))
-        })
-        .await??;
-        let ca = transport::Certificate::from_pem(ca_pem);
-        if let Some(peer_certificate) = peer_leaf {
-            let listen = RegionalControlConfig::ipv6(config.listen, true)?;
-            let listener =
-                NeighborListener::bind(listen, identity, ca, Handshake::Exact(binding)).await?;
-            Ok(Self::Listen {
-                listener: Box::new(listener),
-                peer_certificate,
-            })
-        } else {
-            let endpoint = RegionalControlConfig::ipv6(config.endpoint, false)?;
-            Ok(Self::Dial(Box::new(NeighborDialer::new(
-                endpoint,
-                config.peer_name,
-                DialTrust::Provisioned(ca),
-                identity,
-                Handshake::Exact(binding),
-            )?)))
-        }
+        Self::open_pinned(config, initiator, Handshake::Exact(binding)).await
     }
 
     pub(crate) async fn open_boot(
@@ -341,8 +308,16 @@ impl Adjacency {
                 media_leaf,
             },
         });
+        Self::open_pinned(config, dial, handshake).await
+    }
+
+    async fn open_pinned(
+        config: RegionalControlConfig,
+        dial: bool,
+        handshake: Handshake,
+    ) -> anyhow::Result<Self> {
         let (files, config) = task::spawn_blocking(move || {
-            let files = read_tls(&config, true)?;
+            let files = read_tls(&config)?;
             Ok::<_, anyhow::Error>((files, config))
         })
         .await??;
@@ -351,15 +326,12 @@ impl Adjacency {
             ca_pem,
             peer_leaf,
         } = files;
-        let peer_leaf = peer_leaf
-            .filter(|cert| !cert.is_empty())
-            .context("neighbor TLS leaf pin is empty")?;
         if dial {
             let endpoint = RegionalControlConfig::ipv6(config.endpoint, false)?;
             Ok(Self::Dial(Box::new(NeighborDialer::new(
                 endpoint,
                 config.peer_name,
-                DialTrust::Pinned {
+                DialTrust {
                     ca_pem,
                     server_leaf: peer_leaf,
                 },
@@ -495,12 +467,9 @@ impl NeighborListener {
     }
 }
 
-enum DialTrust {
-    Provisioned(transport::Certificate),
-    Pinned {
-        ca_pem: Vec<u8>,
-        server_leaf: Box<[u8]>,
-    },
+struct DialTrust {
+    ca_pem: Vec<u8>,
+    server_leaf: Box<[u8]>,
 }
 
 #[derive(Clone)]
@@ -524,19 +493,7 @@ impl NeighborDialer {
             .domain_name(expected_name)
             .identity(identity)
             .timeout(HANDSHAKE_TIMEOUT);
-        let endpoint = match trust {
-            DialTrust::Provisioned(ca) => {
-                anyhow::ensure!(
-                    matches!(handshake, Handshake::Exact(_)),
-                    "boot negotiation requires an exact TLS leaf pin"
-                );
-                endpoint.tls_config(tls.ca_certificate(ca))?
-            }
-            DialTrust::Pinned {
-                ca_pem,
-                server_leaf,
-            } => pinned_tls::configure(endpoint, tls, &ca_pem, server_leaf)?,
-        };
+        let endpoint = pinned_tls::configure(endpoint, tls, &trust.ca_pem, trust.server_leaf)?;
         Ok(Self {
             endpoint,
             handshake,
@@ -973,7 +930,7 @@ mod tests {
                 NeighborDialer::new(
                     remote,
                     name.to_owned(),
-                    DialTrust::Pinned {
+                    DialTrust {
                         ca_pem: ca_pem.clone(),
                         server_leaf,
                     },
@@ -987,7 +944,10 @@ mod tests {
                 NeighborDialer::new(
                     "[::ffff:127.0.0.1]:1".parse().unwrap(),
                     "neighbor.test".to_owned(),
-                    DialTrust::Provisioned(ca.clone()),
+                    DialTrust {
+                        ca_pem: ca_pem.clone(),
+                        server_leaf: server_der.clone()
+                    },
                     client_identity.clone(),
                     Handshake::Exact(client_binding.clone()),
                 )
@@ -1193,7 +1153,7 @@ mod tests {
                 NeighborDialer::new(
                     remote,
                     "neighbor.test".into(),
-                    DialTrust::Pinned {
+                    DialTrust {
                         ca_pem: ca_pem.clone(),
                         server_leaf: server_der.clone(),
                     },

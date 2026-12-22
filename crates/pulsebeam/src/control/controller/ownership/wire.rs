@@ -22,6 +22,14 @@ use crate::{
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ClaimImage {
+    revision: NonZeroU64,
+    authority: Checkpoint,
+    endpoints: Box<[EndpointImage]>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WanImage {
     revision: NonZeroU64,
     authority: Checkpoint,
@@ -176,7 +184,50 @@ pub(in crate::control) fn encode_wan(
     }
     validate_wan_sources(&routes.sources, snapshot)?;
     validate_retirements(&routes.retired)?;
-    let endpoints = snapshot
+    write_image(&WanImage {
+        revision,
+        authority,
+        endpoints: endpoint_images(snapshot),
+        wan_routes: routes.offers,
+        wan_sources: routes
+            .sources
+            .into_vec()
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        wan_retired: routes.retired,
+    })
+}
+
+pub(in crate::control) fn encode_claims(
+    revision: NonZeroU64,
+    authority: Checkpoint,
+    snapshot: &Snapshot,
+) -> Result<Vec<u8>, Error> {
+    validate(snapshot)?;
+    write_image(&ClaimImage {
+        revision,
+        authority,
+        endpoints: endpoint_images(snapshot),
+    })
+}
+
+pub(in crate::control) fn decode_claims(
+    data: &[u8],
+) -> Result<(NonZeroU64, Checkpoint, Snapshot), Error> {
+    if data.len() > MAX_IMAGE_BYTES {
+        return Err(Error::Capacity);
+    }
+    let image: ClaimImage = serde_json::from_slice(data).map_err(|_| Error::Invalid)?;
+    Ok((
+        image.revision,
+        image.authority,
+        decode_endpoints(image.endpoints)?,
+    ))
+}
+
+fn endpoint_images(snapshot: &Snapshot) -> Box<[EndpointImage]> {
+    snapshot
         .iter()
         .map(|(key, fact)| EndpointImage {
             project: key.room.project,
@@ -191,24 +242,12 @@ pub(in crate::control) fn encode_wan(
                 .map(PublicationImage::from_fact)
                 .collect(),
         })
-        .collect();
+        .collect()
+}
+
+fn write_image(image: &impl Serialize) -> Result<Vec<u8>, Error> {
     let mut bytes = ImageWriter(Vec::new());
-    let result = serde_json::to_writer(
-        &mut bytes,
-        &WanImage {
-            revision,
-            authority,
-            endpoints,
-            wan_routes: routes.offers,
-            wan_sources: routes
-                .sources
-                .into_vec()
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-            wan_retired: routes.retired,
-        },
-    );
+    let result = serde_json::to_writer(&mut bytes, image);
     result.map_err(|error| {
         if error.is_io() {
             Error::Capacity
@@ -860,6 +899,31 @@ mod tests {
         assert!(matches!(
             decode_wan(&serde_json::to_vec(&unscoped).unwrap()),
             Err(Error::Invalid)
+        ));
+    }
+
+    #[test]
+    fn ownership_cut_carries_no_route_or_media_authority() {
+        let snapshot = snapshot();
+        let bytes = encode_claims(NonZeroU64::MIN, authority(), &snapshot).unwrap();
+        let (revision, _, endpoints) = decode_claims(&bytes).unwrap();
+        assert_eq!(revision, NonZeroU64::MIN);
+        assert_eq!(endpoints, snapshot);
+        let fields: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(fields.as_object().unwrap().len(), 3);
+        assert!(decode_wan(&bytes).is_err());
+        let wan = encode(
+            NonZeroU64::MIN,
+            authority(),
+            &snapshot,
+            WanRoutes::default(),
+        )
+        .unwrap();
+        assert!(decode_claims(&wan).is_err());
+        assert!(decode_claims(&bytes[..bytes.len() - 1]).is_err());
+        assert!(matches!(
+            decode_claims(&vec![0; MAX_IMAGE_BYTES + 1]),
+            Err(Error::Capacity)
         ));
     }
 

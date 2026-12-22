@@ -363,30 +363,34 @@ impl DataLeg {
     }
 
     async fn ready(&self) -> Result<()> {
-        pulsebeam_runtime::try_join!(publisher_ready(&self.sender), async {
-            let updates = self
-                .receiver
-                .updates()
-                .map_err(|_| anyhow!("DATA receiver observer limit"))?;
-            while let Some(state) = updates
-                .next()
-                .map_err(|_| anyhow!("concurrent DATA receiver observation"))?
-                .await
-            {
-                ensure!(
-                    state.error.is_none()
-                        && state.execution_error.is_none()
-                        && state.terminal_error.is_none(),
-                    "DATA receiver was rejected: {state:?}"
-                );
-                if state.execution == PublicationExecution::Installed {
-                    return Ok(());
-                }
-            }
-            bail!("DATA receiver closed before installation");
-        })?;
+        pulsebeam_runtime::try_join!(
+            publisher_ready(&self.sender),
+            receiver_ready(&self.receiver)
+        )?;
         Ok(())
     }
+}
+
+async fn receiver_ready(receiver: &DataReceiver) -> Result<()> {
+    let updates = receiver
+        .updates()
+        .map_err(|_| anyhow!("DATA receiver observer limit"))?;
+    while let Some(state) = updates
+        .next()
+        .map_err(|_| anyhow!("concurrent DATA receiver observation"))?
+        .await
+    {
+        ensure!(
+            state.error.is_none()
+                && state.execution_error.is_none()
+                && state.terminal_error.is_none(),
+            "DATA receiver was rejected: {state:?}"
+        );
+        if state.execution == PublicationExecution::Installed {
+            return Ok(());
+        }
+    }
+    bail!("DATA receiver closed before installation");
 }
 
 async fn ready(

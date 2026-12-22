@@ -71,7 +71,7 @@ pub struct Host {
     authority: RefCell<rotation::Authority>,
     routers: BTreeMap<u64, RefCell<Routing>>,
     links: BTreeMap<(u64, u64), Link>,
-    _boot: MemberBoot,
+    boot: MemberBoot,
 }
 
 /// A controller can outlive cancellation of the member driver.
@@ -187,7 +187,7 @@ impl Plan {
             started: Cell::new(false),
             withdrawal_serial: Cell::new(0),
             authority: RefCell::new(rotation::Authority::new(self)),
-            _boot: boot,
+            boot,
         })
     }
 }
@@ -196,9 +196,8 @@ impl Host {
     fn owner(&self, id: u64) -> Result<&RefCell<Routing>, Error> {
         self.routers.get(&id).ok_or(Error::UnexpectedRecord)
     }
-    #[cfg(all(test, not(any(feature = "sim", feature = "cluster-tests"))))]
-    pub(crate) fn fixture_boot(&self) -> &MemberBoot {
-        &self._boot
+    pub fn boot(&self) -> &MemberBoot {
+        &self.boot
     }
 
     pub fn router(&self, id: Id) -> Option<Ref<'_, Routing>> {

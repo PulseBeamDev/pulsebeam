@@ -1029,7 +1029,7 @@ async fn exercise_member_data_match(
     let (mut release, mut changes) =
         crate::control::controller::ControllerActor::fixture_remote_subscriptions(
             leaf.registrar().unwrap(),
-            origin.fixture_boot(),
+            origin.boot(),
             track,
             fixture.receiver(),
             reports,
@@ -3405,7 +3405,7 @@ async fn exercise_remote_rtp(
     let (mut release, mut changes) =
         crate::control::controller::ControllerActor::fixture_remote_subscriptions(
             leaf.registrar().unwrap(),
-            origin.fixture_boot(),
+            origin.boot(),
             &source,
             path.receiver(),
             reports,
