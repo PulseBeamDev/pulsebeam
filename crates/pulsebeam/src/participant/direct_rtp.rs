@@ -278,7 +278,7 @@ impl Inbox {
     ) -> Option<Match> {
         self.bindings
             .values()
-            .find(|binding| binding.authority.grant().same_grant(grant))
+            .find(|binding| binding.authority.grant().belongs_to(grant))
             .map(|binding| binding.authority.clone())
     }
 
@@ -336,6 +336,9 @@ impl Inbox {
     }
 
     pub(super) fn install(&mut self, binding: Binding) {
+        if binding.authority.grant().imported() {
+            self.sink.changed();
+        }
         self.bindings.insert(binding.authority.id(), binding);
     }
 
@@ -481,16 +484,24 @@ impl Inbox {
             let Some(delivery) = self.held.take().or_else(|| self.subscriber.try_receive()) else {
                 break;
             };
-            let Some(binding) = self.bindings.get_mut(&delivery.authority.id()) else {
-                continue;
-            };
             let Some(expires) = delivery.packet.live_deadline() else {
                 continue;
             };
-            if now >= expires
-                || !delivery.authority.is_live_at(unix_now)
-                || !owner.direct_native_rtp_active(&delivery.authority)
+            if now >= expires || !delivery.authority.is_live_at(unix_now) {
+                continue;
+            }
+            let binding = self.bindings.get_mut(&delivery.authority.id());
+            // A worker may publish after this turn drained lifecycle changes.
+            // The import was queued first, but media travels in another FIFO.
+            if delivery.authority.grant().imported() && binding.as_ref().is_none_or(|b| !b.reported)
             {
+                self.wake.wake_by_ref();
+                return Some(self.hold(delivery, expires));
+            }
+            let Some(binding) = binding else {
+                continue;
+            };
+            if !owner.direct_native_rtp_active(&delivery.authority) {
                 continue;
             }
             // Another worker can publish after this endpoint turn sampled its clock.

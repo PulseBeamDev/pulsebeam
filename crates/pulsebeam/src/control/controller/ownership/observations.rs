@@ -130,6 +130,34 @@ impl PublicationFact {
         ))
     }
 
+    pub(in crate::control::controller) fn member_emission(
+        &self,
+    ) -> Option<crate::fabric::Emission> {
+        use pulsebeam_core::fabric::{ExtensionKind::*, Profile};
+        let (_, profile) = self.wan_rtp_publication()?;
+        let extensions: &[_] = match profile {
+            Profile::Opus => &[AudioLevel, AbsoluteCaptureTime],
+            Profile::H264 | Profile::Av1 => &[
+                DependencyDescriptor,
+                AbsoluteCaptureTime,
+                VideoOrientation,
+                VideoLayersAllocation,
+                VideoContentType,
+                ColorSpace,
+                PlayoutDelay,
+            ],
+            _ => return None,
+        };
+        let emission = crate::fabric::Emission::new(profile, extensions)?;
+        if profile == Profile::Av1
+            && matches!(self.descriptor.kind.as_ref(), Some(track::Kind::Video(v)) if v.guarantees_video_dd)
+        {
+            emission.with_required_av1_dd()
+        } else {
+            Some(emission)
+        }
+    }
+
     pub(crate) fn media_track(
         &self,
         endpoint: EndpointKey,
@@ -546,9 +574,34 @@ impl Observations {
         eligible: impl Fn(ClaimRank) -> bool,
         replica_peer: impl Fn(NetworkId) -> bool,
     ) -> Option<(NetworkId, &EndpointFact)> {
-        let mut winner: Option<(Option<NetworkId>, &EndpointFact)> = None;
+        let (_, origin, fact) = self.winner(endpoint, now, eligible, replica_peer)?;
+        Some((origin.network?, fact))
+    }
+
+    pub(in crate::control::controller) fn member_owner(
+        &self,
+        endpoint: EndpointKey,
+        now: Instant,
+        eligible: impl Fn(ClaimRank) -> bool,
+    ) -> Option<(NodeId, &EndpointFact)> {
+        let (member, _, fact) = self.winner(endpoint, now, eligible, |_| false)?;
+        Some((member, fact))
+    }
+
+    fn winner(
+        &self,
+        endpoint: EndpointKey,
+        now: Instant,
+        eligible: impl Fn(ClaimRank) -> bool,
+        replica_peer: impl Fn(NetworkId) -> bool,
+    ) -> Option<(NodeId, &Origin, &EndpointFact)> {
+        let mut winner: Option<(NodeId, &Origin, &EndpointFact)> = None;
         let mut tied = false;
-        for origin in self.origins.values().filter(|origin| origin.is_fresh(now)) {
+        for (&node, origin) in self
+            .origins
+            .iter()
+            .filter(|(_, origin)| origin.is_fresh(now))
+        {
             let Some(fact) = origin.endpoints.get(&endpoint) else {
                 continue;
             };
@@ -556,20 +609,19 @@ impl Observations {
                 continue;
             }
             match winner {
-                Some((_, current)) if current.claim > fact.claim => continue,
-                Some((current_peer, current)) if current.claim == fact.claim => {
+                Some((_, _, current)) if current.claim > fact.claim => continue,
+                Some((_, current_peer, current)) if current.claim == fact.claim => {
                     tied |= current != fact
-                        || !current_peer.is_some_and(&replica_peer)
+                        || !current_peer.network.is_some_and(&replica_peer)
                         || !origin.network.is_some_and(&replica_peer);
                 }
                 _ => {
-                    winner = Some((origin.network, fact));
+                    winner = Some((node, origin, fact));
                     tied = false;
                 }
             }
         }
-        let (network, fact) = winner?;
-        (!tied).then_some((network?, fact))
+        if tied { None } else { winner }
     }
 
     pub(crate) fn network_fact(
@@ -992,6 +1044,10 @@ mod tests {
                 assert_eq!(
                     selected(&view),
                     Some(networks[if step == 0 { index } else { 0 }])
+                );
+                assert_eq!(
+                    view.member_owner(alice, now, |_| true).map(|(id, _)| id),
+                    (step == 0).then_some(peers[index])
                 );
             }
             assert!(view.ingress(alice, now, |_| true, |_| false).is_none());

@@ -3477,6 +3477,89 @@ mod replacement_tests {
         actor_with_sockets(1)
     }
 
+    impl ControllerActor {
+        #[cfg(not(feature = "sim"))]
+        pub(crate) fn fixture_remote_subscriptions(
+            registrar: crate::cluster::fabric::provision::Registrar,
+            boot: &crate::cluster::MemberBoot,
+            track: &crate::track::Track,
+            receiver: &crate::participant::Connection,
+            reports: VecDeque<EndpointEvent>,
+        ) -> (impl FnMut(u64) + use<>, crate::socket::endpoint::Inbox) {
+            use ownership::observations::{EndpointFact, PublicationFact};
+            use std::num::NonZeroU64;
+            let mut owner = actor();
+            owner.lifecycle = TrackLifecycle::with_publishers(Some(registrar));
+            let registry = &mut owner.core.registry;
+            let meta = track.meta();
+            let endpoint = EndpointKey {
+                room: meta.room,
+                participant: meta.origin,
+            };
+            let connection = receiver.connection_id;
+            registry
+                .commit_candidate(
+                    receiver.participant_id,
+                    meta.room,
+                    crate::SocketBinding::new(SocketId::new(0), 2),
+                    connection,
+                    SignalingProtocol::State,
+                )
+                .unwrap();
+            let inbox = registry.capture(connection);
+            let now = Instant::now();
+            let session = owner
+                .peer_ownership
+                .open(
+                    boot.node_id(),
+                    NonZeroU64::new(boot.generation()).unwrap(),
+                    None,
+                )
+                .unwrap();
+            let fact = EndpointFact {
+                claim: ownership::ClaimRank::root(meta.connection_id),
+                publications: Box::new([PublicationFact::from_track(track).unwrap()]),
+            };
+            owner
+                .peer_ownership
+                .snapshot(
+                    session,
+                    NonZeroU64::MIN,
+                    Box::new([(endpoint, fact)]),
+                    now,
+                    now + Duration::from_secs(30),
+                )
+                .unwrap();
+            owner.reconcile_peer_sources(endpoint, now);
+            assert!(
+                owner
+                    .lifecycle
+                    .source_for_connection(meta.room, connection, meta.id, &owner.core.registry)
+                    .is_some()
+            );
+            for event in reports {
+                if let EndpointEvent::OwnedSubscriptionSet { request } = event {
+                    let outcome = owner
+                        .lifecycle
+                        .set_owned_subscription(connection, request, &owner.core.registry)
+                        .unwrap();
+                    owner.publish_track_lifecycle(outcome);
+                }
+            }
+            let room = meta.room;
+            (
+                move |reference| {
+                    let outcome = owner
+                        .lifecycle
+                        .unsubscribe_owned(room, connection, reference, &owner.core.registry)
+                        .unwrap();
+                    owner.publish_track_lifecycle(outcome);
+                },
+                inbox,
+            )
+        }
+    }
+
     pub(super) struct OriginFixture {
         _actor: crate::fabric::PublicationActor,
         _publisher: crate::fabric::Publisher,

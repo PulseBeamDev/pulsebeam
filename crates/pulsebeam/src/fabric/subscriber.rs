@@ -1,4 +1,8 @@
-use crate::cluster::fabric::provision::{InterestLease, LocalSubscription, Registration};
+use crate::cluster::fabric::{
+    edge::{Grant, Publication},
+    interest::Selector,
+    provision::{InterestLease, LocalSubscription, PreparedInterest, Registrar, Registration},
+};
 use std::{
     cell::{Cell, OnceCell},
     collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
@@ -31,6 +35,7 @@ struct Interest {
 
 enum Admission {
     Installed(OutputCutoff),
+    Import(Subscriber),
     Refused,
 }
 
@@ -57,6 +62,76 @@ impl Attempt {
                 pending.install(cutoff)
             })
             .is_ok()
+    }
+}
+
+pub(crate) struct Remote {
+    pending: Pending,
+    interest: PreparedInterest,
+    publication: Publication,
+    pub(crate) emission: super::Emission,
+}
+
+impl Remote {
+    pub(crate) fn grant(&self) -> &Subscriber {
+        &self.pending.grant
+    }
+
+    pub(crate) fn submit(
+        self,
+        control: super::Control,
+        sink: super::Sink,
+        offer: impl Fn(super::Match) -> bool + Send + 'static,
+    ) {
+        let Self {
+            pending,
+            interest,
+            publication,
+            emission,
+        } = self;
+        let key = pending.grant.publication();
+        let target = pending.grant.target();
+        let factory = control.clone();
+        let _ = interest.submit(move |_| {
+            let selector = Selector::new(
+                publication.namespace.clone(),
+                publication.key.clone(),
+                Some(publication.id),
+            )?;
+            // The subscription survives supply changes, while each imported
+            // writer borrows a separate, non-transferable routing cutoff.
+            let grant = pending.grant.clone();
+            Grant::subscribe(selector, target, u32::MAX, move |_| pending.grant.is_live())
+                .with_import(
+                    publication,
+                    move |incarnation| {
+                        super::Import::new(&factory, key, emission, incarnation, None)
+                    },
+                    move |owner, cutoff| {
+                        let source = owner.publisher().origin();
+                        if source.emission() != emission || !grant.is_live() {
+                            return false;
+                        }
+                        let child = Subscriber::for_output(key.kind(), cutoff);
+                        if child
+                            .0
+                            .routed
+                            .set(Admission::Import(grant.clone()))
+                            .is_err()
+                        {
+                            return false;
+                        }
+                        let Some(authority) = control.try_install(source, &sink, child) else {
+                            return false;
+                        };
+                        if !offer(authority.clone()) {
+                            authority.revoke();
+                            return false;
+                        }
+                        true
+                    },
+                )
+        });
     }
 }
 
@@ -155,6 +230,15 @@ impl Subscriber {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
     }
 
+    pub(crate) fn belongs_to(&self, owner: &Self) -> bool {
+        self.same_grant(owner)
+            || matches!(self.0.routed.get(),Some(Admission::Import(parent)) if parent.same_grant(owner))
+    }
+
+    pub(crate) fn imported(&self) -> bool {
+        matches!(self.0.routed.get(), Some(Admission::Import(_)))
+    }
+
     pub(crate) fn publication(&self) -> PublicationKey {
         PublicationKey::new(self.0.kind, self.0.cutoff.publication())
     }
@@ -178,6 +262,7 @@ impl Subscriber {
             && match self.0.routed.get() {
                 None => true,
                 Some(Admission::Installed(cutoff)) => cutoff.is_live(),
+                Some(Admission::Import(parent)) => parent.is_live(),
                 Some(Admission::Refused) => false,
             }
     }
@@ -205,11 +290,11 @@ pub(crate) struct Change {
 }
 
 impl Interests {
-    pub(crate) fn route_local(
+    fn reserve<T>(
         &self,
-        registration: &Registration,
         grant: &Subscriber,
-    ) -> Option<Attempt> {
+        prepare: impl FnOnce(NonZeroU64) -> (InterestLease, T),
+    ) -> Option<T> {
         let entry = self
             .active
             .get(&grant.publication())?
@@ -219,8 +304,43 @@ impl Interests {
         }
         let handle = NonZeroU64::new(self.next_handle.get().checked_add(1)?)?;
         self.next_handle.set(handle.get());
-        let (lease, subscription) = registration.prepare_local(handle, grant.target());
+        let (lease, subscription) = prepare(handle);
         entry.member.set(lease).ok()?;
+        Some(subscription)
+    }
+
+    pub(crate) fn route_remote(
+        &self,
+        registrar: &Registrar,
+        grant: &Subscriber,
+        publication: &Publication,
+        emission: super::Emission,
+    ) -> Option<Remote> {
+        if publication.id != grant.publication().publication_id()
+            || emission.profile() != publication.profile
+            || !emission.fits(grant.publication().kind())
+        {
+            return None;
+        }
+        Some(Remote {
+            interest: self.reserve(grant, |handle| registrar.prepare(handle))?,
+            pending: Pending {
+                grant: grant.clone(),
+                reserved: None,
+            },
+            publication: publication.clone(),
+            emission,
+        })
+    }
+
+    pub(crate) fn route_local(
+        &self,
+        registration: &Registration,
+        grant: &Subscriber,
+    ) -> Option<Attempt> {
+        let subscription = self.reserve(grant, |handle| {
+            registration.prepare_local(handle, grant.target())
+        })?;
         Some(Attempt {
             pending: Pending {
                 grant: grant.clone(),

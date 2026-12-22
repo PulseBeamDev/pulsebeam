@@ -73,6 +73,15 @@ impl Control {
             },
         )
     }
+    pub(crate) fn offer_import(&self, authority: crate::fabric::Match) -> bool {
+        self.changes
+            .try_send(Changes {
+                first: EndpointChange::Import(authority),
+                rest: Vec::new(),
+            })
+            .is_ok()
+    }
+
     pub(crate) fn offer(&self, change: EndpointChange) {
         self.offer_all(std::iter::once(change));
     }

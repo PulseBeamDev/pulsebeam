@@ -210,9 +210,53 @@ struct LocalPublication {
     registration: Option<crate::cluster::fabric::provision::Registration>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ingress {
+    Peer(pulsebeam_link::NetworkId),
+    Member(crate::cluster::fabric::provision::Id, Emission),
+}
+
+impl From<pulsebeam_link::NetworkId> for Ingress {
+    fn from(peer: pulsebeam_link::NetworkId) -> Self {
+        Self::Peer(peer)
+    }
+}
+
+impl Ingress {
+    fn peer(self) -> Option<pulsebeam_link::NetworkId> {
+        match self {
+            Self::Peer(peer) => Some(peer),
+            Self::Member(..) => None,
+        }
+    }
+
+    fn publication(self, track: &Track) -> Option<crate::cluster::fabric::edge::Publication> {
+        let Self::Member(router, emission) = self else {
+            return None;
+        };
+        let name = super::topology::named_track(track)?.in_project(track.meta().room.project);
+        let crate::cluster::fabric::routing::Input::Publish {
+            id,
+            namespace,
+            key,
+            profile,
+        } = name.publish(track.id(), emission.profile())?
+        else {
+            return None;
+        };
+        Some(crate::cluster::fabric::edge::Publication {
+            id,
+            namespace,
+            key,
+            profile,
+            origin: router.0.get(),
+        })
+    }
+}
+
 pub(crate) struct TrackLifecycle {
     topology: TrackTopology,
-    ingress: HashMap<TrackAncestry, pulsebeam_link::NetworkId>,
+    ingress: HashMap<TrackAncestry, Ingress>,
     transit: HashSet<TrackAncestry>,
     routed_ingress: HashMap<TrackAncestry, RoutedIngress>,
     publishers: Option<crate::cluster::fabric::provision::Registrar>,
@@ -401,12 +445,23 @@ impl TrackLifecycle {
         Some(outcome)
     }
 
+    pub(super) fn member(&self) -> Option<&crate::cluster::fabric::provision::Registrar> {
+        self.publishers.as_ref()
+    }
+
     pub(super) fn publish_ingress(
         &mut self,
         track: Track,
-        peer: pulsebeam_link::NetworkId,
+        peer: impl Into<Ingress>,
         registry: &RoomRegistry,
     ) -> Option<TrackLifecycleOutcome> {
+        let peer = peer.into();
+        if let Ingress::Member(..) = peer {
+            self.member()?;
+            peer.publication(&track)?;
+        } else if self.member().is_some() {
+            return None;
+        }
         let identity = TrackAncestry::from_track(&track);
         if let Some(routed) = self.routed_ingress.get_mut(&identity)
             && routed.receivers.is_some()
@@ -439,6 +494,10 @@ impl TrackLifecycle {
             room: identity.room_id,
             participant: identity.publisher,
         };
+        if self.member().is_some() {
+            return None;
+        }
+        let peer = Ingress::Peer(peer);
         if registry.get_endpoint(endpoint).is_some() || (receivers.is_empty() && !transit) {
             return self.withdraw_routed_ingress(endpoint, identity.publication_id, registry);
         }
@@ -478,7 +537,7 @@ impl TrackLifecycle {
             publication_id: publication,
         };
         self.routed_ingress.contains_key(&identity)
-            && self.ingress.get(&identity) == Some(&peer)
+            && self.ingress.get(&identity) == Some(&Ingress::Peer(peer))
             && self
                 .topology
                 .track(identity)
@@ -544,7 +603,7 @@ impl TrackLifecycle {
     ) -> Option<TrackLifecycleOutcome> {
         let identity = TrackAncestry::from_track(self.topology.source(room, publication)?);
         if self.routed_ingress.contains_key(&identity)
-            || self.ingress.get(&identity) != Some(&upstream)
+            || self.ingress.get(&identity) != Some(&Ingress::Peer(upstream))
             || self.transit.contains(&identity) == enabled
         {
             return None;
@@ -568,17 +627,27 @@ impl TrackLifecycle {
             Some((
                 identity.room_id,
                 identity.publication_id,
-                *self.ingress.get(identity)?,
+                self.ingress.get(identity)?.peer()?,
             ))
         })
     }
 
+    pub(super) fn imported_sources(
+        &self,
+        endpoint: EndpointKey,
+    ) -> impl Iterator<Item = (&Track, Ingress)> {
+        self.topology
+            .sources_by_publisher(endpoint, None)
+            .filter_map(|track| Some((track, self.direct_source(track)?)))
+    }
+
+    #[cfg(test)]
     pub(super) fn ingress_sources(
         &self,
         endpoint: EndpointKey,
     ) -> impl Iterator<Item = (&Track, pulsebeam_link::NetworkId)> {
-        self.ingress_candidates(endpoint, None)
-            .filter_map(|(track, network)| Some((track, network?)))
+        self.imported_sources(endpoint)
+            .filter_map(|(track, source)| Some((track, source.peer()?)))
     }
 
     pub(super) fn ingress_candidates(
@@ -592,6 +661,10 @@ impl TrackLifecycle {
     }
 
     pub(super) fn direct_ingress(&self, track: &Track) -> Option<pulsebeam_link::NetworkId> {
+        self.direct_source(track)?.peer()
+    }
+
+    fn direct_source(&self, track: &Track) -> Option<Ingress> {
         let identity = TrackAncestry::from_track(track);
         self.ingress.get(&identity).copied().filter(|_| {
             !self
@@ -607,7 +680,7 @@ impl TrackLifecycle {
         publication: PublicationKey,
     ) -> Option<pulsebeam_link::NetworkId> {
         let track = self.topology.source(room, publication)?;
-        self.ingress.get(&TrackAncestry::from_track(track)).copied()
+        self.ingress.get(&TrackAncestry::from_track(track))?.peer()
     }
 
     pub(super) fn import_scope(
@@ -624,7 +697,7 @@ impl TrackLifecycle {
 
     fn ingress_scope(&self, identity: TrackAncestry) -> Option<super::link::wan::ImportScope> {
         Some(super::link::wan::ImportScope {
-            ingress: *self.ingress.get(&identity)?,
+            ingress: self.ingress.get(&identity)?.peer()?,
             publication: identity.publication_id,
             room: identity.room_id,
             publisher: self.topology.track(identity)?.meta().connection_id,
@@ -1240,7 +1313,27 @@ impl TrackLifecycle {
         let receipts = (!change.closed.is_empty() && native_origin)
             .then(|| self.draining.entry(publication_id).or_default());
         stager.revoke(change.closed, receipts);
-        if imported {
+        if let Some(ingress @ Ingress::Member(_, emission)) = self.ingress.get(&identity).copied() {
+            if let (Some(registrar), Some(publication)) =
+                (self.member(), ingress.publication(track))
+            {
+                for grant in change.opened {
+                    if let Some(endpoint) = registry.control(grant.connection())
+                        && let Some(remote) = self.fabric_subscribers.route_remote(
+                            registrar,
+                            &grant,
+                            &publication,
+                            emission,
+                        )
+                    {
+                        endpoint.offer(crate::socket::participants::EndpointChange::PrepareImport(
+                            Box::new(remote),
+                            endpoint.clone(),
+                        ));
+                    }
+                }
+            }
+        } else if imported {
             stager.operations.extend(
                 change
                     .opened

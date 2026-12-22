@@ -22,6 +22,11 @@ pub(crate) enum EndpointChange {
         input: crate::participant::DirectInput,
         grant: Subscriber,
     },
+    PrepareImport(
+        Box<crate::fabric::subscriber::Remote>,
+        super::endpoint::Control,
+    ),
+    Import(crate::fabric::Match),
     Fence(WriterFence),
 }
 
@@ -38,7 +43,7 @@ impl WriterFence {
                     frame
                         .grant
                         .as_ref()
-                        .is_some_and(|current| current.same_grant(&grant))
+                        .is_some_and(|current| current.belongs_to(&grant))
                 };
                 if let Some(tx) = drained {
                     writes.fence_frame(|_, frame| exact(frame), tx);
@@ -94,6 +99,16 @@ impl EndpointChange {
                 let publication = grant.publication();
                 if !owner.install_direct_rtp(&source, input, grant) {
                     tracing::debug!(connection = %owner.connection_id, %publication, "direct RTP binding not ready");
+                }
+            }
+            Self::PrepareImport(remote, endpoint) => owner.prepare_import(*remote, endpoint),
+            Self::Import(authority) => {
+                if !owner.install_direct_rtp(
+                    authority.source(),
+                    crate::participant::DirectInput::Import(authority.clone()),
+                    authority.grant().clone(),
+                ) {
+                    authority.revoke();
                 }
             }
             Self::Fence(fence) => {

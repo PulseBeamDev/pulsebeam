@@ -3090,26 +3090,40 @@ fn submit_direct_video(
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn native_opus_readiness_and_delivery_use_exact_direct_matches() {
-    exercise_native_opus(false).await;
+    exercise_native_opus(AudioPath::Direct).await;
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn member_opus_first_packet_reaches_both_prepared_native_receivers() {
-    exercise_native_opus(true).await;
+    exercise_native_opus(AudioPath::Member).await;
+}
+
+enum AudioPath {
+    Direct,
+    Member,
+    #[cfg(not(feature = "sim"))]
+    Remote,
+}
+
+#[cfg(not(feature = "sim"))]
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn remote_member_opus_reaches_native_receivers_before_and_after_session_replacement() {
+    pulsebeam_runtime::time::timeout(
+        Duration::from_secs(8),
+        exercise_native_opus(AudioPath::Remote),
+    )
+    .await
+    .unwrap();
 }
 
 fn receive_native_opus(
     rx: &mut Pair,
     path: &mut crate::socket::bindings::DirectRtpFixture,
     sequence: u32,
+    ssrcs: &[u32],
 ) {
     rx.clock.monotonic = rx.clock.monotonic.max(Instant::now());
     path.receiver().drain_direct_rtp(rx.clock.monotonic);
-    let ssrcs = if sequence == 100 {
-        &[7, 8][..]
-    } else {
-        &[8][..]
-    };
     for _ in ssrcs {
         let admitted = (0..16)
             .find_map(|_| {
@@ -3138,7 +3152,7 @@ fn receive_native_opus(
     assert_eq!(actual, if sequence == 101 { &[] } else { ssrcs });
 }
 
-async fn exercise_native_opus(member: bool) {
+async fn exercise_native_opus(route: AudioPath) {
     use crate::control::native::fixture::audio_receiver_parameters;
     use crate::socket::bindings::{DirectRtpFixture, DirectRtpOrigin};
     use str0m::media::{Direction, MediaKind};
@@ -3210,7 +3224,141 @@ async fn exercise_native_opus(member: bool) {
         matches!(fabric_observation(&mut control, path.receiver(), Some(&source)), Some(pulsebeam_proto::state::control_result::Outcome::Waiting(binding)) if binding.binding_id == FIRST_RESOURCE && binding.publication_id == publication.as_str())
     );
     let expected = [Some(FIRST_RESOURCE), Some(SECOND_RESOURCE)];
-    if member {
+    #[cfg(not(feature = "sim"))]
+    if matches!(route, AudioPath::Remote) {
+        use crate::cluster::fabric::{
+            provision::{Event, Id},
+            routing::Output,
+            session::fixture::loopback_pair,
+        };
+        use pulsebeam_runtime::sync::{CancellationToken, Notify};
+        use std::cell::Cell;
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let [origin, leaf] = loopback_pair(
+            dirs.each_ref().map(tempfile::TempDir::path),
+            source.meta().room.fabric_namespace(),
+            std::num::NonZeroUsize::new(2).unwrap(),
+        )
+        .await
+        .unwrap();
+        let low = Id(NonZeroU64::MIN);
+        let high = Id(NonZeroU64::new(2).unwrap());
+        let _publication = path.install_member(origin.registrar(low).unwrap(), source.clone(), []);
+        let (mut release, mut changes) =
+            crate::control::controller::ControllerActor::fixture_remote_subscriptions(
+                leaf.registrar(high).unwrap(),
+                origin.fixture_boot(),
+                &source,
+                path.receiver(),
+                reports,
+            );
+        let mut launched = path
+            .receiver()
+            .fabric
+            .as_mut()
+            .unwrap()
+            .capture_publication_actor();
+        let demand = Cell::new(0);
+        let copies = Cell::new(0);
+        let progress = Notify::new();
+        let emit = |_, event: Event<'_>| {
+            match event {
+                Event::Control(Output::Publisher(id, mask)) => {
+                    assert_eq!(id, publication.publication_id());
+                    demand.set(mask);
+                }
+                Event::Control(Output::Observed(_, items)) => {
+                    copies.set(copies.get() + items.len());
+                }
+                Event::Control(Output::Local(_)) => {}
+                other => panic!("{other:?}"),
+            }
+            progress.notify_one();
+        };
+        let scenario = async {
+            assert_eq!(path.apply_changes(&mut changes), 2);
+            let mut held = Vec::<crate::fabric::Match>::new();
+            for (expected_copies, sequence) in [(1, 100), (2, 103)] {
+                while demand.get() == 0 {
+                    progress.notified().await;
+                }
+                assert_eq!(demand.get(), u32::MAX);
+                let mut service = pulsebeam_runtime::rt::ManagedService::without_socket(
+                    launched.try_recv().unwrap(),
+                );
+                assert!(launched.try_recv().is_err());
+                tx.clock.monotonic = tx.clock.monotonic.max(Instant::now());
+                write_direct_video(&mut tx, tx_mid, tx_pt, sequence, None);
+                // No local branch consumes an origin actor slot. Wait for the
+                // receiving member to authenticate this original instead.
+                let (sender, mut sink) = path.origin.with_sink();
+                tx.step_with_sink(sender, None, &mut sink);
+                while copies.get() < expected_copies {
+                    progress.notified().await;
+                }
+                crate::fabric::turn(&mut service);
+                // Simulate a turn already past its control poll when the
+                // import and its first packet arrived on different queues.
+                assert!(path.receiver().drain_direct_rtp(Instant::now()).is_some());
+                assert_eq!(path.apply_changes(&mut changes), 2);
+                let live = path
+                    .receiver()
+                    .settle_direct_installs()
+                    .filter(crate::fabric::Match::is_live)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    live.iter()
+                        .map(|m| m.grant().target().receiver)
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                assert!(
+                    held.iter()
+                        .all(|old| !old.is_live()
+                            && !old.source().same_installation(live[0].source()))
+                );
+                receive_native_opus(&mut rx, &mut path, sequence, &[7, 8]);
+                assert_eq!(copies.get(), expected_copies);
+                held = live;
+                if sequence == 100 {
+                    let left = origin.disable(1, 2, emit).unwrap();
+                    let right = leaf.disable(2, 1, emit).unwrap();
+                    assert!(held.iter().all(|m| !m.is_live()));
+                    assert_eq!(demand.get(), 0);
+                    leaf.restore(right, 1232, 1232, emit).unwrap();
+                    origin.restore(left, 1232, 1232, emit).unwrap();
+                } else {
+                    release(FIRST_RESOURCE);
+                    assert!(!held[0].is_live() && held[1].is_live());
+                    assert_eq!(path.apply_changes(&mut changes), 1);
+                    assert_eq!(demand.get(), u32::MAX);
+                    release(SECOND_RESOURCE);
+                    assert!(held.iter().all(|m| !m.is_live()));
+                    assert_eq!(path.apply_changes(&mut changes), 1);
+                    while demand.get() != 0 {
+                        progress.notified().await;
+                    }
+                    assert!(
+                        leaf.router(high)
+                            .unwrap()
+                            .demands()
+                            .upstream(publication.publication_id())
+                            .is_none()
+                    );
+                    break;
+                }
+            }
+        };
+        let stop = CancellationToken::new();
+        let limit = NonZeroU16::new(8).unwrap();
+        pulsebeam_runtime::select! {
+            result=origin.run(limit,stop.clone(),emit)=>panic!("origin stopped: {result:?}"),
+            result=leaf.run(limit,stop.clone(),emit)=>panic!("leaf stopped: {result:?}"),
+            ()=scenario=>{}
+        }
+        return;
+    }
+    if matches!(route, AudioPath::Member) {
         use crate::cluster::fabric::{
             provision::{Event, Id, tests::isolated},
             routing::Output,
@@ -3257,7 +3405,7 @@ async fn exercise_native_opus(member: bool) {
             })
             .collect::<Vec<_>>();
         assert_eq!(installed, expected);
-        receive_native_opus(&mut rx, &mut path, 100);
+        receive_native_opus(&mut rx, &mut path, 100, &[7, 8]);
         drop(lifecycle);
         assert!(futures_lite::future::poll_once(&mut run).await.is_none());
         assert_eq!(demand.get(), 0);
@@ -3297,7 +3445,12 @@ async fn exercise_native_opus(member: bool) {
     for sequence in [100, 101, 102] {
         publish_direct_video(&mut tx, &mut path, tx_mid, tx_pt, sequence, None).await;
         path.drive_fabric();
-        receive_native_opus(&mut rx, &mut path, sequence);
+        receive_native_opus(
+            &mut rx,
+            &mut path,
+            sequence,
+            if sequence == 100 { &[7, 8] } else { &[8] },
+        );
         if sequence == 100 {
             path.set_receivers(&[Some(SECOND_RESOURCE)]);
         }

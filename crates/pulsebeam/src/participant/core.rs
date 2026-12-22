@@ -337,6 +337,7 @@ pub(crate) enum DirectInput {
         Option<crate::fabric::RtpSourceEncoding>,
         Box<crate::fabric::subscriber::Attempt>,
     ),
+    Import(crate::fabric::Match),
     Local(Option<crate::fabric::RtpSourceEncoding>),
     Link,
 }
@@ -964,6 +965,56 @@ impl Connection {
         )
     }
 
+    fn ensure_direct_inbox(&mut self) -> bool {
+        let Some(control) = &self.fabric else {
+            return false;
+        };
+        if self.direct_rtp.is_none() {
+            let wake = self.wake.clone();
+            let Some((sink, subscriber)) =
+                control.subscriber(self.connection_id, Some(self.endpoint_owner()))
+            else {
+                return false;
+            };
+            self.direct_rtp = Some(super::direct_rtp::Inbox::new(sink, subscriber, wake));
+        }
+
+        true
+    }
+
+    pub(crate) fn prepare_import(
+        &mut self,
+        remote: crate::fabric::subscriber::Remote,
+        endpoint: crate::socket::endpoint::Control,
+    ) {
+        let grant = remote.grant();
+        if !self.fabric_io_authorized()
+            || !grant.is_live()
+            || grant.connection() != self.connection_id
+        {
+            return;
+        }
+        let emission = remote.emission;
+        let Some((mid, primary)) = self.direct_native_rtp_output(grant, emission.profile()) else {
+            return;
+        };
+        let selected = self.projects_import(mid, emission);
+        if !self.bind_rtp_output(mid, primary, emission, selected) || !self.ensure_direct_inbox() {
+            return;
+        }
+        if let (Some(control), Some(inbox)) = (&self.fabric, &self.direct_rtp) {
+            remote.submit(control.clone(), inbox.sink.clone(), move |authority| {
+                endpoint.offer_import(authority)
+            });
+        }
+    }
+
+    fn projects_import(&self, mid: Mid, emission: crate::fabric::Emission) -> bool {
+        emission.selects_dd_encoding()
+            && (emission.profile() != pulsebeam_core::fabric::Profile::H264
+                || self.requests_decode_target(mid))
+    }
+
     pub(crate) fn install_direct_rtp(
         &mut self,
         source: &crate::fabric::Source,
@@ -977,10 +1028,9 @@ impl Connection {
             return false;
         }
         let emission = source.emission();
-        let (selected_encoding, projected_link, attempt) = match input {
-            DirectInput::Local(encoding) => (encoding, false, None),
-            DirectInput::Link => (None, emission.selects_dd_encoding(), None),
-            DirectInput::Member(encoding, attempt) => (encoding, false, Some(attempt)),
+        let (selected_encoding, projected_link) = match &input {
+            DirectInput::Local(encoding) | DirectInput::Member(encoding, _) => (*encoding, false),
+            DirectInput::Link | DirectInput::Import(_) => (None, emission.selects_dd_encoding()),
         };
         let publication = grant.publication();
         let receiver = grant.target().receiver;
@@ -1006,9 +1056,7 @@ impl Connection {
                     return false;
                 };
                 let selected = selected_encoding.is_some()
-                    || projected_link
-                        && (emission.profile() != pulsebeam_core::fabric::Profile::H264
-                            || self.requests_decode_target(mid));
+                    || projected_link && self.projects_import(mid, emission);
                 if !self.bind_rtp_output(mid, primary, emission, selected) {
                     return false;
                 }
@@ -1053,27 +1101,25 @@ impl Connection {
                 return false;
             }
         }
-        let Some(control) = &self.fabric else {
+        if !self.ensure_direct_inbox() {
             return false;
-        };
-        if self.direct_rtp.is_none() {
-            let wake = self.wake.clone();
-            let Some((sink, subscriber)) =
-                control.subscriber(self.connection_id, Some(self.endpoint_owner()))
-            else {
-                return false;
-            };
-            self.direct_rtp = Some(super::direct_rtp::Inbox::new(sink, subscriber, wake));
         }
-        let Some(inbox) = &mut self.direct_rtp else {
+        let (Some(control), Some(inbox)) = (&self.fabric, &mut self.direct_rtp) else {
             return false;
         };
-        let authority = match attempt {
-            Some(attempt) if attempt.grant().same_grant(&grant) => {
+        let authority = match input {
+            DirectInput::Member(_, attempt) if attempt.grant().same_grant(&grant) => {
                 control.try_install_member(source, &inbox.sink, attempt)
             }
-            Some(_) => None,
-            None => control.try_install(source, &inbox.sink, grant),
+            DirectInput::Import(authority)
+                if authority.covers(source, &grant) && grant.imported() =>
+            {
+                Some(authority)
+            }
+            DirectInput::Import(_) | DirectInput::Member(..) => None,
+            DirectInput::Link | DirectInput::Local(_) => {
+                control.try_install(source, &inbox.sink, grant)
+            }
         };
         let Some(authority) = authority else {
             return false;

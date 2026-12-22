@@ -1253,6 +1253,10 @@ impl Sink {
         self.state.gate.is_live()
     }
 
+    pub(crate) fn changed(&self) {
+        self.state.changed();
+    }
+
     pub(crate) fn take_changes(&self) -> bool {
         self.state.dirty.load(Ordering::Acquire) && self.state.dirty.swap(false, Ordering::Acquire)
     }

@@ -194,6 +194,11 @@ impl Host {
     fn owner(&self, id: u64) -> Result<&RefCell<Routing>, Error> {
         self.routers.get(&id).ok_or(Error::UnexpectedRecord)
     }
+    #[cfg(all(test, not(any(feature = "sim", feature = "cluster-tests"))))]
+    pub(crate) fn fixture_boot(&self) -> &MemberBoot {
+        &self._boot
+    }
+
     pub fn router(&self, id: Id) -> Option<Ref<'_, Routing>> {
         self.routers.get(&id.0.get()).map(RefCell::borrow)
     }

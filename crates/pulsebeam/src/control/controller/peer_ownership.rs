@@ -18,6 +18,7 @@ use pulsebeam_runtime::time::Instant;
 use super::{ConnectionEnd, ControllerActor, SystemTime, ownership};
 #[cfg(test)]
 use super::{ControllerCommand, ControllerSender};
+use crate::control::lifecycle::Ingress;
 use crate::entity::{EndpointKey, ParticipantId, TrackId, TrackKind};
 use ownership::{
     ClaimRank,
@@ -473,6 +474,38 @@ impl ControllerActor {
     }
 
     pub(super) fn reconcile_peer_sources(&mut self, endpoint: EndpointKey, now: Instant) {
+        let selections = self.peer_selections.entries.get(&endpoint);
+        let superseded = |track: &crate::track::Track, claim: ClaimRank| {
+            track.meta().track_id.is_some_and(|id| {
+                selections
+                    .and_then(|entries| entries.get(&(track.kind(), id)))
+                    .is_some_and(|entry| claim <= entry.owner.rank)
+            })
+        };
+        if let Some(member) = self.lifecycle.member() {
+            // The ownership fact describes a permitted source, never a
+            // delivery path. Only an exact matching Declare can supply it.
+            let mut install = Vec::new();
+            if self.core.registry.get_endpoint(endpoint).is_none()
+                && let Some((node, fact)) =
+                    self.peer_ownership.member_owner(endpoint, now, |rank| {
+                        !self.peer_lineage_retired(endpoint, rank)
+                    })
+                && let Some(router) = member.origin(node)
+            {
+                for publication in &fact.publications {
+                    if let Some(emission) = publication.member_emission()
+                        && let Some(track) =
+                            publication.media_track(endpoint, fact.claim.connection())
+                        && !superseded(&track, fact.claim)
+                    {
+                        install.push((track, Ingress::Member(router, emission)));
+                    }
+                }
+            }
+            self.apply_peer_source_image(endpoint, install);
+            return;
+        }
         let desired = self
             .core
             .registry
@@ -491,17 +524,12 @@ impl ControllerActor {
                 )
             })
             .flatten();
-        let selections = self.peer_selections.entries.get(&endpoint);
         let mut install = Vec::new();
         if let Some((network, fact)) = desired {
             let connection = fact.claim.connection();
             for publication in &fact.publications {
                 if let Some(track) = publication.media_track(endpoint, connection)
-                    && !track.meta().track_id.is_some_and(|id| {
-                        selections
-                            .and_then(|entries| entries.get(&(track.kind(), id)))
-                            .is_some_and(|entry| fact.claim <= entry.owner.rank)
-                    })
+                    && !superseded(&track, fact.claim)
                 {
                     // A newly observed exact WAN replica does not end the
                     // published source or its installed receiver bindings.
@@ -517,7 +545,7 @@ impl ControllerActor {
                                     == Some(fact)
                         })
                         .unwrap_or(network);
-                    install.push((track, ingress));
+                    install.push((track, Ingress::Peer(ingress)));
                 }
             }
         }
@@ -550,7 +578,7 @@ impl ControllerActor {
                     {
                         rehome.push((publisher, raw.meta().clone()));
                     }
-                    install.push((track, network));
+                    install.push((track, Ingress::Peer(network)));
                 }
             }
         }
@@ -759,17 +787,17 @@ impl ControllerActor {
     fn apply_peer_source_image(
         &mut self,
         endpoint: EndpointKey,
-        install: Vec<(crate::track::Track, NetworkId)>,
+        install: Vec<(crate::track::Track, Ingress)>,
     ) {
         let current: Vec<_> = self
             .lifecycle
-            .ingress_sources(endpoint)
+            .imported_sources(endpoint)
             .map(|(track, network)| (track.meta().clone(), network))
             .collect();
         let same = |meta: &crate::track::TrackMeta,
-                    peer: NetworkId,
+                    peer: Ingress,
                     track: &crate::track::Track,
-                    network: NetworkId| {
+                    network: Ingress| {
             meta.id == track.id()
                 && meta.connection_id == track.meta().connection_id
                 && peer == network

@@ -349,14 +349,22 @@ impl DirectRtpFixture {
                 self.receiver(),
                 reports,
             );
-        for change in changes.changes() {
-            assert!(self.execution.registry.change(
-                self.receiver,
-                change,
-                &mut self.execution.events
-            ));
-        }
+        self.apply_changes(&mut changes);
         lifecycle
+    }
+
+    pub(crate) fn apply_changes(&mut self, changes: &mut crate::socket::endpoint::Inbox) -> usize {
+        changes
+            .changes()
+            .map(|change| {
+                assert!(self.execution.registry.change(
+                    self.receiver,
+                    change,
+                    &mut self.execution.events
+                ));
+                1
+            })
+            .sum()
     }
 
     pub(crate) fn set_receivers(&mut self, references: &[Option<u64>]) {
