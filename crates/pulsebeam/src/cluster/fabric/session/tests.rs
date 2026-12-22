@@ -838,6 +838,33 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let boots = dirs.each_ref().map(|d| Boot::allocate(d.path()).unwrap());
     let members = boots.each_ref().map(|b| b.node_id);
+    drop(boots);
+    let start = async |i: usize| {
+        use crate::cluster::{Options, Service, Topology};
+        let listen = std::net::UdpSocket::bind("[::1]:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let (membership, boot) = Service::start(Options {
+            cluster_id: "fabric-member".into(),
+            topology: Topology::MultiNode,
+            listen,
+            advertise: listen,
+            seeds: vec![],
+            data_dir: dirs[i].path().to_owned(),
+            ownership_peers: vec![],
+            enrolled_peers: vec![],
+            region_tree: None,
+            protected_base_stream_bps: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(boot.node_id(), members[i]);
+        assert_eq!(boot.generation(), 2);
+        (membership, boot)
+    };
+    let (first, client) = start(0).await;
+    let (second, server) = start(1).await;
     let low = Id(NonZeroU64::MIN);
     let high = Id(NonZeroU64::MAX);
     let gateway = Id(NonZeroU64::new(2).unwrap());
@@ -855,14 +882,16 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
     manifest.declarations = NonZeroUsize::new(8).unwrap();
     manifest.interests = NonZeroUsize::new(8).unwrap();
     let plan = manifest.validate().unwrap();
-    let [left, right] = [0, 1].map(|i| {
-        plan.start_member(
-            members[i],
-            NonZeroU64::new(boots[i].generation).unwrap(),
-            std::slice::from_ref(&files[i]),
-        )
-        .unwrap()
-    });
+    let left = plan
+        .start_member(client, std::slice::from_ref(&files[0]))
+        .unwrap();
+    let right = plan
+        .start_member(server, std::slice::from_ref(&files[1]))
+        .unwrap();
+    assert_eq!(left.router(low).unwrap().region().local().incarnation, 2);
+    for id in [high, gateway] {
+        assert_eq!(right.router(id).unwrap().region().local().incarnation, 2);
+    }
     let a = low.0.get();
     let b = high.0.get();
     let c = gateway.0.get();
@@ -1113,6 +1142,15 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
     })
     .await
     .unwrap();
+    first.finish().await.unwrap();
+    second.finish().await.unwrap();
+    for dir in &dirs {
+        assert!(Boot::allocate(dir.path()).is_err());
+    }
+    drop((left, right));
+    for dir in &dirs {
+        assert_eq!(Boot::allocate(dir.path()).unwrap().generation, 3);
+    }
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]

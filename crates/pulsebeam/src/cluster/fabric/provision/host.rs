@@ -1,6 +1,7 @@
 //! One service owns every logical router of a member. Local crossings use the
 //! receiving half's activation and never pass through a network session.
-use super::{Adjacency, Credentials, Id, NodeId, Plan, Routing};
+use super::{Adjacency, Credentials, Id, Plan, Routing};
+use crate::cluster::MemberBoot;
 use crate::cluster::fabric::{
     PublicationId,
     demand::Admission,
@@ -41,6 +42,7 @@ pub struct Host {
     withdrawal_serial: Cell<u64>,
     routers: BTreeMap<u64, RefCell<Routing>>,
     links: BTreeMap<(u64, u64), Link>,
+    _boot: MemberBoot,
 }
 
 type Pending = VecDeque<(u64, Output)>;
@@ -51,10 +53,12 @@ fn enqueue(queue: &mut Pending, owner: u64, updates: Updates) {
 impl Plan {
     pub fn start_member(
         &self,
-        member: NodeId,
-        incarnation: NonZeroU64,
+        boot: MemberBoot,
         credentials: &[Credentials],
     ) -> anyhow::Result<Host> {
+        let member = boot.node_id();
+        let incarnation =
+            NonZeroU64::new(boot.generation()).context("empty committed Fabric incarnation")?;
         let mut routers = BTreeMap::new();
         let mut links = BTreeMap::new();
         let mut paths = BTreeMap::<NonZeroU64, Admission>::new();
@@ -93,6 +97,7 @@ impl Plan {
             routers,
             links,
             withdrawal_serial: Cell::new(0),
+            _boot: boot,
         })
     }
 }

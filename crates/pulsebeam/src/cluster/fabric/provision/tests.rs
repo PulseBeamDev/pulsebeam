@@ -110,14 +110,33 @@ fn member_projects_and_forwards_across_two_boundaries_in_both_directions() {
         routing::Output,
     };
     use pulsebeam_core::fabric::canonical::{Dependencies, Original};
-    let member = NodeId::new();
+    let dir = tempfile::tempdir().unwrap();
+    let member = crate::cluster::identity::Identity::allocate(dir.path())
+        .unwrap()
+        .node_id;
     let (mut config, _) = manifest();
     config.routers = [1, 2, 3].map(|n| router(member, n, n).0).to_vec();
     config.links.clear();
     config.gateways = vec![[id(1), id(2)], [id(2), id(3)]];
     let plan = config.validate().unwrap();
     for (origin, leaf) in [(1, 3), (3, 1)] {
-        let host = plan.start_member(member, NonZeroU64::MIN, &[]).unwrap();
+        let boot =
+            crate::cluster::identity::Identity::allocate_enrolled(dir.path(), member).unwrap();
+        let generation = boot.generation;
+        let host = plan
+            .start_member(crate::cluster::MemberBoot(boot), &[])
+            .unwrap();
+        for router in 1..=3 {
+            assert_eq!(
+                host.router(id(router))
+                    .unwrap()
+                    .region()
+                    .local()
+                    .incarnation,
+                generation
+            );
+        }
+        assert!(crate::cluster::identity::Identity::allocate(dir.path()).is_err());
         let publication = PublicationId::mint();
         let selector = Selector::new("allowed".into(), "**".into(), None).unwrap();
         let observer = NonZeroU64::MIN;

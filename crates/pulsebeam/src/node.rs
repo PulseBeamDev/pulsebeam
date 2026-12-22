@@ -426,7 +426,7 @@ impl NodeBuilder {
         }
         let handoff_directory = has_configured_links.then(|| options.data_dir.clone());
         let enrolled = options.enrolled_peers.clone();
-        let mut membership = crate::cluster::Service::start(options).await?;
+        let (mut membership, member) = crate::cluster::Service::start(options).await?;
         if let Some(boot) = membership.boot.take() {
             self.region_tree
                 .as_mut()
@@ -450,8 +450,8 @@ impl NodeBuilder {
             self.operator_listener = listener;
         }
         let relay_node = crate::log::RelayNode {
-            node: membership.incarnation().node_id,
-            incarnation: membership.incarnation().generation_id,
+            node: member.node_id(),
+            incarnation: member.generation(),
         };
         membership
             .supervise(

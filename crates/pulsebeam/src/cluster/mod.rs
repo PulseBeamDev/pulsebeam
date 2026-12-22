@@ -41,7 +41,7 @@ use pulsebeam_runtime::task::JoinHandle;
 // order ensures the socket closes before its lease can be released.
 struct IdentitySocket {
     inner: Box<dyn Socket>,
-    _identity: identity::Identity,
+    _identity: std::fs::File,
 }
 
 #[async_trait::async_trait]
@@ -78,13 +78,23 @@ pub fn prepare_provisioned_fixture(
     Ok((identity.node_id, next))
 }
 
+/// A committed local boot, transferred once to the member's routing host.
+/// This lease fences concurrent boots. It does not authorize any peer.
+pub struct MemberBoot(identity::Identity);
+impl MemberBoot {
+    pub fn node_id(&self) -> pulsebeam_membership::NodeId {
+        self.0.node_id
+    }
+    pub fn generation(&self) -> u64 {
+        self.0.generation
+    }
+}
+
 pub(crate) struct Service {
     shutdown: CancellationToken,
     task: Option<JoinHandle<Result<()>>>,
     #[cfg(all(test, feature = "cluster-tests"))]
     observations: pulsebeam_membership::Handle,
-    #[cfg(not(all(test, feature = "cluster-tests")))]
-    incarnation: Incarnation,
     pub(crate) boot: Option<admission::LocalBoot>,
 }
 
@@ -128,7 +138,7 @@ impl Options {
 }
 
 impl Service {
-    pub async fn start(options: Options) -> Result<Self> {
+    pub async fn start(options: Options) -> Result<(Self, MemberBoot)> {
         options.validate_topology()?;
         #[cfg(feature = "sim")]
         anyhow::ensure!(
@@ -191,16 +201,16 @@ impl Service {
             options.listen,
         )
         .await?;
-        let mut service = Self::start_bound(options, identity, socket).await?;
+        let (mut service, member) = Self::start_bound(options, identity, socket).await?;
         service.boot = boot;
-        Ok(service)
+        Ok((service, member))
     }
 
     async fn start_bound(
         options: Options,
         identity: identity::Identity,
         socket: Box<dyn Socket>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, MemberBoot)> {
         let incarnation = Incarnation {
             node_id: identity.node_id,
             generation_id: identity.generation,
@@ -215,7 +225,7 @@ impl Service {
         };
         let socket = Box::new(IdentitySocket {
             inner: socket,
-            _identity: identity,
+            _identity: identity.retain_lock()?,
         });
         let (membership, observations) = Membership::start(config, socket).await?;
         let shutdown = CancellationToken::new();
@@ -224,20 +234,16 @@ impl Service {
         drop(observations);
         let task = pulsebeam_runtime::task::spawn(membership.run(cancellation));
         tracing::info!(node_id = %incarnation.node_id, generation = incarnation.generation_id, gossip = %incarnation.gossip_advertise_addr, "cluster membership started (trusted network only)");
-        Ok(Self {
-            shutdown,
-            task: Some(task),
-            #[cfg(all(test, feature = "cluster-tests"))]
-            observations,
-            #[cfg(not(all(test, feature = "cluster-tests")))]
-            incarnation,
-            boot: None,
-        })
-    }
-
-    #[cfg(not(all(test, feature = "cluster-tests")))]
-    pub(crate) fn incarnation(&self) -> &Incarnation {
-        &self.incarnation
+        Ok((
+            Self {
+                shutdown,
+                task: Some(task),
+                #[cfg(all(test, feature = "cluster-tests"))]
+                observations,
+                boot: None,
+            },
+            MemberBoot(identity),
+        ))
     }
 
     pub async fn supervise(
@@ -405,14 +411,18 @@ mod tests {
         options.clone().enroll_regional_boots().await.unwrap();
         assert!(options.clone().enroll_regional_boots().await.is_err());
 
-        let first = Service::start(options.clone()).await.unwrap();
+        let (first, member) = Service::start(options.clone()).await.unwrap();
         let first_boot = first.boot.as_ref().unwrap();
         let prior = first_boot.member;
         let old_leaf = first_boot.media.fingerprint();
         assert_eq!(prior.node, local);
         assert!(options.clone().enroll_regional_boots().await.is_err());
+        assert_eq!(member.node_id(), prior.node);
+        assert_eq!(member.generation(), prior.generation.get());
         first.finish().await.unwrap();
-        let restarted = Service::start(options).await.unwrap();
+        assert!(identity::Identity::allocate(dir.path()).is_err());
+        drop(member);
+        let (restarted, _member) = Service::start(options).await.unwrap();
         let current = restarted.boot.as_ref().unwrap();
         assert_eq!(current.member.node, local);
         assert_eq!(current.member.generation.get(), prior.generation.get() + 1);
@@ -453,9 +463,10 @@ mod tests {
                 generation,
                 failure,
             };
-            let service = Service::start_bound(options, identity, Box::new(socket))
+            let (service, member) = Service::start_bound(options, identity, Box::new(socket))
                 .await
                 .unwrap();
+            drop(member);
             assert!(identity::Identity::allocate(dir.path()).is_err());
             assert_eq!(
                 service.observations.snapshot().highest_generations[&id],

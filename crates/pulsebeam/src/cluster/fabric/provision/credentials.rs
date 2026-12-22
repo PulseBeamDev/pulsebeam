@@ -22,7 +22,7 @@ pub struct Credentials {
 impl Plan {
     /// Host startup only. All incident links of a logical router share its
     /// leaf and trust store; each peer pin comes from the validated roster.
-    pub fn prepare(
+    pub(in crate::cluster::fabric) fn prepare(
         &self,
         member: NodeId,
         credentials: &[Credentials],

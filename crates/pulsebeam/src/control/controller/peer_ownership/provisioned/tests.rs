@@ -65,8 +65,8 @@ async fn prove_regional_lanes() {
         options.listen = gossip.local_addr().unwrap();
         options.advertise = options.listen;
         drop(gossip);
-        let service = cluster::Service::start(options.clone()).await.unwrap();
-        nodes.push(service.incarnation().node_id);
+        let (service, member) = cluster::Service::start(options.clone()).await.unwrap();
+        nodes.push(member.node_id());
         service.finish().await.unwrap();
     }
     let keys = [17, 18].map(|seed| ApiSigningKey::from_seed([seed; 32]));
@@ -138,8 +138,10 @@ async fn prove_regional_lanes() {
         options.enrolled_peers.push(spec.clone());
         options.region_tree = Some(tree.clone());
         options.clone().enroll_regional_boots().await.unwrap();
-        let mut service = cluster::Service::start(options.clone()).await.unwrap();
+        let (mut service, member) = cluster::Service::start(options.clone()).await.unwrap();
         let boot = service.boot.take().unwrap();
+        assert_eq!(member.node_id(), boot.member.node);
+        assert_eq!(member.generation(), boot.member.generation.get());
         assert_eq!(boot.member.generation, generation);
         let pin = boot.media.fingerprint();
         media_pins.push(pin);

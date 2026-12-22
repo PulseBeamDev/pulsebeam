@@ -364,7 +364,12 @@ impl Adjacency {
 }
 
 impl Plan {
-    pub fn start(&self, local: Id, member: NodeId, incarnation: NonZeroU64) -> Result<Routing> {
+    pub(super) fn start(
+        &self,
+        local: Id,
+        member: NodeId,
+        incarnation: NonZeroU64,
+    ) -> Result<Routing> {
         let router = self.routers.get(&local).context("unconfigured router")?;
         ensure!(member == router.member, "wrong Fabric member");
         let roster = self
