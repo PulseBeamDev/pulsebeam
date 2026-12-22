@@ -26,6 +26,7 @@ async fn node_registers_silent_sdk_publication_and_fences_it_on_shutdown() -> Re
 
 async fn bind_sdk<'a>(
     member: BoundMember<'a>,
+    handoffs: Option<crate::cluster::handoff::Store>,
     stop: CancellationToken,
 ) -> Result<(
     String,
@@ -35,7 +36,7 @@ async fn bind_sdk<'a>(
 )> {
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", http.local_addr()?);
-    let builder = NodeBuilder::new()
+    let mut builder = NodeBuilder::new()
         .workers(1)
         .rng(rand::os_rng())
         .udp_only()
@@ -50,6 +51,8 @@ async fn bind_sdk<'a>(
     let sockets = bind_udp_sockets("[::]:0".parse()?, None, 1, builder.udp_mode).await?;
     let remote = Family::V4.address(sockets.first().context("UDP listener")?.local_addr().port());
     let (tx, control) = pulsebeam_runtime::sync::oneshot::channel();
+    builder.publisher_handoff_store = handoffs;
+    ensure!(builder.publisher_handoff_store.is_none() == member.peers.is_empty());
     let mode = if member.peers.is_empty() {
         crate::control::controller::OwnershipMode::Standalone
     } else {
@@ -91,6 +94,7 @@ async fn exercise() -> Result<()> {
             peers: vec![],
             enrollment: None,
         },
+        None,
         stop.clone(),
     )
     .await?;
@@ -343,8 +347,10 @@ async fn exchange(enrolled: bool) -> Result<()> {
         enrollment: second_service.boot.take(),
     };
     let stop = CancellationToken::new();
-    let (first, addr_a, control_a, node_a) = bind_sdk(first_member, stop.clone()).await?;
-    let (second, addr_b, control_b, node_b) = bind_sdk(second_member, stop.clone()).await?;
+    let (first, addr_a, control_a, node_a) =
+        bind_sdk(first_member, first_service.handoffs.take(), stop.clone()).await?;
+    let (second, addr_b, control_b, node_b) =
+        bind_sdk(second_member, second_service.handoffs.take(), stop.clone()).await?;
     let a = agent(&first, "alice").await?;
     let b = agent(&second, "bob").await?;
     let c = agent(&second, "carol").await?;

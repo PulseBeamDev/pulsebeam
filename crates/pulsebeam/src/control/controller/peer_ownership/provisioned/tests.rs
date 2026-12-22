@@ -211,6 +211,13 @@ qualified_bps = 100000000
             }
         }
         drop(reserved);
+        let busy = cluster::handoff::Store::open(dirs[i])?;
+        let locked = config.clone().prepare().await?.start(options.clone()).await;
+        assert_eq!(
+            locked.err().unwrap().to_string(),
+            "locking publisher handoff checkpoint"
+        );
+        drop(busy);
         if enrolled && i == 0 {
             // A later incarnation must work with the original enrollment.
             let first = config.prepare().await?.start(options.clone()).await?;

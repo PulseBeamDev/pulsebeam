@@ -545,7 +545,7 @@ impl NodeBuilder {
                 "operator socket requires provisioned peers and a participant key registry"
             );
         }
-        let handoff_directory = has_configured_links.then(|| options.data_dir.clone());
+        let operator_directory = self.operator_socket.then(|| options.data_dir.clone());
         let enrolled = options.enrolled_peers.clone();
         let (mut membership, member) = crate::cluster::Service::start(options).await?;
         if let Some(boot) = membership.boot.take() {
@@ -555,20 +555,15 @@ impl NodeBuilder {
                 .begin_boot_admission(boot.member)?;
             self.enrolled_boot = Some((boot, enrolled));
         }
-        if let Some(directory) = handoff_directory {
-            let operator_socket = self.operator_socket;
-            let (store, listener) = pulsebeam_runtime::task::spawn_blocking(move || {
-                anyhow::Ok((
-                    crate::cluster::handoff::Store::open(&directory)?,
-                    operator_socket
-                        .then(|| crate::control::controller::operator::bind(&directory))
-                        .transpose()?,
-                ))
-            })
-            .await
-            .context("publisher ownership initialization worker failed")??;
-            self.publisher_handoff_store = Some(store);
-            self.operator_listener = listener;
+        self.publisher_handoff_store = membership.handoffs.take();
+        if let Some(directory) = operator_directory {
+            self.operator_listener = Some(
+                pulsebeam_runtime::task::spawn_blocking(move || {
+                    crate::control::controller::operator::bind(&directory)
+                })
+                .await
+                .context("ownership operator initialization worker failed")??,
+            );
         }
         let relay_node = crate::log::RelayNode {
             node: member.node_id(),

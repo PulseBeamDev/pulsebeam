@@ -127,6 +127,7 @@ pub struct Service {
     #[cfg(all(test, feature = "cluster-tests"))]
     observations: pulsebeam_membership::Handle,
     pub(crate) boot: Option<admission::LocalBoot>,
+    pub(crate) handoffs: Option<handoff::Store>,
 }
 
 /// Preflight must finish before allocating the next durable incarnation.
@@ -327,44 +328,55 @@ impl MembershipOptions {
         )
         .await?;
 
-        let (identity, boot) = pulsebeam_runtime::task::spawn_blocking(move || -> Result<_> {
-            let identity = match policy {
-                BootPolicy::Local => identity::Identity::allocate(&self.data_dir)?,
-                BootPolicy::Transit(member) => {
-                    identity::Identity::allocate_enrolled(&self.data_dir, member)?
-                }
-                BootPolicy::Fixed(expected) => {
-                    identity::Identity::allocate_provisioned(&self.data_dir, expected)?
-                }
-                BootPolicy::Enrolled {
-                    local,
-                    epoch,
-                    direct,
-                    discovered,
-                } => {
-                    let identity = identity::Identity::allocate_enrolled(&self.data_dir, local.0)?;
-                    let generation = NonZeroU64::new(identity.generation)
-                        .context("empty committed boot generation")?;
-                    anyhow::ensure!(
-                        generation >= local.1,
-                        "committed identity is below regional enrollment"
-                    );
-                    let store = generation_floor::Store::open(&self.data_dir, &identity, epoch)?;
-                    store.check_slots(direct, discovered)?;
-                    let boot = admission::LocalBoot::new(
-                        mesh::Member {
-                            node: local.0,
-                            generation,
-                        },
-                        store,
-                    )?;
-                    return Ok((identity, Some(boot)));
-                }
-            };
-            Ok((identity, None))
-        })
-        .await
-        .context("membership identity worker failed")??;
+        let (identity, boot, handoffs) =
+            pulsebeam_runtime::task::spawn_blocking(move || -> Result<_> {
+                // Refuse an unavailable or corrupt authority checkpoint before
+                // advancing the incarnation, not after starting membership.
+                let handoffs = match policy {
+                    BootPolicy::Local | BootPolicy::Transit(_) => None,
+                    BootPolicy::Fixed(_) | BootPolicy::Enrolled { .. } => {
+                        Some(handoff::Store::open(&self.data_dir)?)
+                    }
+                };
+                let identity = match policy {
+                    BootPolicy::Local => identity::Identity::allocate(&self.data_dir)?,
+                    BootPolicy::Transit(member) => {
+                        identity::Identity::allocate_enrolled(&self.data_dir, member)?
+                    }
+                    BootPolicy::Fixed(expected) => {
+                        identity::Identity::allocate_provisioned(&self.data_dir, expected)?
+                    }
+                    BootPolicy::Enrolled {
+                        local,
+                        epoch,
+                        direct,
+                        discovered,
+                    } => {
+                        let identity =
+                            identity::Identity::allocate_enrolled(&self.data_dir, local.0)?;
+                        let generation = NonZeroU64::new(identity.generation)
+                            .context("empty committed boot generation")?;
+                        anyhow::ensure!(
+                            generation >= local.1,
+                            "committed identity is below regional enrollment"
+                        );
+                        let store =
+                            generation_floor::Store::open(&self.data_dir, &identity, epoch)?;
+                        store.check_slots(direct, discovered)?;
+                        let boot = admission::LocalBoot::new(
+                            mesh::Member {
+                                node: local.0,
+                                generation,
+                            },
+                            store,
+                        )?;
+                        return Ok((identity, Some(boot), handoffs));
+                    }
+                };
+                Ok((identity, None, handoffs))
+            })
+            .await
+            .context("membership identity worker failed")??;
         let config = Config {
             cluster_id: self.cluster_id,
             incarnation: Incarnation {
@@ -376,7 +388,7 @@ impl MembershipOptions {
             seeds: self.seeds,
             metadata: Metadata::new(),
         };
-        Service::start_bound(config, identity, boot, socket).await
+        Service::start_bound(config, identity, boot, handoffs, socket).await
     }
 }
 
@@ -390,6 +402,7 @@ impl Service {
         config: Config,
         identity: identity::Identity,
         boot: Option<admission::LocalBoot>,
+        handoffs: Option<handoff::Store>,
         socket: Box<dyn Socket>,
     ) -> Result<(Self, MemberBoot)> {
         let incarnation = config.incarnation.clone();
@@ -411,6 +424,7 @@ impl Service {
                 #[cfg(all(test, feature = "cluster-tests"))]
                 observations,
                 boot,
+                handoffs,
             },
             MemberBoot(identity),
         ))
@@ -584,6 +598,7 @@ mod tests {
         assert!(options.clone().enroll_regional_boots().await.is_err());
 
         let (first, member) = Service::start(options.clone()).await.unwrap();
+        assert!(first.handoffs.is_some());
         let first_boot = first.boot.as_ref().unwrap();
         let prior = first_boot.member;
         let old_id = first_boot.boot_id;
@@ -634,9 +649,10 @@ mod tests {
                 generation,
                 failure,
             };
-            let (service, member) = Service::start_bound(config, identity, None, Box::new(socket))
-                .await
-                .unwrap();
+            let (service, member) =
+                Service::start_bound(config, identity, None, None, Box::new(socket))
+                    .await
+                    .unwrap();
             drop(member);
             assert!(identity::Identity::allocate(dir.path()).is_err());
             assert_eq!(
