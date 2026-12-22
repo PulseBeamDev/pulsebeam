@@ -522,9 +522,15 @@ async fn remote_member_shares_one_actor_across_outputs_and_fences_replaced_suppl
             |_, _| {},
         )
         .unwrap();
-    let (mut control, actor, driver) = Control::fixture(key);
-    let mut service = ManagedService::without_socket(driver);
+    let mut control = Control::new();
     let mut launched = control.capture_publication_actor();
+    let emission = Emission::new(Profile::Opus, &[]).unwrap();
+    let owner = Import::new(&control, key, emission, NonZeroU64::MIN, None).unwrap();
+    let source = owner.publisher();
+    let mut service = ManagedService::without_socket(launched.try_recv().unwrap());
+    let blocked = Import::new(&control, key, emission, NonZeroU64::MIN, None).unwrap();
+    let mut stopped = launched.try_recv().unwrap();
+    stopped.packets.close();
     let competing = Import::new(
         &control,
         key,
@@ -534,13 +540,6 @@ async fn remote_member_shares_one_actor_across_outputs_and_fences_replaced_suppl
     )
     .unwrap();
     let refused = std::cell::RefCell::new(launched.try_recv().unwrap());
-    let source = actor
-        .imported_publisher(
-            Emission::new(Profile::Opus, &[]).unwrap(),
-            NonZeroU64::MIN,
-            None,
-        )
-        .unwrap();
     let available = source.origin().available_ingress();
     let (a, mut first) = control.subscriber(ConnectionId::new(), None).unwrap();
     let (b, mut second) = control.subscriber(ConnectionId::new(), None).unwrap();
@@ -555,28 +554,20 @@ async fn remote_member_shares_one_actor_across_outputs_and_fences_replaced_suppl
             };
             let grant = Grant::for_output(TrackKind::Audio, cutoff);
             let rival = competing.publisher();
-            // A full queue must not claim the shared destination.
-            for _ in 0..LIFECYCLE_RING.get() {
-                assert!(
-                    rival
-                        .actor
-                        .lifecycle
-                        .queue
-                        .try_send(super::Change::Sweep)
-                        .is_ok()
-                );
-            }
+            // A failed ordered submission must not claim the shared destination.
             assert!(
                 control
-                    .try_install(rival.origin(), sink, grant.clone())
+                    .try_install(blocked.publisher().origin(), sink, grant.clone())
                     .is_none()
             );
-            refused.borrow_mut().apply_changes();
             control
                 .try_install(source.origin(), sink, grant.clone())
                 .unwrap();
             assert!(control.try_install(rival.origin(), sink, grant).is_none());
-            refused.borrow_mut().apply_changes();
+            let Ingress::Install(route) = refused.borrow_mut().packets.try_recv().unwrap() else {
+                panic!()
+            };
+            refused.borrow_mut().install(route);
             assert_eq!(refused.borrow().branches, 0);
         }
     };

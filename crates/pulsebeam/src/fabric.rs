@@ -244,21 +244,38 @@ impl Control {
         rx
     }
 
-    #[allow(
-        clippy::disallowed_types,
-        reason = "one exclusive service lifetime per admitted source"
-    )]
     pub(crate) fn publication_actor(
         &self,
         publication: PublicationKey,
         publisher: Option<PublisherPort>,
     ) -> Option<PublicationActor> {
-        let (ingress, packets) = pulsebeam_queue::bounded(PUBLICATION_RING);
+        self.actor(publication, publisher, false)
+    }
+
+    #[allow(
+        clippy::disallowed_types,
+        reason = "one exclusive service lifetime per admitted source"
+    )]
+    fn actor(
+        &self,
+        publication: PublicationKey,
+        publisher: Option<PublisherPort>,
+        imported: bool,
+    ) -> Option<PublicationActor> {
+        // The member is the sole producer of both installs and originals for
+        // its supply. Reserve their budgets independently in the same FIFO.
+        let capacity = if imported {
+            PUBLICATION_RING.saturating_add(MAX_BRANCHES)
+        } else {
+            PUBLICATION_RING
+        };
+        let (ingress, packets) = pulsebeam_queue::bounded(capacity);
         let (queue, changes) = pulsebeam_queue::bounded(LIFECYCLE_RING);
         let scope = Arc::new(PublicationScope {
             publisher,
             gate: Gate::new(self.fabric.clone()),
             available: AtomicUsize::new(PUBLICATION_RING.get()),
+            import_slots: imported.then(|| AtomicUsize::new(MAX_BRANCHES)),
         });
         let lifecycle = Arc::new(LifecycleSender {
             ingress,
@@ -376,16 +393,30 @@ impl Control {
             viewer: ArcSwapOption::empty(),
             lifecycle: Arc::downgrade(&lifecycle),
         }));
-        lifecycle
-            .queue
-            .try_send(Change::Install(Installed::Endpoint {
-                #[cfg(feature = "sim")]
-                receiver_worker: self.preferred,
-                authority: authority.clone(),
-                out: sink.out.clone(),
-                attempt,
-            }))
-            .ok()?;
+        let routed = authority.grant().cutoff().is_import();
+        if routed
+            && lifecycle
+                .scope
+                .import_slots
+                .as_ref()?
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_err()
+        {
+            lifecycle.request_sweep();
+            return None;
+        }
+        let route = Installed::Endpoint {
+            #[cfg(feature = "sim")]
+            receiver_worker: self.preferred,
+            authority: authority.clone(),
+            out: sink.out.clone(),
+            attempt,
+        };
+        if routed {
+            lifecycle.ingress.try_send(Ingress::Install(route)).ok()?;
+        } else {
+            lifecycle.queue.try_send(Change::Install(route)).ok()?;
+        }
         // Demand can already be live before the first worker poll. Publish
         // the destination only after its install entered the control queue.
         if !authority.attach_import() {
@@ -656,7 +687,7 @@ impl Import {
         incarnation: NonZeroU64,
         initial_sequence: Option<u16>,
     ) -> Option<Self> {
-        let actor = control.publication_actor(publication, None)?;
+        let actor = control.actor(publication, None, true)?;
         let publisher = actor.imported_publisher(emission, incarnation, initial_sequence)?;
         Some(Self(publisher.into()))
     }
@@ -1616,6 +1647,11 @@ struct PublicationScope {
         reason = "one independent slot count shared by ingress and reordered packets"
     )]
     available: AtomicUsize,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "each queued or resident import branch holds one member admission slot"
+    )]
+    import_slots: Option<AtomicUsize>,
 }
 
 impl PublicationScope {
@@ -1664,6 +1700,7 @@ impl Drop for IngressSlot {
 }
 
 enum Ingress {
+    Install(Installed),
     Media(Media),
     Admitted(IngressSlot, Box<Fanout>),
     Padding {
@@ -1760,10 +1797,15 @@ impl Drop for Installed {
     fn drop(&mut self) {
         // The driver's last route is authoritative, even on sweep or shutdown.
         // Do not enqueue a retirement back to the dropping driver.
-        if let Self::Endpoint { authority, .. } = self
-            && !authority.transition(InstallState::Pending, InstallState::Refused)
-        {
-            authority.transition(InstallState::Installed, InstallState::Revoked);
+        if let Self::Endpoint { authority, .. } = self {
+            if !authority.transition(InstallState::Pending, InstallState::Refused) {
+                authority.transition(InstallState::Installed, InstallState::Revoked);
+            }
+            if authority.grant().cutoff().is_import()
+                && let Some(slots) = &authority.source().0.scope.import_slots
+            {
+                slots.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -2600,6 +2642,7 @@ impl Service for Driver {
                 let observed = self.prefetched.take().unwrap_or(self.frontier);
                 let now = Instant::now();
                 match ingress {
+                    Ingress::Install(route) => self.install(route),
                     Ingress::Media(media) => {
                         let frontier = Frontier {
                             member: media.slot.member,

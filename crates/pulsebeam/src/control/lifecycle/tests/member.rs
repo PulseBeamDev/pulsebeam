@@ -527,7 +527,7 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
+async fn committed_audio_reaches_every_admitted_subscriber_over_one_protected_hop() {
     let mut registry = RoomRegistry::new();
     let (publisher, mut publisher_inbox) = native_endpoint(&mut registry, 1);
     let mut meta = track(TrackKind::Audio, 1, 1, "audio").meta().clone();
@@ -537,6 +537,7 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
     let [origin, leaf] = loopback_pair(
         dirs.each_ref().map(tempfile::TempDir::path),
         namespace.clone(),
+        std::num::NonZeroUsize::new(crate::fabric::MAX_BRANCHES + 2).unwrap(),
     )
     .await
     .unwrap();
@@ -575,10 +576,11 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         connections.map(|connection| control.subscriber(connection, None).unwrap());
     let visible = Cell::new(false);
     let discovered = std::cell::RefCell::new(None);
-    let refused = Cell::new(false);
+    let refused = Cell::new(None);
     let mask = Cell::new(0);
     let copies = Cell::new(0);
     let right_match = Cell::new(None);
+    let extra_installed = Cell::new(0);
     let progress = Notify::new();
     let emit = |owner, event: Event<'_>| {
         match event {
@@ -600,8 +602,8 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
                 Change::Install(d) => {
                     if d.target.connection == connections[1] {
                         right_match.set(Some(d.selected));
-                    } else {
-                        assert_eq!(d.target.connection, connections[0]);
+                    } else if d.target.connection != connections[0] {
+                        extra_installed.set(extra_installed.get() + 1);
                     }
                 }
                 Change::Incomplete(_) => panic!("unexpected incomplete view"),
@@ -613,7 +615,7 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
                     crate::cluster::fabric::routing::Error::Interest(
                         crate::cluster::fabric::interest::Error::OutputRefused,
                     ),
-            } if handle.get() == 4 => refused.set(true),
+            } => refused.set(Some(handle.get())),
             other => panic!("unexpected member output: {other:?}"),
         }
         progress.notify_one();
@@ -666,7 +668,7 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         send(1);
         let remote = discovered.borrow().clone().unwrap();
         let name = SourceName::resolve(meta.room, &remote).unwrap();
-        let subscribe = |n, connection: ConnectionId, sink: &crate::fabric::Sink| {
+        let subscribe = |n, connection: ConnectionId, sink: &crate::fabric::Sink, selection| {
             let grants = grants.clone();
             let remote = remote.clone();
             let factory = control.clone();
@@ -684,7 +686,7 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
                         Some(meta.id),
                         &grants,
                         connection.into(),
-                        1,
+                        selection,
                         |_, _| true,
                     )?
                     .with_import(
@@ -702,33 +704,64 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
                 })
                 .unwrap()
         };
-        let left = subscribe(2, connections[0], &a);
+        let left = subscribe(2, connections[0], &a, 1);
         let retired = ConnectionId::new();
         let (closed, inbox) = control.subscriber(retired, None).unwrap();
         drop(inbox);
-        let rejected = subscribe(4, retired, &closed);
-        while !refused.get() {
+        let rejected = subscribe(4, retired, &closed, 1);
+        while refused.get() != Some(4) {
             progress.notified().await;
         }
         drop(rejected);
-        let right = subscribe(3, connections[1], &b);
+        let right = subscribe(3, connections[1], &b, 1);
         while right_match.get().is_none() {
             progress.notified().await;
         }
-        while mask.get() != 1 {
+        // Hold the publication worker across more than a full lifecycle
+        // batch. No admitted subscriber may miss the first original.
+        let mut extra = Vec::new();
+        for i in 2..crate::fabric::MAX_BRANCHES {
+            let connection = ConnectionId::new();
+            let (sink, inbox) = control.subscriber(connection, None).unwrap();
+            extra.push((
+                subscribe(u64::try_from(i).unwrap() + 3, connection, &sink, 1),
+                inbox,
+            ));
+        }
+        while extra_installed.get() != extra.len() || mask.get() != 1 {
             progress.notified().await;
         }
         assert_eq!(
             activity(&mut publisher_inbox, meta.id, lifetime),
             Some(true)
         );
+        let overflow = ConnectionId::new();
+        let (sink, mut rejected_inbox) = control.subscriber(overflow, None).unwrap();
+        let excess = subscribe(u64::MAX, overflow, &sink, 2);
+        while refused.get() != Some(u64::MAX) {
+            progress.notified().await;
+        }
+        drop(excess);
+        assert_eq!(mask.get(), 1);
         let initial = leaf.router(high).unwrap().region().session(1).unwrap();
-        let mut driver = launched.try_recv().unwrap();
+        let driver = launched.try_recv().unwrap();
         assert!(launched.try_recv().is_err());
         send(2);
-        driver.wait_import().await;
+        while copies.get() == 0 {
+            progress.notified().await;
+        }
         let mut service = ManagedService::without_socket(driver);
-        crate::fabric::turn(&mut service);
+        pulsebeam_runtime::select! {
+            result = &mut service => panic!("import ended: {result:?}"),
+            ready = first.readable() => assert!(ready),
+        }
+        for (_, inbox) in &mut extra {
+            pulsebeam_runtime::select! {
+                result = &mut service => panic!("import ended: {result:?}"),
+                ready = inbox.readable() => assert!(ready),
+            }
+        }
+        assert!(rejected_inbox.try_receive().is_none());
         let receive = |inbox: &mut crate::fabric::Subscriber, n: u64| {
             let delivery = inbox.try_receive().unwrap();
             assert!(delivery.authority.is_live());
@@ -741,8 +774,12 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         let held = receive(&mut first, 2);
         let sibling = receive(&mut second, 2);
         assert!(held.source().same_installation(sibling.source()));
-        while copies.get() == 0 {
-            progress.notified().await;
+        for (_, mut inbox) in extra {
+            assert!(
+                receive(&mut inbox, 2)
+                    .source()
+                    .same_installation(held.source())
+            );
         }
         assert_eq!(copies.get(), 1);
         let ticket = leaf.disable(2, 1, emit).unwrap();
@@ -772,11 +809,13 @@ async fn committed_audio_reaches_two_subscribers_over_one_protected_hop() {
         );
         send(2);
         send(3);
-        let mut driver = launched.try_recv().unwrap();
+        let driver = launched.try_recv().unwrap();
         assert!(launched.try_recv().is_err());
-        driver.wait_import().await;
         let mut service = ManagedService::without_socket(driver);
-        crate::fabric::turn(&mut service);
+        pulsebeam_runtime::select! {
+            result = &mut service => panic!("import ended: {result:?}"),
+            ready = first.readable() => assert!(ready),
+        }
         let one = receive(&mut first, 3);
         let two = receive(&mut second, 3);
         assert_ne!(held.source().incarnation(), one.source().incarnation());

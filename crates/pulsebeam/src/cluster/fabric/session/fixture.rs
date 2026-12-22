@@ -198,6 +198,7 @@ pub(super) async fn reserve_link(
 pub(crate) async fn loopback_pair(
     dirs: [&std::path::Path; 2],
     namespace: String,
+    interests: NonZeroUsize,
 ) -> Result<[crate::cluster::fabric::provision::Host; 2]> {
     let (path, _listeners, _sockets) = reserve_link(
         Id(NonZeroU64::MIN),
@@ -207,6 +208,7 @@ pub(crate) async fn loopback_pair(
     let [(mut a, first), (mut b, second)] = configured_pair(dirs, path)?;
     a.roster.namespaces = vec![namespace.clone()];
     b.roster.namespaces = vec![namespace];
+    b.roster.interests = interests;
     Ok([a.start(first).await?, b.start(second).await?])
 }
 
