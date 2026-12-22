@@ -8,13 +8,19 @@ use super::{Dd, InputDomain, Packet, RefreshSignal};
 use pulsebeam_runtime::time::Instant;
 use std::{collections::BTreeMap, ops::Range};
 
-pub(crate) fn observe_descriptor(
+fn observe_descriptor(
     context: &mut SourceContext,
     frames: &mut Frames,
-    position: u64,
+    packet: &Packet,
     raw: Option<&[u8]>,
 ) -> Result<Option<(Qualified, FrameStatus)>, ()> {
-    let Ok(qualified) = context.observe(position, raw) else {
+    let position = packet.position;
+    let observed = if packet.parent().is_some() {
+        context.observe_normalized(position, raw)
+    } else {
+        context.observe(position, raw)
+    };
+    let Ok(qualified) = observed else {
         // Malformed metadata cannot establish or preserve context.
         let _ = context.observe(position, None);
         return Err(());
@@ -426,7 +432,7 @@ impl Input {
         feedback: Option<&RefreshSignal>,
     ) -> Result<Option<Dd>, ()> {
         let position = packet.position;
-        let observed = observe_descriptor(&mut self.context, &mut self.frames, position, raw)?;
+        let observed = observe_descriptor(&mut self.context, &mut self.frames, packet, raw)?;
         let (qualified, frame) = match observed {
             Some((dd, status)) => (Some(dd), status),
             None => (None, FrameStatus::Unresolved),

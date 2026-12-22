@@ -180,10 +180,38 @@ impl SourceContext {
         sequence: u64,
         raw: Option<&[u8]>,
     ) -> Result<Option<Qualified>, DdReadError> {
-        let qualified = self.qualify(sequence, raw)?;
+        self.observe_input(sequence, raw, false)
+    }
+
+    /// A normalized publication cannot reuse a template ID for another row.
+    /// An identical reannouncement names the same structure even after pruning.
+    /// The missing interval itself still has no qualified context.
+    pub fn observe_normalized(
+        &mut self,
+        sequence: u64,
+        raw: Option<&[u8]>,
+    ) -> Result<Option<Qualified>, DdReadError> {
+        self.observe_input(sequence, raw, true)
+    }
+
+    fn observe_input(
+        &mut self,
+        sequence: u64,
+        raw: Option<&[u8]>,
+        normalized: bool,
+    ) -> Result<Option<Qualified>, DdReadError> {
+        let mut qualified = self.qualify(sequence, raw)?;
         let contiguous =
             self.frontier.and_then(|frontier| frontier.checked_add(1)) == Some(sequence);
         if self.frontier.is_none_or(|frontier| sequence > frontier) {
+            if normalized
+                && !contiguous
+                && let (Some(previous), Some(current)) = (self.structure, &mut qualified)
+                && let Some(attached) = current.descriptor.attached_structure.as_deref()
+                && self.reader.structure() == Some(attached)
+            {
+                current.structure_origin = previous.origin;
+            }
             let reset = !contiguous || qualified.is_none();
             let replaced = qualified
                 .as_ref()

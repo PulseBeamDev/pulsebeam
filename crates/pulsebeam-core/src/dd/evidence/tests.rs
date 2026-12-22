@@ -109,6 +109,29 @@ fn repeated_structure_retains_origin_only_with_contiguous_evidence() {
 }
 
 #[test]
+fn normalized_reannouncement_does_not_fill_a_pruned_interval() {
+    let mut writer = DependencyDescriptorWriter::new();
+    let mut structure = structure_minimal();
+    let repeated = encode(&mut writer, &keyframe(&structure));
+    let mut source = SourceContext::default();
+    for n in [100, 103] {
+        let dd = source
+            .observe_normalized(n, Some(&repeated))
+            .unwrap()
+            .unwrap();
+        assert_eq!((dd.structure_sequence, dd.structure_origin), (n, 100));
+    }
+    assert!(source.qualify(102, Some(&[0, 0, 1])).unwrap().is_none());
+    structure.template_id_offset = 4;
+    let changed = encode(&mut writer, &keyframe(&structure));
+    let dd = source
+        .observe_normalized(106, Some(&changed))
+        .unwrap()
+        .unwrap();
+    assert_eq!(dd.structure_origin, 106);
+}
+
+#[test]
 fn authenticated_padding_preserves_context_but_does_not_bridge_an_unknown_position() {
     let structure = structure_minimal();
     let mut writer = DependencyDescriptorWriter::new();
