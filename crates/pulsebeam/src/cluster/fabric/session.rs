@@ -305,7 +305,11 @@ impl Session {
         Ok(())
     }
 
-    fn association(&mut self, active: usize, epoch: usize) -> Result<Association> {
+    pub(super) fn policy(&self) -> Policy {
+        self.policy
+    }
+
+    pub(super) fn association(&mut self, active: usize, epoch: usize) -> Result<Association> {
         let mut material = Zeroizing::new([0; 56]);
         self.export_srtp(&mut material)?;
         let role = match self.stream {
@@ -344,7 +348,7 @@ impl Session {
     }
 
     /// The consumer must synchronously validate ordered state or reject it.
-    async fn run(
+    pub(super) async fn run(
         &mut self,
         mut output: mpsc::Receiver<Body>,
         mut apply: impl FnMut(Body) -> Result<()>,

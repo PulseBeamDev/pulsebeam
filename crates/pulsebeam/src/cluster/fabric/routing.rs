@@ -2,16 +2,21 @@
 //! order, never by feeding a record back through its sending session.
 
 use super::{
-    Body, Declare, Interest, PublicationId,
+    Body, Budget, Declare, Interest, PublicationId,
     declaration::{self, Declarations},
+    demand::forwarding::{Arrival, Submission},
     demand::{self, Demands},
     interest::{self, Interests, Port, Selector},
+    session::Session,
     topology::{self, Region, SessionKey},
 };
 use pulsebeam_core::fabric::Profile;
-use pulsebeam_transport::dtls_srtp::wan::fabric::Association;
+use pulsebeam_runtime::sync::mpsc;
+use pulsebeam_transport::dtls_srtp::wan::fabric::{Association, Datagram};
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
+    net::SocketAddr,
     num::{NonZeroU64, NonZeroUsize},
 };
 
@@ -89,12 +94,39 @@ pub enum Error {
     UnexpectedRecord,
 }
 
+#[derive(Clone, Copy)]
+pub struct SessionLimits {
+    pub cost: u16,
+    pub active_ssrcs: usize,
+    pub epoch_ssrcs: usize,
+}
+
+// All sessions and local inputs for a region run on the same service.
+// Borrow only for a synchronous transition, never through an await.
+struct Lease<'a, S: FnMut(&Declare) -> u32, E: FnMut(Result<Updates, Error>)> {
+    owner: &'a RefCell<Routing>,
+    key: SessionKey,
+    selection: S,
+    emit: E,
+}
+
+impl<S: FnMut(&Declare) -> u32, E: FnMut(Result<Updates, Error>)> Drop for Lease<'_, S, E> {
+    fn drop(&mut self) {
+        let updates = self
+            .owner
+            .borrow_mut()
+            .apply(Input::Disconnected(self.key), &mut self.selection);
+        (self.emit)(updates);
+    }
+}
+
 pub struct Routing {
     region: Region,
     interests: Interests,
     declarations: Declarations,
     demands: Demands,
     sessions: BTreeMap<SessionKey, Association>,
+    budget: Budget,
     repair: bool,
 }
 
@@ -103,6 +135,7 @@ impl Routing {
         region: Region,
         interests: NonZeroUsize,
         declarations: NonZeroUsize,
+        budget: Budget,
         repair: bool,
     ) -> Self {
         Self {
@@ -111,6 +144,7 @@ impl Routing {
             declarations: Declarations::new(declarations),
             demands: Demands::default(),
             sessions: BTreeMap::new(),
+            budget,
             repair,
         }
     }
@@ -124,9 +158,63 @@ impl Routing {
         &self.demands
     }
 
+    pub fn open(&mut self, key: SessionKey, from: SocketAddr, bytes: &[u8]) -> Option<Arrival> {
+        self.demands
+            .open(&mut self.sessions, key, from, bytes, self.budget)
+    }
+
+    pub fn protect(&mut self, work: Submission<'_>) -> Result<Option<Datagram>, Error> {
+        work.protect(&self.declarations, &self.demands, &mut self.sessions)
+            .map_err(Error::Demand)
+    }
+
+    /// Bind the only exporter result to this routing generation. The owner
+    /// must enqueue each batch synchronously or fence the refused directions.
+    /// Cancellation drops the lease before the TLS adjacency permit.
+    pub async fn serve(
+        owner: &RefCell<Self>,
+        mut session: Session,
+        limits: SessionLimits,
+        output: mpsc::Receiver<Body>,
+        mut selection: impl FnMut(&Declare) -> u32,
+        emit: impl FnMut(Result<Updates, Error>),
+    ) -> anyhow::Result<()> {
+        let policy = session.policy();
+        let peer = policy.peer.id.get();
+        let association = session.association(limits.active_ssrcs, limits.epoch_ssrcs)?;
+        let (key, updates) = {
+            let mut router = owner.borrow_mut();
+            anyhow::ensure!(
+                policy.local.id.get() == router.region.local().owner
+                    && policy.ceiling == router.budget,
+                "Fabric local policy mismatch"
+            );
+            router
+                .activate(peer, limits.cost, association, &mut selection)
+                .map_err(|e| anyhow::anyhow!("Fabric activation: {e:?}"))?
+        };
+        let mut lease = Lease {
+            owner,
+            key,
+            selection,
+            emit,
+        };
+        (lease.emit)(Ok(updates));
+        session
+            .run(output, |body| {
+                let updates = owner
+                    .borrow_mut()
+                    .apply(Input::Record(key, body), &mut lease.selection)
+                    .map_err(|e| anyhow::anyhow!("Fabric input: {e:?}"))?;
+                (lease.emit)(Ok(updates));
+                Ok(())
+            })
+            .await
+    }
+
     /// Called only after the TLS and Hello exchange, with the resulting
     /// association. Session keys are local capabilities, never wire fields.
-    pub fn activate(
+    fn activate(
         &mut self,
         peer: u64,
         cost: u16,

@@ -260,30 +260,21 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
 async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() {
     use crate::cluster::fabric::{
         PublicationId,
-        declaration::Declarations,
-        demand::{
-            Change, Demands,
-            forwarding::{Context, Destination},
-        },
-        interest::{Interests, Port, Selector},
+        demand::forwarding::{Context, Destination},
+        interest::{Port, Selector},
+        routing::{Input, Output, Routing, SessionLimits, Updates},
         topology::{Region, Roster},
     };
     use pulsebeam_core::fabric::{
         Profile,
         canonical::{Dependencies, Original},
     };
-    use std::{collections::BTreeMap, net::UdpSocket, num::NonZeroUsize};
-
-    async fn exchange(sender: &mut Session, receiver: &mut Session, body: Body) -> Body {
-        timeout(Duration::from_secs(2), async {
-            write_frame(&mut sender.stream, body).await.unwrap();
-            read_frame(&mut receiver.stream, &mut receiver.inbound)
-                .await
-                .unwrap()
-        })
-        .await
-        .unwrap()
-    }
+    use pulsebeam_runtime::sync::Notify;
+    use std::{
+        cell::{Cell, RefCell},
+        net::UdpSocket,
+        num::NonZeroUsize,
+    };
 
     let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
     let (mut client, mut server) = neighbors(listener.local_addr().unwrap(), false, false).unwrap();
@@ -307,170 +298,196 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
     for reverse in [false, true] {
         let id = PublicationId::mint();
         let (a, b) = pair(&listener, &client, &server).await;
-        let (mut origin, mut edge, tx, rx) = if reverse {
+        let (origin, edge, tx, rx) = if reverse {
             (b.unwrap(), a.unwrap(), &right, &left)
         } else {
             (a.unwrap(), b.unwrap(), &left, &right)
         };
-        let region = |session: &Session| {
-            Region::new(
+        let router = |session: &Session| {
+            let region = Region::new(
                 Roster::new(&[10, 20], &[(10, 20)], &[]).unwrap(),
                 session.policy.local.id.get(),
                 NonZeroU64::MIN,
             )
-            .unwrap()
+            .unwrap();
+            RefCell::new(Routing::new(
+                region,
+                NonZeroUsize::new(2).unwrap(),
+                NonZeroUsize::MIN,
+                Budget::MAX,
+                true,
+            ))
         };
-        let mut home = region(&origin);
-        let mut leaf = region(&edge);
-        let (child, _) = home.activate(leaf.local().owner, 1).unwrap();
-        let (parent, _) = leaf.activate(home.local().owner, 1).unwrap();
-        let mut outgoing = BTreeMap::from([(child, origin.association(2, 8).unwrap())]);
-        let mut incoming = BTreeMap::from([(parent, edge.association(2, 8).unwrap())]);
-        let Body::Links(snapshot) =
-            exchange(&mut origin, &mut edge, Body::Links(home.local().clone())).await
-        else {
-            panic!()
+        let home = router(&origin);
+        let leaf = router(&edge);
+        let peer = origin.remote_udp();
+        let home_id = origin.policy.local.id.get();
+        let leaf_id = edge.policy.local.id.get();
+        let (outgoing, home_rx) = mpsc::channel(8);
+        let (incoming, leaf_rx) = mpsc::channel(8);
+        let progress = Notify::new();
+        let viewer_mask = Cell::new(0);
+        let publisher_mask = Cell::new(0);
+        let send = |out: &mpsc::Sender<Body>, updates: Updates| {
+            for update in updates.0 {
+                match update {
+                    Output::Record(_, body) => out.try_send(body).unwrap(),
+                    Output::Publisher(publication, mask) => {
+                        assert_eq!(publication, id);
+                        publisher_mask.set(mask);
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            progress.notify_one();
         };
-        assert!(leaf.receive(parent, snapshot).unwrap().changed);
-        let Body::Links(snapshot) =
-            exchange(&mut edge, &mut origin, Body::Links(leaf.local().clone())).await
-        else {
-            panic!()
+        let limits = SessionLimits {
+            cost: 1,
+            active_ssrcs: 2,
+            epoch_ssrcs: 8,
         };
-        assert!(home.receive(child, snapshot).unwrap().changed);
-
-        let [mut hi, mut li] =
-            std::array::from_fn(|_| Interests::new(NonZeroUsize::new(2).unwrap()));
-        let [mut hd, mut ld] = std::array::from_fn(|_| Declarations::new(NonZeroUsize::MIN));
-        let [mut send, mut receive] = std::array::from_fn(|_| Demands::default());
         let mut publisher = Context::new(id);
         let mut consumer = Context::new(id);
-        assert!(
-            hd.publish(
-                &mut home,
-                &hi,
-                id,
-                "a".into(),
-                "events/x".into(),
-                Profile::Opaque
-            )
-            .unwrap()
-            .0
-            .is_empty()
-        );
-        let selector = Selector::new("a".into(), "events/*".into(), None).unwrap();
         let observer = NonZeroU64::MIN;
         let viewer = NonZeroU64::new(2).unwrap();
-        for present in [true, false] {
-            let interests = if present {
-                li.acquire(&mut leaf, observer, selector.clone()).unwrap()
-            } else {
-                li.release(&mut leaf, observer)
-            };
-            let [(port, interest)] = interests.0.try_into().unwrap();
-            assert_eq!(port, Port::Peer(parent));
-            let Body::Interest(record) =
-                exchange(&mut edge, &mut origin, Body::Interest(interest)).await
-            else {
-                panic!()
-            };
-            assert!(
-                hi.receive(&mut home, Port::Peer(child), record)
-                    .unwrap()
-                    .0
-                    .is_empty()
+        let selector = Selector::new("a".into(), "events/*".into(), None).unwrap();
+        let local = |input| {
+            send(
+                &incoming,
+                leaf.borrow_mut()
+                    .apply(input, |_| viewer_mask.get())
+                    .unwrap(),
             );
-            let [(port, declare)] = hd.reconcile(&mut home, &hi).unwrap().0.try_into().unwrap();
-            assert_eq!(port, Port::Peer(child));
-            assert_eq!(declare.present, present);
-            let Body::Declare(record) =
-                exchange(&mut origin, &mut edge, Body::Declare(declare)).await
-            else {
-                panic!()
-            };
-            assert!(
-                ld.receive(&mut leaf, &li, Port::Peer(parent), record)
-                    .unwrap()
-                    .0
-                    .is_empty()
+        };
+        let scenario = async {
+            send(
+                &outgoing,
+                home.borrow_mut()
+                    .apply(
+                        Input::Publish {
+                            id,
+                            namespace: "a".into(),
+                            key: "events/x".into(),
+                            profile: Profile::Opaque,
+                        },
+                        |_| 0,
+                    )
+                    .unwrap(),
             );
-            assert_eq!(ld.available().count(), usize::from(present));
-            assert!(
-                receive
-                    .reconcile(&ld, [], &mut incoming, true)
-                    .ordered
-                    .is_empty()
-            );
-            assert!(publisher.local(&hd, &send, packet, Budget::MAX).is_none());
-            if !present {
-                break;
+            local(Input::Acquire(observer, selector.clone()));
+            while leaf.borrow().declarations().available().count() != 1 {
+                progress.notified().await;
             }
-            for mask in [u32::MAX, 0] {
-                let changes = if mask != 0 {
-                    li.acquire(&mut leaf, viewer, selector.clone()).unwrap()
-                } else {
-                    li.release(&mut leaf, viewer)
-                };
-                assert!(changes.0.is_empty());
-                assert!(ld.reconcile(&mut leaf, &li).unwrap().0.is_empty());
-                let request = receive.reconcile(&ld, [(id, mask)], &mut incoming, true);
-                assert!(request.failures.is_empty());
-                let [Change::Peer(key, demand)] = request.ordered.as_slice() else {
-                    panic!()
-                };
-                assert_eq!(*key, parent);
-                let Body::Demand(record) =
-                    exchange(&mut edge, &mut origin, Body::Demand(*demand)).await
-                else {
-                    panic!()
-                };
-                send.receive(&hd, child, outgoing.get_mut(&child).unwrap(), record)
-                    .unwrap();
-                assert_eq!(
-                    send.reconcile(&hd, [], &mut outgoing, true).ordered,
-                    [Change::Publisher(id, mask)]
-                );
-                if mask == 0 {
-                    assert!(send.child(id, Port::Peer(child)).is_none());
-                    assert!(receive.upstream(id).is_none());
-                    assert_eq!(ld.available().count(), 1);
-                    continue;
-                }
-                let mut sent = 0;
+            let child = home.borrow().region().session(leaf_id).unwrap();
+            let parent = leaf.borrow().region().session(home_id).unwrap();
+            assert_eq!(publisher_mask.get(), 0);
+            assert!(leaf.borrow().demands().upstream(id).is_none());
+            assert!(
+                home.borrow()
+                    .demands()
+                    .child(id, Port::Peer(child))
+                    .is_none()
+            );
+            viewer_mask.set(u32::MAX);
+            local(Input::Acquire(viewer, selector.clone()));
+            while publisher_mask.get() != u32::MAX {
+                progress.notified().await;
+            }
+            let mut pending = Vec::new();
+            {
+                let router = home.borrow();
                 publisher
-                    .local(&hd, &send, packet, Budget::MAX)
+                    .local(router.declarations(), router.demands(), packet, Budget::MAX)
                     .unwrap()
-                    .visit(|destination, _, _| {
-                        let Destination::Peer(work) = destination else {
+                    .visit(|target, _, _| {
+                        let Destination::Peer(work) = target else {
                             panic!()
                         };
-                        let wire = work.protect(&hd, &send, &mut outgoing).unwrap().unwrap();
-                        sent += 1;
-                        assert_eq!(
-                            tx.send_to(&wire.bytes, origin.remote_udp()).unwrap(),
-                            wire.bytes.len()
-                        );
+                        pending.push(work);
                     });
-                assert_eq!(sent, 1);
-                let mut data = [0; 1232];
-                let (n, from) = rx.recv_from(&mut data).unwrap();
-                let arrival = receive
-                    .open(&mut incoming, parent, from, &data[..n], Budget::MAX)
-                    .unwrap();
+            }
+            assert_eq!(pending.len(), 1);
+            let wire = home
+                .borrow_mut()
+                .protect(pending.pop().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(tx.send_to(&wire.bytes, peer).unwrap(), wire.bytes.len());
+            let mut data = [0; 1232];
+            let (n, from) = rx.recv_from(&mut data).unwrap();
+            let arrival = leaf.borrow_mut().open(parent, from, &data[..n]).unwrap();
+            {
+                let router = leaf.borrow();
                 let mut delivered = 0;
                 consumer
-                    .network(&ld, &receive, &arrival, Budget::MAX)
+                    .network(
+                        router.declarations(),
+                        router.demands(),
+                        &arrival,
+                        Budget::MAX,
+                    )
                     .unwrap()
-                    .visit(|destination, actual, _| {
-                        assert!(matches!(destination, Destination::Local));
+                    .visit(|target, actual, _| {
+                        assert!(matches!(target, Destination::Local));
                         assert_eq!(actual, packet);
                         delivered += 1;
                     });
                 assert_eq!(delivered, 1);
             }
-        }
-        assert!(hd.exported(Port::Peer(child), id).is_none());
-        assert!(ld.supply(id).is_none());
+            viewer_mask.set(0);
+            local(Input::Release(viewer));
+            while publisher_mask.get() != 0 {
+                progress.notified().await;
+            }
+            assert!(
+                home.borrow()
+                    .demands()
+                    .child(id, Port::Peer(child))
+                    .is_none()
+            );
+            assert!(leaf.borrow().demands().upstream(id).is_none());
+            assert_eq!(leaf.borrow().declarations().available().count(), 1);
+            local(Input::Release(observer));
+            while home
+                .borrow()
+                .declarations()
+                .exported(Port::Peer(child), id)
+                .is_some()
+            {
+                progress.notified().await;
+            }
+            assert!(leaf.borrow().declarations().supply(id).is_none());
+            // Cancel both control drivers with a new live subscription. No
+            // explicit release or observer is involved in this teardown.
+            viewer_mask.set(1);
+            local(Input::Acquire(viewer, selector));
+            while publisher_mask.get() != 1 {
+                progress.notified().await;
+            }
+            assert_ne!(
+                leaf.borrow()
+                    .demands()
+                    .upstream(id)
+                    .unwrap()
+                    .1
+                    .binding
+                    .unwrap()
+                    .primary,
+                arrival.ssrc
+            );
+        };
+        timeout(Duration::from_secs(3),async {
+            pulsebeam_runtime::select! {
+                result=Routing::serve(&home,origin,limits,home_rx,|_|0,|changes|send(&outgoing,changes.unwrap()))=>panic!("home stopped: {result:?}"),
+                result=Routing::serve(&leaf,edge,limits,leaf_rx,|_|viewer_mask.get(),|changes|send(&incoming,changes.unwrap()))=>panic!("leaf stopped: {result:?}"),
+                ()=scenario=>{}
+            }
+        }).await.unwrap();
+        assert!(home.borrow().region().session(leaf_id).is_none());
+        assert!(leaf.borrow().region().session(home_id).is_none());
+        assert!(leaf.borrow().declarations().supply(id).is_none());
+        assert!(leaf.borrow().demands().upstream(id).is_none());
+        assert_eq!(publisher_mask.get(), 0);
     }
 }
 

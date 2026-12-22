@@ -67,6 +67,7 @@ impl Ring {
                         region,
                         NonZeroUsize::new(32).unwrap(),
                         NonZeroUsize::new(8).unwrap(),
+                        Budget::MAX,
                         false,
                     ),
                 )
