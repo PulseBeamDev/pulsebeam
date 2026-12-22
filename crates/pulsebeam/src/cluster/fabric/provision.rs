@@ -22,6 +22,8 @@ use std::{
     time::Duration,
 };
 
+mod credentials;
+pub use credentials::Credentials;
 #[cfg(test)]
 mod tests;
 
@@ -319,13 +321,13 @@ impl Manifest {
 }
 
 pub struct Adjacency {
-    pub local: SocketAddr,
-    pub neighbor: Neighbor,
-    pub limits: SessionLimits,
+    pub(super) local: SocketAddr,
+    pub(super) neighbor: Neighbor,
+    limits: SessionLimits,
 }
 
 impl Adjacency {
-    pub async fn maintain(
+    pub(super) async fn maintain(
         &self,
         mut serve: impl AsyncFnMut(session::Session, SessionLimits) -> Result<()>,
     ) -> Result<()> {
@@ -357,12 +359,7 @@ impl Plan {
             self.transit.clone(),
         ))
     }
-    pub fn adjacency(
-        &self,
-        local: Id,
-        remote: Id,
-        identity: session::Identity,
-    ) -> Result<Adjacency> {
+    fn adjacency(&self, local: Id, remote: Id, identity: session::Identity) -> Result<Adjacency> {
         let link = self
             .links
             .get(&(local, remote))

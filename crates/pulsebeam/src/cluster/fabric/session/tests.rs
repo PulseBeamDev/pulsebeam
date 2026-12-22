@@ -7,12 +7,13 @@ use pulsebeam_runtime::{
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 
-fn identities(wrong_client: bool, wrong_server: bool) -> Result<(Identity, Identity)> {
+fn identities(wrong_client: bool, wrong_server: bool) -> Result<(Identity, Identity, String)> {
     let mut ca = CertificateParams::default();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let key = KeyPair::generate()?;
     let mut roots = RootCertStore::empty();
-    roots.add(ca.self_signed(&key)?.der().clone())?;
+    let root = ca.self_signed(&key)?;
+    roots.add(root.der().clone())?;
     let issuer = Issuer::from_params(&ca, key);
     let issue = |usage| -> Result<_> {
         let key = KeyPair::generate()?;
@@ -46,7 +47,7 @@ fn identities(wrong_client: bool, wrong_server: bool) -> Result<(Identity, Ident
             a
         },
     };
-    Ok((dial, listen))
+    Ok((dial, listen, root.pem()))
 }
 
 fn neighbors(
@@ -54,7 +55,7 @@ fn neighbors(
     wrong_client: bool,
     wrong_server: bool,
 ) -> Result<(Neighbor, Neighbor)> {
-    let (dial, listen) = identities(wrong_client, wrong_server)?;
+    let (dial, listen, _) = identities(wrong_client, wrong_server)?;
     let client = Router {
         id: NonZeroU64::new(10).context("nonzero fixture")?,
         udp_port: NonZeroU16::new(5000).context("nonzero fixture")?,
@@ -291,7 +292,7 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         demand::forwarding::{Context, Destination},
         edge::{Grant, Target},
         interest::{Port, Selector},
-        provision::{End, Id, Link, Manifest, Router as Provisioned},
+        provision::{Credentials, End, Id, Link, Manifest, Router as Provisioned},
         routing::{Input, Output, Routing, Updates},
     };
     use crate::cluster::identity::Identity as Boot;
@@ -308,7 +309,6 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
     };
 
     let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
-    let (dial, listen) = identities(false, false).unwrap();
     let left = UdpSocket::bind("[::1]:0").unwrap();
     let right = UdpSocket::bind("[::1]:0").unwrap();
     for sock in [&left, &right] {
@@ -351,25 +351,6 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         active_ssrcs: NonZeroUsize::new(2).unwrap(),
         epoch_ssrcs: NonZeroUsize::new(4).unwrap(),
     };
-    let plan = Manifest {
-        ceiling: 1232,
-        namespaces: vec!["a".into()],
-        routers: vec![
-            entry(low, members[0], &dial),
-            entry(high, members[1], &listen),
-        ],
-        links: vec![link],
-        gateways: vec![],
-        normal_bps: rate,
-        failover_bps: rate,
-        interests: NonZeroUsize::new(3).unwrap(),
-        declarations: NonZeroUsize::MIN,
-        repair: true,
-    }
-    .validate()
-    .unwrap();
-    let client = plan.adjacency(low, high, dial).unwrap();
-    let server = plan.adjacency(high, low, listen).unwrap();
     drop((listener, left, right));
     let packet = Original {
         position: 1_u32.into(),
@@ -380,6 +361,100 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         payload: b"event",
     };
     for reverse in [false, true] {
+        let (dial, listen, root) = identities(false, false).unwrap();
+        let plan = Manifest {
+            ceiling: 1232,
+            namespaces: vec!["a".into()],
+            routers: vec![
+                entry(low, members[0], &dial),
+                entry(high, members[1], &listen),
+            ],
+            links: vec![link],
+            gateways: vec![],
+            normal_bps: rate,
+            failover_bps: rate,
+            interests: NonZeroUsize::new(3).unwrap(),
+            declarations: NonZeroUsize::MIN,
+            repair: true,
+        }
+        .validate()
+        .unwrap();
+        let paths = |index: usize, router| {
+            let dir = dirs[index].path();
+            Credentials {
+                router,
+                certificate_pem: dir.join("chain.pem"),
+                private_key_pem: dir.join("key.pem"),
+                peer_ca_pem: dir.join("roots.pem"),
+            }
+        };
+        if reverse {
+            // Rotate the CA and both leaves at restart. Files from the last
+            // durable generation no longer authorize either logical router.
+            assert!(plan.prepare(members[0], &[paths(0, low)]).is_err());
+            assert!(plan.prepare(members[1], &[paths(1, high)]).is_err());
+        }
+        let files = |index: usize, router, identity: &Identity| {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            let files = paths(index, router);
+            let pem = |label: &str, bytes: &[u8]| {
+                format!(
+                    "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+                    STANDARD.encode(bytes)
+                )
+            };
+            std::fs::write(
+                &files.certificate_pem,
+                pem("CERTIFICATE", identity.chain[0].as_ref()),
+            )
+            .unwrap();
+            std::fs::write(
+                &files.private_key_pem,
+                pem("PRIVATE KEY", identity.key.secret_der()),
+            )
+            .unwrap();
+            std::fs::write(&files.peer_ca_pem, &root).unwrap();
+            files
+        };
+        let left_files = files(0, low, &dial);
+        let right_files = files(1, high, &listen);
+        let prepare =
+            |credentials: &Credentials| plan.prepare(members[0], std::slice::from_ref(credentials));
+        assert!(plan.prepare(members[0], &[]).is_err());
+        assert!(prepare(&right_files).is_err());
+        assert!(
+            prepare(&Credentials {
+                private_key_pem: right_files.private_key_pem.clone(),
+                ..left_files.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            prepare(&Credentials {
+                certificate_pem: right_files.certificate_pem.clone(),
+                private_key_pem: right_files.private_key_pem.clone(),
+                ..left_files.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            plan.prepare(members[0], &[left_files.clone(), left_files.clone()])
+                .is_err()
+        );
+        let duplicate = dirs[0].path().join("duplicate.pem");
+        let key = std::fs::read(&left_files.private_key_pem).unwrap();
+        std::fs::write(&duplicate, key.repeat(2)).unwrap();
+        assert!(
+            prepare(&Credentials {
+                private_key_pem: duplicate,
+                ..left_files.clone()
+            })
+            .is_err()
+        );
+        let client = prepare(&left_files).unwrap();
+        let server = plan.prepare(members[1], &[right_files]).unwrap();
+        let client = &client[&low][&high];
+        let server = &server[&high][&low];
         let id = PublicationId::mint();
         let boots = [0, 1].map(|i| Boot::allocate_enrolled(dirs[i].path(), members[i]).unwrap());
         let router = |id, boot: &Boot| {
@@ -394,9 +469,9 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         let first = router(low, &boots[0]);
         let second = router(high, &boots[1]);
         let (home, leaf, origin, edge) = if reverse {
-            (second, first, &server, &client)
+            (second, first, server, client)
         } else {
-            (first, second, &client, &server)
+            (first, second, client, server)
         };
         let arrivals = RefCell::new(std::collections::VecDeque::new());
         let observations = RefCell::new(Vec::new());
