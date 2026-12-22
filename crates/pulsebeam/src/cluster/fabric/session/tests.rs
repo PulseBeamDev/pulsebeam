@@ -257,6 +257,224 @@ async fn protected_udp_uses_the_current_tls_epoch_in_both_directions() {
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() {
+    use crate::cluster::fabric::{
+        PublicationId,
+        declaration::Declarations,
+        demand::{
+            Change, Demands,
+            forwarding::{Context, Destination},
+        },
+        interest::{Interests, Port, Selector},
+        topology::{Region, Roster},
+    };
+    use pulsebeam_core::fabric::{
+        Profile,
+        canonical::{Dependencies, Original},
+    };
+    use std::{collections::BTreeMap, net::UdpSocket, num::NonZeroUsize};
+
+    async fn exchange(sender: &mut Session, receiver: &mut Session, body: Body) -> Body {
+        timeout(Duration::from_secs(2), async {
+            write_frame(&mut sender.stream, body).await.unwrap();
+            read_frame(&mut receiver.stream, &mut receiver.inbound)
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
+    let (mut client, mut server) = neighbors(listener.local_addr().unwrap(), false, false).unwrap();
+    let left = UdpSocket::bind("[::1]:0").unwrap();
+    let right = UdpSocket::bind("[::1]:0").unwrap();
+    for sock in [&left, &right] {
+        sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    }
+    client.policy.local.udp_port = NonZeroU16::new(left.local_addr().unwrap().port()).unwrap();
+    server.policy.peer = client.policy.local;
+    server.policy.local.udp_port = NonZeroU16::new(right.local_addr().unwrap().port()).unwrap();
+    client.policy.peer = server.policy.local;
+    let packet = Original {
+        position: 1_u32.into(),
+        profile: Profile::Opaque,
+        marker: true,
+        timestamp: 1234,
+        dd: Dependencies::NONE,
+        payload: b"event",
+    };
+    for reverse in [false, true] {
+        let id = PublicationId::mint();
+        let (a, b) = pair(&listener, &client, &server).await;
+        let (mut origin, mut edge, tx, rx) = if reverse {
+            (b.unwrap(), a.unwrap(), &right, &left)
+        } else {
+            (a.unwrap(), b.unwrap(), &left, &right)
+        };
+        let region = |session: &Session| {
+            Region::new(
+                Roster::new(&[10, 20], &[(10, 20)], &[]).unwrap(),
+                session.policy.local.id.get(),
+                NonZeroU64::MIN,
+            )
+            .unwrap()
+        };
+        let mut home = region(&origin);
+        let mut leaf = region(&edge);
+        let (child, _) = home.activate(leaf.local().owner, 1).unwrap();
+        let (parent, _) = leaf.activate(home.local().owner, 1).unwrap();
+        let mut outgoing = BTreeMap::from([(child, origin.association(2, 8).unwrap())]);
+        let mut incoming = BTreeMap::from([(parent, edge.association(2, 8).unwrap())]);
+        let Body::Links(snapshot) =
+            exchange(&mut origin, &mut edge, Body::Links(home.local().clone())).await
+        else {
+            panic!()
+        };
+        assert!(leaf.receive(parent, snapshot).unwrap().changed);
+        let Body::Links(snapshot) =
+            exchange(&mut edge, &mut origin, Body::Links(leaf.local().clone())).await
+        else {
+            panic!()
+        };
+        assert!(home.receive(child, snapshot).unwrap().changed);
+
+        let [mut hi, mut li] =
+            std::array::from_fn(|_| Interests::new(NonZeroUsize::new(2).unwrap()));
+        let [mut hd, mut ld] = std::array::from_fn(|_| Declarations::new(NonZeroUsize::MIN));
+        let [mut send, mut receive] = std::array::from_fn(|_| Demands::default());
+        let mut publisher = Context::new(id);
+        let mut consumer = Context::new(id);
+        assert!(
+            hd.publish(
+                &mut home,
+                &hi,
+                id,
+                "a".into(),
+                "events/x".into(),
+                Profile::Opaque
+            )
+            .unwrap()
+            .0
+            .is_empty()
+        );
+        let selector = Selector::new("a".into(), "events/*".into(), None).unwrap();
+        let observer = NonZeroU64::MIN;
+        let viewer = NonZeroU64::new(2).unwrap();
+        for present in [true, false] {
+            let interests = if present {
+                li.acquire(&mut leaf, observer, selector.clone()).unwrap()
+            } else {
+                li.release(&mut leaf, observer)
+            };
+            let [(port, interest)] = interests.0.try_into().unwrap();
+            assert_eq!(port, Port::Peer(parent));
+            let Body::Interest(record) =
+                exchange(&mut edge, &mut origin, Body::Interest(interest)).await
+            else {
+                panic!()
+            };
+            assert!(
+                hi.receive(&mut home, Port::Peer(child), record)
+                    .unwrap()
+                    .0
+                    .is_empty()
+            );
+            let [(port, declare)] = hd.reconcile(&mut home, &hi).unwrap().0.try_into().unwrap();
+            assert_eq!(port, Port::Peer(child));
+            assert_eq!(declare.present, present);
+            let Body::Declare(record) =
+                exchange(&mut origin, &mut edge, Body::Declare(declare)).await
+            else {
+                panic!()
+            };
+            assert!(
+                ld.receive(&mut leaf, &li, Port::Peer(parent), record)
+                    .unwrap()
+                    .0
+                    .is_empty()
+            );
+            assert_eq!(ld.available().count(), usize::from(present));
+            assert!(
+                receive
+                    .reconcile(&ld, [], &mut incoming, true)
+                    .ordered
+                    .is_empty()
+            );
+            assert!(publisher.local(&hd, &send, packet, Budget::MAX).is_none());
+            if !present {
+                break;
+            }
+            for mask in [u32::MAX, 0] {
+                let changes = if mask != 0 {
+                    li.acquire(&mut leaf, viewer, selector.clone()).unwrap()
+                } else {
+                    li.release(&mut leaf, viewer)
+                };
+                assert!(changes.0.is_empty());
+                assert!(ld.reconcile(&mut leaf, &li).unwrap().0.is_empty());
+                let request = receive.reconcile(&ld, [(id, mask)], &mut incoming, true);
+                assert!(request.failures.is_empty());
+                let [Change::Peer(key, demand)] = request.ordered.as_slice() else {
+                    panic!()
+                };
+                assert_eq!(*key, parent);
+                let Body::Demand(record) =
+                    exchange(&mut edge, &mut origin, Body::Demand(*demand)).await
+                else {
+                    panic!()
+                };
+                send.receive(&hd, child, outgoing.get_mut(&child).unwrap(), record)
+                    .unwrap();
+                assert_eq!(
+                    send.reconcile(&hd, [], &mut outgoing, true).ordered,
+                    [Change::Publisher(id, mask)]
+                );
+                if mask == 0 {
+                    assert!(send.child(id, Port::Peer(child)).is_none());
+                    assert!(receive.upstream(id).is_none());
+                    assert_eq!(ld.available().count(), 1);
+                    continue;
+                }
+                let mut sent = 0;
+                publisher
+                    .local(&hd, &send, packet, Budget::MAX)
+                    .unwrap()
+                    .visit(|destination, _, _| {
+                        let Destination::Peer(work) = destination else {
+                            panic!()
+                        };
+                        let wire = work.protect(&hd, &send, &mut outgoing).unwrap().unwrap();
+                        sent += 1;
+                        assert_eq!(
+                            tx.send_to(&wire.bytes, origin.remote_udp()).unwrap(),
+                            wire.bytes.len()
+                        );
+                    });
+                assert_eq!(sent, 1);
+                let mut data = [0; 1232];
+                let (n, from) = rx.recv_from(&mut data).unwrap();
+                let arrival = receive
+                    .open(&mut incoming, parent, from, &data[..n], Budget::MAX)
+                    .unwrap();
+                let mut delivered = 0;
+                consumer
+                    .network(&ld, &receive, &arrival, Budget::MAX)
+                    .unwrap()
+                    .visit(|destination, actual, _| {
+                        assert!(matches!(destination, Destination::Local));
+                        assert_eq!(actual, packet);
+                        delivered += 1;
+                    });
+                assert_eq!(delivered, 1);
+            }
+        }
+        assert!(hd.exported(Port::Peer(child), id).is_none());
+        assert!(ld.supply(id).is_none());
+    }
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn control_eof_cancels_media_before_the_session_slot_reopens() {
     let listener = tcp::bind("[::1]:0".parse().unwrap()).await.unwrap();
     let (client, server) = neighbors(listener.local_addr().unwrap(), false, false).unwrap();
