@@ -404,7 +404,7 @@ fn whole_datagrams_preserve_client_clock_and_capture_time_at_the_edges() {
     assert!(Emission::opaque(facts).unwrap().supports_wan_rtp());
     facts.dependency_descriptor = true;
     facts.require_descriptor = true;
-    assert!(!Emission::opaque(facts).unwrap().supports_wan_rtp());
+    assert!(Emission::opaque(facts).unwrap().supports_wan_rtp());
 }
 
 #[test]

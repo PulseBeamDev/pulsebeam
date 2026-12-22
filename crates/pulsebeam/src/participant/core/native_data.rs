@@ -91,21 +91,6 @@ impl DirectDataSource {
         let Some(original) = pulsebeam_core::fabric::canonical::Position::new(position) else {
             return;
         };
-        if self
-            .publisher
-            .origin()
-            .emission()
-            .datagram_limit()
-            .is_some()
-        {
-            self.high = Some(self.high.map_or(position, |high| high.max(position)));
-            self.publisher
-                .publish_datagram(original, at, message.to_vec());
-            return;
-        }
-        let Some(image) = crate::fabric::channel_image(original, packet, packet.payload) else {
-            return;
-        };
         self.high = Some(self.high.map_or(position, |high| high.max(position)));
         if let Some(layer) = self
             .layered
@@ -117,7 +102,7 @@ impl DirectDataSource {
                 .observe_primary(at, position, packet.payload.len());
         }
         self.publisher
-            .publish(crate::fabric::Packet::local(image.copy_payload(), position, at).into());
+            .publish_datagram(original, at, message.to_vec(), packet.descriptor);
     }
 }
 

@@ -1,6 +1,6 @@
-//! A whole portable DATA message is already an application datagram. Its
-//! inner marker ends an SDK record, not a Fabric packet. Only client edges
-//! interpret this framing; transit keeps the original bytes and position.
+//! One client DATA message is one Fabric datagram. The inner marker ends
+//! an SDK record or picture. Relays use the outer DD without opening the
+//! message; the receiving edge checks it against the original descriptor.
 use super::{Emission, Packet, Publisher, SharedPacket};
 use pulsebeam_core::{
     fabric::{
@@ -14,8 +14,7 @@ use pulsebeam_runtime::time::Instant;
 
 impl Emission {
     pub(crate) fn datagram_limit(self) -> Option<u16> {
-        // Layered DATA uses the verified descriptor and picture boundary path.
-        if self.profile() != Profile::Opaque || self.selects_dd_encoding() {
+        if self.profile() != Profile::Opaque {
             return None;
         }
         // A UDP-only client has no SCTP limit. Its complete application RTP
@@ -37,6 +36,9 @@ impl Emission {
         let inner = self.channel(ssrc)?.parse(&bytes).ok()?;
         let position = image.header().position;
         if inner.sequence != low16(position) || inner.payload.is_empty() {
+            return None;
+        }
+        if self.selects_dd_encoding() && image.extensions().next()?.value != inner.descriptor? {
             return None;
         }
         let packet = channel_image(position, inner, bytes.slice_ref(inner.payload))?;
@@ -81,10 +83,22 @@ fn low16(position: Position) -> u16 {
 }
 
 impl Publisher {
-    pub(crate) fn publish_datagram(&self, position: Position, arrival: Instant, bytes: Vec<u8>) {
+    pub(crate) fn publish_datagram(
+        &self,
+        position: Position,
+        arrival: Instant,
+        bytes: Vec<u8>,
+        descriptor: Option<&[u8]>,
+    ) {
         let Some(clock) = &self.datagram_clock else {
             return;
         };
+        let dd = descriptor
+            .filter(|_| self.origin().emission().selects_dd_encoding())
+            .map(|value| Extension {
+                kind: ExtensionKind::DependencyDescriptor,
+                value,
+            });
         let Ok(image) = FabricPacket::new(
             Header {
                 profile: Profile::Opaque,
@@ -92,7 +106,7 @@ impl Publisher {
                 marker: true,
                 timestamp: clock.timestamp(Instant::now().into_std()),
             },
-            &[],
+            dd.as_slice(),
             bytes.into(),
         ) else {
             return;
@@ -129,7 +143,7 @@ impl Publisher {
         }
         let mut bytes = Vec::with_capacity(wire.wire_budget());
         if wire.write(inner, &mut bytes) {
-            self.publish_datagram(header.position, packet.arrival, bytes);
+            self.publish_datagram(header.position, packet.arrival, bytes, inner.descriptor);
         }
     }
 }

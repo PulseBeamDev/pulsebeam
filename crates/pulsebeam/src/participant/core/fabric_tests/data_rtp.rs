@@ -475,6 +475,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
             u32::from(rtp.sequence).into(),
             Instant::now(),
             message.to_vec(),
+            rtp.descriptor,
         );
     };
     let wrong_pt = wire(pulsebeam_proto::data_endpoint::SctpRtpScope {

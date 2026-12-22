@@ -69,8 +69,7 @@ impl LiveInput {
     }
 }
 
-mod datagram;
-pub(crate) use datagram::channel_image;
+pub(crate) mod datagram;
 mod emission;
 pub(crate) use emission::Emission;
 mod history;
@@ -680,7 +679,11 @@ impl Publisher {
                 Some(limit) => {
                     packet.image.header().profile == Profile::Opaque
                         && packet.image.header().marker
-                        && packet.image.extensions().next().is_none()
+                        && packet.image.extensions().map(|ext| ext.kind).eq(self
+                            .source
+                            .emission()
+                            .selects_dd_encoding()
+                            .then_some(pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor))
                         && packet.image.payload().len()
                             <= usize::from(limit).min(self.source.0.packet_budget)
                 }
@@ -1611,7 +1614,7 @@ impl Installed {
 
 enum Pass {
     Transit(IngressSlot),
-    Published,
+    Published(SharedPacket),
     Edge,
 }
 
@@ -1647,7 +1650,11 @@ impl Fanout {
                 *budget = budget.strict_sub(1);
                 self.through = ordinal;
                 if let Some(Installed::Link(branch)) = publication.matches.get(&ordinal) {
-                    branch.send(Instant::now(), &self.packet, None);
+                    let wire = match &self.pass {
+                        Pass::Published(original) => original,
+                        _ => &self.packet,
+                    };
+                    branch.send(Instant::now(), wire, None);
                 }
             }
             if *budget == 0 && self.through != self.frontier {
@@ -2024,7 +2031,8 @@ impl Driver {
             return;
         };
         if publication.matches.len() == publication.transit_outputs.len()
-            && (source.is_imported() || source.0.refresh.is_none())
+            && (source.is_imported()
+                || (source.0.refresh.is_none() && packet.image.dependencies().is_ok()))
         {
             return;
         }
@@ -2100,11 +2108,19 @@ impl Driver {
         // Imported N gaps can be intentional selection, not picture loss.
         let gap = released && packet.parent().is_none() && publication.has_gap_before(&packet, now);
         let emission = publication.source.emission();
+        let needs_proof = packet.parent().is_none()
+            && !publication.transit_outputs.is_empty()
+            && packet.image.dependencies().is_err();
+        let mut datagram = None;
         if emission.datagram_limit().is_some() {
             let Some(client) = emission.client_image(&packet.image) else {
                 return;
             };
-            SharedPacket::make_mut(&mut packet).image = client;
+            let original =
+                std::mem::replace(&mut SharedPacket::make_mut(&mut packet).image, client);
+            if needs_proof {
+                datagram = Some(original);
+            }
         }
         let Ok((projected, dd, fills_hole)) = publication.history.observe(
             &mut packet,
@@ -2120,17 +2136,22 @@ impl Driver {
         // A reordered client fragment can arrive before its structure. Only
         // the publishing edge may qualify it from the ordered source evidence.
         // An imported original never depends on this pass.
-        let pass = if packet.parent().is_none()
-            && packet.image.dependencies().is_err()
+        let pass = if needs_proof
             && let Some(proof) = &dd
             && let Ok(count) =
                 u8::try_from(proof.qualified.descriptor.frame_dependencies.dtis.len())
-            && let Ok(image) = packet.image.clone().with_target_count(count)
+            && let Ok(image) = datagram
+                .unwrap_or_else(|| packet.image.clone())
+                .with_target_count(count)
             && publication.admitted.record(packet.position)
-            && !publication.transit_outputs.is_empty()
         {
-            SharedPacket::make_mut(&mut packet).image = image;
-            Pass::Published
+            let original = if emission.datagram_limit().is_some() {
+                Packet::local(image, packet.position, packet.arrival).into()
+            } else {
+                SharedPacket::make_mut(&mut packet).image = image;
+                packet.clone()
+            };
+            Pass::Published(original)
         } else if publication.matches.len() == publication.transit_outputs.len() {
             return;
         } else {

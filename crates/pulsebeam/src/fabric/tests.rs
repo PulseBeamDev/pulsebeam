@@ -467,14 +467,29 @@ async fn relay_admits_once_in_arrival_order_before_edge_reordering() {
 
 #[test]
 fn portable_data_keeps_the_inner_record_boundary_across_transit_and_local_fanout() {
+    check_datagram_fanout(false);
+    check_datagram_fanout(true);
+}
+
+fn check_datagram_fanout(layered: bool) {
     use crate::link::wan_host::SendFixture;
-    use pulsebeam_core::fabric::{FabricPacket, Header, wan::MediaBinding};
+    use pulsebeam_core::fabric::{Extension, FabricPacket, Header, wan::MediaBinding};
     use pulsebeam_proto::state::{DataDelivery, DataTrack};
 
     let key = crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Data, "topic");
     let (control, actor, driver) = Control::fixture(key);
     let mut service = ManagedService::without_socket(driver);
-    let emission = Emission::opaque(DataTrack::topic(DataDelivery::Ordered)).unwrap();
+    let facts = if layered {
+        DataTrack {
+            clock_rate: 90_000,
+            dependency_descriptor: true,
+            require_descriptor: true,
+            ..Default::default()
+        }
+    } else {
+        DataTrack::topic(DataDelivery::Ordered)
+    };
+    let emission = Emission::opaque(facts).unwrap();
     let publisher = actor.publisher(emission, None).unwrap();
     let source = publisher.source();
     let binding = MediaBinding::new(
@@ -502,17 +517,47 @@ fn portable_data_keeps_the_inner_record_boundary_across_transit_and_local_fanout
             timestamp: 77,
             profile: Profile::Opaque,
         };
-        let image = FabricPacket::new(header, &[], bytes::Bytes::from_static(b"fragment")).unwrap();
+        let dd = layered.then_some(Extension {
+            kind: ExtensionKind::DependencyDescriptor,
+            value: if marker {
+                &[0x40, 0, 10]
+            } else {
+                &[0x80, 0, 10, 0x80, 0, 0x3b, 0x40, 0]
+            },
+        });
+        let image = FabricPacket::new(
+            header,
+            dd.as_slice(),
+            bytes::Bytes::from_static(b"fragment"),
+        )
+        .unwrap();
         let original: SharedPacket = Packet::local(image, n.into(), Instant::now()).into();
         publisher.publish_rtp(original.clone(), 42);
         turn(&mut service);
         let (position, forwarded) = wire.take_packet().unwrap();
         assert_eq!(position, u64::from(n));
         assert!(forwarded.header().marker);
-        assert_eq!(
-            forwarded.payload().len(),
-            12 + original.image.payload().len()
-        );
+        let dependencies = forwarded.dependencies().unwrap();
+        if let Some(dd) = dd {
+            assert_eq!(dependencies.bytes(), dd.value);
+            assert_eq!(dependencies.count(), 1);
+            let inconsistent = FabricPacket::new(
+                forwarded.header(),
+                &[Extension {
+                    kind: ExtensionKind::DependencyDescriptor,
+                    value: &[0xc0, 0, 11],
+                }],
+                forwarded.shared_payload(),
+            )
+            .unwrap();
+            assert!(emission.client_image(&inconsistent).is_none());
+        } else {
+            assert_eq!(dependencies.count(), 0);
+            assert_eq!(
+                forwarded.payload().len(),
+                12 + original.image.payload().len()
+            );
+        }
         let received = receiver.try_receive().unwrap();
         assert_eq!(received.packet.image.header(), header);
         assert_eq!(received.packet.image.payload(), original.image.payload());

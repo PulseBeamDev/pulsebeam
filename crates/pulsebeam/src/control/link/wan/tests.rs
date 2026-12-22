@@ -728,7 +728,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         replacement_binding
     );
     assert_eq!(held.packet.position, start);
-    let expected = crate::fabric::channel_image(
+    let expected = crate::fabric::datagram::channel_image(
         Position::new(start).unwrap(),
         inner,
         bytes::Bytes::from_static(inner.payload),
