@@ -149,6 +149,14 @@ impl Host {
             usize::from(outbound.min(inbound)) >= ceiling,
             "both Fabric directions must support the protected ceiling"
         );
+        ensure!(
+            self.routers
+                .get(&ticket.local)
+                .context("unknown local router")?
+                .borrow_mut()
+                .requalify(ticket.remote),
+            "Fabric circuit breaker hold interval has not elapsed"
+        );
         link.disabled.send_replace(None);
         Ok(())
     }

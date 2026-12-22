@@ -132,9 +132,12 @@ impl Endpoint {
         for arrival in arrivals {
             router.relay(arrival, &mut updates);
         }
-        let updates = router
+        let mut delivered = router
             .dispatch(updates)
             .map_err(|e| anyhow::anyhow!("Fabric feedback: {e:?}"))?;
+        if repairs.is_empty() {
+            return Ok(delivered);
+        }
         for (ssrc, index) in repairs {
             if let Some((_, packet)) = router
                 .repair(key, ssrc, index, |_| true)
@@ -143,7 +146,15 @@ impl Endpoint {
                 self.send(&packet);
             }
         }
-        Ok(updates)
+        let mut changes = Updates::default();
+        router.collect_stops(key, &mut changes);
+        delivered.0.extend(
+            router
+                .dispatch(changes)
+                .map_err(|e| anyhow::anyhow!("Fabric repair: {e:?}"))?
+                .0,
+        );
+        Ok(delivered)
     }
     pub(super) async fn drive(
         &self,

@@ -164,8 +164,11 @@ impl Routing {
             Destination::Peer(work) => peers.push(work),
         });
         for work in peers {
-            if let Err(Error::Demand(error)) = self.send(work) {
-                updates.0.push(Output::Fence(error));
+            let key = work.key();
+            match self.send(work) {
+                Err(Error::Demand(error)) => updates.0.push(Output::Fence(error)),
+                Ok(None) => self.collect_stops(key, updates),
+                _ => {}
             }
         }
     }

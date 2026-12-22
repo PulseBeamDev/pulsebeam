@@ -9,7 +9,10 @@ use super::{
 };
 use pulsebeam_core::fabric::{Profile, canonical::Binding};
 use pulsebeam_transport::dtls_srtp::wan::{Direction, Error as MediaError, fabric::Association};
-use std::{borrow::BorrowMut, collections::BTreeMap};
+use std::{
+    borrow::BorrowMut,
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub mod forwarding;
 
@@ -80,12 +83,21 @@ fn profile(record: &Declare, port: Port) -> Result<Profile, Error> {
     Profile::from_pt(pt).map_err(|_| Error::Invalid(port))
 }
 
+struct Restriction {
+    continuing: BTreeSet<(SessionKey, u32)>,
+    since: pulsebeam_runtime::time::Instant,
+    hold: std::time::Duration,
+}
+
 #[derive(Default)]
 pub struct Demands {
     children: BTreeMap<(PublicationId, Port), Request>,
     upstream: BTreeMap<PublicationId, (Source, Request)>,
     incoming: BTreeMap<(SessionKey, u32), PublicationId>,
     outgoing: BTreeMap<(SessionKey, u32), PublicationId>,
+    // Snapshot only the continuing bindings when a path trips. Neither a
+    // new SSRC nor a new TLS generation proves UDP service has recovered.
+    restricted: BTreeMap<u64, Restriction>,
     outputs: BTreeMap<PublicationId, Vec<Port>>,
     local: BTreeMap<PublicationId, u32>,
 }
@@ -99,7 +111,69 @@ impl Demands {
         self.upstream.get(&id).copied()
     }
     pub fn child(&self, id: PublicationId, port: Port) -> Option<Request> {
-        self.children.get(&(id, port)).copied()
+        let child = *self.children.get(&(id, port))?;
+        if let (Port::Peer(key), Some(binding)) = (port, child.binding)
+            && self
+                .restricted
+                .get(&key.peer())
+                .is_some_and(|limit| !limit.continuing.contains(&(key, binding.primary)))
+        {
+            return None;
+        }
+        Some(child)
+    }
+
+    pub(super) fn restrict(
+        &mut self,
+        key: SessionKey,
+        ssrc: u32,
+        hold: std::time::Duration,
+    ) -> Option<PublicationId> {
+        let port = Port::Peer(key);
+        let (id, binding) = self
+            .children
+            .iter()
+            .find_map(|(&(id, destination), child)| {
+                let binding = child.binding?;
+                (destination == port && (binding.primary == ssrc || binding.repair == Some(ssrc)))
+                    .then_some((id, binding))
+            })?;
+        let now = pulsebeam_runtime::time::Instant::now();
+        let limit = self
+            .restricted
+            .entry(key.peer())
+            .or_insert_with(|| Restriction {
+                continuing: self
+                    .outgoing
+                    .range((key, 0)..=(key, u32::MAX))
+                    .map(|(&k, _)| k)
+                    .collect(),
+                since: now,
+                hold,
+            });
+        limit.hold = hold.max(
+            limit
+                .hold
+                .saturating_sub(now.saturating_duration_since(limit.since)),
+        );
+        limit.since = now;
+        // A stopped repair SSRC does not stop a healthy primary.
+        if binding.primary == ssrc {
+            limit.continuing.remove(&(key, ssrc));
+        }
+        Some(id)
+    }
+
+    pub(super) fn requalify(&mut self, peer: u64) -> bool {
+        if self
+            .restricted
+            .get(&peer)
+            .is_some_and(|limit| limit.since.elapsed() < limit.hold)
+        {
+            return false;
+        }
+        self.restricted.remove(&peer);
+        true
     }
 
     /// Drop only the failed receive mapping. The next aggregate installs a
@@ -265,6 +339,13 @@ impl Demands {
                 if let Port::Peer(key) = port
                     && let Some(binding) = request.binding
                 {
+                    if self
+                        .restricted
+                        .get(&key.peer())
+                        .is_some_and(|limit| !limit.continuing.contains(&(key, binding.primary)))
+                    {
+                        return true;
+                    }
                     self.outgoing.insert((key, binding.primary), id);
                 }
                 self.outputs.entry(id).or_default().push(port);

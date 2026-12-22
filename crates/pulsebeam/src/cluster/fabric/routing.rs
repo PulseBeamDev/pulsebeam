@@ -77,6 +77,12 @@ pub enum Output {
     Picture(PublicationId, Need),
     Fence(demand::Error),
     Overflow(SessionKey),
+    Stopped(
+        SessionKey,
+        PublicationId,
+        u32,
+        pulsebeam_transport::dtls_srtp::wan::fabric::Trip,
+    ),
     Media(Media),
     Observed(
         SessionKey,
@@ -216,6 +222,26 @@ impl Routing {
             .open(&mut self.sessions, key, from, bytes, self.budget)
     }
 
+    pub(super) fn requalify(&mut self, peer: u64) -> bool {
+        self.region.session(peer).is_none() && self.demands.requalify(peer)
+    }
+
+    fn collect_stops(&mut self, key: SessionKey, updates: &mut Updates) {
+        let Some(session) = self.sessions.get_mut(&key) else {
+            return;
+        };
+        let stops = session.take_stops();
+        if stops.is_empty() {
+            return;
+        }
+        for (ssrc, (reason, hold)) in stops {
+            if let Some(id) = self.demands.restrict(key, ssrc, hold) {
+                updates.0.push(Output::Stopped(key, id, ssrc, reason));
+            }
+        }
+        self.aggregate(updates, None);
+    }
+
     fn open_control(
         &mut self,
         key: SessionKey,
@@ -228,6 +254,7 @@ impl Routing {
             .open_rtcp(Instant::now().into_std(), from, bytes)
             .ok()?;
         let mut updates = Updates::default();
+        self.collect_stops(key, &mut updates);
         if let Some(ssrc) = report.stalled_source
             && self
                 .demands

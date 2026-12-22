@@ -704,6 +704,22 @@ fn video_fanout_prunes_per_child_and_rechecks_selection_before_sealing() {
             );
         });
     assert_eq!(sent, [a, b]);
+    let primary = demands
+        .child(P, Port::Peer(a))
+        .unwrap()
+        .binding
+        .unwrap()
+        .primary;
+    assert_eq!(
+        demands.restrict(a, primary, std::time::Duration::from_secs(1)),
+        Some(P)
+    );
+    assert_eq!(
+        single(demands.reconcile(&declarations, [], &mut sessions, false)),
+        Change::Publisher(P, 4)
+    );
+    assert!(demands.child(P, Port::Peer(a)).is_none());
+    assert_eq!(demands.child(P, Port::Peer(b)).unwrap().selection, 4);
 }
 
 #[test]

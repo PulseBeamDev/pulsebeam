@@ -48,6 +48,7 @@ struct Flow {
     sample: Option<Sample>,
     reductions: u32,
     consecutive: u32,
+    since: Option<Instant>,
     pressure: Option<Pressure>,
 }
 
@@ -65,8 +66,10 @@ impl Flow {
             || s.marked
         {
             self.reductions = self.reductions.saturating_add(1).min(STOP);
+            self.since.get_or_insert(s.first);
             self.consecutive = self.consecutive.saturating_add(1);
         } else if self.consecutive < STOP {
+            self.since = None;
             self.consecutive = 0;
             if s.covered == s.attempts && s.lost == 0 {
                 self.reductions = self.reductions.saturating_sub(1);
@@ -127,12 +130,6 @@ impl Governor {
         if positions == 0 {
             return Err(Pressure::Reporter);
         }
-        if let Some(mature) = now.checked_sub(self.policy.max_age) {
-            flow.advance(mature, self.policy.interval);
-        }
-        if flow.consecutive >= STOP {
-            return Err(Pressure::Stopped);
-        }
         while flow
             .recent
             .front()
@@ -180,7 +177,7 @@ impl Association {
     ) -> Result<(), Pressure> {
         self.history.expire(now);
         let positions = self.feedback_capacity();
-        let halted = self.halted(now, id);
+        let halted = self.stopped(now, id);
         let governor = &mut self.history.governor;
         let result = if halted {
             Err(Pressure::Stopped)
@@ -207,7 +204,17 @@ impl Association {
         if let Some(mature) = now.checked_sub(governor.policy.max_age) {
             flow.advance(mature, governor.policy.interval);
         }
-        flow.consecutive >= STOP
+        if flow.consecutive >= STOP {
+            if let Some(sender) = self.senders.get_mut(&id) {
+                sender.breaker.trip = Some(super::Trip::Feedback);
+                let hold = now
+                    .saturating_duration_since(flow.since.unwrap_or(now))
+                    .max(governor.policy.interval.saturating_mul(STOP));
+                self.stops.insert(id, (super::Trip::Feedback, hold));
+            }
+            return true;
+        }
+        false
     }
     pub fn submit_primary(
         &mut self,

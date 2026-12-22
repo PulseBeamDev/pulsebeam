@@ -159,9 +159,13 @@ impl Association {
                 .get(&block.ssrc)
                 .and_then(|r| r.rtt(now, block));
             if let Some(source) = self.senders.get_mut(&block.ssrc) {
+                let active = source.breaker.trip.is_none();
                 source
                     .breaker
                     .receive(now, snapshot.high, block.fraction_lost, sample, intervals);
+                if active && let Some(reason) = source.breaker.trip {
+                    self.stops.insert(block.ssrc, (reason, source.breaker.hold));
+                }
             }
             if let Some(sample) = sample {
                 self.pictures.rtt = Some(sample);

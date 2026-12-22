@@ -79,6 +79,7 @@ pub struct Association {
     source_exhausted: bool,
     bindings: BTreeMap<u32, Binding>,
     senders: BTreeMap<u32, Sender>,
+    stops: BTreeMap<u32, (Trip, std::time::Duration)>,
     receivers: BTreeMap<u32, Receiver>,
 }
 
@@ -154,6 +155,7 @@ impl Association {
             source_exhausted: false,
             bindings: BTreeMap::new(),
             senders: BTreeMap::new(),
+            stops: BTreeMap::new(),
             receivers: BTreeMap::new(),
         })
     }
@@ -312,6 +314,7 @@ impl Association {
                     }
                     self.history.retire(id);
                     self.senders.remove(&id);
+                    self.stops.remove(&id);
                     self.send.retire(ssrc);
                 }
             }

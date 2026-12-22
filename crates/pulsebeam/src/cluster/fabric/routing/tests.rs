@@ -481,6 +481,108 @@ fn ordered_overflow_fences_only_the_refused_generation_and_preserves_withdrawal_
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn silent_udp_stops_demand_without_losing_discovery_or_restarting_on_tls_replacement() {
+    use pulsebeam_core::fabric::canonical::{Dependencies, Original};
+    use pulsebeam_transport::dtls_srtp::wan::fabric::Trip;
+    pulsebeam_runtime::time::pause();
+    let edges = [(A, R)];
+    let mut ring = Ring::connected(
+        &edges,
+        |_| Roster::new(&[A, B, C, D, E, R], &edges, &[]).unwrap(),
+        |_, _| 1,
+    );
+    let selector = Selector::new("a".into(), "camera".into(), None).unwrap();
+    ring.apply(
+        A,
+        Input::Acquire(NonZeroU64::MIN, Grant::observe(selector.clone(), |_| true)),
+    );
+    ring.apply(A, subscribe(selector.clone()));
+    ring.apply(
+        R,
+        Input::Publish {
+            id: P,
+            namespace: "a".into(),
+            key: "camera".into(),
+            profile: Profile::Av1,
+        },
+    );
+    ring.drain(1);
+    let key = ring.nodes[&R].region.session(A).unwrap();
+    let source = ring.nodes.get_mut(&R).unwrap();
+    let mut delivered = Updates::default();
+    let primary = source
+        .demands
+        .child(P, Port::Peer(key))
+        .unwrap()
+        .binding
+        .unwrap()
+        .primary;
+    for n in 1u32..=4 {
+        let packet = Original {
+            position: n.into(),
+            profile: Profile::Av1,
+            marker: true,
+            timestamp: n,
+            dd: Dependencies::NONE,
+            payload: b"video",
+        };
+        let updates = source.originate(P, packet, |_, _| panic!()).unwrap();
+        if n < 4 {
+            assert!(updates.0.is_empty());
+        } else {
+            assert!(
+                matches!(updates.0.as_slice(),[Output::Stopped(k,P,ssrc,Trip::Feedback),Output::Publisher(P,0)] if (*k,*ssrc)==(key,primary))
+            );
+            delivered.0.extend(updates.0.into_iter().skip(1));
+        }
+        pulsebeam_runtime::time::advance(std::time::Duration::from_millis(200)).await;
+    }
+    assert_eq!(source.region.session(A), Some(key));
+    assert!(source.demands.child(P, Port::Peer(key)).is_none());
+    assert!(source.demands.upstream(P).is_none());
+    ring.enqueue(R, delivered);
+    assert_eq!(ring.publisher, 0);
+    assert!(ring.nodes[&A].declarations.supply(P).is_some());
+    ring.apply(A, Input::Release(VIEWER));
+    ring.drain(2);
+    ring.apply(A, subscribe(selector));
+    ring.drain(3);
+    assert_eq!(ring.publisher, 0);
+    let replacement = ring.nodes[&A]
+        .demands
+        .upstream(P)
+        .unwrap()
+        .1
+        .binding
+        .unwrap()
+        .primary;
+    assert_ne!(primary, replacement);
+    for qualified in [false, true] {
+        for (local, peer) in [(A, R), (R, A)] {
+            let key = ring.nodes[&local].region.session(peer).unwrap();
+            ring.apply(local, Input::Disconnected(key));
+        }
+        if qualified {
+            assert!(!ring.nodes.get_mut(&R).unwrap().requalify(A));
+            pulsebeam_runtime::time::advance(std::time::Duration::from_millis(400)).await;
+            assert!(ring.nodes.get_mut(&R).unwrap().requalify(A));
+        }
+        let mut pending = Vec::new();
+        for (local, peer) in [(A, R), (R, A)] {
+            let node = ring.nodes.get_mut(&local).unwrap();
+            let (_, initial) = node.attach(peer, 1, association(local, peer)).unwrap();
+            pending.push((local, node.replay(initial).unwrap()));
+        }
+        for (local, updates) in pending {
+            ring.enqueue(local, updates);
+        }
+        ring.drain(4);
+        assert_eq!(ring.publisher, u32::from(qualified));
+        assert!(ring.nodes[&A].declarations.supply(P).is_some());
+    }
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn stalled_sender_reports_replace_one_receive_binding_and_preserve_admission() {
     use super::super::demand::forwarding::Context;
     use pulsebeam_core::fabric::canonical::{Dependencies, Original};

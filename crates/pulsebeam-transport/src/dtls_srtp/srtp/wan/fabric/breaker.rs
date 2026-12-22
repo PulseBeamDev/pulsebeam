@@ -8,6 +8,7 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trip {
+    Feedback,
     ReportTimeout,
     MediaTimeout,
     Congestion,
@@ -60,6 +61,8 @@ pub(super) struct Breaker {
     high: Option<u64>,
     sent: u64,
     reports: u128,
+    stalled: Duration,
+    pub(super) hold: Duration,
     threshold: u128,
     rtt: Option<Duration>,
     frame: Option<(Instant, u32)>,
@@ -80,6 +83,8 @@ impl Breaker {
             high: None,
             sent: 0,
             reports: 0,
+            stalled: Duration::ZERO,
+            hold: Duration::ZERO,
             threshold: 5,
             rtt: None,
             frame: None,
@@ -112,6 +117,7 @@ impl Breaker {
             self.threshold = 5;
         } else if now.saturating_duration_since(self.report) >= timeout {
             self.trip = Some(Trip::ReportTimeout);
+            self.hold = timeout;
         }
         self.trip.is_some()
     }
@@ -184,12 +190,15 @@ impl Breaker {
         let threshold = intervals.media(frame, rtt);
         if self.high != Some(high) || high == self.sent {
             self.reports = 0;
+            self.stalled = Duration::ZERO;
             self.threshold = threshold;
         } else {
             self.threshold = self.threshold.max(threshold);
+            self.stalled = self.stalled.saturating_add(elapsed);
             self.reports = self.reports.saturating_add(1);
             if self.reports >= self.threshold {
                 self.trip = Some(Trip::MediaTimeout);
+                self.hold = self.stalled;
             }
         }
         self.high = Some(high);
@@ -212,6 +221,13 @@ impl Breaker {
         });
         if self.window.len() >= count && !rtt.is_zero() && self.excessive(count, rtt) {
             self.trip.get_or_insert(Trip::Congestion);
+            let measured = self
+                .window
+                .iter()
+                .rev()
+                .take(count)
+                .fold(Duration::ZERO, |sum, s| sum.saturating_add(s.duration));
+            self.hold = self.hold.max(measured);
         }
     }
     fn excessive(&self, count: usize, rtt: Duration) -> bool {
@@ -239,12 +255,24 @@ impl Breaker {
     }
 }
 impl Association {
+    pub fn take_stops(&mut self) -> std::collections::BTreeMap<u32, (Trip, Duration)> {
+        std::mem::take(&mut self.stops)
+    }
     pub fn circuit_breaker(&self, ssrc: u32) -> Option<Trip> {
         self.senders.get(&ssrc)?.breaker.trip
     }
     pub(super) fn halted(&mut self, now: Instant, ssrc: u32) -> bool {
-        self.senders
-            .get_mut(&ssrc)
-            .is_some_and(|s| s.breaker.stopped(now))
+        let Some(sender) = self.senders.get_mut(&ssrc) else {
+            return false;
+        };
+        if sender.breaker.trip.is_some() {
+            return true;
+        }
+        if sender.breaker.stopped(now) {
+            self.stops
+                .insert(ssrc, (Trip::ReportTimeout, sender.breaker.hold));
+            return true;
+        }
+        false
     }
 }
