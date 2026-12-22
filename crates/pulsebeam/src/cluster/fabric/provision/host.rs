@@ -9,7 +9,10 @@ use crate::cluster::fabric::{
     routing::{Error, Input, Output, Recipient, Updates},
 };
 use anyhow::{Context, ensure};
-use pulsebeam_core::fabric::canonical::Original;
+use pulsebeam_core::fabric::{
+    Profile,
+    canonical::{Dependencies, Original, Position},
+};
 use pulsebeam_runtime::sync::{CancellationToken, FuturesUnordered, watch};
 use std::{
     cell::{Cell, Ref, RefCell},
@@ -429,9 +432,48 @@ impl Host {
         local: u64,
         id: PublicationId,
         image: &pulsebeam_core::fabric::OwnedPacket,
+        emit: impl FnMut(u64, Event<'_>),
+    ) -> Result<(), Error> {
+        self.publish(
+            local,
+            id,
+            image.original().map_err(Error::InvalidPacket)?,
+            emit,
+        )
+    }
+
+    /// A complete application datagram, not the payload of its inner RTP packet.
+    /// The publishing router stamps its own clock after admission.
+    pub fn originate_datagram(
+        &self,
+        local: u64,
+        id: PublicationId,
+        position: Position,
+        datagram: &[u8],
+        emit: impl FnMut(u64, Event<'_>),
+    ) -> Result<(), Error> {
+        self.publish(
+            local,
+            id,
+            Original {
+                position,
+                profile: Profile::Opaque,
+                marker: true,
+                timestamp: 0,
+                dd: Dependencies::NONE,
+                payload: datagram,
+            },
+            emit,
+        )
+    }
+
+    fn publish(
+        &self,
+        local: u64,
+        id: PublicationId,
+        mut packet: Original<'_>,
         mut emit: impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
-        let mut packet = image.original().map_err(Error::InvalidPacket)?;
         let mut recipients = Vec::new();
         let updates =
             self.owner(local)?

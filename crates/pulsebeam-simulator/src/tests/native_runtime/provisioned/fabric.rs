@@ -7,6 +7,7 @@ use pulsebeam::cluster::fabric::{
     session::fixture::simulated_pair,
 };
 use pulsebeam::entity::{ProjectRoomKey, SourceName, TrackPattern, TrackScope};
+use pulsebeam_agent_core::{DataDelivery, jitter::Limits, message};
 use pulsebeam_core::{
     fabric::{FabricPacket, Header, Profile},
     identity::{
@@ -123,6 +124,16 @@ async fn exercise(
     )
     .unwrap();
     let data_offset = Cell::new(None);
+    let sender = RefCell::new(message::Sender::default());
+    let record = || (0u8..251).cycle().take(2051).collect::<Vec<_>>();
+    let receivers = [DataDelivery::Reliable, DataDelivery::Unreliable].map(|mode| {
+        RefCell::new(message::Receiver::new(
+            message::ByteStream::from_rtp(channel).unwrap(),
+            mode,
+            Limits::for_rtp(Duration::from_millis(60), 64, 128, 128 * 1024).unwrap(),
+            Duration::from_secs(1),
+        ))
+    });
     let progress = Notify::new();
     let emit = |owner, event: Event<'_>| {
         assert_eq!(owner, local);
@@ -163,12 +174,45 @@ async fn exercise(
                     let inner = channel.parse(packet.payload).unwrap();
                     assert_eq!(u64::from(inner.sequence), packet.position.get());
                     assert_eq!(inner.marker, inner.sequence != 5);
-                    assert_eq!(inner.timestamp, 1234);
-                    let (at, body) = inner.payload.split_first_chunk::<4>().unwrap();
-                    assert_eq!(body, peer.payload);
-                    // The application sample is constant. The outer timestamp
-                    // advances at 90 kHz, including across rekey and late RTX.
-                    let ticks = u32::from_be_bytes(*at) * 90;
+                    let ticks = if inner.sequence == 2 {
+                        let (at, body) = inner.payload.split_first_chunk::<4>().unwrap();
+                        assert_eq!(body, peer.payload);
+                        u32::from_be_bytes(*at) * 90
+                    } else {
+                        // The suffix arrives first. Neither SDK delivery mode may
+                        // complete the record until RTX restores the missing prefix.
+                        for receiver in &receivers {
+                            let mut receiver = receiver.borrow_mut();
+                            let now = elapsed();
+                            receiver.push(now, now, packet.payload).unwrap();
+                            let mut records = vec![];
+                            loop {
+                                match receiver.poll(now).unwrap() {
+                                    message::Step::Pending => break,
+                                    message::Step::Failed => panic!("lost message continuity"),
+                                    message::Step::Progress(assembly) => {
+                                        assert!(assembly.gap.is_none());
+                                        records.extend(assembly.record);
+                                    }
+                                }
+                            }
+                            match inner.sequence {
+                                4 => assert!(
+                                    matches!(records.as_slice(), [r] if r.sequence == 0 && r.bytes == peer.payload)
+                                ),
+                                6 => assert!(records.is_empty()),
+                                5 => assert!(
+                                    matches!(records.as_slice(), [r] if r.sequence == 1 && r.bytes == record() && r.timestamp == inner.timestamp)
+                                ),
+                                _ => panic!("unexpected channel fragment"),
+                            }
+                        }
+                        // Both fragments share the SDK sample time. Their Fabric
+                        // admission times are 10 ms apart even after hop repair.
+                        inner
+                            .timestamp
+                            .wrapping_add(if inner.sequence == 6 { 900 } else { 0 })
+                    };
                     let offset = packet.timestamp.wrapping_sub(ticks);
                     if let Some(first) = data_offset.replace(Some(offset)) {
                         assert_eq!(offset, first);
@@ -186,33 +230,55 @@ async fn exercise(
     let submit = |input| host.submit(local, input, emit).unwrap();
     let original_time = std::cell::OnceCell::new();
     let send = |n: u32| {
-        let mut datagram = Vec::new();
-        let payload = if source.profile == Profile::Opaque {
-            datagram.reserve(channel.wire_budget());
-            let now = || u32::try_from(elapsed().as_millis()).unwrap();
-            let at = if n == 2 {
-                *original_time.get_or_init(now)
-            } else {
-                now()
+        if source.profile == Profile::Opaque {
+            let mut datagram = Vec::with_capacity(channel.wire_budget());
+            let mut write = |timestamp, marker, payload: &[u8]| {
+                assert!(channel.write(
+                    ChannelPacket {
+                        sequence: n.try_into().unwrap(),
+                        timestamp,
+                        marker,
+                        payload,
+                        ..Default::default()
+                    },
+                    &mut datagram
+                ));
             };
-            let mut body = at.to_be_bytes().to_vec();
-            body.extend_from_slice(source.payload);
-            // An SCTP application message is one datagram even when the
-            // channel's own RTP marker denotes a non-final record fragment.
-            assert!(channel.write(
-                ChannelPacket {
-                    sequence: n.try_into().unwrap(),
-                    timestamp: 1234,
-                    marker: n != 5,
-                    payload: &body,
-                    ..Default::default()
-                },
-                &mut datagram
-            ));
-            datagram.as_slice()
-        } else {
-            source.payload
-        };
+            if n < 4 {
+                let now = || u32::try_from(elapsed().as_millis()).unwrap();
+                let at = if n == 2 {
+                    *original_time.get_or_init(now)
+                } else {
+                    now()
+                };
+                let mut body = at.to_be_bytes().to_vec();
+                body.extend_from_slice(source.payload);
+                write(1234, true, &body);
+            } else {
+                let mut sender = sender.borrow_mut();
+                let now = elapsed();
+                if n != 6 {
+                    let body = if n == 4 {
+                        source.payload.to_vec()
+                    } else {
+                        record()
+                    };
+                    sender
+                        .enqueue(body, now, now + Duration::from_secs(1))
+                        .unwrap();
+                }
+                let step = sender
+                    .try_send(now, channel.payload_budget(), |fragment| {
+                        write(fragment.timestamp, fragment.marker, &fragment.payload);
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap();
+                assert_eq!(step, message::SendStep::Admitted { marker: n != 5 });
+            }
+            host.originate_datagram(local, own, n.into(), &datagram, emit)
+                .unwrap();
+            return;
+        }
         let packet = FabricPacket::new(
             Header {
                 profile: source.profile,
@@ -221,7 +287,7 @@ async fn exercise(
                 timestamp: n * 960,
             },
             &[],
-            payload,
+            source.payload,
         )
         .unwrap()
         .copy_payload();

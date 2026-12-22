@@ -291,17 +291,26 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
                 pulsebeam_core::fabric::WireError::Header
             ))
         ));
-        let oversized = FabricPacket::new(packet.header(), &[], [0u8; 1193].as_slice())
-            .unwrap()
-            .copy_payload();
         assert!(matches!(
-            host.originate(origin, publication, &oversized, &mut emit),
+            host.originate_datagram(origin, publication, 1u32.into(), &[], &mut emit),
+            Err(crate::cluster::fabric::routing::Error::InvalidPacket(
+                pulsebeam_core::fabric::WireError::PayloadLength
+            ))
+        ));
+        assert!(matches!(
+            host.originate_datagram(origin, publication, 1u32.into(), &[0; 1193], &mut emit),
             Err(crate::cluster::fabric::routing::Error::InvalidPacket(
                 pulsebeam_core::fabric::WireError::Oversize
             ))
         ));
-        host.originate(origin, publication, &packet, &mut emit)
-            .unwrap();
+        host.originate_datagram(
+            origin,
+            publication,
+            1u32.into(),
+            packet.payload(),
+            &mut emit,
+        )
+        .unwrap();
         host.submit(origin, Input::Release(viewer), &mut emit)
             .unwrap();
         assert!(host.attachment(origin, leaf, false, &mut emit).is_err());
