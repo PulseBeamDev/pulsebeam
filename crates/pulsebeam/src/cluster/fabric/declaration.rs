@@ -3,6 +3,7 @@
 
 use super::{
     Declare, PublicationId,
+    edge::OutputLifetime,
     interest::{Interests, Port},
     topology::Region,
 };
@@ -134,9 +135,31 @@ pub enum Error {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Changes(pub Vec<(Port, Declare)>);
 
+/// Captured at installation, never looked up by a worker submitting delayed work.
+#[derive(Clone, Debug)]
+pub struct PublisherCutoff {
+    id: PublicationId,
+    lifetime: std::sync::Weak<()>,
+}
+
+impl PublisherCutoff {
+    pub fn publication(&self) -> PublicationId {
+        self.id
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.lifetime.strong_count() != 0
+    }
+}
+
+struct Entry {
+    record: Declare,
+    publisher: Option<OutputLifetime>,
+}
+
 pub struct Declarations {
     capacity: NonZeroUsize,
-    inputs: BTreeMap<(PublicationId, Source), Declare>,
+    inputs: BTreeMap<(PublicationId, Source), Entry>,
     received: BTreeMap<Port, u64>,
     selected: BTreeMap<PublicationId, Supply>,
     outputs: BTreeMap<(Port, PublicationId), Declare>,
@@ -158,7 +181,22 @@ impl Declarations {
     }
 
     pub(super) fn registration(&self, id: PublicationId) -> Option<&Declare> {
-        self.inputs.get(&(id, Source::Registration))
+        Some(&self.inputs.get(&(id, Source::Registration))?.record)
+    }
+
+    pub fn publisher(&self, id: PublicationId) -> Option<PublisherCutoff> {
+        let entry = self.inputs.get(&(id, Source::Registration))?;
+        Some(PublisherCutoff {
+            id,
+            lifetime: entry.publisher.as_ref()?.weak(),
+        })
+    }
+
+    pub(super) fn owns(&self, publisher: &PublisherCutoff) -> bool {
+        self.inputs
+            .get(&(publisher.id, Source::Registration))
+            .and_then(|entry| entry.publisher.as_ref())
+            .is_some_and(|owner| owner.owns(&publisher.lifetime))
     }
 
     pub fn supply(&self, id: PublicationId) -> Option<&Supply> {
@@ -176,7 +214,7 @@ impl Declarations {
     pub(super) fn input_live(&self, id: PublicationId, source: Source, serial: u64) -> bool {
         self.inputs
             .get(&(id, source))
-            .is_some_and(|d| d.declaration_id == serial)
+            .is_some_and(|entry| entry.record.declaration_id == serial)
     }
 
     pub(super) fn issued(&self, port: Port, serial: u64) -> Option<(PublicationId, &Declare)> {
@@ -223,10 +261,13 @@ impl Declarations {
         &mut self,
         region: &mut Region,
         interests: &Interests,
-        id: PublicationId,
-    ) -> Result<Changes, Error> {
-        self.inputs.remove(&(id, Source::Registration));
-        self.reconcile(region, interests)
+        publisher: &PublisherCutoff,
+    ) -> Result<Option<Changes>, Error> {
+        if !self.owns(publisher) {
+            return Ok(None);
+        }
+        self.inputs.remove(&(publisher.id, Source::Registration));
+        self.reconcile(region, interests).map(Some)
     }
 
     fn install(&mut self, id: PublicationId, source: Source, record: Declare) -> Result<(), Error> {
@@ -234,7 +275,8 @@ impl Declarations {
             return Err(Error::Capacity);
         }
         if self.inputs.contains_key(&(id, source))
-            || self.inputs.iter().any(|((other, _), prior)| {
+            || self.inputs.iter().any(|((other, _), entry)| {
+                let prior = &entry.record;
                 *other == id
                     && (prior.origin != record.origin
                         || prior.namespace_id != record.namespace_id
@@ -244,7 +286,9 @@ impl Declarations {
         {
             return Err(Error::Conflict);
         }
-        self.inputs.insert((id, source), record);
+        let publisher = (source == Source::Registration).then(OutputLifetime::default);
+        self.inputs
+            .insert((id, source), Entry { record, publisher });
         Ok(())
     }
 
@@ -285,7 +329,7 @@ impl Declarations {
             self.received.insert(port, sequence);
         } else {
             record.present = true;
-            if self.inputs.get(&(id, source)) != Some(&record) {
+            if self.inputs.get(&(id, source)).map(|entry| &entry.record) != Some(&record) {
                 return Err(Error::Invalid);
             }
             self.inputs.remove(&(id, source));
@@ -308,7 +352,8 @@ impl Declarations {
         self.received.retain(|port, _| port.live(region));
         self.issued.retain(|port, _| port.live(region));
         let mut plans = BTreeMap::<PublicationId, Plan>::new();
-        for (&(id, source), record) in &self.inputs {
+        for (&(id, source), entry) in &self.inputs {
+            let record = &entry.record;
             if plans
                 .get(&id)
                 .is_some_and(|prior| prior.supply.record.ingress <= record.ingress)

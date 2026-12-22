@@ -226,6 +226,14 @@ impl OutputLifetime {
         std::sync::Arc::downgrade(&self.0)
     }
 
+    #[allow(
+        clippy::disallowed_types,
+        reason = "compare the two live allocation identities without refcount traffic per packet"
+    )]
+    pub(super) fn owns(&self, cutoff: &std::sync::Weak<()>) -> bool {
+        std::sync::Arc::as_ptr(&self.0) == cutoff.as_ptr()
+    }
+
     pub(crate) fn cutoff(
         &self,
         publication: PublicationId,
@@ -554,8 +562,7 @@ impl Edge {
         choice
             .lifetime
             .get()?
-            .weak()
-            .ptr_eq(&cutoff.lifetime)
+            .owns(&cutoff.lifetime)
             .then_some(choice.delivery)
     }
 

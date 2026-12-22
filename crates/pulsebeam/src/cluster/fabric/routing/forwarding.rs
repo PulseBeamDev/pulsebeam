@@ -83,10 +83,14 @@ enum Ingress<'a> {
 impl Routing {
     pub fn originate(
         &mut self,
-        id: PublicationId,
+        publisher: &super::declaration::PublisherCutoff,
         packet: Original<'_>,
         submit: impl FnMut(Recipient, Original<'_>),
     ) -> Result<Updates, Error> {
+        if !self.declarations.owns(publisher) {
+            return Ok(Updates::default());
+        }
+        let id = publisher.publication();
         self.budget
             .packet_len(packet, false)
             .map_err(Error::InvalidPacket)?;

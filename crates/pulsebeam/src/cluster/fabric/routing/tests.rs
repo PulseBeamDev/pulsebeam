@@ -51,7 +51,20 @@ fn idle_registration_rejects_pre_join_originals_without_creating_demand() {
         false,
         Transit::new(vec!["a".into()]).unwrap(),
     );
-    let offer = |router: &mut Routing, n: u32, profile| {
+    assert!(router.declarations().publisher(P).is_none());
+    let publish = |router: &mut Routing| {
+        let _ = router
+            .submit(Input::Publish {
+                id: P,
+                namespace: "a".into(),
+                key: "camera".into(),
+                profile: Profile::Av1,
+            })
+            .unwrap();
+        router.declarations().publisher(P).unwrap()
+    };
+    let publisher = publish(&mut router);
+    let offer = |router: &mut Routing, publisher: &_, n: u32, profile| {
         let mut copies = 0;
         let packet = Original {
             position: n.into(),
@@ -63,36 +76,42 @@ fn idle_registration_rejects_pre_join_originals_without_creating_demand() {
         };
         assert!(
             router
-                .originate(P, packet, |_, _| copies += 1)
+                .originate(publisher, packet, |_, _| copies += 1)
                 .unwrap()
                 .0
                 .is_empty()
         );
         copies
     };
-    assert_eq!(offer(&mut router, 3, Profile::Av1), 0);
     assert!(router.admission.is_empty());
-    let _ = router
-        .submit(Input::Publish {
-            id: P,
-            namespace: "a".into(),
-            key: "camera".into(),
-            profile: Profile::Av1,
-        })
-        .unwrap();
     let selector = Selector::new("a".into(), "camera".into(), None).unwrap();
     for n in [1, 4] {
         assert!(router.demands().upstream(P).is_none());
-        assert_eq!(offer(&mut router, n, Profile::Av1), 0);
-        assert_eq!(offer(&mut router, n + 1, Profile::Opus), 0);
+        assert_eq!(offer(&mut router, &publisher, n, Profile::Av1), 0);
+        assert_eq!(offer(&mut router, &publisher, n + 1, Profile::Opus), 0);
         let _ = router.submit(subscribe(selector.clone())).unwrap();
-        assert_eq!(offer(&mut router, n, Profile::Av1), 0);
-        assert_eq!(offer(&mut router, n + 1, Profile::Av1), 1);
-        assert_eq!(offer(&mut router, n + 2, Profile::Av1), 1);
+        assert_eq!(offer(&mut router, &publisher, n, Profile::Av1), 0);
+        assert_eq!(offer(&mut router, &publisher, n + 1, Profile::Av1), 1);
+        assert_eq!(offer(&mut router, &publisher, n + 2, Profile::Av1), 1);
         let _ = router.submit(Input::Release(VIEWER)).unwrap();
     }
-    let _ = router.submit(Input::Unpublish(P)).unwrap();
+    let _ = router.submit(Input::Unpublish(publisher.clone())).unwrap();
+    assert!(!publisher.is_live());
     assert!(router.admission.is_empty());
+    let replacement = publish(&mut router);
+    let _ = router.submit(subscribe(selector)).unwrap();
+    let mut sibling = Routing::isolated(vec!["a".into()], 1, 1);
+    let other = publish(&mut sibling);
+    assert!(other.is_live());
+    assert_eq!(offer(&mut router, &other, 7, Profile::Av1), 0);
+    let _ = router.submit(Input::Unpublish(other.clone())).unwrap();
+    assert!(other.is_live());
+    drop(sibling);
+    assert!(!other.is_live());
+    let _ = router.submit(Input::Unpublish(publisher.clone())).unwrap();
+    assert!(replacement.is_live());
+    assert_eq!(offer(&mut router, &publisher, 7, Profile::Av1), 0);
+    assert_eq!(offer(&mut router, &replacement, 7, Profile::Av1), 1);
 }
 
 fn association(local: u64, peer: u64) -> Association {
@@ -563,6 +582,7 @@ async fn silent_udp_stops_demand_without_losing_discovery_or_restarting_on_tls_r
         .binding
         .unwrap()
         .primary;
+    let publisher = source.declarations().publisher(P).unwrap();
     for n in 1u32..=4 {
         let packet = Original {
             position: n.into(),
@@ -572,7 +592,9 @@ async fn silent_udp_stops_demand_without_losing_discovery_or_restarting_on_tls_r
             dd: Dependencies::NONE,
             payload: b"video",
         };
-        let updates = source.originate(P, packet, |_, _| panic!()).unwrap();
+        let updates = source
+            .originate(&publisher, packet, |_, _| panic!())
+            .unwrap();
         if n < 4 {
             assert!(updates.0.is_empty());
         } else {
@@ -971,7 +993,8 @@ fn six_router_fifo_converges_after_all_viewers_leave_one_survives_or_origin_with
                 }
             }
             if !present {
-                ring.apply(R, Input::Unpublish(P));
+                let publisher = ring.nodes[&R].declarations().publisher(P).unwrap();
+                ring.apply(R, Input::Unpublish(publisher));
             }
             max_drain = max_drain.max(ring.drain(seed));
             let expected = if keep_b && present {

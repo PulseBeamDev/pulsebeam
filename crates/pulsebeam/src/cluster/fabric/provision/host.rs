@@ -4,7 +4,7 @@ use super::{Adjacency, Credentials, Id, Plan, Routing};
 use crate::cluster::MemberBoot;
 use crate::cluster::fabric::{
     PublicationId,
-    declaration::Source,
+    declaration::{PublisherCutoff, Source},
     demand::Admission,
     edge::{Change, Delivery},
     routing::{Error, Handoff, Input, Output, Recipient, Updates},
@@ -485,13 +485,13 @@ impl Host {
     pub fn originate(
         &self,
         local: u64,
-        id: PublicationId,
+        publisher: &PublisherCutoff,
         image: &OwnedPacket,
         emit: impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
         self.publish(
             local,
-            id,
+            publisher,
             image.original().map_err(Error::InvalidPacket)?,
             Some(image),
             emit,
@@ -503,14 +503,14 @@ impl Host {
     pub fn originate_datagram(
         &self,
         local: u64,
-        id: PublicationId,
+        publisher: &PublisherCutoff,
         position: Position,
         datagram: &[u8],
         emit: impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
         self.publish(
             local,
-            id,
+            publisher,
             Original {
                 position,
                 profile: Profile::Opaque,
@@ -527,19 +527,20 @@ impl Host {
     fn publish(
         &self,
         local: u64,
-        id: PublicationId,
+        publisher: &PublisherCutoff,
         mut packet: Original<'_>,
         source: Option<&OwnedPacket>,
         mut emit: impl FnMut(u64, Event<'_>),
     ) -> Result<(), Error> {
         let mut recipients = Vec::new();
-        let updates =
-            self.owner(local)?
-                .borrow_mut()
-                .originate(id, packet, |recipient, admitted| {
-                    packet.timestamp = admitted.timestamp;
-                    recipients.push(recipient);
-                })?;
+        let updates = self.owner(local)?.borrow_mut().originate(
+            publisher,
+            packet,
+            |recipient, admitted| {
+                packet.timestamp = admitted.timestamp;
+                recipients.push(recipient);
+            },
+        )?;
         let mut queue = Pending::default();
         enqueue(&mut queue, local, updates);
         if !recipients.is_empty() {
@@ -548,7 +549,13 @@ impl Host {
                 None => packet.copy_packet(),
             }
             .map_err(Error::InvalidPacket)?;
-            self.forward((local, id), &image, recipients, &mut queue, &mut emit)?;
+            self.forward(
+                (local, publisher.publication()),
+                &image,
+                recipients,
+                &mut queue,
+                &mut emit,
+            )?;
         }
         self.flush(queue, &mut emit)
     }

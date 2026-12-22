@@ -134,9 +134,11 @@ fn rfc_equal_cost_crossings_follow_the_publication_not_the_key_or_arrival_order(
             .0
             .is_empty()
     );
+    let publisher = declarations.publisher(P).unwrap();
     assert_eq!(
         declarations
-            .unpublish(&mut region, &interests, P)
+            .unpublish(&mut region, &interests, &publisher)
+            .unwrap()
             .unwrap()
             .0
             .len(),

@@ -290,7 +290,7 @@ async fn exercise(
         }
     };
     let original_times = [const { std::cell::OnceCell::new() }; 2];
-    let send = |n: u32| {
+    let send = |publisher: &_, n: u32| {
         if source.profile == Profile::Opaque {
             let mut datagram = Vec::with_capacity(channel.wire_budget());
             let mut write = |timestamp, marker, payload: &[u8]| {
@@ -336,7 +336,7 @@ async fn exercise(
                     .unwrap();
                 assert_eq!(step, message::SendStep::Admitted { marker: n != 5 });
             }
-            host.originate_datagram(local, own, n.into(), &datagram, emit)
+            host.originate_datagram(local, publisher, n.into(), &datagram, emit)
                 .unwrap();
             return;
         }
@@ -352,7 +352,7 @@ async fn exercise(
         )
         .unwrap()
         .copy_payload();
-        host.originate(local, own, &packet, emit).unwrap();
+        host.originate(local, publisher, &packet, emit).unwrap();
     };
     let router = || host.router(id).unwrap();
     let session = || router().region().session(remote).unwrap();
@@ -380,6 +380,8 @@ async fn exercise(
         }]))?;
         let permits = move |name, key| name == peer.name && key == peer.key;
         submit(source.name.publish(source.key, source.profile).unwrap());
+        let publisher = router().declarations().publisher(own).unwrap();
+        let send = |n| send(&publisher, n);
         let discovery = TrackPattern::default()
             .observe(
                 TrackScope::Project(room.project, &router()),

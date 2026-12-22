@@ -186,6 +186,7 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
         panic!("{updates:?}")
     };
     let ticket = *ticket;
+    let registration = router.declarations().publisher(id).unwrap();
     let install = |router: &mut Routing, delivery, position| {
         let cutoff = router.edge().cutoff(delivery).unwrap();
         let grant = Grant::for_output(key.kind(), cutoff);
@@ -195,7 +196,7 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
         let original = packet(position, None);
         let _ = router
             .originate(
-                id,
+                &registration,
                 original.image.original().unwrap(),
                 |recipient, admitted| {
                     assert!(matches!(recipient, Recipient::Local(current) if current == delivery));
@@ -356,6 +357,7 @@ fn shared_actor_offers_only_the_originals_selected_for_each_fabric_output() {
             .unwrap();
     }
     turn(&mut service);
+    let registration = router.declarations().publisher(id).unwrap();
     // The first two originals each omit a different target. The third is
     // common to both outputs, even though the actor receives only one copy.
     for (n, dtis, expected) in [
@@ -368,12 +370,16 @@ fn shared_actor_offers_only_the_originals_selected_for_each_fabric_output() {
             original.image.clone().with_target_count(3).unwrap();
         let mut selected = Vec::new();
         let _ = router
-            .originate(id, original.image.original().unwrap(), |recipient, _| {
-                let Recipient::Local(d) = recipient else {
-                    panic!()
-                };
-                selected.push(d.target.receiver.unwrap());
-            })
+            .originate(
+                &registration,
+                original.image.original().unwrap(),
+                |recipient, _| {
+                    let Recipient::Local(d) = recipient else {
+                        panic!()
+                    };
+                    selected.push(d.target.receiver.unwrap());
+                },
+            )
             .unwrap();
         assert_eq!(selected, expected);
         publisher.publish(original);

@@ -497,6 +497,7 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
                 }
                 progress.notified().await;
             };
+            let registration = home.borrow().declarations().publisher(id).unwrap();
             let originate = |position: u32| {
                 let original = Original {
                     position: position.into(),
@@ -504,7 +505,7 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
                 };
                 assert!(
                     home.borrow_mut()
-                        .originate(id, original, |_, _| panic!())
+                        .originate(&registration, original, |_, _| panic!())
                         .unwrap()
                         .0
                         .is_empty()
@@ -941,8 +942,20 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                 progress.notified().await;
             }
             let session = left.router(low).unwrap().region().session(b).unwrap();
-            left.originate(a, sent, &image(packet), emit).unwrap();
-            right.originate(c, back, &image(reply), emit).unwrap();
+            let outbound = left
+                .router(low)
+                .unwrap()
+                .declarations()
+                .publisher(sent)
+                .unwrap();
+            let inbound = right
+                .router(gateway)
+                .unwrap()
+                .declarations()
+                .publisher(back)
+                .unwrap();
+            left.originate(a, &outbound, &image(packet), emit).unwrap();
+            right.originate(c, &inbound, &image(reply), emit).unwrap();
             while arrivals.borrow().len() < 3 || copies.borrow().len() < 2 {
                 progress.notified().await;
             }
@@ -985,7 +998,7 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                 position: 2u32.into(),
                 ..packet
             };
-            left.originate(a, sent, &image(during), emit).unwrap();
+            left.originate(a, &outbound, &image(during), emit).unwrap();
             while arrivals.borrow().len() < 4 {
                 progress.notified().await;
             }
@@ -1023,7 +1036,7 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                 }
                 assert_eq!(*pictures.borrow(), [Need::Loss, Need::Refresh]);
             }
-            left.originate(a, sent, &image(after), emit).unwrap();
+            left.originate(a, &outbound, &image(after), emit).unwrap();
             while arrivals.borrow().len() < 6 || copies.borrow().len() < 4 {
                 progress.notified().await;
             }
@@ -1139,12 +1152,12 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
                     [Need::Loss, Need::Refresh, Need::Refresh]
                 );
             }
-            left.originate(a, sent, &image(after), emit).unwrap();
+            left.originate(a, &outbound, &image(after), emit).unwrap();
             let fresh = Original {
                 position: 4u32.into(),
                 ..packet
             };
-            left.originate(a, sent, &image(fresh), emit).unwrap();
+            left.originate(a, &outbound, &image(fresh), emit).unwrap();
             // The repeated original must not consume a transmission on the new
             // association. Only the fresh original crosses, once for both viewers.
             while arrivals.borrow().len() < 8 || copies.borrow().len() < 5 {

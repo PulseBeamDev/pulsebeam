@@ -139,6 +139,12 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
             emit,
         )
         .unwrap();
+    let publisher = origin
+        .router(root)
+        .unwrap()
+        .declarations()
+        .publisher(id)
+        .unwrap();
     for (host, owner, selection) in [(&left, 2, 1), (&right, 3, 2)] {
         let selector = Selector::new("a".into(), "live".into(), Some(id)).unwrap();
         let target = Target {
@@ -165,10 +171,10 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
         let continuing = origin.router(root).unwrap().region().session(2).unwrap();
         drop(blocked);
         assert!(matches!(
-            origin.originate(1, id, &image(1), emit),
+            origin.originate(1, &publisher, &image(1), emit),
             Err(crate::cluster::fabric::routing::Error::InvalidPacket(_))
         ));
-        origin.originate(1, id, &packet, emit).unwrap();
+        origin.originate(1, &publisher, &packet, emit).unwrap();
         while received.borrow().is_empty() {
             progress.notified().await;
         }
@@ -181,12 +187,16 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
             progress.notified().await;
         }
         // The second original belongs to target 0 only. The next is shared.
-        origin.originate(1, id, &qualified(2), emit).unwrap();
+        origin
+            .originate(1, &publisher, &qualified(2), emit)
+            .unwrap();
         while received.borrow().len() < 2 {
             progress.notified().await;
         }
         assert_eq!(received.borrow()[1], (2, 2u32.into()));
-        origin.originate(1, id, &qualified(3), emit).unwrap();
+        origin
+            .originate(1, &publisher, &qualified(3), emit)
+            .unwrap();
         while received.borrow().len() < 4 || copies.borrow().len() < 4 {
             progress.notified().await;
         }
@@ -200,7 +210,9 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
             Some(crate::cluster::fabric::routing::SubmissionResult::Mtu)
         );
         // No poll between the failed submission and the next original.
-        origin.originate(1, id, &qualified(4), emit).unwrap();
+        origin
+            .originate(1, &publisher, &qualified(4), emit)
+            .unwrap();
         while mask.get() != 1 || failures.get() != 2 || received.borrow().len() < 5 {
             progress.notified().await;
         }
@@ -217,7 +229,9 @@ async fn failed_bind_stays_isolated_until_requalified_then_joins_live_fanout() {
             origin.router(root).unwrap().region().session(3).unwrap(),
             old
         );
-        origin.originate(1, id, &qualified(5), emit).unwrap();
+        origin
+            .originate(1, &publisher, &qualified(5), emit)
+            .unwrap();
         while received.borrow().len() < 7 {
             progress.notified().await;
         }

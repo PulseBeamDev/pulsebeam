@@ -287,6 +287,12 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
             &mut emit,
         )
         .unwrap();
+        let publisher = host
+            .router(id(origin))
+            .unwrap()
+            .declarations()
+            .publisher(publication)
+            .unwrap();
         host.submit(
             leaf,
             Input::Acquire(observer, Grant::observe(selector.clone(), |_| true)),
@@ -337,31 +343,25 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         // A client fragment is not an opaque Fabric datagram. Refuse it
         // before either branch spends the position of the next valid image.
         assert!(matches!(
-            host.originate(origin, publication, &image(1, false), &mut emit),
+            host.originate(origin, &publisher, &image(1, false), &mut emit),
             Err(crate::cluster::fabric::routing::Error::InvalidPacket(
                 pulsebeam_core::fabric::WireError::Header
             ))
         ));
         assert!(matches!(
-            host.originate_datagram(origin, publication, 1u32.into(), &[], &mut emit),
+            host.originate_datagram(origin, &publisher, 1u32.into(), &[], &mut emit),
             Err(crate::cluster::fabric::routing::Error::InvalidPacket(
                 pulsebeam_core::fabric::WireError::PayloadLength
             ))
         ));
         assert!(matches!(
-            host.originate_datagram(origin, publication, 1u32.into(), &[0; 1193], &mut emit),
+            host.originate_datagram(origin, &publisher, 1u32.into(), &[0; 1193], &mut emit),
             Err(crate::cluster::fabric::routing::Error::InvalidPacket(
                 pulsebeam_core::fabric::WireError::Oversize
             ))
         ));
-        host.originate_datagram(
-            origin,
-            publication,
-            1u32.into(),
-            packet.payload(),
-            &mut emit,
-        )
-        .unwrap();
+        host.originate_datagram(origin, &publisher, 1u32.into(), packet.payload(), &mut emit)
+            .unwrap();
         host.submit(origin, Input::Release(viewer), &mut emit)
             .unwrap();
         assert!(host.attachment(origin, leaf, false, &mut emit).is_err());
@@ -371,10 +371,10 @@ async fn member_projects_and_forwards_across_two_boundaries_in_both_directions()
         host.attachment(origin, 2, true, &mut emit).unwrap();
         assert!(visible.get());
         assert_eq!(mask.get(), 1);
-        host.originate(origin, publication, &packet, &mut emit)
+        host.originate(origin, &publisher, &packet, &mut emit)
             .unwrap();
         let second = image(2, true);
-        host.originate(origin, publication, &second, &mut emit)
+        host.originate(origin, &publisher, &second, &mut emit)
             .unwrap();
         host.submit(leaf, Input::Release(late_join), &mut emit)
             .unwrap();

@@ -107,7 +107,8 @@ fn enumeration_ends_before_future_matches_and_never_discloses_denied_publication
     };
     assert_eq!((future.handle, future.publication), (SECOND, Q));
     assert_eq!((mask(&router, P), mask(&router, Q)), (0, 0));
-    let updates = router.apply(Input::Unpublish(P)).unwrap();
+    let publisher = router.declarations().publisher(P).unwrap();
+    let updates = router.apply(Input::Unpublish(publisher)).unwrap();
     assert!(matches!(
         updates.0.as_slice(),
         [

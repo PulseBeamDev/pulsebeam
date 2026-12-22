@@ -46,7 +46,7 @@ pub enum Input<'a> {
         key: String,
         profile: Profile,
     },
-    Unpublish(PublicationId),
+    Unpublish(declaration::PublisherCutoff),
     Select(edge::Match, u32),
     Picture(&'a edge::OutputCutoff, Need),
     /// Recheck individual matches without changing the authorized interest scope.
@@ -600,18 +600,16 @@ impl Routing {
                     )
                     .map_err(Error::Declaration)?,
             ),
-            Input::Unpublish(id) => {
-                if self
+            Input::Unpublish(publisher) => {
+                let Some(changes) = self
                     .declarations
-                    .input_live(id, declaration::Source::Registration, 0)
-                {
-                    retired = Some(id);
-                }
-                updates.declarations(
-                    self.declarations
-                        .unpublish(&mut self.region, &self.interests, id)
-                        .map_err(Error::Declaration)?,
-                );
+                    .unpublish(&mut self.region, &self.interests, &publisher)
+                    .map_err(Error::Declaration)?
+                else {
+                    return Ok(updates);
+                };
+                retired = Some(publisher.publication());
+                updates.declarations(changes);
             }
             Input::Record(key, Body::Declare(record)) => updates.declarations(
                 self.declarations
