@@ -221,6 +221,23 @@ impl Association {
             return Err(Error::Binding);
         }
         let primary = NonZeroU32::new(binding.primary).ok_or(Error::Binding)?;
+        // A fresh association can reclaim retired slots, never active capacity.
+        // Reject reuse before considering renewal, including the second SSRC.
+        if [Some(binding.primary), binding.repair]
+            .into_iter()
+            .flatten()
+            .any(|id| windows.entries.contains_key(&id))
+        {
+            return Err(Error::Binding);
+        }
+        let needed = 1_usize.saturating_add(usize::from(binding.repair.is_some()));
+        if windows.active.saturating_add(needed) > self.limits.active_bindings {
+            return Err(Error::Exhausted);
+        }
+        if windows.entries.len().saturating_add(needed) > self.limits.epoch_bindings {
+            self.source_exhausted = true;
+            return Err(Error::Exhausted);
+        }
         let pending = if direction == Direction::Receive {
             let policy = self.collection.policy;
             let primary =

@@ -349,7 +349,7 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         idle_ms: NonZeroU32::new(1000).unwrap(),
         silence_ms: NonZeroU32::new(5000).unwrap(),
         active_ssrcs: NonZeroUsize::new(2).unwrap(),
-        epoch_ssrcs: NonZeroUsize::new(8).unwrap(),
+        epoch_ssrcs: NonZeroUsize::new(4).unwrap(),
     };
     let plan = Manifest {
         ceiling: 1232,
@@ -405,12 +405,19 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         let limit = NonZeroU16::new(8).unwrap();
         let progress = Notify::new();
         let publisher_mask = Cell::new(0);
+        let renewal = Cell::new(None);
         let send = |updates: Updates| {
             for update in updates.0 {
                 match update {
                     Output::Local(_) => {}
                     Output::Media(arrival) => arrivals.borrow_mut().push_back(arrival),
                     Output::Observed(_, items) => observations.borrow_mut().extend(items),
+                    Output::Fence(crate::cluster::fabric::demand::Error::Media(
+                        key,
+                        pulsebeam_transport::dtls_srtp::wan::Error::Exhausted,
+                    )) => {
+                        assert!(renewal.replace(Some(key)).is_none());
+                    }
                     Output::Publisher(publication, mask) => {
                         assert_eq!(publication, id);
                         publisher_mask.set(mask);
@@ -624,21 +631,10 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
             );
             assert!(leaf.borrow().demands().upstream(id).is_none());
             assert_eq!(leaf.borrow().declarations().available().count(), 1);
-            local(Input::Release(observer));
-            while home
-                .borrow()
-                .declarations()
-                .exported(Port::Peer(child), id)
-                .is_some()
-            {
-                progress.notified().await;
-            }
-            assert!(leaf.borrow().declarations().supply(id).is_none());
-            // Cancel both control drivers with a new live subscription. No
-            // explicit release or observer is involved in this teardown.
+            // Keep discovery live so this rejoin only replaces the binding.
             local(Input::Acquire(
                 viewer,
-                Grant::subscribe(selector, target, 1, |_| true),
+                Grant::subscribe(selector.clone(), target, 1, |_| true),
             ));
             while publisher_mask.get() != 1 {
                 progress.notified().await;
@@ -665,6 +661,42 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
             let received = receive().await;
             assert_eq!(received.arrival.ssrc, replacement);
             deliver(received, 8);
+
+            // Both pairs in the association history are spent. A third
+            // subscription must survive a full handshake, not reuse a slot.
+            let previous = leaf.borrow().region().session(home_id).unwrap();
+            local(Input::Release(viewer));
+            while publisher_mask.get() != 0 {
+                progress.notified().await;
+            }
+            local(Input::Release(observer));
+            while home
+                .borrow()
+                .declarations()
+                .exported(Port::Peer(child), id)
+                .is_some()
+            {
+                progress.notified().await;
+            }
+            assert!(leaf.borrow().declarations().supply(id).is_none());
+            local(Input::Acquire(
+                viewer,
+                Grant::subscribe(selector, target, 1, |_| true),
+            ));
+            while publisher_mask.get() != 1 {
+                progress.notified().await;
+            }
+            assert_eq!(renewal.get(), Some(previous));
+            assert_ne!(leaf.borrow().region().session(home_id).unwrap(), previous);
+            let new_child = home.borrow().region().session(leaf_id).unwrap();
+            assert_ne!(new_child, child);
+            assert!(home.borrow().release_delayed(child, &old_wire).is_none());
+            assert!(matches!(
+                home.borrow().release_delayed(new_child, &old_wire),
+                Some(SubmissionResult::Submitted { .. })
+            ));
+            originate(11);
+            deliver(receive().await, 11);
         };
         timeout(Duration::from_secs(3),async {
             pulsebeam_runtime::select! {

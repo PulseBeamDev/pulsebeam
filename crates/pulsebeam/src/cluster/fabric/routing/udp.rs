@@ -156,6 +156,7 @@ impl Endpoint {
                 .borrow()
                 .sessions
                 .get(&key)
+                .filter(|session| !session.exhausted())
                 .and_then(|session| session.control_deadline(Instant::now().into_std()))
                 .ok_or_else(|| anyhow::anyhow!("Fabric session retired"))?;
             pulsebeam_runtime::select! {
@@ -185,7 +186,16 @@ impl Routing {
         let Some(packet) = self.protect(work)? else {
             return Ok(None);
         };
-        Ok(self.endpoints.get(&key).map(|socket| socket.send(&packet)))
+        Ok(self.endpoints.get(&key).map(|socket| {
+            if self
+                .sessions
+                .get(&key)
+                .is_some_and(super::Association::exhausted)
+            {
+                socket.wake();
+            }
+            socket.send(&packet)
+        }))
     }
 
     #[cfg(all(test, not(feature = "sim")))]

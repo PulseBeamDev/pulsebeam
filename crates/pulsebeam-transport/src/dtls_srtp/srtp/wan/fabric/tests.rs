@@ -59,14 +59,14 @@ fn child_allocates_fresh_pairs_and_respects_the_association_history_limit() {
                 .unwrap_err(),
             Error::Exhausted
         );
+        assert!(!child.exhausted());
         child.retire(Instant::now(), first.primary);
         parent.retire(Instant::now(), first.primary);
         assert_eq!(
-            child
-                .allocate(Instant::now(), Profile::Av1, true)
-                .unwrap_err(),
-            Error::Exhausted
+            parent.install(Instant::now(), Direction::Send, first),
+            Err(Error::Binding)
         );
+        assert!(!parent.exhausted());
         let last = child
             .allocate(Instant::now(), Profile::Opus, false)
             .unwrap();
@@ -76,12 +76,25 @@ fn child_allocates_fresh_pairs_and_respects_the_association_history_limit() {
             .install(Instant::now(), Direction::Send, last)
             .unwrap();
         child.retire(Instant::now(), last.primary);
+        parent.retire(Instant::now(), last.primary);
+        let primary = child.unused_ssrc(None).unwrap();
+        let pair = Binding {
+            primary,
+            repair: Some(child.unused_ssrc(Some(primary)).unwrap()),
+            profile: Profile::Av1,
+        };
+        assert_eq!(
+            parent.install(Instant::now(), Direction::Send, pair),
+            Err(Error::Exhausted)
+        );
+        assert!(parent.exhausted());
         assert_eq!(
             child
                 .allocate(Instant::now(), Profile::Opus, false)
                 .unwrap_err(),
             Error::Exhausted
         );
+        assert!(child.exhausted());
     }
 }
 

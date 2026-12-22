@@ -1,6 +1,7 @@
 //! One provisioned Fabric adjacency. Ownership traffic is not multiplexed here.
 
 mod lifecycle;
+pub(super) use lifecycle::Renew;
 
 #[cfg(all(test, not(feature = "sim")))]
 mod tests;

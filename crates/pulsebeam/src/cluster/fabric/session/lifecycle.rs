@@ -18,24 +18,34 @@ pub(super) fn before(deadline: Instant, message: &'static str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub(in crate::cluster::fabric) struct Renew;
+impl std::fmt::Display for Renew {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Fabric association requires fresh keys")
+    }
+}
+impl std::error::Error for Renew {}
+
 // Protocol, identity, local capacity and policy errors are terminal. In
 // particular, never classify an application error by its display text.
 fn transient(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<io::Error>().is_some_and(|e| {
-        matches!(
-            e.kind(),
-            ErrorKind::ConnectionRefused
-                | ErrorKind::ConnectionReset
-                | ErrorKind::ConnectionAborted
-                | ErrorKind::NetworkDown
-                | ErrorKind::HostUnreachable
-                | ErrorKind::NetworkUnreachable
-                | ErrorKind::BrokenPipe
-                | ErrorKind::UnexpectedEof
-                | ErrorKind::TimedOut
-                | ErrorKind::Interrupted
-        )
-    })
+    error.is::<Renew>()
+        || error.downcast_ref::<io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::NetworkDown
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::TimedOut
+                    | ErrorKind::Interrupted
+            )
+        })
 }
 
 #[derive(Default)]

@@ -1,6 +1,9 @@
 //! Deliver a projection in order or synchronously remove the failed session.
 //! A new TLS generation never inherits the old generation's pending output.
-use super::super::{provision::Adjacency, session::Session};
+use super::super::{
+    provision::Adjacency,
+    session::{Renew, Session},
+};
 use super::udp::Endpoint;
 use super::{Body, Error, Input, Lease, Output, Routing, SessionLimits, Updates, demand};
 use pulsebeam_runtime::sync::{mpsc, oneshot};
@@ -9,7 +12,7 @@ use std::{cell::RefCell, collections::VecDeque, num::NonZeroU16, rc::Rc};
 pub(super) struct Writer {
     output: mpsc::Sender<Body>,
     // Drop wakes the session even when its current TLS write is blocked.
-    _live: oneshot::Sender<()>,
+    renew: oneshot::Sender<()>,
 }
 impl Writer {
     pub(super) fn new(limit: NonZeroU16) -> (Self, mpsc::Receiver<Body>, oneshot::Receiver<()>) {
@@ -19,11 +22,14 @@ impl Writer {
         (
             Self {
                 output,
-                _live: live,
+                renew: live,
             },
             rx,
             closed,
         )
+    }
+    pub(super) fn replace(self) {
+        let _ = self.renew.send(());
     }
     fn enqueue(&self, body: Body) -> bool {
         let withdrawal = match &body {
@@ -105,7 +111,7 @@ impl Routing {
         let peer = policy.peer.id.get();
         let association =
             session.association(limits.active_ssrcs, limits.epoch_ssrcs, limits.reporting)?;
-        let (writer, output, closed) = Writer::new(limit);
+        let (writer, output, mut closed) = Writer::new(limit);
         let (key, updates) = {
             let mut router = owner.borrow_mut();
             anyhow::ensure!(
@@ -143,11 +149,28 @@ impl Routing {
             );
             Ok(())
         });
-        pulsebeam_runtime::select! {
+        let result = pulsebeam_runtime::select! {
             biased;
-            _=closed=>anyhow::bail!("Fabric ordered output fenced (limit {limit})"),
+            reason = &mut closed => {
+                if reason.is_ok() {
+                    return Err(Renew.into());
+                }
+                anyhow::bail!("Fabric ordered output fenced (limit {limit})");
+            }
             result=run=>result,
             result=endpoint.drive(owner,key,|updates|(emit.borrow_mut())(Ok(updates)))=>result,
+        };
+        // Either driver can retire the writer in the same poll that returns
+        // its error. Check both the retired and still-attached cases.
+        if closed.try_recv().is_ok()
+            || owner
+                .borrow()
+                .sessions
+                .get(&key)
+                .is_some_and(super::Association::exhausted)
+        {
+            return Err(Renew.into());
         }
+        result
     }
 }

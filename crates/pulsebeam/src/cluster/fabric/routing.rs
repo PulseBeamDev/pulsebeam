@@ -426,8 +426,12 @@ impl Routing {
             }
             Input::Disconnected(key) => {
                 self.endpoints.remove(&key);
-                self.writers.remove(&key);
-                self.sessions.remove(&key);
+                let writer = self.writers.remove(&key);
+                if self.sessions.remove(&key).is_some_and(|s| s.exhausted())
+                    && let Some(writer) = writer
+                {
+                    writer.replace();
+                }
                 updates.flood(self.region.disconnect(key).map_err(Error::Topology)?);
                 self.project(&mut updates)?;
             }
