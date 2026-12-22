@@ -1,0 +1,287 @@
+//! Admission belongs to a publication in one regional context, not to a
+//! session. Route changes and cache eviction must not replace this object.
+
+use super::{
+    Association, BTreeMap, BorrowMut, Declarations, Demands, Error, Port, PublicationId,
+    SessionKey, Source,
+};
+use pulsebeam_core::{
+    fabric::canonical::{Budget, Original, Priority, Transmission},
+    packet::RtpPacket,
+    rtp_window::Receipts,
+};
+use pulsebeam_transport::dtls_srtp::wan::fabric::Datagram;
+use std::net::SocketAddr;
+
+pub struct Context {
+    id: PublicationId,
+    admitted: Receipts<64>,
+}
+
+/// An authenticated arrival still requires original admission. Retain the
+/// link coordinates for feedback even when the original is a duplicate.
+pub struct Arrival {
+    pub id: PublicationId,
+    pub ssrc: u32,
+    pub transmission: Transmission,
+    key: SessionKey,
+    datagram: Datagram,
+}
+
+impl Arrival {
+    pub fn index(&self) -> u64 {
+        self.datagram.index
+    }
+}
+
+impl Demands {
+    pub fn open<A: BorrowMut<Association>>(
+        &self,
+        sessions: &mut BTreeMap<SessionKey, A>,
+        key: SessionKey,
+        from: SocketAddr,
+        bytes: &[u8],
+        budget: Budget,
+    ) -> Option<Arrival> {
+        let datagram = sessions
+            .get_mut(&key)?
+            .borrow_mut()
+            .open_rtp(from, bytes)
+            .ok()?;
+        let ssrc = RtpPacket::parse(&datagram.bytes).ok()?.ssrc();
+        let &id = self.incoming.get(&(key, ssrc))?;
+        let binding = self.upstream(id)?.1.binding?;
+        let (_, transmission) = binding.decode(budget, &datagram.bytes).ok()?;
+        Some(Arrival {
+            id,
+            ssrc,
+            transmission,
+            key,
+            datagram,
+        })
+    }
+}
+
+pub enum Destination<'a> {
+    Local,
+    Handoff { remote: u64, declaration_id: u64 },
+    Peer(Submission<'a>),
+}
+
+/// Non-cloneable permission for one primary. The input and output leases
+/// are checked again before committing a protection attempt.
+pub struct Submission<'a> {
+    id: PublicationId,
+    packet: Original<'a>,
+    input: (Source, u64, Option<u32>),
+    key: SessionKey,
+    primary: u32,
+}
+
+impl Submission<'_> {
+    pub fn key(&self) -> SessionKey {
+        self.key
+    }
+
+    pub fn protect<A: BorrowMut<Association>>(
+        self,
+        declarations: &Declarations,
+        demands: &Demands,
+        sessions: &mut BTreeMap<SessionKey, A>,
+    ) -> Result<Option<Datagram>, Error> {
+        let Some((source, current)) = demands.upstream(self.id) else {
+            return Ok(None);
+        };
+        let port = Port::Peer(self.key);
+        let Some(output) = demands.child(self.id, port) else {
+            return Ok(None);
+        };
+        if self.input
+            != (
+                source,
+                current.declaration_id,
+                current.binding.map(|b| b.primary),
+            )
+            || !declarations.supply(self.id).is_some_and(|s| {
+                s.source == source && s.record.declaration_id == current.declaration_id
+            })
+            || !declarations
+                .exported(port, self.id)
+                .is_some_and(|d| d.declaration_id == output.declaration_id)
+            || output.binding.map(|b| b.primary) != Some(self.primary)
+            || !self
+                .packet
+                .dd
+                .select(output.selection)
+                .is_some_and(|d| d.priority != Priority::Prune)
+        {
+            return Ok(None);
+        }
+        sessions
+            .get_mut(&self.key)
+            .ok_or(Error::Missing(self.key))?
+            .borrow_mut()
+            .seal_rtp(self.primary, self.packet, None)
+            .map(Some)
+            .map_err(|e| Error::Media(self.key, e))
+    }
+}
+
+/// A dispatch borrows the current authorization snapshot. It cannot survive
+/// a control transition. Consume it once to visit the eligible outputs.
+pub struct Dispatch<'a, 'r> {
+    id: PublicationId,
+    packet: Original<'a>,
+    declarations: &'r Declarations,
+    demands: &'r Demands,
+}
+
+impl Context {
+    pub fn new(id: PublicationId) -> Self {
+        Self {
+            id,
+            admitted: Receipts::default(),
+        }
+    }
+
+    pub fn network<'a, 'r>(
+        &mut self,
+        declarations: &'r Declarations,
+        demands: &'r Demands,
+        arrival: &'a Arrival,
+        budget: Budget,
+    ) -> Option<Dispatch<'a, 'r>> {
+        if self.id != arrival.id {
+            return None;
+        }
+        let (source, request) = demands.upstream(self.id)?;
+        if source != Source::Remote(Port::Peer(arrival.key)) {
+            return None;
+        }
+        let (packet, _) = request
+            .binding?
+            .decode(budget, &arrival.datagram.bytes)
+            .ok()?;
+        self.admit(declarations, demands, source, packet, budget)
+    }
+
+    pub fn local<'a, 'r>(
+        &mut self,
+        declarations: &'r Declarations,
+        demands: &'r Demands,
+        packet: Original<'a>,
+        budget: Budget,
+    ) -> Option<Dispatch<'a, 'r>> {
+        self.admit(declarations, demands, Source::Registration, packet, budget)
+    }
+
+    pub fn handoff<'a, 'r>(
+        &mut self,
+        declarations: &'r Declarations,
+        demands: &'r Demands,
+        remote: u64,
+        serial: u64,
+        packet: Original<'a>,
+        budget: Budget,
+    ) -> Option<Dispatch<'a, 'r>> {
+        if demands.upstream(self.id)?.1.declaration_id != serial {
+            return None;
+        }
+        self.admit(
+            declarations,
+            demands,
+            Source::Remote(Port::Handoff(remote)),
+            packet,
+            budget,
+        )
+    }
+
+    fn admit<'a, 'r>(
+        &mut self,
+        declarations: &'r Declarations,
+        demands: &'r Demands,
+        source: Source,
+        packet: Original<'a>,
+        budget: Budget,
+    ) -> Option<Dispatch<'a, 'r>> {
+        let (selected, request) = demands.upstream(self.id)?;
+        let supply = declarations.supply(self.id)?;
+        if source != selected
+            || source != supply.source
+            || supply.record.declaration_id != request.declaration_id
+            || supply.record.primary_pt != u32::from(packet.profile.payload_types().ok()?[0])
+        {
+            return None;
+        }
+        budget
+            .protected_len(packet.dd, packet.payload.len(), false)
+            .ok()?;
+        self.admitted
+            .record(packet.position.get())
+            .then_some(Dispatch {
+                id: self.id,
+                packet,
+                declarations,
+                demands,
+            })
+    }
+}
+
+impl<'a> Dispatch<'a, '_> {
+    pub fn visit(self, mut submit: impl FnMut(Destination<'a>, Original<'a>, Priority)) {
+        let Some((source, current)) = self.demands.upstream(self.id) else {
+            return;
+        };
+        let input = (
+            source,
+            current.declaration_id,
+            current.binding.map(|b| b.primary),
+        );
+        let mut send = |destination, mask| {
+            if let Some(decision) = self.packet.dd.select(mask)
+                && decision.priority != Priority::Prune
+            {
+                submit(destination, self.packet, decision.priority);
+            }
+        };
+        if let Some(&mask) = self.demands.local.get(&self.id)
+            && self
+                .declarations
+                .supply(self.id)
+                .is_some_and(|s| s.local_match)
+        {
+            send(Destination::Local, mask);
+        }
+        for &port in self.demands.outputs.get(&self.id).into_iter().flatten() {
+            let Some(request) = self.demands.child(self.id, port) else {
+                continue;
+            };
+            if !self
+                .declarations
+                .exported(port, self.id)
+                .is_some_and(|d| d.declaration_id == request.declaration_id)
+            {
+                continue;
+            }
+            let destination = match port {
+                Port::Handoff(remote) => Destination::Handoff {
+                    remote,
+                    declaration_id: request.declaration_id,
+                },
+                Port::Peer(key) => {
+                    let Some(binding) = request.binding else {
+                        continue;
+                    };
+                    Destination::Peer(Submission {
+                        id: self.id,
+                        packet: self.packet,
+                        input,
+                        key,
+                        primary: binding.primary,
+                    })
+                }
+            };
+            send(destination, request.selection);
+        }
+    }
+}

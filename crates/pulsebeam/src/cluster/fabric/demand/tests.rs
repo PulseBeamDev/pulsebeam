@@ -142,15 +142,55 @@ fn shared_route_installs_before_first_packet_and_last_release_keeps_discovery() 
         payload: b"hello",
     };
     let sealed = origin.seal_rtp(binding.primary, packet, None).unwrap();
-    let rx = sessions.get_mut(&parent).unwrap();
-    let opened = rx.open_rtp(rx.peer(), &sealed.bytes).unwrap();
+    use forwarding::{Context, Destination};
+    let mut context = Context::new(P);
+    let from = sessions[&parent].peer();
+    let arrival = demands
+        .open(&mut sessions, parent, from, &sealed.bytes, Budget::MAX)
+        .unwrap();
+    let mut leaf = association(Role::Server);
+    let branch = demands
+        .child(P, Port::Peer(child))
+        .unwrap()
+        .binding
+        .unwrap();
+    leaf.install(Direction::Receive, branch).unwrap();
+    let mut copies = (0, 0);
+    context
+        .network(&declarations, &demands, &arrival, Budget::MAX)
+        .unwrap()
+        .visit(|target, original, _| {
+            assert_eq!(original, packet);
+            match target {
+                Destination::Local => copies.0 += 1,
+                Destination::Peer(work) => {
+                    assert_eq!(work.key(), child);
+                    let sent = work
+                        .protect(&declarations, &demands, &mut sessions)
+                        .unwrap()
+                        .unwrap();
+                    let clear = leaf.open_rtp(leaf.peer(), &sent.bytes).unwrap();
+                    assert_eq!(branch.decode(Budget::MAX, &clear.bytes).unwrap().0, packet);
+                    copies.1 += 1;
+                }
+                Destination::Handoff { .. } => panic!("unexpected handoff"),
+            }
+        });
+    assert_eq!(copies, (1, 1));
+    let repair = origin
+        .seal_rtp(binding.primary, packet, Some(arrival.transmission.sequence))
+        .unwrap();
+    let repaired = demands
+        .open(&mut sessions, parent, from, &repair.bytes, Budget::MAX)
+        .unwrap();
     assert_eq!(
-        binding
-            .decode(Budget::MAX, &opened.bytes)
-            .unwrap()
-            .0
-            .payload,
-        packet.payload
+        repaired.transmission.osn,
+        Some(arrival.transmission.sequence)
+    );
+    assert!(
+        context
+            .network(&declarations, &demands, &repaired, Budget::MAX)
+            .is_none()
     );
     unchanged(demands.reconcile(&declarations, [(P, 5)], &mut sessions, true));
     assert_eq!(
@@ -167,6 +207,24 @@ fn shared_route_installs_before_first_packet_and_last_release_keeps_discovery() 
         declaration_id: 1,
         ..Default::default()
     };
+    let next = Original {
+        position: 43_u32.into(),
+        ..packet
+    };
+    let held = origin.seal_rtp(binding.primary, next, None).unwrap();
+    let pending = demands
+        .open(&mut sessions, parent, from, &held.bytes, Budget::MAX)
+        .unwrap();
+    let mut queued = None;
+    context
+        .network(&declarations, &demands, &pending, Budget::MAX)
+        .unwrap()
+        .visit(|target, _, _| {
+            let Destination::Peer(work) = target else {
+                panic!("no local subscribers")
+            };
+            queued = Some(work);
+        });
     let late = origin.seal_rtp(binding.primary, packet, None).unwrap();
     demands
         .receive(
@@ -185,6 +243,13 @@ fn shared_route_installs_before_first_packet_and_last_release_keeps_discovery() 
     );
     let rx = sessions.get_mut(&parent).unwrap();
     assert!(rx.open_rtp(rx.peer(), &late.bytes).is_err());
+    assert!(
+        queued
+            .unwrap()
+            .protect(&declarations, &demands, &mut sessions)
+            .unwrap()
+            .is_none()
+    );
     assert!(demands.upstream(P).is_none());
     assert!(demands.child(P, Port::Peer(child)).is_none());
     assert_eq!(declarations.available().count(), 1);
@@ -288,7 +353,20 @@ fn cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media() {
         dd: Dependencies::NONE,
         payload: b"in flight",
     };
+    let mut context = forwarding::Context::new(P);
+    let initial = origin.seal_rtp(first.primary_ssrc, packet, None).unwrap();
+    let from = sessions[&direct].peer();
+    let arrival = demands
+        .open(&mut sessions, direct, from, &initial.bytes, Budget::MAX)
+        .unwrap();
+    assert!(
+        context
+            .network(&declarations, &demands, &arrival, Budget::MAX)
+            .is_some()
+    );
     let delayed = origin.seal_rtp(first.primary_ssrc, packet, None).unwrap();
+    origin.retire(first.primary_ssrc);
+    let mut alternate = association(Role::Client);
     for (cost, old, new) in [(10, direct, via), (1, via, direct)] {
         assert!(region.costs(&[(1, cost)]).unwrap().changed);
         let _ = interests.reconcile(&mut region);
@@ -319,6 +397,39 @@ fn cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media() {
         }
         let rx = sessions.get_mut(&direct).unwrap();
         assert!(rx.open_rtp(rx.peer(), &delayed.bytes).is_err());
+        let sender = if new == direct {
+            &mut origin
+        } else {
+            &mut alternate
+        };
+        sender
+            .install(
+                Direction::Send,
+                demands.upstream(P).unwrap().1.binding.unwrap(),
+            )
+            .unwrap();
+        let duplicate = sender.seal_rtp(fresh.primary_ssrc, packet, None).unwrap();
+        let arrival = demands
+            .open(&mut sessions, new, from, &duplicate.bytes, Budget::MAX)
+            .unwrap();
+        assert!(
+            context
+                .network(&declarations, &demands, &arrival, Budget::MAX)
+                .is_none()
+        );
+        let next = Original {
+            position: if new == direct { 44_u32 } else { 43_u32 }.into(),
+            ..packet
+        };
+        let wire = sender.seal_rtp(fresh.primary_ssrc, next, None).unwrap();
+        let arrival = demands
+            .open(&mut sessions, new, from, &wire.bytes, Budget::MAX)
+            .unwrap();
+        assert!(
+            context
+                .network(&declarations, &demands, &arrival, Budget::MAX)
+                .is_some()
+        );
     }
 }
 
@@ -388,6 +499,133 @@ fn live_demand_replaces_a_complete_pair_at_capacity_and_rejects_reuse() {
         demands.receive(&declarations, child, &mut media, install),
         Err(Error::Media(child, MediaError::Binding))
     );
+}
+
+#[test]
+fn video_fanout_prunes_per_child_and_rechecks_selection_before_sealing() {
+    let mut region = Region::new(
+        Roster::new(&[1, 2, 3], &[(1, 2), (1, 3)], &[]).unwrap(),
+        1,
+        NonZeroU64::MIN,
+    )
+    .unwrap();
+    let mut interests = Interests::new(NonZeroUsize::new(2).unwrap());
+    let mut declarations = Declarations::new(NonZeroUsize::MIN);
+    let mut sessions = BTreeMap::new();
+    for id in [2, 3] {
+        let (key, _) = region.activate(id, 1).unwrap();
+        assert!(region.receive(key, links(id, vec![1])).unwrap().changed);
+        let _ = interests
+            .receive(&mut region, Port::Peer(key), interest(id))
+            .unwrap();
+        sessions.insert(key, association(Role::Client));
+    }
+    let _ = declarations
+        .publish(
+            &mut region,
+            &interests,
+            P,
+            "a".into(),
+            "camera".into(),
+            Profile::Av1,
+        )
+        .unwrap();
+    let mut demands = Demands::default();
+    let request = |selection| Demand {
+        selection,
+        declaration_id: 1,
+        primary_ssrc: 0x80000002,
+        rtx_ssrc: 0,
+    };
+    let a = region.session(2).unwrap();
+    let b = region.session(3).unwrap();
+    for (key, mask) in [(a, 1), (b, 2)] {
+        demands
+            .receive(
+                &declarations,
+                key,
+                sessions.get_mut(&key).unwrap(),
+                request(mask),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        single(demands.reconcile(&declarations, [], &mut sessions, false)),
+        Change::Publisher(P, 3)
+    );
+    let packet = Original {
+        position: 1_u32.into(),
+        profile: Profile::Av1,
+        marker: true,
+        timestamp: 123,
+        dd: Dependencies::new(3, &[0xc0, 0, 42, 0x22, 0x60]).unwrap(),
+        payload: b"fragment",
+    };
+    let mut context = forwarding::Context::new(P);
+    let mut queued = Vec::new();
+    context
+        .local(&declarations, &demands, packet, Budget::MAX)
+        .unwrap()
+        .visit(|target, _, _| {
+            let forwarding::Destination::Peer(work) = target else {
+                panic!("unexpected output")
+            };
+            queued.push(work);
+        });
+    assert_eq!(queued.len(), 1);
+    let held = queued.pop().unwrap();
+    assert_eq!(held.key(), a);
+    demands
+        .receive(&declarations, a, sessions.get_mut(&a).unwrap(), request(2))
+        .unwrap();
+    assert_eq!(
+        single(demands.reconcile(&declarations, [], &mut sessions, false)),
+        Change::Publisher(P, 2)
+    );
+    assert!(
+        held.protect(&declarations, &demands, &mut sessions)
+            .unwrap()
+            .is_none()
+    );
+    for (key, mask) in [(a, 1), (b, 4)] {
+        demands
+            .receive(
+                &declarations,
+                key,
+                sessions.get_mut(&key).unwrap(),
+                request(mask),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        single(demands.reconcile(&declarations, [], &mut sessions, false)),
+        Change::Publisher(P, 5)
+    );
+    assert!(
+        context
+            .local(&declarations, &demands, packet, Budget::MAX)
+            .is_none()
+    );
+    let mut sent = Vec::new();
+    let next = Original {
+        position: 2_u32.into(),
+        ..packet
+    };
+    context
+        .local(&declarations, &demands, next, Budget::MAX)
+        .unwrap()
+        .visit(|target, _, _| {
+            let forwarding::Destination::Peer(work) = target else {
+                panic!("unexpected output")
+            };
+            sent.push(work.key());
+            assert!(
+                work.protect(&declarations, &demands, &mut sessions)
+                    .unwrap()
+                    .is_some()
+            );
+        });
+    assert_eq!(sent, [a, b]);
 }
 
 #[test]

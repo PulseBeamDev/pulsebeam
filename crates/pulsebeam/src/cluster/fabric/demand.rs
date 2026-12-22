@@ -11,6 +11,8 @@ use pulsebeam_core::fabric::{Profile, canonical::Binding};
 use pulsebeam_transport::dtls_srtp::wan::{Direction, Error as MediaError, fabric::Association};
 use std::{borrow::BorrowMut, collections::BTreeMap};
 
+pub mod forwarding;
+
 #[cfg(test)]
 mod tests;
 
@@ -82,6 +84,9 @@ fn profile(record: &Declare, port: Port) -> Result<Profile, Error> {
 pub struct Demands {
     children: BTreeMap<(PublicationId, Port), Request>,
     upstream: BTreeMap<PublicationId, (Source, Request)>,
+    incoming: BTreeMap<(SessionKey, u32), PublicationId>,
+    outputs: BTreeMap<PublicationId, Vec<Port>>,
+    local: BTreeMap<PublicationId, u32>,
 }
 
 impl Demands {
@@ -201,11 +206,14 @@ impl Demands {
                 *desired.entry(id).or_default() |= selection;
             }
         }
+        self.local.clone_from(&desired);
+        self.outputs.clear();
         self.children.retain(|&(id, port), request| {
             if declarations
                 .exported(port, id)
                 .is_some_and(|d| d.declaration_id == request.declaration_id)
             {
+                self.outputs.entry(id).or_default().push(port);
                 *desired.entry(id).or_default() |= request.selection;
                 return true;
             }
@@ -232,6 +240,14 @@ impl Demands {
                 && let Some(media) = sessions.get_mut(&key)
             {
                 media.borrow_mut().retire(binding.primary);
+            }
+            if let Source::Remote(Port::Peer(key)) = *source
+                && let Some(binding) = request.binding
+            {
+                self.incoming.remove(&(key, binding.primary));
+                if let Some(repair) = binding.repair {
+                    self.incoming.remove(&(key, repair));
+                }
             }
             if *source == Source::Registration
                 || declarations.input_live(id, *source, request.declaration_id)
@@ -269,7 +285,13 @@ impl Demands {
                         .map_err(|e| Error::Media(key, e))
                 });
                 match installed {
-                    Ok(binding) => Some(binding),
+                    Ok(binding) => {
+                        self.incoming.insert((key, binding.primary), id);
+                        if let Some(repair) = binding.repair {
+                            self.incoming.insert((key, repair), id);
+                        }
+                        Some(binding)
+                    }
                     Err(error) => {
                         changes.failures.push(error);
                         continue;
