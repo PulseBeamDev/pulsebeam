@@ -296,8 +296,111 @@ impl Ring {
     }
 }
 
-#[test]
-fn paired_gateway_drain_changes_one_crossing_and_fences_pre_drain_selections() {
+impl Ring {
+    fn picture(&mut self, id: u64, need: Need) {
+        self.apply(
+            id,
+            Input::Picture(
+                Target {
+                    consumer: VIEWER,
+                    output: VIEWER,
+                },
+                self.viewers[&id],
+                need,
+            ),
+        );
+    }
+    fn pending(&self, from: u64, need: Need) -> bool {
+        let node = &self.nodes[&from];
+        let (Source::Remote(Port::Peer(key)), request) = node.demands.upstream(P).unwrap() else {
+            panic!()
+        };
+        node.sessions[&key].picture_pending(pulsebeam_transport::dtls_srtp::wan::fabric::Picture {
+            primary: request.binding.unwrap().primary,
+            need,
+        })
+    }
+    async fn forward_picture(&mut self, from: u64, to: u64, need: Need) -> Updates {
+        assert!(self.pending(from, need));
+        let key = self.nodes[&from].region.session(to).unwrap();
+        let incoming = self.nodes[&to].region.session(from).unwrap();
+        for _ in 0..12 {
+            let at = self.nodes[&from].sessions[&key]
+                .control_deadline(Instant::now().into_std())
+                .unwrap();
+            pulsebeam_runtime::time::advance(
+                at.saturating_duration_since(Instant::now().into_std()),
+            )
+            .await;
+            let Some((addr, wire)) = self
+                .nodes
+                .get_mut(&from)
+                .unwrap()
+                .poll_control(key, 0)
+                .unwrap()
+            else {
+                continue;
+            };
+            let (report, updates) = self
+                .nodes
+                .get_mut(&to)
+                .unwrap()
+                .open_control(incoming, addr, &wire.bytes)
+                .unwrap();
+            if !report.pictures.is_empty() {
+                assert_eq!(report.pictures.len(), 1);
+                assert_eq!(report.pictures[0].need, need);
+                assert!(!self.pending(from, need));
+                return updates;
+            }
+            assert!(updates.0.is_empty());
+        }
+        panic!("scheduled request did not reach next hop");
+    }
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn only_continuing_contributors_drive_one_upstream_picture_command() {
+    pulsebeam_runtime::time::pause();
+    let mut ring = Ring::new();
+    for id in [B, E] {
+        ring.picture(id, Need::Refresh);
+        assert!(
+            ring.forward_picture(id, A, Need::Refresh)
+                .await
+                .0
+                .is_empty()
+        );
+    }
+    ring.picture(B, Need::Loss);
+    assert!(ring.forward_picture(B, A, Need::Loss).await.0.is_empty());
+    assert!(ring.pending(A, Need::Loss));
+    ring.apply(C, Input::Release(VIEWER));
+    ring.apply(B, Input::Release(VIEWER));
+    ring.drain(0);
+    assert!(!ring.pending(A, Need::Loss));
+    assert!(ring.pending(A, Need::Refresh));
+    ring.apply(E, Input::Select(ring.viewers[&E], 2));
+    ring.drain(1);
+    let updates = ring.forward_picture(A, R, Need::Refresh).await;
+    assert!(matches!(
+        updates.0.as_slice(),
+        [Output::Picture(P, Need::Refresh)]
+    ));
+    ring.picture(A, Need::Refresh);
+    assert!(!ring.pending(A, Need::Refresh));
+    ring.picture(A, Need::Loss);
+    assert!(ring.pending(A, Need::Loss));
+    ring.apply(A, Input::Release(VIEWER));
+    ring.picture(A, Need::Loss);
+    assert!(!ring.pending(A, Need::Loss));
+    pulsebeam_runtime::time::advance(std::time::Duration::from_secs(2)).await;
+    assert!(!ring.pending(A, Need::Refresh));
+}
+
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn paired_gateway_drain_changes_one_crossing_and_fences_pre_drain_selections() {
+    pulsebeam_runtime::time::pause();
     use topology::Attachment;
     let pair = |local, remote| Attachment {
         local,
@@ -361,6 +464,20 @@ fn paired_gateway_drain_changes_one_crossing_and_fences_pre_drain_selections() {
         assert_eq!(network.nodes[&A].declarations().available().count(), 1);
     };
     check(&network, D, 1);
+    network.picture(A, Need::Loss);
+    let updates = network.forward_picture(A, B, Need::Loss).await;
+    network.enqueue(B, updates);
+    network.path(&[B, D]);
+    let delivered = network.forward_picture(D, R, Need::Loss).await;
+    assert!(matches!(
+        delivered.0.as_slice(),
+        [Output::Picture(P, Need::Loss)]
+    ));
+    network.picture(A, Need::Refresh);
+    let updates = network.forward_picture(A, B, Need::Refresh).await;
+    network.enqueue(B, updates);
+    network.path(&[B, D]);
+    assert!(network.pending(D, Need::Refresh));
     let old = network.nodes[&D].handoff(B).unwrap();
     let old_media = network.nodes[&B].handoff(D).unwrap();
     let serial = network.nodes[&B]
@@ -384,6 +501,8 @@ fn paired_gateway_drain_changes_one_crossing_and_fences_pre_drain_selections() {
     network.apply(D, Input::Attachments(vec![]));
     network.drain(3);
     check(&network, E, 4);
+    assert!(!network.pending(E, Need::Refresh));
+    assert!(!network.pending(A, Need::Refresh));
     network.apply(A, Input::Select(network.viewers[&A], 2));
     network.drain(4);
     check(&network, E, 2);

@@ -77,7 +77,7 @@ impl Grant {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Match {
     pub handle: NonZeroU64,
     pub publication: PublicationId,
@@ -306,14 +306,18 @@ impl Edge {
     }
 
     /// Recheck a held delivery immediately before endpoint submission.
+    pub(super) fn active(&self, target: Target, ticket: Match) -> Option<Delivery> {
+        let delivery = self
+            .consumers
+            .get(&ticket.publication)?
+            .get(&target.consumer)?
+            .choices
+            .get(&target.output)?;
+        (delivery.selected == ticket && self.resolve(ticket).is_some()).then_some(*delivery)
+    }
     pub fn current(&self, delivery: Delivery) -> bool {
         let target = delivery.target;
-        self.consumers
-            .get(&delivery.selected.publication)
-            .and_then(|cs| cs.get(&target.consumer))
-            .and_then(|c| c.choices.get(&target.output))
-            == Some(&delivery)
-            && self.resolve(delivery.selected).is_some()
+        self.active(target, delivery.selected) == Some(delivery)
     }
 
     /// Called only for an admitted local branch. Record once per consumer

@@ -22,6 +22,8 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
 };
 
+mod picture;
+use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
 #[cfg(test)]
 mod tests;
 
@@ -41,6 +43,7 @@ pub enum Input<'a> {
     },
     Unpublish(PublicationId),
     Select(edge::Match, u32),
+    Picture(edge::Target, edge::Match, Need),
     Reauthorize,
 }
 
@@ -59,6 +62,7 @@ pub enum Handoff {
     Interest(Interest),
     Declare(Declare),
     Selection { declaration_id: u64, selection: u32 },
+    Picture { declaration_id: u64, need: Need },
 }
 
 #[derive(Debug)]
@@ -66,6 +70,7 @@ pub enum Output {
     Record(SessionKey, Body),
     Handoff(u64, Handoff),
     Publisher(PublicationId, u32),
+    Picture(PublicationId, Need),
     Fence(demand::Error),
     Local(edge::Change),
 }
@@ -139,6 +144,7 @@ pub struct Routing {
     edge: Edge,
     declarations: Declarations,
     demands: Demands,
+    pictures: picture::Pictures,
     sessions: BTreeMap<SessionKey, Association>,
     handoffs: BTreeMap<u64, HandoffKey>,
     budget: Budget,
@@ -161,6 +167,7 @@ impl Routing {
             edge: Edge::new(declarations),
             declarations: Declarations::new(declarations),
             demands: Demands::default(),
+            pictures: picture::Pictures::default(),
             sessions: BTreeMap::new(),
             handoffs: BTreeMap::new(),
             budget,
@@ -214,11 +221,17 @@ impl Routing {
         key: SessionKey,
         from: SocketAddr,
         bytes: &[u8],
-    ) -> Option<Control> {
-        self.sessions
+    ) -> Option<(Control, Updates)> {
+        let report = self
+            .sessions
             .get_mut(&key)?
             .open_rtcp(Instant::now().into_std(), from, bytes)
-            .ok()
+            .ok()?;
+        let mut updates = Updates::default();
+        for &request in &report.pictures {
+            self.peer_picture(key, request, &mut updates);
+        }
+        Some((report, updates))
     }
 
     pub fn control_deadline(&self) -> Option<(Instant, SessionKey)> {
@@ -240,6 +253,8 @@ impl Routing {
         let Some(session) = self.sessions.get_mut(&key) else {
             return Ok(None);
         };
+        self.pictures
+            .recheck(key, session, &self.edge, &self.demands);
         let batch = session
             .poll_control(Instant::now().into_std(), ntp)
             .map_err(|e| Error::Demand(demand::Error::Media(key, e)))?;
@@ -370,6 +385,8 @@ impl Routing {
         let changes =
             self.demands
                 .reconcile(&self.declarations, local, &mut self.sessions, self.repair);
+        self.pictures
+            .prune(&self.edge, &self.demands, &mut self.sessions);
         updates
             .0
             .extend(changes.failures.into_iter().map(Output::Fence));
@@ -546,6 +563,20 @@ impl Routing {
                 if !self.edge.select(ticket, mask) {
                     return Err(Error::InvalidSelection);
                 }
+            }
+            Input::Picture(target, ticket, need) => {
+                self.local_picture(target, ticket, need, &mut updates);
+                return Ok(updates);
+            }
+            Input::Handoff(
+                key,
+                Handoff::Picture {
+                    declaration_id,
+                    need,
+                },
+            ) => {
+                self.handoff_picture(key.remote, declaration_id, need, &mut updates);
+                return Ok(updates);
             }
             Input::Reauthorize => {}
             Input::Record(_, Body::Hello(_) | Body::Alive(_)) => {

@@ -551,10 +551,11 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
                         packet.bytes.len()
                     );
                     let (n, from) = tx.recv_from(&mut data).unwrap();
-                    let report = home
+                    let (report, updates) = home
                         .borrow_mut()
                         .open_control(child, from, &data[..n])
                         .unwrap();
+                    assert!(updates.0.is_empty());
                     if report.feedback.is_empty() {
                         continue;
                     }
