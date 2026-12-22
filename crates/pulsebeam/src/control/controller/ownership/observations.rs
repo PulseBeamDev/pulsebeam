@@ -134,6 +134,9 @@ impl PublicationFact {
         &self,
     ) -> Option<crate::fabric::Emission> {
         use pulsebeam_core::fabric::{ExtensionKind::*, Profile};
+        if let Some(track::Kind::Data(data)) = self.descriptor.kind {
+            return crate::fabric::Emission::opaque(data);
+        }
         let (_, profile) = self.wan_rtp_publication()?;
         let extensions: &[_] = match profile {
             Profile::Opus => &[AudioLevel, AbsoluteCaptureTime],

@@ -499,7 +499,16 @@ impl ControllerActor {
                             publication.media_track(endpoint, fact.claim.connection())
                         && !superseded(&track, fact.claim)
                     {
-                        install.push((track, Ingress::Member(router, emission)));
+                        install.push((
+                            track,
+                            Ingress::Member(
+                                router,
+                                crate::fabric::subscriber::ImportFormat {
+                                    emission,
+                                    data_source: publication.fabric_data_source,
+                                },
+                            ),
+                        ));
                     }
                 }
             }
@@ -801,6 +810,7 @@ impl ControllerActor {
             meta.id == track.id()
                 && meta.connection_id == track.meta().connection_id
                 && peer == network
+                && (!matches!(peer, Ingress::Member(..)) || meta.track_id == track.meta().track_id)
         };
         for (meta, peer) in &current {
             if !install

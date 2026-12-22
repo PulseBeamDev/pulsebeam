@@ -994,12 +994,18 @@ impl Connection {
         {
             return;
         }
-        let emission = remote.emission;
-        let Some((mid, primary)) = self.direct_native_rtp_output(grant, emission.profile()) else {
-            return;
+        let emission = remote.format.emission;
+        let ready = if let Some((mid, primary)) =
+            self.direct_native_rtp_output(grant, emission.profile())
+        {
+            self.bind_rtp_output(mid, primary, emission, self.projects_import(mid, emission))
+        } else {
+            emission.profile() == pulsebeam_core::fabric::Profile::Opaque
+                && self
+                    .ready_channel(grant, |expected| expected == remote.format.data_source)
+                    .is_some()
         };
-        let selected = self.projects_import(mid, emission);
-        if !self.bind_rtp_output(mid, primary, emission, selected) || !self.ensure_direct_inbox() {
+        if !ready || !self.ensure_direct_inbox() {
             return;
         }
         if let (Some(control), Some(inbox)) = (&self.fabric, &self.direct_rtp) {
@@ -1035,7 +1041,7 @@ impl Connection {
         let publication = grant.publication();
         let receiver = grant.target().receiver;
         use super::direct_rtp::{Output, Selector};
-        let (output, dependency_descriptors, selected) =
+        let (mut output, dependency_descriptors, selected) =
             if let Some(writer) = self.direct_native_data_output(&grant, source) {
                 let Some(timeline) = self.output_timeline(emission.clock_rate) else {
                     return false;
@@ -1096,10 +1102,19 @@ impl Connection {
             {
                 return true;
             }
+            let continuing = authority
+                .grant()
+                .import_owner()
+                .is_some_and(|owner| grant.belongs_to(owner) && owner.is_live());
             self.revoke_direct_rtp(&authority);
-            if matches!(output, Output::Sctp { .. }) {
+            if matches!(output, Output::Sctp { .. }) && !continuing {
                 return false;
             }
+        }
+        if let Output::Sctp { writer, projection } = &mut output
+            && !self.resume_channel(&grant, *writer, projection)
+        {
+            return false;
         }
         if !self.ensure_direct_inbox() {
             return false;
@@ -1154,6 +1169,7 @@ impl Connection {
         {
             self.revoke_direct_rtp(&authority);
         }
+        self.retire_paused_channel(grant);
     }
 
     fn revoke_direct_rtp(&mut self, authority: &crate::fabric::Match) {
@@ -1167,8 +1183,8 @@ impl Connection {
                     let active = self.direct_selected_active(mid, scope).then_some(mid);
                     self.retire_fabric_rtp_scope(scope, active);
                 }
-                super::direct_rtp::Output::Sctp { writer, .. } => {
-                    self.fence_direct_data_writer(authority, writer);
+                super::direct_rtp::Output::Sctp { writer, projection } => {
+                    self.release_channel_supply(authority.grant(), writer, projection);
                 }
             }
             self.update_direct_native_receiver(authority, false);

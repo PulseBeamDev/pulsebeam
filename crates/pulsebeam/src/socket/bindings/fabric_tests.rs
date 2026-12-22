@@ -354,17 +354,7 @@ impl DirectRtpFixture {
     }
 
     pub(crate) fn apply_changes(&mut self, changes: &mut crate::socket::endpoint::Inbox) -> usize {
-        changes
-            .changes()
-            .map(|change| {
-                assert!(self.execution.registry.change(
-                    self.receiver,
-                    change,
-                    &mut self.execution.events
-                ));
-                1
-            })
-            .sum()
+        self.execution.apply_changes(self.receiver, changes)
     }
 
     pub(crate) fn set_receivers(&mut self, references: &[Option<u64>]) {
@@ -588,7 +578,32 @@ pub(crate) struct FabricRtpFixture {
     receiver: ConnectionId,
 }
 
+impl Bindings {
+    fn apply_changes(
+        &mut self,
+        connection: ConnectionId,
+        changes: &mut crate::socket::endpoint::Inbox,
+    ) -> usize {
+        let mut count = 0;
+        for change in changes.changes() {
+            assert!(self.registry.change(connection, change, &mut self.events));
+            count += 1;
+        }
+        count
+    }
+}
+
 impl FabricRtpFixture {
+    #[cfg(not(feature = "sim"))]
+    pub(crate) fn apply_changes(&mut self, changes: &mut crate::socket::endpoint::Inbox) -> usize {
+        self.execution.apply_changes(self.receiver, changes)
+    }
+
+    #[cfg(not(feature = "sim"))]
+    pub(crate) fn take_reports(&mut self) -> std::collections::VecDeque<EndpointEvent> {
+        std::mem::take(&mut self.execution.events)
+    }
+
     pub(crate) fn set_fabric(&mut self, fabric: crate::fabric::Control) {
         self.publisher().fabric = Some(fabric.clone());
         self.receiver().fabric = Some(fabric);

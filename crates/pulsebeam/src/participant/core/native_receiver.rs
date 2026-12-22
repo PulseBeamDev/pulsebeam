@@ -56,10 +56,17 @@ impl Receiver {
     }
 }
 
+struct PausedChannel {
+    owner: crate::fabric::subscriber::Subscriber,
+    writer: pulsebeam_rtc::RtpDataChannel,
+    projection: Box<crate::rtp::fabric_egress::Projection>,
+}
+
 enum ReceiveTransport {
     Sctp {
         channel: crate::media::ChannelId,
         binding: Box<crate::control::native::FabricDataReceiver>,
+        paused: Option<PausedChannel>,
     },
     Rtp(Box<rtp::RtpReceiver>),
 }
@@ -451,6 +458,7 @@ impl Connection {
                 Ok(ReceiveTransport::Sctp {
                     channel,
                     binding: fabric,
+                    paused: None,
                 })
             }
             ReceivePlan::Rtp(configuration) => {
@@ -489,7 +497,10 @@ impl Connection {
         }) {
             return;
         }
-        let ReceiveTransport::Sctp { channel, binding } = &receiver.transport else {
+        let ReceiveTransport::Sctp {
+            channel, binding, ..
+        } = &receiver.transport
+        else {
             return;
         };
         let channel = *channel;
@@ -598,6 +609,17 @@ impl Connection {
         grant: &crate::fabric::subscriber::Subscriber,
         source: &crate::fabric::Source,
     ) -> Option<pulsebeam_rtc::RtpDataChannel> {
+        if source.profile() != pulsebeam_core::fabric::Profile::Opaque {
+            return None;
+        }
+        self.ready_channel(grant, |expected| grant.matches_channel(source, expected))
+    }
+
+    pub(super) fn ready_channel(
+        &self,
+        grant: &crate::fabric::subscriber::Subscriber,
+        accepts: impl FnOnce(Option<std::num::NonZeroU64>) -> bool,
+    ) -> Option<pulsebeam_rtc::RtpDataChannel> {
         let reference = grant.target().receiver?;
         let receiver = self.native_receivers.receivers.get(&reference)?;
         let fabric = receiver.transport.data()?;
@@ -605,11 +627,7 @@ impl Connection {
             || receiver.source != grant.publication()
             || !receiver.opened
             || receiver.retiring
-            || source.profile() != pulsebeam_core::fabric::Profile::Opaque
-            || match fabric.incarnation {
-                Some(expected) => source.incarnation() != expected,
-                None => source.is_imported(),
-            }
+            || !accepts(fabric.incarnation)
         {
             return None;
         }
@@ -669,12 +687,78 @@ impl Connection {
         true
     }
 
-    pub(super) fn fence_direct_data_writer(
+    fn paused_channel(
         &mut self,
-        authority: &crate::fabric::Match,
+        grant: &crate::fabric::subscriber::Subscriber,
+    ) -> Option<&mut Option<PausedChannel>> {
+        let receiver = self
+            .native_receivers
+            .receivers
+            .get_mut(&grant.target().receiver?)?;
+        let ReceiveTransport::Sctp { paused, .. } = &mut receiver.transport else {
+            return None;
+        };
+        Some(paused)
+    }
+
+    pub(super) fn resume_channel(
+        &mut self,
+        grant: &crate::fabric::subscriber::Subscriber,
+        writer: pulsebeam_rtc::RtpDataChannel,
+        projection: &mut Box<crate::rtp::fabric_egress::Projection>,
+    ) -> bool {
+        let Some(slot) = self.paused_channel(grant) else {
+            return false;
+        };
+        let Some(paused) = slot.as_ref() else {
+            return true;
+        };
+        if paused.writer != writer || !grant.belongs_to(&paused.owner) || !paused.owner.is_live() {
+            return false;
+        }
+        if let Some(paused) = slot.take() {
+            *projection = paused.projection;
+        }
+        true
+    }
+
+    pub(super) fn retire_paused_channel(&mut self, grant: &crate::fabric::subscriber::Subscriber) {
+        if let Some(paused) = self
+            .paused_channel(grant)
+            .and_then(|slot| slot.take_if(|p| p.owner.same_grant(grant)))
+        {
+            self.fence_direct_data_writer(grant, paused.writer);
+        }
+    }
+
+    pub(super) fn release_channel_supply(
+        &mut self,
+        grant: &crate::fabric::subscriber::Subscriber,
+        writer: pulsebeam_rtc::RtpDataChannel,
+        projection: Box<crate::rtp::fabric_egress::Projection>,
+    ) {
+        // A new supply gets a new Match, but the SCTP stream and client
+        // sequence space belong to the continuing controller grant.
+        if let Some(owner) = grant.import_owner().filter(|owner| owner.is_live())
+            && let Some(slot) = self.paused_channel(grant)
+            && slot.is_none()
+        {
+            *slot = Some(PausedChannel {
+                owner: owner.clone(),
+                writer,
+                projection,
+            });
+            return;
+        }
+        self.fence_direct_data_writer(grant, writer);
+    }
+
+    fn fence_direct_data_writer(
+        &mut self,
+        grant: &crate::fabric::subscriber::Subscriber,
         writer: pulsebeam_rtc::RtpDataChannel,
     ) {
-        let Some(reference) = authority.grant().target().receiver else {
+        let Some(reference) = grant.target().receiver else {
             return;
         };
         let installation = writer.installation();

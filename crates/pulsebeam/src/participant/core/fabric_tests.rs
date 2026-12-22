@@ -550,20 +550,52 @@ fn endpoint_pair_at(
     )
 }
 
-#[test]
-fn opaque_channel_projects_capture_time_and_returns_only_authorized_refresh() {
-    exercise_native_channel(pulsebeam_proto::state::OpaqueOptions {
-        require_capture_time: true,
-        refreshable: true,
-        ..Default::default()
-    });
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn opaque_channel_projects_capture_time_and_returns_only_authorized_refresh() {
+    exercise_native_channel(
+        ChannelPath::Direct,
+        pulsebeam_proto::state::OpaqueOptions {
+            require_capture_time: true,
+            refreshable: true,
+            ..Default::default()
+        },
+    )
+    .await;
 }
 
-#[test]
-fn reliable_native_data_uses_the_exact_sctp_packet_match() {
-    exercise_native_channel(pulsebeam_proto::state::OpaqueOptions::topic(
-        pulsebeam_proto::state::DataDelivery::Ordered,
-    ));
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn reliable_native_data_uses_the_exact_sctp_packet_match() {
+    exercise_native_channel(
+        ChannelPath::Direct,
+        pulsebeam_proto::state::OpaqueOptions::topic(pulsebeam_proto::state::DataDelivery::Ordered),
+    )
+    .await;
+}
+
+enum ChannelPath {
+    Direct,
+    #[cfg(not(feature = "sim"))]
+    Remote,
+}
+
+#[cfg(not(feature = "sim"))]
+#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+async fn remote_member_data_keeps_the_channel_across_session_replacement() {
+    use pulsebeam_proto::state::{DataDelivery, OpaqueOptions};
+    for options in [
+        OpaqueOptions::topic(DataDelivery::Ordered),
+        OpaqueOptions {
+            require_capture_time: true,
+            ..Default::default()
+        },
+    ] {
+        pulsebeam_runtime::time::timeout(
+            Duration::from_secs(8),
+            exercise_native_channel(ChannelPath::Remote, options),
+        )
+        .await
+        .unwrap();
+    }
 }
 
 const FIRST_RESOURCE: u64 = pulsebeam_proto::state::datagram::WEB_RESOURCE_KEY_BIT + 1;
@@ -747,7 +779,10 @@ fn fabric_observation(
     result.outcome
 }
 
-fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
+async fn exercise_native_channel(
+    route: ChannelPath,
+    options: pulsebeam_proto::state::OpaqueOptions,
+) {
     use crate::socket::bindings::FabricRtpFixture;
     use str0m::media::{Direction, MediaKind};
 
@@ -879,40 +914,57 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
         pulsebeam_proto::data_endpoint::SCTP_ACT_ID,
     )
     .unwrap();
-    exercise_direct_data_match(
-        &mut fixture,
-        &mut subscriber_control,
-        &track,
-        (&mut subscriber, subscriber_channel.unwrap(), reference),
-        (fabric, &mut service),
-        (source.clone(), sctp),
-        |fixture, sequence, bytes| {
-            let mut wire = Vec::with_capacity(scope.wire_budget());
-            assert!(scope.write(
-                pulsebeam_rtc::ChannelPacket {
-                    sequence,
-                    timestamp: 10,
-                    marker: true,
-                    payload: bytes,
-                    capture_time: options.require_capture_time.then_some(&[23; 8]),
-                    ..Default::default()
-                },
-                &mut wire
-            ));
-            assert!(
-                publisher
-                    .peer
-                    .channel(peer_channel)
-                    .unwrap()
-                    .write(true, &wire)
-                    .unwrap()
-            );
-            for _ in 0..16 {
-                let (owner, mut sink) = fixture.publisher_with_sink();
-                publisher.step_with_sink(owner, None, &mut sink);
-            }
-        },
-    );
+    let send = |fixture: &mut FabricRtpFixture, sequence, bytes: &[u8]| {
+        publisher.clock.monotonic = publisher.clock.monotonic.max(Instant::now());
+        let mut wire = Vec::with_capacity(scope.wire_budget());
+        assert!(scope.write(
+            pulsebeam_rtc::ChannelPacket {
+                sequence,
+                timestamp: 10,
+                marker: true,
+                payload: bytes,
+                capture_time: options.require_capture_time.then_some(&[23; 8]),
+                ..Default::default()
+            },
+            &mut wire
+        ));
+        assert!(
+            publisher
+                .peer
+                .channel(peer_channel)
+                .unwrap()
+                .write(true, &wire)
+                .unwrap()
+        );
+        for _ in 0..16 {
+            let (owner, mut sink) = fixture.publisher_with_sink();
+            publisher.step_with_sink(owner, None, &mut sink);
+        }
+    };
+    match route {
+        ChannelPath::Direct => exercise_direct_data_match(
+            &mut fixture,
+            &mut subscriber_control,
+            &track,
+            (&mut subscriber, subscriber_channel.unwrap(), reference),
+            (fabric, &mut service),
+            (source.clone(), sctp),
+            send,
+        ),
+        #[cfg(not(feature = "sim"))]
+        ChannelPath::Remote => {
+            exercise_member_data_match(
+                &mut fixture,
+                &mut subscriber_control,
+                &track,
+                (&mut subscriber, subscriber_channel.unwrap()),
+                (source.clone(), encoding),
+                send,
+            )
+            .await;
+            return;
+        }
+    }
     assert_eq!(
         fixture
             .publisher()
@@ -938,6 +990,179 @@ fn exercise_native_channel(options: pulsebeam_proto::state::OpaqueOptions) {
     assert_eq!(sample(fixture.publisher(), anchor), Some(65_537));
     drop(service);
     assert_eq!(sample(fixture.publisher(), anchor), None);
+}
+
+#[cfg(not(feature = "sim"))]
+async fn exercise_member_data_match(
+    fixture: &mut crate::socket::bindings::FabricRtpFixture,
+    control: &mut crate::control::native::fixture::NativeControl,
+    track: &crate::track::Track,
+    (subscriber, channel): (&mut Pair, str0m::channel::ChannelId),
+    (source, encoding): (crate::fabric::Source, crate::fabric::RtpSourceEncoding),
+    mut send: impl FnMut(&mut crate::socket::bindings::FabricRtpFixture, u16, &[u8]),
+) {
+    use crate::cluster::fabric::{
+        provision::{Event, Id},
+        routing::Output,
+        session::fixture::loopback_pair,
+    };
+    use pulsebeam_runtime::sync::{CancellationToken, Notify};
+    use std::cell::Cell;
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let [origin, leaf] = loopback_pair(
+        dirs.each_ref().map(tempfile::TempDir::path),
+        track.meta().room.fabric_namespace(),
+        std::num::NonZeroUsize::MIN,
+    )
+    .await
+    .unwrap();
+    let low = Id(NonZeroU64::MIN);
+    let high = Id(NonZeroU64::new(2).unwrap());
+    let (_publisher, _) = crate::control::lifecycle::TrackLifecycle::fixture_member_subscriptions(
+        origin.registrar(low).unwrap(),
+        track.clone(),
+        encoding,
+        source,
+        fixture.receiver(),
+        [],
+    );
+    let reports = fixture.take_reports();
+    let (mut release, mut changes) =
+        crate::control::controller::ControllerActor::fixture_remote_subscriptions(
+            leaf.registrar(high).unwrap(),
+            origin.fixture_boot(),
+            track,
+            fixture.receiver(),
+            reports,
+        );
+    let mut launched = fixture
+        .receiver()
+        .fabric
+        .as_mut()
+        .unwrap()
+        .capture_publication_actor();
+    let installation = fixture
+        .receiver()
+        .native_receivers
+        .channel_installation(FIRST_RESOURCE)
+        .unwrap();
+    let wire = pulsebeam_rtc::PrimaryRtp::new(
+        2,
+        pulsebeam_proto::data_endpoint::SCTP_RTP_PAYLOAD_TYPE,
+        pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES,
+    )
+    .unwrap()
+    .with_metadata(
+        pulsebeam_proto::data_endpoint::SCTP_DD_ID,
+        pulsebeam_proto::data_endpoint::SCTP_ACT_ID,
+    )
+    .unwrap();
+    let demand = Cell::new(0);
+    let copies = Cell::new(0);
+    let progress = Notify::new();
+    let emit = |_, event: Event<'_>| {
+        match event {
+            Event::Control(Output::Publisher(id, mask)) => {
+                assert_eq!(id, track.id().publication_id());
+                demand.set(mask);
+            }
+            Event::Control(Output::Observed(_, items)) => copies.set(copies.get() + items.len()),
+            Event::Control(Output::Local(_)) => {}
+            other => panic!("{other:?}"),
+        }
+        progress.notify_one();
+    };
+    let scenario = async {
+        assert_eq!(fixture.apply_changes(&mut changes), 1);
+        let mut previous: Option<(u16, u32)> = None;
+        for (index, input) in [u16::MAX, 0, 1].into_iter().enumerate() {
+            while demand.get() == 0 {
+                progress.notified().await;
+            }
+            let mut service =
+                pulsebeam_runtime::rt::ManagedService::without_socket(launched.try_recv().unwrap());
+            let payload = input.to_be_bytes();
+            send(fixture, input, &payload);
+            while copies.get() <= index {
+                progress.notified().await;
+            }
+            crate::fabric::turn(&mut service);
+            assert_eq!(fixture.apply_changes(&mut changes), 1);
+            let owner = fixture.receiver();
+            let authority = owner
+                .settle_direct_installs()
+                .find(crate::fabric::Match::is_live)
+                .unwrap();
+            assert_eq!(
+                owner.native_receivers.channel_installation(FIRST_RESOURCE),
+                Some(installation)
+            );
+            if index == 0 {
+                assert_eq!(
+                    fabric_confirmation(control, owner, Some(track))
+                        .unwrap()
+                        .binding_id,
+                    FIRST_RESOURCE
+                );
+            }
+            subscriber.clock.monotonic = subscriber.clock.monotonic.max(Instant::now());
+            subscriber.data_received.clear();
+            owner.drain_direct_rtp(subscriber.clock.monotonic);
+            for _ in 0..16 {
+                subscriber.step(owner, None);
+            }
+            let mut messages = subscriber
+                .data_received
+                .iter()
+                .filter(|message| message.id == channel);
+            let packet = wire.parse(&messages.next().unwrap().data).unwrap();
+            assert!(messages.next().is_none());
+            assert_eq!(packet.payload, payload);
+            if matches!(track,crate::track::Track::Data(data) if data.facts.require_capture_time) {
+                assert_eq!(packet.capture_time, Some(&[23; 8][..]));
+            }
+            let coordinates = (packet.sequence, packet.timestamp);
+            if let Some((prior, timestamp)) = previous.replace(coordinates) {
+                assert_eq!(coordinates, (prior.wrapping_add(1), timestamp));
+            }
+            let left = origin.disable(1, 2, emit).unwrap();
+            let right = leaf.disable(2, 1, emit).unwrap();
+            assert_eq!(demand.get(), 0);
+            assert!(!authority.is_live());
+            drop(service);
+            // Both orderings: settle the loss first or let the incoming
+            // replacement overtake the endpoint's pending sweep.
+            if index != 1 {
+                drop(owner.settle_direct_installs());
+                assert!(matches!(
+                    owner.transport.data_channel_installation(installation),
+                    Some(pulsebeam_rtc::DataChannelInstallationState::Open { .. })
+                ));
+            }
+            if index == 2 {
+                release(FIRST_RESOURCE);
+                assert_eq!(fixture.apply_changes(&mut changes), 1);
+                assert!(!matches!(
+                    fixture
+                        .receiver()
+                        .transport
+                        .data_channel_installation(installation),
+                    Some(pulsebeam_rtc::DataChannelInstallationState::Open { .. })
+                ));
+                assert!(fixture.receiver().disconnect_reason.is_none());
+                break;
+            }
+            leaf.restore(right, 1232, 1232, emit).unwrap();
+            origin.restore(left, 1232, 1232, emit).unwrap();
+        }
+    };
+    let stop = CancellationToken::new();
+    let limit = NonZeroU16::new(8).unwrap();
+    pulsebeam_runtime::select! {
+        result=origin.run(limit,stop.clone(),emit)=>panic!("origin stopped: {result:?}"),
+        result=leaf.run(limit,stop.clone(),emit)=>panic!("leaf stopped: {result:?}"),
+        ()=scenario=>{}
+    }
 }
 
 fn exercise_direct_data_match(

@@ -35,7 +35,8 @@ struct Interest {
 
 enum Admission {
     Installed(OutputCutoff),
-    Import(Subscriber),
+    Import(Subscriber, Option<NonZeroU64>),
+    Withdrawn,
     Refused,
 }
 
@@ -65,16 +66,34 @@ impl Attempt {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ImportFormat {
+    pub(crate) emission: super::Emission,
+    // An authenticated endpoint coordinate, not the replaceable supply generation.
+    pub(crate) data_source: Option<NonZeroU64>,
+}
+
+struct RemoteOwner {
+    grant: Subscriber,
+}
+
+impl Drop for RemoteOwner {
+    fn drop(&mut self) {
+        // A failed replacement can leave a suspended writer to retire.
+        let _ = self.grant.0.routed.set(Admission::Withdrawn);
+    }
+}
+
 pub(crate) struct Remote {
-    pending: Pending,
+    owner: RemoteOwner,
     interest: PreparedInterest,
     publication: Publication,
-    pub(crate) emission: super::Emission,
+    pub(crate) format: ImportFormat,
 }
 
 impl Remote {
     pub(crate) fn grant(&self) -> &Subscriber {
-        &self.pending.grant
+        &self.owner.grant
     }
 
     pub(crate) fn submit(
@@ -84,13 +103,17 @@ impl Remote {
         offer: impl Fn(super::Match) -> bool + Send + 'static,
     ) {
         let Self {
-            pending,
+            owner,
             interest,
             publication,
-            emission,
+            format:
+                ImportFormat {
+                    emission,
+                    data_source,
+                },
         } = self;
-        let key = pending.grant.publication();
-        let target = pending.grant.target();
+        let key = owner.grant.publication();
+        let target = owner.grant.target();
         let factory = control.clone();
         let _ = interest.submit(move |_| {
             let selector = Selector::new(
@@ -100,8 +123,8 @@ impl Remote {
             )?;
             // The subscription survives supply changes, while each imported
             // writer borrows a separate, non-transferable routing cutoff.
-            let grant = pending.grant.clone();
-            Grant::subscribe(selector, target, u32::MAX, move |_| pending.grant.is_live())
+            let grant = owner.grant.clone();
+            Grant::subscribe(selector, target, u32::MAX, move |_| owner.grant.is_live())
                 .with_import(
                     publication,
                     move |incarnation| {
@@ -116,7 +139,7 @@ impl Remote {
                         if child
                             .0
                             .routed
-                            .set(Admission::Import(grant.clone()))
+                            .set(Admission::Import(grant.clone(), data_source))
                             .is_err()
                         {
                             return false;
@@ -232,11 +255,34 @@ impl Subscriber {
 
     pub(crate) fn belongs_to(&self, owner: &Self) -> bool {
         self.same_grant(owner)
-            || matches!(self.0.routed.get(),Some(Admission::Import(parent)) if parent.same_grant(owner))
+            || self
+                .import_owner()
+                .is_some_and(|parent| parent.same_grant(owner))
+    }
+
+    pub(crate) fn import_owner(&self) -> Option<&Self> {
+        match self.0.routed.get() {
+            Some(Admission::Import(parent, _)) => Some(parent),
+            _ => None,
+        }
     }
 
     pub(crate) fn imported(&self) -> bool {
-        matches!(self.0.routed.get(), Some(Admission::Import(_)))
+        self.import_owner().is_some()
+    }
+
+    pub(crate) fn matches_channel(
+        &self,
+        source: &super::Source,
+        expected: Option<NonZeroU64>,
+    ) -> bool {
+        if let Some(Admission::Import(_, data_source)) = self.0.routed.get() {
+            return source.is_imported() && expected == *data_source;
+        }
+        match expected {
+            Some(id) => source.incarnation() == id,
+            None => !source.is_imported(),
+        }
     }
 
     pub(crate) fn publication(&self) -> PublicationKey {
@@ -262,8 +308,8 @@ impl Subscriber {
             && match self.0.routed.get() {
                 None => true,
                 Some(Admission::Installed(cutoff)) => cutoff.is_live(),
-                Some(Admission::Import(parent)) => parent.is_live(),
-                Some(Admission::Refused) => false,
+                Some(Admission::Import(parent, _)) => parent.is_live(),
+                Some(Admission::Refused | Admission::Withdrawn) => false,
             }
     }
 
@@ -314,22 +360,21 @@ impl Interests {
         registrar: &Registrar,
         grant: &Subscriber,
         publication: &Publication,
-        emission: super::Emission,
+        format: ImportFormat,
     ) -> Option<Remote> {
         if publication.id != grant.publication().publication_id()
-            || emission.profile() != publication.profile
-            || !emission.fits(grant.publication().kind())
+            || format.emission.profile() != publication.profile
+            || !format.emission.fits(grant.publication().kind())
         {
             return None;
         }
         Some(Remote {
             interest: self.reserve(grant, |handle| registrar.prepare(handle))?,
-            pending: Pending {
+            owner: RemoteOwner {
                 grant: grant.clone(),
-                reserved: None,
             },
             publication: publication.clone(),
-            emission,
+            format,
         })
     }
 

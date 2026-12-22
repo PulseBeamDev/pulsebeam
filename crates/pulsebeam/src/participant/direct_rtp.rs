@@ -231,9 +231,21 @@ pub(super) fn admit_channel(
     mut submit: impl FnMut(pulsebeam_rtc::ChannelPacket<'_>) -> Result<(), pulsebeam_rtc::WriteError>,
 ) -> Result<(), AdmissionError> {
     let image = &delivery.packet.image;
+    let grant = delivery.authority.grant();
+    // Whole DATA projects N from the same publication across route changes.
+    // Only the current Match authorizes the write, not this timeline key.
+    let timeline_source = if grant.imported() && matches!(evidence.mode, Mode::Whole) {
+        let id = u128::from_be_bytes(*grant.publication().as_bytes());
+        MediaScope::new(
+            std::num::NonZeroU128::new(id)
+                .ok_or(AdmissionError::Rtc(pulsebeam_rtc::WriteError::InvalidState))?,
+        )
+    } else {
+        scope(delivery.authority.id())
+    };
     projection.admit(
         now.into(),
-        scope(delivery.authority.id()),
+        timeline_source,
         timeline::Progress::Sctp,
         image.header().timestamp,
         evidence,

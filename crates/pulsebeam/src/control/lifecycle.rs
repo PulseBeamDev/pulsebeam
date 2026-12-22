@@ -213,7 +213,10 @@ struct LocalPublication {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Ingress {
     Peer(pulsebeam_link::NetworkId),
-    Member(crate::cluster::fabric::provision::Id, Emission),
+    Member(
+        crate::cluster::fabric::provision::Id,
+        crate::fabric::subscriber::ImportFormat,
+    ),
 }
 
 impl From<pulsebeam_link::NetworkId> for Ingress {
@@ -231,7 +234,7 @@ impl Ingress {
     }
 
     fn publication(self, track: &Track) -> Option<crate::cluster::fabric::edge::Publication> {
-        let Self::Member(router, emission) = self else {
+        let Self::Member(router, format) = self else {
             return None;
         };
         let name = super::topology::named_track(track)?.in_project(track.meta().room.project);
@@ -240,7 +243,7 @@ impl Ingress {
             namespace,
             key,
             profile,
-        } = name.publish(track.id(), emission.profile())?
+        } = name.publish(track.id(), format.emission.profile())?
         else {
             return None;
         };
@@ -1313,7 +1316,7 @@ impl TrackLifecycle {
         let receipts = (!change.closed.is_empty() && native_origin)
             .then(|| self.draining.entry(publication_id).or_default());
         stager.revoke(change.closed, receipts);
-        if let Some(ingress @ Ingress::Member(_, emission)) = self.ingress.get(&identity).copied() {
+        if let Some(ingress @ Ingress::Member(_, format)) = self.ingress.get(&identity).copied() {
             if let (Some(registrar), Some(publication)) =
                 (self.member(), ingress.publication(track))
             {
@@ -1323,7 +1326,7 @@ impl TrackLifecycle {
                             registrar,
                             &grant,
                             &publication,
-                            emission,
+                            format,
                         )
                     {
                         endpoint.offer(crate::socket::participants::EndpointChange::PrepareImport(
