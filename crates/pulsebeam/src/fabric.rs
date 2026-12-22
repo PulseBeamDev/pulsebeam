@@ -552,7 +552,12 @@ impl Source {
         } else {
             LinkProjection::Selected
         };
+        let Some(id) = self.0.gate.fabric.allocate() else {
+            let _ = result.send(false);
+            return;
+        };
         let branch = LinkBranch {
+            id,
             source: self.clone(),
             projection,
             tx,
@@ -1511,6 +1516,7 @@ impl PublicationScope {
 
 struct IngressSlot {
     source: Source,
+    issued: u64,
 }
 
 impl IngressSlot {
@@ -1525,6 +1531,7 @@ impl IngressSlot {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .ok()?;
         Some(Self {
+            issued: source.0.gate.fabric.next.load(Ordering::Relaxed),
             source: source.clone(),
         })
     }
@@ -1600,6 +1607,7 @@ enum LinkProjection {
 }
 
 struct LinkBranch {
+    id: NonZeroU64,
     source: Source,
     projection: LinkProjection,
     tx: WanTx,
@@ -1695,6 +1703,24 @@ impl Installed {
     }
 }
 
+// Control and media have separate queues. An install must have been issued
+// before enqueue AND applied before observation. Neither order implies the
+// other, including when a repair inherits the limits of an earlier gap.
+#[derive(Clone, Copy, Debug)]
+struct Frontier {
+    issued: u64,
+    applied: u64,
+}
+
+impl Frontier {
+    fn min(self, other: Self) -> Self {
+        Self {
+            issued: self.issued.min(other.issued),
+            applied: self.applied.min(other.applied),
+        }
+    }
+}
+
 enum Pass {
     Transit(IngressSlot),
     Published(SharedPacket),
@@ -1713,7 +1739,7 @@ struct Fanout {
     projected: u64,
     fills_hole: bool,
     dd: Option<Arc<Dd>>,
-    frontier: u64,
+    frontier: Frontier,
     through: u64,
     gap: bool,
 }
@@ -1728,12 +1754,14 @@ impl Fanout {
         if !matches!(self.pass, Pass::Edge) {
             for &ordinal in publication
                 .transit_outputs
-                .range((Excluded(self.through), Included(self.frontier)))
+                .range((Excluded(self.through), Included(self.frontier.applied)))
                 .take(*budget)
             {
                 *budget = budget.strict_sub(1);
                 self.through = ordinal;
-                if let Some(Installed::Link(branch)) = publication.matches.get(&ordinal) {
+                if let Some(Installed::Link(branch)) = publication.matches.get(&ordinal)
+                    && branch.id.get() <= self.frontier.issued
+                {
                     let wire = match &self.pass {
                         Pass::Published(original) => original,
                         _ => &self.packet,
@@ -1741,7 +1769,7 @@ impl Fanout {
                     branch.send(Instant::now(), wire, None);
                 }
             }
-            if *budget == 0 && self.through != self.frontier {
+            if *budget == 0 && self.through != self.frontier.applied {
                 return false;
             }
             if matches!(self.pass, Pass::Transit(_)) {
@@ -1753,20 +1781,25 @@ impl Fanout {
         let unix_now = crate::clock::unix_now();
         for (&ordinal, route) in publication
             .matches
-            .range_mut((Excluded(self.through), Included(self.frontier)))
+            .range_mut((Excluded(self.through), Included(self.frontier.applied)))
             .take(*budget)
         {
             *budget = budget.saturating_sub(1);
             self.through = ordinal;
             let (authority, out) = match route {
                 Installed::Endpoint { authority, out, .. } => (authority, out),
-                Installed::Link(branch) if !branch.transit() => {
+                Installed::Link(branch)
+                    if !branch.transit() && branch.id.get() <= self.frontier.issued =>
+                {
                     branch.send(Instant::now(), &self.packet, self.dd.as_deref());
                     continue;
                 }
                 _ => continue,
             };
-            if !authority.is_live_at(unix_now) || !authority.grant().allows(self.selection) {
+            if authority.id().get() > self.frontier.issued
+                || !authority.is_live_at(unix_now)
+                || !authority.grant().allows(self.selection)
+            {
                 continue;
             }
             if self.gap && authority.request_direct_entry() {
@@ -1787,7 +1820,7 @@ impl Fanout {
                 crate::sim_metrics::wan_repair::actor_offer(&self.packet, 1);
             }
         }
-        *budget > 0 || self.through == self.frontier
+        *budget > 0 || self.through == self.frontier.applied
     }
 }
 
@@ -1865,7 +1898,7 @@ struct Sweep {
 
 struct Held {
     ingress: Media,
-    frontier: u64,
+    frontier: Frontier,
     deadline: Instant,
 }
 
@@ -2059,7 +2092,7 @@ impl Driver {
         &mut self,
         Media { slot, packet }: Media,
         now: Instant,
-        observed: u64,
+        observed: Frontier,
         released: bool,
     ) {
         let source = &slot.source;
@@ -2107,7 +2140,7 @@ impl Driver {
         Media { slot, mut packet }: Media,
         selection: Option<Selection>,
         now: Instant,
-        observed: u64,
+        observed: Frontier,
         released: bool,
     ) {
         let source = &slot.source;
@@ -2345,7 +2378,13 @@ impl Service for Driver {
                 let observed = self.prefetched.take().unwrap_or(self.frontier);
                 let now = Instant::now();
                 match ingress {
-                    Ingress::Media(media) => self.forward(media, now, observed, false),
+                    Ingress::Media(media) => {
+                        let frontier = Frontier {
+                            issued: media.slot.issued,
+                            applied: observed,
+                        };
+                        self.forward(media, now, frontier, false);
+                    }
                     Ingress::Padding {
                         slot,
                         position,

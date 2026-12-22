@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use pulsebeam_core::{dd::evidence::FrameProof, rtp_serial::extend_u16, rtp_window::Receipts};
 
-use super::{Dd, InputDomain, Packet};
+use super::{Dd, Frontier, InputDomain, Packet};
 
 // A standby may join after the last attachment. An exact unmodified
 // template reference can corroborate a full-path repair, but cannot
@@ -118,7 +118,7 @@ struct OutputGap {
     domain: InputDomain,
     missing: std::ops::Range<u64>,
     output: u64,
-    frontier: u64,
+    frontier: Frontier,
     paired: Option<(u64, Picture)>,
 }
 
@@ -184,7 +184,7 @@ impl Playout {
         &mut self,
         packet: &Packet,
         dd: Option<&Dd>,
-        frontier: &mut u64,
+        frontier: &mut Frontier,
         late: bool,
     ) -> Option<u64> {
         if late {

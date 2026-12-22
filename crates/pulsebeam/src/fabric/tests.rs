@@ -309,6 +309,100 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
 }
 
 #[test]
+fn queued_original_cannot_cross_a_fabric_output_reinstallation() {
+    use crate::cluster::fabric::{
+        edge::{Change, Grant as Subscription, Target},
+        interest::Selector,
+        routing::{Input, Output, Recipient, Routing},
+    };
+    let key = publication();
+    let id = key.publication_id();
+    let mut router = Routing::isolated(vec!["room".into()], 2, 1);
+    let _ = router
+        .submit(Input::Publish {
+            id,
+            namespace: "room".into(),
+            key: "camera".into(),
+            profile: Profile::H264,
+        })
+        .unwrap();
+    let registration = router.declarations().publisher(id).unwrap();
+    let (control, actor, driver) = Control::fixture(key);
+    let publisher = actor.publisher(h264(), None).unwrap();
+    let mut service = ManagedService::without_socket(driver);
+    let connection = ConnectionId::new();
+    let (sink, mut receiver) = control.subscriber(connection, None).unwrap();
+    let join = |router: &mut Routing, n| {
+        let grant = Subscription::subscribe(
+            Selector::new("room".into(), "camera".into(), Some(id)).unwrap(),
+            Target {
+                connection,
+                receiver: Some(n),
+            },
+            1,
+            |_| true,
+        );
+        let updates = router
+            .submit(Input::Acquire(NonZeroU64::new(n).unwrap(), grant))
+            .unwrap();
+        let cutoff = updates
+            .0
+            .into_iter()
+            .find_map(|change| match change {
+                Output::Local(Change::Install(d)) => router.edge().cutoff(d),
+                _ => None,
+            })
+            .unwrap();
+        control
+            .try_install(
+                publisher.origin(),
+                &sink,
+                Grant::for_output(key.kind(), cutoff),
+            )
+            .unwrap()
+    };
+    let send = |router: &mut Routing, n| {
+        let image = packet(n, None);
+        let mut selected = 0;
+        let _ = router
+            .originate(
+                &registration,
+                image.image.original().unwrap(),
+                |recipient, _| {
+                    assert!(matches!(recipient, Recipient::Local(_)));
+                    selected += 1;
+                },
+            )
+            .unwrap();
+        assert_eq!(selected, 2);
+        publisher.publish(image);
+    };
+    let old = join(&mut router, 1);
+    let continuing = join(&mut router, 2);
+    turn(&mut service);
+    send(&mut router, 1);
+    send(&mut router, 2);
+    let _ = router.submit(Input::Release(NonZeroU64::MIN)).unwrap();
+    let replacement = join(&mut router, 1);
+    assert!(!old.is_live());
+    send(&mut router, 3);
+    turn(&mut service);
+    let mut seen = Vec::new();
+    while let Some(item) = receiver.try_receive() {
+        seen.push((item.packet.position, item.authority.id()));
+    }
+    assert_eq!(
+        seen,
+        [
+            (1, continuing.id()),
+            (2, continuing.id()),
+            (3, continuing.id()),
+            (3, replacement.id()),
+        ]
+    );
+}
+
+#[test]
 fn shared_actor_offers_only_the_originals_selected_for_each_fabric_output() {
     use crate::cluster::fabric::{
         edge::{Change, Grant as Subscription, Target},
@@ -1696,7 +1790,11 @@ fn bounded_visits_and_exact_cutoffs_survive_full_lifecycle_and_branch_capacity()
     let Ingress::Media(input) = driver.packets.try_recv().unwrap() else {
         panic!("expected media");
     };
-    driver.forward(input, Instant::now(), driver.frontier, false);
+    let frontier = Frontier {
+        issued: input.slot.issued,
+        applied: driver.frontier,
+    };
+    driver.forward(input, Instant::now(), frontier, false);
     for visited in (FANOUT_BATCH..=MAX_BRANCHES).step_by(FANOUT_BATCH) {
         let mut budget = FANOUT_BATCH;
         assert!(subscriber.try_receive().is_none());

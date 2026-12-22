@@ -4,7 +4,7 @@ use pulsebeam_core::{
     rtp_window::Receipts,
 };
 
-use super::{Dd, InputDomain, Packet, RefreshSignal};
+use super::{Dd, Frontier, InputDomain, Packet, RefreshSignal};
 use pulsebeam_runtime::time::Instant;
 use std::{collections::BTreeMap, ops::Range};
 
@@ -192,7 +192,7 @@ pub(crate) struct Measurement {
 
 struct RepairRange {
     missing: std::ops::Range<u64>,
-    frontier: u64,
+    frontier: Frontier,
     parent: Option<super::ParentWindow>,
     expires: pulsebeam_runtime::time::Instant,
 }
@@ -286,7 +286,7 @@ impl History {
     pub(super) fn observe(
         &mut self,
         packet: &mut super::SharedPacket,
-        frontier: &mut u64,
+        frontier: &mut Frontier,
         export_proof: bool,
         origin: &super::Origin,
         now: Instant,
@@ -359,7 +359,7 @@ impl Input {
     fn observe(
         &mut self,
         packet: &mut super::SharedPacket,
-        frontier: &mut u64,
+        frontier: &mut Frontier,
         export_proof: bool,
         origin: &super::Origin,
         missing: Option<Range<u64>>,
