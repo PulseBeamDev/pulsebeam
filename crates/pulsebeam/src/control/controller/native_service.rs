@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     control::permissions::{Component, SubscriptionSelector},
-    entity::{ProjectId, TrackId, TrackKind},
+    entity::{ProjectId, SourceName as SourceLookupKey, TrackId, TrackKind},
 };
 use pulsebeam_proto::state::CloseReason;
 
@@ -10,21 +10,16 @@ const MAX_TERMINAL_HANDOFFS: usize = 256;
 const TERMINAL_HANDOFF_TIMEOUT: Duration = Duration::from_millis(100);
 const LOOKUP_WAKE_BUDGET: usize = 32;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct SourceLookupKey {
-    room: ProjectRoomKey,
-    participant: ParticipantId,
-    kind: TrackKind,
-    track_id: TrackId,
-}
-
 impl SourceLookupKey {
-    fn from_address(
-        room: ProjectRoomKey,
+    pub(in crate::control) fn from_address(
+        project: ProjectId,
         address: &pulsebeam_proto::state::LogicalSourceAddress,
     ) -> Option<Self> {
         Some(Self {
-            room,
+            room: ProjectRoomKey {
+                project,
+                room: crate::entity::RoomId::new(&address.room).ok()?,
+            },
             participant: ParticipantId::new(&address.participant_id).ok()?,
             kind: crate::control::native::track_kind(address.kind)?,
             track_id: TrackId::new(&address.track_id).ok()?,
@@ -458,14 +453,7 @@ impl ControllerActor {
         let (project, selector, lease) = self.media_interest_lease(owner, wall_now)?;
         lease
             .permissions()
-            .allows_selector_match(
-                project,
-                selector,
-                source.room,
-                source.participant,
-                source.kind,
-                source.track_id,
-            )
+            .allows_selector_match(project, selector, source)
             .then_some(lease)
     }
 
@@ -852,13 +840,12 @@ impl ControllerActor {
                     },
                     |address| {
                         use std::task::Poll;
-                        let Some(room) = self.source_room(connection, &address.room) else {
+                        let Some(source) = SourceLookupKey::from_address(project, address) else {
                             return Poll::Pending;
                         };
-                        if let Some(track) = self.lifecycle.source_by_address(
-                            room,
+                        if let Some(track) = self.lifecycle.resolve_named_source(
+                            source,
                             connection,
-                            address,
                             &self.core.registry,
                         ) {
                             return Poll::Ready(Some(track));
@@ -866,9 +853,6 @@ impl ControllerActor {
                         if self.regional_routing.is_none() {
                             return Poll::Ready(None);
                         }
-                        let Some(source) = SourceLookupKey::from_address(room, address) else {
-                            return Poll::Pending;
-                        };
                         if let Some(owner) = self
                             .source_lookup_index
                             .read_owner(connection, source, revision, now)
@@ -1189,7 +1173,7 @@ mod source_lookup_index_tests {
             project: crate::entity::ProjectId::new(),
             ..room
         };
-        let key = SourceLookupKey::from_address(room, &address).unwrap();
+        let key = SourceLookupKey::from_address(room.project, &address).unwrap();
         let now = Instant::now();
         let expires = index.refresh_reads(first, 1, now, vec![key, key]).unwrap();
         let read = index.read_owner(first, key, 1, now).unwrap();

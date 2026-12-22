@@ -14,7 +14,9 @@ use crate::{
         registry::{ParticipantMeta, RoomRegistry},
         topology::{NamedTrack, TrackAncestry, TrackTopology},
     },
-    entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey},
+    entity::{
+        ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, SourceName,
+    },
     fabric::Emission,
     fabric::{
         RtpSourceEncoding,
@@ -675,19 +677,6 @@ impl TrackLifecycle {
             .then_some(source)
     }
 
-    pub(crate) fn source_by_address<'a>(
-        &'a self,
-        source_room: ProjectRoomKey,
-        subscriber: ConnectionId,
-        address: &pulsebeam_proto::state::LogicalSourceAddress,
-        registry: &'a RoomRegistry,
-    ) -> Option<&'a Track> {
-        let kind = crate::control::native::track_kind(address.kind)?;
-        let publisher = ParticipantId::new(&address.participant_id).ok()?;
-        let track_id = crate::entity::TrackId::new(&address.track_id).ok()?;
-        self.resolve_named_source(source_room, subscriber, publisher, kind, track_id, registry)
-    }
-
     /// `None` rejects the scope. A page with a cursor may be empty: denied,
     /// stale, and ambiguous names consume scan budget just like live matches.
     pub(super) fn scan_selector(
@@ -710,25 +699,11 @@ impl TrackLifecycle {
             after,
             SELECTOR_SCAN_BUDGET,
             |name| {
-                let room = ProjectRoomKey {
-                    project,
-                    room: name.room,
-                };
-                if permissions.allows_selector_match(
-                    project,
-                    selector,
-                    room,
-                    name.participant,
-                    name.kind,
-                    name.track,
-                ) && let Some(source) = self.resolve_named_source(
-                    room,
-                    subscriber,
-                    name.participant,
-                    name.kind,
-                    name.track,
-                    registry,
-                ) {
+                let source_name = name.in_project(project);
+                if permissions.allows_selector_match(project, selector, source_name)
+                    && let Some(source) =
+                        self.resolve_named_source(source_name, subscriber, registry)
+                {
                     sources.push((name, source.id()));
                 }
             },
@@ -807,27 +782,24 @@ impl TrackLifecycle {
         }
     }
 
-    fn resolve_named_source<'a>(
+    pub(super) fn resolve_named_source<'a>(
         &'a self,
-        room: ProjectRoomKey,
+        source: SourceName,
         subscriber: ConnectionId,
-        publisher: ParticipantId,
-        kind: crate::entity::TrackKind,
-        track_id: crate::entity::TrackId,
         registry: &'a RoomRegistry,
     ) -> Option<&'a Track> {
         let endpoint = EndpointKey {
-            room,
-            participant: publisher,
+            room: source.room,
+            participant: source.participant,
         };
         let track = self.named_source(
             endpoint,
-            kind,
-            track_id,
+            source.kind,
+            source.track_id,
             registry.get_endpoint(endpoint),
             Some(subscriber),
         )?;
-        self.source_for_connection(room, subscriber, track.id(), registry)
+        self.source_for_connection(source.room, subscriber, track.id(), registry)
     }
 
     pub(super) fn current_named_source(
@@ -2246,21 +2218,22 @@ mod tests {
             kind: pulsebeam_proto::state::TrackKind::Data as i32,
             track_id: "label".into(),
         };
+        let source = SourceName::from_address(room_id.project, &address).unwrap();
         assert!(
             lifecycle
-                .source_by_address(room_id, subscriber_connection, &address, &registry)
+                .resolve_named_source(source, subscriber_connection, &registry)
                 .is_some()
         );
         assert!(
             lifecycle
-                .source_by_address(room_id, publisher_connection, &address, &registry)
+                .resolve_named_source(source, publisher_connection, &registry)
                 .is_none()
         );
 
         lifecycle.publish(second, &registry).unwrap();
         assert!(
             lifecycle
-                .source_by_address(room_id, subscriber_connection, &address, &registry)
+                .resolve_named_source(source, subscriber_connection, &registry)
                 .is_none()
         );
 
@@ -2280,7 +2253,7 @@ mod tests {
             .unwrap();
         assert!(
             lifecycle
-                .source_by_address(room_id, subscriber_connection, &address, &registry)
+                .resolve_named_source(source, subscriber_connection, &registry)
                 .is_none()
         );
     }

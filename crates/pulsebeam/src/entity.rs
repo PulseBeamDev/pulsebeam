@@ -1,3 +1,6 @@
+mod source;
+pub use source::{SourceName, TrackPattern};
+
 pub(crate) use pulsebeam_core::identity::{
     ConnectionId, IdValidationError, ParticipantId, ProjectId, PublicationId, PublicationKey,
     RoomId, TrackId, TrackKind,

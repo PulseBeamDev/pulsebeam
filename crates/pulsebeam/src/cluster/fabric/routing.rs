@@ -176,6 +176,23 @@ pub struct Routing {
 }
 
 impl Routing {
+    #[cfg(test)]
+    pub(crate) fn isolated(namespaces: Vec<String>, handles: usize, publications: usize) -> Self {
+        let region = Region::new(
+            topology::Roster::new(&[1], &[], &[]).unwrap(),
+            1,
+            NonZeroU64::MIN,
+        )
+        .unwrap();
+        Self::new(
+            region,
+            NonZeroUsize::new(handles).unwrap(),
+            NonZeroUsize::new(publications).unwrap(),
+            Budget::MAX,
+            false,
+            Transit::new(namespaces).unwrap(),
+        )
+    }
     pub(super) fn new(
         region: Region,
         interests: NonZeroUsize,

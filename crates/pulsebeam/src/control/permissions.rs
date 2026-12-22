@@ -1,4 +1,4 @@
-use crate::entity::{ParticipantId, ProjectId, ProjectRoomKey, RoomId, TrackId};
+use crate::entity::{ParticipantId, ProjectId, RoomId, SourceName, TrackId};
 use crate::track::Track;
 use pulsebeam_core::auth::grants::{Action, GrantSet, TrackKind};
 
@@ -31,6 +31,13 @@ pub(crate) struct SubscriptionSelector {
 }
 
 impl SubscriptionSelector {
+    pub(super) fn pattern(self) -> crate::entity::TrackPattern {
+        crate::entity::TrackPattern {
+            participant: self.participant.literal(),
+            kind: self.kind.literal(),
+            track: self.track.literal(),
+        }
+    }
     pub(super) fn from_wire(
         spec: &pulsebeam_proto::state::SubscriptionSelectorSpec,
     ) -> Option<Self> {
@@ -130,24 +137,19 @@ impl ResourcePermissions {
         &self,
         project: ProjectId,
         selector: SubscriptionSelector,
-        room: ProjectRoomKey,
-        publisher: ParticipantId,
-        kind: crate::entity::TrackKind,
-        track: TrackId,
+        source: SourceName,
     ) -> bool {
         // Even Any project cannot escape the connection's authority.
-        room.project == project
+        source.room.project == project
             && selector.project.matches(project)
-            && selector.room.matches(room.room)
-            && selector.participant.matches(publisher)
-            && selector.kind.matches(kind)
-            && selector.track.matches(track)
+            && selector.room.matches(source.room.room)
+            && selector.pattern().matches(&source)
             && self.allows_at_room(
                 Action::Subscribe,
-                room.room.as_str(),
-                Some(publisher.as_str()),
-                Some(grant_kind(kind)),
-                Some(track.as_str()),
+                source.room.room.as_str(),
+                Some(source.participant.as_str()),
+                Some(grant_kind(source.kind)),
+                Some(source.track_id.as_str()),
             )
     }
 
@@ -261,6 +263,7 @@ impl ResourcePermissions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entity::ProjectRoomKey;
 
     #[test]
     fn selector_wire_components_parse_as_typed_literals_or_any() {
@@ -332,10 +335,12 @@ mod tests {
             permissions.allows_selector_match(
                 project,
                 selector,
-                room,
-                publisher,
-                crate::entity::TrackKind::Video,
-                track,
+                SourceName {
+                    room,
+                    participant: publisher,
+                    kind: crate::entity::TrackKind::Video,
+                    track_id: track,
+                },
             )
         };
         assert!(permissions.admits_selector(project, selector));
@@ -369,6 +374,151 @@ mod tests {
                 ..selector
             }
         ));
+    }
+
+    #[test]
+    fn typed_selector_and_fabric_share_exact_tenant_names_and_recheck_authority() {
+        use crate::{
+            cluster::fabric::{
+                edge::{Change, Target},
+                routing::{Input, Output, Routing},
+            },
+            entity::{PublicationId, PublicationKey, TrackKind},
+        };
+        use pulsebeam_core::fabric::Profile;
+        use std::{cell::RefCell, num::NonZeroU64, rc::Rc};
+
+        let project = ProjectId::new();
+        let room = ProjectRoomKey {
+            project,
+            room: RoomId::new("stage").unwrap(),
+        };
+        let other = ProjectRoomKey {
+            project: ProjectId::new(),
+            ..room
+        };
+        let name = SourceName {
+            room,
+            participant: ParticipantId::new("Alice").unwrap(),
+            kind: TrackKind::Video,
+            track_id: TrackId::new("Main").unwrap(),
+        };
+        let grants = serde_json::from_value(serde_json::json!([
+            {"rooms":["stage"],"allow":["subscribe"],"participant":"Alice","kind":"video","label":"Main"}
+        ])).unwrap();
+        let policy = Rc::new(RefCell::new(ResourcePermissions::Grants {
+            joined_room: None,
+            grants,
+        }));
+        let selector =
+            SubscriptionSelector::from_wire(&pulsebeam_proto::state::SubscriptionSelectorSpec {
+                participant_id: Some("Alice".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(policy.borrow().admits_selector(project, selector));
+        let mut router = Routing::isolated(
+            vec![room.fabric_namespace(), other.fabric_namespace()],
+            2,
+            5,
+        );
+        let live = policy.clone();
+        let target = Target {
+            consumer: NonZeroU64::MIN,
+            output: NonZeroU64::MAX,
+        };
+        let grant = selector
+            .pattern()
+            .subscribe(room, None, target, 1, move |s, p| {
+                assert_eq!(p.kind(), s.kind);
+                live.borrow().allows_selector_match(project, selector, s)
+            })
+            .unwrap();
+        let initial = router
+            .submit(Input::Acquire(NonZeroU64::MIN, grant))
+            .unwrap();
+        assert!(matches!(
+            initial.0.as_slice(),
+            [Output::Local(Change::LocalComplete(_))]
+        ));
+        for denied in [
+            SourceName {
+                room: other,
+                ..name
+            },
+            SourceName {
+                participant: ParticipantId::new("alice").unwrap(),
+                ..name
+            },
+            SourceName {
+                track_id: TrackId::new("main").unwrap(),
+                ..name
+            },
+        ] {
+            let p = PublicationKey::Video(PublicationId::mint());
+            assert!(
+                router
+                    .submit(denied.publish(p, Profile::Av1).unwrap())
+                    .unwrap()
+                    .0
+                    .is_empty()
+            );
+        }
+        let mut tickets = Vec::new();
+        for profile in [Profile::Av1, Profile::H264] {
+            let id = PublicationId::mint();
+            let p = PublicationKey::Video(id);
+            assert!(name.publish(p, Profile::Opus).is_none());
+            assert!(name.publish(p, Profile::Vp8).is_none());
+            assert!(selector.pattern().selector(room, Some(p)).is_none());
+            let updates = router.submit(name.publish(p, profile).unwrap()).unwrap();
+            let [
+                Output::Local(Change::Available(ticket)),
+                Output::Publisher(pub_id, 1),
+            ] = updates.0.as_slice()
+            else {
+                panic!("{updates:?}")
+            };
+            assert_eq!(*pub_id, id);
+            let publication = router.edge().resolve(*ticket).unwrap();
+            assert_eq!(publication.key, "Alice/video/Main");
+            assert!(SourceName::resolve(other, publication).is_none());
+            tickets.push(*ticket);
+        }
+        let exact = crate::entity::TrackPattern {
+            participant: Some(name.participant),
+            kind: Some(name.kind),
+            track: Some(name.track_id),
+        };
+        let first = PublicationKey::Video(tickets[0].publication);
+        let observer = exact
+            .observe(room, Some(first), move |s, p| s == name && p == first)
+            .unwrap();
+        let seen = router
+            .submit(Input::Acquire(NonZeroU64::MAX, observer))
+            .unwrap();
+        assert!(
+            matches!(seen.0.as_slice(),[Output::Local(Change::Available(ticket)),Output::Local(Change::LocalComplete(_))] if ticket.publication==first.publication_id())
+        );
+        *policy.borrow_mut() = ResourcePermissions::Denied;
+        for &ticket in &tickets {
+            assert!(router.edge().resolve(ticket).is_none());
+        }
+        let withdrawn = router.submit(Input::Reauthorize).unwrap();
+        for ticket in tickets {
+            assert!(
+                withdrawn
+                    .0
+                    .iter()
+                    .any(|o| matches!(o,Output::Local(Change::Revoked(t)) if *t==ticket))
+            );
+            assert!(
+                withdrawn
+                    .0
+                    .iter()
+                    .any(|o| matches!(o,Output::Publisher(id,0) if *id==ticket.publication))
+            );
+        }
     }
 
     #[test]

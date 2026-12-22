@@ -58,13 +58,21 @@ impl Selector {
                 .publication
                 .is_none_or(|id| id.as_bytes().as_slice() == publication.publication_id)
             && valid_name(&publication.namespace_id, &publication.key, false)
-            && glob(
-                self.expression.split('/'),
-                publication.key.split('/'),
-                "**",
-                |pattern, segment| glob(pattern.chars(), segment.chars(), '*', |a, b| a == b),
-            )
+            && matches_segments(self.expression.split('/'), publication.key.split('/'))
     }
+}
+
+/// For already validated expressions and concrete segments. Typed endpoint
+/// names can use the same matcher without formatting or allocating a key.
+pub(crate) fn matches_segments<'a>(
+    expression: impl Iterator<Item = &'a str> + Clone,
+    key: impl Iterator<Item = &'a str> + Clone,
+) -> bool {
+    glob(expression, key, "**", |pattern, segment| {
+        pattern == "*"
+            || pattern == segment
+            || (pattern.contains('*') && glob(pattern.chars(), segment.chars(), '*', |a, b| a == b))
+    })
 }
 
 // A wildcard absorbs one more item on mismatch. Only the most recent star

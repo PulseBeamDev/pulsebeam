@@ -21,6 +21,18 @@ pub(crate) struct NamedTrack {
 type Position = (RoomId, Option<ParticipantId>, Option<(TrackKind, TrackId)>);
 
 impl NamedTrack {
+    pub(in crate::control) fn in_project(self, project: ProjectId) -> crate::entity::SourceName {
+        crate::entity::SourceName {
+            room: ProjectRoomKey {
+                project,
+                room: self.room,
+            },
+            participant: self.participant,
+            kind: self.kind,
+            track_id: self.track,
+        }
+    }
+
     fn position(self) -> Position {
         (
             self.room,
@@ -108,9 +120,10 @@ impl NamedSources {
         }
         let index = self.projects.get(&project)?;
         let room = selector.room.literal();
-        let participant = selector.participant.literal();
-        let kind = selector.kind.literal();
-        let track = selector.track.literal();
+        let pattern = selector.pattern();
+        let participant = pattern.participant;
+        let kind = pattern.kind;
+        let track = pattern.track;
         let prefix =
             room.map(|room| (room, participant, participant.and_then(|_| kind.zip(track))));
         let start = match (after.map(NamedTrack::position), prefix) {
@@ -140,10 +153,7 @@ impl NamedSources {
                 track,
             };
             last = Some(name);
-            if selector.participant.matches(name.participant)
-                && selector.kind.matches(name.kind)
-                && selector.track.matches(name.track)
-            {
+            if pattern.matches(&name.in_project(project)) {
                 visit(name);
             }
         }

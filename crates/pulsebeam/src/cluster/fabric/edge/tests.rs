@@ -18,15 +18,7 @@ const TARGET: Target = Target {
     output: FIRST,
 };
 fn router(handles: usize) -> Routing {
-    let region = Region::new(Roster::new(&[1], &[], &[]).unwrap(), 1, NonZeroU64::MIN).unwrap();
-    Routing::new(
-        region,
-        NonZeroUsize::new(handles).unwrap(),
-        NonZeroUsize::new(2).unwrap(),
-        Budget::MAX,
-        false,
-        crate::cluster::fabric::provision::Transit::new(vec!["room".into()]).unwrap(),
-    )
+    Routing::isolated(vec!["room".into()], handles, 2)
 }
 fn publish(id: PublicationId) -> Input<'static> {
     Input::Publish {
