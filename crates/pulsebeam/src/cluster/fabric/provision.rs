@@ -25,7 +25,7 @@ use std::{
 
 mod credentials;
 mod host;
-pub use credentials::Credentials;
+pub use credentials::{Credentials, Loaded};
 pub use host::{Event, Host, Withdrawal};
 #[cfg(test)]
 mod tests;
@@ -180,6 +180,34 @@ fn valid_endpoint(addr: SocketAddr) -> bool {
         }
 }
 
+impl Router {
+    fn neighbor(
+        &self,
+        peer: &Self,
+        policy: Policy,
+        identity: session::Identity,
+    ) -> Result<Neighbor> {
+        ensure!(
+            policy.local.id == self.id.0
+                && policy.peer.id == peer.id.0
+                && identity.chain.first() == Some(&self.certificate_der)
+                && identity.peer_leaf == peer.certificate_der,
+            "certificate does not match Fabric roster"
+        );
+        Neighbor::new(policy, identity, ServerName::try_from(peer.name.clone())?)
+    }
+
+    fn verify_leaf(&self) -> Result<()> {
+        let name =
+            ServerName::try_from(self.name.as_str()).context("invalid router certificate name")?;
+        let leaf =
+            ParsedCertificate::try_from(&self.certificate_der).context("invalid router leaf")?;
+        rustls::client::verify_server_name(&leaf, &name)
+            .context("router name does not match certificate")?;
+        Ok(())
+    }
+}
+
 impl Manifest {
     pub fn validate(self) -> Result<Plan> {
         let budget =
@@ -191,12 +219,7 @@ impl Manifest {
         let mut slots = BTreeSet::new();
         let mut certificates = BTreeSet::new();
         for router in self.routers {
-            let name = ServerName::try_from(router.name.as_str())
-                .context("invalid router certificate name")?;
-            let leaf = ParsedCertificate::try_from(&router.certificate_der)
-                .context("invalid router leaf")?;
-            rustls::client::verify_server_name(&leaf, &name)
-                .context("router name does not match certificate")?;
+            router.verify_leaf()?;
             ensure!(
                 certificates.insert(router.certificate_der.as_ref().to_vec())
                     && slots.insert((router.region, router.member)),
@@ -396,11 +419,6 @@ impl Plan {
         let [a, b] = link.ends;
         let peer = self.routers.get(&remote).context("unconfigured peer")?;
         let own = self.routers.get(&local).context("unconfigured router")?;
-        ensure!(
-            identity.chain.first() == Some(&own.certificate_der)
-                && identity.peer_leaf == peer.certificate_der,
-            "certificate does not match Fabric roster"
-        );
         let half = |end: End| session::Router {
             id: end.router.0,
             udp_port: end.udp_port,
@@ -417,7 +435,7 @@ impl Plan {
         };
         Ok(Adjacency {
             local: a.tcp,
-            neighbor: Neighbor::new(policy, identity, ServerName::try_from(peer.name.clone())?)?,
+            neighbor: own.neighbor(peer, policy, identity)?,
             limits: SessionLimits {
                 egress: self
                     .egress

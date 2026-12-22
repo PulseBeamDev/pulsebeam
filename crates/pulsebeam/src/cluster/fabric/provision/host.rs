@@ -17,6 +17,8 @@ use std::{
     num::{NonZeroU16, NonZeroU64},
 };
 
+mod rotation;
+
 #[derive(Debug)]
 pub enum Event<'a> {
     Control(Output),
@@ -33,13 +35,21 @@ pub struct Withdrawal {
     serial: u64,
 }
 
+struct State {
+    authorized: Option<std::rc::Rc<Adjacency>>,
+    withdrawal: Option<Withdrawal>,
+}
+
 struct Link {
-    adjacency: Adjacency,
+    local: std::net::SocketAddr,
+    policy: super::Policy,
+    limits: super::SessionLimits,
     egress: NonZeroU64,
-    disabled: watch::Sender<Option<Withdrawal>>,
+    state: watch::Sender<State>,
 }
 pub struct Host {
     withdrawal_serial: Cell<u64>,
+    authority: RefCell<rotation::Authority>,
     routers: BTreeMap<u64, RefCell<Routing>>,
     links: BTreeMap<(u64, u64), Link>,
     _boot: MemberBoot,
@@ -76,9 +86,15 @@ impl Plan {
                 links.insert(
                     (owner, remote.0.get()),
                     Link {
-                        adjacency,
+                        local: adjacency.local,
+                        policy: adjacency.neighbor.policy(),
+                        limits: adjacency.limits.clone(),
                         egress,
-                        disabled: watch::channel(None).0,
+                        state: watch::channel(State {
+                            authorized: Some(std::rc::Rc::new(adjacency)),
+                            withdrawal: None,
+                        })
+                        .0,
                     },
                 );
             }
@@ -97,6 +113,7 @@ impl Plan {
             routers,
             links,
             withdrawal_serial: Cell::new(0),
+            authority: RefCell::new(rotation::Authority::new(self)),
             _boot: boot,
         })
     }
@@ -138,15 +155,26 @@ impl Host {
             incarnation: router.borrow().region().local().incarnation,
             serial,
         };
-        link.disabled.send_replace(Some(ticket));
+        link.state.send_modify(|s| s.withdrawal = Some(ticket));
+        let mut queue = Pending::new();
+        self.disconnect(local, remote, &mut queue)?;
+        self.flush(queue, &mut emit)
+            .map_err(|e| anyhow::anyhow!("Fabric withdrawal: {e:?}"))?;
+        Ok(ticket)
+    }
+
+    fn disconnect(&self, local: u64, remote: u64, queue: &mut Pending) -> anyhow::Result<()> {
+        let router = self.routers.get(&local).context("unknown local router")?;
         let session = router.borrow().region().session(remote);
         if let Some(key) = session {
             let changes = router.borrow_mut().submit(Input::Disconnected(key));
-            changes
-                .and_then(|updates| self.drain(local, updates, &mut emit))
-                .map_err(|e| anyhow::anyhow!("Fabric withdrawal: {e:?}"))?;
+            enqueue(
+                queue,
+                local,
+                changes.map_err(|e| anyhow::anyhow!("Fabric withdrawal: {e:?}"))?,
+            );
         }
-        Ok(ticket)
+        Ok(())
     }
 
     /// Called by operator authority with verified UDP payload ceilings,
@@ -163,10 +191,10 @@ impl Host {
             .get(&(ticket.local, ticket.remote))
             .context("unknown Fabric neighbor")?;
         ensure!(
-            *link.disabled.borrow() == Some(ticket),
+            link.state.borrow().withdrawal == Some(ticket),
             "obsolete Fabric withdrawal"
         );
-        let ceiling = link.adjacency.neighbor.policy().ceiling.bytes();
+        let ceiling = link.policy.ceiling.bytes();
         ensure!(
             usize::from(outbound.min(inbound)) >= ceiling,
             "both Fabric directions must support the protected ceiling"
@@ -179,7 +207,7 @@ impl Host {
                 .requalify(ticket.remote),
             "Fabric circuit breaker hold interval has not elapsed"
         );
-        link.disabled.send_replace(None);
+        link.state.send_modify(|s| s.withdrawal = None);
         // A live sibling can already have a pending Demand. It will not
         // send another copy merely because this path recovered.
         let mut previous = None;
@@ -211,13 +239,20 @@ impl Host {
             .links
             .get(&(local, remote))
             .context("unknown Fabric neighbor")?;
-        let mut state = link.disabled.subscribe();
+        let mut state = link.state.subscribe();
         loop {
-            if state.borrow_and_update().is_some() {
+            let current = {
+                let snapshot = state.borrow_and_update();
+                snapshot
+                    .authorized
+                    .clone()
+                    .filter(|_| snapshot.withdrawal.is_none())
+            };
+            let Some(adjacency) = current else {
                 state.changed().await?;
                 continue;
-            }
-            let run = Routing::maintain(router, &link.adjacency, limit, |result| {
+            };
+            let run = Routing::maintain(router, &adjacency, limit, |result| {
                 if let Err(error) = result.and_then(|updates| self.drain(local, updates, &mut emit))
                 {
                     emit(local, Event::Failure(error));

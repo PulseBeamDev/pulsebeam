@@ -19,6 +19,48 @@ pub struct Credentials {
     pub peer_ca_pem: PathBuf,
 }
 
+pub struct Loaded {
+    pub(super) router: Id,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    roots: RootCertStore,
+}
+
+impl Credentials {
+    /// Read off the live session reactor. Installation only uses owned material.
+    pub fn load(&self) -> Result<Loaded> {
+        let chain = CertificateDer::pem_slice_iter(&read_identity_file(&self.certificate_pem)?)
+            .collect::<Result<Vec<_>, _>>()?;
+        let pem = Zeroizing::new(read_identity_file(&self.private_key_pem)?);
+        let mut keys = PrivateKeyDer::pem_slice_iter(&pem);
+        let key = keys.next().context("missing Fabric private key")??;
+        ensure!(keys.next().is_none(), "multiple Fabric private keys");
+        let mut roots = RootCertStore::empty();
+        for certificate in CertificateDer::pem_slice_iter(&read_identity_file(&self.peer_ca_pem)?) {
+            roots.add(certificate?)?;
+        }
+
+        ensure!(!roots.is_empty(), "missing Fabric trust roots");
+        Ok(Loaded {
+            router: self.router,
+            chain,
+            key,
+            roots,
+        })
+    }
+}
+
+impl Loaded {
+    pub(super) fn identity(&self, peer: &super::Router) -> session::Identity {
+        session::Identity {
+            chain: self.chain.clone(),
+            key: self.key.clone_key(),
+            roots: self.roots.clone(),
+            peer_leaf: peer.certificate_der.clone(),
+        }
+    }
+}
+
 impl Plan {
     /// Host startup only. All incident links of a logical router share its
     /// leaf and trust store; each peer pin comes from the validated roster.
@@ -50,27 +92,10 @@ impl Plan {
             let input = files
                 .remove(&local.id)
                 .context("missing local Fabric credentials")?;
-            let chain =
-                CertificateDer::pem_slice_iter(&read_identity_file(&input.certificate_pem)?)
-                    .collect::<Result<Vec<_>, _>>()?;
-            let pem = Zeroizing::new(read_identity_file(&input.private_key_pem)?);
-            let mut keys = PrivateKeyDer::pem_slice_iter(&pem);
-            let key = keys.next().context("missing Fabric private key")??;
-            ensure!(keys.next().is_none(), "multiple Fabric private keys");
-            let mut roots = RootCertStore::empty();
-            for certificate in
-                CertificateDer::pem_slice_iter(&read_identity_file(&input.peer_ca_pem)?)
-            {
-                roots.add(certificate?)?;
-            }
+            let material = input.load()?;
             for (&(_, remote), _) in peers {
                 let peer = self.routers.get(&remote).context("unknown Fabric peer")?;
-                let identity = session::Identity {
-                    chain: chain.clone(),
-                    key: key.clone_key(),
-                    roots: roots.clone(),
-                    peer_leaf: peer.certificate_der.clone(),
-                };
+                let identity = material.identity(peer);
                 neighbors.insert(remote, self.adjacency(local.id, remote, identity)?);
             }
         }

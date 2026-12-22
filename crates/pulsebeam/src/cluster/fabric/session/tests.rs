@@ -879,6 +879,7 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
         certificate_der: cert.cert.der().clone(),
     });
     manifest.gateways.push([high, gateway]);
+    let old_leaf = manifest.routers[0].certificate_der.clone();
     manifest.declarations = NonZeroUsize::new(8).unwrap();
     manifest.interests = NonZeroUsize::new(8).unwrap();
     let plan = manifest.validate().unwrap();
@@ -1086,8 +1087,44 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
         while (forward.get(), reverse.get()) != (3, 1) {
             progress.notified().await;
         }
+        let restored = left.router(low).unwrap().region().session(b).unwrap();
+        assert_ne!(session, restored);
+        let old_material = files[0].load().unwrap();
+        left.revoke(low, emit).unwrap();
+        right.revoke(low, emit).unwrap();
+        assert!(left.router(low).unwrap().region().session(b).is_none());
+        assert!(right.router(high).unwrap().region().session(a).is_none());
+        assert_eq!((forward.get(), reverse.get()), (0, 0));
+        assert!(!visible.get());
+        assert!(
+            left.replace_credential(low, old_leaf.clone(), std::slice::from_ref(&old_material))
+                .is_err()
+        );
+        let (next, keys) = loopback_manifest(link, &dirs, members, false).unwrap();
+        let dial_leaf = next.routers[0].certificate_der.clone();
+        let listen_leaf = next.routers[1].certificate_der.clone();
+        assert!(
+            left.replace_credential(low, dial_leaf.clone(), &[keys[1].load().unwrap()])
+                .is_err()
+        );
+        for host in [&left, &right] {
+            host.revoke(high, emit).unwrap();
+        }
+        left.replace_credential(low, dial_leaf.clone(), &[keys[0].load().unwrap()])
+            .unwrap();
+        right.replace_credential(low, dial_leaf, &[]).unwrap();
+        pulsebeam_runtime::task::yield_now().await;
+        assert!(right.router(high).unwrap().region().session(a).is_none());
+        left.replace_credential(high, listen_leaf.clone(), &[keys[0].load().unwrap()])
+            .unwrap();
+        right
+            .replace_credential(high, listen_leaf, &[keys[1].load().unwrap()])
+            .unwrap();
+        while (forward.get(), reverse.get()) != (3, 1) {
+            progress.notified().await;
+        }
         let renewed = left.router(low).unwrap().region().session(b).unwrap();
-        assert_ne!(session, renewed);
+        assert_ne!(restored, renewed);
         left.originate(a, sent, after, emit).unwrap();
         let fresh = Original {
             position: 4u32.into(),
@@ -1131,6 +1168,12 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
         }
         assert_eq!(arrivals.borrow().len(), 8);
         assert_eq!(copies.borrow().len(), 6);
+        left.revoke(low, emit).unwrap();
+        assert!(
+            left.replace_credential(low, old_leaf, &[old_material])
+                .is_err()
+        );
+        assert!(left.router(low).unwrap().region().session(b).is_none());
     };
     let limit = NonZeroU16::new(32).unwrap();
     timeout(Duration::from_secs(3), async {
