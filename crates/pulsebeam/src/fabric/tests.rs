@@ -522,8 +522,18 @@ async fn remote_member_shares_one_actor_across_outputs_and_fences_replaced_suppl
             |_, _| {},
         )
         .unwrap();
-    let (control, actor, driver) = Control::fixture(key);
+    let (mut control, actor, driver) = Control::fixture(key);
     let mut service = ManagedService::without_socket(driver);
+    let mut launched = control.capture_publication_actor();
+    let competing = Import::new(
+        &control,
+        key,
+        Emission::new(Profile::Opus, &[]).unwrap(),
+        NonZeroU64::MIN,
+        None,
+    )
+    .unwrap();
+    let refused = std::cell::RefCell::new(launched.try_recv().unwrap());
     let source = actor
         .imported_publisher(
             Emission::new(Profile::Opus, &[]).unwrap(),
@@ -543,13 +553,31 @@ async fn remote_member_shares_one_actor_across_outputs_and_fences_replaced_suppl
             } else {
                 &b
             };
+            let grant = Grant::for_output(TrackKind::Audio, cutoff);
+            let rival = competing.publisher();
+            // A full queue must not claim the shared destination.
+            for _ in 0..LIFECYCLE_RING.get() {
+                assert!(
+                    rival
+                        .actor
+                        .lifecycle
+                        .queue
+                        .try_send(super::Change::Sweep)
+                        .is_ok()
+                );
+            }
+            assert!(
+                control
+                    .try_install(rival.origin(), sink, grant.clone())
+                    .is_none()
+            );
+            refused.borrow_mut().apply_changes();
             control
-                .try_install(
-                    source.origin(),
-                    sink,
-                    Grant::for_output(TrackKind::Audio, cutoff),
-                )
+                .try_install(source.origin(), sink, grant.clone())
                 .unwrap();
+            assert!(control.try_install(rival.origin(), sink, grant).is_none());
+            refused.borrow_mut().apply_changes();
+            assert_eq!(refused.borrow().branches, 0);
         }
     };
     for (handle, sink) in [(1, &a), (2, &b)] {
@@ -564,7 +592,7 @@ async fn remote_member_shares_one_actor_across_outputs_and_fences_replaced_suppl
         )
         .unwrap();
     }
-    turn(&mut service);
+    // Demand may reach the origin before the subscriber worker first polls.
     let send = |n: u32| {
         let image = pulsebeam_core::fabric::FabricPacket::new(
             Header {
@@ -599,8 +627,6 @@ async fn remote_member_shares_one_actor_across_outputs_and_fences_replaced_suppl
         host.attachment(1, 2, false, install).unwrap();
         assert!(!held.authority.is_live());
         host.attachment(1, 2, true, install).unwrap();
-        turn(&mut service);
-        assert!(first.try_receive().is_none() && second.try_receive().is_none());
         send(2);
         send(3);
         settle().await;

@@ -214,6 +214,9 @@ impl OutputCutoff {
         if profile != *expected || !self.is_live() {
             return false;
         }
+        if let Some(installed) = slot.endpoint.get() {
+            return std::ptr::eq(endpoint.worker(), installed.worker());
+        }
         match slot.endpoint.set(Box::new(endpoint)) {
             Ok(()) => true,
             Err(candidate) => slot

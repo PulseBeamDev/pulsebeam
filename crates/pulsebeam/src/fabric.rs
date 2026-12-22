@@ -362,6 +362,12 @@ impl Control {
                 out: sink.out.clone(),
             }))
             .ok()?;
+        // Demand can already be live before the first worker poll. Publish
+        // the destination only after its install entered the control queue.
+        if !authority.attach_import() {
+            authority.revoke();
+            return None;
+        }
         Some(authority)
     }
 }
@@ -1345,6 +1351,15 @@ impl Match {
         self.source().grant_current(unix_now) && self.0.sink.grant_current(unix_now)
     }
 
+    // Either the submitting thread or the worker can arrive here first.
+    // Both must agree on the same publication actor before proceeding.
+    fn attach_import(&self) -> bool {
+        let cutoff = self.grant().cutoff();
+        !cutoff.is_import()
+            || (self.source().is_imported()
+                && cutoff.attach_import(self.profile(), self.source().clone()))
+    }
+
     pub(crate) fn covers(&self, source: &Source, grant: &Grant) -> bool {
         self.0.source.same_installation(source) && self.0.grant.same_grant(grant)
     }
@@ -1737,14 +1752,9 @@ impl Installed {
     fn activate(&mut self, ordinal: u64) -> bool {
         match self {
             Self::Endpoint { authority, .. } => {
-                let cutoff = authority.grant().cutoff();
-                if cutoff.is_import()
-                    && (!authority.source().is_imported()
-                        || !cutoff.attach_import(authority.profile(), authority.source().clone()))
+                if !authority.attach_import()
+                    || !authority.transition(InstallState::Pending, InstallState::Installed)
                 {
-                    return false;
-                }
-                if !authority.transition(InstallState::Pending, InstallState::Installed) {
                     return false;
                 }
                 authority.request_direct_entry();
