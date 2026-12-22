@@ -1,6 +1,6 @@
 //! One service owns every logical router of a member. Local crossings use the
 //! receiving half's activation and never pass through a network session.
-use super::{Adjacency, Credentials, Id, Plan, Routing};
+use super::{Adjacency, Credentials, Id, NodeId, Plan, Routing};
 use crate::cluster::MemberBoot;
 use crate::cluster::fabric::{
     PublicationId,
@@ -116,38 +116,43 @@ pub struct MemberConfig {
     pub credentials: Vec<Credentials>,
 }
 
+/// Validated TLS inputs, without an incarnation, sockets or routing authority.
+pub struct PreparedMember {
+    plan: Plan,
+    links: super::credentials::Prepared,
+}
+
 impl MemberConfig {
+    /// Validate before allocating a fixed generation. A bad key must not
+    /// consume the only generation that the other endpoint accepts.
+    pub async fn prepare(self, member: NodeId) -> anyhow::Result<PreparedMember> {
+        pulsebeam_runtime::task::spawn_blocking(move || {
+            let plan = self.roster.validate()?;
+            let links = plan.prepare(member, &self.credentials)?;
+            Ok(PreparedMember { plan, links })
+        })
+        .await
+        .context("Fabric provisioning worker failed")?
+    }
+
     pub async fn start(self, boot: MemberBoot) -> anyhow::Result<Host> {
-        let member = boot.node_id();
-        let (plan, prepared) =
-            pulsebeam_runtime::task::spawn_blocking(move || -> anyhow::Result<_> {
-                let plan = self.roster.validate()?;
-                let prepared = plan.prepare(member, &self.credentials)?;
-                Ok((plan, prepared))
-            })
-            .await
-            .context("Fabric provisioning worker failed")??;
-        plan.activate(boot, prepared)
+        self.prepare(boot.node_id()).await?.activate(boot)
     }
 }
 
-impl Plan {
-    fn activate(
-        &self,
-        boot: MemberBoot,
-        prepared: super::credentials::Prepared,
-    ) -> anyhow::Result<Host> {
+impl PreparedMember {
+    pub fn activate(self, boot: MemberBoot) -> anyhow::Result<Host> {
         let member = boot.node_id();
         let incarnation =
             NonZeroU64::new(boot.generation()).context("empty committed Fabric incarnation")?;
-        let ingress = ingress::Queue::new(self, member);
+        let ingress = ingress::Queue::new(&self.plan, member);
         let mut routers = BTreeMap::new();
         let mut links = BTreeMap::new();
         let mut paths = BTreeMap::<NonZeroU64, Admission>::new();
         let mut pacers = BTreeMap::new();
-        for (local, neighbors) in prepared {
+        for (local, neighbors) in self.links {
             let owner = local.0.get();
-            let mut router = self.start(local, member, incarnation)?;
+            let mut router = self.plan.start(local, member, incarnation)?;
             router.share_installations(ingress.installations.clone());
             for (remote, prepared) in neighbors {
                 let egress = prepared.link.ends[0].egress;
@@ -180,13 +185,13 @@ impl Plan {
             ensure!(updates.0.is_empty(), "unexpected Fabric startup output");
         }
         Ok(Host {
-            ordered_limit: self.ordered_limit,
+            ordered_limit: self.plan.ordered_limit,
             ingress,
             routers,
             links,
             started: Cell::new(false),
             withdrawal_serial: Cell::new(0),
-            authority: RefCell::new(rotation::Authority::new(self)),
+            authority: RefCell::new(rotation::Authority::new(&self.plan)),
             boot,
         })
     }

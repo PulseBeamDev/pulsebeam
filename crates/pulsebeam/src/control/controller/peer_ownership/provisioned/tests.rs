@@ -79,6 +79,7 @@ pub(crate) async fn ownership_members(
             }],
         };
         let (peer, tls) = ownership.load(&config.roster)?.pop().unwrap();
+        let prepared = config.prepare(peer.local.0).await?;
         let listen = std::net::UdpSocket::bind("[::1]:0")?.local_addr()?;
         let startup = Startup {
             cluster_id: REGION.into(),
@@ -112,7 +113,7 @@ pub(crate) async fn ownership_members(
             boot.generation(),
             peer.local.1.get() + u64::from(enrolled && i == 0)
         );
-        let host = config.start(boot).await?;
+        let host = prepared.activate(boot)?;
         anyhow::Ok((service, host, (peer, tls)))
     };
     Ok([start(0, a).await?, start(1, b).await?])

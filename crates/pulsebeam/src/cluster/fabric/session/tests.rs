@@ -784,8 +784,6 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             assert_eq!(boot.generation(), 2);
             (membership, boot)
         };
-        let (first, client) = start(0).await;
-        let (second, server) = start(1).await;
         let low = Id(NonZeroU64::MIN);
         let high = Id(NonZeroU64::MAX);
         let gateway = Id(NonZeroU64::new(2).unwrap());
@@ -809,8 +807,17 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
             roster: manifest.clone(),
             credentials: vec![credentials],
         };
-        let left = setup(files[0].clone()).start(client).await.unwrap();
-        let right = setup(files[1].clone()).start(server).await.unwrap();
+        let wrong = Credentials {
+            private_key_pem: files[1].private_key_pem.clone(),
+            ..files[0].clone()
+        };
+        assert!(setup(wrong).prepare(members[0]).await.is_err());
+        let left = setup(files[0].clone()).prepare(members[0]).await.unwrap();
+        let right = setup(files[1].clone()).prepare(members[1]).await.unwrap();
+        let (first, client) = start(0).await;
+        let (second, server) = start(1).await;
+        let left = left.activate(client).unwrap();
+        let right = right.activate(server).unwrap();
         let origin = left.registrar().unwrap();
         assert_eq!(origin.origin(members[1]), Some(gateway));
         assert_eq!(origin.origin(members[0]), None);

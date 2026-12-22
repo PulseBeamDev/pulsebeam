@@ -105,7 +105,8 @@ certificate_der = "{}"
     let config: MemberConfig = toml::from_str(&document).unwrap();
     let other = tempfile::tempdir().unwrap();
     let wrong = Identity::allocate(other.path()).unwrap();
-    assert!(config.clone().start(MemberBoot(wrong)).await.is_err());
+    let ready = config.clone().prepare(boot.node_id).await.unwrap();
+    assert!(ready.activate(MemberBoot(wrong)).is_err());
     assert!(Identity::allocate(other.path()).is_ok());
     let host = config.start(MemberBoot(boot)).await.unwrap();
     assert!(host.router(id(u64::MAX)).is_some());
