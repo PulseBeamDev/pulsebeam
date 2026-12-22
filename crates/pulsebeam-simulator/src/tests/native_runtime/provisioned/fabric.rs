@@ -383,7 +383,7 @@ async fn exercise(
             submit(Input::Release(viewer));
         } else {
             allowed.set(false);
-            submit(Input::Reauthorize);
+            submit(Input::Revoke([viewer].into()));
             assert!(revoked.get());
         }
         while mask.get() != 0 {
@@ -399,9 +399,6 @@ async fn exercise(
                 .is_some()
         );
         barrier.wait().await;
-        if revoked.get() {
-            submit(Input::Release(viewer));
-        }
         submit(Input::Release(observer));
         while router()
             .declarations()

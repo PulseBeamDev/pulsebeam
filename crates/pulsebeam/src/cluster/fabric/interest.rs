@@ -202,6 +202,15 @@ impl Interests {
         self.local.insert(handle, selectors);
         Ok(self.reconcile(region))
     }
+    pub(super) fn revoke(
+        &mut self,
+        region: &mut Region,
+        handles: &BTreeSet<NonZeroU64>,
+    ) -> Changes {
+        self.local.retain(|id, _| !handles.contains(id));
+        self.reconcile(region)
+    }
+
     pub fn release(&mut self, region: &mut Region, handle: NonZeroU64) -> Changes {
         self.local.remove(&handle);
         self.reconcile(region)

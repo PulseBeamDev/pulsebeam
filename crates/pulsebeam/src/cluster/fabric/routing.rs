@@ -16,7 +16,7 @@ use pulsebeam_runtime::time::Instant;
 use pulsebeam_transport::dtls_srtp::wan::fabric::{Association, Control, Datagram, Reporting};
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
     num::{NonZeroU64, NonZeroUsize},
 };
@@ -48,7 +48,10 @@ pub enum Input<'a> {
     Unpublish(PublicationId),
     Select(edge::Match, u32),
     Picture(edge::Target, edge::Match, Need),
+    /// Recheck individual matches without changing the authorized interest scope.
     Reauthorize,
+    /// Cancel all operations of a withdrawn grant before resolving overlaps.
+    Revoke(BTreeSet<NonZeroU64>),
 }
 
 /// Captured by the paired gateway when enqueueing local work. The same
@@ -641,6 +644,12 @@ impl Routing {
                 return Ok(updates);
             }
             Input::Reauthorize => {}
+            Input::Revoke(handles) => {
+                self.edge
+                    .revoke(&handles, |change| updates.0.push(Output::Local(change)));
+                updates.interests(self.interests.revoke(&mut self.region, &handles));
+                self.declare(&mut updates)?;
+            }
             Input::Record(_, Body::Hello(_) | Body::Alive(_)) => {
                 return Err(Error::UnexpectedRecord);
             }

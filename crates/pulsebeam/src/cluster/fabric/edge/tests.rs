@@ -261,6 +261,32 @@ fn temporary_absence_preserves_selection_and_history_and_refuses_untracked_match
 }
 
 #[test]
+fn grant_revocation_skips_revoked_fallback_and_preserves_continuing_output() {
+    let mut router = router(3);
+    let third = NonZeroU64::new(3).unwrap();
+    let _ = router.apply(publish(P)).unwrap();
+    let first = available(router.apply(subscribe(FIRST, TARGET, 1)).unwrap());
+    let second = available(router.apply(subscribe(SECOND, TARGET, 2)).unwrap());
+    let continuing = available(router.apply(subscribe(third, TARGET, 4)).unwrap());
+    let held = deliver(&router, 42)[0];
+    let updates = router.apply(Input::Revoke([FIRST, SECOND].into())).unwrap();
+    assert!(matches!(updates.0.as_slice(), [
+        Output::Local(Change::Revoked(a)),
+        Output::Local(Change::Revoked(b)),
+        Output::Publisher(P,4)
+    ] if (*a,*b)==(first,second)));
+    assert!(!router.edge().current(held));
+    assert!(deliver(&router, 42).is_empty());
+    assert_eq!(deliver(&router, 43)[0].selected, continuing);
+    let future = router.apply(publish(Q)).unwrap();
+    assert!(matches!(future.0.as_slice(), [
+        Output::Local(Change::Available(t)),Output::Publisher(Q,4)
+    ] if t.handle == third));
+    let _ = router.apply(subscribe(FIRST, TARGET, 1)).unwrap();
+    let _ = router.apply(subscribe(SECOND, TARGET, 2)).unwrap();
+}
+
+#[test]
 fn scoped_handle_projects_all_filters_atomically_and_enumerates_overlap_once() {
     use crate::cluster::fabric::{routing::Handoff, topology::Attachment};
     let pair = Attachment {

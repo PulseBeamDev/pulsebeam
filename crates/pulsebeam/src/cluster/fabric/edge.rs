@@ -168,6 +168,19 @@ impl Edge {
         self.handles.remove(&handle);
         self.acquisition_order.retain(|&id| id != handle);
     }
+    pub(super) fn revoke(&mut self, handles: &BTreeSet<NonZeroU64>, mut emit: impl FnMut(Change)) {
+        self.acquisition_order.retain(|id| {
+            if !handles.contains(id) {
+                return true;
+            }
+            if let Some(handle) = self.handles.remove(id) {
+                for known in handle.known.into_values() {
+                    emit(Change::Revoked(known.ticket));
+                }
+            }
+            false
+        });
+    }
     pub fn resolve(&self, ticket: Match) -> Option<&Publication> {
         let handle = self.handles.get(&ticket.handle)?;
         let known = handle.known.get(&ticket.publication)?;
