@@ -716,367 +716,431 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
         canonical::{Dependencies, Original},
     };
     use pulsebeam_runtime::sync::Notify;
+    use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
     use std::cell::{Cell, RefCell};
 
-    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let boots = dirs.each_ref().map(|d| Boot::allocate(d.path()).unwrap());
-    let members = boots.each_ref().map(|b| b.node_id);
-    drop(boots);
-    let start = async |i: usize| {
-        use crate::cluster::{Options, Service, Topology};
-        let listen = std::net::UdpSocket::bind("[::1]:0")
-            .unwrap()
-            .local_addr()
+    for profile in [Profile::Opus, Profile::Av1] {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let boots = dirs.each_ref().map(|d| Boot::allocate(d.path()).unwrap());
+        let members = boots.each_ref().map(|b| b.node_id);
+        drop(boots);
+        let start = async |i: usize| {
+            use crate::cluster::{Options, Service, Topology};
+            let listen = std::net::UdpSocket::bind("[::1]:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let (membership, boot) = Service::start(Options {
+                cluster_id: "fabric-member".into(),
+                topology: Topology::MultiNode,
+                listen,
+                advertise: listen,
+                seeds: vec![],
+                data_dir: dirs[i].path().to_owned(),
+                ownership_peers: vec![],
+                enrolled_peers: vec![],
+                region_tree: None,
+                protected_base_stream_bps: None,
+            })
+            .await
             .unwrap();
-        let (membership, boot) = Service::start(Options {
-            cluster_id: "fabric-member".into(),
-            topology: Topology::MultiNode,
-            listen,
-            advertise: listen,
-            seeds: vec![],
-            data_dir: dirs[i].path().to_owned(),
-            ownership_peers: vec![],
-            enrolled_peers: vec![],
-            region_tree: None,
-            protected_base_stream_bps: None,
-        })
-        .await
-        .unwrap();
-        assert_eq!(boot.node_id(), members[i]);
-        assert_eq!(boot.generation(), 2);
-        (membership, boot)
-    };
-    let (first, client) = start(0).await;
-    let (second, server) = start(1).await;
-    let low = Id(NonZeroU64::MIN);
-    let high = Id(NonZeroU64::MAX);
-    let gateway = Id(NonZeroU64::new(2).unwrap());
-    let link = loopback_link(low, high).await.unwrap();
-    let (mut manifest, files) = loopback_manifest(link, &dirs, members, false).unwrap();
-    let cert = rcgen::generate_simple_self_signed(vec!["gateway.test".into()]).unwrap();
-    manifest.routers.push(Provisioned {
-        id: gateway,
-        member: members[1],
-        region: gateway.0,
-        name: "gateway.test".into(),
-        certificate_der: cert.cert.der().clone(),
-    });
-    manifest.gateways.push([high, gateway]);
-    let old_leaf = manifest.routers[0].certificate_der.clone();
-    manifest.declarations = NonZeroUsize::new(8).unwrap();
-    manifest.interests = NonZeroUsize::new(8).unwrap();
-    let setup = |credentials: Credentials| crate::cluster::fabric::provision::MemberConfig {
-        roster: manifest.clone(),
-        credentials: vec![credentials],
-    };
-    let left = setup(files[0].clone()).start(client).await.unwrap();
-    let right = setup(files[1].clone()).start(server).await.unwrap();
-    assert_eq!(left.router(low).unwrap().region().local().incarnation, 2);
-    for id in [high, gateway] {
-        assert_eq!(right.router(id).unwrap().region().local().incarnation, 2);
-    }
-    let a = low.0.get();
-    let b = high.0.get();
-    let c = gateway.0.get();
-    assert_eq!(left.neighbors().collect::<Vec<_>>(), [(a, b)]);
-    assert_eq!(right.neighbors().collect::<Vec<_>>(), [(b, a)]);
-    let sent = PublicationId::mint();
-    let back = PublicationId::mint();
-    let forward = Cell::new(0);
-    let reverse = Cell::new(0);
-    let visible = Cell::new(false);
-    let arrivals = RefCell::new(Vec::new());
-    let copies = RefCell::new(Vec::new());
-    let progress = Notify::new();
-    let observer = NonZeroU64::MIN;
-    let viewer = NonZeroU64::new(2).unwrap();
-    let target = Target {
-        consumer: viewer,
-        output: viewer,
-    };
-    let packet = Original {
-        profile: Profile::Opus,
-        position: 1u32.into(),
-        marker: true,
-        timestamp: 48000,
-        dd: Dependencies::NONE,
-        payload: b"audio",
-    };
-    let reply = Original {
-        profile: Profile::Opaque,
-        payload: b"event",
-        ..packet
-    };
-    let image = |original: Original<'_>| {
-        use pulsebeam_core::fabric::{FabricPacket, Header};
-        FabricPacket::new(
-            Header {
-                profile: original.profile,
-                marker: original.marker,
-                position: original.position,
-                timestamp: original.timestamp,
-            },
-            &[],
-            original.payload,
-        )
-        .unwrap()
-        .copy_payload()
-    };
-    let emit = |owner, event: Event<'_>| {
-        match event {
-            Event::Control(Output::Publisher(id, mask)) if id == sent => {
-                assert_eq!(owner, a);
-                forward.set(mask);
-            }
-            Event::Control(Output::Publisher(id, mask)) if id == back => {
-                assert_eq!(owner, c);
-                reverse.set(mask);
-            }
-            Event::Control(Output::Local(change)) => match change {
-                Change::Available(ticket) if ticket.handle == observer => visible.set(true),
-                Change::Unavailable(ticket) if ticket.handle == observer => visible.set(false),
-                Change::Incomplete(_) => panic!("incomplete discovery"),
-                _ => {}
-            },
-            Event::Control(Output::Observed(key, items)) => {
-                assert_eq!(key.peer(), if owner == a { b } else { a });
-                for item in items {
-                    assert!(matches!(
-                        item.status,
-                        pulsebeam_core::rtcp::ccfb::Status::Received { .. }
-                    ));
-                    copies.borrow_mut().push((owner, item.ssrc, item.index));
-                }
-            }
-            Event::Delivery(delivery, actual) => {
-                assert_eq!(delivery.target, target);
-                let (expected, id) = if owner == a {
-                    (reply, back)
-                } else {
-                    (packet, sent)
-                };
-                assert_eq!(delivery.selected.publication, id);
-                assert_eq!(
-                    actual,
-                    Original {
-                        position: actual.position,
-                        ..expected
-                    }
-                );
-                arrivals.borrow_mut().push((owner, actual.position));
-            }
-            other => panic!("{other:?}"),
+            assert_eq!(boot.node_id(), members[i]);
+            assert_eq!(boot.generation(), 2);
+            (membership, boot)
+        };
+        let (first, client) = start(0).await;
+        let (second, server) = start(1).await;
+        let low = Id(NonZeroU64::MIN);
+        let high = Id(NonZeroU64::MAX);
+        let gateway = Id(NonZeroU64::new(2).unwrap());
+        let link = loopback_link(low, high).await.unwrap();
+        let (mut manifest, files) = loopback_manifest(link, &dirs, members, false).unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["gateway.test".into()]).unwrap();
+        manifest.routers.push(Provisioned {
+            id: gateway,
+            member: members[1],
+            region: gateway.0,
+            name: "gateway.test".into(),
+            certificate_der: cert.cert.der().clone(),
+        });
+        manifest.gateways.push([high, gateway]);
+        let old_leaf = manifest.routers[0].certificate_der.clone();
+        manifest.declarations = NonZeroUsize::new(8).unwrap();
+        manifest.interests = NonZeroUsize::new(8).unwrap();
+        let setup = |credentials: Credentials| crate::cluster::fabric::provision::MemberConfig {
+            roster: manifest.clone(),
+            credentials: vec![credentials],
+        };
+        let left = setup(files[0].clone()).start(client).await.unwrap();
+        let right = setup(files[1].clone()).start(server).await.unwrap();
+        assert_eq!(left.router(low).unwrap().region().local().incarnation, 2);
+        for id in [high, gateway] {
+            assert_eq!(right.router(id).unwrap().region().local().incarnation, 2);
         }
-        progress.notify_one();
-    };
-    let select = |id| Selector::new("a".into(), "same/key".into(), Some(id)).unwrap();
-    let subscribe =
-        |id, mask| Input::Acquire(viewer, Grant::subscribe(select(id), target, mask, |_| true));
-    let scenario = async {
-        for (host, owner, id, profile) in [
-            (&left, a, sent, packet.profile),
-            (&right, c, back, reply.profile),
-        ] {
-            host.submit(
-                owner,
-                Input::Publish {
-                    id,
-                    profile,
-                    namespace: "a".into(),
-                    key: "same/key".into(),
+        let a = low.0.get();
+        let b = high.0.get();
+        let c = gateway.0.get();
+        assert_eq!(left.neighbors().collect::<Vec<_>>(), [(a, b)]);
+        assert_eq!(right.neighbors().collect::<Vec<_>>(), [(b, a)]);
+        let sent = PublicationId::mint();
+        let back = PublicationId::mint();
+        let forward = Cell::new(0);
+        let reverse = Cell::new(0);
+        let visible = Cell::new(false);
+        let arrivals = RefCell::new(Vec::new());
+        let copies = RefCell::new(Vec::new());
+        let pictures = RefCell::new(Vec::new());
+        let local_ticket = Cell::new(None);
+        let gateway_ticket = Cell::new(None);
+        let progress = Notify::new();
+        let observer = NonZeroU64::MIN;
+        let viewer = NonZeroU64::new(2).unwrap();
+        let target = Target {
+            consumer: viewer,
+            output: viewer,
+        };
+        let packet = Original {
+            profile,
+            position: 1u32.into(),
+            marker: true,
+            timestamp: if profile.is_video() { 90000 } else { 48000 },
+            dd: Dependencies::NONE,
+            payload: if profile.is_video() {
+                b"video"
+            } else {
+                b"audio"
+            },
+        };
+        let reply = Original {
+            profile: Profile::Opaque,
+            payload: b"event",
+            ..packet
+        };
+        let image = |original: Original<'_>| {
+            use pulsebeam_core::fabric::{FabricPacket, Header};
+            FabricPacket::new(
+                Header {
+                    profile: original.profile,
+                    marker: original.marker,
+                    position: original.position,
+                    timestamp: original.timestamp,
                 },
-                emit,
+                &[],
+                original.payload,
             )
-            .unwrap();
-        }
-        right
-            .submit(
-                c,
-                Input::Acquire(observer, Grant::observe(select(sent), |_| true)),
-                emit,
-            )
-            .unwrap();
-        while !visible.get() {
-            progress.notified().await;
-        }
-        assert_eq!((forward.get(), reverse.get()), (0, 0));
-        right.submit(b, subscribe(sent, 1), emit).unwrap();
-        right.submit(c, subscribe(sent, 2), emit).unwrap();
-        left.submit(a, subscribe(back, 1), emit).unwrap();
-        while (forward.get(), reverse.get()) != (3, 1) {
-            progress.notified().await;
-        }
-        let session = left.router(low).unwrap().region().session(b).unwrap();
-        left.originate(a, sent, &image(packet), emit).unwrap();
-        right.originate(c, back, &image(reply), emit).unwrap();
-        while arrivals.borrow().len() < 3 || copies.borrow().len() < 2 {
-            progress.notified().await;
-        }
-        arrivals.borrow_mut().sort_unstable();
-        assert_eq!(
-            *arrivals.borrow(),
-            [
-                (a, reply.position),
-                (c, packet.position),
-                (b, packet.position)
-            ]
-        );
-        copies.borrow_mut().sort_unstable();
-        assert_eq!(copies.borrow().len(), 2);
-        assert_eq!(copies.borrow()[0].0, a);
-        assert_eq!(copies.borrow()[1].0, b);
-        right.attachment(b, c, false, emit).unwrap();
-        while (forward.get(), reverse.get()) != (1, 0) {
-            progress.notified().await;
-        }
-        assert!(!visible.get());
-        assert_eq!(left.router(low).unwrap().region().session(b), Some(session));
-        let during = Original {
-            position: 2u32.into(),
-            ..packet
-        };
-        left.originate(a, sent, &image(during), emit).unwrap();
-        while arrivals.borrow().len() < 4 {
-            progress.notified().await;
-        }
-        assert_eq!(arrivals.borrow()[3], (b, during.position));
-        right.attachment(b, c, true, emit).unwrap();
-        while (forward.get(), reverse.get()) != (3, 1) {
-            progress.notified().await;
-        }
-        assert!(visible.get());
-        let after = Original {
-            position: 3u32.into(),
-            ..packet
-        };
-        left.originate(a, sent, &image(after), emit).unwrap();
-        while arrivals.borrow().len() < 6 || copies.borrow().len() < 4 {
-            progress.notified().await;
-        }
-        arrivals.borrow_mut()[4..].sort_unstable();
-        assert_eq!(
-            arrivals.borrow()[4..],
-            [(c, after.position), (b, after.position)]
-        );
-        copies.borrow_mut().sort_unstable();
-        {
-            let copies = copies.borrow();
-            let (source, ssrc, index) = copies[0];
-            assert_eq!(source, a);
-            assert_eq!(copies[1..3], [(a, ssrc, index + 1), (a, ssrc, index + 2)]);
-            assert_eq!(copies[3].0, b);
-        }
-        let old = right.disable(b, a, emit).unwrap();
-        assert!(right.router(high).unwrap().region().session(a).is_none());
-        assert!(!visible.get());
-        assert_eq!(reverse.get(), 0);
-        while forward.get() != 0 {
-            progress.notified().await;
-        }
-        let ticket = right.disable(b, a, emit).unwrap();
-        assert!(right.restore(old, 1232, 1232, emit).is_err());
-        assert!(right.restore(ticket, 1231, 1232, emit).is_err());
-        assert!(right.restore(ticket, 1232, 1231, emit).is_err());
-        let dial = left.disable(a, b, emit).unwrap();
-        right.restore(ticket, 1232, 1232, emit).unwrap();
-        assert!(right.restore(ticket, 1232, 1232, emit).is_err());
-        left.restore(dial, 1232, 1232, emit).unwrap();
-        while (forward.get(), reverse.get()) != (3, 1) {
-            progress.notified().await;
-        }
-        let restored = left.router(low).unwrap().region().session(b).unwrap();
-        assert_ne!(session, restored);
-        let old_material = files[0].load().unwrap();
-        left.revoke(low, emit).unwrap();
-        right.revoke(low, emit).unwrap();
-        assert!(left.router(low).unwrap().region().session(b).is_none());
-        assert!(right.router(high).unwrap().region().session(a).is_none());
-        assert_eq!((forward.get(), reverse.get()), (0, 0));
-        assert!(!visible.get());
-        assert!(
-            left.replace_credential(low, old_leaf.clone(), std::slice::from_ref(&old_material))
-                .is_err()
-        );
-        let (next, keys) = loopback_manifest(link, &dirs, members, false).unwrap();
-        let dial_leaf = next.routers[0].certificate_der.clone();
-        let listen_leaf = next.routers[1].certificate_der.clone();
-        assert!(
-            left.replace_credential(low, dial_leaf.clone(), &[keys[1].load().unwrap()])
-                .is_err()
-        );
-        for host in [&left, &right] {
-            host.revoke(high, emit).unwrap();
-        }
-        left.replace_credential(low, dial_leaf.clone(), &[keys[0].load().unwrap()])
-            .unwrap();
-        right.replace_credential(low, dial_leaf, &[]).unwrap();
-        pulsebeam_runtime::task::yield_now().await;
-        assert!(right.router(high).unwrap().region().session(a).is_none());
-        left.replace_credential(high, listen_leaf.clone(), &[keys[0].load().unwrap()])
-            .unwrap();
-        right
-            .replace_credential(high, listen_leaf, &[keys[1].load().unwrap()])
-            .unwrap();
-        while (forward.get(), reverse.get()) != (3, 1) {
-            progress.notified().await;
-        }
-        let renewed = left.router(low).unwrap().region().session(b).unwrap();
-        assert_ne!(restored, renewed);
-        left.originate(a, sent, &image(after), emit).unwrap();
-        let fresh = Original {
-            position: 4u32.into(),
-            ..packet
-        };
-        left.originate(a, sent, &image(fresh), emit).unwrap();
-        // The repeated original must not consume a transmission on the new
-        // association. Only the fresh original crosses, once for both viewers.
-        while arrivals.borrow().len() < 8 || copies.borrow().len() < 5 {
-            progress.notified().await;
-        }
-        arrivals.borrow_mut()[6..].sort_unstable();
-        assert_eq!(
-            arrivals.borrow()[6..],
-            [(c, fresh.position), (b, fresh.position)]
-        );
-        left.submit(a, Input::Release(viewer), emit).unwrap();
-        for owner in [b, c] {
-            right.submit(owner, Input::Release(viewer), emit).unwrap();
-        }
-        while (forward.get(), reverse.get()) != (0, 0) {
-            progress.notified().await;
-        }
-        assert!(visible.get());
-        right.submit(c, Input::Release(observer), emit).unwrap();
-        while right
-            .router(high)
             .unwrap()
-            .declarations()
-            .supply(sent)
-            .is_some()
-        {
-            progress.notified().await;
-        }
-        while left
-            .router(low)
-            .unwrap()
-            .declarations()
-            .exported(crate::cluster::fabric::interest::Port::Peer(renewed), sent)
-            .is_some()
-        {
+            .copy_payload()
+        };
+        let emit = |owner, event: Event<'_>| {
+            match event {
+                Event::Control(Output::Publisher(id, mask)) if id == sent => {
+                    assert_eq!(owner, a);
+                    forward.set(mask);
+                }
+                Event::Control(Output::Publisher(id, mask)) if id == back => {
+                    assert_eq!(owner, c);
+                    reverse.set(mask);
+                }
+                Event::Control(Output::Picture(id, need)) => {
+                    assert_eq!((owner, id, profile), (a, sent, Profile::Av1));
+                    pictures.borrow_mut().push(need);
+                }
+                Event::Control(Output::Local(change)) => match change {
+                    Change::Available(ticket) if ticket.handle == viewer && owner == b => {
+                        local_ticket.set(Some(ticket));
+                    }
+                    Change::Available(ticket) if ticket.handle == viewer && owner == c => {
+                        gateway_ticket.set(Some(ticket));
+                    }
+                    Change::Available(ticket) if ticket.handle == observer => visible.set(true),
+                    Change::Unavailable(ticket) if ticket.handle == observer => visible.set(false),
+                    Change::Incomplete(_) => panic!("incomplete discovery"),
+                    _ => {}
+                },
+                Event::Control(Output::Observed(key, items)) => {
+                    assert_eq!(key.peer(), if owner == a { b } else { a });
+                    for item in items {
+                        assert!(matches!(
+                            item.status,
+                            pulsebeam_core::rtcp::ccfb::Status::Received { .. }
+                        ));
+                        copies.borrow_mut().push((owner, item.ssrc, item.index));
+                    }
+                }
+                Event::Delivery(delivery, actual) => {
+                    assert_eq!(delivery.target, target);
+                    let (expected, id) = if owner == a {
+                        (reply, back)
+                    } else {
+                        (packet, sent)
+                    };
+                    assert_eq!(delivery.selected.publication, id);
+                    assert_eq!(
+                        actual,
+                        Original {
+                            position: actual.position,
+                            ..expected
+                        }
+                    );
+                    arrivals.borrow_mut().push((owner, actual.position));
+                }
+                other => panic!("{other:?}"),
+            }
+            progress.notify_one();
+        };
+        let select = |id| Selector::new("a".into(), "same/key".into(), Some(id)).unwrap();
+        let subscribe =
+            |id, mask| Input::Acquire(viewer, Grant::subscribe(select(id), target, mask, |_| true));
+        let scenario = async {
+            for (host, owner, id, profile) in [
+                (&left, a, sent, packet.profile),
+                (&right, c, back, reply.profile),
+            ] {
+                host.submit(
+                    owner,
+                    Input::Publish {
+                        id,
+                        profile,
+                        namespace: "a".into(),
+                        key: "same/key".into(),
+                    },
+                    emit,
+                )
+                .unwrap();
+            }
+            right
+                .submit(
+                    c,
+                    Input::Acquire(observer, Grant::observe(select(sent), |_| true)),
+                    emit,
+                )
+                .unwrap();
+            while !visible.get() {
+                progress.notified().await;
+            }
+            assert_eq!((forward.get(), reverse.get()), (0, 0));
+            right.submit(b, subscribe(sent, 1), emit).unwrap();
+            right.submit(c, subscribe(sent, 2), emit).unwrap();
+            left.submit(a, subscribe(back, 1), emit).unwrap();
+            while (forward.get(), reverse.get()) != (3, 1) {
+                progress.notified().await;
+            }
+            let session = left.router(low).unwrap().region().session(b).unwrap();
+            left.originate(a, sent, &image(packet), emit).unwrap();
+            right.originate(c, back, &image(reply), emit).unwrap();
+            while arrivals.borrow().len() < 3 || copies.borrow().len() < 2 {
+                progress.notified().await;
+            }
+            arrivals.borrow_mut().sort_unstable();
+            assert_eq!(
+                *arrivals.borrow(),
+                [
+                    (a, reply.position),
+                    (c, packet.position),
+                    (b, packet.position)
+                ]
+            );
+            copies.borrow_mut().sort_unstable();
+            assert_eq!(copies.borrow().len(), 2);
+            assert_eq!(copies.borrow()[0].0, a);
+            assert_eq!(copies.borrow()[1].0, b);
+            let picture = |owner, ticket, need| {
+                right
+                    .submit(owner, Input::Picture(target, ticket, need), emit)
+                    .unwrap();
+            };
+            let drained = gateway_ticket.get().unwrap();
+            // No scheduler turn between queueing the FIR and removing its
+            // only contributor. The local viewer still holds the same binding.
+            picture(c, drained, Need::Refresh);
+            right.attachment(b, c, false, emit).unwrap();
+            picture(b, local_ticket.get().unwrap(), Need::Loss);
+            while (forward.get(), reverse.get()) != (1, 0) {
+                progress.notified().await;
+            }
+            assert!(!visible.get());
+            assert_eq!(left.router(low).unwrap().region().session(b), Some(session));
+            let during = Original {
+                position: 2u32.into(),
+                ..packet
+            };
+            left.originate(a, sent, &image(during), emit).unwrap();
+            while arrivals.borrow().len() < 4 {
+                progress.notified().await;
+            }
+            assert_eq!(arrivals.borrow()[3], (b, during.position));
+            if profile.is_video() {
+                while pictures.borrow().is_empty() {
+                    progress.notified().await;
+                }
+                assert_eq!(*pictures.borrow(), [Need::Loss]);
+            }
+            right.attachment(b, c, true, emit).unwrap();
+            while (forward.get(), reverse.get()) != (3, 1) {
+                progress.notified().await;
+            }
+            assert!(visible.get());
+            let after = Original {
+                position: 3u32.into(),
+                ..packet
+            };
+            let restored_ticket = gateway_ticket.get().unwrap();
+            assert_ne!(drained, restored_ticket);
+            picture(c, drained, Need::Refresh);
+            picture(c, restored_ticket, Need::Refresh);
+            picture(b, local_ticket.get().unwrap(), Need::Refresh);
+            if profile.is_video() {
+                while pictures.borrow().len() < 2 {
+                    progress.notified().await;
+                }
+                assert_eq!(*pictures.borrow(), [Need::Loss, Need::Refresh]);
+            }
+            left.originate(a, sent, &image(after), emit).unwrap();
+            while arrivals.borrow().len() < 6 || copies.borrow().len() < 4 {
+                progress.notified().await;
+            }
+            arrivals.borrow_mut()[4..].sort_unstable();
+            assert_eq!(
+                arrivals.borrow()[4..],
+                [(c, after.position), (b, after.position)]
+            );
+            copies.borrow_mut().sort_unstable();
+            {
+                let copies = copies.borrow();
+                let (source, ssrc, index) = copies[0];
+                assert_eq!(source, a);
+                assert_eq!(copies[1..3], [(a, ssrc, index + 1), (a, ssrc, index + 2)]);
+                assert_eq!(copies[3].0, b);
+            }
+            let old = right.disable(b, a, emit).unwrap();
+            assert!(right.router(high).unwrap().region().session(a).is_none());
+            assert!(!visible.get());
+            assert_eq!(reverse.get(), 0);
+            while forward.get() != 0 {
+                progress.notified().await;
+            }
+            let ticket = right.disable(b, a, emit).unwrap();
+            assert!(right.restore(old, 1232, 1232, emit).is_err());
+            assert!(right.restore(ticket, 1231, 1232, emit).is_err());
+            assert!(right.restore(ticket, 1232, 1231, emit).is_err());
+            let dial = left.disable(a, b, emit).unwrap();
+            right.restore(ticket, 1232, 1232, emit).unwrap();
+            assert!(right.restore(ticket, 1232, 1232, emit).is_err());
+            left.restore(dial, 1232, 1232, emit).unwrap();
+            while (forward.get(), reverse.get()) != (3, 1) {
+                progress.notified().await;
+            }
+            let restored = left.router(low).unwrap().region().session(b).unwrap();
+            assert_ne!(session, restored);
+            let old_material = files[0].load().unwrap();
+            left.revoke(low, emit).unwrap();
+            right.revoke(low, emit).unwrap();
+            assert!(left.router(low).unwrap().region().session(b).is_none());
+            assert!(right.router(high).unwrap().region().session(a).is_none());
+            assert_eq!((forward.get(), reverse.get()), (0, 0));
+            assert!(!visible.get());
+            assert!(
+                left.replace_credential(low, old_leaf.clone(), std::slice::from_ref(&old_material))
+                    .is_err()
+            );
+            let (next, keys) = loopback_manifest(link, &dirs, members, false).unwrap();
+            let dial_leaf = next.routers[0].certificate_der.clone();
+            let listen_leaf = next.routers[1].certificate_der.clone();
+            assert!(
+                left.replace_credential(low, dial_leaf.clone(), &[keys[1].load().unwrap()])
+                    .is_err()
+            );
+            for host in [&left, &right] {
+                host.revoke(high, emit).unwrap();
+            }
+            left.replace_credential(low, dial_leaf.clone(), &[keys[0].load().unwrap()])
+                .unwrap();
+            right.replace_credential(low, dial_leaf, &[]).unwrap();
             pulsebeam_runtime::task::yield_now().await;
-        }
-        assert_eq!(arrivals.borrow().len(), 8);
-        assert_eq!(copies.borrow().len(), 5);
-        assert_eq!(copies.borrow()[4].0, a);
-        left.revoke(low, emit).unwrap();
-        assert!(
-            left.replace_credential(low, old_leaf, &[old_material])
-                .is_err()
-        );
-        assert!(left.router(low).unwrap().region().session(b).is_none());
-    };
-    let limit = NonZeroU16::new(32).unwrap();
-    timeout(Duration::from_secs(3), async {
+            assert!(right.router(high).unwrap().region().session(a).is_none());
+            left.replace_credential(high, listen_leaf.clone(), &[keys[0].load().unwrap()])
+                .unwrap();
+            right
+                .replace_credential(high, listen_leaf, &[keys[1].load().unwrap()])
+                .unwrap();
+            while (forward.get(), reverse.get()) != (3, 1) {
+                progress.notified().await;
+            }
+            let renewed = left.router(low).unwrap().region().session(b).unwrap();
+            assert_ne!(restored, renewed);
+            assert_ne!(gateway_ticket.get().unwrap(), restored_ticket);
+            // A retired viewing ticket cannot request a picture on the new
+            // association. The replacement must accept its own first FIR.
+            picture(c, restored_ticket, Need::Loss);
+            picture(c, gateway_ticket.get().unwrap(), Need::Refresh);
+            if profile.is_video() {
+                while pictures.borrow().len() < 3 {
+                    progress.notified().await;
+                }
+                assert_eq!(
+                    *pictures.borrow(),
+                    [Need::Loss, Need::Refresh, Need::Refresh]
+                );
+            }
+            left.originate(a, sent, &image(after), emit).unwrap();
+            let fresh = Original {
+                position: 4u32.into(),
+                ..packet
+            };
+            left.originate(a, sent, &image(fresh), emit).unwrap();
+            // The repeated original must not consume a transmission on the new
+            // association. Only the fresh original crosses, once for both viewers.
+            while arrivals.borrow().len() < 8 || copies.borrow().len() < 5 {
+                progress.notified().await;
+            }
+            arrivals.borrow_mut()[6..].sort_unstable();
+            assert_eq!(
+                arrivals.borrow()[6..],
+                [(c, fresh.position), (b, fresh.position)]
+            );
+            left.submit(a, Input::Release(viewer), emit).unwrap();
+            for owner in [b, c] {
+                right.submit(owner, Input::Release(viewer), emit).unwrap();
+            }
+            while (forward.get(), reverse.get()) != (0, 0) {
+                progress.notified().await;
+            }
+            assert!(visible.get());
+            right.submit(c, Input::Release(observer), emit).unwrap();
+            while right
+                .router(high)
+                .unwrap()
+                .declarations()
+                .supply(sent)
+                .is_some()
+            {
+                progress.notified().await;
+            }
+            while left
+                .router(low)
+                .unwrap()
+                .declarations()
+                .exported(crate::cluster::fabric::interest::Port::Peer(renewed), sent)
+                .is_some()
+            {
+                pulsebeam_runtime::task::yield_now().await;
+            }
+            assert_eq!(arrivals.borrow().len(), 8);
+            assert_eq!(copies.borrow().len(), 5);
+            assert_eq!(copies.borrow()[4].0, a);
+            assert_eq!(
+                pictures.borrow().len(),
+                if profile.is_video() { 3 } else { 0 }
+            );
+            left.revoke(low, emit).unwrap();
+            assert!(
+                left.replace_credential(low, old_leaf, &[old_material])
+                    .is_err()
+            );
+            assert!(left.router(low).unwrap().region().session(b).is_none());
+        };
+        let limit = NonZeroU16::new(32).unwrap();
+        timeout(Duration::from_secs(3), async {
         pulsebeam_runtime::select! {
             result=left.run(limit,pulsebeam_runtime::sync::CancellationToken::new(),emit)=>panic!("dialer stopped: {result:?}"),
             result=right.run(limit,pulsebeam_runtime::sync::CancellationToken::new(),emit)=>panic!("listener stopped: {result:?}"),
@@ -1085,14 +1149,15 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
     })
     .await
     .unwrap();
-    first.finish().await.unwrap();
-    second.finish().await.unwrap();
-    for dir in &dirs {
-        assert!(Boot::allocate(dir.path()).is_err());
-    }
-    drop((left, right));
-    for dir in &dirs {
-        assert_eq!(Boot::allocate(dir.path()).unwrap().generation, 3);
+        first.finish().await.unwrap();
+        second.finish().await.unwrap();
+        for dir in &dirs {
+            assert!(Boot::allocate(dir.path()).is_err());
+        }
+        drop((left, right));
+        for dir in &dirs {
+            assert_eq!(Boot::allocate(dir.path()).unwrap().generation, 3);
+        }
     }
 }
 
