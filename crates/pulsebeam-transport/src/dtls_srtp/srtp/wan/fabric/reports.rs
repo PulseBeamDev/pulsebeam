@@ -100,7 +100,10 @@ impl Association {
         if sender {
             return self.seal_sender_report(now, ntp, reporter, &reports);
         }
-        let compound = self.receiver_compound(reporter, &reports)?;
+        let mut compound = self.receiver_compound(reporter, &reports)?;
+        if reporter == self.reporter() {
+            self.include_recent_nacks(now, &reports, &mut compound)?;
+        }
         self.protect_reports(reporter, &compound, &reports)
     }
 
@@ -119,6 +122,48 @@ impl Association {
             return Err(Error::Binding);
         };
         let mut compound = self.receiver_compound(self.reporter(), &[report])?;
+        let before = compound.len();
+        let complete = self.append_nack(&mut compound, ssrc, high, missing.iter().copied())?;
+        Ok(Batch {
+            packet: if compound.len() > before {
+                Some(self.protect_reports(self.reporter(), &compound, &[report])?)
+            } else {
+                None
+            },
+            complete,
+            prefix: 0,
+        })
+    }
+
+    // A later reporter snapshot can overtake a one-shot NACK, making the
+    // original compound stale. Use only spare bytes and existing RR blocks.
+    fn include_recent_nacks(
+        &self,
+        now: Instant,
+        reports: &[ReportBlock],
+        compound: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        for report in reports {
+            if let Some(gaps) = self
+                .collection
+                .sources
+                .get(&report.ssrc)
+                .and_then(|s| s.gaps.as_ref())
+                && let Some(high) = self.highest(report.ssrc)
+            {
+                self.append_nack(compound, report.ssrc, high, gaps.recent_reports(now))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn append_nack(
+        &self,
+        compound: &mut Vec<u8>,
+        ssrc: u32,
+        high: u64,
+        missing: impl Iterator<Item = u64>,
+    ) -> Result<usize, Error> {
         let mut remaining = self
             .limits
             .packet_budget
@@ -127,7 +172,7 @@ impl Association {
         let mut pairs = Vec::<(u64, u16)>::new();
         let mut complete = 0usize;
         let mut previous = None;
-        for &position in missing.iter().take(4096) {
+        for position in missing.take(4096) {
             if previous.is_some_and(|p| p >= position) || position > high {
                 return Err(Error::Binding);
             }
@@ -150,27 +195,19 @@ impl Association {
             complete = complete.saturating_add(1);
         }
         if pairs.is_empty() {
-            return Ok(Batch {
-                packet: None,
-                complete,
-                prefix: 0,
-            });
+            return Ok(complete);
         }
         let words = u16::try_from(pairs.len().saturating_add(2)).map_err(|_| Error::Binding)?;
         compound.extend([0x81, 205]);
         compound.extend(words.to_be_bytes());
         compound.extend(self.reporter().to_be_bytes());
-        compound.extend(report.ssrc.to_be_bytes());
+        compound.extend(ssrc.to_be_bytes());
         for (position, mask) in pairs {
             let [.., a, b] = position.to_be_bytes();
             compound.extend([a, b]);
             compound.extend(mask.to_be_bytes());
         }
-        Ok(Batch {
-            packet: Some(self.protect_reports(self.reporter(), &compound, &[report])?),
-            complete,
-            prefix: 0,
-        })
+        Ok(complete)
     }
 
     pub(super) fn seal_metrics(
@@ -244,6 +281,7 @@ impl Association {
                     .finish(timestamp)
                     .map_err(|_| SrtpError::InvalidPacket)?,
             );
+            self.include_recent_nacks(now, &reports, &mut compound)?;
             batch.packet = Some(self.protect_reports(self.reporter(), &compound, &reports)?);
         }
         Ok(batch)

@@ -56,6 +56,61 @@ fn qualified_reordering_waits_for_late_primaries_without_delaying_metrics() {
 }
 
 #[test]
+fn overtaking_metrics_carry_the_useful_gap_without_a_second_send_or_response() {
+    let (mut tx, mut rx) = pair(Instant::now());
+    let start = Instant::now();
+    let id = BINDING.primary;
+    let [first, missing, last] =
+        std::array::from_fn(|_| tx.seal_primary(start, id, original(b"sound")).unwrap());
+    for packet in [first, last] {
+        rx.open_rtp(start, rx.peer(), &packet.bytes).unwrap();
+    }
+    let due = start + pulsebeam_core::rtp_nack::Timing::REORDER;
+    let delayed = rx.emit_feedback(due, 0, Some(id)).unwrap().packet.unwrap();
+    assert_eq!(
+        rx.collection.next(due),
+        Some((start + rx.collection.policy.interval, None))
+    );
+    let snapshot = |rx: &mut Association, now| {
+        rx.seal_metrics(
+            now,
+            0,
+            &[Metrics {
+                ssrc: id,
+                first: missing.index,
+                statuses: &[Status::NotReceived],
+            }],
+        )
+        .unwrap()
+        .packet
+        .unwrap()
+    };
+    let now = due + Duration::from_millis(1);
+    for expected in [true, false] {
+        let wire = snapshot(&mut rx, now);
+        let control = tx.open_rtcp(now, tx.peer(), &wire.bytes).unwrap();
+        assert!(control.feedback.contains(&Feedback::Nack {
+            ssrc: id,
+            index: missing.index
+        }));
+        assert_eq!(
+            tx.repair(now, id, missing.index, u32::MAX, |_| true)
+                .unwrap()
+                .is_some(),
+            expected
+        );
+    }
+    assert!(tx.open_rtcp(now, tx.peer(), &delayed.bytes).is_err());
+    let end = due + pulsebeam_core::rtp_nack::Timing::REORDER;
+    let wire = snapshot(&mut rx, end);
+    let report = tx.open_rtcp(end, tx.peer(), &wire.bytes).unwrap();
+    assert!(matches!(
+        report.feedback.as_slice(),
+        [Feedback::Metric { .. }]
+    ));
+}
+
+#[test]
 fn repair_consumes_one_exact_nack_and_rechecks_selection_authority_age_and_budget() {
     let start = Instant::now();
     let (mut tx, mut rx) = pair(start);

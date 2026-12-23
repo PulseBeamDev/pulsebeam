@@ -46,7 +46,7 @@ const WINDOW: usize = 1024;
 
 pub(super) struct Source {
     receipts: Receiver,
-    gaps: Option<NackSchedule>,
+    pub(super) gaps: Option<NackSchedule>,
 }
 
 impl Source {
@@ -244,7 +244,11 @@ impl Association {
                 .and_then(|s| s.gaps.as_mut())
                 .ok_or(Error::Binding)?;
             for index in missing.into_iter().take(batch.complete) {
-                gaps.fill(index);
+                if batch.packet.is_some() {
+                    gaps.reported(index, now);
+                } else {
+                    gaps.fill(index);
+                }
             }
             return Ok(batch);
         }

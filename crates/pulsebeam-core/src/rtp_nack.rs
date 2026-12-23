@@ -27,6 +27,7 @@ struct Hole {
     expires: Option<Instant>,
     attempts: u8,
     requested: bool,
+    reported: bool,
 }
 
 impl NackSchedule {
@@ -83,6 +84,7 @@ impl NackSchedule {
                 expires,
                 attempts: 0,
                 requested: false,
+                reported: false,
             });
         }
     }
@@ -95,7 +97,33 @@ impl NackSchedule {
             && let Some(hole) = self.holes.get_mut(index)
         {
             hole.attempts = self.timing.attempts;
+            hole.reported = false;
         }
+    }
+
+    /// Consume a one-shot request without creating another send deadline.
+    /// Keep it available for piggybacking until the reverse reorder horizon.
+    pub fn reported(&mut self, position: u64, now: Instant) {
+        if let Ok(index) = self
+            .holes
+            .binary_search_by_key(&position, |hole| hole.position)
+            && let Some(hole) = self.holes.get_mut(index)
+            && Self::pending(hole, self.timing.attempts)
+            && hole.due <= now
+        {
+            hole.attempts = self.timing.attempts;
+            hole.reported = true;
+            hole.due = now;
+        }
+    }
+
+    pub fn recent_reports(&self, now: Instant) -> impl Iterator<Item = u64> + '_ {
+        self.holes.iter().filter_map(move |hole| {
+            (hole.reported
+                && now.saturating_duration_since(hole.due) < self.timing.reorder
+                && hole.expires.is_none_or(|end| now < end))
+            .then_some(hole.position)
+        })
     }
 
     fn floor(highest: u64) -> u64 {
@@ -136,6 +164,7 @@ impl NackSchedule {
                 expires: Some(expires),
                 attempts: 0,
                 requested: true,
+                reported: false,
             },
         );
         true
