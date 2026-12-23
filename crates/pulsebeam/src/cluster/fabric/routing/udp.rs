@@ -78,6 +78,17 @@ impl Endpoint {
         if Instant::now() >= self.expires.get() {
             return SubmissionResult::Failed;
         }
+        #[cfg(feature = "sim")]
+        if crate::sim_metrics::fabric_loss(
+            (self.socket.borrow().local_addr().ip(), self.remote.ip()),
+            &packet.bytes,
+            packet.index,
+        ) {
+            return SubmissionResult::Submitted {
+                index: packet.index,
+                bytes: packet.bytes.len(),
+            };
+        }
         let report = self
             .socket
             .borrow_mut()
@@ -154,16 +165,18 @@ impl Endpoint {
                     };
                     if let Some(arrival) = router.demands.arrival(key, datagram, router.budget) {
                         #[cfg(feature = "sim")]
-                        if arrival.transmission.osn.is_none()
-                            && let Some(original) = arrival.current(&router.demands, router.budget)
-                            && original.profile == pulsebeam_core::fabric::Profile::Opaque
-                        {
-                            crate::sim_metrics::record_wan_live_data(
-                                packet.source.ip(),
-                                local.ip(),
-                                original.position.get(),
-                                original.timestamp,
-                            );
+                        if let Some(original) = arrival.current(&router.demands, router.budget) {
+                            let edge = (packet.source.ip(), local.ip());
+                            if arrival.transmission.osn.is_some() {
+                                crate::sim_metrics::fabric_rtx(edge, original.position.get());
+                            } else if original.profile == pulsebeam_core::fabric::Profile::Opaque {
+                                crate::sim_metrics::record_wan_live_data(
+                                    edge.0,
+                                    edge.1,
+                                    original.position.get(),
+                                    original.timestamp,
+                                );
+                            }
                         }
                         arrivals.push(arrival);
                     }
@@ -180,6 +193,15 @@ impl Endpoint {
             return Ok(delivered);
         }
         for (ssrc, index) in repairs {
+            #[cfg(feature = "sim")]
+            if crate::sim_metrics::fabric_nack(
+                (self.socket.borrow().local_addr().ip(), self.remote.ip()),
+                ssrc,
+                index,
+            ) && let Some(session) = router.sessions.get_mut(&key)
+            {
+                session.discard_repairs(ssrc);
+            }
             if let Some((_, packet)) = router
                 .repair(key, ssrc, index, |_| true)
                 .map_err(|e| anyhow::anyhow!("Fabric repair: {e:?}"))?

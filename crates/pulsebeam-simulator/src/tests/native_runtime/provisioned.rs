@@ -141,8 +141,6 @@ fn provisioned_wan_responder_repairs_reliable_sdk_fragments() -> anyhow::Result<
 
 #[test]
 fn provisioned_wan_ordered_repair_stops_at_relay_cache_miss() -> anyhow::Result<()> {
-    // The static fixture uses SCTP-carried RTP at the SDK edges. The direct RTP
-    // publisher does not seed the private per-record DATA expectation/receipt path.
     prove_provisioned_cluster(
         3,
         &[(0, 1), (1, 2)],
@@ -1574,6 +1572,7 @@ fn local_reliable_topic_replacement_and_late_join() -> anyhow::Result<()> {
             PayloadScenario {
                 mode: core_ffi::DataDelivery::Reliable,
                 relays: None,
+                transit: vec![],
                 repair_edges: &[],
                 data_repair: None,
             },
@@ -1827,6 +1826,7 @@ fn prove_provisioned_cluster(
     } else {
         Vec::new()
     };
+    let jitter_ms = 100u32;
     let mut sim = pulsebeam_sim_net::Config {
         seed,
         stop: Duration::from_secs(if relays.is_some() || exercise_media_repair {
@@ -1837,28 +1837,60 @@ fn prove_provisioned_cluster(
         latency: if repair == RepairProof::DataEviction {
             Duration::from_millis(1)..=Duration::from_millis(1)
         } else {
-            Duration::ZERO..=Duration::from_millis(100)
+            Duration::ZERO..=Duration::from_millis(jitter_ms.into())
         },
         ..Default::default()
     }
     .hosts(ips.iter().copied().chain([client_ip]))?;
 
-    let identities = if repair == RepairProof::None
-        && matches!(
-            mode,
-            core_ffi::DataDelivery::Reliable | core_ffi::DataDelivery::Unreliable
-        ) {
-        anyhow::ensure!(nodes == 2 && edges == [(0, 1)]);
-        fabric::install_pair(
+    let room = "provisioned-stage";
+    let fabric::Members {
+        identities,
+        transit,
+    } = match (mode, edges) {
+        (core_ffi::DataDelivery::Latest, [_, _, _, _]) => fabric::install_members::<4>(
             &mut sim,
             root.path(),
-            [publisher_ip, viewer_ip],
+            ips.as_slice().try_into()?,
+            edges,
             seed,
-            "provisioned-stage",
-        )?
-        .to_vec()
-    } else {
-        install_provisioned_nodes(&mut sim, root.path(), &ips, edges, seed)?
+            room,
+            std::num::NonZeroU32::new(jitter_ms),
+        )?,
+        (core_ffi::DataDelivery::Reliable, [(0, 1), (1, 2)]) => fabric::install_members::<3>(
+            &mut sim,
+            root.path(),
+            ips.as_slice().try_into()?,
+            edges,
+            seed,
+            room,
+            None,
+        )?,
+        (core_ffi::DataDelivery::Reliable | core_ffi::DataDelivery::Unreliable, [(_, _)]) => {
+            let mut endpoints: [IpAddr; 2] = ips.as_slice().try_into()?;
+            // Lower router ID dials. Exercise an origin on the TLS server too.
+            let reverse = edges == [(1, 0)];
+            if reverse {
+                endpoints.reverse();
+            }
+            let mut slots = fabric::install_members(
+                &mut sim,
+                root.path(),
+                endpoints,
+                &[(0, 1)],
+                seed,
+                room,
+                std::num::NonZeroU32::new(jitter_ms),
+            )?;
+            if reverse {
+                slots.identities.reverse();
+            }
+            slots
+        }
+        _ => fabric::Members {
+            identities: install_provisioned_nodes(&mut sim, root.path(), &ips, edges, seed)?,
+            transit: vec![],
+        },
     };
     let left_id = identities[0];
     let right_id = identities[identities.len() - 1];
@@ -1873,6 +1905,7 @@ fn prove_provisioned_cluster(
             PayloadScenario {
                 mode,
                 relays,
+                transit,
                 repair_edges: &repair_edges,
                 data_repair: match repair {
                     RepairProof::Data => Some(DataRepair::Wire),
@@ -1929,6 +1962,7 @@ fn prove_provisioned_cluster(
 struct PayloadScenario<'a> {
     mode: core_ffi::DataDelivery,
     relays: Option<[IpAddr; 2]>,
+    transit: Vec<fabric::Transit>,
     repair_edges: &'a [(SocketAddr, SocketAddr)],
     data_repair: Option<DataRepair>,
 }
@@ -1942,6 +1976,7 @@ async fn prove_payload(
     let PayloadScenario {
         mode,
         relays,
+        transit,
         repair_edges,
         data_repair,
     } = scenario;
@@ -2138,13 +2173,8 @@ async fn prove_payload(
             Some(DataRepair::Eviction { relay }) => relay,
             _ => publisher_ip,
         };
-        let relays = usize::from(matches!(data_repair, Some(DataRepair::Eviction { .. })));
         tokio::time::timeout(Duration::from_secs(5), async {
-            let ready = || match data_repair {
-                None => pulsebeam::sim_metrics::publisher_requested(&pub_id),
-                Some(_) => pulsebeam::sim_metrics::wan_sends_ready(&pub_id, relays),
-            };
-            while !ready() {
+            while !pulsebeam::sim_metrics::publisher_requested(&pub_id) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -2212,6 +2242,9 @@ async fn prove_payload(
                 // RFC Fabric: a miss ends the request, even for ordered DATA.
                 anyhow::ensure!(
                     loss.repaired.is_empty()
+                        && loss.target_nacks == 1
+                        && loss.target_rtx == 0
+                        && loss.target_received == 0
                         && loss.eviction.as_ref().is_some_and(|eviction| {
                             eviction.evicted
                                 && eviction.downstream_nacks > 0
@@ -2229,7 +2262,11 @@ async fn prove_payload(
                 return Ok(Value::Null);
             }
             anyhow::ensure!(
-                loss.repaired.len() == 1 && loss.repaired.contains(&position),
+                loss.target_nacks == 1
+                    && loss.target_rtx == 1
+                    && loss.target_received == 1
+                    && loss.repaired.len() == 1
+                    && loss.repaired.contains(&position),
                 "WAN DATA position {position} did not receive exact authenticated RTX: {loss:?}; SDK: {outcome:?}"
             );
             outcome
@@ -2270,139 +2307,139 @@ async fn prove_payload(
         println!("\n[simulation-premise] regional-path unreliable-wan-fragments");
     }
     if let Some(relays) = relays {
-        let branch_receipts =
-            || relays.map(|relay| pulsebeam::sim_metrics::wan_live_data(relay, viewer_ip));
-        let upstream_receipts =
-            || relays.map(|relay| pulsebeam::sim_metrics::wan_live_data(publisher_ip, relay));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while branch_receipts().iter().any(|&(count, _, _)| count == 0) {
-                wait_payload(PAYLOAD, None, Duration::from_secs(2)).await??;
+        use pulsebeam::sim_metrics::{publisher_requested, wan_live_data};
+        use pulsebeam_sim_net::{Path, set_pair};
+
+        let mut transit = transit.into_iter();
+        let primary = transit.next().unwrap().await?;
+        let backup = transit.next().unwrap().await?;
+        let receipts = || {
+            relays.map(|relay| {
+                [
+                    wan_live_data(publisher_ip, relay),
+                    wan_live_data(relay, viewer_ip),
+                ]
+            })
+        };
+        // Equal costs select router 2. Lose that session, then isolate the
+        // viewer completely. Neither incident breaks the ownership channel.
+        const ISOLATED: &[u8] = b"must not cross the retired WAN paths";
+        let probe = async |selected: usize, payload: &[u8]| {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let before = receipts();
+            anyhow::ensure!(publisher_requested(&pub_id));
+            publication.send(payload.to_vec()).await?;
+            let mut delivered = false;
+            if let Ok(result) = tokio::time::timeout(Duration::from_millis(500), async {
+                loop {
+                    match feed.next().await? {
+                        Some(DataEvent::Message {
+                            publication_id,
+                            participant_id,
+                            data,
+                            ..
+                        }) => {
+                            anyhow::ensure!(
+                                publication_id == pub_id && participant_id == PUBLISHER
+                            );
+                            anyhow::ensure!(data != ISOLATED, "partitioned payload escaped");
+                            if data == payload {
+                                anyhow::ensure!(!delivered, "duplicate SDK delivery");
+                                delivered = true;
+                            }
+                        }
+                        None => anyhow::bail!("subscription closed during the diamond probe"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            {
+                let result: anyhow::Result<()> = result;
+                result?;
+            }
+            let after = receipts();
+            let [up, down] = after[selected];
+            let [prior, prior_down] = before[selected];
+            anyhow::ensure!(
+                delivered
+                    && up.0 == prior.0 + 1
+                    && down.0 == prior_down.0 + 1
+                    && up.1 == down.1
+                    && up.2 == down.2
+                    && after[1 - selected] == before[1 - selected],
+                "expected one unchanged DATA copy via relay {selected}: {before:?} -> {after:?}; delivered={delivered}"
+            );
+            if prior.0 != 0 {
+                anyhow::ensure!(
+                    (1..=450_000).contains(&up.2.wrapping_sub(prior.2)),
+                    "DATA timestamp did not advance"
+                );
+            }
+            anyhow::Ok(())
+        };
+        probe(0, b"primary path").await?;
+        set_pair(relays[0], viewer_ip, Path::Partitioned)?;
+        wait_payload(b"backup ready", None, Duration::from_secs(9))
+            .await
+            .context("diamond failed to switch to backup")??;
+        probe(1, b"replacement path").await?;
+        // Continuous traffic into the first partition exhausts its feedback
+        // budget before control timeout. Reconnecting alone must not clear it.
+        let status = primary.status(2, 4).await?;
+        anyhow::ensure!(
+            status.needs_requalification,
+            "expected a stopped egress: {status:?}"
+        );
+        let withdrawn = primary.disable(2, 4).await?;
+        set_pair(relays[1], viewer_ip, Path::Partitioned)?;
+        let before = receipts();
+        publication.send(ISOLATED.to_vec()).await?;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while publisher_requested(&pub_id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("isolated viewer retained Demand")?;
+        let after = receipts();
+        anyhow::ensure!(
+            after[0] == before[0]
+                && after[1][0].0 == before[1][0].0 + 1
+                && after[1][1] == before[1][1],
+            "only the surviving upstream hop should receive the isolated probe: {before:?} -> {after:?}"
+        );
+        for relay in relays.into_iter().rev() {
+            set_pair(relay, viewer_ip, Path::Open)?;
+        }
+        anyhow::ensure!(!backup.status(3, 4).await?.needs_requalification);
+        anyhow::ensure!(primary.restore(withdrawn, 1232, 1231).await.is_err());
+        primary.restore(withdrawn, 1232, 1232).await?;
+        anyhow::ensure!(!primary.status(2, 4).await?.needs_requalification);
+        // The first recovered branch can be the backup while the preferred
+        // dialer is still backing off. Wait for actual delivery on router 2.
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while receipts()[0][1].0 == after[0][1].0 {
+                wait_payload(
+                    b"fresh payload after WAN recovery",
+                    Some(ISOLATED),
+                    Duration::from_secs(12),
+                )
+                .await
+                .with_context(|| format!("no fresh delivery after restore: {:?}", receipts()))??;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
             anyhow::Ok(())
         })
         .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "both relay branches did not hand off live media: {:?}",
-                branch_receipts()
+        .with_context(|| {
+            format!(
+                "preferred relay did not recover: {:?}, viewer={:?}",
+                receipts(),
+                feed.state()
             )
         })??;
-        // Let earlier publications age out before offering a single known unit.
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let before = branch_receipts();
-        let upstream_before = upstream_receipts();
-        const PROBE: &[u8] = b"one publisher unit over both relay paths";
-        publication.send(PROBE.to_vec()).await?;
-        let mut delivered = 0;
-        if let Ok(result) = tokio::time::timeout(Duration::from_millis(300), async {
-            loop {
-                match feed.next().await? {
-                    Some(DataEvent::Message {
-                        publication_id,
-                        participant_id,
-                        data,
-                        ..
-                    }) if data == PROBE => {
-                        anyhow::ensure!(publication_id == pub_id && participant_id == PUBLISHER);
-                        delivered += 1;
-                        anyhow::ensure!(
-                            delivered == 1,
-                            "diamond delivered one publication unit twice"
-                        );
-                    }
-                    None => {
-                        anyhow::bail!("subscription closed during the diamond probe")
-                    }
-                    _ => {}
-                }
-            }
-        })
-        .await
-        {
-            let result: anyhow::Result<()> = result;
-            result?;
-        }
-        let after = branch_receipts();
-        let upstream_after = upstream_receipts();
-        anyhow::ensure!(
-            (1..=450_000).contains(&after[0].2.wrapping_sub(before[0].2)),
-            "DATA RTP sampling timestamp did not advance: {before:?} -> {after:?}"
-        );
-        anyhow::ensure!(
-            delivered == 1,
-            "diamond did not deliver the probe to the SDK"
-        );
-        anyhow::ensure!(
-            after[0].0 == before[0].0 + 1
-                && after[1].0 == before[1].0 + 1
-                && after[0].1 == after[1].1
-                && after[0].2 == after[1].2,
-            "expected one copy on each WAN branch at the same position and timestamp: {before:?} -> {after:?}"
-        );
-        for ((prior, upstream), downstream) in
-            upstream_before.into_iter().zip(upstream_after).zip(after)
-        {
-            anyhow::ensure!(
-                upstream.0 == prior.0 + 1
-                    && upstream.1 == downstream.1
-                    && upstream.2 == downstream.2,
-                "WAN relay changed the DATA position or canonical timestamp: {upstream:?} -> {downstream:?}"
-            );
-        }
-
-        const DURING_PARTITION: &[u8] = b"must not cross the retired WAN paths";
-        const AFTER_REPAIR: &[u8] = b"fresh payload after WAN path recovery";
-        for relay in relays {
-            pulsebeam_sim_net::set_pair(relay, viewer_ip, pulsebeam_sim_net::Path::Partitioned)?;
-        }
-        anyhow::ensure!(pulsebeam::sim_metrics::wan_sends_ready(&pub_id, 2));
-        publication.send(DURING_PARTITION.to_vec()).await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
-        while let Ok(event) = tokio::time::timeout_at(deadline, feed.next()).await {
-            match event? {
-                Some(DataEvent::Message { data, .. }) => {
-                    anyhow::ensure!(data != DURING_PARTITION, "partitioned payload escaped");
-                }
-                None => anyhow::bail!("reader closed during partition"),
-                _ => {}
-            }
-        }
-        let partitioned = upstream_receipts();
-        anyhow::ensure!(
-            partitioned
-                .iter()
-                .zip(upstream_after)
-                .all(|(after, before)| after.0 == before.0 + 1)
-                && branch_receipts() == after,
-            "probe did not reach both isolated relays: {upstream_after:?} -> {partitioned:?}"
-        );
-        for relay in relays.into_iter().rev() {
-            pulsebeam_sim_net::set_pair(relay, viewer_ip, pulsebeam_sim_net::Path::Open)?;
-        }
-        let before_recovery = branch_receipts();
-        let before_upstream = upstream_receipts();
-        tokio::time::timeout(Duration::from_secs(12), async {
-            while !pulsebeam::sim_metrics::wan_sends_ready(&pub_id, 1) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            wait_payload(AFTER_REPAIR, Some(DURING_PARTITION), Duration::from_secs(12))
-                .await?
-        })
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "diamond did not deliver fresh media after repair: viewer={:?}; publisher={:?}; upstream={before_upstream:?}->{:?}; downstream={before_recovery:?}->{:?}",
-                feed.state(), publication.state(), upstream_receipts(), branch_receipts()
-            )
-        })??;
-        let resumed = branch_receipts();
-        anyhow::ensure!(
-            resumed
-                .iter()
-                .zip(before_recovery)
-                .any(|(after, before)| after.0 > before.0),
-            "no recovered branch delivered fresh DATA: {before_recovery:?} -> {resumed:?}"
-        );
+        probe(0, b"restored preferred path").await?;
     }
     // The partition can trigger a transport reconnect. Renewal itself must preserve the
     // connection that qualified for delivery, without replacing the subscription.
@@ -2416,7 +2453,7 @@ async fn prove_payload(
     renew(&viewer, renewed.token).await?;
     anyhow::ensure!(viewer.support_report() == support);
     if relays.is_some() {
-        anyhow::ensure!(pulsebeam::sim_metrics::wan_sends_ready(&pub_id, 1));
+        anyhow::ensure!(pulsebeam::sim_metrics::publisher_requested(&pub_id));
         publication.close().await?;
         anyhow::ensure!(
             publication
@@ -2427,7 +2464,7 @@ async fn prove_payload(
         tokio::time::timeout(Duration::from_secs(4), async {
             loop {
                 let state = feed.state();
-                if pulsebeam::sim_metrics::wan_sends_retired(&pub_id)
+                if !pulsebeam::sim_metrics::publisher_requested(&pub_id)
                     && state.source_status == core_ffi::SubscriptionSourceStatus::Unavailable
                     && state.source_track_id.is_none()
                 {
@@ -2488,7 +2525,16 @@ async fn check_ordered_loss(
 ) -> anyhow::Result<()> {
     const LATER: &[u8] = b"live sequence evidence after the Ordered WAN loss";
     publication.send(probe.clone()).await?;
-    // Offer later sequence evidence without waiting for assembly of the damaged record.
+    // N is not the hop sequence. Before sending later sequence evidence,
+    // require the targeted fragment to have actually consumed a transmission.
+    // Otherwise client jitter can make it the undetectable final packet.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !pulsebeam::sim_metrics::wan_primary_dropped() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .context("targeted primary never reached the WAN")?;
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
             match publication.send(LATER.to_vec()).await {

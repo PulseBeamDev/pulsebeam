@@ -222,6 +222,9 @@ pub fn record_downstream_bwe_for(subscriber: ParticipantId, bwe_bps: u64, desire
 pub struct WanLossReport {
     pub parent_position: Option<u64>,
     pub dropped: Option<u64>,
+    pub target_nacks: usize,
+    pub target_rtx: usize,
+    pub target_received: usize,
     pub live_bounds_before_repair: Option<(u64, u64)>,
     pub repaired: std::collections::BTreeSet<u64>,
     pub eviction: Option<WanEvictionReport>,
@@ -247,6 +250,8 @@ struct WanLoss {
     downstream_index: Option<u64>,
     downstream: Option<(IpAddr, IpAddr)>,
     primary: Option<WanPrimary>,
+    fabric_parent: Option<(u32, u64)>,
+    fabric_dropped: Option<(u32, u64)>,
     report: WanLossReport,
 }
 
@@ -274,14 +279,6 @@ pub(crate) fn publisher_activity(publication: crate::entity::PublicationId, acti
 
 pub fn publisher_requested(publication: &str) -> bool {
     SAMPLES.with_borrow(|samples| samples.active_publishers.contains(publication))
-}
-
-pub fn wan_sends_retired(publication: &str) -> bool {
-    SAMPLES.with_borrow(|samples| {
-        samples.wan_sends.get(publication).is_some_and(|outputs| {
-            !outputs.is_empty() && outputs.iter().all(|(_, cutoff)| !cutoff.is_live())
-        })
-    })
 }
 
 pub fn wan_sends_ready(publication: &str, relays: usize) -> bool {
@@ -322,6 +319,8 @@ fn arm_wan_probe(
             downstream_index: None,
             downstream,
             primary: None,
+            fabric_parent: None,
+            fabric_dropped: None,
             report: WanLossReport {
                 parent_position: position,
                 eviction: downstream.map(|_| WanEvictionReport::default()),
@@ -331,8 +330,108 @@ fn arm_wan_probe(
     });
 }
 
+pub fn wan_primary_dropped() -> bool {
+    SAMPLES.with_borrow(|samples| {
+        samples
+            .wan_loss
+            .as_ref()
+            .is_some_and(|loss| loss.fabric_dropped.is_some())
+    })
+}
+
 pub fn take_wan_loss() -> Option<WanLossReport> {
     SAMPLES.with_borrow_mut(|samples| samples.wan_loss.take().map(|loss| loss.report))
+}
+
+// Suppress only a committed protected primary. Read the clear RTP extension
+// from the sender's image, never from an unverified receiver datagram.
+pub(crate) fn fabric_loss(edge: (IpAddr, IpAddr), bytes: &[u8], index: u64) -> bool {
+    SAMPLES.with_borrow_mut(|samples| {
+        let Some(loss) = samples.wan_loss.as_mut() else {
+            return false;
+        };
+        if edge != loss.edge && Some(edge) != loss.downstream {
+            return false;
+        }
+        let Ok(packet) = pulsebeam_core::packet::RtpPacket::parse(bytes) else {
+            return false;
+        };
+        let Some(position) = loss
+            .output
+            .filter(|&n| wan_repair::original_position(bytes) == Some(n))
+        else {
+            return false;
+        };
+        let [primary, rtx] = pulsebeam_core::fabric::Profile::Opaque
+            .payload_types()
+            .unwrap();
+        if packet.payload_type() == rtx {
+            if loss.downstream.unwrap_or(loss.edge) == edge {
+                loss.report.target_rtx += 1;
+            }
+            return false;
+        }
+        if packet.payload_type() != primary {
+            return false;
+        }
+        let sent = (packet.ssrc(), index);
+        if edge == loss.edge && loss.downstream.is_some() {
+            loss.fabric_parent = Some(sent);
+            return false;
+        }
+        loss.fabric_dropped = Some(sent);
+        loss.report.dropped = Some(position);
+        true
+    })
+}
+
+// Apply cache pressure after observing the exact authenticated request but
+// before the normal repair lookup. Leave transmission correlation intact.
+pub(crate) fn fabric_nack(edge: (IpAddr, IpAddr), ssrc: u32, index: u64) -> bool {
+    SAMPLES.with_borrow_mut(|samples| {
+        let Some(loss) = samples.wan_loss.as_mut() else {
+            return false;
+        };
+        if loss.downstream.unwrap_or(loss.edge) == edge
+            && loss.fabric_dropped == Some((ssrc, index))
+        {
+            loss.report.target_nacks += 1;
+        }
+        let Some(eviction) = &mut loss.report.eviction else {
+            return false;
+        };
+        if loss.edge == edge && loss.fabric_parent == Some((ssrc, index)) {
+            eviction.parent_nacks += 1;
+            eviction.premature_parent_nack |= eviction.downstream_nacks == 0;
+        }
+        if loss.downstream == Some(edge)
+            && loss.fabric_parent.is_some()
+            && loss.fabric_dropped == Some((ssrc, index))
+        {
+            eviction.downstream_nacks += 1;
+            eviction.evicted = true;
+            return true;
+        }
+        false
+    })
+}
+
+pub(crate) fn fabric_rtx(edge: (IpAddr, IpAddr), position: u64) {
+    SAMPLES.with_borrow_mut(|samples| {
+        if let Some(loss) = samples.wan_loss.as_mut() {
+            if loss.downstream.unwrap_or(loss.edge) == edge && loss.output == Some(position) {
+                loss.report.target_received += 1;
+            }
+            if loss.edge == edge {
+                loss.report.repaired.insert(position);
+            } else if loss.downstream == Some(edge)
+                && loss.output == Some(position)
+                && let Some(eviction) = &mut loss.report.eviction
+            {
+                eviction.downstream_rtx += 1;
+            }
+        }
+    });
 }
 
 pub(crate) fn wan_loss_armed(edge: (IpAddr, IpAddr)) -> bool {

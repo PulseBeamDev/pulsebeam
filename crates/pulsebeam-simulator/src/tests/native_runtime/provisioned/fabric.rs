@@ -35,16 +35,35 @@ pub(super) fn install_pair(
     ips: [IpAddr; 2],
     seed: u64,
     room: &str,
-) -> anyhow::Result<[(super::NodeId, NonZeroU64); 2]> {
-    use pulsebeam::cluster::{MembershipOptions, ReceiptPeer};
+) -> anyhow::Result<()> {
+    install_members(sim, root, ips, &[(0, 1)], seed, room, None)?;
+    Ok(())
+}
+
+pub(super) type Transit =
+    tokio::sync::oneshot::Receiver<pulsebeam::cluster::fabric::provision::Operator>;
+pub(super) struct Members {
+    pub identities: Vec<(super::NodeId, NonZeroU64)>,
+    pub transit: Vec<Transit>,
+}
+
+/// The first and last members own the SDK edges. Their independent receipt
+/// relationship does not grant the intermediate routers application access.
+pub(super) fn install_members<const N: usize>(
+    sim: &mut pulsebeam_sim_net::Driver,
+    root: &std::path::Path,
+    ips: [IpAddr; N],
+    edges: &[(usize, usize)],
+    seed: u64,
+    room: &str,
+    reorder_ms: Option<std::num::NonZeroU32>,
+) -> anyhow::Result<Members> {
+    use pulsebeam::cluster::{Deployment, MembershipOptions, ReceiptPeer};
     use pulsebeam_core::auth::{ApiSigningKey, DEVELOPMENT_PROJECT_ID};
 
-    let dirs = ["publisher", "viewer"].map(|name| root.join(name));
-    let configs = simulated_region(
-        dirs.each_ref().map(std::path::PathBuf::as_path),
-        ips,
-        &[(0, 1)],
-    )?;
+    let last = N.checked_sub(1).filter(|&i| i != 0).unwrap();
+    let dirs = std::array::from_fn(|i| root.join(format!("member-{i}")));
+    let configs = simulated_region(dirs.each_ref().map(std::path::PathBuf::as_path), ips, edges)?;
     let slots = configs.each_ref().map(|(_, boot)| {
         (
             boot.node_id(),
@@ -57,41 +76,85 @@ pub(super) fn install_pair(
     let keys = [11, 12].map(|n| ApiSigningKey::from_seed([n; 32]));
     let (bridge, ports) = super::regional::ControlBridge::pair();
     let mut bridge = Some(bridge);
+    let mut ports = ports.into_iter();
+    let mut transit = vec![];
     let room = ProjectRoomKey {
         project: *DEVELOPMENT_PROJECT_ID,
         room: RoomId::new(room).unwrap(),
     };
-    for (i, ((mut config, boot), port)) in configs.into_iter().zip(ports).enumerate() {
+    for (i, (mut config, boot)) in configs.into_iter().enumerate() {
+        let member = boot.node_id();
         drop(boot);
+        for (router, entry) in config.roster.routers.iter_mut().enumerate() {
+            entry.edge = router == 0 || router == last;
+        }
         config.roster.namespaces = vec![room.fabric_namespace()];
         config.roster.interests = NonZeroUsize::new(16).unwrap();
         config.roster.declarations = NonZeroUsize::new(8).unwrap();
-        let link = &mut config.roster.links[0];
-        for end in &mut link.ends {
-            end.udp_port = std::num::NonZeroU16::new(7443).unwrap();
+        for (n, link) in config.roster.links.iter_mut().enumerate() {
+            for end in &mut link.ends {
+                end.udp_port = std::num::NonZeroU16::new(7443 + u16::try_from(n)?).unwrap();
+            }
+            link.reorder_ms = reorder_ms;
+            link.active_ssrcs = NonZeroUsize::new(4).unwrap();
+            link.epoch_ssrcs = NonZeroUsize::new(8).unwrap();
         }
-        link.active_ssrcs = NonZeroUsize::new(4).unwrap();
-        link.epoch_ssrcs = NonZeroUsize::new(8).unwrap();
         let listen = (ips[i], 7946).into();
         let options = MembershipOptions {
-            cluster_id: "video".into(),
+            cluster_id: "sdk".into(),
             listen,
             advertise: listen,
             seeds: vec![],
             data_dir: dirs[i].clone(),
         };
-        let receipt = ReceiptPeer {
-            local: slots[i],
-            remote: slots[1 - i],
-            authority_epoch: [91; 16],
-            receipt_key: keys[i].clone(),
-            peer_receipt_key: keys[1 - i].public_key(),
-        };
-        let boot = RefCell::new(Some((config, options, receipt, port, bridge.take())));
+        let edge = (i == 0 || i == last).then(|| {
+            let port = ports.next().unwrap();
+            let side = usize::from(i == last);
+            let receipt = ReceiptPeer {
+                local: slots[i],
+                remote: slots[last - i],
+                authority_epoch: [91; 16],
+                receipt_key: keys[side].clone(),
+                peer_receipt_key: keys[1 - side].public_key(),
+            };
+            (receipt, port, bridge.take())
+        });
+        let operator = edge.is_none().then(|| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            transit.push(rx);
+            tx
+        });
+        let boot = RefCell::new(Some((config, options, edge, operator)));
         sim.serve(ips[i], move || {
-            let (config, options, receipt, port, mut bridge) =
-                boot.take().expect("fixed generation");
+            let (config, options, edge, operator) = boot.take().expect("fixed generation");
             async move {
+                let Some((receipt, port, mut bridge)) = edge else {
+                    let active = Deployment {
+                        fabric: config,
+                        transit_member: Some(member),
+                        ownership: None,
+                        boot_admission: false,
+                    }
+                    .prepare()
+                    .await?
+                    .start(options)
+                    .await?;
+                    let _ = operator.unwrap().send(active.host.operator());
+                    return active
+                        .membership
+                        .run_transit(&active.host, CancellationToken::new(), |local, event| {
+                            if matches!(
+                                event,
+                                Event::Failure(_)
+                                    | Event::Stopped { .. }
+                                    | Event::Control(Output::Fence(_) | Output::Overflow(_))
+                            ) {
+                                panic!("transit {local}: {event:?}");
+                            }
+                        })
+                        .await
+                        .map_err(Into::into);
+                };
                 if let Some(bridge) = &mut bridge {
                     bridge.connect();
                 }
@@ -108,7 +171,10 @@ pub(super) fn install_pair(
             }
         })?;
     }
-    Ok(slots)
+    Ok(Members {
+        identities: slots.to_vec(),
+        transit,
+    })
 }
 
 #[test]
