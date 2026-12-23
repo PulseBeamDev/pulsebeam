@@ -262,13 +262,23 @@ impl Context {
             return None;
         }
         let packet = arrival.current(demands, budget)?;
-        self.admit(
+        let dispatch = self.admit(
             declarations,
             demands,
             Source::Remote(Port::Peer(arrival.key)),
             packet,
             budget,
-        )
+        );
+        #[cfg(feature = "sim")]
+        if packet.profile == super::Profile::Opus {
+            crate::sim_metrics::wan_repair::opus_admission(
+                arrival.key,
+                arrival.ssrc,
+                packet.position.get(),
+                dispatch.is_some(),
+            );
+        }
+        dispatch
     }
 
     pub fn local<'a, 'r>(

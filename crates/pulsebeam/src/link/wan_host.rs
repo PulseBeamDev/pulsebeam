@@ -569,9 +569,6 @@ impl WanHost {
         };
         let timestamp = u32::from_be_bytes([*t0, *t1, *t2, *t3]);
         let sequence = u16::from_be_bytes([*hi, *lo]);
-        if media_probe && wan_repair::drop_first_rtx(self.id, label, sequence, timestamp) {
-            return None;
-        }
         if protected_probe && wan_repair::block_protected_rtx((peer, local), label, timestamp) {
             return None;
         }
@@ -588,7 +585,7 @@ impl WanHost {
             return Some(bytes);
         };
         match media_binding.profile() {
-            Profile::Opus | Profile::Vp9 if media_probe => {
+            Profile::Vp9 if media_probe => {
                 let Some(rtx) = route.repair.as_ref() else {
                     return Some(bytes);
                 };
@@ -845,10 +842,6 @@ fn send(
     ect0: bool,
 ) -> SocketOutcome {
     let report = socket.try_send_one(destination, payload, None, ect0);
-    #[cfg(feature = "sim")]
-    if report.accepted == 1 {
-        crate::sim_metrics::wan_repair::submitted(socket.local_addr(), destination, payload);
-    }
     let bytes = payload.len();
     match (report.accepted, report.stop) {
         (1, _) if ect0 => SocketOutcome::AcceptedEct0 { bytes },

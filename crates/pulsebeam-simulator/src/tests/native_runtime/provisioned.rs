@@ -1857,16 +1857,16 @@ fn prove_provisioned_cluster(
             room,
             std::num::NonZeroU32::new(jitter_ms),
         )?,
-        (core_ffi::DataDelivery::Reliable, [(0, 1), (1, 2)]) => fabric::install_members::<3>(
+        (_, [(0, 1), (1, 2)]) => fabric::install_members::<3>(
             &mut sim,
             root.path(),
             ips.as_slice().try_into()?,
             edges,
             seed,
             room,
-            None,
+            std::num::NonZeroU32::new(jitter_ms).filter(|_| exercise_media_repair),
         )?,
-        (_, [(_, _)]) if !exercise_media_repair => {
+        (_, [(_, _)]) => {
             let mut endpoints: [IpAddr; 2] = ips.as_slice().try_into()?;
             // Lower router ID dials. Exercise an origin on the TLS server too.
             let reverse = edges == [(1, 0)];
@@ -1887,10 +1887,7 @@ fn prove_provisioned_cluster(
             }
             slots
         }
-        _ => fabric::Members {
-            identities: install_provisioned_nodes(&mut sim, root.path(), &ips, edges, seed)?,
-            transit: vec![],
-        },
+        _ => anyhow::bail!("unsupported provisioned fixture topology: {edges:?}"),
     };
     let left_id = identities[0];
     let right_id = identities[identities.len() - 1];
@@ -2265,7 +2262,9 @@ async fn prove_payload(
                 return Ok(Value::Null);
             }
             anyhow::ensure!(
-                loss.target_nacks == 1
+                // The trailing metrics for this burst may carry the same gap
+                // across feedback reordering. They cannot earn a second RTX.
+                (1..=2).contains(&loss.target_nacks)
                     && loss.target_rtx == 1
                     && loss.target_received == 1
                     && loss.repaired.len() == 1
@@ -2851,7 +2850,7 @@ async fn prove_wan_opus_repair(
                     if wan_repair::is_repaired_opus(&payload) {
                         let matching = stock_opus_fixture().iter().cycle().take(submitted)
                             .filter(|input| input.payload == payload).count();
-                        anyhow::ensure!(matching == 1 && !observed, "ambiguous or duplicate repaired Opus output: matched={matching}, observed={observed}, edge={armed:?}, report={:?}", wan_repair::report());
+                        anyhow::ensure!(matching == 1 && !observed, "ambiguous or duplicate repaired Opus output: matched={matching}, observed={observed}, edge={armed:?}, report={:?}", wan_repair::opus_report());
                         observed = true;
                     }
                     if armed.is_none() && payload != original.payload {
@@ -2859,11 +2858,12 @@ async fn prove_wan_opus_repair(
                         repair_wire = Some(client.observe_udp_rtp_pair(publisher_ip, viewer_ip));
                         wan_repair::arm(edge.0, edge.1, None);
                         armed = Some(edge);
-                    } else if observed && let Some(report) = wan_repair::report()
+                    } else if observed && let Some(report) = wan_repair::opus_report()
                         && let Some(late_offers) = report.late_original_offers
                     {
                         let first = report.dropped_repair.ok_or_else(|| anyhow::anyhow!("missing first repair fault"))?;
                         let repaired = report.opened_repair.ok_or_else(|| anyhow::anyhow!("next repair did not authenticate"))?;
+                        anyhow::ensure!(report.primary_bytes + 2 <= UDP_CAP && report.nack_reports > 0, "expected a repairable primary and authenticated NACK: {report:?}");
                         anyhow::ensure!(first.0 < report.position && report.lost_attempts == 1 && report.repair_attempts == 1, "expected one RTX for each distinct primary: {report:?}");
                         anyhow::ensure!(repaired.0 == first.1 && repaired.0 != report.live && (1..32768).contains(&repaired.1.wrapping_sub(first.2)), "repair must advance on its negotiated RTX SSRC: {report:?}");
                         anyhow::ensure!(report.late_original_matches == Some(true), "repair changed the source image: {report:?}");
@@ -2893,7 +2893,7 @@ async fn prove_wan_opus_repair(
                 }
             }
         }
-    }).await.map_err(|_| anyhow::anyhow!("WAN Opus repair did not converge: edge={armed:?} observed={observed}; {:?}; subscriber={:?}; ingress={}", wan_repair::report(), remote.state(), routing_counter("fabric_network_opus_receive")))??;
+    }).await.map_err(|_| anyhow::anyhow!("WAN Opus repair did not converge: edge={armed:?} observed={observed}; {:?}; subscriber={:?}; ingress={}", wan_repair::opus_report(), remote.state(), routing_counter("fabric_network_opus_receive")))??;
     let wire = repair_wire
         .context("endpoint RTP observation at the WAN fault")?
         .peaks();
