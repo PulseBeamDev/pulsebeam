@@ -694,9 +694,11 @@ async fn silent_udp_stops_demand_without_losing_discovery_or_restarting_on_tls_r
             ring.apply(local, Input::Disconnected(key));
         }
         if qualified {
+            assert!(ring.nodes[&R].demands.needs_requalification(A));
             assert!(!ring.nodes.get_mut(&R).unwrap().requalify(A));
             pulsebeam_runtime::time::advance(std::time::Duration::from_millis(400)).await;
             assert!(ring.nodes.get_mut(&R).unwrap().requalify(A));
+            assert!(!ring.nodes[&R].demands.needs_requalification(A));
         }
         let mut pending = Vec::new();
         for (local, peer) in [(A, R), (R, A)] {

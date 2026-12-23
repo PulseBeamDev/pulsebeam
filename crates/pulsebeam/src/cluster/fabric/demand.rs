@@ -216,6 +216,12 @@ impl Demands {
         Some(id)
     }
 
+    pub(super) fn needs_requalification(&self, peer: u64) -> bool {
+        self.paths
+            .get(&peer)
+            .is_some_and(|path| path.restriction.is_some())
+    }
+
     pub(super) fn requalify(&mut self, peer: u64) -> bool {
         self.paths.get_mut(&peer).is_none_or(Path::requalify)
     }

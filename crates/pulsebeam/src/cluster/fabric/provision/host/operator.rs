@@ -11,6 +11,8 @@ use std::cell::Cell;
 pub struct PathStatus {
     pub authorized: bool,
     pub connected: bool,
+    /// The breaker on this direction needs operator verification, even after TLS reconnects.
+    pub needs_requalification: bool,
     pub withdrawal: Option<Withdrawal>,
 }
 
@@ -137,9 +139,11 @@ impl Host {
             .context("unknown Fabric neighbor")?;
         let router = self.routers.get(&local).context("unknown local router")?;
         let state = link.state.borrow();
+        let router = router.borrow();
         Ok(PathStatus {
             authorized: state.authorized.is_some(),
-            connected: router.borrow().region().session(remote).is_some(),
+            connected: router.region().session(remote).is_some(),
+            needs_requalification: router.demands().needs_requalification(remote),
             withdrawal: state.withdrawal,
         })
     }
