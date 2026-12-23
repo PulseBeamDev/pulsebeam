@@ -89,6 +89,17 @@ pub(in crate::cluster::fabric) struct SupplyKey {
     installed: u64,
 }
 
+impl SupplyKey {
+    pub(in crate::cluster::fabric) fn relay(self) -> Option<(u64, u64)> {
+        let router = match self.source {
+            Source::Registration => return None,
+            Source::Remote(Port::Peer(key)) => key.peer(),
+            Source::Remote(Port::Handoff(id)) => id,
+        };
+        Some((router, self.installed))
+    }
+}
+
 impl Demands {
     pub(in crate::cluster::fabric) fn supply_key(&self, id: PublicationId) -> Option<SupplyKey> {
         let (source, request) = self.upstream(id)?;

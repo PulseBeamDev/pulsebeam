@@ -1,6 +1,6 @@
 //! Only the member driver mutates routing. An endpoint can offer immutable
 //! originals, never choose a router or registration on a per-packet basis.
-use super::{Error, Event, Host, Id, Input, OwnedPacket, PublicationId, PublisherCutoff};
+use super::{Error, Event, Host, Id, Input, NodeId, OwnedPacket, PublicationId, PublisherCutoff};
 use crate::cluster::fabric::{
     Budget,
     demand::Installations,
@@ -367,12 +367,31 @@ impl InterestLease {
     }
 }
 
-type Origins = std::collections::BTreeMap<pulsebeam_core::identity::NodeId, Id>;
+pub(crate) struct Directory {
+    local: NodeId,
+    generation: NonZeroU64,
+    origins: std::collections::BTreeMap<NodeId, Id>,
+    members: std::collections::BTreeMap<u64, NodeId>,
+}
+
+impl Directory {
+    // Only the active import identifies the immediate peer. The publication
+    // origin can be several hops away, or in a different region.
+    pub(crate) fn relay(&self, cutoff: &OutputCutoff) -> Option<(NodeId, NonZeroU64, NodeId, u64)> {
+        let (router, epoch) = cutoff.relay()?;
+        Some((
+            self.local,
+            self.generation,
+            *self.members.get(&router)?,
+            epoch,
+        ))
+    }
+}
 
 #[derive(Clone)]
 pub struct Registrar {
     local: Id,
-    origins: Shared<Origins>,
+    directory: Shared<Directory>,
     requests: mpsc::Sender<Request>,
     withdrawals: Shared<Notify>,
 }
@@ -386,6 +405,10 @@ pub struct PreparedInterest {
 }
 
 impl PreparedInterest {
+    pub(crate) fn directory(&self) -> Shared<Directory> {
+        self.registrar.directory.clone()
+    }
+
     pub fn submit(
         self,
         authorize: impl FnOnce(InterestScope<'_>) -> Result<Grant, interest::Error> + Send + 'static,
@@ -411,7 +434,7 @@ impl Registrar {
     /// Ownership names members, not their logical routers. Never guess
     /// between the two sides of a gateway.
     pub fn origin(&self, member: pulsebeam_core::identity::NodeId) -> Option<Id> {
-        self.origins.get(&member).copied()
+        self.directory.origins.get(&member).copied()
     }
 
     pub fn prepare(&self, handle: NonZeroU64) -> (InterestLease, PreparedInterest) {
@@ -471,7 +494,7 @@ impl Registrar {
 
 pub(super) struct Queue {
     local_edge: Option<Id>,
-    origins: Shared<Origins>,
+    directory: Shared<Directory>,
     requests: mpsc::Sender<Request>,
     registrations: Cell<Option<mpsc::Receiver<Request>>>,
     withdrawals: Shared<Notify>,
@@ -485,7 +508,7 @@ impl Queue {
     pub(super) fn closed(&self) -> bool {
         self.sender.is_closed()
     }
-    pub(super) fn new(plan: &super::Plan, member: pulsebeam_core::identity::NodeId) -> Self {
+    pub(super) fn new(plan: &super::Plan, member: NodeId, generation: NonZeroU64) -> Self {
         let declarations = plan.declarations.get();
         let interests = plan.interests.get();
         let mut origins = plan.edges.clone();
@@ -500,7 +523,16 @@ impl Queue {
             withdrawals: Shared::default(),
             budget: plan.budget,
             local_edge,
-            origins: Shared::new(origins),
+            directory: Shared::new(Directory {
+                local: member,
+                generation,
+                origins,
+                members: plan
+                    .routers
+                    .iter()
+                    .map(|(id, router)| (id.0.get(), router.member))
+                    .collect(),
+            }),
             sender,
             receiver: Cell::new(Some(receiver)),
         }
@@ -513,7 +545,7 @@ impl Host {
         let local = self.ingress.local_edge.ok_or(Error::PublisherDenied)?;
         Ok(Registrar {
             local,
-            origins: self.ingress.origins.clone(),
+            directory: self.ingress.directory.clone(),
             requests: self.ingress.requests.clone(),
             withdrawals: self.ingress.withdrawals.clone(),
         })

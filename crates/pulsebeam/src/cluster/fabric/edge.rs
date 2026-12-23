@@ -328,6 +328,11 @@ impl OutputCutoff {
         self.import.is_some()
     }
 
+    pub(super) fn relay(&self) -> Option<(u64, u64)> {
+        let (slot, _) = self.import.as_ref()?;
+        slot.upgrade()?.supply.relay()
+    }
+
     pub(crate) fn attach_import(
         &self,
         profile: Profile,

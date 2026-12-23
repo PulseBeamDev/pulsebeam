@@ -732,8 +732,8 @@ impl Links {
                     evidence: self.node.map(|local| RelayEvidence {
                         local,
                         peer: peer.remote.node,
-                        link: network,
-                        label: pulsebeam_link::NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
+                        epoch: network.epoch(),
+                        label: u64::from(ssrc.get()),
                         project: source.room.project,
                         publication: publisher.publication,
                     }),

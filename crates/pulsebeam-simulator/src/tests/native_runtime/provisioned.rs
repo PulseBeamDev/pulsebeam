@@ -1866,7 +1866,7 @@ fn prove_provisioned_cluster(
             room,
             None,
         )?,
-        (core_ffi::DataDelivery::Reliable | core_ffi::DataDelivery::Unreliable, [(_, _)]) => {
+        (_, [(_, _)]) if !exercise_media_repair => {
             let mut endpoints: [IpAddr; 2] = ips.as_slice().try_into()?;
             // Lower router ID dials. Exercise an origin on the TLS server too.
             let reverse = edges == [(1, 0)];
@@ -1952,6 +1952,9 @@ fn prove_provisioned_cluster(
         .unwrap()
         .take()
         .ok_or_else(|| anyhow::anyhow!("missing production witness"))?;
+    if relays.is_some() {
+        check_relay_lifetimes(&mut logs, &keys, identities[1].0, identities[2].0, right_id)?;
+    }
     if verify_subscriptions && mode == core_ffi::DataDelivery::Latest {
         check_incident(&mut logs, &keys, left_id, right_id)?;
         println!("[provisioned-incident] {keys}");
@@ -2939,6 +2942,80 @@ fn cli_path() -> anyhow::Result<PathBuf> {
         path.display()
     );
     Ok(path)
+}
+
+fn check_relay_lifetimes(
+    logs: &mut File,
+    keys: &Value,
+    preferred: NodeId,
+    backup: NodeId,
+    receiver: (NodeId, NonZeroU64),
+) -> anyhow::Result<()> {
+    logs.rewind()?;
+    let mut export = String::new();
+    logs.read_to_string(&mut export)?;
+    let mut active = None;
+    let mut peers = Vec::new();
+    let mut intervals = std::collections::BTreeSet::new();
+    for line in export.lines() {
+        let record = serde_json::from_str::<Value>(line)?;
+        let fields = &record["fields"];
+        if fields["pub"] != keys["pub"] {
+            continue;
+        }
+        let installed = match fields["event"].as_str() {
+            Some("relay_installed") => true,
+            Some("relay_removed") => false,
+            _ => continue,
+        };
+        anyhow::ensure!(
+            fields["node"] == receiver.0.to_string()
+                && fields["incarnation"] == receiver.1.get()
+                && fields["project"] == keys["project"]
+                && fields["kind"] == "data"
+                && fields["destinations"] == u64::from(installed),
+            "incorrect relay scope: {fields}"
+        );
+        let peer = fields["peer"]
+            .as_str()
+            .context("missing relay peer")?
+            .to_owned();
+        let key = (
+            fields["epoch"]
+                .as_u64()
+                .and_then(NonZeroU64::new)
+                .context("missing supply generation")?,
+            fields["label"]
+                .as_u64()
+                .and_then(NonZeroU64::new)
+                .context("missing import generation")?,
+        );
+        if installed {
+            anyhow::ensure!(
+                intervals.insert(key) && active.is_none(),
+                "overlapping or reused receive interval"
+            );
+            active = Some((key, peer.clone()));
+            peers.push(peer);
+        } else {
+            anyhow::ensure!(
+                active.take() == Some((key, peer)),
+                "mismatched relay removal"
+            );
+        }
+    }
+    peers.dedup();
+    anyhow::ensure!(
+        active.is_none()
+            && peers
+                == [
+                    preferred.to_string(),
+                    backup.to_string(),
+                    preferred.to_string()
+                ],
+        "unexpected relay lifetime after final withdrawal: {peers:?} {active:?}"
+    );
+    Ok(())
 }
 
 fn check_incident(

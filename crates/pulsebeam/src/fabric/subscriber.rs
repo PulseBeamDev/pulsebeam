@@ -84,8 +84,24 @@ impl Drop for RemoteOwner {
     }
 }
 
+// The member drops this actor when its supply or last destination retires.
+// Queued endpoint work cannot extend the observed receive interval.
+struct RemoteActor {
+    import: super::Import,
+    relay: OnceCell<crate::log::RelayEvidence>,
+}
+
+impl Drop for RemoteActor {
+    fn drop(&mut self) {
+        if let Some(evidence) = self.relay.get() {
+            evidence.record("relay_removed", 0);
+        }
+    }
+}
+
 pub(crate) struct Remote {
     owner: RemoteOwner,
+    project: crate::entity::ProjectId,
     interest: PreparedInterest,
     publication: Publication,
     pub(crate) format: ImportFormat,
@@ -104,6 +120,7 @@ impl Remote {
     ) {
         let Self {
             owner,
+            project,
             interest,
             publication,
             format:
@@ -115,6 +132,7 @@ impl Remote {
         let key = owner.grant.publication();
         let target = owner.grant.target();
         let factory = control.clone();
+        let directory = interest.directory();
         let _ = interest.submit(move |_| {
             let selector = Selector::new(
                 publication.namespace.clone(),
@@ -128,10 +146,13 @@ impl Remote {
                 .with_import(
                     publication,
                     move |incarnation| {
-                        super::Import::new(&factory, key, emission, incarnation, None)
+                        Some(RemoteActor {
+                            import: super::Import::new(&factory, key, emission, incarnation, None)?,
+                            relay: OnceCell::new(),
+                        })
                     },
                     move |owner, cutoff| {
-                        let source = owner.publisher().origin();
+                        let source = owner.import.publisher().origin();
                         if source.emission() != emission || !grant.is_live() {
                             return false;
                         }
@@ -150,6 +171,24 @@ impl Remote {
                         if !offer(authority.clone()) {
                             authority.revoke();
                             return false;
+                        }
+                        if owner.relay.get().is_none()
+                            && let Some((node, generation, peer, epoch)) =
+                                directory.relay(authority.grant().cutoff())
+                        {
+                            let evidence = crate::log::RelayEvidence {
+                                local: crate::log::RelayNode {
+                                    node,
+                                    incarnation: generation.get(),
+                                },
+                                peer,
+                                epoch,
+                                label: source.incarnation().get(),
+                                project,
+                                publication: key,
+                            };
+                            evidence.record("relay_installed", 1);
+                            let _ = owner.relay.set(evidence);
                         }
                         true
                     },
@@ -362,6 +401,7 @@ impl Interests {
     pub(crate) fn route_remote(
         &self,
         registrar: &Registrar,
+        project: crate::entity::ProjectId,
         grant: &Subscriber,
         publication: &Publication,
         format: ImportFormat,
@@ -373,6 +413,7 @@ impl Interests {
             return None;
         }
         Some(Remote {
+            project,
             interest: self.reserve(grant, |handle| registrar.prepare(handle))?,
             owner: RemoteOwner {
                 grant: grant.clone(),

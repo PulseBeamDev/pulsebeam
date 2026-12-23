@@ -659,16 +659,15 @@ async fn interest_leases_fence_held_work_and_release_despite_a_full_controller_q
     let registrar = host.registrar().unwrap();
     let handle = NonZeroU64::MIN;
     let target = pulsebeam_core::identity::ConnectionId::new().into();
-    let subscribe = || {
-        registrar.acquire(handle, move |_| {
-            Ok(crate::cluster::fabric::edge::Grant::subscribe(
-                Selector::new("allowed".into(), "data".into(), Some(p))?,
-                target,
-                1,
-                |_| true,
-            ))
-        })
+    let authorize = move |_: crate::cluster::fabric::routing::InterestScope<'_>| {
+        Ok(crate::cluster::fabric::edge::Grant::subscribe(
+            Selector::new("allowed".into(), "data".into(), Some(p))?,
+            target,
+            1,
+            |_| true,
+        ))
     };
+    let subscribe = || registrar.acquire(handle, authorize);
     let mask = || {
         host.router(local)
             .unwrap()
@@ -697,9 +696,12 @@ async fn interest_leases_fence_held_work_and_release_despite_a_full_controller_q
         drop(subscribe().unwrap());
         settle().await;
         assert!(ticket.get().is_none());
-        let first = subscribe().unwrap();
+        let (first, prepared) = registrar.prepare(handle);
+        let directory = prepared.directory();
+        prepared.submit(authorize).unwrap();
         settle().await;
         let original = ticket.get().unwrap();
+        assert_eq!(directory.relay(installed.borrow().as_ref().unwrap()), None);
         assert_eq!(mask(), 1);
         let duplicate = subscribe().unwrap();
         settle().await;

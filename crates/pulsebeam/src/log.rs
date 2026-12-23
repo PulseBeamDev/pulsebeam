@@ -2,7 +2,6 @@
 
 use crate::entity::{ConnectionId, ProjectId, PublicationId, PublicationKey, TrackKind};
 use pulsebeam_core::{auth::TokenId, identity::NodeId};
-use pulsebeam_link::{NetworkId, NodeRouteKey};
 use pulsebeam_proto::state::CloseReason;
 
 const INCIDENT: &str = "pulsebeam::incident";
@@ -88,8 +87,8 @@ pub(crate) struct RelayNode {
 pub(crate) struct RelayEvidence {
     pub(crate) local: RelayNode,
     pub(crate) peer: NodeId,
-    pub(crate) link: NetworkId,
-    pub(crate) label: NodeRouteKey,
+    pub(crate) epoch: u64,
+    pub(crate) label: u64,
     pub(crate) project: ProjectId,
     pub(crate) publication: PublicationKey,
 }
@@ -99,8 +98,8 @@ impl RelayEvidence {
         tracing::info!(target: INCIDENT, event, project = %self.project,
             "pub" = %self.publication.publication_id(), kind = kind_code(self.publication.kind()),
             node = %self.local.node, incarnation = self.local.incarnation,
-            peer = %self.peer, epoch = self.link.epoch(),
-            label = u32::from_be_bytes(self.label.to_bytes()), destinations,
+            peer = %self.peer, epoch = self.epoch,
+            label = self.label, destinations,
             direction = "forward");
     }
 }
