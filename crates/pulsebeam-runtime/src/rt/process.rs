@@ -21,41 +21,6 @@ pub fn block_on<F: Future>(future: F) -> io::Result<F::Output> {
     Ok(runtime.block_on(future))
 }
 
-pub fn tune_control_thread() {
-    #[cfg(unix)]
-    {
-        use thread_priority::{
-            NormalThreadSchedulePolicy, ThreadPriority, ThreadSchedulePolicy, thread_native_id,
-        };
-
-        let current_thread_id = thread_native_id();
-
-        #[cfg(target_os = "linux")]
-        let policy = ThreadSchedulePolicy::Normal(NormalThreadSchedulePolicy::Batch);
-
-        #[cfg(not(target_os = "linux"))]
-        let policy = ThreadSchedulePolicy::Normal(NormalThreadSchedulePolicy::Other);
-
-        let result = thread_priority::set_thread_priority_and_policy(
-            current_thread_id,
-            ThreadPriority::Min,
-            policy,
-        );
-
-        if let Err(e) = result {
-            tracing::warn!("Failed to lower Control Thread priority: {:?}", e);
-        } else {
-            tracing::debug!("Control thread tuned: Minimum Priority");
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        // Fallback for Windows or other non-Unix targets if necessary
-        tracing::debug!("Thread tuning is a no-op on non-Unix platforms.");
-    }
-}
-
 pub fn tune_data_thread(core_id: Option<core_affinity::CoreId>) -> bool {
     #[cfg(target_os = "linux")]
     {

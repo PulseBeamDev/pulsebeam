@@ -25,7 +25,7 @@ pub use executor::{
     WorkerSnapshot,
 };
 pub use managed::{ManagedIo, ManagedService, Service, ServiceKind};
-pub use process::{available_workers, block_on, spare_core, tune_control_thread, tune_data_thread};
+pub use process::{available_workers, block_on, spare_core, tune_data_thread};
 
 pub use tokio::task::JoinSet;
 

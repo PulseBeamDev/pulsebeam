@@ -947,11 +947,6 @@ impl NodeBuilder {
             control_tasks.spawn(ignore(ctx.serve_internal_http(shutdown.child_token())));
         }
 
-        // Lower control priority only after production data threads have been
-        // created, so they do not inherit the control-plane scheduling policy.
-        #[cfg(not(feature = "sim"))]
-        pulsebeam_runtime::rt::tune_control_thread();
-
         let mut controller = ControllerActor::new(
             controller_rng,
             socket_commands,
