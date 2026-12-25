@@ -35,10 +35,10 @@ use crate::tests::{
 mod fabric;
 mod public_rtc;
 mod regional;
+pub(super) use regional::ControlBridge;
 
 enum RoutingFixture<'a> {
     Direct,
-    StaticTransit { workers: usize },
     Regional(&'a mut regional::Fixture),
 }
 
@@ -54,19 +54,23 @@ fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
     let mut sim = crate::tests::common::network(seed, Duration::from_secs(35))
         .hosts([issuer, peer, client])?;
     let root = crate::tests::native_runtime::cluster_dir()?;
-    let nodes = install_nodes(
+    let room = "admission-refinement";
+    let nodes = fabric::install_members(
         &mut sim,
         root.path(),
-        &[issuer, peer],
+        [issuer, peer],
         &[(0, 1)],
         seed,
-        None,
-        RoutingFixture::StaticTransit { workers: WORKERS },
-    )?;
+        room,
+        fabric::Edges {
+            workers: WORKERS,
+            ..Default::default()
+        },
+    )?
+    .identities;
     let witness = Rc::new(RefCell::new(None));
     let capture = witness.clone();
     sim.start(client, async move {
-        let room = "admission-refinement";
         use crate::tests::native_state::WirePeer;
 
         let host = NativeHost::bind(client)?;
@@ -1585,22 +1589,27 @@ fn local_reliable_topic_replacement_and_late_join() -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!("two-worker reliable topic failed: {error:#}"))
 }
 
-pub(super) fn install_provisioned_nodes(
+pub(super) fn install_recovery(
     sim: &mut pulsebeam_sim_net::Driver,
     root: &std::path::Path,
-    ips: &[IpAddr],
-    edges: &[(usize, usize)],
+    ips: [IpAddr; 2],
     seed: u64,
+    room: &str,
+    ownership: tokio::sync::oneshot::Sender<ControlBridge>,
 ) -> anyhow::Result<Vec<(NodeId, NonZeroU64)>> {
-    install_nodes(
+    Ok(fabric::install_members(
         sim,
         root,
         ips,
-        edges,
+        &[(0, 1)],
         seed,
-        None,
-        RoutingFixture::StaticTransit { workers: 1 },
-    )
+        room,
+        fabric::Edges {
+            ownership: Some(ownership),
+            ..Default::default()
+        },
+    )?
+    .identities)
 }
 
 fn install_nodes(
@@ -1625,11 +1634,6 @@ fn install_nodes(
             anyhow::Ok((ip, data_dir, identity, transport, receipts))
         })
         .collect::<anyhow::Result<_>>()?;
-    let relay_images = matches!(routing, RoutingFixture::StaticTransit { .. });
-    let workers = match &routing {
-        RoutingFixture::StaticTransit { workers } => *workers,
-        _ => 1,
-    };
     let mut regional_ports = match &mut routing {
         RoutingFixture::Regional(fixture) => fixture.ports(nodes.len(), edges),
         _ => (0..nodes.len()).map(|_| Vec::new()).collect(),
@@ -1641,8 +1645,6 @@ fn install_nodes(
         })?,
         _ => None,
     };
-    let left_id = nodes[0].2;
-    let viewer_index = nodes.len().saturating_sub(1);
     for (index, (ip, data_dir, identity, credential, receipt_key)) in nodes.iter().enumerate() {
         let ip = *ip;
         let gossip = (ip, 7946).into();
@@ -1674,11 +1676,7 @@ fn install_nodes(
                         role,
                     },
                     regional_control: None,
-                    relay_from: (relay_images
-                        && index != 0
-                        && index != viewer_index
-                        && other == viewer_index)
-                        .then_some(left_id.0),
+                    relay_from: None,
                     protected_egress_bps: protection.map(|plan| plan.egress_bps(index, other)),
                     authority_epoch: [91; 16],
                     receipt_key: receipt_key.clone(),
@@ -1738,8 +1736,7 @@ fn install_nodes(
                 .map(|(remote, roles, cost, lane)| (identities[remote], roles, cost, lane))
                 .collect::<Vec<_>>();
             async move {
-                let builder =
-                    || sfu_node_builder(ip, pulsebeam_runtime::rand::seeded_rng(seed), workers);
+                let builder = || sfu_node_builder(ip, pulsebeam_runtime::rand::seeded_rng(seed), 1);
                 if let Some((reports, restart)) = enrolled {
                     return regional::run_enrolled_fixture_node(
                         index, builder, options, ports, reports, restart,
@@ -1844,6 +1841,11 @@ fn prove_provisioned_cluster(
     .hosts(ips.iter().copied().chain([client_ip]))?;
 
     let room = "provisioned-stage";
+    let setup = fabric::Edges {
+        reorder_ms: std::num::NonZeroU32::new(jitter_ms)
+            .filter(|_| repair != RepairProof::DataEviction),
+        ..Default::default()
+    };
     let fabric::Members {
         identities,
         transit,
@@ -1855,7 +1857,7 @@ fn prove_provisioned_cluster(
             edges,
             seed,
             room,
-            std::num::NonZeroU32::new(jitter_ms),
+            setup,
         )?,
         (_, [(0, 1), (1, 2)]) => fabric::install_members::<3>(
             &mut sim,
@@ -1864,7 +1866,7 @@ fn prove_provisioned_cluster(
             edges,
             seed,
             room,
-            std::num::NonZeroU32::new(jitter_ms).filter(|_| exercise_media_repair),
+            setup,
         )?,
         (_, [(_, _)]) => {
             let mut endpoints: [IpAddr; 2] = ips.as_slice().try_into()?;
@@ -1880,7 +1882,7 @@ fn prove_provisioned_cluster(
                 &[(0, 1)],
                 seed,
                 room,
-                std::num::NonZeroU32::new(jitter_ms),
+                setup,
             )?;
             if reverse {
                 slots.identities.reverse();

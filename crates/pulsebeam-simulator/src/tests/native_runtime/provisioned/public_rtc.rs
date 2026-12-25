@@ -9,10 +9,8 @@ fn public_rtc_regional() -> anyhow::Result<()> {
     fastrand::seed(seed);
     let root = crate::tests::native_runtime::cluster_dir()?;
 
-    let (mut sim, [ingress, egress, client], mut regional) =
-        regional::Fixture::cold_path(seed, root.path())?;
+    let (mut sim, [ingress, _, _, egress, client]) = fabric::chain(seed, root.path(), DATA_ROOM)?;
     sim.start(client, async move {
-        regional.connect();
         tokio::time::timeout(
             Duration::from_secs(12),
             receive_regional(client, ingress, egress),

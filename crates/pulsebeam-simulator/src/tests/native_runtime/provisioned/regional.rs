@@ -190,7 +190,7 @@ struct ControlTally {
     bytes: u64,
 }
 
-pub(super) struct ControlBridge {
+pub(in crate::tests::native_runtime) struct ControlBridge {
     ports: [mpsc::Sender<PeerControl>; 2],
     counts: ControlCounts,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -209,7 +209,7 @@ impl ControlBridge {
         )
     }
 
-    pub(super) fn connect(&mut self) {
+    pub(in crate::tests::native_runtime) fn connect(&mut self) {
         let [left, right] = self.ports.each_ref().map(|port| {
             let (peer, stream) =
                 StreamControl::new_authenticated(NonZeroUsize::new(64 * 1024).unwrap());
@@ -223,7 +223,7 @@ impl ControlBridge {
         )));
     }
 
-    async fn disconnect(&mut self) {
+    pub(in crate::tests::native_runtime) async fn disconnect(&mut self) {
         let task = self.task.take().unwrap();
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());

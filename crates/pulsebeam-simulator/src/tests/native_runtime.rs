@@ -714,12 +714,15 @@ fn native_joined_recovery_cannot_preempt_the_live_issuer() {
         .hosts([issuer_ip, receiver_ip, client_ip])
         .expect("valid simulation topology");
     let root = cluster_dir().unwrap();
-    let nodes = provisioned::install_provisioned_nodes(
+    let room = "native-failover";
+    let (tx, ownership) = tokio::sync::oneshot::channel();
+    let nodes = provisioned::install_recovery(
         &mut sim,
         root.path(),
-        &[issuer_ip, receiver_ip],
-        &[(0, 1)],
+        [issuer_ip, receiver_ip],
         seed,
+        room,
+        tx,
     )
     .unwrap();
     let ready = pulsebeam::sim_metrics::watch_bootstrap(nodes[1]);
@@ -730,7 +733,8 @@ fn native_joined_recovery_cannot_preempt_the_live_issuer() {
         tokio::time::timeout(Duration::from_secs(3), ready)
             .await
             .map_err(|_| anyhow::anyhow!("receiver never installed its issuer checkpoint"))??;
-        let keys = prove_joined_recovery(client_ip, issuer_ip, receiver_ip).await?;
+        let keys = prove_joined_recovery(client_ip, issuer_ip, receiver_ip, room, ownership.await?)
+            .await?;
         *client_witness.lock().unwrap() = Some(keys);
         Ok(())
     })
@@ -822,8 +826,9 @@ async fn prove_joined_recovery(
     client_ip: IpAddr,
     issuer_ip: IpAddr,
     receiver_ip: IpAddr,
+    room: &str,
+    mut ownership: provisioned::ControlBridge,
 ) -> anyhow::Result<serde_json::Value> {
-    let room = "native-failover";
     let same_project = pulsebeam::entity::ProjectRoomKey {
         project: *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID,
         room: RoomId::new(room)?,
@@ -998,6 +1003,9 @@ async fn prove_joined_recovery(
         .await
         .context("initial WAN DATA probe")?;
     pulsebeam_sim_net::set_pair(issuer_ip, receiver_ip, pulsebeam_sim_net::Path::Partitioned)?;
+    // Membership receipts use a separate authenticated carrier. A Fabric
+    // outage alone does not retire the application source.
+    ownership.disconnect().await;
     let bound = feed.state();
     anyhow::ensure!(bound.source_track_id.as_deref() == Some(initial_id.as_str()));
 
@@ -1027,6 +1035,7 @@ async fn prove_joined_recovery(
         )
     })??;
     pulsebeam_sim_net::set_pair(issuer_ip, receiver_ip, pulsebeam_sim_net::Path::Open)?;
+    ownership.connect();
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let state = feed_updates

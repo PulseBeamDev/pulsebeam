@@ -36,8 +36,38 @@ pub(super) fn install_pair(
     seed: u64,
     room: &str,
 ) -> anyhow::Result<()> {
-    install_members(sim, root, ips, &[(0, 1)], seed, room, None)?;
+    install_members(sim, root, ips, &[(0, 1)], seed, room, Edges::default())?;
     Ok(())
+}
+
+pub(super) fn chain(
+    seed: u64,
+    root: &std::path::Path,
+    room: &str,
+) -> anyhow::Result<(pulsebeam_sim_net::Driver, [IpAddr; 5])> {
+    let subnet = reserve_subnet();
+    let hosts @ [source, a, b, sink, _] = [1, 2, 3, 4, 5].map(|host| subnet_ip(subnet, host));
+    let latency = Duration::from_millis(5);
+    let mut sim = pulsebeam_sim_net::Config {
+        seed,
+        stop: Duration::from_secs(24),
+        latency: latency..=latency,
+        ..Default::default()
+    }
+    .hosts(hosts)?;
+    install_members(
+        &mut sim,
+        root,
+        [source, a, b, sink],
+        &[(0, 1), (1, 2), (2, 3)],
+        seed,
+        room,
+        Edges {
+            regions: (1..=3).map(|id| NonZeroU64::new(id).unwrap()).collect(),
+            ..Default::default()
+        },
+    )?;
+    Ok((sim, hosts))
 }
 
 pub(super) type Transit =
@@ -45,6 +75,24 @@ pub(super) type Transit =
 pub(super) struct Members {
     pub identities: Vec<(super::NodeId, NonZeroU64)>,
     pub transit: Vec<Transit>,
+}
+
+pub(super) struct Edges {
+    pub workers: usize,
+    pub regions: Vec<NonZeroU64>,
+    pub reorder_ms: Option<std::num::NonZeroU32>,
+    pub ownership: Option<tokio::sync::oneshot::Sender<super::ControlBridge>>,
+}
+
+impl Default for Edges {
+    fn default() -> Self {
+        Self {
+            workers: 1,
+            regions: vec![],
+            reorder_ms: None,
+            ownership: None,
+        }
+    }
 }
 
 /// The first and last members own the SDK edges. Their independent receipt
@@ -56,14 +104,19 @@ pub(super) fn install_members<const N: usize>(
     edges: &[(usize, usize)],
     seed: u64,
     room: &str,
-    reorder_ms: Option<std::num::NonZeroU32>,
+    setup: Edges,
 ) -> anyhow::Result<Members> {
     use pulsebeam::cluster::{Deployment, MembershipOptions, ReceiptPeer};
     use pulsebeam_core::auth::{ApiSigningKey, DEVELOPMENT_PROJECT_ID};
 
     let last = N.checked_sub(1).filter(|&i| i != 0).unwrap();
     let dirs = std::array::from_fn(|i| root.join(format!("member-{i}")));
-    let configs = simulated_region(dirs.each_ref().map(std::path::PathBuf::as_path), ips, edges)?;
+    let configs = pulsebeam::cluster::fabric::session::fixture::simulated_regions(
+        dirs.each_ref().map(std::path::PathBuf::as_path),
+        ips,
+        edges,
+        &setup.regions,
+    )?;
     let slots = configs.each_ref().map(|(_, boot)| {
         (
             boot.node_id(),
@@ -75,7 +128,13 @@ pub(super) fn install_members<const N: usize>(
     });
     let keys = [11, 12].map(|n| ApiSigningKey::from_seed([n; 32]));
     let (bridge, ports) = super::regional::ControlBridge::pair();
-    let mut bridge = Some(bridge);
+    let Edges {
+        workers,
+        reorder_ms,
+        ownership,
+        regions: _,
+    } = setup;
+    let mut bridge = Some((bridge, ownership));
     let mut ports = ports.into_iter();
     let mut transit = vec![];
     let room = ProjectRoomKey {
@@ -155,11 +214,20 @@ pub(super) fn install_members<const N: usize>(
                         .await
                         .map_err(Into::into);
                 };
-                if let Some(bridge) = &mut bridge {
-                    bridge.connect();
-                }
-                let node =
-                    super::sfu_node_builder(ips[i], pulsebeam_runtime::rand::seeded_rng(seed), 1);
+                let _ownership = bridge.take().and_then(|(mut lane, control)| {
+                    lane.connect();
+                    if let Some(tx) = control {
+                        assert!(tx.send(lane).is_ok());
+                        None
+                    } else {
+                        Some(lane)
+                    }
+                });
+                let node = super::sfu_node_builder(
+                    ips[i],
+                    pulsebeam_runtime::rand::seeded_rng(seed),
+                    workers,
+                );
                 node.run_sim_edge(
                     options,
                     config,

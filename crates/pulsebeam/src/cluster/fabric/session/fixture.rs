@@ -228,7 +228,11 @@ pub(crate) async fn loopback_config(
         Id(NonZeroU64::new(2).context("second router")?),
     )
     .await?;
-    let [(mut a, first), (mut b, second)] = configured(dirs, vec![path])?;
+    let [(mut a, first), (mut b, second)] = configured(
+        dirs,
+        vec![path],
+        vec![(0, NonZeroU64::MIN), (1, NonZeroU64::MIN)],
+    )?;
     a.roster.namespaces = vec![namespace];
     if gateway_origin {
         let name = "application.test".to_owned();
@@ -270,6 +274,23 @@ pub fn simulated_region<const N: usize>(
     ips: [std::net::IpAddr; N],
     edges: &[(usize, usize)],
 ) -> Result<[Configured; N]> {
+    simulated_regions(dirs, ips, edges, &[])
+}
+
+/// Each link belongs to one region. A member incident to links from two
+/// regions hosts distinct routers, with one boot and two TLS identities.
+#[cfg(feature = "sim")]
+pub fn simulated_regions<const N: usize>(
+    dirs: [&Path; N],
+    ips: [std::net::IpAddr; N],
+    edges: &[(usize, usize)],
+    regions: &[NonZeroU64],
+) -> Result<[Configured; N]> {
+    anyhow::ensure!(
+        regions.is_empty() || regions.len() == edges.len(),
+        "region per link"
+    );
+    let mut slots = (0..N).map(|i| (i, None)).collect::<Vec<_>>();
     let mut links = Vec::new();
     let mut ports = (7443..u16::MAX).step_by(2);
     for &(a, b) in edges {
@@ -280,35 +301,95 @@ pub fn simulated_region<const N: usize>(
                 port,
             ))
         };
+        anyhow::ensure!(a < N && b < N, "fixture member");
+        let area = regions.get(links.len()).copied().unwrap_or(NonZeroU64::MIN);
+        let mut slot = |index: usize| {
+            if let Some(router) = slots
+                .iter()
+                .position(|&(owner, region)| owner == index && region.is_none_or(|r| r == area))
+            {
+                slots.get_mut(router).context("logical router")?.1 = Some(area);
+                fixture_id(router)
+            } else {
+                let router = slots.len();
+                slots.push((index, Some(area)));
+                fixture_id(router)
+            }
+        };
         links.push(link(
-            [fixture_id(a)?, fixture_id(b)?],
+            [slot(a)?, slot(b)?],
             [endpoint(a)?, endpoint(b)?],
             [port.checked_add(1).context("UDP port")?; 2],
         )?);
     }
-    configured(dirs, links)
+    configured(
+        dirs,
+        links,
+        slots
+            .into_iter()
+            .map(|(i, area)| (i, area.unwrap_or(NonZeroU64::MIN)))
+            .collect(),
+    )
 }
 
 #[cfg(any(feature = "sim", not(feature = "cluster-tests")))]
-fn configured<const N: usize>(dirs: [&Path; N], links: Vec<Link>) -> Result<[Configured; N]> {
+fn configured<const N: usize>(
+    dirs: [&Path; N],
+    links: Vec<Link>,
+    slots: Vec<(usize, NonZeroU64)>,
+) -> Result<[Configured; N]> {
     use crate::cluster::{MemberBoot, fabric::provision::MemberConfig, identity::Identity as Boot};
     let mut boots = Vec::new();
-    let mut members = Vec::new();
-    for (index, dir) in dirs.into_iter().enumerate() {
-        let boot = MemberBoot(Boot::allocate(dir)?);
-        members.push((fixture_id(index)?, boot.node_id(), dir));
-        boots.push(boot);
+    for dir in dirs {
+        boots.push(MemberBoot(Boot::allocate(dir)?));
     }
+    let paths = slots
+        .iter()
+        .enumerate()
+        .map(|(router, &(index, _))| {
+            let dir = dirs.get(index).context("fixture member")?;
+            if index == router {
+                return Ok(dir.to_path_buf());
+            }
+            let path = dir.join(format!("router-{router}"));
+            std::fs::create_dir_all(&path)?;
+            Ok(path)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let members = slots
+        .iter()
+        .zip(&paths)
+        .enumerate()
+        .map(|(router, (&(index, _), path))| {
+            Ok((
+                fixture_id(router)?,
+                boots.get(index).context("fixture member")?.node_id(),
+                path.as_path(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let (mut roster, files) = region(&members, links, false)?;
     roster.declarations = NonZeroUsize::new(2).context("duplex publications")?;
+    let mut credentials = std::array::from_fn::<_, N, _>(|_| Vec::new());
+    for ((router, (index, area)), input) in roster.routers.iter_mut().zip(slots).zip(files) {
+        router.region = area;
+        router.edge = router.id == fixture_id(index)?;
+        if !router.edge {
+            roster.gateways.push([fixture_id(index)?, router.id]);
+        }
+        credentials
+            .get_mut(index)
+            .context("fixture member")?
+            .push(input);
+    }
     boots
         .into_iter()
-        .zip(files)
-        .map(|(boot, input)| {
+        .zip(credentials)
+        .map(|(boot, credentials)| {
             (
                 MemberConfig {
                     roster: roster.clone(),
-                    credentials: vec![input],
+                    credentials,
                 },
                 boot,
             )
