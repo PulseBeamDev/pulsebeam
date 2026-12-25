@@ -80,6 +80,8 @@ pub(super) struct Members {
 pub(super) struct Edges {
     pub workers: usize,
     pub regions: Vec<NonZeroU64>,
+    pub additional_edges: Vec<usize>,
+    pub foreign_registry: Option<(usize, pulsebeam_core::auth::KeyRegistry)>,
     pub reorder_ms: Option<std::num::NonZeroU32>,
     pub ownership: Option<tokio::sync::oneshot::Sender<super::ControlBridge>>,
 }
@@ -89,6 +91,8 @@ impl Default for Edges {
         Self {
             workers: 1,
             regions: vec![],
+            additional_edges: vec![],
+            foreign_registry: None,
             reorder_ms: None,
             ownership: None,
         }
@@ -126,28 +130,66 @@ pub(super) fn install_members<const N: usize>(
                 .unwrap(),
         )
     });
-    let keys = [11, 12].map(|n| ApiSigningKey::from_seed([n; 32]));
-    let (bridge, ports) = super::regional::ControlBridge::pair();
     let Edges {
         workers,
         reorder_ms,
         ownership,
-        regions: _,
+        additional_edges,
+        foreign_registry,
+        ..
     } = setup;
-    let mut bridge = Some((bridge, ownership));
-    let mut ports = ports.into_iter();
+    let mut peers = std::array::from_fn::<_, N, _>(|_| Vec::new());
+    let mut lanes = Vec::new();
+    let issuer = ApiSigningKey::from_seed([11; 32]);
+    for (index, member) in std::iter::once(last).chain(additional_edges).enumerate() {
+        anyhow::ensure!(
+            member > 0 && member < N && peers[member].is_empty(),
+            "invalid SDK edge"
+        );
+        let key = ApiSigningKey::from_seed([u8::try_from(12 + index)?; 32]);
+        let (lane, [left, right]) = super::regional::ControlBridge::pair();
+        lanes.push(lane);
+        for (a, b, local, remote, port) in [
+            (0, member, &issuer, &key, left),
+            (member, 0, &key, &issuer, right),
+        ] {
+            peers[a].push((
+                ReceiptPeer {
+                    local: slots[a],
+                    remote: slots[b],
+                    authority_epoch: [91; 16],
+                    receipt_key: local.clone(),
+                    peer_receipt_key: remote.public_key(),
+                },
+                pulsebeam::node::OwnershipPort::Exact(port),
+            ));
+        }
+    }
+    let applications = peers.each_ref().map(|p| !p.is_empty());
+    let mut bridges = Some((lanes, ownership));
     let mut transit = vec![];
     let room = ProjectRoomKey {
         project: *DEVELOPMENT_PROJECT_ID,
         room: RoomId::new(room).unwrap(),
     };
-    for (i, (mut config, boot)) in configs.into_iter().enumerate() {
+    let mut namespaces = vec![room.fabric_namespace()];
+    if let Some((_, registry)) = &foreign_registry {
+        namespaces.push(
+            ProjectRoomKey {
+                project: registry.project_id(),
+                ..room
+            }
+            .fabric_namespace(),
+        );
+        namespaces.sort();
+    }
+    for (i, ((mut config, boot), ports)) in configs.into_iter().zip(peers).enumerate() {
         let member = boot.node_id();
         drop(boot);
         for (router, entry) in config.roster.routers.iter_mut().enumerate() {
-            entry.edge = router == 0 || router == last;
+            entry.edge = applications.get(router) == Some(&true);
         }
-        config.roster.namespaces = vec![room.fabric_namespace()];
+        config.roster.namespaces = namespaces.clone();
         config.roster.interests = NonZeroUsize::new(16).unwrap();
         config.roster.declarations = NonZeroUsize::new(8).unwrap();
         for (n, link) in config.roster.links.iter_mut().enumerate() {
@@ -166,17 +208,12 @@ pub(super) fn install_members<const N: usize>(
             seeds: vec![],
             data_dir: dirs[i].clone(),
         };
-        let edge = (i == 0 || i == last).then(|| {
-            let port = ports.next().unwrap();
-            let side = usize::from(i == last);
-            let receipt = ReceiptPeer {
-                local: slots[i],
-                remote: slots[last - i],
-                authority_epoch: [91; 16],
-                receipt_key: keys[side].clone(),
-                peer_receipt_key: keys[1 - side].public_key(),
-            };
-            (receipt, port, bridge.take())
+        let edge = (!ports.is_empty()).then(|| {
+            let registry = foreign_registry
+                .as_ref()
+                .filter(|(member, _)| *member == i)
+                .map(|(_, registry)| registry.clone());
+            (ports, bridges.take(), registry)
         });
         let operator = edge.is_none().then(|| {
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -187,7 +224,7 @@ pub(super) fn install_members<const N: usize>(
         sim.serve(ips[i], move || {
             let (config, options, edge, operator) = boot.take().expect("fixed generation");
             async move {
-                let Some((receipt, port, mut bridge)) = edge else {
+                let Some((peers, bridge, registry)) = edge else {
                     let active = Deployment {
                         fabric: config,
                         transit_member: Some(member),
@@ -214,28 +251,35 @@ pub(super) fn install_members<const N: usize>(
                         .await
                         .map_err(Into::into);
                 };
-                let _ownership = bridge.take().and_then(|(mut lane, control)| {
-                    lane.connect();
-                    if let Some(tx) = control {
-                        assert!(tx.send(lane).is_ok());
-                        None
-                    } else {
-                        Some(lane)
-                    }
-                });
-                let node = super::sfu_node_builder(
+                let _ownership = bridge
+                    .map(|(mut lanes, control)| {
+                        for lane in &mut lanes {
+                            lane.connect();
+                        }
+                        if let Some(tx) = control {
+                            anyhow::ensure!(
+                                lanes.len() == 1,
+                                "expected a single controlled ownership lane"
+                            );
+                            anyhow::ensure!(
+                                tx.send(lanes.remove(0)).is_ok(),
+                                "ownership control closed"
+                            );
+                        }
+                        anyhow::Ok(lanes)
+                    })
+                    .transpose()?;
+                let mut node = super::sfu_node_builder(
                     ips[i],
                     pulsebeam_runtime::rand::seeded_rng(seed),
                     workers,
                 );
-                node.run_sim_edge(
-                    options,
-                    config,
-                    vec![(receipt, pulsebeam::node::OwnershipPort::Exact(port))],
-                    CancellationToken::new(),
-                )
-                .await
-                .map_err(Into::into)
+                if let Some(registry) = registry {
+                    node = node.with_key_registry(registry);
+                }
+                node.run_sim_edge(options, config, peers, CancellationToken::new())
+                    .await
+                    .map_err(Into::into)
             }
         })?;
     }

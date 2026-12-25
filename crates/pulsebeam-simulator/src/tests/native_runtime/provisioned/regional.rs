@@ -27,7 +27,6 @@ pub(super) struct Fixture {
     streams: Vec<ControlBridge>,
     hierarchy: Option<Hierarchy>,
     pub(super) protection: Option<ProtectionFixture>,
-    pub(super) foreign_registry: Option<(usize, pulsebeam_core::auth::KeyRegistry)>,
     pub(super) enrollment: Option<recovery::Enrollment>,
 }
 
@@ -91,7 +90,6 @@ impl Fixture {
             costs: vec![std::array::from_fn(|_| SimLinkCost::new(NonZeroU16::MIN)); 3],
             streams: Vec::new(),
             protection: None,
-            foreign_registry: None,
             enrollment,
             hierarchy: Some(Hierarchy {
                 regions: &[
@@ -285,7 +283,6 @@ fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
             .into(),
         streams: Vec::new(),
         protection: None,
-        foreign_registry: None,
         enrollment: None,
         hierarchy: None,
     };
@@ -310,22 +307,27 @@ fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
 
 const REGION_EDGES: [(usize, usize); 2] = [(0, 1), (0, 2)];
 
-fn single_region() -> Fixture {
-    use SimRegionalRole::{Edge, Router};
-
-    Fixture {
-        roles: vec![Router, Edge, Edge],
-        costs: vec![std::array::from_fn(|_| SimLinkCost::new(NonZeroU16::MIN)); REGION_EDGES.len()],
-        streams: Vec::new(),
-        hierarchy: Some(Hierarchy {
-            regions: &[("region", None, &[0, 1, 2])],
-            borders: &[],
-            owner: 0,
-        }),
-        protection: None,
-        foreign_registry: None,
-        enrollment: None,
-    }
+fn install_region(
+    sim: &mut pulsebeam_sim_net::Driver,
+    root: &std::path::Path,
+    ips: [IpAddr; 3],
+    seed: u64,
+    foreign_registry: Option<pulsebeam_core::auth::KeyRegistry>,
+) -> anyhow::Result<()> {
+    super::fabric::install_members(
+        sim,
+        root,
+        ips,
+        &REGION_EDGES,
+        seed,
+        ROOM,
+        super::fabric::Edges {
+            additional_edges: vec![1],
+            foreign_registry: foreign_registry.map(|registry| (2, registry)),
+            ..Default::default()
+        },
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -355,19 +357,8 @@ fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> an
             public_key: *DEVELOPMENT_API_PUBLIC_KEY,
         }],
     )?;
-    let mut fixture = single_region();
-    fixture.foreign_registry = Some((2, registry));
-    install_nodes(
-        &mut sim,
-        root.path(),
-        &ips,
-        &REGION_EDGES,
-        seed,
-        None,
-        RoutingFixture::Regional(&mut fixture),
-    )?;
+    install_region(&mut sim, root.path(), ips, seed, Some(registry))?;
     sim.start(client, async move {
-        fixture.connect();
         let observe = async {
             let (publisher, _) = regional_agent(client, ips[0], "alice", &["join", "publish"])?;
             let source = publish_feed(&publisher).await?;
@@ -612,7 +603,6 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
             borders: &[],
             owner: 0,
         }),
-        foreign_registry: None,
         enrollment: None,
         protection: Some(ProtectionFixture {
             viewer: 3,
@@ -967,7 +957,6 @@ fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
             .collect(),
         streams: Vec::new(),
         protection: None,
-        foreign_registry: None,
         enrollment: None,
         hierarchy: Some(Hierarchy {
             regions: &[

@@ -1693,14 +1693,6 @@ fn install_nodes(
                 .map(|plan| plan.wire_bps),
         };
         let standby = standby.cloned();
-        let registry = match &routing {
-            RoutingFixture::Regional(fixture) => fixture
-                .foreign_registry
-                .as_ref()
-                .filter(|(node, _)| *node == index)
-                .map(|(_, registry)| registry.clone()),
-            _ => None,
-        };
         let link_control = std::cell::RefCell::new(match &mut routing {
             RoutingFixture::Regional(fixture) => fixture
                 .protection
@@ -1722,7 +1714,6 @@ fn install_nodes(
         sim.serve(ip, move || {
             let options = options.clone();
             let standby = standby.clone();
-            let registry = registry.clone();
             let link_control = link_control.borrow_mut().take();
             let enrolled = enrolled.borrow_mut().take();
             let ports = std::mem::take(&mut *ports.borrow_mut())
@@ -1739,9 +1730,6 @@ fn install_nodes(
                     .map_err(Into::into);
                 }
                 let mut node = builder().with_cluster(options);
-                if let Some(registry) = registry {
-                    node = node.with_key_registry(registry);
-                }
                 if let Some(control) = link_control {
                     node = node.with_provisioned_link_control(control);
                 }

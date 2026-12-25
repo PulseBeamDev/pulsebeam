@@ -139,20 +139,10 @@ fn run_program(program: Program) -> anyhow::Result<Option<Failure>> {
     let root = crate::tests::native_runtime::cluster_dir()?;
     let mut sim = crate::tests::common::network(seed, Duration::from_secs(24))
         .hosts(ips.into_iter().chain([client]))?;
-    let mut fixture = single_region();
-    install_nodes(
-        &mut sim,
-        root.path(),
-        &ips,
-        &REGION_EDGES,
-        seed,
-        None,
-        RoutingFixture::Regional(&mut fixture),
-    )?;
+    install_region(&mut sim, root.path(), ips, seed, None)?;
     let failure = Rc::new(RefCell::new(None));
     let observe = Rc::clone(&failure);
     sim.start(client, async move {
-        fixture.connect();
         *observe.borrow_mut() = observe_program(&program, client, ips).await?;
         Ok(())
     })?;
