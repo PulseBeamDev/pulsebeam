@@ -80,8 +80,12 @@ pub(super) struct Members {
 pub(super) struct Edges {
     pub workers: usize,
     pub regions: Vec<NonZeroU64>,
-    pub issuer_control: Option<pulsebeam_runtime::sync::oneshot::Sender<pulsebeam::link::Control>>,
-    pub additional_edges: Vec<usize>,
+    pub control: Option<(
+        usize,
+        pulsebeam_runtime::sync::oneshot::Sender<pulsebeam::link::Control>,
+    )>,
+    pub receivers: Vec<usize>,
+    pub reporting: Option<(NonZeroUsize, std::num::NonZeroU32)>,
     pub foreign_registry: Option<(usize, pulsebeam_core::auth::KeyRegistry)>,
     pub reorder_ms: Option<std::num::NonZeroU32>,
     pub ownership: Option<tokio::sync::oneshot::Sender<super::ControlBridge>>,
@@ -92,8 +96,9 @@ impl Default for Edges {
         Self {
             workers: 1,
             regions: vec![],
-            issuer_control: None,
-            additional_edges: vec![],
+            control: None,
+            receivers: vec![],
+            reporting: None,
             foreign_registry: None,
             reorder_ms: None,
             ownership: None,
@@ -101,7 +106,7 @@ impl Default for Edges {
     }
 }
 
-/// The first and last members own the SDK edges. Their independent receipt
+/// The first member and configured receivers own SDK edges. Their receipt
 /// relationship does not grant the intermediate routers application access.
 pub(super) fn install_members<const N: usize>(
     sim: &mut pulsebeam_sim_net::Driver,
@@ -136,15 +141,18 @@ pub(super) fn install_members<const N: usize>(
         workers,
         reorder_ms,
         ownership,
-        additional_edges,
-        mut issuer_control,
+        mut receivers,
+        mut control,
         foreign_registry,
         ..
     } = setup;
     let mut peers = std::array::from_fn::<_, N, _>(|_| Vec::new());
     let mut lanes = Vec::new();
     let issuer = ApiSigningKey::from_seed([11; 32]);
-    for (index, member) in std::iter::once(last).chain(additional_edges).enumerate() {
+    if receivers.is_empty() {
+        receivers.push(last);
+    }
+    for (index, member) in receivers.into_iter().enumerate() {
         anyhow::ensure!(
             member > 0 && member < N && peers[member].is_empty(),
             "invalid SDK edge"
@@ -202,6 +210,10 @@ pub(super) fn install_members<const N: usize>(
             link.reorder_ms = reorder_ms;
             link.active_ssrcs = NonZeroUsize::new(4).unwrap();
             link.epoch_ssrcs = NonZeroUsize::new(8).unwrap();
+            if let Some((epoch, interval)) = setup.reporting {
+                link.epoch_ssrcs = epoch;
+                link.feedback_ms = interval;
+            }
         }
         let listen = (ips[i], 7946).into();
         let options = MembershipOptions {
@@ -216,7 +228,14 @@ pub(super) fn install_members<const N: usize>(
                 .as_ref()
                 .filter(|(member, _)| *member == i)
                 .map(|(_, registry)| registry.clone());
-            (ports, bridges.take(), registry, issuer_control.take())
+            (
+                ports,
+                bridges.take(),
+                registry,
+                control
+                    .take_if(|(member, _)| *member == i)
+                    .map(|(_, tx)| tx),
+            )
         });
         let operator = edge.is_none().then(|| {
             let (tx, rx) = tokio::sync::oneshot::channel();

@@ -80,7 +80,15 @@ impl<'a> Receiver<'a> {
         payload: &[u8],
         deadline: Instant,
     ) -> anyhow::Result<Option<(u64, Instant)>> {
-        let first = timeout_at(deadline, self.next()).await;
+        // Only the changing branch may be absent. Before declaring it absent,
+        // allow its six WAN hops and both client legs their full 100 ms jitter
+        // bound so a late unit cannot be attributed to the following probe.
+        let latest = if matches!(delivery, Delivery::MayBeAbsent) {
+            deadline - WINDOW + Duration::from_millis(800)
+        } else {
+            deadline
+        };
+        let first = timeout_at(latest, self.next()).await;
         if matches!(delivery, Delivery::Forbidden) {
             anyhow::ensure!(
                 first.is_err(),
@@ -95,7 +103,7 @@ impl<'a> Receiver<'a> {
         let (sequence, data) = first.with_context(|| format!("{} missing unit", self.name))??;
         let at = Instant::now();
         anyhow::ensure!(data == payload, "{} wrong unit at {sequence}", self.name);
-        let extra = timeout_at(deadline, self.next()).await;
+        let extra = timeout_at(deadline.max(at), self.next()).await;
         anyhow::ensure!(extra.is_err(), "{} extra output: {extra:?}", self.name);
         Ok(Some((sequence, at)))
     }

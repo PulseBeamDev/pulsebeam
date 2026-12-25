@@ -283,8 +283,8 @@ fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
         seed,
         ROOM,
         super::fabric::Edges {
-            issuer_control: Some(control),
-            additional_edges: vec![2],
+            control: Some((0, control)),
+            receivers: vec![3, 2],
             ..Default::default()
         },
     )?;
@@ -321,7 +321,7 @@ fn install_region(
         seed,
         ROOM,
         super::fabric::Edges {
-            additional_edges: vec![1],
+            receivers: vec![2, 1],
             foreign_registry: foreign_registry.map(|registry| (2, registry)),
             ..Default::default()
         },
@@ -936,8 +936,6 @@ const SIBLING_EDGES: [(usize, usize); 9] = [
 #[test]
 fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
 -> anyhow::Result<()> {
-    use SimRegionalRole::{Edge, Gateway, Router};
-
     let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
@@ -947,40 +945,39 @@ fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
     let mut sim = crate::tests::common::network(seed, Duration::from_secs(48))
         .hosts(ips.into_iter().chain([client]))?;
     let root = crate::tests::native_runtime::cluster_dir()?;
-    let mut fixture = Fixture {
-        roles: vec![
-            Router, Gateway, Gateway, Gateway, Gateway, Router, Edge, Router,
-        ],
-        costs: (0..SIBLING_EDGES.len())
-            .map(|_| std::array::from_fn(|_| SimLinkCost::new(NonZeroU16::MIN)))
-            .collect(),
-        streams: Vec::new(),
-        protection: None,
-        enrollment: None,
-        hierarchy: Some(Hierarchy {
-            regions: &[
-                ("parent", None, &[2]),
-                ("left", Some("parent"), &[0, 1]),
-                ("right", Some("parent"), &[3, 4, 5, 6, 7]),
-            ],
-            borders: &[(1, 2), (3, 2), (4, 2)],
-            owner: 0,
-        }),
-    };
-    install_nodes(
+    let (control, inspect) = pulsebeam_runtime::sync::oneshot::channel();
+    let members = super::fabric::install_members(
         &mut sim,
         root.path(),
-        &ips,
+        ips,
         &SIBLING_EDGES,
         seed,
-        None,
-        RoutingFixture::Regional(&mut fixture),
+        ROOM,
+        super::fabric::Edges {
+            control: Some((5, control)),
+            receivers: vec![5, 6],
+            // Budget two primary/RTX pairs across four successive trees.
+            reporting: Some((
+                NonZeroUsize::new(16).unwrap(),
+                std::num::NonZeroU32::new(80).unwrap(),
+            )),
+            regions: [1, 2, 2, 2, 3, 3, 3, 3, 3]
+                .map(|area| NonZeroU64::new(area).unwrap())
+                .into(),
+            ..Default::default()
+        },
     )?;
     sim.start(client, async move {
-        fixture.connect();
-        prove_siblings(client, ips, &fixture.costs[6], &mut fixture.streams)
-            .await
-            .map_err(|error| anyhow::anyhow!("{error:#}").into())
+        let control = inspect.await.context("regional control")?;
+        let operators = futures::future::try_join_all(members.transit).await?;
+        prove_siblings(
+            client,
+            ips,
+            control.fabric().context("viewer operator")?,
+            &operators,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:#}").into())
     })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(15))
         .map_err(|error| anyhow::anyhow!("sibling media: {error:#}"))
@@ -989,8 +986,8 @@ fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
 async fn prove_siblings(
     client: IpAddr,
     ips: [IpAddr; 8],
-    direct_cost: &[SimLinkCost; 2],
-    controls: &mut [ControlBridge],
+    viewer_operator: &pulsebeam::cluster::fabric::provision::Operator,
+    controls: &[pulsebeam::cluster::fabric::provision::Operator],
 ) -> anyhow::Result<()> {
     let (publisher, _) = regional_agent(client, ips[0], "alice", &["join", "publish"])?;
     let source = publish_feed(&publisher).await?;
@@ -1074,9 +1071,7 @@ async fn prove_siblings(
         )?;
         3
     };
-    for cost in direct_cost {
-        cost.set(NonZeroU16::new(30).unwrap());
-    }
+    viewer_operator.costs(6, &[(7, 30)]).await?;
     let primary = tokio::time::timeout(Duration::from_secs(5), async {
         for attempt in 0.. {
             let phase = format!("sibling-cost-flip-{attempt}");
@@ -1107,6 +1102,11 @@ async fn prove_siblings(
             .generation
             .context("live sibling viewer B")?,
     );
+    // Distinct publication IDs can break an equal-cost gateway tie differently.
+    // Make the observed DATA route strictly cheaper before adding video.
+    controls[1]
+        .costs(3, &[(if primary == 2 { 5 } else { 4 }, 30)])
+        .await?;
     let (local_viewer, local_runtime) =
         regional_agent(client, ips[0], "local-video-viewer", &["subscribe"])?;
     local_runtime.connect().await?;
@@ -1130,12 +1130,8 @@ async fn prove_siblings(
 
     // Reopen both of the failed gateway's adjacencies, then make it the
     // only viable gateway. Either initial choice must support this round trip.
-    for link in [primary, primary + 2] {
-        let (from, to) = SIBLING_EDGES[link];
-        pulsebeam_sim_net::set_pair(ips[from], ips[to], pulsebeam_sim_net::Path::Open)?;
-        controls[link].connect();
-    }
-    withdraw_sibling_gateway(ips, controls, alternate).await;
+    sibling_gateway(controls, primary, true).await?;
+    sibling_gateway(controls, alternate, false).await?;
     world.warm("rejoin-ready", &[&receiver_a]).await?;
     world
         .probe("rejoined-gateway", &remaining, pattern(primary, [0; 3]))
@@ -1153,13 +1149,30 @@ async fn prove_siblings(
     Ok(())
 }
 
-async fn withdraw_sibling_gateway(ips: [IpAddr; 8], controls: &mut [ControlBridge], border: usize) {
-    for link in [border, border + 2] {
-        let (from, to) = SIBLING_EDGES[link];
-        pulsebeam_sim_net::set_pair(ips[from], ips[to], pulsebeam_sim_net::Path::Partitioned)
-            .expect("registered path");
-        controls[link].disconnect().await;
+async fn sibling_gateway(
+    controls: &[pulsebeam::cluster::fabric::provision::Operator],
+    border: usize,
+    restore: bool,
+) -> anyhow::Result<()> {
+    // Physical gateways 3 and 4 have distinct router IDs on each side.
+    let (parent, child) = match border {
+        2 => (4, 10),
+        3 => (5, 11),
+        _ => anyhow::bail!("not a sibling gateway"),
+    };
+    for (operator, local, remote) in [(&controls[1], 3, parent), (&controls[border], child, 6)] {
+        if restore {
+            let ticket = operator
+                .status(local, remote)
+                .await?
+                .withdrawal
+                .context("inactive gateway")?;
+            operator.restore(ticket, 1232, 1232).await?;
+        } else {
+            operator.disable(local, remote).await?;
+        }
     }
+    Ok(())
 }
 
 async fn prove_video_recovery(
@@ -1167,7 +1180,7 @@ async fn prove_video_recovery(
     local_viewer: &Agent,
     viewer: &Agent,
     ips: [IpAddr; 8],
-    controls: &mut [ControlBridge],
+    controls: &[pulsebeam::cluster::fabric::provision::Operator],
     cut: usize,
 ) -> anyhow::Result<()> {
     use pulsebeam_testdata::QualityVideoSource::{One, Zero};
@@ -1214,6 +1227,19 @@ async fn prove_video_recovery(
         decode_standby_picture(|| local_frames.next(), local_generation, &pictures, 0)
             .await
             .context("establish live publisher video before remote demand")?;
+        let routes = Rc::new(Cell::new([0u32; 2]));
+        let seen = Rc::clone(&routes);
+        let _capture =
+            pulsebeam_runtime::net::shaper::observe_directed_udp(move |from, to, bytes| {
+                if to.ip() == ips[5]
+                    && bytes.get(1).is_some_and(|pt| matches!(pt & 127, 97 | 102))
+                    && let Some(branch) = [ips[3], ips[4]].iter().position(|&ip| ip == from.ip())
+                {
+                    let mut counts = seen.get();
+                    counts[branch] += 1;
+                    seen.set(counts);
+                }
+            });
         let collection = viewer
             .room(ROOM.into())?
             .video(Some(pulsebeam_agent_core::TrackFilter {
@@ -1243,7 +1269,13 @@ async fn prove_video_recovery(
         let before = decode_standby_picture(|| frames.next(), generation, &pictures, 0)
             .await
             .context("decode before border failover")?;
-        withdraw_sibling_gateway(ips, controls, cut).await;
+        let before_cut = routes.take();
+        anyhow::ensure!(
+            before_cut[cut - 2] > 0 && before_cut[3 - cut] == 0,
+            "video used the wrong gateway before cut: {before_cut:?}"
+        );
+        sibling_gateway(controls, cut, false).await?;
+        routes.take();
         // Only post-fault submissions contain this picture; buffered pre-fault output cannot pass.
         selected.set(1);
         decode_standby_picture(|| local_frames.next(), local_generation, &pictures, 1)
@@ -1276,6 +1308,11 @@ async fn prove_video_recovery(
         )
         .await
         .context("decode fresh video on the surviving border")?;
+        let after_cut = routes.get();
+        anyhow::ensure!(
+            after_cut[3 - cut] > 0 && after_cut[cut - 2] == 0,
+            "video used the wrong gateway after cut: {after_cut:?}"
+        );
         if rebound.is_none() {
             anyhow::ensure!(before == after, "active frame stream changed receivers");
         }
