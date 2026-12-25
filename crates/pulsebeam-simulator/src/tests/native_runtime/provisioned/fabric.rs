@@ -80,6 +80,7 @@ pub(super) struct Members {
 pub(super) struct Edges {
     pub workers: usize,
     pub regions: Vec<NonZeroU64>,
+    pub issuer_control: Option<pulsebeam_runtime::sync::oneshot::Sender<pulsebeam::link::Control>>,
     pub additional_edges: Vec<usize>,
     pub foreign_registry: Option<(usize, pulsebeam_core::auth::KeyRegistry)>,
     pub reorder_ms: Option<std::num::NonZeroU32>,
@@ -91,6 +92,7 @@ impl Default for Edges {
         Self {
             workers: 1,
             regions: vec![],
+            issuer_control: None,
             additional_edges: vec![],
             foreign_registry: None,
             reorder_ms: None,
@@ -135,6 +137,7 @@ pub(super) fn install_members<const N: usize>(
         reorder_ms,
         ownership,
         additional_edges,
+        mut issuer_control,
         foreign_registry,
         ..
     } = setup;
@@ -213,7 +216,7 @@ pub(super) fn install_members<const N: usize>(
                 .as_ref()
                 .filter(|(member, _)| *member == i)
                 .map(|(_, registry)| registry.clone());
-            (ports, bridges.take(), registry)
+            (ports, bridges.take(), registry, issuer_control.take())
         });
         let operator = edge.is_none().then(|| {
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -224,7 +227,7 @@ pub(super) fn install_members<const N: usize>(
         sim.serve(ips[i], move || {
             let (config, options, edge, operator) = boot.take().expect("fixed generation");
             async move {
-                let Some((peers, bridge, registry)) = edge else {
+                let Some((peers, bridge, registry, control)) = edge else {
                     let active = Deployment {
                         fabric: config,
                         transit_member: Some(member),
@@ -274,6 +277,9 @@ pub(super) fn install_members<const N: usize>(
                     pulsebeam_runtime::rand::seeded_rng(seed),
                     workers,
                 );
+                if let Some(control) = control {
+                    node = node.with_provisioned_link_control(control);
+                }
                 if let Some(registry) = registry {
                     node = node.with_key_registry(registry);
                 }

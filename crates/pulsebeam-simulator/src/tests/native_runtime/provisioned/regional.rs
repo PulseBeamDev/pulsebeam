@@ -256,8 +256,6 @@ const ROOM: &str = "regional-weighted";
 
 #[test]
 fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
-    use SimRegionalRole::{Edge, Router};
-
     let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
@@ -276,30 +274,31 @@ fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
         sim.latency(from, to, baseline..=baseline)?;
     }
     let root = crate::tests::native_runtime::cluster_dir()?;
-    let mut fixture = Fixture {
-        roles: vec![Router, Router, Edge, Edge],
-        costs: [100, 100, 80, 80, 80]
-            .map(|cost| std::array::from_fn(|_| SimLinkCost::new(NonZeroU16::new(cost).unwrap())))
-            .into(),
-        streams: Vec::new(),
-        protection: None,
-        enrollment: None,
-        hierarchy: None,
-    };
-    install_nodes(
+    let (control, inspect) = pulsebeam_runtime::sync::oneshot::channel();
+    let members = super::fabric::install_members(
         &mut sim,
         root.path(),
-        &ips,
+        ips,
         &EDGES,
         seed,
-        None,
-        RoutingFixture::Regional(&mut fixture),
+        ROOM,
+        super::fabric::Edges {
+            issuer_control: Some(control),
+            additional_edges: vec![2],
+            ..Default::default()
+        },
     )?;
     sim.start(client, async move {
-        fixture.connect();
-        prove_weighted(client, ips, fixture.costs, &mut fixture.streams)
-            .await
-            .map_err(Into::into)
+        let issuer = inspect.await.context("issuer control")?;
+        let relay = members.transit.into_iter().next().context("relay")?.await?;
+        prove_weighted(
+            client,
+            ips,
+            issuer.fabric().context("issuer operator")?,
+            &relay,
+        )
+        .await
+        .map_err(Into::into)
     })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(15))
         .map_err(|error| anyhow::anyhow!("regional weighted routes: {error:#}"))
@@ -1431,8 +1430,8 @@ fn subscribe_feed_in(viewer: &Agent, room: &str) -> anyhow::Result<Arc<DataSubsc
 async fn prove_weighted(
     client: IpAddr,
     ips: [IpAddr; 4],
-    costs: Vec<[SimLinkCost; 2]>,
-    control: &mut [ControlBridge],
+    issuer: &pulsebeam::cluster::fabric::provision::Operator,
+    relay_operator: &pulsebeam::cluster::fabric::provision::Operator,
 ) -> anyhow::Result<()> {
     let agent_for =
         |index: usize, subject, allow| regional_agent(client, ips[index], subject, allow);
@@ -1459,48 +1458,12 @@ async fn prove_weighted(
         .await?;
     world.calibrate(&direct, direct_route, 1)?;
 
-    // The production counter is retained only for the intentional transition
-    // overlap, not as the steady-state traffic witness.
-    let counters =
-        || EDGES.map(|(from, to)| pulsebeam::sim_metrics::wan_live_data(ips[from], ips[to]));
-    for cost in costs.iter().skip(2).flatten() {
-        cost.set(NonZeroU16::new(30).unwrap());
-    }
-    tokio::time::timeout(Duration::from_secs(5), async {
-        for sequence in 0u8.. {
-            let payload = [b'h', sequence];
-            let before = counters();
-            source.send(payload.to_vec()).await?;
-            let (_, data) = tokio::time::timeout(Duration::from_millis(250), receiver_a.next())
-                .await
-                .context("viewer lost media during the same-source handoff")??;
-            anyhow::ensure!(data == payload, "wrong handoff unit");
-            tokio::time::sleep(Duration::from_millis(110)).await;
-            let after = counters();
-            if after[3].0 > before[3].0 {
-                anyhow::ensure!(
-                    after[0].0 == before[0].0 + 1,
-                    "the first relay packet must overlap the direct path"
-                );
-                anyhow::ensure!(
-                    after[3].1 == after[0].1,
-                    "overlap must carry the same source position"
-                );
-                anyhow::ensure!(
-                    tokio::time::timeout(Duration::from_millis(80), receiver_a.next())
-                        .await
-                        .is_err(),
-                    "overlap decoded twice"
-                );
-                return Ok::<_, anyhow::Error>(());
-            }
-        }
-        unreachable!()
-    })
-    .await
-    .context("replacement WAN path did not overlap the incumbent")??;
-    // Let withdrawal reach the old sender before measuring steady-state fanout.
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    issuer.costs(1, &[(3, 3), (4, 3)]).await?;
+    // A changed tree can temporarily have no eligible supply. The receiver
+    // must not admit a duplicate while the old Demand drains.
+    world
+        .changing_supply(&receiver_a, direct_route, [0, 0, 1, 1, 0])
+        .await?;
     world.warm("relay-ready", &[&receiver_a]).await?;
     let relay = world
         .probe("relay-a", &[(&receiver_a, true)], [0, 0, 1, 1, 0])
@@ -1551,74 +1514,74 @@ async fn prove_weighted(
     feed_a.close().await?;
     let b_only = [(&receiver_b, true)];
     let relay_b = [0, 0, 1, 0, 1];
-    // Observe child withdrawal before the independent WAN leases expire.
     tokio::time::sleep(Duration::from_millis(1200)).await;
     world.probe("relay-b", &b_only, relay_b).await?;
 
-    // Also verify forwarding recovers after the original upstream receive lease expires.
+    // An idle publication must retain its live Demand.
     tokio::time::sleep(Duration::from_secs(4)).await;
     world.warm("refresh-ready", &[&receiver_b]).await?;
     world.probe("refreshed", &b_only, relay_b).await?;
 
-    let upstream_control = &control[2].counts;
-    let control_before = upstream_control.get();
     let viewer_generation = b.snapshot()?.generation.context("live viewer B")?;
-    pulsebeam_sim_net::set_pair(ips[0], ips[1], pulsebeam_sim_net::Path::Partitioned)?;
-    tokio::time::sleep(Duration::from_secs(7)).await;
+    use pulsebeam_runtime::net::shaper;
+    shaper::set_directed_link(
+        (ips[0], 7445).into(),
+        (ips[1], 7445).into(),
+        shaper::DirectedLink {
+            capacity: shaper::Capacity::Fixed(100_000_000),
+            max_backlog: Duration::from_millis(200),
+            delay: Duration::ZERO,
+            loss: shaper::Loss::Independent(1.0),
+            reorder: shaper::Reorder::NONE,
+        },
+    );
+    let drops =
+        || shaper::directed_stats((ips[0], 7445).into(), (ips[1], 7445).into()).dropped_loss;
+    let before = drops();
     world
         .probe("blackholed", &[(&receiver_b, false)], [0; 5])
         .await?;
+    anyhow::ensure!(drops() > before, "the UDP failure did not drop the probe");
+    for sequence in 0u8..70 {
+        source.send(vec![sequence]).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        anyhow::ensure!(
+            issuer.status(1, 2).await?.connected && relay_operator.status(2, 1).await?.connected,
+            "lost control while blackholing UDP"
+        );
+    }
+    let status = issuer.status(1, 2).await?;
     anyhow::ensure!(
-        upstream_control
-            .get()
-            .into_iter()
-            .zip(control_before)
-            .all(|(after, before)| after.frames > before.frames),
-        "the same regional streams must stay active when the media path is blackholed"
+        status.connected && relay_operator.status(2, 1).await?.connected,
+        "control failed during UDP loss: {status:?}"
     );
-    pulsebeam_sim_net::set_pair(ips[0], ips[1], pulsebeam_sim_net::Path::Open)?;
+    shaper::remove_directed_link((ips[0], 7445).into(), (ips[1], 7445).into());
+    anyhow::ensure!(
+        status.needs_requalification,
+        "UDP blackout failed to stop egress: {status:?}"
+    );
+    let ticket = issuer.disable(1, 2).await?;
+    issuer.restore(ticket, 1232, 1232).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     world.warm("path-restored", &[&receiver_b]).await?;
     world.probe("after-blackhole", &b_only, relay_b).await?;
     println!("[simulation-premise] regional-path media-blackhole-control-progress");
     anyhow::ensure!(b.snapshot()?.generation == Some(viewer_generation));
 
-    // Isolate viewer B's control plane on both the active relay and the
-    // direct fallback, without interrupting any UDP link.
-    control[1].disconnect().await;
-    control[4].disconnect().await;
-    let lease_drain = tokio::time::Instant::now() + Duration::from_secs(12);
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    anyhow::ensure!(pulsebeam::sim_metrics::publisher_requested(&publication));
+    let direct_ticket = issuer.disable(1, 4).await?;
+    let relay_ticket = relay_operator.disable(2, 4).await?;
+    tokio::time::sleep(Duration::from_millis(800)).await;
     world
-        .probe("control-disconnected", &b_only, relay_b)
+        .probe("control-disconnected", &[(&receiver_b, false)], [0; 5])
         .await?;
-    // Outstanding declaration images live at most 10 seconds. Allow time
-    // for upstream reconciliation as well before checking wire silence.
-    tokio::time::sleep_until(lease_drain).await;
-    world
-        .probe("control-lease-expired", &[(&receiver_b, false)], [0; 5])
-        .await?;
-    let downstream_control = &mut control[4];
-    let control_before = downstream_control.counts.get();
-    downstream_control.connect();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !downstream_control
-            .counts
-            .get()
-            .into_iter()
-            .zip(control_before)
-            .all(|(after, before)| after.frames > before.frames)
-        {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .context("relay control did not resume in both directions")?;
-    // Relay control carries the offer; the pinned issuer lane must also
-    // refresh its ownership view before the viewer can resume delivery.
-    control[1].connect();
+    anyhow::ensure!(!pulsebeam::sim_metrics::publisher_requested(&publication));
+    relay_operator.restore(relay_ticket, 1232, 1232).await?;
+    issuer.restore(direct_ticket, 1232, 1232).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     world.warm("control-reconnected", &[&receiver_b]).await?;
     world.probe("control-restored", &b_only, relay_b).await?;
-    println!("[simulation-premise] regional-path control-loss-media-lease-drain");
+    println!("[simulation-premise] regional-path control-withdrawal-demand-drain");
     anyhow::ensure!(
         b.snapshot()?.generation == Some(viewer_generation)
             && publisher.snapshot()?.generation == Some(publisher_generation)

@@ -431,7 +431,7 @@ class RegionalEvidenceContract(EvidenceFixture):
                                 f"--workspace={self.root}", "--exercise-missing-claim-control"]), redirect_stdout(stdout):
             self.assertEqual(main(), 0)
         self.assertIn("Missing-claim control rejected", stdout.getvalue())
-        self.assertIn("missing reached claim control-loss-media-lease-drain", stdout.getvalue())
+        self.assertIn("missing reached claim control-withdrawal-demand-drain", stdout.getvalue())
         self.assertEqual(archive.read_bytes(), before)
 
     def test_missing_and_extra_owners(self):

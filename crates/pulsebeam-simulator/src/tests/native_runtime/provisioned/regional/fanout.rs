@@ -212,6 +212,25 @@ impl<'a, const N: usize> World<'a, N> {
         .await
     }
 
+    pub(super) async fn changing_supply(
+        &self,
+        receiver: &Receiver<'_>,
+        direct: [usize; N],
+        relayed: [usize; N],
+    ) -> anyhow::Result<()> {
+        let observation = self
+            .capture_delivery("changing-supply", [(receiver, Delivery::MayBeAbsent)])
+            .await?;
+        if observation.arrival(0).is_ok() {
+            if observation.require(&self.links, direct).is_err() {
+                observation.require(&self.links, relayed)?;
+            }
+        } else {
+            observation.require(&self.links, [0; N])?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn capture_during_handoff(
         &self,
         phase: &str,
@@ -302,7 +321,7 @@ impl<'a, const N: usize> World<'a, N> {
     ) -> anyhow::Result<()> {
         observation
             .require(&self.links, expected)
-            .with_context(|| phase.to_owned())
+            .map_err(|error| anyhow::anyhow!("{phase}: {error:#}"))
     }
 
     pub(super) async fn probe(

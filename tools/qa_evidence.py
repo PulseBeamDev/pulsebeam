@@ -402,7 +402,7 @@ REGIONAL_CASE = "tests::native_runtime::provisioned::regional::"
 CATALOG_OWNER = "//crates/pulsebeam:catalog_watch_contract"
 DIRECTED_REPLAY_OWNER = SIM_PACKAGE + "regional_replay_contract"
 MISSING_CLAIM_OWNER = SIM_PACKAGE + "weighted_fanout_replay"
-MISSING_CLAIM_TOKEN = "control-loss-media-lease-drain"
+MISSING_CLAIM_TOKEN = "control-withdrawal-demand-drain"
 
 
 @dataclass(frozen=True)
