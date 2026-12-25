@@ -105,6 +105,7 @@ struct Samples {
     routing_counters: HashMap<String, u64>,
     direct: Option<DirectWindow>,
     fabric_udp_submission_peak: usize,
+    fabric_control: (u64, u64),
     wan_opus_wire_peak: usize,
     active_publishers: std::collections::HashSet<String>,
     wan_live_data: HashMap<(IpAddr, IpAddr), (u64, u64, u32)>,
@@ -614,6 +615,18 @@ pub(crate) fn record_wan_opus_wire_bytes(protected_bytes: usize) {
 
 pub fn wan_opus_wire_peak() -> usize {
     SAMPLES.with_borrow(|samples| samples.wan_opus_wire_peak)
+}
+
+pub(crate) fn record_fabric_control(bytes: usize) {
+    SAMPLES.with_borrow_mut(|samples| {
+        samples.fabric_control.0 += 1;
+        samples.fabric_control.1 += bytes as u64;
+    });
+}
+
+/// Complete outgoing Fabric records and framed bytes before TLS overhead.
+pub fn fabric_control() -> (u64, u64) {
+    SAMPLES.with_borrow(|samples| samples.fabric_control)
 }
 
 pub fn record_routing_counter(name: &'static str) {

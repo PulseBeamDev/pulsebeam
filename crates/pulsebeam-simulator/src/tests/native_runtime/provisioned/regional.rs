@@ -75,15 +75,6 @@ impl Fixture {
         root: &std::path::Path,
         enrollment: Option<recovery::Enrollment>,
     ) -> anyhow::Result<(pulsebeam_sim_net::Driver, [IpAddr; 5], Self)> {
-        Self::cold_path_configured(seed, root, enrollment, Duration::from_secs(24))
-    }
-
-    fn cold_path_configured(
-        seed: u64,
-        root: &std::path::Path,
-        enrollment: Option<recovery::Enrollment>,
-        duration: Duration,
-    ) -> anyhow::Result<(pulsebeam_sim_net::Driver, [IpAddr; 5], Self)> {
         use SimRegionalRole::{Gateway, Router};
         let mut fixture = Self {
             roles: vec![Router, Gateway, Gateway, Router],
@@ -106,7 +97,7 @@ impl Fixture {
         let latency = Duration::from_millis(5);
         let mut sim = pulsebeam_sim_net::Config {
             seed,
-            stop: duration,
+            stop: Duration::from_secs(24),
             latency: latency..=latency,
             ..Default::default()
         }
@@ -180,17 +171,8 @@ impl Fixture {
     }
 }
 
-type ControlCounts = Rc<Cell<[ControlTally; 2]>>;
-
-#[derive(Clone, Copy, Default)]
-struct ControlTally {
-    frames: u64,
-    bytes: u64,
-}
-
 pub(in crate::tests::native_runtime) struct ControlBridge {
     ports: [mpsc::Sender<PeerControl>; 2],
-    counts: ControlCounts,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -200,7 +182,6 @@ impl ControlBridge {
         (
             Self {
                 ports: [a, b],
-                counts: ControlCounts::default(),
                 task: None,
             },
             [left, right],
@@ -214,11 +195,7 @@ impl ControlBridge {
             assert!(port.try_send(peer).is_ok());
             stream
         });
-        self.task = Some(tokio::task::spawn_local(bridge(
-            left,
-            right,
-            self.counts.clone(),
-        )));
+        self.task = Some(tokio::task::spawn_local(bridge(left, right)));
     }
 
     pub(in crate::tests::native_runtime) async fn disconnect(&mut self) {
@@ -228,25 +205,15 @@ impl ControlBridge {
     }
 }
 
-async fn bridge(mut left: StreamControl, mut right: StreamControl, counts: ControlCounts) {
-    let forwarded = |direction: usize, bytes: usize| {
-        let mut next = counts.get();
-        next[direction].frames += 1;
-        next[direction].bytes += bytes as u64;
-        counts.set(next);
-    };
+async fn bridge(mut left: StreamControl, mut right: StreamControl) {
     let (from_left, to_left) = left.directions();
     let (from_right, to_right) = right.directions();
     tokio::select! {
         () = async { while let Some((bytes, _)) = from_left.recv().await {
-            let size = bytes.len();
             if to_right.send(bytes).await.is_err() { break; }
-            forwarded(0, size);
         } } => {},
         () = async { while let Some((bytes, _)) = from_right.recv().await {
-            let size = bytes.len();
             if to_left.send(bytes).await.is_err() { break; }
-            forwarded(1, size);
         } } => {},
     }
 }

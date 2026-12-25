@@ -5,6 +5,7 @@ use super::*;
 const ROOM_LIMIT: usize = 1_000_000;
 const DEFAULT_ROOMS: usize = 16;
 const WAVE_SIZE: usize = 256;
+const BATCH: usize = 16;
 const WAIT: Duration = Duration::from_secs(5);
 const WITNESS_LIFETIME: Duration = Duration::from_secs(86_400);
 
@@ -16,11 +17,39 @@ fn sparse_regional_rooms_isolate_catalog_and_delivery_under_churn() -> anyhow::R
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let root = crate::tests::native_runtime::cluster_dir()?;
-    let (mut sim, [origin, _, _, edge, client], mut fixture) =
-        Fixture::cold_path_configured(seed, root.path(), None, duration)?;
+    // Keep each native host within its socket budget without reducing the
+    // number of simultaneous rooms or sharing the stable viewer's transport.
+    let subnet = reserve_subnet();
+    let clients = (1..=u8::try_from(rooms.min(WAVE_SIZE).div_ceil(BATCH))?)
+        .map(|i| subnet_ip(subnet, i))
+        .collect::<Vec<_>>();
+    let (mut sim, [origin, _, _, edge, client]) =
+        super::super::fabric::chain_for(seed, root.path(), ROOM, duration, &clients)?;
+    let mut batches = Vec::new();
+    for host in clients {
+        let (tx, mut rx) = mpsc::channel::<Batch>(1);
+        batches.push(tx);
+        sim.start(host, async move {
+            let key = pulsebeam_server::insecure_dev_api_key()?;
+            while let Some(batch) = rx.recv().await {
+                let live = try_join_all(
+                    batch
+                        .rooms
+                        .map(|room| join_tiny_room(host, edge, &key, room)),
+                )
+                .await?;
+                let _ = batch.ready.send(());
+                batch.release.await?;
+                for agent in live {
+                    agent.close().await?;
+                }
+                let _ = batch.drained.send(());
+            }
+            Ok(())
+        })?;
+    }
     sim.start(client, async move {
-        fixture.connect();
-        exercise(client, origin, edge, &fixture.streams, rooms)
+        exercise(client, origin, edge, rooms, &batches)
             .await
             .map_err(Into::into)
     })?;
@@ -58,12 +87,19 @@ async fn join_tiny_room(
     Ok(agent)
 }
 
+struct Batch {
+    rooms: std::ops::Range<usize>,
+    ready: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+    drained: tokio::sync::oneshot::Sender<()>,
+}
+
 async fn exercise(
     client: IpAddr,
     origin: IpAddr,
     edge: IpAddr,
-    streams: &[ControlBridge],
     rooms: usize,
+    batches: &[mpsc::Sender<Batch>],
 ) -> anyhow::Result<()> {
     let key = pulsebeam_server::insecure_dev_api_key()?;
     let publisher = regional_token("alice", &["join", "publish"], &key, ROOM, WITNESS_LIFETIME)?;
@@ -87,14 +123,7 @@ async fn exercise(
         .snapshot()?
         .generation
         .context("scale viewer not connected")?;
-    let control = || {
-        streams
-            .iter()
-            .flat_map(|stream| stream.counts.get())
-            .fold((0, 0), |(frames, bytes), sample| {
-                (frames + sample.frames, bytes + sample.bytes)
-            })
-    };
+    let control = pulsebeam::sim_metrics::fabric_control;
     let delivery = async |stamp: Vec<u8>| {
         source.send(stamp.clone()).await?;
         let actual = tokio::time::timeout(WAIT, expect(&feed, &stamp))
@@ -107,26 +136,50 @@ async fn exercise(
     let started = tokio::time::Instant::now();
     for first in (0..rooms).step_by(WAVE_SIZE) {
         let last = (first + WAVE_SIZE).min(rooms);
-        let mut live = Vec::with_capacity(last - first);
-        for base in (first..last).step_by(16) {
-            let batch = base..(base + 16).min(last);
-            live.extend(
-                try_join_all(batch.map(|room| join_tiny_room(client, edge, &key, room))).await?,
-            );
+        let mut live = Vec::new();
+        for (index, base) in (first..last).step_by(BATCH).enumerate() {
+            let host = batches
+                .get(index)
+                .context("missing client host for room batch")?;
+            let (ready, joined) = tokio::sync::oneshot::channel();
+            let (release, close) = tokio::sync::oneshot::channel();
+            let (drained, done) = tokio::sync::oneshot::channel();
+            host.send(Batch {
+                rooms: base..(base + BATCH).min(last),
+                ready,
+                release: close,
+                drained,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("scale host stopped"))?;
+            joined.await?;
+            live.push((release, done));
         }
         delivery(format!("scale-live-{first}").into_bytes()).await?;
         let (_, listed) = catalog_feed(&watch, 0, |entry| entry.is_some()).await?;
         anyhow::ensure!(listed.as_deref() == Some(publication.as_str()));
-        for agent in live {
-            agent.close().await?;
+        for (release, done) in live {
+            anyhow::ensure!(release.send(()).is_ok(), "scale host stopped");
+            done.await?;
         }
         delivery(format!("scale-drained-{first}").into_bytes()).await?;
     }
     let after = control();
+    let frames = after.0 - before.0;
+    let bytes = after.1 - before.1;
+    // Three duplex sessions, each idle direction sends one six-byte
+    // framed Alive per second. A local join must not export room state.
+    anyhow::ensure!(
+        before.0 >= 6
+            && (started.elapsed() < Duration::from_secs(2) || frames >= 6)
+            && frames <= 6 * (started.elapsed().as_secs() + 1)
+            && bytes == 6 * frames,
+        "unexpected Fabric control during sparse churn: {frames} frames, {bytes} bytes"
+    );
     println!(
         "regional-scale rooms={rooms} control_frames={} control_bytes={} elapsed_us={} peak_rss_kib={}",
-        after.0 - before.0,
-        after.1 - before.1,
+        frames,
+        bytes,
         started.elapsed().as_micros(),
         peak_rss_kib()?
     );

@@ -45,16 +45,26 @@ pub(super) fn chain(
     root: &std::path::Path,
     room: &str,
 ) -> anyhow::Result<(pulsebeam_sim_net::Driver, [IpAddr; 5])> {
+    chain_for(seed, root, room, Duration::from_secs(24), &[])
+}
+
+pub(super) fn chain_for(
+    seed: u64,
+    root: &std::path::Path,
+    room: &str,
+    stop: Duration,
+    extra_clients: &[IpAddr],
+) -> anyhow::Result<(pulsebeam_sim_net::Driver, [IpAddr; 5])> {
     let subnet = reserve_subnet();
     let hosts @ [source, a, b, sink, _] = [1, 2, 3, 4, 5].map(|host| subnet_ip(subnet, host));
     let latency = Duration::from_millis(5);
     let mut sim = pulsebeam_sim_net::Config {
         seed,
-        stop: Duration::from_secs(24),
+        stop,
         latency: latency..=latency,
         ..Default::default()
     }
-    .hosts(hosts)?;
+    .hosts(hosts.into_iter().chain(extra_clients.iter().copied()))?;
     install_members(
         &mut sim,
         root,

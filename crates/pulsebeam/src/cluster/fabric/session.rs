@@ -289,6 +289,8 @@ async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), body: Body) -> Resu
     let frame = encode(body).map_err(|e| anyhow::anyhow!("invalid outbound record: {e:?}"))?;
     stream.write_all(&frame).await?;
     stream.flush().await?;
+    #[cfg(feature = "sim")]
+    crate::sim_metrics::record_fabric_control(frame.len());
     Ok(())
 }
 

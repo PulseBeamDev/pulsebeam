@@ -142,11 +142,7 @@ fn connect(
     let (ba, b_stream) = StreamControl::new_authenticated(capacity);
     a.ports[a_port].1.try_send((b.boot, ab))?;
     b.ports[b_port].1.try_send((a.boot, ba))?;
-    Ok(tokio::task::spawn_local(bridge(
-        a_stream,
-        b_stream,
-        ControlCounts::default(),
-    )))
+    Ok(tokio::task::spawn_local(bridge(a_stream, b_stream)))
 }
 
 #[test]
