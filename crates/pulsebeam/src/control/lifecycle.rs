@@ -1355,7 +1355,7 @@ impl TrackLifecycle {
                     if let Some(endpoint) = registry.control(grant.connection())
                         && let Some(remote) = self.fabric_subscribers.route_remote(
                             registrar,
-                            track.meta().room.project,
+                            track,
                             &grant,
                             &publication,
                             format,

@@ -425,12 +425,6 @@ impl Entry {
             Phase::Installing(tx, receipt) => match receipt.try_recv() {
                 Err(oneshot::error::TryRecvError::Empty) => (),
                 Ok(true) if tx.is_live() => {
-                    #[cfg(feature = "sim")]
-                    crate::sim_metrics::record_wan_send(
-                        self.route.ack.publication.to_string(),
-                        matches!(self.route.parent, Parent::Publisher { .. }),
-                        tx.cutoff(),
-                    );
                     self.phase = Phase::Installed(tx.clone());
                 }
                 _ => return false,

@@ -105,6 +105,7 @@ pub(crate) struct Remote {
     interest: PreparedInterest,
     publication: Publication,
     pub(crate) format: ImportFormat,
+    stats: Option<crate::track::VideoStats>,
 }
 
 impl Remote {
@@ -122,6 +123,7 @@ impl Remote {
             owner,
             project,
             interest,
+            stats,
             publication,
             format:
                 ImportFormat {
@@ -147,7 +149,17 @@ impl Remote {
                     publication,
                     move |incarnation| {
                         Some(RemoteActor {
-                            import: super::Import::new(&factory, key, emission, incarnation, None)?,
+                            import: super::Import(
+                                factory
+                                    .actor(key, None, true)?
+                                    .receive_publisher(
+                                        emission,
+                                        incarnation,
+                                        None,
+                                        stats.clone().map(super::RefreshSignal::Import),
+                                    )?
+                                    .into(),
+                            ),
                             relay: OnceCell::new(),
                         })
                     },
@@ -401,7 +413,7 @@ impl Interests {
     pub(crate) fn route_remote(
         &self,
         registrar: &Registrar,
-        project: crate::entity::ProjectId,
+        track: &crate::track::Track,
         grant: &Subscriber,
         publication: &Publication,
         format: ImportFormat,
@@ -413,7 +425,11 @@ impl Interests {
             return None;
         }
         Some(Remote {
-            project,
+            project: track.meta().room.project,
+            stats: track.stats().filter(|_| {
+                matches!(publication.profile, pulsebeam_core::fabric::Profile::Opaque)
+                    && format.emission.selects_dd_encoding()
+            }),
             interest: self.reserve(grant, |handle| registrar.prepare(handle))?,
             owner: RemoteOwner {
                 grant: grant.clone(),

@@ -739,6 +739,23 @@ impl PublicationActor {
         incarnation: NonZeroU64,
         initial_sequence: Option<u16>,
     ) -> Option<Publisher> {
+        self.receive_publisher(
+            emission,
+            incarnation,
+            initial_sequence,
+            emission
+                .peer_refresh
+                .then(|| RefreshSignal::Link(Default::default())),
+        )
+    }
+
+    fn receive_publisher(
+        &self,
+        emission: Emission,
+        incarnation: NonZeroU64,
+        initial_sequence: Option<u16>,
+        feedback: Option<RefreshSignal>,
+    ) -> Option<Publisher> {
         self.create_publisher(
             emission,
             Some(incarnation),
@@ -746,9 +763,7 @@ impl PublicationActor {
             emission
                 .portable_bytes
                 .map_or(pulsebeam_core::fabric::MAX_GCM_RTP_BYTES, usize::from),
-            emission
-                .peer_refresh
-                .then(|| RefreshSignal::Link(Default::default())),
+            feedback,
         )
     }
 
@@ -924,6 +939,7 @@ impl RefreshDemand {
 pub(crate) enum RefreshSignal {
     Endpoint(EndpointSignal),
     Link(crate::link::wan_host::RefreshPort),
+    Import(crate::track::VideoStats),
 }
 
 #[allow(
@@ -1430,7 +1446,7 @@ impl Match {
         let refresh = match &self.0.source.0.refresh {
             Some(RefreshSignal::Endpoint(endpoint)) => endpoint,
             Some(RefreshSignal::Link(port)) => return port.request(self),
-            None => return false,
+            Some(RefreshSignal::Import(_)) | None => return false,
         };
         refresh.request(RefreshDemand::Viewer(self.clone()))
     }

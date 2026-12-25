@@ -492,6 +492,28 @@ impl VideoTrack {
 }
 
 impl VideoStats {
+    pub(crate) fn observe_import_ladder(
+        &self,
+        ladder: Option<crate::rtp::monitor::MeasuredTargetLadder>,
+    ) {
+        let snapshot = self.0.load();
+        let &[(encoding, mut stats)] = snapshot.layers.as_slice() else {
+            return;
+        };
+        if stats
+            .spatial_ladder
+            .map(|l| (l.context, l.payload_bps, l.heights, l.fps))
+            == ladder.map(|l| (l.context, l.payload_bps, l.heights, l.fps))
+        {
+            return;
+        }
+        stats.spatial_ladder = ladder;
+        self.0.store(Arc::new(VideoStatsSnapshot {
+            layers: vec![(encoding, stats)],
+            ..Default::default()
+        }));
+    }
+
     pub(crate) fn refresh_wan_video_budget(
         &self,
         incarnation: std::num::NonZeroU64,

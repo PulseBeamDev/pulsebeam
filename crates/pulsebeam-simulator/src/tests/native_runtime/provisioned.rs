@@ -256,13 +256,8 @@ fn prove_provisioned_lite(case: LiteCase) -> anyhow::Result<()> {
         case,
         LiteCase::OpaqueAudio | LiteCase::Layered(..) | LiteCase::NativePackets
     ) {
-        let (sim, [source, a, b, sink, client], fixture) =
-            regional::Fixture::cold_path_with_enrollment(seed, root.path(), None)?;
-        (
-            sim,
-            [source, sink, client],
-            Some((fixture, [source, a, b, sink])),
-        )
+        let (sim, [source, a, b, sink, client]) = fabric::chain(seed, root.path(), "stage")?;
+        (sim, [source, sink, client], Some([source, a, b, sink]))
     } else {
         let (mut sim, hosts) = video_pair(
             seed,
@@ -294,13 +289,12 @@ fn prove_provisioned_lite(case: LiteCase) -> anyhow::Result<()> {
     });
     sim.start(client, async move {
         let path = regional
-            .map(|(mut fixture, nodes)| {
+            .map(|nodes| {
                 pulsebeam_sim_net::set_pair(
                     nodes[0],
                     nodes[3],
                     pulsebeam_sim_net::Path::Partitioned,
                 )?;
-                fixture.connect();
                 anyhow::Ok(crate::tests::lite::paired::Path::regional(
                     client, endpoints, nodes,
                 ))

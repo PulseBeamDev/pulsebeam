@@ -337,6 +337,7 @@ struct Input {
     context: SourceContext,
     frames: Frames,
     pending: Measurement,
+    imported: Option<Box<crate::rtp::monitor::StreamMonitor>>,
 }
 
 impl Input {
@@ -469,9 +470,13 @@ impl Input {
             }
         }
 
-        if let Some(RefreshSignal::Endpoint(feedback)) = feedback
-            && let Some(out) = &feedback.measurements
-        {
+        let endpoint = match feedback {
+            Some(RefreshSignal::Endpoint(feedback)) => {
+                feedback.measurements.as_ref().map(|out| (feedback, out))
+            }
+            _ => None,
+        };
+        if endpoint.is_some() || matches!(feedback, Some(RefreshSignal::Import(_))) {
             let resolved = qualified
                 .as_ref()
                 .filter(|_| matches!(frame, FrameStatus::Resolved(_)));
@@ -486,11 +491,31 @@ impl Input {
                 profile,
                 packet.image.payload().len(),
             );
-            // A slow owner coalesces counters, never packet images or a backlog of observations.
-            match out.try_send(std::mem::take(&mut self.pending)) {
-                Ok(()) => feedback.wake.wake_by_ref(),
-                Err(pulsebeam_queue::TrySendError::Full(pending)) => self.pending = pending,
-                Err(pulsebeam_queue::TrySendError::Closed(_)) => (),
+
+            if let Some(RefreshSignal::Import(stats)) = feedback {
+                // Price the authenticated import once, before local fanout.
+                // Declare carries no ladder and PT 98 has no picture feedback.
+                let monitor = self.imported.get_or_insert_with(|| {
+                    Box::new(crate::rtp::monitor::StreamMonitor::new(
+                        crate::entity::TrackKind::Data,
+                        String::new(),
+                        crate::rtp::monitor::StreamStats::new(false, 0, 0),
+                    ))
+                });
+                let measurement = std::mem::take(&mut self.pending);
+                if let Some(facts) = measurement.structure {
+                    monitor.apply_stream_facts(facts);
+                }
+                monitor.measure_fabric_targets(packet.arrival, measurement.sample);
+                stats.observe_import_ladder(monitor.measured_spatial_ladder());
+            }
+            if let Some((feedback, out)) = endpoint {
+                // A slow owner coalesces counters, never packet images or a backlog of observations.
+                match out.try_send(std::mem::take(&mut self.pending)) {
+                    Ok(()) => feedback.wake.wake_by_ref(),
+                    Err(pulsebeam_queue::TrySendError::Full(pending)) => self.pending = pending,
+                    Err(pulsebeam_queue::TrySendError::Closed(_)) => (),
+                }
             }
         }
         let Some(qualified) = qualified else {

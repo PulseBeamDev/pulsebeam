@@ -791,15 +791,18 @@ pub(in crate::tests) async fn replay(
             "unexpected VP9 capture length"
         );
         picture_offset += CAPTURE_PICTURES;
-        next_cycle = if let Some(at) = encoder
+        next_cycle = if let Some((at, peers)) = encoder
             .as_deref_mut()
             .and_then(|encoder| encoder.resume.take())
         {
             refresh_pending |= pace_until(publisher, source.scope, at).await?;
-            ensure!(
-                pulsebeam::sim_metrics::wan_sends_ready(&source.id, 2),
-                "regional comparison requires both live relays"
-            );
+            for (from, to) in peers {
+                let (count, ..) = pulsebeam::sim_metrics::wan_live_data(from.ip(), to.ip());
+                ensure!(
+                    count > 0 && pulsebeam::sim_metrics::wan_feedback(from.ip(), to.ip()).ccfb > 0,
+                    "no confirmed regional traffic on {from}->{to}: {count} received"
+                );
+            }
             at
         } else {
             cycle_start + Duration::from_millis(1200)

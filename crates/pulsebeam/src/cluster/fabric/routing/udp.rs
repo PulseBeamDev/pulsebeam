@@ -148,6 +148,8 @@ impl Endpoint {
                     else {
                         continue;
                     };
+                    #[cfg(feature = "sim")]
+                    crate::sim_metrics::record_feedback(local.ip(), packet.source.ip(), &report);
                     updates.0.append(&mut changes.0);
                     if !report.observations.is_empty() {
                         updates.0.push(Output::Observed(key, report.observations));

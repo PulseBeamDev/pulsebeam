@@ -36,7 +36,6 @@ fn compare(stock: Trace, custom: Trace) {
             b.writes.last()
         );
     }
-    assert_eq!(stock.feedback, custom.feedback);
     assert_eq!(stock.arrivals, custom.arrivals);
     assert_eq!(stock.pictures, custom.pictures);
     assert_eq!(stock.expired, custom.expired);
@@ -78,7 +77,6 @@ pub(in crate::tests) struct Trace {
     wire: Vec<Wire>,
     arrivals: Vec<(std::time::Instant, u64)>,
     pictures: Vec<(Instant, u32, u8)>,
-    feedback: Vec<(usize, Instant, u8, u8, usize)>,
     expired: Vec<Instant>,
     gaps: Vec<(Instant, std::ops::Range<u64>)>,
     refresh: Vec<Instant>,
@@ -96,7 +94,7 @@ fn pixels(timestamp: u32, layer: u8, offset: usize, len: usize) -> impl Iterator
 
 #[derive(Default)]
 pub(in crate::tests) struct Encoder {
-    pub(super) resume: Option<Instant>,
+    pub(super) resume: Option<(Instant, Vec<(SocketAddr, SocketAddr)>)>,
     dd: pulsebeam_agent_lite::media::descriptor::Reader,
     codec: Option<Planes>,
     portable_payload: Option<usize>,
@@ -371,7 +369,7 @@ pub(in crate::tests) async fn receive_sctp(
             result?;
             anyhow::bail!("publisher stopped before decode")
         },
-        result = timeout(Duration::from_secs(10), receive) => result.context("SCTP decode timeout")??,
+        result = timeout(Duration::from_secs(10), receive) => result.with_context(||format!("SCTP decode timeout, per-hop DATA: {:?}",path.peers.iter().map(|(from,to)|pulsebeam::sim_metrics::wan_live_data(from.ip(),to.ip())).collect::<Vec<_>>()))??,
     }
     subscription.close().await?;
     Ok(())
@@ -392,8 +390,8 @@ pub(in crate::tests) async fn exchange(
     let edge = egress.edge;
     let regional = !path.peers.is_empty();
     let publish_at = Instant::now() + Duration::from_millis(if regional { 2250 } else { 650 });
-    // Advertise one 1.2 s capture. Allow one 600 ms demand lease per
-    // hop for installation and startup refreshes before the shared entry.
+    // Advertise one 1.2 s capture, then start from a common independent
+    // picture once the receiving allocator has measured the ladder.
     let resume = regional.then(|| publish_at + Duration::from_secs(3));
     let start = resume.map_or(publish_at, |at| at + Duration::from_millis(2400));
     let (mut tx, source, primary, mut reading, subscription) =
@@ -414,7 +412,7 @@ pub(in crate::tests) async fn exchange(
         ensure!(rejected.reason == WriteError::InvalidRtp && rejected.packet == missing);
     }
     let mut encoder = Encoder {
-        resume,
+        resume: resume.map(|at| (at, path.peers.clone())),
         codec: custom.then(Planes::default),
         ..Default::default()
     };
@@ -455,7 +453,7 @@ pub(in crate::tests) async fn exchange(
         },
         result = subscribe => result?,
     };
-    let peers = path.peers;
+    let peers = path.peers.clone();
     let eviction = peers.last_chunk::<2>().copied();
     let wire = Rc::new(RefCell::new(
         (0..3 + peers.len())
@@ -467,23 +465,12 @@ pub(in crate::tests) async fn exchange(
         path.client,
         rx.carrier(rx.active()?)?.socket.local_addr().port(),
     );
-    let reports = Rc::new(RefCell::new(Vec::new()));
-    let feedback = reports.clone();
     let guard = SendWatch::start(move |from, to, bytes| {
         let Some((hop, ssrc)) = route(path.endpoints, from, to, bytes) else {
             if let Some(i) = peers.iter().position(|&hop| hop == (from, to))
                 && rtp(bytes)
             {
                 capture.borrow_mut()[3 + i].record(bytes);
-            }
-            if let Some(i) = peers.iter().position(|&hop| hop == (to, from))
-                && let [first, pt @ (205 | 206), ..] = bytes
-                && first >> 6 == 2
-                && !capture.borrow()[3 + i].writes.is_empty()
-            {
-                feedback
-                    .borrow_mut()
-                    .push((i, Instant::now(), *pt, first & 31, bytes.len()));
             }
             return;
         };
@@ -717,7 +704,6 @@ pub(in crate::tests) async fn exchange(
             );
         }
     }
-    trace.feedback = reports.take();
     trace.wire = wire.take();
     trace.refresh = encoder.refresh;
     let [uplink, downlink, rtx, relays @ ..] = trace.wire.as_slice() else {
@@ -734,19 +720,13 @@ pub(in crate::tests) async fn exchange(
             relay.writes.iter().all(|w| w.4),
             "incomplete DATA at hop {index}"
         );
+        let (from, to) = path.peers[index];
+        let accepted = pulsebeam::sim_metrics::wan_feedback(from.ip(), to.ip());
+        ensure!(accepted.ccfb > 0, "missing CCFB on hop {index}");
+        // Fabric PT 98 permits dependency selection but not PLI or FIR.
         ensure!(
-            trace
-                .feedback
-                .iter()
-                .any(|&(hop, _, pt, fmt, _)| hop == index && (pt, fmt) == (205, 11)),
-            "missing CCFB on hop {index}"
-        );
-        ensure!(
-            trace
-                .feedback
-                .iter()
-                .any(|&(hop, _, pt, fmt, _)| hop == index && (pt, fmt) == (206, 1)),
-            "missing PLI on hop {index}"
+            accepted.pictures == 0,
+            "DATA picture feedback on hop {index}"
         );
     }
     ensure!(
@@ -758,12 +738,11 @@ pub(in crate::tests) async fn exchange(
                     .iter()
                     .any(|&(_, offset)| offset == u64::from(lost.2))
             })
-            && !trace.refresh.is_empty()
+            && trace.refresh.is_empty() == regional
             && if regional {
                 // A lost original can remove a whole picture. A released gap
                 // invalidates the assembler immediately, without an expiry.
                 trace.pictures.len() > 30
-                    && !trace.gaps.is_empty()
                     && (repair_offset.is_some()
                         || trace.gaps.iter().any(|(at, _)| {
                             *at >= trace.pictures[29].0

@@ -120,7 +120,6 @@ pub(in crate::tests) struct Path {
 struct Observation {
     endpoints: [[Wire; 2]; 2],
     peers: Vec<[Wire; 2]>,
-    ccfb: Vec<usize>,
 }
 
 impl Path {
@@ -167,11 +166,6 @@ impl Path {
         let peers = self.peers.clone();
         Ok(SendWatch::start(move |from, to, bytes| {
             let mut observed = output.borrow_mut();
-            if let Some(hop) = peers.iter().position(|&path| path == (to, from))
-                && matches!(bytes, [first, 205, ..] if first & 31 == 11)
-            {
-                observed.ccfb[hop] += 1;
-            }
             let Some((hop, ssrc)) = route(endpoints, from, to, bytes) else {
                 if let Some(hop) = peers.iter().position(|&path| path == (from, to))
                     && rtp(bytes)
@@ -516,7 +510,6 @@ async fn compare_audio(
     );
     let wire = Rc::new(RefCell::new(Observation {
         peers: path.peers.iter().map(|_| Default::default()).collect(),
-        ccfb: vec![0; path.peers.len()],
         ..Default::default()
     }));
     for &(from, to) in &path.peers {
@@ -535,11 +528,13 @@ async fn compare_audio(
         );
     }
     let watch = path.observe(destination, [sources.ssrcs, sinks.ssrcs], wire.clone())?;
-    let low_delay = || {
-        ["fabric_wan_opus_intake", "fabric_wan_opus_sent"]
-            .map(pulsebeam::sim_metrics::routing_counter)
-    };
-    let before = low_delay();
+    let admitted = || pulsebeam::sim_metrics::routing_counter("fabric_network_opus_receive");
+    let before = admitted();
+    let prior = path
+        .peers
+        .iter()
+        .map(|(from, to)| pulsebeam::sim_metrics::wan_live_data(from.ip(), to.ip()).0)
+        .collect::<Vec<_>>();
     let start = Instant::now();
     let mut rr = [Vec::new(), Vec::new()];
     let send = async {
@@ -661,18 +656,21 @@ async fn compare_audio(
             "hop {hop}: {stats:?}"
         );
         ensure!(
-            observations.ccfb[hop] > 0,
+            pulsebeam::sim_metrics::wan_feedback(from.ip(), to.ip()).ccfb > 0,
             "no protected feedback on {from}->{to}"
+        );
+        ensure!(
+            pulsebeam::sim_metrics::wan_live_data(from.ip(), to.ip()).0 - prior[hop]
+                == u64::from(COUNT),
+            "wrong DATA admission count on hop {hop}"
         );
         shaper::remove_directed_link(from, to);
     }
-    for (n, initial) in low_delay().into_iter().zip(before) {
-        ensure!(
-            n - initial == u64::from(COUNT) * 2 * path.peers.len() as u64,
-            "wrong low-delay admission or submission count: {}",
-            n - initial
-        );
-    }
+    ensure!(
+        admitted() - before == u64::from(COUNT) * path.peers.len() as u64,
+        "wrong Opus admission count: {}",
+        admitted() - before
+    );
     for (hop, [stock, custom]) in observations
         .endpoints
         .into_iter()

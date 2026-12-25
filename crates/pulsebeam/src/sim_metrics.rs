@@ -109,7 +109,7 @@ struct Samples {
     active_publishers: std::collections::HashSet<String>,
     wan_live_data: HashMap<(IpAddr, IpAddr), (u64, u64, u32)>,
     wan_loss: Option<WanLoss>,
-    wan_sends: HashMap<String, Vec<(bool, pulsebeam_link::BindingCutoff)>>,
+    wan_feedback: HashMap<(IpAddr, IpAddr), WanFeedback>,
     /// Direction of each origin's last forwarded-layer change: `true` for an upgrade.
     last_quality_direction: HashMap<ParticipantId, bool>,
     /// Every downstream estimate as `(elapsed, estimate_bps, desired_bps)`, keyed by the
@@ -255,18 +255,6 @@ struct WanLoss {
     report: WanLossReport,
 }
 
-pub(crate) fn record_wan_send(
-    publication: String,
-    publisher: bool,
-    cutoff: pulsebeam_link::BindingCutoff,
-) {
-    SAMPLES.with_borrow_mut(|samples| {
-        let outputs = samples.wan_sends.entry(publication).or_default();
-        outputs.retain(|(_, previous)| previous.is_live());
-        outputs.push((publisher, cutoff));
-    });
-}
-
 pub(crate) fn publisher_activity(publication: crate::entity::PublicationId, active: bool) {
     SAMPLES.with_borrow_mut(|samples| {
         if active {
@@ -281,20 +269,38 @@ pub fn publisher_requested(publication: &str) -> bool {
     SAMPLES.with_borrow(|samples| samples.active_publishers.contains(publication))
 }
 
-pub fn wan_sends_ready(publication: &str, relays: usize) -> bool {
+#[derive(Default, Debug, Clone, Copy)]
+pub struct WanFeedback {
+    pub ccfb: usize,
+    pub pictures: usize,
+}
+
+pub(crate) fn record_feedback(
+    from: IpAddr,
+    to: IpAddr,
+    report: &pulsebeam_transport::dtls_srtp::wan::fabric::Control,
+) {
+    use pulsebeam_transport::dtls_srtp::wan::fabric::Feedback;
+    SAMPLES.with_borrow_mut(|samples| {
+        let counts = samples.wan_feedback.entry((from, to)).or_default();
+        counts.ccfb += usize::from(
+            report
+                .feedback
+                .iter()
+                .any(|f| matches!(f, Feedback::Metric { .. })),
+        );
+        counts.pictures += report.pictures.len();
+    });
+}
+
+/// Accepted feedback on the reverse path of this media hop.
+pub fn wan_feedback(from: IpAddr, to: IpAddr) -> WanFeedback {
     SAMPLES.with_borrow(|samples| {
-        let mut origin = false;
-        let mut transit = 0;
-        for (publisher, cutoff) in samples.wan_sends.get(publication).into_iter().flatten() {
-            if cutoff.is_live() {
-                if *publisher {
-                    origin = true;
-                } else {
-                    transit += 1;
-                }
-            }
-        }
-        origin && transit >= relays
+        samples
+            .wan_feedback
+            .get(&(from, to))
+            .copied()
+            .unwrap_or_default()
     })
 }
 
@@ -356,15 +362,27 @@ pub(crate) fn fabric_loss(edge: (IpAddr, IpAddr), bytes: &[u8], index: u64) -> b
         let Ok(packet) = pulsebeam_core::packet::RtpPacket::parse(bytes) else {
             return false;
         };
-        let Some(position) = loss
-            .output
-            .filter(|&n| wan_repair::original_position(bytes) == Some(n))
-        else {
+        let Some(position) = wan_repair::original_position(bytes) else {
             return false;
         };
         let [primary, rtx] = pulsebeam_core::fabric::Profile::Opaque
             .payload_types()
             .unwrap();
+        // With no fixed N, choose a repairable parent transmission after
+        // selection. Both hops must subsequently refer to that same N.
+        if loss.output.is_none()
+            && edge == loss.edge
+            && loss.downstream.is_some()
+            && packet.payload_type() == primary
+            && bytes.len().saturating_add(2)
+                <= pulsebeam_core::fabric::canonical::Budget::MAX.bytes()
+        {
+            loss.output = Some(position);
+            loss.report.parent_position = Some(position);
+        }
+        if loss.output != Some(position) {
+            return false;
+        }
         if packet.payload_type() == rtx {
             if loss.downstream.unwrap_or(loss.edge) == edge {
                 loss.report.target_rtx += 1;
