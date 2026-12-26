@@ -6,7 +6,7 @@ use pulsebeam_core::{
     rtp_window::Receipts,
 };
 
-use super::{Dd, Frontier, InputDomain, Packet, RefreshSignal};
+use super::{Dd, Frontier, Packet, RefreshSignal};
 use pulsebeam_runtime::time::Instant;
 use std::{collections::BTreeMap, ops::Range};
 
@@ -195,27 +195,18 @@ pub(crate) struct Measurement {
 struct RepairRange {
     missing: std::ops::Range<u64>,
     frontier: Frontier,
-    parent: Option<super::ParentWindow>,
     expires: pulsebeam_runtime::time::Instant,
 }
-
-mod playout;
 
 #[derive(Default)]
 pub(super) struct History {
     full: Input,
     padding: BTreeMap<u64, Instant>,
-    protected: Option<Box<Input>>,
-    playout: Option<Box<playout::Playout>>,
 }
 
 impl History {
     pub(super) fn expected(&self, packet: &Packet, initial: Option<u16>) -> Option<u64> {
-        let input = match packet.domain() {
-            InputDomain::Full => &self.full,
-            InputDomain::Protected => self.protected.as_deref()?,
-        };
-        input.expected(packet, initial)
+        self.full.expected(packet, initial)
     }
 
     pub(super) fn record_padding(&mut self, position: u64, arrival: Instant) {
@@ -264,24 +255,10 @@ impl History {
         initial: Option<u16>,
         now: Instant,
     ) -> Option<Range<u64>> {
-        if self
-            .playout
-            .as_ref()
-            .is_some_and(|p| p.consecutive_base(packet))
-        {
-            return None;
-        }
         let start = self.expected(packet, initial)?;
         let range = start..packet.position;
         (!range.is_empty() && (packet.remote() || !Self::covers(&self.padding, range.clone(), now)))
             .then_some(range)
-    }
-
-    fn input(&mut self, domain: InputDomain) -> &mut Input {
-        match domain {
-            InputDomain::Full => &mut self.full,
-            InputDomain::Protected => self.protected.get_or_insert_default(),
-        }
     }
 
     pub(super) fn observe(
@@ -292,11 +269,6 @@ impl History {
         origin: &super::Origin,
         now: Instant,
     ) -> Result<(u64, Option<Dd>, bool), ()> {
-        // The first protected observation can open a cold repair range even
-        // though no protected input existed when the reorder check ran.
-        if packet.domain() == InputDomain::Protected {
-            self.protected.get_or_insert_default();
-        }
         let missing = self.gap_before(packet, origin.initial_sequence, now);
         if !packet.remote() && !self.padding.is_empty() {
             if missing.is_none() {
@@ -316,22 +288,11 @@ impl History {
             }
         }
         let (dd, fills_hole) =
-            self.input(packet.domain())
+            self.full
                 .observe(packet, frontier, export_proof, origin, missing)?;
-        let projected = if packet.remote() && packet.image.header().profile == Profile::H264 {
-            self.playout
-                .get_or_insert_default()
-                .admit(packet, dd.as_ref(), frontier, fills_hole)
-                .ok_or(())?
-        } else {
-            packet.position
-        };
-        Ok((projected, dd, fills_hole))
+        Ok((packet.position, dd, fills_hole))
     }
 }
-
-/// Receipts and dependency evidence belong to a single input sequence space.
-/// Multiple parents can protect the same base, but never a full-stream gap.
 #[derive(Default)]
 struct Input {
     seen: Receipts<64>,
@@ -384,11 +345,10 @@ impl Input {
         // A whole-stream repair fills the original output hole. Never let a
         // later omission, replacement or new match change that reservation.
         if late {
-            let range = self.repairs.iter().find(|range| {
-                range.missing.contains(&position)
-                    && packet.arrival < range.expires
-                    && packet.parent_binding() == range.parent
-            });
+            let range = self
+                .repairs
+                .iter()
+                .find(|range| range.missing.contains(&position) && packet.arrival < range.expires);
             if packet.remote() && range.is_none() {
                 return Err(());
             }
@@ -404,7 +364,6 @@ impl Input {
                 return Err(());
             }
             let range = range.ok_or(())?;
-            Packet::limit_parent(packet, range.expires);
             *frontier = (*frontier).min(range.frontier);
             return Ok((None, true));
         }
@@ -414,21 +373,18 @@ impl Input {
         let missing = missing.or_else(|| {
             (high.is_none()
                 && packet.remote()
-                && packet.parent().is_none()
                 && packet.image.header().profile == Profile::Opaque
                 && position != 0)
                 .then(|| position.saturating_sub(super::REORDER_PACKETS as u64)..position)
         });
         if let Some(missing) = missing {
-            let expires = match packet.parent() {
-                Some(_) => packet.repair_deadline(),
-                // A known gap can be filled by authenticated hop repair well
-                // after an individual ingress packet's queue budget expires.
-                None if packet.remote() && high.is_some() => packet.repair_deadline(),
-                None if packet.remote() || origin.initial_sequence.is_some() => {
-                    packet.live_deadline()
-                }
-                _ => None,
+            // Authenticated hop repair may arrive after the packet exposing the hole expires.
+            let expires = if packet.remote() && high.is_some() {
+                packet.repair_deadline()
+            } else if packet.remote() || origin.initial_sequence.is_some() {
+                packet.live_deadline()
+            } else {
+                None
             };
             if let Some(expires) = expires {
                 if self.repairs.len() == super::REORDER_PACKETS {
@@ -437,7 +393,6 @@ impl Input {
                 self.repairs.push_back(RepairRange {
                     missing,
                     frontier: *frontier,
-                    parent: packet.parent_binding(),
                     expires,
                 });
             }

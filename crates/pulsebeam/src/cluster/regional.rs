@@ -33,9 +33,7 @@ use tonic::{
 };
 
 use super::config::read_identity_file;
-use super::{OwnershipTls, REGIONAL_FRAME_BYTES, declarations::Role};
-#[cfg(not(all(test, feature = "cluster-tests")))]
-use super::{RegionTree, RegionalControlConfig};
+use super::{OwnershipTls, REGIONAL_FRAME_BYTES};
 
 #[allow(
     clippy::disallowed_types,
@@ -71,35 +69,15 @@ struct Binding {
 }
 
 impl Binding {
-    fn new(
-        region: &str,
-        local: (Generation, Role),
-        peer: (Generation, Role),
-    ) -> anyhow::Result<Self> {
-        Self::with_regions((region, region), None, local, peer)
-    }
-
-    fn with_regions(
-        regions: (&str, &str),
-        tree: Option<&[u8; 32]>,
-        local: (Generation, Role),
-        peer: (Generation, Role),
-    ) -> anyhow::Result<Self> {
-        let tree = tree.map(|hash| URL_SAFE_NO_PAD.encode(hash));
-        let encode = |region: &str, ((node, generation), role): (Generation, Role)| {
-            let role = role.wire_name();
-            match &tree {
-                Some(tree) => format!("{tree}/{region}/{role}/{node}/{generation}"),
-                None => format!("{region}/{role}/{node}/{generation}"),
-            }
-            .parse()
-        };
+    fn new(roster: [u8; 32], local: Generation, peer: Generation) -> anyhow::Result<Self> {
+        let realm = URL_SAFE_NO_PAD.encode(roster);
+        let encode =
+            |(node, generation): Generation| format!("{realm}/{node}/{generation}").parse();
         Ok(Self {
-            local: encode(regions.0, local)?,
-            peer: encode(regions.1, peer)?,
+            local: encode(local)?,
+            peer: encode(peer)?,
         })
     }
-
     fn matches(&self, metadata: &MetadataMap) -> bool {
         metadata.get_bin(BOOT).is_none()
             && metadata.get(ORIGIN) == Some(&self.peer)
@@ -274,42 +252,10 @@ impl OwnershipChannel {
             peer_leaf,
         })
     }
-
-    #[cfg(not(all(test, feature = "cluster-tests")))]
-    async fn prepare(config: OwnershipTls) -> anyhow::Result<Self> {
-        task::spawn_blocking(move || Self::load(config)).await?
-    }
 }
 
 #[cfg(not(all(test, feature = "cluster-tests")))]
 impl Adjacency {
-    pub(crate) async fn open(
-        config: RegionalControlConfig,
-        local: Generation,
-        peer: Generation,
-        tree: Option<&RegionTree>,
-    ) -> anyhow::Result<Self> {
-        let initiator = local.0 < peer.0;
-        let identities = ((local, config.role), (peer, config.peer_role));
-        let binding = if let Some(tree) = tree {
-            let scope = config.scoped(tree, local, peer)?;
-            Binding::with_regions(
-                (scope.local_region, scope.peer_region),
-                Some(tree.fingerprint()),
-                identities.0,
-                identities.1,
-            )?
-        } else {
-            Binding::new(&config.region, identities.0, identities.1)?
-        };
-        Self::open_pinned(
-            OwnershipChannel::prepare(config.tls).await?,
-            initiator,
-            Handshake::Exact(binding),
-        )
-        .await
-    }
-
     pub(crate) async fn open_ownership(
         config: OwnershipChannel,
         peer: &super::ReceiptPeer,
@@ -340,46 +286,11 @@ impl Adjacency {
             )
             .await;
         }
-        let realm = URL_SAFE_NO_PAD.encode(roster);
-        let encode =
-            |(node, generation): Generation| format!("{realm}/{node}/{generation}").parse();
-        let binding = Binding {
-            local: encode(peer.local)?,
-            peer: encode(peer.remote)?,
-        };
+        let binding = Binding::new(roster, peer.local, peer.remote)?;
         Self::open_pinned(
             config,
             peer.local.0 < peer.remote.0,
             Handshake::Exact(binding),
-        )
-        .await
-    }
-
-    pub(crate) async fn open_boot(
-        config: RegionalControlConfig,
-        local: super::mesh::Member,
-        peer: NodeId,
-        epoch: [u8; 16],
-        boot_id: [u8; 32],
-        tree: &RegionTree,
-    ) -> anyhow::Result<Self> {
-        use anyhow::Context;
-        let slot = tree
-            .enrolled_adjacency(local.node, peer)
-            .context("neighbor is not enrolled for this adjacency")?;
-        anyhow::ensure!(
-            tree.region(local) == Some(slot.local_region)
-                && slot.local_region == config.region
-                && slot.roles == (config.role, config.peer_role),
-            "regional enrollment does not match local adjacency scope"
-        );
-        Self::open_enrolled(
-            OwnershipChannel::prepare(config.tls).await?,
-            local,
-            peer,
-            epoch,
-            boot_id,
-            *tree.fingerprint(),
         )
         .await
     }
@@ -450,26 +361,6 @@ impl Adjacency {
                 peer_certificate: peer_leaf,
             })
         }
-    }
-
-    pub(crate) async fn run(
-        self,
-        origin: Instant,
-        sessions: mpsc::Sender<PeerControl>,
-        shutdown: CancellationToken,
-    ) -> anyhow::Result<()> {
-        self.run_adjacency(origin, Sessions::Exact(sessions), shutdown)
-            .await
-    }
-
-    pub(crate) async fn run_boot(
-        self,
-        origin: Instant,
-        sessions: mpsc::Sender<BootSession>,
-        shutdown: CancellationToken,
-    ) -> anyhow::Result<()> {
-        self.run_adjacency(origin, Sessions::Boot(sessions), shutdown)
-            .await
     }
 
     pub(crate) async fn run_adjacency(
@@ -853,8 +744,6 @@ async fn drive<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::declarations::{Declaration, Exchange, Kind};
-    use pulsebeam_core::identity::{ProjectId, RoomId};
     use pulsebeam_link::SendErrorKind;
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -924,50 +813,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn border_binding_pins_both_regions_and_exact_tree() {
-        let a = ((NodeId::new(), NonZeroU64::MIN), Role::Gateway);
-        let b = ((NodeId::new(), NonZeroU64::MIN), Role::Gateway);
-        let sender = Binding::with_regions(("child", "parent"), Some(&[1; 32]), a, b).unwrap();
-        let mut metadata = MetadataMap::new();
-        sender.write(&mut metadata);
-        let matching = Binding::with_regions(("parent", "child"), Some(&[1; 32]), b, a).unwrap();
-        assert!(matching.matches(&metadata));
-        let wrong_tree = Binding::with_regions(("parent", "child"), Some(&[2; 32]), b, a).unwrap();
-        let wrong_border =
-            Binding::with_regions(("parent", "sibling"), Some(&[1; 32]), b, a).unwrap();
-        let unscoped = Binding::new("parent", b, a).unwrap();
-        assert!(!wrong_tree.matches(&metadata));
-        assert!(!wrong_border.matches(&metadata));
-        assert!(!unscoped.matches(&metadata));
-    }
-
-    async fn finalize_interest(
-        client: &mut PeerControl,
-        peer: &mut PeerControl,
-        wanted: Declaration,
-        present: bool,
-    ) {
-        let mut edge = Exchange::new(Role::Edge, Role::Router);
-        let mut router = Exchange::new(Role::Router, Role::Edge);
-        let now = Instant::now();
-        let live = LinkTime::from_nanos(u64::MAX);
-        assert!(edge.ready(wanted, now).is_none());
-        assert_eq!(client.try_recv(), None);
-        assert_eq!(peer.try_recv(), None);
-        edge.step(&[wanted].into(), |_| false, client, live, now);
-        assert!(router.receive(&peer.recv().await.unwrap(), now));
-        router.step(
-            &Default::default(),
-            |key| key == wanted && present,
-            peer,
-            live,
-            now,
-        );
-        assert!(edge.receive(&client.recv().await.unwrap(), now));
-        assert_eq!(edge.ready(wanted, now).unwrap().present, present);
-    }
-
     #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
     async fn ipv6_tls_exchanges_only_with_the_pinned_neighbor() {
         pulsebeam_runtime::time::timeout(Duration::from_secs(5), async {
@@ -1024,19 +869,13 @@ mod tests {
             assert_eq!(config.peer_name, "neighbor.test");
             let source = (NodeId::new(), NonZeroU64::MIN);
             let destination = (NodeId::new(), NonZeroU64::MIN);
-            let source = (source, Role::Edge);
-            let destination = (destination, Role::Router);
-            let region = ("test-region", "test-region");
             let realm = [1; 32];
-            let client_binding =
-                Binding::with_regions(region, Some(&realm), source, destination).unwrap();
+            let client_binding = Binding::new(realm, source, destination).unwrap();
             let listener = NeighborListener::bind(
                 "[::]:0".parse().unwrap(),
                 server_identity.clone(),
                 ca.clone(),
-                Handshake::Exact(
-                    Binding::with_regions(region, Some(&realm), destination, source).unwrap(),
-                ),
+                Handshake::Exact(Binding::new(realm, destination, source).unwrap()),
             )
             .await
             .unwrap();
@@ -1104,31 +943,10 @@ mod tests {
             );
             let rotated = NonZeroU64::new(2).unwrap();
             for binding in [
-                Binding::with_regions(
-                    region,
-                    Some(&realm),
-                    (((source.0).0, rotated), source.1),
-                    destination,
-                )
-                .unwrap(),
-                Binding::with_regions(
-                    region,
-                    Some(&realm),
-                    source,
-                    (((destination.0).0, rotated), destination.1),
-                )
-                .unwrap(),
-                Binding::with_regions(
-                    (region.0, "wrong-region"),
-                    Some(&realm),
-                    source,
-                    destination,
-                )
-                .unwrap(),
-                Binding::with_regions(region, Some(&realm), (source.0, Role::Gateway), destination)
-                    .unwrap(),
-                Binding::with_regions(region, Some(&[2; 32]), source, destination).unwrap(),
-                Binding::new(region.0, source, destination).unwrap(),
+                Binding::new(realm, (source.0, rotated), destination).unwrap(),
+                Binding::new(realm, source, (destination.0, rotated)).unwrap(),
+                Binding::new([2; 32], source, destination).unwrap(),
+                Binding::new(realm, destination, source).unwrap(),
             ] {
                 let mut stale = dial("neighbor.test", client_identity.clone(), server_der.clone());
                 stale.handshake = Handshake::Exact(binding);
@@ -1197,12 +1015,6 @@ mod tests {
                 duplicate.downcast_ref::<Status>().unwrap().code(),
                 tonic::Code::ResourceExhausted
             );
-            let wanted = Declaration {
-                project: ProjectId::new(),
-                room: RoomId::new("reconnect").unwrap(),
-                kind: Kind::Queryable,
-            };
-            finalize_interest(&mut client, &mut peer, wanted, true).await;
             for marker in 64..80 {
                 assert_eq!(client.try_send(Box::from([marker]), live), Ok(()));
             }
@@ -1229,10 +1041,9 @@ mod tests {
                 }
             });
             let mut next_peer = accepted.recv().await.unwrap();
-            let mut next_client = connected.recv().await.unwrap();
+            let next_client = connected.recv().await.unwrap();
             assert!(next_client.try_send(Box::from([3]), live).is_ok());
             assert_eq!(next_peer.recv().await.unwrap().as_ref(), [3]);
-            finalize_interest(&mut next_client, &mut next_peer, wanted, false).await;
             assert!(client.is_closed() && peer.is_closed());
             shutdown.cancel();
             replacement.await.unwrap();
@@ -1241,8 +1052,8 @@ mod tests {
             let scope = boot::Scope {
                 epoch: [9; 16],
                 roster: realm,
-                initiator: (source.0).0,
-                responder: (destination.0).0,
+                initiator: source.0,
+                responder: destination.0,
             };
             let dial_boot = boot::Boot {
                 generation: NonZeroU64::new(5).unwrap(),

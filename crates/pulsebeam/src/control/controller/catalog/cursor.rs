@@ -2,10 +2,7 @@ use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKe
 use pulsebeam_core::identity::MAX_APPLICATION_NAME_BYTES;
 use sha3::{Digest, Sha3_256};
 
-use super::{
-    CURSOR_LIFETIME, CatalogCut, Instant, ParticipantId, Position, Scope,
-    responders::ReadyRevision, wire,
-};
+use super::{CURSOR_LIFETIME, CatalogCut, Instant, ParticipantId, Position, Scope, wire};
 
 const DOMAIN: &[u8] = b"pulsebeam/catalog-page-cursor/v1\0";
 const BODY_BYTES: usize = 8 + 8 + 2 + 32 + 1 + MAX_APPLICATION_NAME_BYTES;
@@ -49,7 +46,7 @@ impl Codec {
     ) -> Result<Vec<u8>, wire::FailureCode> {
         let expires_at = self.tick(now.checked_add(CURSOR_LIFETIME).ok_or(STALE)?)?;
         let after = position.after.as_deref().unwrap_or_default();
-        if after.len() > MAX_APPLICATION_NAME_BYTES || cut.coverage.partial() {
+        if after.len() > MAX_APPLICATION_NAME_BYTES {
             return Err(STALE);
         }
         self.serial = self
@@ -186,33 +183,11 @@ fn transcript(
 
 fn coverage(cut: &CatalogCut) -> [u8; 32] {
     let mut hash = Sha3_256::new();
-    let local = cut.coverage.local;
+    let local = cut.coverage;
     hash.update(local.presence.to_be_bytes());
     hash.update(local.publications.to_be_bytes());
     if let Some(revision) = cut.member {
         hash.update(revision.to_be_bytes());
-    }
-    for ((peer, boot), revision) in &cut.coverage.peers {
-        hash.update(peer.as_bytes());
-        hash.update(boot.get().to_be_bytes());
-        match revision {
-            Some(ReadyRevision::Catalog {
-                declaration,
-                catalog,
-            }) => {
-                hash.update([1]);
-                // Each continuation establishes a fresh scoped interest. Bind the
-                // stable association and catalog revision, not its request-local IDs.
-                hash.update(declaration.stream.get().to_be_bytes());
-                hash.update(catalog.presence.to_be_bytes());
-                hash.update(catalog.publications.to_be_bytes());
-            }
-            Some(ReadyRevision::Empty { stream, .. }) => {
-                hash.update([2]);
-                hash.update(stream.get().to_be_bytes());
-            }
-            None => hash.update([0]),
-        }
     }
     hash.finalize().into()
 }

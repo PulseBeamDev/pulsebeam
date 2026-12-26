@@ -405,16 +405,15 @@ fn application_subscription_profile() {
             let gossip = "127.0.0.1:7946".parse().unwrap();
             sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), 1)
                 .with_cluster(pulsebeam::cluster::Options {
-                    ownership_peers: Vec::new(),
-                    region_tree: None,
-                    cluster_id: "application-profile".into(),
-                    enrolled_peers: Vec::new(),
-                    protected_base_stream_bps: None,
                     topology: pulsebeam::cluster::Topology::SingleNode,
-                    listen: gossip,
-                    advertise: gossip,
-                    seeds: Vec::new(),
-                    data_dir,
+                    deployment: None,
+                    membership: pulsebeam::cluster::MembershipOptions {
+                        cluster_id: "application-profile".into(),
+                        listen: gossip,
+                        advertise: gossip,
+                        seeds: Vec::new(),
+                        data_dir,
+                    },
                 })
                 .run(tokio_util::sync::CancellationToken::new())
                 .await

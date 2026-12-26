@@ -1,14 +1,11 @@
 //! Optional trusted-network gossip. This service owns persistence and lifecycle,
 //! independently of service execution and room authority.
 pub(crate) mod admission;
-pub(crate) mod boot_announcement;
 mod config;
-pub(crate) mod declarations;
 pub mod fabric;
 mod generation_floor;
 mod generation_floor_transition;
 pub(crate) mod handoff;
-mod hierarchy;
 mod identity;
 pub(crate) mod mesh;
 mod pinned_tls;
@@ -19,25 +16,17 @@ pub use regional::OwnershipChannel;
 #[cfg(feature = "sim")]
 pub type OwnershipChannel = OwnershipTls;
 
-// One catalog entry plus its envelope. The datagram lane keeps its MTU bound.
-pub(crate) const REGIONAL_FRAME_BYTES: usize =
-    pulsebeam_proto::catalog::MAX_CATALOG_ENTRY_BYTES + 1024;
-
-pub(crate) use config::MAX_PROVISIONED_PEERS;
-pub use config::{
-    Deployment, EnrolledPeer, Options, OwnershipConfig, OwnershipPeer, OwnershipTls,
-    ProvisionedPeer, ReceiptPeer, RegionalControlConfig, ServerConfig, Topology,
-};
-#[cfg(not(all(test, feature = "cluster-tests")))]
-pub(crate) use hierarchy::MAX_CATALOG_MEMBERS;
-pub use hierarchy::RegionTree;
-#[cfg(feature = "sim")]
-pub use {declarations::Role as SimRegionalRole, mesh::SimLinkCost};
-
+#[cfg(not(feature = "sim"))]
+pub(crate) const REGIONAL_FRAME_BYTES: usize = pulsebeam_link::CONTROL_FRAME_BYTES;
 use anyhow::{Context, Result};
 use chitchat::transport::Socket;
 #[cfg(not(feature = "sim"))]
 use chitchat::transport::UdpSocket;
+pub(crate) use config::MAX_PROVISIONED_PEERS;
+pub use config::{
+    Deployment, Options, OwnershipConfig, OwnershipPeer, OwnershipTls, ReceiptPeer, ServerConfig,
+    Topology,
+};
 use pulsebeam_membership::{Config, Incarnation, Membership, Metadata};
 use pulsebeam_runtime::sync::CancellationToken;
 use pulsebeam_runtime::task::JoinHandle;
@@ -47,6 +36,7 @@ type Slot = (pulsebeam_membership::NodeId, NonZeroU64);
 
 #[derive(Clone)]
 enum BootPolicy {
+    #[cfg(not(all(test, feature = "cluster-tests")))]
     Local,
     Transit(pulsebeam_membership::NodeId),
     Fixed(Slot),
@@ -92,21 +82,6 @@ impl Socket for IdentitySocket {
     async fn recv(&mut self) -> Result<chitchat::transport::RecvOutcome> {
         self.inner.recv().await
     }
-}
-
-/// Reserve the identity of an isolated test node before provisioning the next
-/// generation. The server still allocates and validates its own generation.
-#[cfg(feature = "sim")]
-pub fn prepare_provisioned_fixture(
-    directory: &std::path::Path,
-) -> Result<(pulsebeam_membership::NodeId, std::num::NonZeroU64)> {
-    let identity = identity::Identity::allocate(directory)?;
-    let next = identity
-        .generation
-        .checked_add(1)
-        .and_then(std::num::NonZeroU64::new)
-        .context("fixture membership generation exhausted")?;
-    Ok((identity.node_id, next))
 }
 
 /// A committed local boot, transferred once to the member's routing host.
@@ -224,65 +199,6 @@ impl Deployment {
     }
 }
 
-impl Options {
-    fn discovered_slots(
-        &self,
-        local: pulsebeam_membership::NodeId,
-    ) -> Vec<(pulsebeam_membership::NodeId, std::num::NonZeroU64)> {
-        self.region_tree
-            .iter()
-            .flat_map(RegionTree::discovery_slots)
-            .filter(|member| {
-                member.node != local
-                    && !self
-                        .enrolled_peers
-                        .iter()
-                        .any(|peer| peer.remote.0 == member.node)
-            })
-            .map(|member| (member.node, member.generation))
-            .collect()
-    }
-
-    fn startup(self) -> Result<(MembershipOptions, BootPolicy)> {
-        self.validate_topology()?;
-        #[cfg(feature = "sim")]
-        anyhow::ensure!(
-            self.topology == Topology::SingleNode
-                || ((!self.ownership_peers.is_empty() || !self.enrolled_peers.is_empty())
-                    && self.seeds.is_empty()),
-            "multi-node simulation requires provisioned ownership and no gossip seeds"
-        );
-        let boot = if let Some(first) = self.enrolled_peers.first() {
-            BootPolicy::Enrolled {
-                local: first.local,
-                epoch: first.authority_epoch,
-                direct: self.enrolled_peers.iter().map(|peer| peer.remote).collect(),
-                discovered: self.discovered_slots(first.local.0),
-            }
-        } else {
-            self.ownership_peers
-                .first()
-                .map_or(BootPolicy::Local, |first| BootPolicy::Fixed(first.local))
-        };
-        Ok((
-            MembershipOptions {
-                cluster_id: self.cluster_id,
-                listen: self.listen,
-                advertise: self.advertise,
-                seeds: self.seeds,
-                data_dir: self.data_dir,
-            },
-            boot,
-        ))
-    }
-
-    /// Create initial admission floors while offline. Never replaces existing floors.
-    pub async fn enroll_regional_boots(self) -> Result<()> {
-        let (membership, boot) = self.startup()?;
-        boot.enroll(membership.data_dir).await
-    }
-}
-
 impl BootPolicy {
     fn edge<C>(
         peers: &[(ReceiptPeer, C)],
@@ -327,6 +243,11 @@ impl BootPolicy {
 }
 
 impl MembershipOptions {
+    #[cfg(not(all(test, feature = "cluster-tests")))]
+    pub(crate) async fn start_local(self) -> Result<(Service, MemberBoot)> {
+        self.start(BootPolicy::Local).await
+    }
+
     async fn start(self, policy: BootPolicy) -> Result<(Service, MemberBoot)> {
         anyhow::ensure!(
             !self.data_dir.as_os_str().is_empty(),
@@ -357,12 +278,15 @@ impl MembershipOptions {
                 // Refuse an unavailable or corrupt authority checkpoint before
                 // advancing the incarnation, not after starting membership.
                 let handoffs = match policy {
-                    BootPolicy::Local | BootPolicy::Transit(_) => None,
+                    #[cfg(not(all(test, feature = "cluster-tests")))]
+                    BootPolicy::Local => None,
+                    BootPolicy::Transit(_) => None,
                     BootPolicy::Fixed(_) | BootPolicy::Enrolled { .. } => {
                         Some(handoff::Store::open(&self.data_dir)?)
                     }
                 };
                 let identity = match policy {
+                    #[cfg(not(all(test, feature = "cluster-tests")))]
                     BootPolicy::Local => identity::Identity::allocate(&self.data_dir)?,
                     BootPolicy::Transit(member) => {
                         identity::Identity::allocate_enrolled(&self.data_dir, member)?
@@ -415,12 +339,6 @@ impl MembershipOptions {
 }
 
 impl Service {
-    #[cfg(not(all(test, feature = "cluster-tests")))]
-    pub(crate) async fn start(options: Options) -> Result<(Self, MemberBoot)> {
-        let (membership, boot) = options.startup()?;
-        membership.start(boot).await
-    }
-
     async fn start_bound(
         config: Config,
         identity: identity::Identity,

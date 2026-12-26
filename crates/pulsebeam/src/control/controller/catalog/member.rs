@@ -76,7 +76,7 @@ impl Observations {
     pub(super) fn observe(
         &mut self,
         controller: &ControllerActor,
-        scope: responders::ReadScope,
+        scope: ReadScope,
         lease: &AuthorizationLease,
         now: Instant,
     ) -> Result<watch::Receiver<State>, wire::FailureCode> {

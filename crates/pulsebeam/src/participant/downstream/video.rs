@@ -257,7 +257,7 @@ impl VideoAllocator {
                 return None;
             };
 
-            let states = track_states(track_state, Instant::now());
+            let states = track_states(track_state);
             let meets_floor = |layer: &&TrackLayer| {
                 states.get(&layer.stream_id()).map_or_else(
                     || layer.quality.fallback_height(),
@@ -408,7 +408,7 @@ impl VideoAllocator {
         self.fairness.order(&mut views, now);
 
         // Freeze one coherent measurement input for allocation and demand.
-        let states = self.snapshot_states(now, &views);
+        let states = self.snapshot_states(&views);
         let engine = AllocationEngine::new(&views, &states);
         let mut resume_gates: SecondaryMap<_, _> = self
             .slots
@@ -656,12 +656,12 @@ impl VideoAllocator {
         self.tracks.get(publication_id)
     }
 
-    fn snapshot_states(&self, now: Instant, views: &[SlotView<'_>]) -> LayerStates {
+    fn snapshot_states(&self, views: &[SlotView<'_>]) -> LayerStates {
         let mut states = LayerStates::new();
         let mut seen = HashSet::with_capacity(views.len());
         for view in views {
             if seen.insert(view.track.id()) {
-                states.extend(track_states(view.track, now));
+                states.extend(track_states(view.track));
             }
         }
         #[cfg(test)]
@@ -674,11 +674,11 @@ impl VideoAllocator {
     }
 }
 
-fn track_states(track: &Track, now: Instant) -> LayerStates {
+fn track_states(track: &Track) -> LayerStates {
     let Some(stats) = track.stats() else {
         return LayerStates::new();
     };
-    let states = stats.allocation_layer_states(now);
+    let states = stats.allocation_layer_states();
     debug_assert_eq!(
         states.len(),
         track.layers().len(),

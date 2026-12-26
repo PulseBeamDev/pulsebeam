@@ -5,8 +5,6 @@ use pulsebeam_runtime::net::UdpMode;
 use pulsebeam_runtime::net::tcp::TcpListener;
 use pulsebeam_runtime::rand;
 use pulsebeam_runtime::rand::SeedableRng;
-#[cfg(feature = "sim")]
-use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::net::{Ipv6Addr, SocketAddr};
@@ -19,7 +17,6 @@ use tower_http::compression::CompressionLayer;
 use tower_http::decompression::RequestDecompressionLayer;
 
 use crate::SocketId;
-use crate::cluster::ProvisionedPeer;
 use crate::control::api;
 use crate::control::controller::ControllerActor;
 #[cfg(feature = "sim")]
@@ -67,7 +64,6 @@ type Application<'a> = (
 
 struct Authority<'a> {
     mode: crate::control::controller::OwnershipMode,
-    relay: Option<crate::log::RelayNode>,
     member: Option<BoundMember<'a>>,
     handoffs: Option<crate::cluster::handoff::Store>,
 }
@@ -76,7 +72,6 @@ impl Authority<'_> {
     fn standalone() -> Self {
         Self {
             mode: crate::control::controller::OwnershipMode::Standalone,
-            relay: None,
             member: None,
             handoffs: None,
         }
@@ -185,7 +180,7 @@ impl BoundMember<'_> {
                     boot_id: boot.boot_id,
                 });
             }
-            tasks.spawn(boot.admit_sessions(rx, admitted, None, shutdown.child_token()));
+            tasks.spawn(boot.admit_sessions(rx, admitted, shutdown.child_token()));
         }
         for driver in drivers {
             tasks.spawn(driver);
@@ -225,22 +220,12 @@ pub struct SimRegionalBoot {
     pub boot_id: [u8; 32],
 }
 
-#[cfg(feature = "sim")]
-type SimEnrolledPort = (
-    crate::cluster::SimLinkCost,
-    pulsebeam_runtime::sync::mpsc::Receiver<(SimRegionalBoot, pulsebeam_link::PeerControl)>,
-);
-
 pub struct NodeBuilder {
     #[cfg(all(test, feature = "transport-conformance"))]
     runtime_control:
         Option<pulsebeam_runtime::sync::oneshot::Sender<pulsebeam_runtime::rt::MigrationHandle>>,
     #[cfg(feature = "sim")]
     sim_startup_notification: Option<pulsebeam_runtime::sync::mpsc::Sender<()>>,
-    #[cfg(feature = "sim")]
-    sim_regional_ports: BTreeMap<pulsebeam_core::identity::NodeId, crate::cluster::mesh::Port>,
-    #[cfg(feature = "sim")]
-    sim_enrolled_ports: BTreeMap<pulsebeam_core::identity::NodeId, SimEnrolledPort>,
     #[cfg(feature = "sim")]
     sim_regional_boot: Option<pulsebeam_runtime::sync::oneshot::Sender<SimRegionalBoot>>,
     #[cfg(feature = "sim")]
@@ -259,14 +244,7 @@ pub struct NodeBuilder {
 
     // Services
     cluster: Option<crate::cluster::Options>,
-    region_tree: Option<crate::cluster::RegionTree>,
-    protected_base_stream_bps: Option<std::num::NonZeroU64>,
     operator_socket: bool,
-    provisioned_peers: Vec<ProvisionedPeer>,
-    enrolled_boot: Option<(
-        crate::cluster::admission::LocalBoot,
-        Vec<crate::cluster::EnrolledPeer>,
-    )>,
     link_control: Option<pulsebeam_runtime::sync::oneshot::Sender<crate::link::Control>>,
     http_api: Option<ListenerSource>,
     key_registry: Option<KeyRegistry>,
@@ -297,10 +275,6 @@ impl NodeBuilder {
             #[cfg(feature = "sim")]
             sim_startup_notification: None,
             #[cfg(feature = "sim")]
-            sim_regional_ports: BTreeMap::new(),
-            #[cfg(feature = "sim")]
-            sim_enrolled_ports: BTreeMap::new(),
-            #[cfg(feature = "sim")]
             sim_regional_boot: None,
             #[cfg(feature = "sim")]
             sim_standby_control: None,
@@ -320,11 +294,7 @@ impl NodeBuilder {
                 unix_nanos: || 1_700_000_000_000_000_000,
             },
             cluster: None,
-            region_tree: None,
-            protected_base_stream_bps: None,
             operator_socket: false,
-            provisioned_peers: Vec::new(),
-            enrolled_boot: None,
             link_control: None,
             http_api: None,
             key_registry: None,
@@ -351,29 +321,6 @@ impl NodeBuilder {
         notification: pulsebeam_runtime::sync::mpsc::Sender<()>,
     ) -> Self {
         self.sim_startup_notification = Some(notification);
-        self
-    }
-
-    /// Supply the authenticated regional control boundary in virtual time.
-    #[cfg(feature = "sim")]
-    pub fn with_sim_regional_port(
-        mut self,
-        peer: pulsebeam_core::identity::NodeId,
-        roles: (
-            crate::cluster::SimRegionalRole,
-            crate::cluster::SimRegionalRole,
-        ),
-        cost: crate::cluster::SimLinkCost,
-        sessions: pulsebeam_runtime::sync::mpsc::Receiver<pulsebeam_link::PeerControl>,
-    ) -> Self {
-        self.sim_regional_ports.insert(
-            peer,
-            crate::cluster::mesh::Port {
-                sessions,
-                roles,
-                cost: crate::cluster::mesh::LinkCost::Sim(cost),
-            },
-        );
         self
     }
 
@@ -532,22 +479,6 @@ impl NodeBuilder {
         self
     }
 
-    /// Attach the simulator's authenticated control carrier. Received boots are
-    /// still admitted by the production generation-floor owner before use.
-    #[cfg(feature = "sim")]
-    pub fn with_sim_enrolled_regional_port(
-        mut self,
-        peer: pulsebeam_core::identity::NodeId,
-        cost: crate::cluster::SimLinkCost,
-        sessions: pulsebeam_runtime::sync::mpsc::Receiver<(
-            SimRegionalBoot,
-            pulsebeam_link::PeerControl,
-        )>,
-    ) -> Self {
-        self.sim_enrolled_ports.insert(peer, (cost, sessions));
-        self
-    }
-
     #[cfg(feature = "sim")]
     pub fn with_sim_regional_boot_report(
         mut self,
@@ -567,29 +498,39 @@ impl NodeBuilder {
             let udp = self.bind_client_udp().await?;
             return self.run_bound(udp, shutdown, Authority::standalone()).await;
         };
-        let has_configured_links =
-            !options.ownership_peers.is_empty() || !options.enrolled_peers.is_empty();
-        self.provisioned_peers = options.ownership_peers.clone();
-        self.region_tree = options.region_tree.clone();
-        self.protected_base_stream_bps = options.protected_base_stream_bps;
-        if self.operator_socket {
-            anyhow::ensure!(
-                has_configured_links && self.key_registry.is_some(),
-                "operator socket requires provisioned peers and a participant key registry"
-            );
+        options.validate()?;
+        if let Some(deployment) = options.deployment {
+            #[cfg(feature = "sim")]
+            {
+                let _ = deployment;
+                anyhow::bail!("simulated ownership requires an authenticated carrier");
+            }
+            #[cfg(not(feature = "sim"))]
+            {
+                anyhow::ensure!(
+                    !self.operator_socket
+                        || (deployment.ownership.is_some() && self.key_registry.is_some()),
+                    "operator socket requires ownership peers and a participant key registry"
+                );
+                let transit = deployment.transit_member.is_some();
+                let prepared = deployment.prepare().await?;
+                if transit {
+                    let active = prepared.start(options.membership).await?;
+                    return active
+                        .membership
+                        .run_transit(&active.host, shutdown, fabric_event)
+                        .await;
+                }
+                return self.run_edge(options.membership, prepared, shutdown).await;
+            }
         }
+        anyhow::ensure!(
+            !self.operator_socket,
+            "operator socket requires ownership peers"
+        );
         let udp = self.bind_client_udp().await?;
-        let topology = options.topology;
-        let enrolled = options.enrolled_peers.clone();
-        let (mut membership, _member) = crate::cluster::Service::start(options).await?;
-        if let Some(boot) = membership.boot.take() {
-            self.region_tree
-                .as_mut()
-                .context("boot admission requires a region tree")?
-                .begin_boot_admission(boot.member)?;
-            self.enrolled_boot = Some((boot, enrolled));
-        }
-        self.run_joined(udp, shutdown, membership, topology, None)
+        let (membership, _member) = options.membership.start_local().await?;
+        self.run_joined(udp, shutdown, membership, options.topology, None)
             .await
     }
 
@@ -602,13 +543,20 @@ impl NodeBuilder {
         deployment: crate::cluster::PreparedDeployment<OwnershipPort>,
         shutdown: CancellationToken,
     ) -> Result<()> {
-        use crate::cluster::Topology;
         anyhow::ensure!(
-            self.cluster.is_none()
-                && self.sim_regional_ports.is_empty()
-                && self.sim_enrolled_ports.is_empty(),
+            self.cluster.is_none(),
             "conflicting simulated cluster authorities"
         );
+        self.run_edge(membership, deployment, shutdown).await
+    }
+
+    async fn run_edge(
+        self,
+        membership: crate::cluster::MembershipOptions,
+        deployment: crate::cluster::PreparedDeployment<OwnershipPort>,
+        shutdown: CancellationToken,
+    ) -> Result<()> {
+        use crate::cluster::Topology;
         let udp = self.bind_client_udp().await?;
         let active = deployment.start(membership).await?;
         self.run_joined(
@@ -634,10 +582,6 @@ impl NodeBuilder {
             Topology::SingleNode => OwnershipMode::Standalone,
             Topology::MultiNode => OwnershipMode::Unavailable,
         };
-        let relay_node = crate::log::RelayNode {
-            node: membership.incarnation.node_id,
-            incarnation: membership.incarnation.generation_id,
-        };
         let member = if let Some((host, peers)) = application {
             membership.check_member(host)?;
             anyhow::ensure!(
@@ -656,7 +600,6 @@ impl NodeBuilder {
         };
         let authority = Authority {
             mode: ownership_mode,
-            relay: Some(relay_node),
             member,
             handoffs: membership.handoffs.take(),
         };
@@ -735,7 +678,6 @@ impl NodeBuilder {
     ) -> Result<()> {
         let Authority {
             mode: ownership_mode,
-            relay: relay_node,
             mut member,
             handoffs,
         } = authority;
@@ -749,12 +691,6 @@ impl NodeBuilder {
         }
         let publishers = member_host
             .map(|host| {
-                anyhow::ensure!(
-                    self.provisioned_peers.is_empty()
-                        && self.enrolled_boot.is_none()
-                        && self.region_tree.is_none(),
-                    "a Fabric member cannot also use WAN media links"
-                );
                 host.registrar()
                     .map_err(|error| anyhow::anyhow!("Fabric application edge: {error:?}"))
             })
@@ -888,7 +824,7 @@ impl NodeBuilder {
             const { core::num::NonZeroUsize::new(crate::socket::events::ENDPOINT_EVENT_CAPACITY).unwrap() },
         );
         let clock_origin = pulsebeam_runtime::time::Instant::now();
-        let links = pulsebeam_link::LinkControl::new().map_err(|error| anyhow::anyhow!("creating Link owner: {error:?}"))?;
+
         let mut rng = self.rng.ok_or_else(|| {
             anyhow::anyhow!(
                 "NodeBuilder requires an RNG; call `.rng(...)` when constructing the node"
@@ -965,10 +901,7 @@ impl NodeBuilder {
         if let Some(store) = handoffs {
             controller.set_publisher_handoff_store(store)?;
         }
-        controller.set_links(links, clock_origin);
-        if let Some(node) = relay_node {
-            controller.set_link_node(node);
-        }
+        controller.set_ownership_epoch(clock_origin);
         #[cfg(feature = "sim")]
         let mut sim_regional_boot = self.sim_regional_boot;
         if let Some(bound) = member {
@@ -978,128 +911,6 @@ impl NodeBuilder {
                 &mut sim_regional_boot,
             ).await?;
         }
-        let mut link_ids = workers..usize::MAX;
-        let member = |(node, generation)| crate::cluster::mesh::Member { node, generation };
-        if let Some(tree) = &self.region_tree {
-            let identity = self.provisioned_peers.first().map(|local| (member(local.local), &local.receipt_key));
-            let identity = identity.or_else(|| self.enrolled_boot.as_ref().and_then(|(boot, peers)| {
-                Some((boot.member, &peers.first()?.receipt_key))
-            }));
-            let (local, key) = identity.context("region tree requires local identity")?;
-            controller.set_region_tree(local, tree.clone(), clock_origin, self.protected_base_stream_bps);
-            controller.set_regional_media_key(key)?;
-        }
-        #[cfg(feature = "sim")]
-        let mut sim_enrolled_ports = self.sim_enrolled_ports;
-        if let Some((boot, enrolled)) = self.enrolled_boot {
-            use crate::cluster::admission::{DiscoveryBroker, MediaCredentials};
-            let media = pulsebeam_link::wan::LocalIdentity::generate()
-                .map_err(|error| anyhow::anyhow!("generating regional DTLS credential: {error:?}"))?;
-            #[cfg(not(feature = "sim"))]
-            use crate::cluster::{mesh::LinkCost, regional::Adjacency};
-            #[cfg(feature = "sim")]
-            if let Some(report) = sim_regional_boot {
-                let _ = report.send(SimRegionalBoot {
-                    generation: boot.member.generation,
-                    boot_id: media.fingerprint().to_bytes(),
-                });
-            }
-            let tree = self.region_tree.as_ref().context("boot admission requires a region tree")?;
-            let (candidates, candidate_rx) = pulsebeam_runtime::sync::mpsc::channel(enrolled.len());
-            let (admitted, admission_rx) = pulsebeam_runtime::sync::mpsc::channel(enrolled.len());
-            controller.set_regional_boot_admissions(admission_rx)?;
-            let (discovery, port) = DiscoveryBroker::channel(32);
-            let first = enrolled.first().context("no enrolled control lanes")?;
-            controller.set_regional_discovery(
-                first.authority_epoch, first.receipt_key.clone(), enrolled.iter().map(|peer| peer.remote.0).collect(),
-                clock, port,
-            )?;
-            for mut peer in enrolled {
-                let scope = tree.enrolled_adjacency(boot.member.node, peer.remote.0).context("missing enrolled adjacency")?;
-                #[cfg(not(feature = "sim"))]
-                let (cost, adjacency) = {
-                    let config = peer.regional_control.take().context("enrolled adjacency requires regional TLS")?;
-                    let cost = LinkCost::Fixed(config.link_cost);
-                    let adjacency = Adjacency::open_boot(config, boot.member, peer.remote.0, peer.authority_epoch, media.fingerprint().to_bytes(), tree)
-                        .await.context("initializing enrolled regional control adjacency")?;
-                    (cost, adjacency)
-                };
-                #[cfg(feature = "sim")]
-                let (cost, sessions) = {
-                    anyhow::ensure!(peer.regional_control.is_none(), "regional TLS sockets require native execution");
-                    let (cost, sessions) = sim_enrolled_ports.remove(&peer.remote.0)
-                        .context("missing enrolled simulated control port")?;
-                    (crate::cluster::mesh::LinkCost::Sim(cost), sessions)
-                };
-                #[cfg(feature = "sim")]
-                let remote = peer.remote.0;
-                let provisioner = crate::link::wan_host::Service::launch(
-                    &mut executor, link_ids.next().context("Link identity exhausted")?, &fabric,
-                    peer.listen, clock_origin, peer.protected_egress_bps, shutdown.child_token(),
-                ).await.context("starting enrolled Fabric WAN UDP")?;
-                let credentials = MediaCredentials::new(peer.transport, media.clone(), boot.member.node, peer.remote.0);
-                if scope.is_border() {
-                    controller.add_enrolled_border(peer.remote.0, credentials, provisioner)?;
-                } else {
-                    peer.local.1 = boot.member.generation;
-                    controller.add_enrolled_ownership_peer(peer, provisioner, credentials, scope.roles, cost)?;
-                }
-                #[cfg(not(feature = "sim"))]
-                control_tasks.spawn(adjacency.run_boot(clock_origin, candidates.clone(), shutdown.child_token()));
-                #[cfg(feature = "sim")]
-                control_tasks.spawn(run_sim_enrolled_sessions(
-                    remote, sessions, candidates.clone(), shutdown.child_token(),
-                ));
-            }
-            drop(candidates);
-            control_tasks.spawn(boot.admit_sessions(candidate_rx, admitted, Some(discovery), shutdown.child_token()));
-        }
-        #[cfg(feature = "sim")]
-        let mut sim_regional_ports = self.sim_regional_ports;
-        for peer in self.provisioned_peers {
-            let scope = self.region_tree.as_ref().and_then(|tree| tree.adjacency(member(peer.local), member(peer.remote)));
-            #[cfg(not(feature = "sim"))]
-            let regional = if let Some(config) = peer.regional_control.clone() {
-                let roles = (config.role, config.peer_role);
-                let cost = crate::cluster::mesh::LinkCost::Fixed(config.link_cost);
-                let adjacency = crate::cluster::regional::Adjacency::open(
-                    config,
-                    peer.local,
-                    peer.remote,
-                    self.region_tree.as_ref(),
-                )
-                .await
-                .context("initializing regional control adjacency")?;
-                let (sender, receiver) = pulsebeam_runtime::sync::mpsc::channel(1);
-                control_tasks.spawn(adjacency.run(clock_origin, sender, shutdown.child_token()));
-                Some(crate::cluster::mesh::Port { sessions: receiver, roles, cost })
-            } else { None };
-            #[cfg(feature = "sim")]
-            let regional = {
-                anyhow::ensure!(peer.regional_control.is_none(), "regional TLS sockets require native execution");
-                let port = sim_regional_ports.remove(&peer.remote.0);
-                if self.region_tree.is_some() {
-                    anyhow::ensure!(
-                        scope.zip(port.as_ref()).is_some_and(|(scope, port)| scope.roles == port.roles),
-                        "simulated regional adjacency is not authorized by the configured region tree"
-                    );
-                }
-                port
-            };
-            let provisioner = crate::link::wan_host::Service::launch(
-                &mut executor, link_ids.next().context("Link identity exhausted")?, &fabric,
-                peer.listen, clock_origin, peer.protected_egress_bps, shutdown.child_token(),
-            ).await.context("starting provisioned Fabric WAN UDP")?;
-            if scope.is_some_and(|scope| scope.is_border()) {
-                let remote = member(peer.remote);
-                controller.add_regional_border(remote, regional.context("region border requires regional control")?)?;
-                controller.attach_regional_border_media(remote, peer.transport, provisioner)?;
-            } else {
-                controller.add_provisioned_peer(peer, provisioner, regional)?;
-            }
-        }
-        #[cfg(feature = "sim")]
-        anyhow::ensure!(sim_regional_ports.is_empty() && sim_enrolled_ports.is_empty(), "simulated regional port requires a provisioned adjacency");
         controller.set_execution(executor.migration_handle());
         if let Some(ready) = self.link_control {
             let _ = ready.send(crate::link::Control::new(controller_command_tx.clone(), member_host.map(crate::cluster::fabric::provision::Host::operator)));

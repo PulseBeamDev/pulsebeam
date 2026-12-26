@@ -4,7 +4,7 @@ use pulsebeam_core::{
     dd::DependencyDescriptorWriter,
     fabric::{FabricPacket, Header},
 };
-use pulsebeam_runtime::time::{Duration, Instant};
+use pulsebeam_runtime::time::Instant;
 
 use super::*;
 
@@ -27,7 +27,7 @@ fn packet(sequence: u32, bytes: &[u8]) -> OwnedPacket {
 }
 
 #[test]
-fn network_registry_must_support_the_full_emission_even_when_hints_are_absent() {
+fn emission_accepts_only_its_declared_extension_set() {
     use pulsebeam_core::fabric::Extension;
 
     let base = emission();
@@ -43,55 +43,9 @@ fn network_registry_must_support_the_full_emission_even_when_hints_are_absent() 
     )
     .unwrap();
 
-    assert!(base.fits_registry(1, 0));
-    assert!(!enhanced.fits_registry(1, 0));
-    assert!(enhanced.fits_registry(1, 1));
-    assert!(!enhanced.fits_registry(2, 1));
-    assert!(!enhanced.fits_registry(1, u8::MAX));
     assert!(enhanced.accepts(&bare));
     assert!(enhanced.accepts(&with_hint));
     assert!(!base.accepts(&with_hint));
-}
-
-fn dd_test_packet(
-    writer: &mut DependencyDescriptorWriter,
-    sequence: u32,
-    frame_number: u16,
-    attach: bool,
-    omitted: bool,
-) -> OwnedPacket {
-    use pulsebeam_core::dd::{
-        DdFields, DecodeTargetIndication, DependencyDescriptor, FrameDependencyTemplate,
-        TemplateDependencyStructure,
-    };
-    let base = FrameDependencyTemplate {
-        dtis: [DecodeTargetIndication::Switch].into_iter().collect(),
-        ..Default::default()
-    };
-    let enhancement = FrameDependencyTemplate {
-        temporal_id: 1,
-        dtis: [DecodeTargetIndication::NotPresent].into_iter().collect(),
-        ..Default::default()
-    };
-    let descriptor = DependencyDescriptor {
-        start_of_frame: true,
-        end_of_frame: true,
-        template_id: if omitted { 6 } else { 5 },
-        frame_number,
-        attached_structure: attach.then(|| {
-            Box::new(TemplateDependencyStructure {
-                template_id_offset: 5,
-                decode_target_count: 1,
-                templates: [base.clone(), enhancement.clone()].into_iter().collect(),
-                ..Default::default()
-            })
-        }),
-        active_decode_targets: None,
-        fields: DdFields::empty(),
-        frame_dependencies: if omitted { enhancement } else { base },
-        resolution: None,
-    };
-    write_dd_test_packet(writer, Profile::H264, sequence, 9000, &descriptor)
 }
 
 fn write_dd_test_packet(
@@ -120,77 +74,6 @@ fn write_dd_test_packet(
     .unwrap()
     .with_target_count(descriptor.frame_dependencies.dtis.len().try_into().unwrap())
     .unwrap()
-}
-
-#[test]
-fn protection_requires_qualified_h264_base_packets() {
-    use crate::{
-        fabric::{Control, Packet, turn},
-        link::wan_host::SendFixture,
-    };
-    use pulsebeam_core::fabric::wan::MediaBinding;
-    use pulsebeam_runtime::{rt::ManagedService, sync::oneshot};
-    use std::num::NonZeroU32;
-
-    let (_, actor, driver) = Control::fixture(crate::entity::fixture_publication(
-        crate::entity::ConnectionId::new(),
-        pulsebeam_core::identity::TrackKind::Video,
-        "protected",
-    ));
-    let mut service = ManagedService::without_socket(driver);
-    let dd = ExtensionKind::DependencyDescriptor;
-    let emission = Emission::new(Profile::H264, &[dd]).unwrap();
-    let publisher = actor.publisher(emission, None).unwrap();
-    let now = Instant::now();
-    let fixture = |ssrc| {
-        let media_binding = MediaBinding::new(Profile::H264, 1, ssrc, dd.bit()).unwrap();
-        SendFixture::new(media_binding, now + Duration::from_secs(2))
-    };
-    let (mut primary, peer, first) = fixture(NonZeroU32::MIN);
-    let (mut standby, other, second) = fixture(NonZeroU32::new(2).unwrap());
-    let first = primary.protected(peer, &first);
-    let install = |service: &mut ManagedService<_>, tx| {
-        let (result, mut receipt) = oneshot::channel();
-        publisher.source().export(tx, result);
-        turn(service);
-        assert!(receipt.try_recv().unwrap());
-    };
-    let mut writer = DependencyDescriptorWriter::new();
-    let mut offer = |service: &mut ManagedService<_>, position: u16, attach, enhancement| {
-        let image = dd_test_packet(&mut writer, position.into(), position, attach, enhancement);
-        publisher.publish(Packet::local(image, position.into(), now).into());
-        turn(service);
-    };
-    install(&mut service, first.clone());
-    offer(&mut service, 100, true, false);
-    offer(&mut service, 101, false, true);
-    install(&mut service, standby.protected(other, &second));
-    offer(&mut service, 102, false, true);
-    assert_eq!(primary.take(), Some(100));
-    assert_eq!(standby.take(), None);
-    offer(&mut service, 103, false, false);
-    assert_eq!(standby.take(), Some(103));
-    offer(&mut service, 104, false, true);
-    offer(&mut service, 105, false, false);
-    assert_eq!(standby.take(), Some(105));
-    assert_eq!(primary.take(), Some(103));
-    assert_eq!(
-        primary.take(),
-        None,
-        "one saturated arm cannot block the other"
-    );
-
-    offer(&mut service, 106, false, true);
-    first.retire_publisher();
-    install(&mut service, primary.protected(peer, &first));
-    offer(&mut service, 107, false, false);
-    assert_eq!(primary.take(), Some(107));
-    assert_eq!(standby.take(), Some(107));
-    publisher.publish(Packet::local(packet(108, b"no DD"), 108, now).into());
-    turn(&mut service);
-    offer(&mut service, 109, true, false);
-    assert_eq!(primary.take(), Some(109));
-    assert_eq!(standby.take(), Some(109));
 }
 
 #[test]
@@ -416,9 +299,5 @@ fn required_av1_dd_is_not_inferred_from_the_extension_mask() {
     assert!(required.selects_dd_encoding());
     assert!(optional.supports_wan_rtp());
     assert!(required.supports_wan_rtp());
-    let (profile, extensions) = required.wire_profile();
-    assert_eq!(
-        Emission::from_wire_profile(profile, extensions, MAJOR, REGISTRY_REVISION),
-        Some(optional)
-    );
+    assert_eq!(optional.wire_profile(), required.wire_profile());
 }

@@ -1,7 +1,7 @@
 //! In-process Fabric. Each publication service owns its history and match graph.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     future::Future,
     io,
     num::{NonZeroU64, NonZeroUsize},
@@ -30,7 +30,6 @@ use pulsebeam_core::{
 use pulsebeam_queue::{Receiver, Sender, TrySendError};
 use pulsebeam_runtime::{
     rt::{ManagedIo, Service},
-    sync::oneshot,
     time::Instant,
 };
 
@@ -41,13 +40,10 @@ use crate::cluster::fabric::{
 use crate::{
     control::native::handoff::ExecutionGuard,
     entity::{ConnectionId, PublicationKey},
-    link::wan_host::WanTx,
 };
 use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
 use subscriber::Subscriber as Grant;
-use target_demand::{Projection, VersionedUpdate, Viewer};
-
-mod relay;
+use target_demand::Projection;
 pub(crate) mod subscriber;
 pub(crate) mod target_demand;
 
@@ -56,25 +52,6 @@ pub(crate) struct RtpSourceEncoding {
     pub primary: crate::media::Ssrc,
     pub rid: Option<crate::media::Rid>,
     pub payload_type: crate::media::Pt,
-}
-
-/// Authenticated receive coordinates, independent of local delivery.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LiveInput {
-    pub ingress: pulsebeam_link::FabricIngress,
-    pub publication: PublicationKey,
-    pub incarnation: NonZeroU64,
-    pub sequence_anchor: u64,
-    pub emission: Emission,
-    pub media_binding: pulsebeam_core::fabric::wan::MediaBinding,
-}
-
-impl LiveInput {
-    pub(crate) fn valid_binding(self) -> bool {
-        self.media_binding.profile() == self.emission.profile()
-            && self.media_binding.emission() == self.emission.wire_profile().1
-            && self.media_binding.ssrc().get().to_be_bytes() == self.ingress.key.to_bytes()
-    }
 }
 
 pub(crate) mod datagram;
@@ -247,7 +224,7 @@ impl Control {
     pub(crate) fn publication_actor(
         &self,
         publication: PublicationKey,
-        publisher: Option<PublisherPort>,
+        publisher: Option<EndpointOwner>,
     ) -> Option<PublicationActor> {
         self.actor(publication, publisher, false)
     }
@@ -259,7 +236,7 @@ impl Control {
     fn actor(
         &self,
         publication: PublicationKey,
-        publisher: Option<PublisherPort>,
+        publisher: Option<EndpointOwner>,
         imported: bool,
     ) -> Option<PublicationActor> {
         // The member is the sole producer of both installs and originals for
@@ -390,7 +367,6 @@ impl Control {
             receiver: (sink.key, grant.target().receiver),
             grant,
             state: AtomicU8::new(InstallState::Pending as u8),
-            viewer: ArcSwapOption::empty(),
             lifecycle: Arc::downgrade(&lifecycle),
         }));
         let routed = authority.grant().cutoff().is_import();
@@ -405,7 +381,7 @@ impl Control {
             lifecycle.request_sweep();
             return None;
         }
-        let route = Installed::Endpoint {
+        let route = Installed {
             #[cfg(feature = "sim")]
             receiver_worker: self.preferred,
             authority: authority.clone(),
@@ -441,7 +417,6 @@ struct Origin {
         clippy::disallowed_types,
         reason = "one independent count for refresh scheduling, never used for forwarding or authorization"
     )]
-    exports: AtomicUsize,
     publication: PublicationKey,
     emission: Emission,
     upstream: Option<NonZeroU64>,
@@ -550,15 +525,6 @@ impl PublishingEdge for Source {
 }
 
 impl Source {
-    pub(crate) fn peer_refresh(&self, request: crate::link::wan_host::RefreshRequest) -> bool {
-        let Some(RefreshSignal::Endpoint(signal)) = &self.0.refresh else {
-            return false;
-        };
-        self.authorized()
-            && self.emission().peer_refresh
-            && signal.request(RefreshDemand::Peer(request))
-    }
-
     pub(crate) fn accepts(&self, image: &OwnedPacket) -> bool {
         match self.emission().datagram_limit() {
             Some(limit) => {
@@ -605,7 +571,7 @@ impl Source {
             .scope
             .publisher
             .as_ref()
-            .is_none_or(|port| port.owner.grant.current(unix_now))
+            .is_none_or(|port| port.grant.current(unix_now))
     }
 
     /// The controller can withdraw an encoding before the endpoint worker
@@ -624,45 +590,6 @@ impl Source {
             lifecycle.request_sweep();
         }
     }
-
-    pub(crate) fn update_demand(&self, ordinal: u64, update: VersionedUpdate) -> bool {
-        self.0.lifecycle.upgrade().is_some_and(|lifecycle| {
-            lifecycle
-                .queue
-                .try_send(Change::Demand(self.0.key, ordinal, update))
-                .is_ok()
-        })
-    }
-
-    pub(crate) fn has_exports(&self) -> bool {
-        self.0.exports.load(Ordering::Relaxed) != 0
-    }
-
-    pub(crate) fn export(&self, tx: WanTx, result: oneshot::Sender<bool>) {
-        let Some(lifecycle) = self.0.lifecycle.upgrade() else {
-            let _ = result.send(false);
-            return;
-        };
-        let projection = if tx.is_protected_base() && tx.upstream_binding().is_none() {
-            LinkProjection::Base
-        } else {
-            LinkProjection::Selected
-        };
-        let Some(id) = self.0.gate.fabric.allocate() else {
-            let _ = result.send(false);
-            return;
-        };
-        let branch = LinkBranch {
-            id,
-            source: self.clone(),
-            projection,
-            tx,
-            result: Some(result),
-        };
-        let _ = lifecycle
-            .queue
-            .try_send(Change::Install(Installed::Link(Box::new(branch))));
-    }
 }
 
 #[allow(
@@ -675,7 +602,6 @@ pub(crate) struct PublicationActor {
     lifecycle: Arc<LifecycleSender>,
 }
 
-/// Overlapping bindings share the publication lifetime, never a packet's parent.
 #[derive(Clone)]
 #[allow(
     clippy::disallowed_types,
@@ -684,6 +610,7 @@ pub(crate) struct PublicationActor {
 pub(crate) struct Import(Arc<Publisher>);
 
 impl Import {
+    #[cfg(test)]
     pub(crate) fn new(
         control: &Control,
         publication: PublicationKey,
@@ -692,63 +619,16 @@ impl Import {
         initial_sequence: Option<u16>,
     ) -> Option<Self> {
         let actor = control.actor(publication, None, true)?;
-        let publisher = actor.imported_publisher(emission, incarnation, initial_sequence)?;
-        Some(Self(publisher.into()))
-    }
-
-    // A transit permit may share execution but never the viewer's playout,
-    // receipt history or refresh target.
-    pub(crate) fn independent(&self, initial_sequence: Option<u16>) -> Option<Self> {
-        let source = &self.0.source.0;
-        let publisher =
-            self.0
-                .actor
-                .imported_publisher(source.emission, source.upstream?, initial_sequence)?;
+        let publisher = actor.receive_publisher(emission, incarnation, initial_sequence, None)?;
         Some(Self(publisher.into()))
     }
 
     pub(crate) fn publisher(&self) -> &Publisher {
         &self.0
     }
-
-    pub(crate) fn sample(
-        &self,
-        parent: pulsebeam_link::BindingId,
-    ) -> oneshot::Receiver<Option<Projection>> {
-        let (reply, receipt) = oneshot::channel();
-        let _ = self.0.actor.lifecycle.queue.try_send(Change::Sample(
-            self.0.source.0.key,
-            parent,
-            reply,
-        ));
-        receipt
-    }
-
-    pub(crate) fn refresh(&self) -> Option<&crate::link::wan_host::RefreshPort> {
-        match &self.0.source.0.refresh {
-            Some(RefreshSignal::Link(port)) => Some(port),
-            _ => None,
-        }
-    }
 }
 
 impl PublicationActor {
-    fn imported_publisher(
-        &self,
-        emission: Emission,
-        incarnation: NonZeroU64,
-        initial_sequence: Option<u16>,
-    ) -> Option<Publisher> {
-        self.receive_publisher(
-            emission,
-            incarnation,
-            initial_sequence,
-            emission
-                .peer_refresh
-                .then(|| RefreshSignal::Link(Default::default())),
-        )
-    }
-
     fn receive_publisher(
         &self,
         emission: Emission,
@@ -815,7 +695,6 @@ impl PublicationActor {
             source: Source(Arc::new(Origin {
                 worker: Default::default(),
                 key: scope.gate.fabric.allocate()?,
-                exports: AtomicUsize::new(0),
                 publication: self.publication,
                 emission,
                 upstream,
@@ -848,7 +727,7 @@ impl Publisher {
     }
 
     pub(crate) fn publish(&self, packet: SharedPacket) {
-        if self.source.is_imported() != packet.parent().is_some()
+        if self.source.is_imported() != packet.remote()
             || packet.image.header().position.get() != packet.position
         {
             return;
@@ -922,23 +801,20 @@ impl Drop for Publisher {
 
 pub(crate) enum RefreshDemand {
     Publisher(Source, PublisherPicture),
-    Peer(crate::link::wan_host::RefreshRequest),
     Viewer(Match),
 }
 
 impl RefreshDemand {
-    pub(crate) fn live_at(&self, now: Instant) -> bool {
+    fn live_at(&self, unix_now: u64) -> bool {
         match self {
             Self::Publisher(source, command) => command.is_live() && source.authorized(),
-            Self::Peer(request) => request.live_at(now),
-            Self::Viewer(viewer) => viewer.is_live_at(crate::clock::unix_now()),
+            Self::Viewer(viewer) => viewer.is_live_at(unix_now),
         }
     }
 }
 
 pub(crate) enum RefreshSignal {
     Endpoint(EndpointSignal),
-    Link(crate::link::wan_host::RefreshPort),
     Import(crate::track::VideoStats),
 }
 
@@ -1010,7 +886,7 @@ impl EndpointSignal {
             RefreshDemand::Publisher(_, command) if command.need() == Need::Loss => &slots.loss,
             _ => &slots.refresh,
         };
-        let now = Instant::now();
+        let now = crate::clock::unix_now();
         if !demand.live_at(now) {
             return false;
         }
@@ -1091,10 +967,7 @@ impl RefreshInbox {
             let Some(request) = current.as_ref() else {
                 continue;
             };
-            let live = match request.as_ref() {
-                RefreshDemand::Viewer(viewer) => viewer.is_live_at(unix_now),
-                demand => demand.live_at(Instant::now()),
-            };
+            let live = request.live_at(unix_now);
             if live && defer.take().is_some_and(|blocked| blocked()) {
                 return false;
             }
@@ -1116,102 +989,39 @@ pub(crate) struct Packet {
     pub image: OwnedPacket,
     pub position: u64,
     pub arrival: Instant,
-    parent: Option<Parent>,
-    // Member deliveries retain canonical N without the legacy WAN parent.
     remote: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum InputDomain {
-    Full,
-    Protected,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct Parent {
-    pub hop_position: u64,
-    pub domain: InputDomain,
-    pub ingress: pulsebeam_link::FabricIngress,
-    pub media_binding: pulsebeam_core::fabric::wan::MediaBinding,
-    pub path: crate::link::wan_host::ReturnPath,
-    pub expires: Instant,
-    pub capture: Option<pulsebeam_clock::deadline::Timing>,
-}
-
-type ParentWindow = (
-    pulsebeam_link::BindingId,
-    pulsebeam_core::fabric::wan::MediaBinding,
-);
-
 impl Packet {
-    fn parent_binding(&self) -> Option<ParentWindow> {
-        self.parent().map(|p| (p.path.cutoff.id(), p.media_binding))
-    }
-
-    // Renewing an ingress lease never extends a hole opened on the previous lease.
-    fn limit_parent(packet: &mut SharedPacket, expires: Instant) {
-        if packet
-            .parent()
-            .is_some_and(|parent| parent.expires > expires)
-            && let Some(parent) = SharedPacket::make_mut(packet).parent.as_mut()
-        {
-            parent.expires = expires;
-        }
-    }
-
     pub(crate) fn local(image: OwnedPacket, position: u64, arrival: Instant) -> Self {
         Self {
             image,
             position,
             arrival,
-            parent: None,
             remote: false,
         }
     }
 
-    pub(crate) fn remote(&self) -> bool {
-        self.remote
-    }
-
-    pub(crate) fn imported(
-        image: OwnedPacket,
-        position: u64,
-        arrival: Instant,
-        parent: Parent,
-    ) -> Self {
+    #[cfg(test)]
+    pub(crate) fn member(image: OwnedPacket, position: u64, arrival: Instant) -> Self {
         Self {
             image,
             position,
             arrival,
-            parent: Some(parent),
             remote: true,
         }
+    }
+    pub(crate) fn remote(&self) -> bool {
+        self.remote
     }
 
     fn selection(&self) -> Option<Selection> {
         self.image.dependencies().ok().map(Dependencies::selection)
     }
 
-    fn domain(&self) -> InputDomain {
-        self.parent()
-            .map_or(InputDomain::Full, |parent| parent.domain)
-    }
-
-    pub(crate) fn parent(&self) -> Option<&Parent> {
-        self.parent.as_ref()
-    }
-
     pub(crate) fn deadline(&self, age: std::time::Duration) -> Option<Instant> {
-        let expires = self.arrival.checked_add(age)?;
-        let Some(parent) = &self.parent else {
-            return Some(expires);
-        };
-        (self.image.header().position.get() == self.position
-            && parent.path.cutoff.is_live()
-            && parent.media_binding.profile() == self.image.header().profile)
-            .then(|| expires.min(parent.expires))
+        self.arrival.checked_add(age)
     }
-
     // A missing primary can outlive the queue residence of the packet exposing it.
     pub(crate) fn repair_deadline(&self) -> Option<Instant> {
         self.deadline(MAX_REPAIR_LIFETIME)
@@ -1323,7 +1133,6 @@ struct Authority {
     receiver: ReceiverKey,
     grant: Grant,
     state: AtomicU8,
-    viewer: ArcSwapOption<Viewer>,
     lifecycle: Weak<LifecycleSender>,
 }
 
@@ -1356,7 +1165,6 @@ impl EndpointGrant {
 #[derive(Clone, Debug)]
 pub(crate) struct WritePermit {
     pub authority: Match,
-    pub parent: Option<pulsebeam_link::BindingCutoff>,
     pub expires: Option<std::time::Instant>,
 }
 
@@ -1366,10 +1174,6 @@ impl WritePermit {
             return false;
         };
         self.authority.is_live_at(now.as_secs())
-            && self
-                .parent
-                .as_ref()
-                .is_none_or(pulsebeam_link::BindingCutoff::is_live)
             && self
                 .expires
                 .is_none_or(|deadline| Instant::now().into_std() < deadline)
@@ -1393,32 +1197,15 @@ impl std::fmt::Debug for Match {
 
 impl Match {
     pub(crate) fn samples_viewer(&self) -> bool {
-        let emission = self.source().emission();
-        if self.grant().cutoff().demand().is_some() {
-            return emission.selects_dd_encoding();
-        }
-        emission.spatial_targets()
-            && matches!(self.source().0.refresh, Some(RefreshSignal::Link(_)))
+        self.grant().cutoff().demand().is_some() && self.source().emission().selects_dd_encoding()
     }
-
-    #[allow(
-        clippy::disallowed_types,
-        reason = "publish only changed allocator snapshots across workers"
-    )]
-    pub(crate) fn publish_viewer(&self, projection: Option<Viewer>) {
-        if self.grant().cutoff().demand().is_some() {
-            if let Some(viewer) = projection
-                && let Some(mask) = std::num::NonZeroU32::new(viewer.projection.mask())
-            {
-                self.grant().cutoff().project(mask);
-            }
-            return;
-        }
-        if self.0.viewer.load().as_deref() != projection.as_ref() {
-            self.0.viewer.store(projection.map(Arc::new));
+    pub(crate) fn publish_viewer(&self, projection: Option<Projection>) {
+        if let Some(viewer) = projection
+            && let Some(mask) = std::num::NonZeroU32::new(viewer.mask())
+        {
+            self.grant().cutoff().project(mask);
         }
     }
-
     // A routed viewer does not know the publisher aggregate. Neither a join,
     // a replacement binding nor an omitted original establishes picture loss.
     pub(crate) fn request_direct_entry(&self) -> bool {
@@ -1445,7 +1232,6 @@ impl Match {
         }
         let refresh = match &self.0.source.0.refresh {
             Some(RefreshSignal::Endpoint(endpoint)) => endpoint,
-            Some(RefreshSignal::Link(port)) => return port.request(self),
             Some(RefreshSignal::Import(_)) | None => return false,
         };
         refresh.request(RefreshDemand::Viewer(self.clone()))
@@ -1589,94 +1375,8 @@ pub(crate) struct Dd {
     pub proof: FrameProof,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PublisherAnchor {
-    pub publication: PublicationKey,
-    pub connection: ConnectionId,
-    pub incarnation: NonZeroU64,
-    pub emission: Emission,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PublisherPosition {
-    pub sequence: u64,
-    pub timing: Option<pulsebeam_clock::domain::Projection>,
-    pub ladder: Option<crate::rtp::monitor::MeasuredTargetLadder>,
-}
-
-impl PublisherAnchor {
-    pub(crate) fn matches(&self, source: &Source) -> bool {
-        self.publication == source.publication()
-            && self.incarnation == source.incarnation()
-            && self.emission == source.emission()
-            && source.authorized()
-    }
-}
-
-pub(crate) struct PublisherRequest {
-    pub anchor: PublisherAnchor,
-    pub primary: u32,
-    pub expires: Option<Instant>,
-    pub result: Option<oneshot::Sender<Option<PublisherPosition>>>,
-}
-
-#[derive(Clone)]
-pub(crate) struct PublisherPort {
-    owner: EndpointOwner,
-    requests: Sender<PublisherRequest>,
-}
-
-impl PublisherPort {
-    pub(crate) fn pair(owner: EndpointOwner) -> (Self, Receiver<PublisherRequest>) {
-        let (requests, inbox) = pulsebeam_queue::bounded(ring_for(32, 0));
-        (Self { owner, requests }, inbox)
-    }
-}
-
-pub(crate) struct NetworkPublisher<'a> {
-    pub anchor: PublisherAnchor,
-    pub source: &'a Source,
-    pub primary: u32,
-}
-
-impl NetworkPublisher<'_> {
-    pub(crate) fn sample(
-        &self,
-        expires: Option<Instant>,
-    ) -> oneshot::Receiver<Option<PublisherPosition>> {
-        let (result, receipt) = oneshot::channel();
-        self.request(expires, Some(result));
-        receipt
-    }
-
-    pub(crate) fn renew(&self, expires: Instant) {
-        self.request(Some(expires), None);
-    }
-
-    fn request(
-        &self,
-        expires: Option<Instant>,
-        result: Option<oneshot::Sender<Option<PublisherPosition>>>,
-    ) {
-        if let Some(port) = &self.source.0.scope.publisher
-            && self.anchor.matches(self.source)
-            && port
-                .requests
-                .try_send(PublisherRequest {
-                    anchor: self.anchor,
-                    primary: self.primary,
-                    expires,
-                    result,
-                })
-                .is_ok()
-        {
-            port.owner.wake.wake_by_ref();
-        }
-    }
-}
-
 struct PublicationScope {
-    publisher: Option<PublisherPort>,
+    publisher: Option<EndpointOwner>,
     gate: Gate,
     #[allow(
         clippy::disallowed_types,
@@ -1696,7 +1396,7 @@ impl PublicationScope {
             && !self
                 .publisher
                 .as_ref()
-                .is_some_and(|port| port.owner.grant.stopped())
+                .is_some_and(|port| port.grant.stopped())
     }
 }
 
@@ -1782,143 +1482,58 @@ impl LifecycleSender {
 
 enum Change {
     Install(Installed),
-    Demand(SourceKey, u64, VersionedUpdate),
-    Sample(
-        SourceKey,
-        pulsebeam_link::BindingId,
-        oneshot::Sender<Option<Projection>>,
-    ),
     RetireSource(SourceKey),
     RetireMatch(Match),
     Sweep,
 }
 
-enum LinkProjection {
-    Base,
-    Selected,
-}
-
-struct LinkBranch {
-    id: NonZeroU64,
-    source: Source,
-    projection: LinkProjection,
-    tx: WanTx,
-    result: Option<oneshot::Sender<bool>>,
-}
-
-impl Drop for LinkBranch {
-    fn drop(&mut self) {
-        if let Some(result) = self.result.take() {
-            // A refused install never owned the writer. It may already be bound.
-            let _ = result.send(false);
-        } else {
-            self.tx.cutoff().fence();
-            self.source.0.exports.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-}
-
-enum Installed {
-    Endpoint {
-        #[cfg(feature = "sim")]
-        receiver_worker: usize,
-        authority: Match,
-        out: Sender<Delivery>,
-        attempt: Option<Box<subscriber::Attempt>>,
-    },
-    Link(Box<LinkBranch>),
+struct Installed {
+    #[cfg(feature = "sim")]
+    receiver_worker: usize,
+    authority: Match,
+    out: Sender<Delivery>,
+    attempt: Option<Box<subscriber::Attempt>>,
 }
 
 impl Drop for Installed {
     fn drop(&mut self) {
-        // The driver's last route is authoritative, even on sweep or shutdown.
-        // Do not enqueue a retirement back to the dropping driver.
-        if let Self::Endpoint { authority, .. } = self {
-            if !authority.transition(InstallState::Pending, InstallState::Refused) {
-                authority.transition(InstallState::Installed, InstallState::Revoked);
-            }
-            if authority.grant().cutoff().is_import()
-                && let Some(slots) = &authority.source().0.scope.import_slots
-            {
-                slots.fetch_add(1, Ordering::Relaxed);
-            }
+        let authority = &self.authority;
+        if !authority.transition(InstallState::Pending, InstallState::Refused) {
+            authority.transition(InstallState::Installed, InstallState::Revoked);
+        }
+        if authority.grant().cutoff().is_import()
+            && let Some(slots) = &authority.source().0.scope.import_slots
+        {
+            slots.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
 impl Installed {
-    fn source(&self) -> &Source {
-        match self {
-            Self::Endpoint { authority, .. } => authority.source(),
-            Self::Link(branch) => &branch.source,
-        }
-    }
-
-    fn receiver(&self) -> Option<ReceiverKey> {
-        match self {
-            Self::Endpoint { authority, .. } => Some(authority.0.receiver),
-            Self::Link(_) => None,
-        }
-    }
-
-    fn is_live(&self) -> bool {
-        match self {
-            Self::Endpoint { authority, .. } => authority.is_live(),
-            Self::Link(branch) => branch.tx.is_live() && Instant::now() < branch.tx.expires(),
-        }
-    }
-
     fn resident(&self) -> bool {
-        match self {
-            Self::Endpoint { authority, .. } => {
-                matches!(
-                    authority.install_state(),
-                    InstallState::Pending | InstallState::Installed
-                ) && authority.owners_live()
-            }
-            Self::Link(_) => self.is_live(),
-        }
+        matches!(
+            self.authority.install_state(),
+            InstallState::Pending | InstallState::Installed
+        ) && self.authority.owners_live()
     }
-
     fn pending(&self) -> bool {
-        match self {
-            Self::Endpoint { authority, .. } => {
-                authority.install_state() == InstallState::Pending
-                    && authority.grants_current(crate::clock::unix_now())
-            }
-            Self::Link(_) => self.is_live(),
-        }
+        self.authority.install_state() == InstallState::Pending
+            && self.authority.grants_current(crate::clock::unix_now())
     }
-
-    fn activate(&mut self, ordinal: u64) -> bool {
-        match self {
-            Self::Endpoint {
-                authority, attempt, ..
-            } => {
-                // Reserve the branch and fanout ordinal before the member
-                // can wake a publisher. A full actor must not create Demand.
-                if let Some(attempt) = attempt.take() {
-                    return attempt.submit(authority.clone());
-                }
-                if !authority.attach_import()
-                    || !authority.transition(InstallState::Pending, InstallState::Installed)
-                {
-                    return false;
-                }
-                authority.request_direct_entry();
-                true
-            }
-            Self::Link(branch) => {
-                if !branch.tx.bind_publisher(&branch.source, ordinal) {
-                    return false;
-                }
-                let Some(report) = branch.result.take() else {
-                    return false;
-                };
-                branch.source.0.exports.fetch_add(1, Ordering::Relaxed);
-                report.send(true).is_ok()
-            }
+    fn activate(&mut self) -> bool {
+        // Reserve fanout capacity before a member attempt can create Demand.
+        if let Some(attempt) = self.attempt.take() {
+            return attempt.submit(self.authority.clone());
         }
+        if !self.authority.attach_import()
+            || !self
+                .authority
+                .transition(InstallState::Pending, InstallState::Installed)
+        {
+            return false;
+        }
+        self.authority.request_direct_entry();
+        true
     }
 }
 
@@ -1942,12 +1557,6 @@ impl Frontier {
     }
 }
 
-enum Pass {
-    Transit(IngressSlot),
-    Published(SharedPacket),
-    Edge,
-}
-
 #[allow(
     clippy::disallowed_types,
     reason = "one immutable image and DD snapshot across bounded fanout turns"
@@ -1955,7 +1564,6 @@ enum Pass {
 struct Fanout {
     audience: Option<Audience>,
     source: SourceKey,
-    pass: Pass,
     selection: Option<Selection>,
     packet: SharedPacket,
     projected: u64,
@@ -1999,33 +1607,6 @@ impl Fanout {
         budget: &mut usize,
         #[cfg(feature = "sim")] worker: usize,
     ) -> bool {
-        if !matches!(self.pass, Pass::Edge) {
-            for &ordinal in publication
-                .transit_outputs
-                .range((Excluded(self.through), Included(self.frontier.applied)))
-                .take(*budget)
-            {
-                *budget = budget.strict_sub(1);
-                self.through = ordinal;
-                if let Some(Installed::Link(branch)) = publication.matches.get(&ordinal)
-                    && branch.id.get() <= self.frontier.issued
-                {
-                    let wire = match &self.pass {
-                        Pass::Published(original) => original,
-                        _ => &self.packet,
-                    };
-                    branch.send(Instant::now(), wire, None);
-                }
-            }
-            if *budget == 0 && self.through != self.frontier.applied {
-                return false;
-            }
-            if matches!(self.pass, Pass::Transit(_)) {
-                return true;
-            }
-            self.pass = Pass::Edge;
-            self.through = 0;
-        }
         let unix_now = crate::clock::unix_now();
         for (&ordinal, route) in publication
             .matches
@@ -2034,18 +1615,7 @@ impl Fanout {
         {
             *budget = budget.saturating_sub(1);
             self.through = ordinal;
-            let (authority, out) = match route {
-                Installed::Endpoint { authority, out, .. } => (authority, out),
-                Installed::Link(branch)
-                    if self.audience.is_none()
-                        && !branch.transit()
-                        && branch.id.get() <= self.frontier.issued =>
-                {
-                    branch.send(Instant::now(), &self.packet, self.dd.as_deref());
-                    continue;
-                }
-                _ => continue,
-            };
+            let Installed { authority, out, .. } = route;
             if self
                 .audience
                 .as_ref()
@@ -2082,8 +1652,6 @@ impl Fanout {
 struct Publication {
     source: Source,
     history: History,
-    admitted: pulsebeam_core::rtp_window::Receipts<64>,
-    transit_outputs: BTreeSet<u64>,
     // The lifecycle index names an exact install, never a second delivery path.
     receivers: BTreeMap<ReceiverKey, u64>,
     matches: BTreeMap<u64, Installed>,
@@ -2094,36 +1662,9 @@ impl Publication {
         Self {
             source,
             history: History::default(),
-            admitted: Default::default(),
-            transit_outputs: BTreeSet::new(),
             receivers: BTreeMap::new(),
             matches: BTreeMap::new(),
         }
-    }
-
-    fn projection(&self, parent: pulsebeam_link::BindingId) -> Option<Projection> {
-        let now = Instant::now();
-        self.matches
-            .values()
-            .filter(|route| route.is_live())
-            .filter_map(|route| match route {
-                Installed::Endpoint { authority, .. } => authority
-                    .0
-                    .viewer
-                    .load()
-                    .as_deref()
-                    .map(|viewer| viewer.for_input(parent)),
-                Installed::Link(branch) => {
-                    if branch.tx.upstream_binding() != Some(parent) {
-                        return None;
-                    }
-                    match &branch.projection {
-                        LinkProjection::Selected => branch.tx.request(now),
-                        _ => Some(Projection::Whole),
-                    }
-                }
-            })
-            .reduce(Projection::union)
     }
 
     fn has_gap_before(&self, packet: &Packet, now: Instant) -> bool {
@@ -2134,12 +1675,7 @@ impl Publication {
 
     fn remove(&mut self, ordinal: u64, branches: &mut usize) {
         if let Some(route) = self.matches.remove(&ordinal) {
-            if matches!(&route, Installed::Link(branch) if branch.transit()) {
-                self.transit_outputs.remove(&ordinal);
-            }
-            if let Some(key) = route.receiver() {
-                self.receivers.remove(&key);
-            }
+            self.receivers.remove(&route.authority.0.receiver);
             *branches = branches.saturating_sub(1);
         }
     }
@@ -2162,7 +1698,7 @@ pub(crate) struct Driver {
     worker: usize,
     affinity: Option<usize>,
     packets: Receiver<Ingress>,
-    held: BTreeMap<((SourceKey, InputDomain), u64), Held>,
+    held: BTreeMap<(SourceKey, u64), Held>,
     changes: Receiver<Change>,
     sources: BTreeMap<SourceKey, Publication>,
     branches: usize,
@@ -2186,18 +1722,6 @@ impl Driver {
     fn change(&mut self, change: Change) {
         match change {
             Change::Install(route) => self.install(route),
-            Change::Demand(source, ordinal, update) => {
-                if let Some(Installed::Link(branch)) = self.sources.get_mut(&source)
-                    .and_then(|publication| publication.matches.get_mut(&ordinal))
-                    && branch.transit()
-                    && branch.tx.is_live()
-                {
-                    branch.tx.apply_demand(Instant::now(), update);
-                }
-            }
-            Change::Sample(source, parent, reply) => {
-                let _ = reply.send(self.sources.get(&source).and_then(|publication| publication.projection(parent)));
-            }
             Change::RetireSource(source) => self.retire_source(source),
             Change::RetireMatch(authority) => {
                 if let Some(publication) = self.sources.get_mut(&authority.0.source.0.key)
@@ -2205,7 +1729,7 @@ impl Driver {
                     && publication
                         .matches
                         .get(&ordinal)
-                        .is_some_and(|route| matches!(route, Installed::Endpoint { authority: held, .. } if held.id() == authority.id()))
+                        .is_some_and(|route| route.authority.id() == authority.id())
                 {
                     publication.remove(ordinal, &mut self.branches);
                 }
@@ -2224,16 +1748,13 @@ impl Driver {
         if !route.pending() {
             return;
         }
-        let source = route.source();
+        let source = route.authority.source();
         let publication = self
             .sources
             .entry(source.0.key)
             .or_insert_with(|| Publication::new(source.clone()));
-        let receiver = route.receiver();
-        if let Some(&ordinal) = receiver
-            .as_ref()
-            .and_then(|key| publication.receivers.get(key))
-        {
+        let receiver = route.authority.0.receiver;
+        if let Some(&ordinal) = publication.receivers.get(&receiver) {
             if publication
                 .matches
                 .get(&ordinal)
@@ -2250,31 +1771,22 @@ impl Driver {
         let Some(ordinal) = self.frontier.checked_add(1) else {
             return;
         };
-        if let Some(key) = receiver {
-            publication.receivers.insert(key, ordinal);
-        }
-        if matches!(&route, Installed::Link(branch) if branch.transit()) {
-            publication.transit_outputs.insert(ordinal);
-        }
+        publication.receivers.insert(receiver, ordinal);
         let installed = publication.matches.entry(ordinal).or_insert(route);
         self.branches = self.branches.saturating_add(1);
         self.frontier = ordinal;
-        if !installed.activate(ordinal) {
+        if !installed.activate() {
             publication.remove(ordinal, &mut self.branches);
         } else {
             #[cfg(feature = "sim")]
-            if let Installed::Endpoint {
-                receiver_worker,
-                authority,
-                ..
-            } = installed
-                && !authority.source().is_imported()
-            {
-                crate::sim_metrics::record_routing_counter(if *receiver_worker == self.worker {
-                    "direct_match_same_owner"
-                } else {
-                    "direct_match_split_owners"
-                });
+            if !installed.authority.source().is_imported() {
+                crate::sim_metrics::record_routing_counter(
+                    if installed.receiver_worker == self.worker {
+                        "direct_match_same_owner"
+                    } else {
+                        "direct_match_split_owners"
+                    },
+                );
             }
         }
     }
@@ -2321,12 +1833,12 @@ impl Driver {
         }
     }
 
-    fn next_held(&self, now: Instant) -> Option<(Instant, (SourceKey, InputDomain))> {
+    fn next_held(&self, now: Instant) -> Option<(Instant, SourceKey)> {
         self.held
             .iter()
             .map(|(&(key, _), held)| {
                 let blocked = held.ingress.slot.source.is_live()
-                    && self.sources.get(&key.0).is_some_and(|publication| {
+                    && self.sources.get(&key).is_some_and(|publication| {
                         publication.has_gap_before(&held.ingress.packet, now)
                     });
                 (if blocked { held.deadline } else { now }, key)
@@ -2356,39 +1868,10 @@ impl Driver {
             return;
         }
         let key = source.0.key;
-        let publication = self
-            .sources
+        self.sources
             .entry(key)
             .or_insert_with(|| Publication::new(source.clone()));
         let selection = packet.selection();
-        if !released && media.audience.is_none() && media.slot.member.is_none() {
-            // Edge recovery has separate receipts: an expired reorder slot may
-            // still be filled, but no subsequent arrival can reopen transit.
-            let admitted = selection.is_some() && publication.admitted.record(packet.position);
-            #[cfg(feature = "sim")]
-            if !admitted
-                && !publication.transit_outputs.is_empty()
-                && publication.matches.len() == publication.transit_outputs.len()
-            {
-                crate::sim_metrics::wan_repair::actor_offer(packet, 0);
-            }
-            if admitted && !publication.transit_outputs.is_empty() {
-                self.fanout = Some(Fanout {
-                    audience: None,
-                    source: key,
-                    pass: Pass::Transit(media.slot),
-                    selection,
-                    projected: packet.position,
-                    packet: media.packet,
-                    fills_hole: false,
-                    dd: None,
-                    frontier: observed,
-                    through: 0,
-                    gap: false,
-                });
-                return;
-            }
-        }
         self.edge(media, selection, now, observed, released);
     }
 
@@ -2410,7 +1893,7 @@ impl Driver {
             return;
         };
         if slot.member.is_none()
-            && publication.matches.len() == publication.transit_outputs.len()
+            && publication.matches.is_empty()
             && (source.is_imported() || (source.0.refresh.is_none() && selection.is_some()))
         {
             return;
@@ -2420,27 +1903,12 @@ impl Driver {
         } else {
             // An arrival that fills a hole inherits the frontier of the packet
             // which exposed it, even if another installation has since won.
-            let key = (key, packet.domain());
             let coordinate = (key, packet.position);
             let next = self.held.range(coordinate..=(key, u64::MAX)).next();
             if next.is_some_and(|(pending, _)| *pending == coordinate) {
                 #[cfg(feature = "sim")]
                 crate::sim_metrics::wan_repair::actor_offer(&packet, 0);
                 return;
-            }
-            if let Some((_, held)) = next
-                && held.ingress.packet.parent().is_some()
-                && let Some(expires) = held.ingress.packet.repair_deadline()
-                && now < expires
-                && publication
-                    .history
-                    .expected(&packet, source.0.initial_sequence)
-                    .is_some_and(|low| low <= packet.position)
-            {
-                if held.ingress.packet.parent_binding() != packet.parent_binding() {
-                    return;
-                }
-                Packet::limit_parent(&mut packet, expires);
             }
             let frontier = next.map_or(observed, |(_, held)| observed.min(held.frontier));
             // Give reordered primaries a chance before advancing DD context.
@@ -2542,7 +2010,7 @@ impl Driver {
         });
 
         let mut member = None;
-        let pass = if let Some(cut) = frontier.member {
+        if let Some(cut) = frontier.member {
             let image = if needs_proof {
                 let Some(image) = qualified else {
                     return;
@@ -2552,28 +2020,11 @@ impl Driver {
                 datagram.unwrap_or_else(|| packet.image.clone())
             };
             member = Some((cut, image));
-            Pass::Edge
-        } else if audience.is_none()
-            && !publication.transit_outputs.is_empty()
-            && let Some(image) = qualified
-            && publication.admitted.record(packet.position)
-        {
-            let original = if emission.datagram_limit().is_some() {
-                Packet::local(image, packet.position, packet.arrival).into()
-            } else {
-                SharedPacket::make_mut(&mut packet).image = image;
-                packet.clone()
-            };
-            Pass::Published(original)
-        } else if publication.matches.len() == publication.transit_outputs.len() {
+        } else if publication.matches.is_empty() {
             return;
-        } else {
-            Pass::Edge
-        };
-
+        }
         let fanout = Fanout {
             audience,
-            pass,
             selection,
             source: publication.source.0.key,
             packet,
@@ -2609,29 +2060,7 @@ impl Driver {
             {
                 return false;
             }
-            if let Some(Fanout {
-                pass: Pass::Transit(slot),
-                selection,
-                packet,
-                frontier,
-                ..
-            }) = self.fanout.take()
-            {
-                let now = Instant::now();
-                if slot.source.authorized() && packet.live(now) {
-                    self.edge(
-                        Media {
-                            slot,
-                            packet,
-                            audience: None,
-                        },
-                        selection,
-                        now,
-                        frontier,
-                        false,
-                    );
-                }
-            }
+            self.fanout = None;
         }
         true
     }
@@ -2657,12 +2086,7 @@ impl Service for Driver {
             let Ok(change) = self.changes.try_recv() else {
                 break;
             };
-            // At most one MAX_BRANCHES reduction per control turn, never per packet.
-            let sampled = matches!(change, Change::Sample(..));
             self.change(change);
-            if sampled {
-                break;
-            }
         }
         self.sweep();
         let mut fanout_budget = FANOUT_BATCH;

@@ -570,208 +570,6 @@ async fn replacing_whip_with_different_names_withdraws_a_completed_selector_matc
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-async fn direct_interest_renews_while_other_publications_scan_sparse_selectors() {
-    use crate::control::controller::{
-        ownership::{
-            ClaimRank,
-            observations::{EndpointFact, PublicationFact},
-        },
-        peer_ownership::provisioned,
-    };
-    use crate::entity::{ConnectionId, EndpointKey};
-    use std::num::NonZeroU64;
-    let (mut actor, _receivers) = actor_with_receivers(1);
-    let room = RoomId::new("sdp-scope").unwrap();
-    let viewer = ParticipantId::new("listener").unwrap();
-    let _live = selector_viewer(
-        &mut actor,
-        viewer,
-        connection_id(1),
-        "writer",
-        Default::default(),
-    );
-    let other = ParticipantId::new("other-listener").unwrap();
-    let _misses: Vec<_> = (2..768)
-        .map(|i| {
-            selector_viewer(
-                &mut actor,
-                ParticipantId::new(&format!("v{i}")).unwrap(),
-                ConnectionId::new(),
-                "other",
-                Default::default(),
-            )
-        })
-        .collect();
-    let successor = ConnectionId::new();
-    let _other = selector_viewer(&mut actor, other, successor, "writer", Default::default());
-    let network = pulsebeam_link::LinkControl::new()
-        .unwrap()
-        .reserve_network_id()
-        .unwrap();
-    let session = actor
-        .peer_ownership
-        .open(
-            pulsebeam_core::identity::NodeId::new(),
-            NonZeroU64::MIN,
-            Some(network),
-        )
-        .unwrap();
-    let mut facts = Vec::new();
-    for i in 0..=64 {
-        let name = if i == 0 {
-            "writer".to_string()
-        } else {
-            format!("z{i}")
-        };
-        let participant = ParticipantId::new(&name).unwrap();
-        let id = ConnectionId::new();
-        let track = crate::control::native::fixture::audio_track(TrackMeta {
-            room: ProjectRoomKey::fixture(room),
-            id: crate::entity::fixture_publication(id, TrackKind::Audio, "mic"),
-            origin: participant,
-            connection_id: id,
-            track_id: Some(crate::entity::TrackId::new("mic").unwrap()),
-        });
-        facts.push((
-            EndpointKey {
-                room: track.meta().room,
-                participant,
-            },
-            EndpointFact {
-                claim: ClaimRank::root(id),
-                publications: Box::new([PublicationFact::from_track(&track).unwrap()]),
-            },
-        ));
-        actor
-            .lifecycle
-            .publish_ingress(track, network, &actor.core.registry)
-            .unwrap();
-    }
-    let now = pulsebeam_runtime::time::Instant::now();
-    actor
-        .peer_ownership
-        .snapshot(
-            session,
-            NonZeroU64::MIN,
-            facts.into_boxed_slice(),
-            now,
-            now + Duration::from_secs(15),
-        )
-        .unwrap();
-    let mut viewers = [(viewer, connection_id(1)), (other, successor)].into_iter();
-    provisioned::check_direct_renewal(&mut actor, session, network, |actor| {
-        let (viewer, connection) = viewers.next().unwrap();
-        let mut revoked = AuthorizationLease::fixture(ProjectRoomKey::fixture(room).into(), viewer);
-        revoked.permissions = ResourcePermissions::Denied;
-        actor
-            .core
-            .registry
-            .update_authorization(&viewer, connection, revoked);
-    })
-    .await;
-}
-
-#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-async fn direct_interest_reaches_the_authorized_tail_of_a_shared_selector() {
-    let (mut actor, _receivers) = actor_with_receivers(1);
-    let room = RoomId::new("sdp-scope").unwrap();
-    let scope = ProjectRoomKey::fixture(room);
-    let wall = SystemTime::now();
-    let track = source(
-        room,
-        ParticipantId::new("writer").unwrap(),
-        connection_id(1),
-        TrackKind::Audio,
-        "mic",
-    );
-    let transport = actor.core.reserve_transport(SocketId::new(0));
-    actor
-        .core
-        .registry
-        .commit_candidate(
-            track.meta().origin,
-            scope,
-            transport,
-            connection_id(1),
-            SignalingProtocol::State,
-        )
-        .unwrap();
-    actor
-        .lifecycle
-        .publish(track.clone(), &actor.core.registry)
-        .unwrap();
-    let mut endpoints = Vec::new();
-    for index in 1..=33 {
-        let subscriber = ParticipantId::new(&format!("viewer-{index}")).unwrap();
-        let connection = connection_id(index + 1);
-        endpoints.push(selector_viewer(
-            &mut actor,
-            subscriber,
-            connection,
-            if index == 33 { "writer" } else { "other" },
-            Default::default(),
-        ));
-        actor
-            .lifecycle
-            .set_owned_subscription(
-                connection,
-                crate::control::topology::OwnedSubscription {
-                    source_room: scope,
-                    subscriber,
-                    reference: RECEIVER + 1,
-                    track: track.id(),
-                    lifetime: actor.lifecycle.lifetime(track.id()),
-                    enabled: false,
-                },
-                &actor.core.registry,
-            )
-            .unwrap();
-    }
-    // The first 33 positions are disabled receivers. The next 32 selectors
-    // intersect a grant, but only the last selector permits this publisher.
-    let limit = u64::try_from(wall.duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap() + 3000;
-    let mut cursor = None;
-    for _ in 0..2 {
-        let mut remaining = 32;
-        assert_eq!(
-            actor.direct_media_interest_expiry(&track, wall, limit, &mut cursor, &mut remaining),
-            None
-        );
-        assert!(cursor.is_some());
-        assert_eq!(remaining, 0);
-    }
-    let mut remaining = 32;
-    assert_eq!(
-        actor.direct_media_interest_expiry(&track, wall, limit, &mut cursor, &mut remaining),
-        Some(limit)
-    );
-    assert!(cursor.take().is_some());
-    assert_eq!(remaining, 30);
-
-    // A saved position is not a grant. Recheck the last viewer after withdrawal.
-    let mut remaining = 65;
-    assert_eq!(
-        actor.direct_media_interest_expiry(&track, wall, limit, &mut cursor, &mut remaining),
-        None
-    );
-    assert!(cursor.is_some());
-    let tail = ParticipantId::new("viewer-33").unwrap();
-    let mut narrowed = AuthorizationLease::fixture(scope.into(), tail);
-    narrowed.permissions = permissions(vec![Action::Subscribe], Some("other"), None, None);
-    actor
-        .core
-        .registry
-        .update_authorization(&tail, connection_id(34), narrowed);
-    let mut remaining = 1;
-    assert_eq!(
-        actor.direct_media_interest_expiry(&track, wall, limit, &mut cursor, &mut remaining),
-        None
-    );
-    assert!(cursor.is_none());
-    assert_eq!(remaining, 0);
-}
-
-#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn publisher_renewal_fences_held_writes_before_worker_cleanup() {
     use crate::fabric::{
         Control, Emission, RtpSourceEncoding, WritePermit, subscriber::Subscriber,
@@ -825,7 +623,8 @@ async fn publisher_renewal_fences_held_writes_before_worker_cleanup() {
         assert!(
             actor
                 .lifecycle
-                .network_publisher(scope, meta.id, &actor.core.registry)
+                .network_source(scope, meta.id, &actor.core.registry)
+                .and_then(|track| actor.lifecycle.local_network_source(track))
                 .is_some()
         );
         let viewer = connection_id(2);
@@ -837,7 +636,6 @@ async fn publisher_renewal_fences_held_writes_before_worker_cleanup() {
         crate::fabric::turn(&mut service);
         let permit = WritePermit {
             authority,
-            parent: None,
             expires: None,
         };
         assert!(permit.is_live());
@@ -878,7 +676,8 @@ async fn publisher_renewal_fences_held_writes_before_worker_cleanup() {
     assert!(
         actor
             .lifecycle
-            .network_publisher(scope, fx, &actor.core.registry)
+            .network_source(scope, fx, &actor.core.registry)
+            .and_then(|track| actor.lifecycle.local_network_source(track))
             .is_none()
     );
     actor

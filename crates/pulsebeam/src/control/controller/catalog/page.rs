@@ -19,7 +19,6 @@ pub(super) struct Query {
 
 pub(super) enum Scan {
     Wait,
-    Refill,
     Page { more: bool },
 }
 
@@ -57,21 +56,20 @@ impl Query {
     pub(super) fn scan(
         &mut self,
         build: &mut Build,
-        responders: &responders::Responders<'_>,
+        query: &owner::RoomQuery<'_>,
         candidates: &mut usize,
     ) -> Result<Scan, wire::FailureCode> {
-        let cost = responders.scan_cost();
+        let cost = 1;
         while self.work_left >= cost && *candidates >= cost {
             self.work_left = self.work_left.saturating_sub(cost);
             *candidates = candidates.saturating_sub(cost);
             let owner::Candidate { canonical, entry } =
-                match responders.next(build.position.after.as_deref())? {
-                    responders::ReadStep::Exhausted if build.position.rows == 0 => {
+                match query.next(build.position.after.as_deref())? {
+                    None if build.position.rows == 0 => {
                         return Ok(Scan::Page { more: false });
                     }
-                    responders::ReadStep::Exhausted => return Err(wire::FailureCode::ResourceGone),
-                    responders::ReadStep::Refill => return Ok(Scan::Refill),
-                    responders::ReadStep::Row(row) => row,
+                    None => return Err(wire::FailureCode::ResourceGone),
+                    Some(row) => row,
                 };
             let offset = build.position.rows;
             if let Some(entry) = entry {
@@ -246,7 +244,6 @@ impl CatalogRuntime {
             return Err(wire::FailureCode::InternalFailure);
         };
         page.progress = Some(progress);
-        self.regional.remove(&key);
         watch.page.finished = true;
         send_result(controller, key.0, result);
         Ok(())

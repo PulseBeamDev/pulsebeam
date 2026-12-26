@@ -4,7 +4,6 @@ use std::{
 };
 
 use pulsebeam_core::identity::{NodeId, PublicationId, TrackKind};
-use pulsebeam_link::NetworkId;
 use pulsebeam_proto::state::{self as wire, Track, track, validation};
 use pulsebeam_runtime::time::Instant;
 
@@ -23,34 +22,6 @@ pub(crate) struct PublicationFact {
 }
 
 impl PublicationFact {
-    /// Routed WAN representations use a single encoding without a wire RID.
-    /// The authenticated descriptor carries the codec, not an ingress SSRC.
-    pub(in crate::control::controller) fn routed_track(
-        endpoint: EndpointKey,
-        publisher: crate::fabric::PublisherAnchor,
-        descriptor: &Track,
-    ) -> Option<MediaTrack> {
-        let layers: Box<[_]> = match descriptor.kind.as_ref()? {
-            track::Kind::Video(_) => {
-                Box::new([(SourceEncoding::Rid(None), None, LayerQuality::High)])
-            }
-            _ => Box::default(),
-        };
-        let mut track = Self {
-            descriptor: descriptor.clone(),
-            fabric_data_source: (publisher.publication.kind() == TrackKind::Data)
-                .then_some(publisher.incarnation),
-            layers,
-        }
-        .media_track(endpoint, publisher.connection)?;
-        if publisher.emission.profile() == pulsebeam_core::fabric::Profile::Vp9
-            && publisher.emission.carries_video_dd()
-        {
-            track.as_video_mut()?.guarantees_video_dd = true;
-        }
-        Some(track)
-    }
-
     pub(crate) fn from_track(track: &MediaTrack) -> Option<Self> {
         Some(Self {
             descriptor: crate::control::native::track_descriptor(track)?,
@@ -63,21 +34,6 @@ impl PublicationFact {
                 .flat_map(|video| &video.layers)
                 .map(|layer| (layer.encoding, layer.rid, layer.quality))
                 .collect(),
-        })
-    }
-
-    pub(in crate::control) fn data_publisher(
-        &self,
-        connection: ConnectionId,
-    ) -> Option<crate::fabric::PublisherAnchor> {
-        let Some(track::Kind::Data(data)) = self.descriptor.kind else {
-            return None;
-        };
-        Some(crate::fabric::PublisherAnchor {
-            emission: crate::fabric::Emission::opaque(data)?,
-            publication: PublicationKey::Data(self.descriptor.publication_id.parse().ok()?),
-            connection,
-            incarnation: self.fabric_data_source?,
         })
     }
 
@@ -275,6 +231,7 @@ pub(crate) struct Session {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
     Capacity,
+    #[cfg(test)]
     Closed,
     Stale,
     #[cfg(test)]
@@ -286,7 +243,6 @@ pub(crate) enum Error {
 struct Origin {
     incarnation: Option<NonZeroU64>,
     session: Option<NonZeroU64>,
-    network: Option<NetworkId>,
     revision: Option<NonZeroU64>,
     resync_at_least: Option<NonZeroU64>,
     fresh_until: Option<Instant>,
@@ -322,20 +278,7 @@ impl Observations {
 
     /// Only the authenticated peer adapter may open a session for an origin.
     /// Reopening an incarnation requires a new complete snapshot, not deltas.
-    pub(crate) fn open(
-        &mut self,
-        node: NodeId,
-        incarnation: NonZeroU64,
-        network: Option<NetworkId>,
-    ) -> Result<Session, Error> {
-        if let Some(network) = network
-            && self
-                .origins
-                .iter()
-                .any(|(&other, origin)| other != node && origin.network == Some(network))
-        {
-            return Err(Error::Invalid);
-        }
+    pub(crate) fn open(&mut self, node: NodeId, incarnation: NonZeroU64) -> Result<Session, Error> {
         if !self.origins.contains_key(&node) && self.origins.len() >= self.max_origins {
             return Err(Error::Capacity);
         }
@@ -358,7 +301,6 @@ impl Observations {
             origin.resync_at_least = None;
         }
         origin.session = Some(serial);
-        origin.network = network;
         origin.withdraw();
         Ok(Session { node, serial })
     }
@@ -366,7 +308,6 @@ impl Observations {
     pub(crate) fn close(&mut self, session: Session) -> Result<(), Error> {
         let origin = self.origin(session)?;
         origin.session = None;
-        origin.network = None;
         origin.withdraw();
         Ok(())
     }
@@ -555,50 +496,13 @@ impl Observations {
         endpoints
     }
 
-    /// Retire routes without changing the authenticated control view or its
-    /// deadline. The control adapter closes its session separately.
-    pub(crate) fn detach_media(&mut self, network: NetworkId) -> Vec<EndpointKey> {
-        let mut endpoints = BTreeSet::new();
-        for origin in self
-            .origins
-            .values_mut()
-            .filter(|origin| origin.network == Some(network))
-        {
-            endpoints.extend(origin.endpoints.keys().copied());
-            origin.network = None;
-        }
-        endpoints.into_iter().collect()
-    }
-
-    pub(crate) fn ingress(
-        &self,
-        endpoint: EndpointKey,
-        now: Instant,
-        eligible: impl Fn(ClaimRank) -> bool,
-        replica_peer: impl Fn(NetworkId) -> bool,
-    ) -> Option<(NetworkId, &EndpointFact)> {
-        let (_, origin, fact) = self.winner(endpoint, now, eligible, replica_peer)?;
-        Some((origin.network?, fact))
-    }
-
     pub(in crate::control::controller) fn member_owner(
         &self,
         endpoint: EndpointKey,
         now: Instant,
         eligible: impl Fn(ClaimRank) -> bool,
     ) -> Option<(NodeId, &EndpointFact)> {
-        let (member, _, fact) = self.winner(endpoint, now, eligible, |_| false)?;
-        Some((member, fact))
-    }
-
-    fn winner(
-        &self,
-        endpoint: EndpointKey,
-        now: Instant,
-        eligible: impl Fn(ClaimRank) -> bool,
-        replica_peer: impl Fn(NetworkId) -> bool,
-    ) -> Option<(NodeId, &Origin, &EndpointFact)> {
-        let mut winner: Option<(NodeId, &Origin, &EndpointFact)> = None;
+        let mut winner: Option<(NodeId, &EndpointFact)> = None;
         let mut tied = false;
         for (&node, origin) in self
             .origins
@@ -612,44 +516,15 @@ impl Observations {
                 continue;
             }
             match winner {
-                Some((_, _, current)) if current.claim > fact.claim => continue,
-                Some((_, current_peer, current)) if current.claim == fact.claim => {
-                    tied |= current != fact
-                        || !current_peer.network.is_some_and(&replica_peer)
-                        || !origin.network.is_some_and(&replica_peer);
-                }
+                Some((_, current)) if current.claim > fact.claim => continue,
+                Some((_, current)) if current.claim == fact.claim => tied = true,
                 _ => {
-                    winner = Some((node, origin, fact));
+                    winner = Some((node, fact));
                     tied = false;
                 }
             }
         }
         if tied { None } else { winner }
-    }
-
-    pub(crate) fn network_fact(
-        &self,
-        peer: NetworkId,
-        endpoint: EndpointKey,
-        now: Instant,
-    ) -> Option<&EndpointFact> {
-        self.origins
-            .values()
-            .find(|origin| origin.network == Some(peer) && origin.is_fresh(now))?
-            .endpoints
-            .get(&endpoint)
-    }
-
-    pub(crate) fn session_facts(
-        &self,
-        session: Session,
-        now: Instant,
-    ) -> impl Iterator<Item = (&EndpointKey, &EndpointFact)> {
-        self.origins
-            .get(&session.node)
-            .filter(move |origin| origin.session == Some(session.serial) && origin.is_fresh(now))
-            .into_iter()
-            .flat_map(|origin| origin.endpoints.iter())
     }
 
     pub(crate) fn endpoint(
@@ -672,13 +547,6 @@ impl Observations {
             node,
             serial: origin.session?,
         })
-    }
-
-    pub(crate) fn media_route(&self, session: Session) -> Option<NetworkId> {
-        self.origins
-            .get(&session.node)
-            .filter(|origin| origin.session == Some(session.serial))?
-            .network
     }
 
     pub(crate) fn session_origin(&self, session: Session) -> Result<(NodeId, NonZeroU64), Error> {
@@ -770,7 +638,7 @@ mod tests {
         let deadline = now + Duration::from_secs(1);
         let mut view = Observations::new(1, 2, 1);
         let node = NodeId::new();
-        let session = view.open(node, revision(1), None).unwrap();
+        let session = view.open(node, revision(1)).unwrap();
         let alice = endpoint("alice");
         let publication = Track {
             publication_id: PublicationId::mint().to_string(),
@@ -835,7 +703,7 @@ mod tests {
             deadline,
         )
         .unwrap();
-        let renewed = view.open(node, revision(2), None).unwrap();
+        let renewed = view.open(node, revision(2)).unwrap();
         assert!(view.endpoint(session, alice, now).is_none());
         assert!(view.endpoint(renewed, alice, now).is_none());
         assert_eq!(
@@ -908,9 +776,9 @@ mod tests {
         let now = Instant::now();
         let deadline = now + Duration::from_secs(1);
         let mut view = Observations::new(2, 1, 2);
-        let survivor = view.open(NodeId::new(), revision(1), None).unwrap();
+        let survivor = view.open(NodeId::new(), revision(1)).unwrap();
         let other = NodeId::new();
-        let stale = view.open(other, revision(1), None).unwrap();
+        let stale = view.open(other, revision(1)).unwrap();
         let endpoint = endpoint("alice");
         view.snapshot(
             survivor,
@@ -935,8 +803,8 @@ mod tests {
             None
         );
         assert_eq!(view.highest(endpoint, now, |_| true), Some(rank(1)));
-        let returning = view.open(other, revision(2), None).unwrap();
-        assert_eq!(view.open(other, revision(1), None), Err(Error::Stale));
+        let returning = view.open(other, revision(2)).unwrap();
+        assert_eq!(view.open(other, revision(1)), Err(Error::Stale));
         assert_eq!(
             view.snapshot(
                 stale,
@@ -954,16 +822,13 @@ mod tests {
     }
 
     #[test]
-    fn media_loss_does_not_transfer_authority_and_closed_control_cannot_replay() {
-        use pulsebeam_link::LinkControl;
+    fn closed_control_cannot_replay_or_rewind_ownership() {
         let now = Instant::now();
         let deadline = now + Duration::from_secs(1);
-        let mut link = LinkControl::new().unwrap();
-        let network = link.reserve_network_id().unwrap();
         let mut view = Observations::new(2, 1, 2);
         let remote = NodeId::new();
         let alice = endpoint("alice");
-        let session = view.open(remote, revision(1), Some(network)).unwrap();
+        let session = view.open(remote, revision(1)).unwrap();
         let install = |view: &mut Observations, session, sequence| {
             view.snapshot(
                 session,
@@ -974,10 +839,7 @@ mod tests {
             )
         };
         install(&mut view, session, 2).unwrap();
-        let other_network = link.reserve_network_id().unwrap();
-        let other_session = view
-            .open(NodeId::new(), revision(1), Some(other_network))
-            .unwrap();
+        let other_session = view.open(NodeId::new(), revision(1)).unwrap();
         let weaker = rank(0);
         view.snapshot(
             other_session,
@@ -988,51 +850,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(view.highest(alice, now, |_| true), Some(rank(1)));
-        assert_eq!(
-            view.ingress(alice, now, |_| true, |_| false)
-                .map(|(id, _)| id),
-            Some(network)
-        );
-        link.close_network(network);
-        assert_eq!(view.detach_media(network), vec![alice]);
-        assert_eq!(view.highest(alice, now, |_| true), Some(rank(1)));
-        assert!(view.ingress(alice, now, |_| true, |_| false).is_none());
+        assert_eq!(view.member_owner(alice, now, |_| true).unwrap().0, remote);
         assert_eq!(view.session_origin(session), Ok((remote, revision(1))));
         view.close(session).unwrap();
         assert_eq!(view.highest(alice, now, |_| true), Some(weaker));
         assert_eq!(install(&mut view, session, 3), Err(Error::Stale));
-        let next_network = link.reserve_network_id().unwrap();
-        assert_ne!(network, next_network);
-        let next_session = view.open(remote, revision(1), Some(next_network)).unwrap();
+        let next_session = view.open(remote, revision(1)).unwrap();
         assert_eq!(install(&mut view, next_session, 2), Err(Error::Stale));
         install(&mut view, next_session, 3).unwrap();
-        assert_eq!(
-            view.ingress(alice, now, |_| true, |_| false)
-                .map(|(id, _)| id),
-            Some(next_network)
-        );
+        assert_eq!(view.member_owner(alice, now, |_| true).unwrap().0, remote);
     }
 
     #[test]
-    fn exact_wan_replicas_converge_in_either_order_and_conflicts_fail_closed() {
+    fn tied_claims_fail_closed_even_for_identical_snapshots_in_either_order() {
         let now = Instant::now();
         let deadline = now + Duration::from_secs(1);
         let alice = endpoint("alice");
-        let mut link = pulsebeam_link::LinkControl::new().unwrap();
-        let mut peers = [NodeId::new(), NodeId::new()];
-        peers.sort_unstable();
-        let networks = [
-            link.reserve_network_id().unwrap(),
-            link.reserve_network_id().unwrap(),
-        ];
+        let peers = [NodeId::new(), NodeId::new()];
         for order in [[0, 1], [1, 0]] {
             let mut view = Observations::new(2, 1, 1);
             let sessions = std::array::from_fn::<_, 2, _>(|index| {
-                view.open(peers[index], revision(1), Some(networks[index]))
-                    .unwrap()
+                view.open(peers[index], revision(1)).unwrap()
             });
             let selected = |view: &Observations| {
-                view.ingress(alice, now, |_| true, |_| true)
+                view.member_owner(alice, now, |_| true)
                     .map(|(peer, _)| peer)
             };
             for (step, index) in order.into_iter().enumerate() {
@@ -1044,16 +885,8 @@ mod tests {
                     deadline,
                 )
                 .unwrap();
-                assert_eq!(
-                    selected(&view),
-                    Some(networks[if step == 0 { index } else { 0 }])
-                );
-                assert_eq!(
-                    view.member_owner(alice, now, |_| true).map(|(id, _)| id),
-                    (step == 0).then_some(peers[index])
-                );
+                assert_eq!(selected(&view), (step == 0).then_some(peers[index]));
             }
-            assert!(view.ingress(alice, now, |_| true, |_| false).is_none());
             let different = PublicationFact {
                 descriptor: Track {
                     publication_id: PublicationId::mint().to_string(),
@@ -1077,7 +910,7 @@ mod tests {
             .unwrap();
             assert_eq!(selected(&view), None);
             view.close(sessions[0]).unwrap();
-            assert_eq!(selected(&view), Some(networks[1]));
+            assert_eq!(selected(&view), Some(peers[1]));
         }
     }
 
@@ -1087,7 +920,7 @@ mod tests {
         let deadline = now + Duration::from_secs(1);
         let mut view = Observations::new(1, 1, 2);
         let node = NodeId::new();
-        let session = view.open(node, revision(1), None).unwrap();
+        let session = view.open(node, revision(1)).unwrap();
         let alice = endpoint("alice");
         let bob = endpoint("bob");
         view.snapshot(
@@ -1128,12 +961,9 @@ mod tests {
             deadline,
         )
         .unwrap();
-        let resumed = view.open(node, revision(1), None).unwrap();
+        let resumed = view.open(node, revision(1)).unwrap();
         assert_eq!(view.close(session), Err(Error::Stale));
-        assert_eq!(
-            view.open(NodeId::new(), revision(1), None),
-            Err(Error::Capacity)
-        );
+        assert_eq!(view.open(NodeId::new(), revision(1)), Err(Error::Capacity));
         assert_eq!(
             view.delta(
                 resumed,

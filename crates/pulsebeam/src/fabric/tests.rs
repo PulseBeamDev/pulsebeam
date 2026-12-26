@@ -16,25 +16,6 @@ impl Driver {
     }
 }
 
-#[cfg(feature = "transport-conformance")]
-impl Driver {
-    pub(crate) fn try_import(&mut self) -> Option<SharedPacket> {
-        let Ingress::Media(input) = self.packets.try_recv().ok()? else {
-            panic!("imported padding");
-        };
-        Some(input.packet)
-    }
-
-    pub(crate) async fn wait_import(&mut self) {
-        assert!(self.packets.readable().await);
-    }
-
-    pub(crate) async fn next_import(&mut self) -> SharedPacket {
-        self.wait_import().await;
-        self.try_import().unwrap()
-    }
-}
-
 fn h264() -> Emission {
     Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap()
 }
@@ -79,7 +60,6 @@ impl WritePermit {
         assert!(authority.is_live());
         let permit = Self {
             authority,
-            parent: None,
             expires: None,
         };
         (
@@ -132,7 +112,6 @@ fn losing_subscription_owner_fences_final_write_without_explicit_release() {
     driver.apply_changes();
     let permit = WritePermit {
         authority,
-        parent: None,
         expires: None,
     };
     assert!(permit.is_live());
@@ -215,7 +194,6 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
             .unwrap();
         WritePermit {
             authority,
-            parent: None,
             expires: None,
         }
     };
@@ -643,29 +621,6 @@ async fn remote_member_shares_one_actor_across_outputs_and_fences_replaced_suppl
 }
 
 #[test]
-fn imported_refresh_follows_the_granted_source_not_its_packet_profile() {
-    let publication =
-        crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Data, "source");
-    for refreshable in [false, true] {
-        let emission = Emission::opaque(pulsebeam_proto::state::DataTrack {
-            clock_rate: 90_000,
-            refreshable,
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(emission.wire_profile(), Emission::OPAQUE.wire_profile());
-        let mut control = Control::new();
-        let _driver = control.capture_publication_actor();
-        let import = Import::new(&control, publication, emission, NonZeroU64::MIN, None).unwrap();
-        assert_eq!(import.refresh().is_some(), refreshable);
-        assert_eq!(
-            import.independent(None).unwrap().refresh().is_some(),
-            refreshable
-        );
-    }
-}
-
-#[test]
 fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
     let (control, actor, driver) = Control::fixture(publication());
     let mut service = ManagedService::without_socket(driver);
@@ -764,7 +719,7 @@ fn expired_endpoint_grants_do_not_queue_media_for_a_future_renewal() {
     let (receiving, viewer, _viewer_lifetime) = endpoint();
     let mut control = Control::new();
     let mut spawned = control.capture_publication_actor();
-    let (port, _requests) = PublisherPort::pair(owner);
+    let port = owner;
     let actor = control
         .publication_actor(publication(), Some(port))
         .unwrap();
@@ -830,10 +785,10 @@ fn encodings_share_one_actor_but_retire_independently() {
     let (tx, _rx) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
     let (controller, endpoint) =
         crate::control::native::handoff::pair(ConnectionId::new(), tx, expiry(now + 10));
-    let (port, _requests) = PublisherPort::pair(EndpointOwner {
+    let port = EndpointOwner {
         grant: EndpointGrant::Renewable(endpoint.execution_guard()),
         wake: Waker::noop().clone(),
-    });
+    };
     let actor = control
         .publication_actor(publication(), Some(port))
         .unwrap();
@@ -866,23 +821,8 @@ fn encodings_share_one_actor_but_retire_independently() {
         high_match.id()
     );
 
-    let media_binding = pulsebeam_core::fabric::wan::MediaBinding::new(
-        Profile::H264,
-        0,
-        std::num::NonZeroU32::MIN,
-        0,
-    )
-    .unwrap();
-    let (mut wire, peer, template) =
-        crate::link::wan_host::SendFixture::new(media_binding, Instant::now() + MAX_AGE);
-    let tx = wire.publisher(peer, &template);
-    let (result, mut receipt) = oneshot::channel();
-    high_source.export(tx.clone(), result);
-    turn(&mut driver);
-    assert!(receipt.try_recv().unwrap());
     let permit = WritePermit {
         authority: high_match.clone(),
-        parent: None,
         expires: None,
     };
     controller.replace_grant(1, expiry(now + 100));
@@ -892,7 +832,7 @@ fn encodings_share_one_actor_but_retire_independently() {
     assert!(low_match.is_live_at(now + 10));
     assert!(high_match.is_live_at(now + 59));
     assert!(!high_match.is_live_at(now + 60));
-    assert!(permit.is_live() && tx.is_live());
+    assert!(permit.is_live());
 
     drop(low);
     assert!(!low_match.is_live());
@@ -903,11 +843,9 @@ fn encodings_share_one_actor_but_retire_independently() {
     assert!(delivery.authority.is_live());
     controller.replace_grant(3, expiry(now));
     assert!(!permit.is_live());
-    assert!(!tx.is_live());
     controller.stop_execution();
     controller.replace_grant(4, expiry(now + 100));
     assert!(!permit.is_live());
-    assert!(!tx.is_live());
     assert!(!high_source.authorized());
     assert!(!delivery.authority.is_live());
     drop(actor);
@@ -920,86 +858,12 @@ fn encodings_share_one_actor_but_retire_independently() {
     );
 }
 
-#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-async fn relay_admits_once_in_arrival_order_before_edge_reordering() {
-    use pulsebeam_core::fabric::{FabricPacket, wan::MediaBinding};
-    use std::num::{NonZeroU32, NonZeroUsize};
-    let now = Instant::now();
-    let (control, actor, driver) = Control::fixture(publication());
-    let mut service = ManagedService::without_socket(driver);
-    let publisher = actor.publisher(h264(), None).unwrap();
-    let source = publisher.source();
-    let (sink, _viewer) = control.subscriber(ConnectionId::new(), None).unwrap();
-    let _grant = control
-        .try_install(&source, &sink, grant(&source, &sink))
-        .unwrap();
-    let media_binding = MediaBinding::new(Profile::H264, 1, NonZeroU32::MIN, 4).unwrap();
-    let (mut wire, peer, template) = crate::link::wan_host::SendFixture::with_capacity(
-        media_binding,
-        now + MAX_AGE,
-        NonZeroUsize::MIN,
-    );
-    let install = |service: &mut ManagedService<Driver>, tx: &WanTx| {
-        let (result, mut receipt) = oneshot::channel();
-        source.export(tx.clone(), result);
-        turn(service);
-        assert!(receipt.try_recv().unwrap());
-    };
-    let first = wire.publisher(peer, &template);
-    install(&mut service, &first);
-    let send = |service: &mut ManagedService<Driver>, position: u32| {
-        let image = FabricPacket::new(
-            Header {
-                profile: Profile::H264,
-                marker: false,
-                position: position.into(),
-                timestamp: 7,
-            },
-            &[Extension {
-                kind: ExtensionKind::DependencyDescriptor,
-                value: &[0, 0, 7],
-            }],
-            bytes::Bytes::from_static(&[0x7c, 0x05, 0xaa]),
-        )
-        .unwrap()
-        .with_target_count(1)
-        .unwrap();
-        publisher.publish(Packet::local(image, position.into(), now).into());
-        turn(service);
-    };
-    for n in [100, 102, 101] {
-        send(&mut service, n);
-        assert_eq!(wire.take(), Some(n.into()));
-    }
-    send(&mut service, 103);
-    send(&mut service, 104);
-    assert_eq!(wire.take(), Some(103));
-    first.retire_publisher();
-    let replacement = wire.publisher(peer, &template);
-    install(&mut service, &replacement);
-    for n in [101, 104] {
-        send(&mut service, n);
-        assert_eq!(wire.take(), None);
-    }
-    for (n, expected) in [
-        (10000, Some(10000)),
-        (5904, None),
-        (5905, Some(5905)),
-        (5905, None),
-        (102, None),
-    ] {
-        send(&mut service, n);
-        assert_eq!(wire.take(), expected);
-    }
-    assert_eq!(Instant::now(), now);
-}
-
 #[test]
 fn member_data_accepts_a_reordered_first_prefix_only_for_the_original_audience() {
     let key = crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Data, "topic");
     let (_control, actor, _driver) = Control::fixture(key);
     let source = actor
-        .imported_publisher(Emission::OPAQUE, NonZeroU64::MIN, None)
+        .receive_publisher(Emission::OPAQUE, NonZeroU64::MIN, None, None)
         .unwrap();
     let mut history = History::default();
     let start = Instant::now();
@@ -1062,8 +926,7 @@ fn portable_data_keeps_the_inner_record_boundary_across_transit_and_local_fanout
 }
 
 fn check_datagram_fanout(layered: bool) {
-    use crate::link::wan_host::SendFixture;
-    use pulsebeam_core::fabric::{Extension, FabricPacket, Header, wan::MediaBinding};
+    use pulsebeam_core::fabric::{Extension, FabricPacket, Header};
     use pulsebeam_proto::state::{DataDelivery, DataTrack};
 
     let key = crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Data, "topic");
@@ -1082,23 +945,11 @@ fn check_datagram_fanout(layered: bool) {
     let emission = Emission::opaque(facts).unwrap();
     let publisher = actor.publisher(emission, None).unwrap();
     let source = publisher.source();
-    let binding = MediaBinding::new(
-        Profile::Opaque,
-        1,
-        std::num::NonZeroU32::MIN,
-        emission.wire_profile().1,
-    )
-    .unwrap();
-    let (mut wire, peer, template) = SendFixture::new(binding, Instant::now() + MAX_AGE);
-    let writer = wire.publisher(peer, &template);
-    let (result, mut receipt) = oneshot::channel();
-    source.export(writer, result);
     let (sink, mut receiver) = control.subscriber(ConnectionId::new(), None).unwrap();
     let _authority = control
         .try_install(&source, &sink, grant(&source, &sink))
         .unwrap();
     turn(&mut service);
-    assert!(receipt.try_recv().unwrap());
 
     for (n, marker) in [(65535u32, false), (65536, true)] {
         let header = Header {
@@ -1124,299 +975,12 @@ fn check_datagram_fanout(layered: bool) {
         let original: SharedPacket = Packet::local(image, n.into(), Instant::now()).into();
         publisher.publish_rtp(original.clone(), 42);
         turn(&mut service);
-        let (position, forwarded) = wire.take_packet().unwrap();
-        assert_eq!(position, u64::from(n));
-        assert!(forwarded.header().marker);
-        let dependencies = forwarded.dependencies().unwrap();
-        if let Some(dd) = dd {
-            assert_eq!(dependencies.bytes(), dd.value);
-            assert_eq!(dependencies.count(), 1);
-            let inconsistent = FabricPacket::new(
-                forwarded.header(),
-                &[Extension {
-                    kind: ExtensionKind::DependencyDescriptor,
-                    value: &[0xc0, 0, 11],
-                }],
-                forwarded.shared_payload(),
-            )
-            .unwrap();
-            assert!(emission.client_image(&inconsistent).is_none());
-        } else {
-            assert_eq!(dependencies.count(), 0);
-            assert_eq!(
-                forwarded.payload().len(),
-                12 + original.image.payload().len()
-            );
-        }
         let received = receiver.try_receive().unwrap();
         assert_eq!(received.packet.image.header(), header);
         assert_eq!(received.packet.image.payload(), original.image.payload());
-        assert_eq!(emission.client_image(&forwarded).unwrap().header(), header);
         assert!(receiver.try_receive().is_none());
-        assert!(wire.take().is_none());
     }
 }
-
-#[test]
-fn local_viewers_share_one_peer_copy_even_with_a_saturated_sibling() {
-    use crate::link::wan_host::SendFixture;
-    use pulsebeam_core::fabric::wan::MediaBinding;
-    use std::num::NonZeroU32;
-
-    let (control, actor, driver) = Control::fixture(publication());
-    let mut service = ManagedService::without_socket(driver);
-    let publisher = actor.publisher(h264(), None).unwrap();
-    let source = publisher.source();
-    let mut install = |label| {
-        let binding =
-            MediaBinding::new(Profile::H264, 1, NonZeroU32::new(label).unwrap(), 4).unwrap();
-        let (mut wire, peer, template) = SendFixture::new(binding, Instant::now() + MAX_AGE);
-        let writer = wire.publisher(peer, &template);
-        let (result, mut receipt) = oneshot::channel();
-        source.export(writer.clone(), result);
-        turn(&mut service);
-        assert!(receipt.try_recv().unwrap());
-        (wire, writer)
-    };
-    let (mut blocked, _slow) = install(1);
-    let (mut shared, _fast) = install(2);
-    let mut viewers = Vec::new();
-    for n in 1..=8 {
-        let (sink, receiver) = control.subscriber(ConnectionId::new(), None).unwrap();
-        let authority = control
-            .try_install(&source, &sink, grant(&source, &sink))
-            .unwrap();
-        viewers.push((authority, receiver));
-        turn(&mut service);
-        let original = packet(n, None);
-        publisher.publish(original.clone());
-        turn(&mut service);
-        assert_eq!(shared.take(), Some(u64::from(n)));
-        assert_eq!(shared.take(), None);
-        for (_, viewer) in &mut viewers {
-            assert!(Arc::ptr_eq(
-                &viewer.try_receive().unwrap().packet,
-                &original
-            ));
-            assert!(viewer.try_receive().is_none());
-        }
-    }
-    assert_eq!(blocked.take(), Some(1));
-    assert_eq!(blocked.take(), None);
-}
-
-#[test]
-fn sibling_demand_prunes_one_shared_egress_without_attachment_translation() {
-    use crate::fabric::target_demand::{MAX_LEASE, Projection, Update};
-    use pulsebeam_core::{
-        dd::{
-            DecodeTargetIndication::{NotPresent, Switch},
-            DependencyDescriptor, DependencyDescriptorWriter, FrameDependencyTemplate, MAX_DD_LEN,
-            TemplateDependencyStructure,
-            evidence::{DecodeTarget, ProjectionContext},
-        },
-        fabric::{FabricPacket, wan::MediaBinding},
-    };
-    use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-
-    let now = Instant::now();
-    let dd = ExtensionKind::DependencyDescriptor;
-    let emission = Emission::new(Profile::Av1, &[dd])
-        .unwrap()
-        .with_required_av1_dd()
-        .unwrap();
-    let media_binding = MediaBinding::new(Profile::Av1, 1, NonZeroU32::MIN, dd.bit()).unwrap();
-    let (mut wire, peer, template) = crate::link::wan_host::SendFixture::with_capacity(
-        media_binding,
-        now + MAX_LEASE * 2,
-        NonZeroUsize::new(4).unwrap(),
-    );
-    let (_, actor, driver) = Control::fixture(publication());
-    let mut service = ManagedService::without_socket(driver);
-    let publisher = actor.publisher(emission, None).unwrap();
-    let install = |service: &mut ManagedService<Driver>, tx: &WanTx| {
-        let (result, mut receipt) = oneshot::channel();
-        publisher.source().export(tx.clone(), result);
-        turn(service);
-        assert!(receipt.try_recv().unwrap());
-    };
-    let tx = wire.publisher(peer, &template);
-    install(&mut service, &tx);
-
-    let mut writer = DependencyDescriptorWriter::new();
-    let base = FrameDependencyTemplate {
-        dtis: [Switch, Switch].into_iter().collect(),
-        ..Default::default()
-    };
-    let enhancement = FrameDependencyTemplate {
-        temporal_id: 1,
-        dtis: [NotPresent, Switch].into_iter().collect(),
-        ..Default::default()
-    };
-    let mut ingest =
-        |service: &mut ManagedService<Driver>, position: u16, offset, attach: bool, upper: bool| {
-            let descriptor = DependencyDescriptor {
-                start_of_frame: true,
-                end_of_frame: true,
-                template_id: offset + u8::from(upper),
-                frame_number: position,
-                attached_structure: attach.then(|| {
-                    Box::new(TemplateDependencyStructure {
-                        template_id_offset: offset,
-                        decode_target_count: 2,
-                        templates: [base.clone(), enhancement.clone()].into_iter().collect(),
-                        ..Default::default()
-                    })
-                }),
-                frame_dependencies: if upper {
-                    enhancement.clone()
-                } else {
-                    base.clone()
-                },
-                ..Default::default()
-            };
-            let mut raw = [0; MAX_DD_LEN];
-            let mut descriptor = descriptor;
-            descriptor.fields.set_custom_dtis(!attach);
-            let len = writer.write(&descriptor, &mut raw).unwrap();
-            let packet = FabricPacket::new(
-                Header {
-                    profile: Profile::Av1,
-                    marker: true,
-                    position: u32::from(position).into(),
-                    timestamp: u32::from(position) * 3000,
-                },
-                &[Extension {
-                    kind: dd,
-                    value: &raw[..len],
-                }],
-                bytes::Bytes::from_static(b"opaque"),
-            )
-            .unwrap()
-            .with_target_count(2)
-            .unwrap();
-
-            let packet: SharedPacket = Packet::local(packet, position.into(), now).into();
-            if position == 100 {
-                publisher.publish(packet.clone());
-            }
-            publisher.publish(packet);
-            turn(service);
-        };
-    let viewer = |attachment, target| {
-        Projection::viewer(
-            ProjectionContext {
-                attachment,
-                active_targets: 0b11,
-            },
-            DecodeTarget::new(target).unwrap(),
-            None,
-            None,
-        )
-    };
-    let lease = |generation, projection| VersionedUpdate {
-        generation: NonZeroU64::new(generation).unwrap(),
-        update: Update::Lease {
-            projection,
-            expires: now + MAX_LEASE,
-        },
-    };
-
-    ingest(&mut service, 100, 5, true, false);
-    assert_eq!(wire.take(), Some(100));
-    assert_eq!(wire.take(), None);
-    let mut downstream = Control::new();
-    let mut spawned = downstream.capture_publication_actor();
-    let import = Import::new(&downstream, publication(), emission, NonZeroU64::MIN, None).unwrap();
-    let mut viewers = ManagedService::without_socket(spawned.try_recv().unwrap());
-    let source = import.publisher().source();
-    let subscribe = || {
-        let (sink, receiver) = downstream.subscriber(ConnectionId::new(), None).unwrap();
-        let authority = downstream
-            .try_install(&source, &sink, grant(&source, &sink))
-            .unwrap();
-        assert!(authority.samples_viewer());
-        (authority, receiver)
-    };
-    let (base_match, _base) = subscribe();
-    let (upper_match, _upper) = subscribe();
-    turn(&mut viewers);
-    let low = viewer(100, 0);
-    let parent = tx.cutoff().id();
-    let scoped = |projection| {
-        Some(Viewer {
-            parent: Some(parent),
-            projection,
-        })
-    };
-    base_match.publish_viewer(scoped(low));
-    upper_match.publish_viewer(scoped(viewer(100, 1)));
-    let mut sample = import.sample(parent);
-    turn(&mut viewers);
-    let both = sample.try_recv().unwrap().unwrap();
-    assert_eq!(both, low.union(viewer(100, 1)));
-    tx.update_demand(lease(1, both));
-    ingest(&mut service, 101, 5, false, true);
-    assert_eq!(
-        wire.take(),
-        Some(101),
-        "the upper sibling still needs this frame"
-    );
-
-    let mut unrelated = import.sample(template.cutoff().id());
-    turn(&mut viewers);
-    assert_eq!(unrelated.try_recv().unwrap(), Some(Projection::Whole));
-    let mut sample = import.sample(parent);
-    upper_match.revoke();
-    turn(&mut viewers);
-    let remaining = sample.try_recv().unwrap().unwrap();
-    assert_eq!(remaining, low, "cutoff precedes queued retirement");
-    tx.update_demand(lease(2, remaining));
-    tx.update_demand(lease(1, Projection::Whole));
-    ingest(&mut service, 102, 5, false, true);
-    assert_eq!(wire.take(), None);
-    ingest(&mut service, 103, 5, false, false);
-    assert_eq!(wire.take_projection(), Some((103, 103)));
-
-    ingest(&mut service, 104, 5, true, false);
-    ingest(&mut service, 105, 5, false, true);
-    assert_eq!(wire.take(), Some(104));
-    assert_eq!(wire.take(), None, "a repeated template preserves demand");
-
-    ingest(&mut service, 106, 8, true, false);
-    ingest(&mut service, 107, 8, false, true);
-    assert_eq!(wire.take_projection(), Some((106, 106)));
-    assert_eq!(
-        wire.take(),
-        None,
-        "an explicit vector needs no template history"
-    );
-
-    let changed = viewer(104, 0);
-    tx.update_demand(lease(3, changed));
-    ingest(&mut service, 108, 8, false, true);
-    assert_eq!(wire.take(), None);
-    tx.retire_publisher();
-    let replacement = wire.publisher(peer, &template);
-    install(&mut service, &replacement);
-    tx.update_demand(lease(4, changed));
-    ingest(&mut service, 109, 8, false, true);
-    assert_eq!(
-        wire.take_projection(),
-        Some((109, 109)),
-        "replacement starts without old demand or held packets"
-    );
-    replacement.update_demand(lease(1, changed));
-    replacement.update_demand(VersionedUpdate {
-        generation: NonZeroU64::new(2).unwrap(),
-        update: Update::Withdraw,
-    });
-    replacement.update_demand(lease(1, changed));
-    ingest(&mut service, 110, 8, false, true);
-    assert_eq!(wire.take(), None, "withdrawal stops the branch");
-    assert_eq!(wire.take(), None);
-}
-
 #[cfg(feature = "sim")]
 #[test]
 fn partial_fanout_keeps_its_frontier_and_pending_revoke_across_workers() {
@@ -1427,7 +991,7 @@ fn partial_fanout_keeps_its_frontier_and_pending_revoke_across_workers() {
         .publisher(Emission::new(Profile::H264, &[]).unwrap(), None)
         .unwrap();
     let source = publisher.source();
-    let mut branches = (0..=FANOUT_BATCH)
+    let mut branches = (0..=FANOUT_BATCH + 1)
         .map(|_| {
             let (sink, subscriber) = control.subscriber(ConnectionId::new(), None).unwrap();
             let authority = control
@@ -1436,22 +1000,6 @@ fn partial_fanout_keeps_its_frontier_and_pending_revoke_across_workers() {
             (authority, sink, subscriber)
         })
         .collect::<Vec<_>>();
-    let media_binding = pulsebeam_core::fabric::wan::MediaBinding::new(
-        Profile::H264,
-        0,
-        std::num::NonZeroU32::MIN,
-        0,
-    )
-    .unwrap();
-    let (mut wire, peer, tx) =
-        crate::link::wan_host::SendFixture::new(media_binding, Instant::now() + MAX_AGE);
-    let install = |tx| {
-        let (result, receipt) = oneshot::channel();
-        source.export(tx, result);
-        receipt
-    };
-    let tx = wire.publisher(peer, &tx);
-    let mut installed = install(tx.clone());
     publisher.padding(2, Instant::now());
     publisher.publish(packet(1, None));
     publisher.publish(packet(3, None));
@@ -1467,11 +1015,6 @@ fn partial_fanout_keeps_its_frontier_and_pending_revoke_across_workers() {
             (),
         )
         .unwrap();
-    assert!(installed.try_recv().unwrap());
-    assert_eq!(wire.take(), Some(1), "peer dispatch precedes edge ordering");
-    tx.retire_publisher();
-    let replacement = wire.publisher(peer, &tx);
-    let mut replaced = install(replacement.clone());
     let ((old, sink, subscriber), visited) = branches.split_last_mut().unwrap();
     let (pending, dispatched) = visited.split_last_mut().unwrap();
     for (_, _, receiver) in dispatched {
@@ -1488,7 +1031,6 @@ fn partial_fanout_keeps_its_frontier_and_pending_revoke_across_workers() {
     let mut service = outbound.rollback().unwrap().install(0, true).unwrap();
     turn(service.future_mut());
     assert_eq!(successor.install_state(), InstallState::Installed);
-    assert!(replaced.try_recv().unwrap());
     assert_eq!(pending.2.try_receive().unwrap().packet.position, 1);
     let mut adopted = service
         .depart(
@@ -1505,7 +1047,6 @@ fn partial_fanout_keeps_its_frontier_and_pending_revoke_across_workers() {
         .unwrap();
     let service = adopted.future_mut();
     turn(service);
-    assert!(wire.take().is_none());
     assert!(subscriber.try_receive().is_none());
     for (_, _, visited) in visited {
         assert_eq!(visited.try_receive().unwrap().packet.position, 3);
@@ -1517,10 +1058,6 @@ fn partial_fanout_keeps_its_frontier_and_pending_revoke_across_workers() {
     let delivery = subscriber.try_receive().unwrap();
     assert_eq!(delivery.authority.id(), successor.id());
     assert_eq!(delivery.packet.position, 4);
-    assert_eq!(wire.take(), Some(4));
-    assert!(wire.take().is_none());
-    drop(publisher);
-    assert!(!replacement.is_live());
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -1610,189 +1147,6 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
         assert!(!refresh.take(0, || false));
         head = first + burst + 1;
     }
-}
-
-#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-async fn imported_repairs_retain_their_original_parent_and_deadline() {
-    let (control, actor, driver) = Control::fixture(publication());
-    let publisher = actor
-        .imported_publisher(h264(), NonZeroU64::MIN, None)
-        .unwrap();
-    let source = publisher.source();
-    let install = |sink: &Sink| {
-        control
-            .try_install(&source, sink, grant(&source, sink))
-            .unwrap()
-    };
-    let (sink, mut stable) = control.subscriber(ConnectionId::new(), None).unwrap();
-    let _live = install(&sink);
-    let mut service = ManagedService::without_socket(driver);
-    let head = 100u32;
-
-    // An matching SSRC on a replacement binding cannot renew a held image.
-    use pulsebeam_core::fabric::wan::MediaBinding;
-    use pulsebeam_link::LinkControl;
-    let mut link = LinkControl::new().unwrap();
-    let media_binding = MediaBinding::new(Profile::H264, 0, std::num::NonZeroU32::MIN, 0).unwrap();
-    let association = link.reserve_network_id().unwrap();
-    let imported = |position, cutoff, age: std::time::Duration| {
-        let local = packet(position, None);
-        Packet::imported(
-            local.image.clone(),
-            local.position,
-            local.arrival,
-            Parent {
-                hop_position: 0,
-                ingress: pulsebeam_link::FabricIngress {
-                    association,
-                    key: pulsebeam_link::NodeRouteKey::from_bytes(
-                        media_binding.ssrc().get().to_be_bytes(),
-                    ),
-                },
-                media_binding,
-                path: crate::link::wan_host::ReceiveGate::fixture(cutoff),
-                expires: local.arrival + age,
-                capture: None,
-                domain: crate::fabric::InputDomain::Full,
-            },
-        )
-        .into()
-    };
-    let first = link.reserve_wan_binding(association).unwrap();
-    let local = actor.publisher(h264(), None).unwrap();
-    let (local_sink, mut local_inbox) = control.subscriber(ConnectionId::new(), None).unwrap();
-    let _local = control
-        .try_install(
-            &local.source(),
-            &local_sink,
-            grant(&local.source(), &local_sink),
-        )
-        .unwrap();
-    let original: SharedPacket = imported(head - 1, first.clone(), MAX_AGE);
-    local.publish(original.clone());
-    publisher.publish(packet(head - 1, None));
-    turn(&mut service);
-    assert!(local_inbox.try_receive().is_none());
-    assert!(stable.try_receive().is_none());
-
-    publisher.publish(original);
-    turn(&mut service);
-    assert_eq!(
-        stable.try_receive().unwrap().packet.position,
-        u64::from(head - 1)
-    );
-    publisher.publish(imported(head + 1, first.clone(), MAX_AGE));
-    turn(&mut service);
-    assert!(stable.try_receive().is_none());
-    link.unbind(first.id());
-    let parent = link.reserve_wan_binding(association).unwrap();
-    publisher.publish(imported(head, parent.clone(), MAX_AGE));
-    turn(&mut service);
-    assert_eq!(
-        stable.try_receive().unwrap().packet.position,
-        u64::from(head)
-    );
-    assert!(stable.try_receive().is_none());
-
-    let short = std::time::Duration::from_millis(1);
-    publisher.publish(imported(head + 2, parent.clone(), short));
-    turn(&mut service);
-    pulsebeam_runtime::time::sleep(short).await;
-    publisher.publish(imported(head + 1, parent.clone(), MAX_AGE));
-    turn(&mut service);
-    assert_eq!(
-        stable.try_receive().unwrap().packet.position,
-        u64::from(head + 1)
-    );
-    assert!(stable.try_receive().is_none());
-
-    // The same earlier lease applies to an on-time fill, before the reorder timer.
-    let ahead = imported(head + 3, parent.clone(), short);
-    let early = ahead.live_deadline();
-    publisher.publish(ahead);
-    turn(&mut service);
-    publisher.publish(imported(head + 2, parent.clone(), MAX_AGE));
-    turn(&mut service);
-    for position in [head + 2, head + 3] {
-        let packet = stable.try_receive().unwrap().packet;
-        assert_eq!(packet.position, u64::from(position));
-        assert_eq!(packet.live_deadline(), early);
-    }
-    let head = head + 2;
-    let lease = MAX_AGE * 2;
-    let mut high = imported(head + 3, parent.clone(), lease);
-    Arc::get_mut(&mut high).unwrap().image =
-        packet(head + 3, Some(&[0xc0, 0, 31, 0x80, 0, 0x3b, 0x40, 0]))
-            .image
-            .clone();
-    let hole_expires = high.parent().unwrap().expires;
-    publisher.publish(high);
-    turn(&mut service);
-    let (late_sink, mut late) = control.subscriber(ConnectionId::new(), None).unwrap();
-    let _late_match = install(&late_sink);
-    // Repeating the preceding primary on a new binding cannot join the open gap.
-    let unrelated = link.reserve_wan_binding(association).unwrap();
-    publisher.publish(imported(head + 1, unrelated.clone(), MAX_AGE));
-    turn(&mut service);
-    assert!(stable.try_receive().is_none());
-    publisher.publish(imported(head + 2, unrelated.clone(), MAX_AGE));
-    turn(&mut service);
-    assert!(stable.try_receive().is_none());
-    pulsebeam_runtime::time::sleep(REORDER_WAIT).await;
-    turn(&mut service);
-    assert_eq!(
-        stable.try_receive().unwrap().packet.position,
-        u64::from(head + 3)
-    );
-
-    // An equal position on the newly installed base is not the full path's
-    // missing packet. It still establishes the protected DD context.
-    let base = link.reserve_wan_binding(association).unwrap();
-    let protected = |position, raw: &[u8]| {
-        let mut image = imported(position, base.clone(), MAX_AGE);
-        let input = Arc::get_mut(&mut image).unwrap();
-        input.image = packet(position, Some(raw)).image.clone();
-        let protection = input.parent.as_mut().unwrap();
-        protection.domain = InputDomain::Protected;
-        image
-    };
-    publisher.publish(protected(head + 2, &[0xc0, 0, 30, 0x80, 0, 0x3b, 0x40, 0]));
-    publisher.publish(protected(head + 3, &[0xc0, 0, 31]));
-    turn(&mut service);
-    assert!(stable.try_receive().is_none());
-    assert!(late.try_receive().is_none());
-
-    // The base sequence is compact even when the DD frame number jumps.
-    publisher.publish(protected(head + 4, &[0xc0, 0, 34]));
-    turn(&mut service);
-    for inbox in [&mut stable, &mut late] {
-        let next = inbox.try_receive().unwrap();
-        assert_eq!(next.packet.position, u64::from(head + 4));
-        assert_eq!(next.projected, u64::from(head + 4));
-        assert_eq!(
-            next.dd.unwrap().qualified.structure_sequence,
-            u64::from(head + 2)
-        );
-    }
-
-    publisher.publish(imported(head + 2, unrelated.clone(), short));
-    turn(&mut service);
-    assert!(stable.try_receive().is_none());
-    // A lease renewed during the gap cannot extend its lifetime.
-    pulsebeam_runtime::time::sleep(MAX_AGE).await;
-    let renewed = imported(head + 2, parent.clone(), lease);
-    assert!(renewed.parent().unwrap().expires > hole_expires);
-    publisher.publish(renewed);
-    turn(&mut service);
-    let repair = stable.try_receive().unwrap();
-    publisher.publish(imported(head + 2, parent, short));
-    turn(&mut service);
-    assert!(repair.fills_hole);
-    assert_eq!(repair.packet.position, u64::from(head + 2));
-    assert_eq!(repair.packet.parent().unwrap().expires, hole_expires);
-    assert_eq!(repair.projected, repair.packet.position);
-    assert!(stable.try_receive().is_none());
-    assert!(late.try_receive().is_none());
 }
 
 #[test]

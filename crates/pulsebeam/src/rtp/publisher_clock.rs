@@ -52,6 +52,7 @@ pub(crate) struct PublisherClock {
 #[derive(Clone, Copy)]
 pub(crate) struct AssignedSample {
     pub timestamp: u32,
+    #[cfg(test)]
     pub projection: Option<(Instant, Projection)>,
 }
 
@@ -205,6 +206,7 @@ impl PublisherClock {
     ) -> AssignedSample {
         let fallback = AssignedSample {
             timestamp: 0,
+            #[cfg(test)]
             projection: None,
         };
         let Some(track) = self.encodings.get_mut(slot) else {
@@ -274,6 +276,7 @@ impl PublisherClock {
         }
         let sample = AssignedSample {
             timestamp,
+            #[cfg(test)]
             projection: projection.map(|projection| (now, projection)),
         };
         track.assigned_order.push_back((now, raw));

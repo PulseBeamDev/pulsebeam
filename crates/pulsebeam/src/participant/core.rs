@@ -114,25 +114,17 @@ struct FabricRtpOutput {
     source: SourceMetadata,
 }
 
-struct PeerInterest {
-    expires: Instant,
-    refresh_at: Option<Instant>,
-}
-
 type InstalledSources = arrayvec::ArrayVec<
     (crate::fabric::RtpSourceEncoding, crate::fabric::Source),
     { crate::track::MAX_SIMULCAST_LAYERS },
 >;
 
 struct BoundFabricIngress {
-    interest: Option<PeerInterest>,
     publisher: crate::fabric::Publisher,
     lifetime: PublicationLifetime,
     ingress: RtpIngress,
     waiters: crate::fabric::RepairWaiters<{ crate::fabric::MAX_BRANCHES }>,
     clock: Option<crate::rtp::publisher_clock::PublisherClock>,
-    latest: Option<(u64, Instant)>,
-    timing: Option<(Instant, pulsebeam_clock::domain::Projection)>,
     refresh: Option<crate::fabric::FabricRefresh>,
     geometry_refresh_at: Option<Instant>,
     direct_refresh: Option<crate::fabric::RefreshInbox>,
@@ -232,14 +224,12 @@ impl BoundFabricIngress {
             media_source::{Admission, Rejected},
         };
         let reference = clock.and_then(|clock| clock.now(now));
-        let mut timing = None;
         let admission = self.ingress.admit(input, now, |arrival, timestamp| {
             let Some(clock) = &mut self.clock else {
                 return timestamp;
             };
             clock.sync_host_reference(now, reference.as_ref());
             let sample = clock.assign_sample(0, timestamp, arrival, now);
-            timing = sample.projection;
             sample.timestamp
         });
         let packet = match admission {
@@ -275,10 +265,6 @@ impl BoundFabricIngress {
             }
             Err(_) => return Err(Rejection::Stale),
         };
-        if self.latest.is_none_or(|(high, _)| packet.position > high) {
-            self.latest = Some((packet.position, packet.arrival));
-            self.timing = timing;
-        }
         self.publisher
             .publish_rtp(packet, self.ingress.primary_ssrc());
         Ok(())
@@ -292,10 +278,6 @@ pub struct Connection {
     pub(crate) wake: std::task::Waker,
     pub(crate) media_clock: Option<crate::clock::reference::MediaClock>,
     pub(crate) fabric: Option<crate::fabric::Control>,
-    publisher_requests: Option<(
-        crate::fabric::PublisherPort,
-        pulsebeam_queue::Receiver<crate::fabric::PublisherRequest>,
-    )>,
     downstream: Downstream,
     // Warm: touched per poll cycle
     upstream: Upstream,
@@ -370,7 +352,6 @@ impl Connection {
             wake,
             media_clock: None,
             fabric: None,
-            publisher_requests: None,
             participant_id: cfg.participant_id,
             connection_id: cfg.connection_id,
             upstream: Upstream::new(ctx),
@@ -434,7 +415,7 @@ impl Connection {
                 active,
             } => {
                 if self.native_rtp.source_lifetime(publication_id) == Some(key) {
-                    self.reconcile_rtp_demand(publication_id, Some(active));
+                    self.reconcile_rtp_demand(publication_id, active);
                 }
             }
             ParticipantEffect::TrackPublished { publication_id } => {
@@ -539,15 +520,6 @@ impl Connection {
         }
     }
 
-    fn publisher_port(&mut self) -> crate::fabric::PublisherPort {
-        if let Some((port, _)) = &self.publisher_requests {
-            return port.clone();
-        }
-        let (port, inbox) = crate::fabric::PublisherPort::pair(self.endpoint_owner());
-        self.publisher_requests = Some((port.clone(), inbox));
-        port
-    }
-
     pub(crate) fn poll_udp_receipt(&mut self) -> bool {
         self.transport.poll_udp_receipt(&self.wake)
     }
@@ -568,7 +540,7 @@ impl Connection {
                 receivers.video_source(output, publication)
             });
         if let Some(inbox) = &self.direct_rtp {
-            inbox.publish_viewers(self, now, native_data::unix_now());
+            inbox.publish_viewers(self, native_data::unix_now());
         }
     }
 
@@ -624,7 +596,6 @@ impl Connection {
 
     pub(crate) fn turn(&mut self, now: Instant, events: &mut PipelineSinkRef<'_>) -> EndpointTurn {
         self.observe_native_authority();
-        self.poll_publisher_requests(now);
         drop(self.settle_direct_installs());
         let mut turn = EndpointTurn {
             udp: UdpWork::default(),
@@ -1073,11 +1044,7 @@ impl Connection {
                     return false;
                 };
                 (
-                    Output::Media {
-                        mid,
-                        sender,
-                        parents: Default::default(),
-                    },
+                    Output::Media { mid, sender },
                     // A Link can carry only the protected base. Whole H.264
                     // cannot advertise a dependency graph for absent layers.
                     emission.carries_video_dd()
@@ -1269,9 +1236,8 @@ impl Connection {
     pub(super) fn viewer_projection(
         &self,
         binding: &super::direct_rtp::Binding,
-        now: Instant,
         unix_now: u64,
-    ) -> Option<crate::fabric::target_demand::Viewer> {
+    ) -> Option<crate::fabric::target_demand::Projection> {
         if !self.fabric_io_authorized()
             || !binding.authority.is_live_at(unix_now)
             || !self.direct_native_rtp_active(&binding.authority)
@@ -1279,7 +1245,7 @@ impl Connection {
             return None;
         }
         let Some(selector) = &binding.selected else {
-            return Some(crate::fabric::target_demand::Viewer::WHOLE);
+            return Some(crate::fabric::target_demand::Projection::Whole);
         };
         let publication = binding.authority.grant().publication();
         let target =
@@ -1298,26 +1264,21 @@ impl Connection {
                 .and_then(Track::stats)
                 .is_some_and(|stats| stats.needs_spatial_sample(ceiling))
         {
-            return Some(crate::fabric::target_demand::Viewer::WHOLE);
+            return Some(crate::fabric::target_demand::Projection::Whole);
         }
         Some(selector.demand(
             pulsebeam_core::dd::evidence::DecodeTarget::new(target)?,
-            self.wan_allowed_targets(binding.output.key(), publication, now),
+            self.wan_allowed_targets(binding.output.key(), publication),
         ))
     }
 
-    fn wan_allowed_targets(
-        &self,
-        output: VideoOutput,
-        publication: PublicationKey,
-        now: Instant,
-    ) -> Option<u32> {
+    fn wan_allowed_targets(&self, output: VideoOutput, publication: PublicationKey) -> Option<u32> {
         let source = if self.signaling_profile == SignalingProtocol::Whep {
             self.downstream.video.track(&publication)?
         } else {
             self.native_receivers.video_source(output, publication)?
         };
-        source.stats()?.wan_allowed_targets(now)
+        source.stats()?.wan_allowed_targets()
     }
 
     pub(super) fn direct_selected_target(
@@ -1496,7 +1457,7 @@ impl Connection {
             }
         }
 
-        let port = self.publisher_port();
+        let port = self.endpoint_owner();
         let actor = self
             .fabric
             .as_ref()?
@@ -1532,10 +1493,7 @@ impl Connection {
                     mid,
                     rate,
                     Box::new(BoundFabricIngress {
-                        interest: None,
                         clock: None,
-                        latest: None,
-                        timing: None,
                         waiters: Default::default(),
                         refresh,
                         publisher,
@@ -1578,136 +1536,17 @@ impl Connection {
         Some(installed)
     }
 
-    pub(crate) fn poll_publisher_requests(&mut self, now: Instant) {
-        for _ in 0..crate::fabric::INGRESS_BATCH {
-            let Some(request) = self
-                .publisher_requests
-                .as_mut()
-                .and_then(|(_, inbox)| inbox.try_recv().ok())
-            else {
-                return;
-            };
-            let sample =
-                self.publisher_position(request.anchor, request.primary, request.expires, now);
-            if let Some(result) = request.result {
-                let _ = result.send(sample);
-            }
-        }
-        self.wake.wake_by_ref();
-    }
-
-    fn publisher_position(
-        &mut self,
-        anchor: crate::fabric::PublisherAnchor,
-        primary: u32,
-        interest: Option<Instant>,
-        now: Instant,
-    ) -> Option<crate::fabric::PublisherPosition> {
-        if anchor.connection != self.connection_id || !self.fabric_io_authorized() {
-            return None;
-        }
-        if anchor.emission.profile() == pulsebeam_core::fabric::Profile::Opaque
-            && let Some(position) = self.direct_data_anchor(anchor, primary)
-        {
-            return Some(position);
-        }
-        let binding = self.media_ingress.get(&primary)?;
-        if !anchor.matches(binding.publisher.origin()) {
-            return None;
-        }
-        let encoding = binding.ingress.source_encoding()?;
-        let latest = binding.latest;
-        let capture = binding.timing;
-        if let Some(expires) = interest {
-            self.renew_peer_interest(primary, expires, now);
-        }
-        let (sequence, arrival) = latest?;
-        if now.checked_duration_since(arrival)? >= crate::fabric::MAX_AGE {
-            return None;
-        }
-        let timing = capture.and_then(|(at, timing)| {
-            (now.checked_duration_since(at)? < crate::fabric::MAX_REPAIR_LIFETIME).then_some(timing)
-        });
-        let ladder = if anchor.emission.spatial_targets() && anchor.emission.selects_dd_encoding() {
-            self.native_rtp
-                .fabric_measurement_slot(primary)
-                .and_then(|slot| self.upstream.track_mut(slot))
-                .and_then(|track| {
-                    track
-                        .monitor
-                        .measured_fabric_ladder(encoding.primary, encoding.rid)
-                })
-                .filter(|ladder| ladder.through <= sequence)
-        } else {
-            None
-        };
-        Some(crate::fabric::PublisherPosition {
-            sequence,
-            timing,
-            ladder,
-        })
-    }
-
-    fn renew_peer_interest(&mut self, primary: u32, expires: Instant, now: Instant) {
-        let Some(binding) = self.media_ingress.get_mut(&primary) else {
-            return;
-        };
-        if expires <= now {
-            return;
-        }
-        if let Some(interest) = &mut binding.interest
-            && now < interest.expires
-        {
-            interest.expires = interest.expires.max(expires);
-            return;
-        }
-        binding.interest = Some(PeerInterest {
-            expires,
-            refresh_at: binding.refresh.as_ref().map(|_| now),
-        });
-        let publication = binding.publication();
-        self.reconcile_rtp_demand(publication, None);
-    }
-
     pub(crate) fn poll_direct_refreshes(&mut self, now: Instant) -> Option<Instant> {
         let mut deadline = self.poll_channel_feedback(now);
         if !self.fabric_io_authorized() {
             return deadline;
         }
         let unix_now = native_data::unix_now();
-        let mut expired = Vec::new();
         for binding in self.media_ingress.values_mut() {
-            let fenced = !binding.publisher.origin().is_live();
-            if binding
-                .interest
-                .as_ref()
-                .is_some_and(|interest| fenced || now >= interest.expires)
-            {
-                binding.interest = None;
-                expired.push(binding.publication());
-            }
             let active = binding.active(
                 &self.native_rtp,
                 self.signaling_profile == SignalingProtocol::Whip,
             );
-            if let Some(mut interest) = binding.interest.take() {
-                if interest.refresh_at.is_some_and(|at| now >= at) {
-                    // A keyframe requested to establish a window may precede the
-                    // first usable export. Refresh once more on a live path.
-                    let sent = active && binding.request_refresh(now, &mut self.transport);
-                    interest.refresh_at = if sent && binding.publisher.origin().has_exports() {
-                        None
-                    } else {
-                        now.checked_add(crate::track::KEYFRAME_DEBOUNCE)
-                    };
-                }
-                let next = interest
-                    .refresh_at
-                    .unwrap_or(interest.expires)
-                    .min(interest.expires);
-                deadline = Some(deadline.map_or(next, |at| at.min(next)));
-                binding.interest = Some(interest);
-            }
             if !active {
                 continue;
             }
@@ -1731,7 +1570,6 @@ impl Connection {
                 let position = request.position;
                 binding.waiters.request(
                     now,
-                    None,
                     request,
                     |p| binding.ingress.can_replay(p, now.into_std()),
                     || {
@@ -1752,9 +1590,6 @@ impl Connection {
                 binding.request_refresh(now, &mut self.transport);
             }
         }
-        for publication in expired {
-            self.reconcile_rtp_demand(publication, None);
-        }
         deadline
     }
 
@@ -1768,19 +1603,7 @@ impl Connection {
     }
 
     fn retain_media_ingress(&mut self, retain: impl Fn(&BoundFabricIngress) -> bool) {
-        let mut withdrawn = Vec::new();
-        self.media_ingress.retain(|_, binding| {
-            if retain(binding) {
-                return true;
-            }
-            if binding.interest.is_some() {
-                withdrawn.push(binding.publication());
-            }
-            false
-        });
-        for publication in withdrawn {
-            self.reconcile_rtp_demand(publication, None);
-        }
+        self.media_ingress.retain(|_, binding| retain(binding));
     }
 
     fn media_ingress_authorized(&self) -> bool {

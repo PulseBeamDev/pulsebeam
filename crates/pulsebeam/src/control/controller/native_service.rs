@@ -1,11 +1,14 @@
 use super::*;
 use crate::{
     control::permissions::{Component, SubscriptionSelector},
-    entity::{ProjectId, SourceName as SourceLookupKey, TrackId, TrackKind},
+    entity::{ProjectId, SourceName as SourceLookupKey, TrackId},
 };
 use pulsebeam_proto::state::CloseReason;
 
 mod member;
+#[cfg(test)]
+use crate::entity::TrackKind;
+const READ_TTL: Duration = Duration::from_secs(3);
 
 const NATIVE_BUDGET: usize = 32;
 const MAX_TERMINAL_HANDOFFS: usize = 256;
@@ -96,40 +99,7 @@ pub(super) enum InterestOwner {
     Read(u64),
 }
 
-impl InterestOwner {
-    fn wants_media(self, model: &crate::control::native::NativeSession) -> bool {
-        match self {
-            Self::Resource(reference) => model.wants_media(reference),
-            Self::Preparation(_) => false,
-            // This exact Subscribe grant may wake an idle encoder for a fresh
-            // anchor. Installing a receiver still needs a separate live grant.
-            Self::Read(_) => true,
-        }
-    }
-}
-
 pub(super) type MediaInterestId = (ConnectionId, InterestOwner);
-
-/// The owner and revision remain local. The peer receives the attenuated
-/// Subscribe scope and a deadline, not the viewer's token.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct MediaInterest {
-    pub(super) owner: MediaInterestId,
-    pub(super) authorization: u64,
-    pub(super) expires_unix: u64,
-    pub(super) wants_media: bool,
-    pub(super) project: ProjectId,
-    pub(super) selector: SubscriptionSelector,
-    pub(super) scope: pulsebeam_core::auth::grants::SubscribeScope,
-}
-
-/// Search or renewal position, never a cached authorization. None for the
-/// installed receiver index, then the fixed exact and selector key order.
-pub(super) struct DirectInterestCursor {
-    lifetime: crate::keys::PublicationLifetime,
-    lookup: Option<usize>,
-    owner: (ConnectionId, u64),
-}
 
 #[derive(Default)]
 pub(super) struct SourceLookupIndex {
@@ -209,8 +179,7 @@ impl SourceLookupIndex {
                     // original read deadline bounds refusal and admission retry.
                     if self.member_reads.get(&id).is_some_and(member::Read::active)
                         && let Some(InterestKey::Read { expires, .. }) = self.by_owner.get_mut(&id)
-                        && let Some(until) =
-                            now.checked_add(super::regional_routing::ROUTED_READ_TTL)
+                        && let Some(until) = now.checked_add(READ_TTL)
                     {
                         *expires = until;
                     }
@@ -223,7 +192,7 @@ impl SourceLookupIndex {
             let Some(next) = self.next_read.checked_add(1) else {
                 break;
             };
-            let Some(expires) = now.checked_add(super::regional_routing::ROUTED_READ_TTL) else {
+            let Some(expires) = now.checked_add(READ_TTL) else {
                 break;
             };
             let owner = (connection, InterestOwner::Read(next));
@@ -378,254 +347,6 @@ pub(super) struct RetiringNative {
 }
 
 impl ControllerActor {
-    fn active_media_lease(
-        &self,
-        connection: ConnectionId,
-        project: ProjectId,
-        wall_now: SystemTime,
-    ) -> Option<&AuthorizationLease> {
-        let native = self.native_connections.get(&connection)?;
-        let meta = self
-            .core
-            .registry
-            .get_incarnation(native.handler.participant, connection)?;
-        let lease = &meta.authorization;
-        (meta.profile == SignalingProtocol::State
-            && meta.scope.project == project
-            && !lease.is_expired_at(wall_now)
-            && lease.allows_current_room()
-            && lease.matches_scope(meta.scope, native.handler.participant))
-        .then_some(lease)
-    }
-
-    fn media_interest_lease(
-        &self,
-        owner: MediaInterestId,
-        wall_now: SystemTime,
-    ) -> Option<(ProjectId, SubscriptionSelector, &AuthorizationLease)> {
-        let key = *self.source_lookup_index.by_owner.get(&owner)?;
-        let (project, selector) = key.project_selector()?;
-        let lease = self.active_media_lease(owner.0, project, wall_now)?;
-        if matches!(key, InterestKey::Read { grant, expires, .. } if grant != lease.revision() || Instant::now() >= expires)
-        {
-            return None;
-        }
-        Some((project, selector, lease))
-    }
-
-    fn media_interest(
-        &self,
-        owner: MediaInterestId,
-        wall_now: SystemTime,
-    ) -> Option<MediaInterest> {
-        let (project, selector, lease) = self.media_interest_lease(owner, wall_now)?;
-        Some(MediaInterest {
-            owner,
-            authorization: lease.revision(),
-            expires_unix: lease.expiry().unix_seconds(),
-            wants_media: owner
-                .1
-                .wants_media(&self.native_connections.get(&owner.0)?.handler.model),
-            project,
-            selector,
-            scope: lease
-                .permissions()
-                .export_subscribe_scope(project, selector)?,
-        })
-    }
-
-    pub(super) fn media_interest_current(
-        &self,
-        sent: &MediaInterest,
-        wall_now: SystemTime,
-    ) -> bool {
-        self.media_interest_lease(sent.owner, wall_now)
-            .is_some_and(|(project, selector, lease)| {
-                (project, selector, lease.revision())
-                    == (sent.project, sent.selector, sent.authorization)
-                    && self
-                        .native_connections
-                        .get(&sent.owner.0)
-                        .is_some_and(|native| {
-                            sent.owner.1.wants_media(&native.handler.model) == sent.wants_media
-                        })
-            })
-    }
-
-    pub(super) fn installed_media_interest(
-        &self,
-        connection: ConnectionId,
-        endpoint: EndpointKey,
-        kind: TrackKind,
-        track_id: TrackId,
-        publication: &str,
-    ) -> Option<MediaInterestId> {
-        let key = InterestKey::Exact(SourceLookupKey {
-            room: endpoint.room,
-            participant: endpoint.participant,
-            kind,
-            track_id,
-        });
-        let native = self.native_connections.get(&connection)?;
-        self.source_lookup_index
-            .by_source
-            .get(&key)?
-            .range((connection, 0)..=(connection, u64::MAX))
-            .find(|&&(_, reference)| {
-                native
-                    .handler
-                    .model
-                    .receives_publication(reference, publication)
-            })
-            .map(|&(_, reference)| (connection, InterestOwner::Resource(reference)))
-    }
-
-    pub(super) fn media_interest_matches(
-        &self,
-        owner: MediaInterestId,
-        endpoint: EndpointKey,
-        kind: TrackKind,
-        track: TrackId,
-        wall_now: SystemTime,
-    ) -> bool {
-        let source = SourceLookupKey {
-            room: endpoint.room,
-            participant: endpoint.participant,
-            kind,
-            track_id: track,
-        };
-        self.matching_media_lease(owner, source, wall_now).is_some()
-    }
-
-    fn matching_media_lease(
-        &self,
-        owner: MediaInterestId,
-        source: SourceLookupKey,
-        wall_now: SystemTime,
-    ) -> Option<&AuthorizationLease> {
-        let (project, selector, lease) = self.media_interest_lease(owner, wall_now)?;
-        lease
-            .permissions()
-            .allows_selector_match(project, selector, source)
-            .then_some(lease)
-    }
-
-    pub(super) fn direct_media_interest_expiry(
-        &self,
-        track: &crate::track::Track,
-        wall_now: SystemTime,
-        limit_ms: u64,
-        cursor: &mut Option<DirectInterestCursor>,
-        remaining: &mut usize,
-    ) -> Option<u64> {
-        use std::ops::Bound::{Included, Unbounded};
-        let lifetime = self.lifecycle.lifetime(track.id());
-        let resume = cursor.take().filter(|c| c.lifetime == lifetime);
-        let start = |lookup| {
-            resume
-                .as_ref()
-                .filter(|c| c.lookup == lookup)
-                .map_or(Unbounded, |c| Included(c.owner))
-        };
-        let meta = track.meta();
-        let source = SourceLookupKey {
-            room: meta.room,
-            participant: meta.origin,
-            kind: track.id().kind(),
-            track_id: meta.track_id?,
-        };
-        let lookup = resume.as_ref().and_then(|c| c.lookup);
-        let installed = lookup
-            .is_none()
-            .then(|| self.lifecycle.exact_subscribers_from(track, start(None)))
-            .into_iter()
-            .flatten()
-            .map(|(connection, reference, enabled)| (None, (connection, reference), enabled));
-        let indexed = std::iter::once(InterestKey::Exact(source))
-            .chain(source.selector_keys())
-            .enumerate()
-            .skip(lookup.unwrap_or(0))
-            .filter_map(|(index, key)| {
-                self.source_lookup_index
-                    .by_source
-                    .get(&key)
-                    .map(|owners| (index, owners))
-            })
-            .flat_map(|(index, owners)| {
-                owners
-                    .range((start(Some(index)), Unbounded))
-                    .map(move |&owner| (Some(index), owner, true))
-            });
-
-        let mut latest = None;
-        for (lookup, owner, enabled) in installed.chain(indexed) {
-            let position = DirectInterestCursor {
-                lifetime,
-                lookup,
-                owner,
-            };
-            let Some(left) = remaining.checked_sub(1) else {
-                if latest.is_none() {
-                    *cursor = Some(position);
-                }
-                break;
-            };
-            *remaining = left;
-            if !enabled {
-                continue;
-            }
-            let (connection, reference) = owner;
-            let lease = if lookup.is_some() {
-                let id = (connection, InterestOwner::Resource(reference));
-                self.matching_media_lease(id, source, wall_now).filter(|_| {
-                    self.native_connections
-                        .get(&connection)
-                        .is_some_and(|native| native.handler.model.wants_media(reference))
-                })
-            } else {
-                self.active_media_lease(connection, source.room.project, wall_now)
-                    .filter(|lease| {
-                        lease.permissions().allows_source_at_room(
-                            pulsebeam_core::auth::grants::Action::Subscribe,
-                            source.room.room.as_str(),
-                            Some(source.participant.as_str()),
-                            track,
-                        )
-                    })
-            };
-            if let Some(lease) = lease {
-                let expiry = lease.expiry().unix_seconds().saturating_mul(1_000);
-                if latest.is_none_or(|prior| expiry > prior) {
-                    *cursor = Some(position);
-                    if expiry >= limit_ms {
-                        return Some(limit_ms);
-                    }
-                    latest = Some(expiry);
-                }
-            }
-        }
-        latest
-    }
-
-    pub(super) fn media_interest_page(
-        &self,
-        after: Option<MediaInterestId>,
-        wall_now: SystemTime,
-    ) -> (Vec<MediaInterest>, Option<MediaInterestId>) {
-        use std::ops::Bound::{Excluded, Unbounded};
-        let mut owners = self
-            .source_lookup_index
-            .by_owner
-            .range((after.map_or(Unbounded, Excluded), Unbounded));
-        let mut result = Vec::new();
-        let mut last = None;
-        for (&owner, _) in owners.by_ref().take(LOOKUP_WAKE_BUDGET) {
-            last = Some(owner);
-            result.extend(self.media_interest(owner, wall_now));
-        }
-        (result, last.filter(|_| owners.next().is_some()))
-    }
-
     fn source_room(&self, connection: ConnectionId, room: &str) -> Option<ProjectRoomKey> {
         let room = crate::entity::RoomId::new(room).ok()?;
         let (_, meta) = self.core.registry.get_connection(connection)?;
@@ -689,21 +410,6 @@ impl ControllerActor {
                 break;
             };
             self.service_native_connection(connection);
-        }
-    }
-
-    pub(super) fn needs_empty_proof(&self, owner: MediaInterestId) -> bool {
-        matches!(
-            self.source_lookup_index.by_owner.get(&owner),
-            Some(InterestKey::Selector(..) | InterestKey::Read { .. })
-        )
-    }
-
-    pub(super) fn observe_regional_selector_coverage(&mut self, owner: MediaInterestId) {
-        if let Some(key @ InterestKey::Selector(..)) =
-            self.source_lookup_index.by_owner.get(&owner).copied()
-        {
-            self.source_lookup_index.queue_wake(key);
         }
     }
 
@@ -920,23 +626,7 @@ impl ControllerActor {
                                     read.resolve(&self.lifecycle, track)
                                 });
                         }
-                        if track.is_some() {
-                            return Poll::Ready(track);
-                        }
-                        if self.regional_routing.is_none() {
-                            return Poll::Ready(None);
-                        }
-                        if let Some(owner) = self
-                            .source_lookup_index
-                            .read_owner(connection, source, revision, now)
-                        {
-                            if self.regional_selector_empty_confirmed(owner, revision, now) {
-                                return Poll::Ready(None);
-                            }
-                        } else {
-                            reads.push((source, None));
-                        }
-                        Poll::Pending
+                        Poll::Ready(track)
                     },
                     |reference, permissions, selector, after| {
                         let mut page = self.lifecycle.scan_selector(
@@ -960,8 +650,7 @@ impl ControllerActor {
                                 page.empty_confirmed = false;
                             }
                         } else {
-                            page.empty_confirmed =
-                                self.regional_selector_empty_confirmed(owner, revision, now);
+                            page.empty_confirmed = true;
                         }
                         Some(page)
                     },

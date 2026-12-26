@@ -1,10 +1,6 @@
-use super::{
-    ControllerActor, ParticipantId, ProjectRoomKey, limits,
-    responders::{ReadScope, ReadStep, RoomRead},
-    wire,
-};
+use super::{ControllerActor, ParticipantId, ProjectRoomKey, ReadScope, limits, wire};
 use crate::control::{permissions::ResourcePermissions, registry::ParticipantMeta};
-use pulsebeam_core::auth::grants::{Action, RoomDiscover};
+use pulsebeam_core::auth::grants::Action;
 use std::time::SystemTime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,14 +135,11 @@ impl<'a> LocalRead<'a> {
     }
 }
 
-impl RoomRead for RoomQuery<'_> {
-    fn scope(&self) -> ReadScope {
-        self.scope
-    }
-    fn revision(&self) -> Revision {
+impl RoomQuery<'_> {
+    pub(super) fn revision(&self) -> Revision {
         self.local.revision()
     }
-    fn next(&self, after: Option<&str>) -> Result<ReadStep, wire::FailureCode> {
+    pub(super) fn next(&self, after: Option<&str>) -> Result<Option<Candidate>, wire::FailureCode> {
         let local = self.local.next(after)?;
         if let Some((canonical, publications)) = self.member.and_then(|view| view.next(after))
             && local
@@ -183,12 +176,12 @@ impl RoomRead for RoomQuery<'_> {
             }
             let entry = (!tracks.is_empty())
                 .then(|| participant_entry(room.room.as_str(), canonical, tracks));
-            return Ok(ReadStep::Row(Candidate {
+            return Ok(Some(Candidate {
                 canonical: canonical.to_owned(),
                 entry,
             }));
         }
-        Ok(local.map_or(ReadStep::Exhausted, ReadStep::Row))
+        Ok(local)
     }
 }
 
@@ -196,80 +189,6 @@ impl RoomRead for RoomQuery<'_> {
 pub(in crate::control::controller) struct Candidate {
     pub(in crate::control::controller) canonical: String,
     pub(in crate::control::controller) entry: Option<wire::CatalogParticipantEntry>,
-}
-
-const NEIGHBOR_SCAN: usize = 16;
-
-pub(in crate::control::controller) struct NeighborRead<'a> {
-    pub(in crate::control::controller) project: super::ProjectId,
-    pub(in crate::control::controller) discover: RoomDiscover,
-    pub(in crate::control::controller) after: Option<&'a str>,
-    pub(in crate::control::controller) revision: Option<Revision>,
-}
-
-pub(in crate::control::controller) enum NeighborWindow {
-    Row {
-        revision: Revision,
-        candidate: Candidate,
-    },
-    ScanMore {
-        revision: Revision,
-        scanned_through: String,
-    },
-    Exhausted {
-        revision: Revision,
-    },
-}
-
-/// Serve one bounded window under the neighbor's attenuated, association-bound
-/// Discover assertion. The assertion must be authenticated before this call.
-pub(in crate::control::controller) fn read_neighbor(
-    controller: &ControllerActor,
-    request: NeighborRead<'_>,
-) -> Result<NeighborWindow, wire::FailureCode> {
-    let room = ProjectRoomKey {
-        project: request.project,
-        room: super::RoomId::new(request.discover.room())
-            .map_err(|_| wire::FailureCode::InvalidConfiguration)?,
-    };
-    let grants = request
-        .discover
-        .into_grants()
-        .map_err(|_| wire::FailureCode::PermissionDenied)?;
-    let permissions = ResourcePermissions::Grants {
-        joined_room: None,
-        grants,
-    };
-    let read = LocalRead::authorized(controller, room, &permissions)?;
-    read_window(&read, request.after, request.revision)
-}
-
-fn read_window(
-    read: &LocalRead<'_>,
-    after: Option<&str>,
-    expected: Option<Revision>,
-) -> Result<NeighborWindow, wire::FailureCode> {
-    let revision = read.revision();
-    if expected.is_some_and(|expected| expected != revision) {
-        return Err(wire::FailureCode::ResourceGone);
-    }
-    let mut last = None;
-    for _ in 0..NEIGHBOR_SCAN {
-        let Some(candidate) = read.next(last.as_deref().or(after))? else {
-            return Ok(NeighborWindow::Exhausted { revision });
-        };
-        if candidate.entry.is_some() {
-            return Ok(NeighborWindow::Row {
-                revision,
-                candidate,
-            });
-        }
-        last = Some(candidate.canonical);
-    }
-    Ok(NeighborWindow::ScanMore {
-        revision,
-        scanned_through: last.ok_or(wire::FailureCode::InternalFailure)?,
-    })
 }
 
 fn catalog_entry(

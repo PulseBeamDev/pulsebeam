@@ -90,22 +90,16 @@ fn fabric_bridge_keeps_an_affordable_upgrade_source_but_never_a_downgraded_rung(
 
 #[test]
 fn spatial_allocation_uses_fresh_publisher_costs_and_ranks_by_geometry() {
-    use crate::fabric::PublisherAnchor;
-    use crate::rtp::monitor::MeasuredTargetLadder;
-    use crate::{fabric::DecodeTargetRateContext, fabric::Emission};
-    use pulsebeam_core::fabric::{ExtensionKind, Profile};
-
-    let (mut track, _) = scalable_camera();
-    let video = track.as_video_mut().unwrap();
-    // A catalog clone may predate the authenticated WAN capability.
-    assert!(!video.guarantees_video_dd);
-    video.format = pulsebeam_proto::state::CodecFormat::stock("video/vp9");
-    let publisher = PublisherAnchor {
-        publication: video.meta.id,
-        connection: video.meta.connection_id,
-        incarnation: std::num::NonZeroU64::MIN,
-        emission: Emission::new(Profile::Vp9, &[ExtensionKind::DependencyDescriptor]).unwrap(),
+    use crate::{
+        fabric::DecodeTargetRateContext, rtp::monitor::MeasuredTargetLadder, track::ImportWindow,
     };
+    let (mut track, _) = scalable_camera();
+    let Track::Video(video) = &mut track else {
+        unreachable!()
+    };
+    video.format = pulsebeam_proto::state::CodecFormat::stock("video/vp9");
+    video.guarantees_video_dd = true;
+    let source = track.stats().unwrap();
     let ladder = MeasuredTargetLadder {
         context: DecodeTargetRateContext {
             structure_origin: 10,
@@ -116,10 +110,8 @@ fn spatial_allocation_uses_fresh_publisher_costs_and_ranks_by_geometry() {
         payload_bps: [700_000, 0, 120_000],
         fps: [15, 0, 30],
     };
-    let now = Instant::now();
-    let expiry = now + Duration::from_secs(1);
-    assert!(track.refresh_wan_ladder(publisher, Some(ladder), expiry, now));
-    let mut states = track_states(&track, now);
+    source.observe_import_ladder(Some(ladder), Some(ImportWindow::Acquire));
+    let mut states = track_states(&track);
     let layer = &track.layers()[0];
     let stats = state_of_mut(&mut states, layer);
     stats.set_temporal_ladder(&[1, 2, 3], 0);
@@ -178,7 +170,8 @@ fn spatial_allocation_uses_fresh_publisher_costs_and_ranks_by_geometry() {
         DecodeTargetSelection::Target(2)
     );
 
-    let expired = track_states(&track, expiry);
+    source.observe_import_ladder(None, None);
+    let expired = track_states(&track);
     let engine = AllocationEngine::new(std::slice::from_ref(&slot), &expired);
     assert!(
         engine.choices(&slot).is_empty(),

@@ -281,18 +281,6 @@ impl TrackMonitor {
         }
     }
 
-    pub(crate) fn measured_fabric_ladder(
-        &self,
-        ssrc: Ssrc,
-        rid: Option<Rid>,
-    ) -> Option<crate::rtp::monitor::MeasuredTargetLadder> {
-        self.encodings
-            .iter()
-            .find(|layer| layer.encoding.matches(ssrc, rid))?
-            .monitor
-            .measured_spatial_ladder()
-    }
-
     pub(crate) fn measure_fabric_dd(
         &mut self,
         ssrc: Ssrc,
@@ -377,8 +365,6 @@ impl TrackMonitor {
         VideoStatsSnapshot {
             layers: self.layer_states(),
             import: None,
-            wan_ladder: None,
-            wan_budget: None,
         }
     }
 
@@ -442,17 +428,7 @@ mod wan_budget;
 struct VideoStatsSnapshot {
     layers: TrackStates,
     import: Option<ImportWindow>,
-    wan_ladder: Option<WanLadderLease>,
-    wan_budget: Option<wan_budget::Lease>,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WanLadderLease {
-    publisher: crate::fabric::PublisherAnchor,
-    ladder: crate::rtp::monitor::MeasuredTargetLadder,
-    expires: Instant,
-}
-
 impl VideoTrack {
     pub(crate) fn whole_height(&self, encoding: SourceEncoding) -> Option<u32> {
         let snapshot = self.stats.0.load();
@@ -540,136 +516,9 @@ impl VideoStats {
         self.0.store(Arc::new(VideoStatsSnapshot {
             import,
             layers: vec![(encoding, stats)],
-            ..Default::default()
-        }));
-    }
-
-    pub(crate) fn refresh_wan_video_budget(
-        &self,
-        incarnation: std::num::NonZeroU64,
-        cutoff: pulsebeam_link::BindingCutoff,
-        bps: u32,
-        expires: Instant,
-        now: Instant,
-    ) {
-        let current = self.0.load();
-        if now >= expires
-            || !cutoff.is_live()
-            || current.wan_ladder.is_none_or(|lease| {
-                lease.publisher.incarnation != incarnation || now >= lease.expires
-            })
-        {
-            return;
-        }
-        let next = match current
-            .wan_budget
-            .as_ref()
-            .filter(|budget| budget.applies())
-        {
-            Some(budget) if budget.cutoff.id() == cutoff.id() => {
-                budget.refreshed(bps, expires, now)
-            }
-            // The verified media input can advance while the previous window
-            // remains installed for late packets. Its upgrade history ends here.
-            _ => wan_budget::Lease::new(cutoff, bps, expires),
-        };
-        self.0.store(Arc::new(VideoStatsSnapshot {
-            wan_budget: Some(next),
-            ..(**current).clone()
         }));
     }
 }
-
-impl Track {
-    #[cfg(test)]
-    pub(crate) fn wan_ladder(
-        &self,
-        now: Instant,
-    ) -> Option<crate::rtp::monitor::MeasuredTargetLadder> {
-        self.stats()?
-            .0
-            .load()
-            .wan_ladder
-            .filter(|lease| now < lease.expires)
-            .map(|lease| lease.ladder)
-    }
-
-    pub(crate) fn refresh_wan_ladder(
-        &self,
-        publisher: crate::fabric::PublisherAnchor,
-        ladder: Option<crate::rtp::monitor::MeasuredTargetLadder>,
-        expires: Instant,
-        now: Instant,
-    ) -> bool {
-        if now >= expires
-            || self.id() != publisher.publication
-            || self.meta().connection_id != publisher.connection
-            || !publisher.emission.spatial_targets()
-            || ladder.is_some_and(|ladder| !ladder.valid())
-        {
-            return false;
-        }
-        let state = match self {
-            Self::Video(video)
-                if video.format.as_ref().is_some_and(|format| {
-                    match publisher.emission.profile() {
-                        pulsebeam_core::fabric::Profile::Vp9 => {
-                            format.mime_type.eq_ignore_ascii_case("video/vp9")
-                        }
-                        pulsebeam_core::fabric::Profile::Av1 => {
-                            format.mime_type.eq_ignore_ascii_case("video/av1")
-                        }
-                        _ => false,
-                    }
-                }) =>
-            {
-                &video.stats
-            }
-            Self::Data(data)
-                if data.fabric_source == Some(publisher.incarnation)
-                    && crate::fabric::Emission::opaque(data.facts) == Some(publisher.emission) =>
-            {
-                let Some(layers) = &data.layers else {
-                    return false;
-                };
-                &layers.1
-            }
-            _ => return false,
-        };
-        let next = ladder.map(|ladder| WanLadderLease {
-            publisher,
-            ladder,
-            expires,
-        });
-        let current = state.0.load();
-        if let (Some(old), Some(new)) = (current.wan_ladder, next)
-            && old.publisher == new.publisher
-            && new.ladder.through < old.ladder.through
-        {
-            return false;
-        }
-        let &[(encoding, mut stats)] = current.layers.as_slice() else {
-            return false;
-        };
-        if current.wan_ladder != next || !stats.spatial_dd {
-            stats.spatial_dd = true;
-            state.0.store(Arc::new(VideoStatsSnapshot {
-                layers: vec![(encoding, stats)],
-                import: None,
-                wan_ladder: next,
-                wan_budget: match (current.wan_ladder, next) {
-                    (Some(previous), Some(next)) if previous.publisher == next.publisher => current
-                        .wan_budget
-                        .clone()
-                        .map(|budget| budget.reprice(previous.ladder, next.ladder)),
-                    _ => None,
-                },
-            }));
-        }
-        true
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct VideoStats(Arc<ArcSwap<VideoStatsSnapshot>>);
 
@@ -690,8 +539,6 @@ impl VideoStats {
                 })
                 .collect(),
             import: None,
-            wan_ladder: None,
-            wan_budget: None,
         };
         Self(Arc::new(ArcSwap::from_pointee(snapshot)))
     }
@@ -715,21 +562,16 @@ impl VideoStats {
         self.0.store(Arc::new(snapshot));
     }
 
-    pub(crate) fn wan_allowed_targets(&self, now: Instant) -> Option<u32> {
+    pub(crate) fn wan_allowed_targets(&self) -> Option<u32> {
         let snapshot = self.0.load();
         if let Some(ImportWindow::Restricted(bps)) = snapshot.import {
             let ladder = snapshot.layers.first()?.1.spatial_ladder?;
             return Some(wan_budget::apply(ladder, bps).context.active_targets);
         }
-        let lease = snapshot.wan_ladder.filter(|lease| now < lease.expires)?;
-        let budget = snapshot
-            .wan_budget
-            .as_ref()
-            .filter(|budget| budget.applies())?;
-        Some(budget.restrict(lease.ladder).context.active_targets)
+        None
     }
 
-    pub(crate) fn allocation_layer_states(&self, now: Instant) -> TrackStates {
+    pub(crate) fn allocation_layer_states(&self) -> TrackStates {
         let snapshot = self.0.load();
         let mut layers = snapshot.layers.clone();
         if let Some(ImportWindow::Restricted(bps)) = snapshot.import
@@ -739,79 +581,9 @@ impl VideoStats {
                 .spatial_ladder
                 .map(|ladder| wan_budget::apply(ladder, bps));
         }
-        if let ([(_, stats)], Some(lease)) = (layers.as_mut_slice(), snapshot.wan_ladder)
-            && now < lease.expires
-        {
-            stats.spatial_ladder = Some(
-                snapshot
-                    .wan_budget
-                    .as_ref()
-                    .filter(|budget| budget.applies())
-                    .map_or(lease.ladder, |budget| budget.restrict(lease.ladder)),
-            );
-        }
         layers
     }
 }
-
-#[cfg(test)]
-mod fabric_video_monitor_tests {
-    use super::*;
-    use crate::fabric::DecodeTargetRateContext;
-
-    #[test]
-    fn wan_ladder_refresh_is_shared_and_lease_bounded() {
-        use crate::{
-            fabric::{Emission, PublisherAnchor},
-            rtp::monitor::MeasuredTargetLadder,
-        };
-        use pulsebeam_core::fabric::{ExtensionKind, Profile};
-        let (_, mut track) = test_utils::make_video_track(
-            crate::entity::fixture_participant_id(),
-            crate::entity::ConnectionId::new(),
-            Mid::from("v"),
-            Vec::new(),
-        );
-        let Track::Video(video) = &mut track else {
-            panic!("expected video")
-        };
-        video.format = pulsebeam_proto::state::CodecFormat::stock("video/vp9");
-        let publisher = PublisherAnchor {
-            publication: video.meta.id,
-            connection: video.meta.connection_id,
-            incarnation: std::num::NonZeroU64::MIN,
-            emission: Emission::new(Profile::Vp9, &[ExtensionKind::DependencyDescriptor]).unwrap(),
-        };
-        let ladder = MeasuredTargetLadder {
-            context: DecodeTargetRateContext {
-                structure_origin: 100,
-                active_targets: 0b101,
-            },
-            through: 120,
-            heights: [180, 0, 720],
-            payload_bps: [100_000, 0, 800_000],
-            fps: [30, 0, 30],
-        };
-        let now = Instant::now();
-        let deadline = now + Duration::from_secs(1);
-        let reader = track.clone();
-        assert!(track.refresh_wan_ladder(publisher, Some(ladder), deadline, now));
-        assert!(!track.refresh_wan_ladder(
-            publisher,
-            Some(MeasuredTargetLadder {
-                through: 119,
-                ..ladder
-            }),
-            deadline,
-            now
-        ));
-        assert_eq!(reader.wan_ladder(now), Some(ladder));
-        assert_eq!(reader.wan_ladder(deadline), None);
-        assert!(track.refresh_wan_ladder(publisher, None, deadline, now));
-        assert_eq!(reader.wan_ladder(now), None);
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct NullStats;
 
@@ -926,13 +698,6 @@ impl Track {
     }
 
     pub fn as_video(&self) -> Option<&VideoTrack> {
-        match self {
-            Self::Video(track) => Some(track),
-            Self::Audio(_) | Self::Data(_) => None,
-        }
-    }
-
-    pub fn as_video_mut(&mut self) -> Option<&mut VideoTrack> {
         match self {
             Self::Video(track) => Some(track),
             Self::Audio(_) | Self::Data(_) => None,

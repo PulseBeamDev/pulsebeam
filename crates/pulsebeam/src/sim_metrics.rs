@@ -18,8 +18,6 @@
 
 pub mod wan_repair;
 
-use pulsebeam_core::fabric::wan::MediaBinding;
-use pulsebeam_link::{NetworkId, wan::Staged};
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -240,16 +238,11 @@ pub struct WanEvictionReport {
     pub premature_parent_nack: bool,
 }
 
-type WanPrimary = (NetworkId, Staged);
-
 #[derive(Clone, Debug)]
 struct WanLoss {
     edge: (IpAddr, IpAddr),
     output: Option<u64>,
-    parent_index: Option<u64>,
-    downstream_index: Option<u64>,
     downstream: Option<(IpAddr, IpAddr)>,
-    primary: Option<WanPrimary>,
     fabric_parent: Option<(u32, u64)>,
     fabric_dropped: Option<(u32, u64)>,
     report: WanLossReport,
@@ -321,10 +314,7 @@ fn arm_wan_probe(
         samples.wan_loss = Some(WanLoss {
             edge,
             output: position,
-            parent_index: None,
-            downstream_index: None,
             downstream,
-            primary: None,
             fabric_parent: None,
             fabric_dropped: None,
             report: WanLossReport {
@@ -448,116 +438,6 @@ pub(crate) fn fabric_rtx(edge: (IpAddr, IpAddr), position: u64) {
             {
                 eviction.downstream_rtx += 1;
             }
-        }
-    });
-}
-
-pub(crate) fn wan_loss_armed(edge: (IpAddr, IpAddr)) -> bool {
-    SAMPLES.with_borrow(|samples| {
-        samples
-            .wan_loss
-            .as_ref()
-            .is_some_and(|loss| loss.downstream.unwrap_or(loss.edge) == edge)
-    })
-}
-
-pub(crate) fn drop_wan_primary(edge: (IpAddr, IpAddr), position: u64) -> bool {
-    SAMPLES.with_borrow_mut(|samples| {
-        let Some(loss) = samples.wan_loss.as_mut().filter(|loss| {
-            loss.downstream.unwrap_or(loss.edge) == edge && loss.output == Some(position)
-        }) else {
-            return false;
-        };
-        loss.report.dropped = Some(position);
-        true
-    })
-}
-
-pub(crate) fn observe_wan_parent(
-    edge: (IpAddr, IpAddr),
-    primary: WanPrimary,
-    position: u64,
-    index: u64,
-) {
-    SAMPLES.with_borrow_mut(|samples| {
-        if let Some(loss) = samples.wan_loss.as_mut()
-            && loss.edge == edge
-            && loss
-                .report
-                .parent_position
-                .is_none_or(|parent| parent == position)
-            && loss.downstream.is_some()
-        {
-            loss.primary = Some(primary);
-            loss.parent_index = Some(index);
-        }
-    });
-}
-
-pub(crate) fn evict_wan_payload(edge: (IpAddr, IpAddr), index: u64, parent: u64) -> bool {
-    SAMPLES.with_borrow_mut(|samples| {
-        if let Some(loss) = samples.wan_loss.as_mut()
-            && loss.downstream == Some(edge)
-            && loss.output.is_none_or(|selected| selected == parent)
-            && loss.primary.is_some()
-            && let Some(report) = &mut loss.report.eviction
-        {
-            // Select at actual writer submission, after any DD omissions.
-            loss.output = Some(parent);
-            loss.downstream_index = Some(index);
-            loss.report.parent_position = Some(parent);
-            report.evicted = true;
-            return true;
-        }
-        false
-    })
-}
-
-pub(crate) fn record_wan_miss(primary: WanPrimary, position: u64) {
-    SAMPLES.with_borrow_mut(|samples| {
-        if let Some(loss) = samples.wan_loss.as_mut()
-            && loss.primary == Some(primary)
-            && loss.report.parent_position == Some(position)
-            && let Some(eviction) = &mut loss.report.eviction
-        {
-            eviction.coalesced_misses += 1;
-        }
-    });
-}
-
-pub(crate) fn record_wan_nack(edge: (IpAddr, IpAddr), window: MediaBinding, position: u64) {
-    SAMPLES.with_borrow_mut(|samples| {
-        if let Some(loss) = samples.wan_loss.as_mut()
-            && let Some(eviction) = &mut loss.report.eviction
-        {
-            if loss.downstream == Some(edge) && loss.downstream_index == Some(position) {
-                eviction.downstream_nacks += 1;
-            } else if loss.edge == edge
-                && loss.parent_index == Some(position)
-                && loss
-                    .primary
-                    .is_some_and(|(_, primary)| primary.descriptor() == window)
-            {
-                eviction.parent_nacks += 1;
-                eviction.premature_parent_nack |=
-                    eviction.downstream_nacks == 0 || eviction.coalesced_misses == 0;
-            }
-        }
-    });
-}
-
-pub(crate) fn record_wan_rtx(edge: (IpAddr, IpAddr), primary: WanPrimary, position: u64) {
-    SAMPLES.with_borrow_mut(|samples| {
-        if let Some(loss) = samples.wan_loss.as_mut().filter(|loss| {
-            loss.edge == edge && (loss.downstream.is_none() || loss.primary == Some(primary))
-        }) {
-            loss.report.repaired.insert(position);
-        } else if let Some(loss) = samples.wan_loss.as_mut()
-            && loss.downstream == Some(edge)
-            && loss.output == Some(position)
-            && let Some(report) = &mut loss.report.eviction
-        {
-            report.downstream_rtx += 1;
         }
     });
 }

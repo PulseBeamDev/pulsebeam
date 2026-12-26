@@ -21,7 +21,7 @@ pub(in crate::participant) struct Selector {
     active: Option<Selection>,
     // Fabric selectors are already scoped to one installation. Only
     // legacy Link inputs also multiplex parent windows within that scope.
-    context: Option<(Option<pulsebeam_link::BindingId>, ProjectionContext)>,
+    context: Option<ProjectionContext>,
 }
 
 struct Selection {
@@ -70,20 +70,17 @@ impl Selector {
         &self,
         desired: DecodeTarget,
         allowed: Option<u32>,
-    ) -> crate::fabric::target_demand::Viewer {
-        use crate::fabric::target_demand::{Projection, Viewer};
-        let Some((parent, context)) = self.context else {
-            return Viewer::WHOLE;
+    ) -> crate::fabric::target_demand::Projection {
+        use crate::fabric::target_demand::Projection;
+        let Some(context) = self.context else {
+            return Projection::Whole;
         };
         let incumbent = self
             .active
             .as_ref()
             .filter(|active| !active.branch.awaiting_entry())
             .map(|active| active.branch.selected_target());
-        Viewer {
-            parent,
-            projection: Projection::viewer(context, desired, incumbent, allowed),
-        }
+        Projection::viewer(context, desired, incumbent, allowed)
     }
 }
 
@@ -246,22 +243,15 @@ pub(super) fn deliver(
     if let Some(dd) = dd
         && (delivery.packet.remote() || authority.grant().cutoff().demand().is_some())
     {
-        let input = delivery
-            .packet
-            .parent()
-            .map(|parent| parent.path.cutoff.id());
         let attachment = dd.qualified.structure_sequence;
         let attached = attachment == delivery.packet.position
-            || selector.context.is_some_and(|(previous, context)| {
-                previous == input && context.attachment == attachment
-            });
-        selector.context = attached.then_some((
-            input,
-            ProjectionContext {
-                attachment,
-                active_targets: dd.qualified.active_targets,
-            },
-        ));
+            || selector
+                .context
+                .is_some_and(|context| context.attachment == attachment);
+        selector.context = attached.then_some(ProjectionContext {
+            attachment,
+            active_targets: dd.qualified.active_targets,
+        });
     }
     let starts = dd.zip(desired).is_some_and(|(dd, target)| {
         let descriptor = &dd.qualified.descriptor;
@@ -411,12 +401,11 @@ pub(super) fn retry_entry(
             ))
         });
         match output {
-            Output::Media { mid, parents, .. } => {
+            Output::Media { mid, .. } => {
                 let views = candidates
                     .map(|candidate| {
-                        let (delivery, mut evidence) = candidate?;
+                        let (delivery, evidence) = candidate?;
                         let packet = &delivery.packet;
-                        parents.qualify(packet, &mut evidence)?;
                         Some((packet.position, &packet.image, evidence))
                     })
                     .collect::<Option<Vec<_>>>()?;
@@ -488,7 +477,6 @@ fn evidence(
         output_position: position,
         marker,
         ingress: None,
-        capture: None,
     }
 }
 
@@ -640,7 +628,7 @@ fn wan_av1_entry_waits_for_the_selected_picture_end() {
         entity::ConnectionId,
         fabric::Emission,
         fabric::subscriber::Subscriber,
-        fabric::{self, Packet, Parent},
+        fabric::{self, Packet},
     };
     use pulsebeam_core::{
         dd::{
@@ -648,10 +636,9 @@ fn wan_av1_entry_waits_for_the_selected_picture_end() {
             DependencyDescriptor, DependencyDescriptorWriter, FrameDependencyTemplate,
             TemplateDependencyStructure,
         },
-        fabric::{Extension, ExtensionKind, Header, OwnedPacket, Profile, wan::MediaBinding},
+        fabric::{Extension, ExtensionKind, Header, OwnedPacket, Profile},
         identity::TrackKind,
     };
-    use pulsebeam_link::LinkControl;
 
     let publication =
         crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Video, "layers");
@@ -681,11 +668,6 @@ fn wan_av1_entry_waits_for_the_selected_picture_end() {
             Subscriber::new(receiver, publication),
         )
         .unwrap();
-    let mut link = LinkControl::new().unwrap();
-    let media_binding =
-        MediaBinding::new(Profile::Av1, 1, std::num::NonZeroU32::MIN, kind.bit()).unwrap();
-    let association = link.reserve_network_id().unwrap();
-    let cutoff = link.reserve_wan_binding(association).unwrap();
     let base = FrameDependencyTemplate {
         dtis: [Switch, Switch].into_iter().collect(),
         ..Default::default()
@@ -734,28 +716,7 @@ fn wan_av1_entry_waits_for_the_selected_picture_end() {
             bytes::Bytes::from_static(&[1]),
         )
         .unwrap();
-        publisher.publish(
-            Packet::imported(
-                packet,
-                sequence.into(),
-                now,
-                Parent {
-                    hop_position: 0,
-                    domain: crate::fabric::InputDomain::Full,
-                    ingress: pulsebeam_link::FabricIngress {
-                        association,
-                        key: pulsebeam_link::NodeRouteKey::from_bytes(
-                            media_binding.ssrc().get().to_be_bytes(),
-                        ),
-                    },
-                    media_binding,
-                    path: crate::link::wan_host::ReceiveGate::fixture(cutoff.clone()),
-                    expires: now + crate::fabric::MAX_AGE,
-                    capture: None,
-                },
-            )
-            .into(),
-        );
+        publisher.publish(Packet::member(packet, sequence.into(), now).into());
         fabric::turn(&mut service);
         sub.try_receive().unwrap()
     };

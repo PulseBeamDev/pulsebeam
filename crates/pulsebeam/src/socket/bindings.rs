@@ -12,8 +12,6 @@ use std::collections::HashMap;
 use std::task::Context;
 
 use crate::SocketBinding;
-#[cfg(test)]
-use crate::fabric::Emission;
 use crate::{
     participant::{ConnectionConfig, batcher::UdpWork},
     socket::participants::{Closing, ParticipantRegistry},

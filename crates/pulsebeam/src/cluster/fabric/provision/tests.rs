@@ -597,9 +597,23 @@ async fn isolated_with_limit(
     limit: NonZeroUsize,
     namespace: String,
 ) -> anyhow::Result<Host> {
+    isolated_roster(directory, limit, namespace, &[]).await
+}
+
+pub(crate) async fn isolated_roster(
+    directory: &std::path::Path,
+    limit: NonZeroUsize,
+    namespace: String,
+    peers: &[(NodeId, Id)],
+) -> anyhow::Result<Host> {
     let boot = crate::cluster::identity::Identity::allocate(directory)?;
     let (mut roster, _) = manifest();
     roster.routers = vec![router(boot.node_id, 1, 1).0];
+    roster.routers.extend(
+        peers
+            .iter()
+            .map(|&(member, id)| router(member, id.0.get(), 1).0),
+    );
     roster.links.clear();
     roster.gateways.clear();
     roster.declarations = limit;

@@ -118,6 +118,7 @@ impl Sender {
     }
 
     /// Withdraw buffered bytes without reopening a retired round.
+    #[cfg(test)]
     pub(super) fn invalidate(&mut self) {
         self.image = None;
     }

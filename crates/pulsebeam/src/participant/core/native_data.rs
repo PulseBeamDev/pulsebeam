@@ -605,7 +605,7 @@ impl Connection {
             self.drop_unpublished_native_data(work);
             return;
         }
-        let port = self.publisher_port();
+        let port = self.endpoint_owner();
         let Some(actor) = self
             .fabric
             .as_ref()
@@ -690,33 +690,6 @@ impl Connection {
             },
             source,
         ))
-    }
-
-    pub(super) fn direct_data_anchor(
-        &self,
-        anchor: crate::fabric::PublisherAnchor,
-        primary: u32,
-    ) -> Option<crate::fabric::PublisherPosition> {
-        self.native_data
-            .publications
-            .iter()
-            .find_map(|(&reference, publication)| {
-                let source = publication.direct.as_ref()?;
-                (publication.parameters.ssrc.get() == primary
-                    && anchor.matches(source.publisher.origin())
-                    && publication.admitted
-                    && !publication.retiring
-                    && !self.native_callback_fenced(reference)
-                    && self
-                        .transport
-                        .bind_rtp_data(publication.installation, publication.parameters)
-                        .is_some())
-                .then_some(crate::fabric::PublisherPosition {
-                    sequence: source.high.unwrap_or(0),
-                    timing: None,
-                    ladder: None,
-                })
-            })
     }
 
     pub(crate) fn poll_channel_feedback(&mut self, now: Instant) -> Option<Instant> {

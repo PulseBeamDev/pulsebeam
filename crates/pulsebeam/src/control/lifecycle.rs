@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     num::NonZeroUsize,
     ops::Bound::{self, Included, Unbounded},
 };
@@ -52,7 +52,6 @@ pub(super) enum TrackLifecycleOperation {
         source: crate::fabric::Source,
         selected_encoding: Option<RtpSourceEncoding>,
     },
-    MatchImport(Grant),
     Revoke(Grant, Option<oneshot::Sender<()>>),
     ParticipantEffect {
         connection: ConnectionId,
@@ -64,9 +63,7 @@ pub(super) enum TrackLifecycleOperation {
 impl TrackLifecycleOperation {
     pub(super) fn connection(&self) -> ConnectionId {
         match self {
-            Self::Install { grant, .. } | Self::MatchImport(grant) | Self::Revoke(grant, _) => {
-                grant.connection()
-            }
+            Self::Install { grant, .. } | Self::Revoke(grant, _) => grant.connection(),
             Self::ParticipantEffect { connection, .. } => *connection,
         }
     }
@@ -101,7 +98,6 @@ impl WriterReceipts {
 #[derive(Default)]
 pub(crate) struct TrackLifecycleOutcome {
     pub(super) writers: WriterReceipts,
-    pub(super) withdraw_import: Option<super::link::wan::ImportScope>,
     pub(super) operations: Vec<TrackLifecycleOperation>,
 }
 
@@ -188,21 +184,6 @@ impl crate::cluster::fabric::provision::OriginAuthority for LocalRtpSource {
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct RoutedIngress {
-    // Absent when this branch borrows an independently owned ingress track.
-    receivers: Option<HashSet<ConnectionId>>,
-    transit: bool,
-}
-
-fn same_ingress_track(existing: &Track, offered: &Track) -> bool {
-    existing.meta().connection_id == offered.meta().connection_id
-        && existing.fabric_data_source() == offered.fabric_data_source()
-        && super::native::track_descriptor(offered).is_some_and(|descriptor| {
-            super::native::track_descriptor(existing).as_ref() == Some(&descriptor)
-        })
-}
-
 #[derive(Default)]
 struct LocalPublication {
     sources: arrayvec::ArrayVec<LocalRtpSource, { crate::track::MAX_SIMULCAST_LAYERS }>,
@@ -211,33 +192,14 @@ struct LocalPublication {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Ingress {
-    Peer(pulsebeam_link::NetworkId),
-    Member(
-        crate::cluster::fabric::provision::Id,
-        crate::entity::ParticipantId,
-        crate::fabric::subscriber::ImportFormat,
-    ),
-}
-
-impl From<pulsebeam_link::NetworkId> for Ingress {
-    fn from(peer: pulsebeam_link::NetworkId) -> Self {
-        Self::Peer(peer)
-    }
-}
-
+pub(super) struct Ingress(
+    pub(super) crate::cluster::fabric::provision::Id,
+    pub(super) crate::entity::ParticipantId,
+    pub(super) crate::fabric::subscriber::ImportFormat,
+);
 impl Ingress {
-    fn peer(self) -> Option<pulsebeam_link::NetworkId> {
-        match self {
-            Self::Peer(peer) => Some(peer),
-            Self::Member(..) => None,
-        }
-    }
-
     fn publication(self, track: &Track) -> Option<crate::cluster::fabric::edge::Publication> {
-        let Self::Member(router, publisher, format) = self else {
-            return None;
-        };
+        let Self(router, publisher, format) = self;
         // A receipt may select an encoder under a logical owner. The
         // declaration still names the original publishing participant.
         let mut name = super::topology::named_track(track)?.in_project(track.meta().room.project);
@@ -264,8 +226,6 @@ impl Ingress {
 pub(crate) struct TrackLifecycle {
     topology: TrackTopology,
     ingress: HashMap<TrackAncestry, Ingress>,
-    transit: HashSet<TrackAncestry>,
-    routed_ingress: HashMap<TrackAncestry, RoutedIngress>,
     publishers: Option<crate::cluster::fabric::provision::Registrar>,
     local_rtp_sources: HashMap<TrackAncestry, LocalPublication>,
     fabric_subscribers: crate::fabric::subscriber::Interests,
@@ -286,8 +246,6 @@ impl TrackLifecycle {
             publishers,
             topology: TrackTopology::default(),
             ingress: HashMap::new(),
-            transit: HashSet::new(),
-            routed_ingress: HashMap::new(),
             local_rtp_sources: HashMap::new(),
             fabric_subscribers: Default::default(),
             draining: HashMap::new(),
@@ -333,6 +291,7 @@ impl TrackLifecycle {
         Some(outcome)
     }
 
+    #[cfg(test)]
     pub(super) fn viewers(
         &self,
         publication: PublicationKey,
@@ -469,7 +428,7 @@ impl TrackLifecycle {
     }
 
     pub(super) fn member_import(&self, track: &Track) -> bool {
-        matches!(self.direct_source(track), Some(Ingress::Member(..)))
+        self.direct_source(track).is_some()
     }
 
     pub(super) fn declared_source(
@@ -490,186 +449,16 @@ impl TrackLifecycle {
     pub(super) fn publish_ingress(
         &mut self,
         track: Track,
-        peer: impl Into<Ingress>,
+        peer: Ingress,
         registry: &RoomRegistry,
     ) -> Option<TrackLifecycleOutcome> {
-        let peer = peer.into();
-        if let Ingress::Member(..) = peer {
-            self.member()?;
-            peer.publication(&track)?;
-        } else if self.member().is_some() {
-            return None;
-        }
+        self.member()?;
+        peer.publication(&track)?;
         let identity = TrackAncestry::from_track(&track);
-        if let Some(routed) = self.routed_ingress.get_mut(&identity)
-            && routed.receivers.is_some()
-            && self.ingress.get(&identity) == Some(&peer)
-            && self
-                .topology
-                .track(identity)
-                .is_some_and(|existing| same_ingress_track(existing, &track))
-        {
-            routed.receivers = None;
-        } else {
-            self.topology.publish(track)?;
-            self.ingress.insert(identity, peer);
-        }
+        self.topology.publish(track)?;
+        self.ingress.insert(identity, peer);
         Some(self.reconcile(identity, registry))
     }
-
-    /// A routed track is visible only to the connections with verified demand.
-    /// Transit alone does not make a source discoverable.
-    pub(super) fn reconcile_routed_ingress(
-        &mut self,
-        track: Track,
-        peer: pulsebeam_link::NetworkId,
-        receivers: HashSet<ConnectionId>,
-        transit: bool,
-        registry: &RoomRegistry,
-    ) -> Option<TrackLifecycleOutcome> {
-        let identity = TrackAncestry::from_track(&track);
-        let endpoint = EndpointKey {
-            room: identity.room_id,
-            participant: identity.publisher,
-        };
-        if self.member().is_some() {
-            return None;
-        }
-        let peer = Ingress::Peer(peer);
-        if registry.get_endpoint(endpoint).is_some() || (receivers.is_empty() && !transit) {
-            return self.withdraw_routed_ingress(endpoint, identity.publication_id, registry);
-        }
-        let scoped = if let Some(existing) = self.topology.track(identity) {
-            if self.ingress.get(&identity) != Some(&peer) || !same_ingress_track(existing, &track) {
-                return None;
-            }
-            self.routed_ingress
-                .get(&identity)
-                .is_some_and(|routed| routed.receivers.is_some())
-        } else {
-            self.topology.publish(track)?;
-            self.ingress.insert(identity, peer);
-            true
-        };
-        let desired = RoutedIngress {
-            receivers: scoped.then_some(receivers),
-            transit,
-        };
-        if self.routed_ingress.get(&identity) == Some(&desired) {
-            return None;
-        }
-        self.routed_ingress.insert(identity, desired);
-        Some(self.reconcile(identity, registry))
-    }
-
-    pub(super) fn has_routed_ingress(
-        &self,
-        endpoint: EndpointKey,
-        publication: PublicationKey,
-        publisher: ConnectionId,
-        peer: pulsebeam_link::NetworkId,
-    ) -> bool {
-        let identity = TrackAncestry {
-            room_id: endpoint.room,
-            publisher: endpoint.participant,
-            publication_id: publication,
-        };
-        self.routed_ingress.contains_key(&identity)
-            && self.ingress.get(&identity) == Some(&Ingress::Peer(peer))
-            && self
-                .topology
-                .track(identity)
-                .is_some_and(|track| track.meta().connection_id == publisher)
-    }
-
-    pub(super) fn withdraw_routed_ingress(
-        &mut self,
-        endpoint: EndpointKey,
-        publication: PublicationKey,
-        registry: &RoomRegistry,
-    ) -> Option<TrackLifecycleOutcome> {
-        let identity = TrackAncestry {
-            room_id: endpoint.room,
-            publication_id: publication,
-            publisher: endpoint.participant,
-        };
-        let routed = self.routed_ingress.remove(&identity)?;
-        if routed.receivers.is_some() {
-            self.unpublish(endpoint, publication, registry)
-        } else {
-            Some(self.reconcile(identity, registry))
-        }
-    }
-
-    pub(super) fn uses_routed_receive(
-        &self,
-        room: ProjectRoomKey,
-        publication: PublicationKey,
-    ) -> bool {
-        self.topology
-            .source(room, publication)
-            .is_some_and(|track| {
-                self.routed_ingress
-                    .contains_key(&TrackAncestry::from_track(track))
-            })
-    }
-
-    fn routed_visible(&self, identity: TrackAncestry, subscriber: Option<ConnectionId>) -> bool {
-        self.routed_ingress
-            .get(&identity)
-            .and_then(|routed| routed.receivers.as_ref())
-            .is_none_or(|receivers| {
-                subscriber.is_some_and(|connection| receivers.contains(&connection))
-            })
-    }
-
-    fn has_transit(&self, identity: TrackAncestry) -> bool {
-        self.routed_ingress
-            .get(&identity)
-            .is_some_and(|routed| routed.transit)
-            || self.transit.contains(&identity)
-    }
-
-    /// Add or remove transit demand for an already authorized network source.
-    pub(super) fn set_wan_transit(
-        &mut self,
-        room: ProjectRoomKey,
-        publication: PublicationKey,
-        upstream: pulsebeam_link::NetworkId,
-        enabled: bool,
-        registry: &RoomRegistry,
-    ) -> Option<TrackLifecycleOutcome> {
-        let identity = TrackAncestry::from_track(self.topology.source(room, publication)?);
-        if self.routed_ingress.contains_key(&identity)
-            || self.ingress.get(&identity) != Some(&Ingress::Peer(upstream))
-            || self.transit.contains(&identity) == enabled
-        {
-            return None;
-        }
-        if enabled {
-            if self.transit.len() >= super::controller::peer_ownership::relay::LIMIT {
-                return None;
-            }
-            self.transit.insert(identity);
-        } else {
-            self.transit.remove(&identity);
-        }
-        Some(self.reconcile(identity, registry))
-    }
-
-    pub(super) fn wan_transit_demands(
-        &self,
-    ) -> impl Iterator<Item = (ProjectRoomKey, PublicationKey, pulsebeam_link::NetworkId)> + '_
-    {
-        self.transit.iter().filter_map(|identity| {
-            Some((
-                identity.room_id,
-                identity.publication_id,
-                self.ingress.get(identity)?.peer()?,
-            ))
-        })
-    }
-
     pub(super) fn imported_sources(
         &self,
         endpoint: EndpointKey,
@@ -683,32 +472,15 @@ impl TrackLifecycle {
     pub(super) fn ingress_sources(
         &self,
         endpoint: EndpointKey,
-    ) -> impl Iterator<Item = (&Track, pulsebeam_link::NetworkId)> {
+    ) -> impl Iterator<Item = (&Track, crate::cluster::fabric::provision::Id)> {
         self.imported_sources(endpoint)
-            .filter_map(|(track, source)| Some((track, source.peer()?)))
+            .map(|(track, source)| (track, source.0))
     }
-
-    pub(super) fn ingress_candidates(
-        &self,
-        endpoint: EndpointKey,
-        after: Option<PublicationKey>,
-    ) -> impl Iterator<Item = (&Track, Option<pulsebeam_link::NetworkId>)> {
-        self.topology
-            .sources_by_publisher(endpoint, after)
-            .map(move |track| (track, self.direct_ingress(track)))
-    }
-
-    pub(super) fn direct_ingress(&self, track: &Track) -> Option<pulsebeam_link::NetworkId> {
-        self.direct_source(track)?.peer()
-    }
-
     pub(super) fn delegated_publication(
         &self,
         track: &Track,
     ) -> Option<crate::cluster::fabric::edge::Publication> {
-        let ingress @ Ingress::Member(_, publisher, _) = self.direct_source(track)? else {
-            return None;
-        };
+        let ingress @ Ingress(_, publisher, _) = self.direct_source(track)?;
         if publisher == track.meta().origin {
             return None;
         }
@@ -717,44 +489,8 @@ impl TrackLifecycle {
 
     pub(super) fn direct_source(&self, track: &Track) -> Option<Ingress> {
         let identity = TrackAncestry::from_track(track);
-        self.ingress.get(&identity).copied().filter(|_| {
-            !self
-                .routed_ingress
-                .get(&identity)
-                .is_some_and(|routed| routed.receivers.is_some())
-        })
+        self.ingress.get(&identity).copied()
     }
-
-    pub(super) fn ingress_peer(
-        &self,
-        room: ProjectRoomKey,
-        publication: PublicationKey,
-    ) -> Option<pulsebeam_link::NetworkId> {
-        let track = self.topology.source(room, publication)?;
-        self.ingress.get(&TrackAncestry::from_track(track))?.peer()
-    }
-
-    pub(super) fn import_scope(
-        &self,
-        room: ProjectRoomKey,
-        publication: PublicationKey,
-    ) -> Option<super::link::wan::ImportScope> {
-        let identity = TrackAncestry::from_track(self.topology.source(room, publication)?);
-        if !self.fabric_subscribers.has_viewers(publication) && !self.has_transit(identity) {
-            return None;
-        }
-        self.ingress_scope(identity)
-    }
-
-    fn ingress_scope(&self, identity: TrackAncestry) -> Option<super::link::wan::ImportScope> {
-        Some(super::link::wan::ImportScope {
-            ingress: self.ingress.get(&identity)?.peer()?,
-            publication: identity.publication_id,
-            room: identity.room_id,
-            publisher: self.topology.track(identity)?.meta().connection_id,
-        })
-    }
-
     pub(crate) fn unpublish(
         &mut self,
         endpoint: EndpointKey,
@@ -772,7 +508,6 @@ impl TrackLifecycle {
         }
 
         let mut stager = TrackLifecycleOutcome::default();
-        let withdraw_import = self.ingress_scope(identity);
         self.stage_track_removal(identity, registry, &mut stager);
 
         if let Some(publication) = self.local_rtp_sources.remove(&identity) {
@@ -780,8 +515,6 @@ impl TrackLifecycle {
                 source.capability.fence();
             }
         }
-        self.transit.remove(&identity);
-        self.routed_ingress.remove(&identity);
         let removed = self.topology.unpublish(identity);
         debug_assert!(
             removed.is_some(),
@@ -798,28 +531,14 @@ impl TrackLifecycle {
                 Some("unpublished"),
             );
         }
-        Some(TrackLifecycleOutcome {
-            withdraw_import,
-            ..stager
-        })
+        Some(stager)
     }
 
     pub(super) fn catalog_version(&self) -> u64 {
         self.topology.catalog_version()
     }
 
-    pub(super) fn exact_subscribers_from(
-        &self,
-        track: &Track,
-        start: std::ops::Bound<(ConnectionId, u64)>,
-    ) -> impl Iterator<Item = (ConnectionId, u64, bool)> + '_ {
-        self.topology.receivers_in(
-            track.meta().room,
-            track.id(),
-            (start, std::ops::Bound::Unbounded),
-        )
-    }
-
+    #[cfg(test)]
     pub(super) fn has_local_subscriber(&self, room: ProjectRoomKey) -> bool {
         self.topology.has_local_subscriber(room)
     }
@@ -901,27 +620,6 @@ impl TrackLifecycle {
             .then_some(source)
     }
 
-    pub(super) fn network_publisher(
-        &self,
-        room: ProjectRoomKey,
-        publication: PublicationKey,
-        registry: &RoomRegistry,
-    ) -> Option<crate::fabric::NetworkPublisher<'_>> {
-        let track = self.network_source(room, publication, registry)?;
-        let installed = self.local_network_source(track)?;
-        let source = &installed.capability;
-        Some(crate::fabric::NetworkPublisher {
-            anchor: crate::fabric::PublisherAnchor {
-                publication,
-                connection: track.meta().connection_id,
-                incarnation: source.incarnation(),
-                emission: source.emission(),
-            },
-            primary: *installed.encoding.primary,
-            source,
-        })
-    }
-
     pub(super) fn local_network_source(&self, track: &Track) -> Option<&LocalRtpSource> {
         let publication = self
             .local_rtp_sources
@@ -974,73 +672,6 @@ impl TrackLifecycle {
         })
     }
 
-    pub(super) fn scan_owned_subscribe_scope(
-        &self,
-        project: crate::entity::ProjectId,
-        scope: &pulsebeam_core::auth::grants::SubscribeScope,
-        after: Option<NamedTrack>,
-        registry: &RoomRegistry,
-    ) -> (
-        Option<(ProjectRoomKey, crate::fabric::NetworkPublisher<'_>)>,
-        Option<NamedTrack>,
-        bool,
-    ) {
-        use super::permissions::{Component, grant_kind};
-        let mut matched = None;
-        let mut empty = true;
-        let mut last = None;
-        let next = self.topology.scan_named_sources(
-            project,
-            SubscriptionSelector {
-                project: Component::Literal(project),
-                room: Component::Any,
-                participant: Component::Any,
-                kind: Component::Any,
-                track: Component::Any,
-            },
-            after,
-            SELECTOR_SCAN_BUDGET,
-            |name| {
-                last = Some(name);
-                if matched.is_some()
-                    || !scope.allows(
-                        name.room.as_str(),
-                        name.participant.as_str(),
-                        grant_kind(name.kind),
-                        name.track.as_str(),
-                    )
-                {
-                    return;
-                }
-                let room = ProjectRoomKey {
-                    project,
-                    room: name.room,
-                };
-                let endpoint = EndpointKey {
-                    room,
-                    participant: name.participant,
-                };
-                let Some(track) =
-                    self.current_named_source(endpoint, name.kind, name.track, registry)
-                else {
-                    return;
-                };
-                empty = false;
-                if let Some(publisher) = self.network_publisher(room, track.id(), registry) {
-                    matched = Some(((room, publisher), name));
-                }
-            },
-        );
-        match matched {
-            Some((source, name)) => (
-                Some(source),
-                (last != Some(name) || next.is_some()).then_some(name),
-                false,
-            ),
-            None => (None, next, empty),
-        }
-    }
-
     pub(super) fn resolve_named_source<'a>(
         &'a self,
         source: SourceName,
@@ -1056,7 +687,6 @@ impl TrackLifecycle {
             source.kind,
             source.track_id,
             registry.get_endpoint(endpoint),
-            Some(subscriber),
         )?;
         self.source_for_connection(source.room, subscriber, track.id(), registry)
     }
@@ -1073,7 +703,6 @@ impl TrackLifecycle {
             kind,
             track_id,
             Some(registry.get_endpoint(endpoint)?),
-            None,
         )
     }
 
@@ -1083,7 +712,6 @@ impl TrackLifecycle {
         kind: crate::entity::TrackKind,
         track_id: crate::entity::TrackId,
         local: Option<&ParticipantMeta>,
-        subscriber: Option<ConnectionId>,
     ) -> Option<&Track> {
         let sources = self.topology.exact_named_sources(
             endpoint.room,
@@ -1099,9 +727,7 @@ impl TrackLifecycle {
                 Some(local) => source_selection::Scope::Local {
                     current_connection: local.can_publish(track, now),
                 },
-                None => source_selection::Scope::Remote {
-                    visible: self.routed_visible(identity, subscriber),
-                },
+                None => source_selection::Scope::Remote { visible: true },
             };
             (track, routed, scope)
         }))
@@ -1125,9 +751,6 @@ impl TrackLifecycle {
         }
         let identity = TrackAncestry::from_track(source);
         if self.ingress.contains_key(&identity) {
-            if !self.routed_visible(identity, Some(subscriber)) {
-                return None;
-            }
             return registry
                 .get_endpoint(EndpointKey {
                     room: source_room,
@@ -1372,8 +995,7 @@ impl TrackLifecycle {
         let receipts = (!change.closed.is_empty() && native_origin)
             .then(|| self.draining.entry(publication_id).or_default());
         stager.revoke(change.closed, receipts);
-        if let Some(ingress @ Ingress::Member(_, _, format)) = self.ingress.get(&identity).copied()
-        {
+        if let Some(ingress @ Ingress(_, _, format)) = self.ingress.get(&identity).copied() {
             if let (Some(registrar), Some(publication)) =
                 (self.member(), ingress.publication(track))
             {
@@ -1394,17 +1016,7 @@ impl TrackLifecycle {
                     }
                 }
             }
-        } else if imported {
-            stager.operations.extend(
-                change
-                    .opened
-                    .into_iter()
-                    .map(TrackLifecycleOperation::MatchImport),
-            );
-            if !active && !self.has_transit(identity) {
-                stager.withdraw_import = self.ingress_scope(identity);
-            }
-        } else {
+        } else if !imported {
             if let Some(publication) = self.local_rtp_sources.get(&identity) {
                 for grant in change.opened {
                     for source in &publication.sources {
@@ -1705,38 +1317,6 @@ mod tests {
         let mut lifecycle = TrackLifecycle::new();
         lifecycle.generation = u64::MAX;
         let _ = lifecycle.next_generation();
-    }
-
-    #[test]
-    fn authorized_transit_retains_import_authority_without_a_subscriber() {
-        let mut links = pulsebeam_link::LinkControl::new().unwrap();
-        let upstream = links.reserve_network_id().unwrap();
-        let unrelated = links.reserve_network_id().unwrap();
-        let registry = RoomRegistry::new();
-        let mut lifecycle = TrackLifecycle::new();
-        let remote = track(TrackKind::Data, 1, 1, "transit");
-        let publication = remote.meta().id;
-        let published = lifecycle
-            .publish_ingress(remote, upstream, &registry)
-            .unwrap();
-        assert!(published.operations.is_empty());
-        assert!(
-            lifecycle
-                .set_wan_transit(room(1), publication, unrelated, true, &registry)
-                .is_none()
-        );
-        let installed = lifecycle
-            .set_wan_transit(room(1), publication, upstream, true, &registry)
-            .unwrap();
-        let scope = lifecycle.import_scope(room(1), publication).unwrap();
-        assert_eq!(scope.ingress, upstream);
-        assert!(installed.operations.is_empty());
-        let retired = lifecycle
-            .set_wan_transit(room(1), publication, upstream, false, &registry)
-            .unwrap();
-        assert_eq!(retired.withdraw_import, Some(scope));
-        assert!(lifecycle.import_scope(room(1), publication).is_none());
-        assert!(retired.operations.is_empty());
     }
 
     #[test]
@@ -2281,8 +1861,9 @@ mod tests {
         lifecycle.publish(track, &registry).unwrap();
         let anchor = |lifecycle: &TrackLifecycle| {
             lifecycle
-                .network_publisher(room(1), identity.publication_id, &registry)
-                .map(|publisher| publisher.anchor)
+                .network_source(room(1), identity.publication_id, &registry)
+                .and_then(|track| lifecycle.local_network_source(track))
+                .map(|publisher| publisher.capability.clone())
         };
         assert!(anchor(&lifecycle).is_none());
         let meta = lifecycle.topology.track(identity).unwrap().meta().clone();
@@ -2309,14 +1890,10 @@ mod tests {
         lifecycle
             .set_local_rtp_source_ready(&ready, encoding, audio.source(), &registry)
             .unwrap();
-        assert_eq!(
-            anchor(&lifecycle),
-            Some(crate::fabric::PublisherAnchor {
-                publication: identity.publication_id,
-                connection,
-                incarnation: audio.source().incarnation(),
-                emission: audio.source().emission(),
-            })
+        assert!(
+            anchor(&lifecycle)
+                .unwrap()
+                .same_installation(&audio.source())
         );
         assert!(
             lifecycle
@@ -2823,89 +2400,6 @@ mod tests {
                 )
                 .is_none()
         );
-    }
-
-    #[test]
-    fn routed_ingress_visibility_requires_current_demand_and_transit_does_not_grant_access() {
-        use crate::entity::{TrackId, TrackKind};
-        use pulsebeam_link::LinkControl;
-
-        let room = room(1);
-        let mut registry = RoomRegistry::new();
-        register(&mut registry, 1, room, 0);
-        register(&mut registry, 2, room, 0);
-        let connection = |id| {
-            registry
-                .get_endpoint(EndpointKey {
-                    room,
-                    participant: participant(id),
-                })
-                .unwrap()
-                .connection_id
-        };
-        let one = connection(1);
-        let two = connection(2);
-        let endpoint = EndpointKey {
-            room,
-            participant: ParticipantId::new("regional-source").unwrap(),
-        };
-        let publisher = ConnectionId::new();
-        let publication = crate::entity::fixture_publication(publisher, TrackKind::Data, "feed");
-        let track = Track::data_publication(
-            TrackMeta {
-                room,
-                id: publication,
-                origin: endpoint.participant,
-                connection_id: publisher,
-                track_id: Some(TrackId::new("feed").unwrap()),
-            },
-            pulsebeam_proto::state::DataDelivery::Latest,
-        );
-        let mut control = LinkControl::new().unwrap();
-        let peer = control.reserve_network_id().unwrap();
-        let mut lifecycle = TrackLifecycle::new();
-        lifecycle
-            .reconcile_routed_ingress(track.clone(), peer, HashSet::from([one]), true, &registry)
-            .unwrap();
-        assert!(
-            lifecycle
-                .source_for_connection(room, one, publication, &registry)
-                .is_some()
-        );
-        assert!(
-            lifecycle
-                .source_for_connection(room, two, publication, &registry)
-                .is_none()
-        );
-        assert!(lifecycle.ingress_sources(endpoint).next().is_none());
-        assert!(lifecycle.wan_transit_demands().next().is_none());
-        lifecycle
-            .reconcile_routed_ingress(track.clone(), peer, HashSet::new(), true, &registry)
-            .unwrap();
-        assert!(
-            lifecycle
-                .source_for_connection(room, one, publication, &registry)
-                .is_none()
-        );
-        assert!(lifecycle.source_exact(room, publication).is_some());
-        lifecycle
-            .withdraw_routed_ingress(endpoint, publication, &registry)
-            .unwrap();
-        assert!(lifecycle.source_exact(room, publication).is_none());
-
-        lifecycle
-            .publish_ingress(track.clone(), peer, &registry)
-            .unwrap();
-        lifecycle
-            .reconcile_routed_ingress(track, peer, HashSet::new(), true, &registry)
-            .unwrap();
-        assert!(lifecycle.uses_routed_receive(room, publication));
-        assert!(lifecycle.ingress_sources(endpoint).next().is_some());
-        lifecycle
-            .withdraw_routed_ingress(endpoint, publication, &registry)
-            .unwrap();
-        assert!(!lifecycle.uses_routed_receive(room, publication));
-        assert_eq!(lifecycle.ingress_peer(room, publication), Some(peer));
     }
 
     #[test]

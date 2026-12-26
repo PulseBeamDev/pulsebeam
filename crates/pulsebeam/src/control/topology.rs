@@ -206,6 +206,7 @@ impl TrackTopology {
         self.catalog_version
     }
 
+    #[cfg(test)]
     pub(super) fn has_local_subscriber(&self, room: ProjectRoomKey) -> bool {
         self.rooms
             .get(&room)

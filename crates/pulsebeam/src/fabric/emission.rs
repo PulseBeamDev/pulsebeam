@@ -1,7 +1,7 @@
 //! Immutable packet capabilities shared by local and imported publications.
 
 use pulsebeam_core::fabric::OwnedPacket;
-use pulsebeam_core::fabric::{ExtensionKind, MAJOR, Profile, REGISTRY_REVISION};
+use pulsebeam_core::fabric::{ExtensionKind, Profile};
 
 /// Fixed at source installation. `extensions` describes the full possible
 /// emission set even when a particular packet carries none of those hints.
@@ -134,22 +134,6 @@ impl Emission {
 
     pub(crate) const fn wire_profile(self) -> (u8, u16) {
         (self.profile as u8, self.mask)
-    }
-
-    pub(crate) fn from_wire_profile(pt: u8, mask: u16, major: u8, revision: u8) -> Option<Self> {
-        let profile = Profile::from_pt(pt).ok()?;
-        let mut extensions = arrayvec::ArrayVec::<_, 8>::new();
-        for id in 0_u8..16 {
-            if mask & (1 << id) != 0 {
-                extensions.try_push(ExtensionKind::from_id(id).ok()?).ok()?;
-            }
-        }
-        let emission = Self::new(profile, &extensions)?;
-        emission.fits_registry(major, revision).then_some(emission)
-    }
-
-    pub(crate) fn fits_registry(self, major: u8, revision: u8) -> bool {
-        major == MAJOR && (self.minimum_revision..=REGISTRY_REVISION).contains(&revision)
     }
 
     pub(crate) fn accepts(self, packet: &OwnedPacket) -> bool {

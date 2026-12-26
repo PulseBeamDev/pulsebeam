@@ -161,25 +161,6 @@ impl MeasuredTargetLadder {
             *self.payload_bps.get(index)?,
         ))
     }
-
-    pub(crate) fn valid(self) -> bool {
-        self.context.structure_origin <= self.through
-            && self.context.active_targets != 0
-            && self.context.active_targets >> MAX_LADDER_TARGETS == 0
-            && self
-                .heights
-                .into_iter()
-                .zip(self.payload_bps)
-                .zip(self.fps)
-                .enumerate()
-                .all(|(target, ((height, bps), fps))| {
-                    if self.context.active_targets & (1 << target) != 0 {
-                        height != 0 && bps != 0
-                    } else {
-                        height == 0 && bps == 0 && fps == 0
-                    }
-                })
-    }
 }
 
 impl Default for StreamStats {

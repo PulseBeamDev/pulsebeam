@@ -37,11 +37,14 @@ impl Network {
 
 pub fn bilateral_weight(adjacent: bool, outbound: u16, inbound: u16) -> (weight: u16)
     ensures
-        weight == 0 <==> !adjacent || outbound == 0 || inbound == 0,
-        weight != 0 ==> weight == (if outbound >= inbound { outbound } else { inbound }),
+        weight == 0 <==> !adjacent,
+        adjacent && outbound == 0 && inbound == 0 ==> weight == 100,
+        adjacent && (outbound != 0 || inbound != 0) ==> weight == (if outbound >= inbound { outbound } else { inbound }),
 {
-    if !adjacent || outbound == 0 || inbound == 0 {
+    if !adjacent {
         0
+    } else if outbound == 0 && inbound == 0 {
+        100
     } else if outbound >= inbound {
         outbound
     } else {

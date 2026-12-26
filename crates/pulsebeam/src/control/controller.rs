@@ -14,7 +14,6 @@ pub(crate) mod operator;
 pub(crate) mod ownership;
 pub mod peer_ownership;
 mod publisher_handoffs;
-mod regional_routing;
 mod standby_egress;
 #[cfg(feature = "sim")]
 pub use standby_egress::sim::SimStandbyControl;
@@ -29,7 +28,7 @@ use crate::{
         lifecycle::{TrackLifecycle, TrackLifecycleOperation, TrackLifecycleOutcome},
         negotiator::{Negotiator, NegotiatorError},
     },
-    entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, RoomId},
+    entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, RoomId},
     log::{self, ConnectionEnd},
     socket::{
         driver::SocketCommand,
@@ -249,17 +248,6 @@ struct AuthorizationExpiryWork {
 #[derive(Debug)]
 pub enum ControllerCommand {
     InspectOwnership {
-        reply: oneshot::Sender<bool>,
-    },
-    InspectMediaProtection {
-        room: ProjectRoomKey,
-        publication: PublicationKey,
-        reply: oneshot::Sender<bool>,
-    },
-    DrainMediaRelay {
-        room: ProjectRoomKey,
-        publication: PublicationKey,
-        relay: (pulsebeam_core::identity::NodeId, std::num::NonZeroU64),
         reply: oneshot::Sender<bool>,
     },
     Admission(AdmissionCommand),
@@ -617,11 +605,6 @@ fn endpoint_for_authorization(authorization: &VerifiedAuthorization) -> Option<E
     })
 }
 
-type PublisherAnchorSample<T> = (
-    T,
-    oneshot::Receiver<Option<crate::fabric::PublisherPosition>>,
-);
-
 type OwnedReply = oneshot::Sender<Result<creation::Delivery, super::api::ProblemResponse>>;
 
 struct OwnedDelivery {
@@ -640,7 +623,7 @@ struct NativeService {
 }
 
 pub struct ControllerActor {
-    links: Option<super::link::Links>,
+    ownership_epoch: pulsebeam_runtime::time::Instant,
     core: ControllerCore,
     placement: placement::Placement,
     execution: Option<MigrationHandle>,
@@ -661,8 +644,6 @@ pub struct ControllerActor {
     provisioned_peers: Vec<peer_ownership::provisioned::Peer>,
     admitted_boots:
         Option<pulsebeam_runtime::sync::mpsc::Receiver<crate::cluster::admission::AdmittedBoot>>,
-    regional_mesh: Option<crate::cluster::mesh::Exchange>,
-    regional_routing: Option<regional_routing::Routing>,
     ownership_entropy: pulsebeam_runtime::rand::Rng,
     receipt_trust: Option<ownership::receipt::Authority>,
     publisher_handoffs: publisher_handoffs::PublisherHandoffs,
@@ -680,20 +661,9 @@ pub struct ControllerActor {
 }
 
 impl ControllerActor {
-    pub(crate) fn set_links(
-        &mut self,
-        links: pulsebeam_link::LinkControl,
-        origin: pulsebeam_runtime::time::Instant,
-    ) {
-        self.links = Some(super::link::Links::new(links, origin));
+    pub(crate) fn set_ownership_epoch(&mut self, origin: pulsebeam_runtime::time::Instant) {
+        self.ownership_epoch = origin;
     }
-
-    pub(crate) fn set_link_node(&mut self, node: log::RelayNode) {
-        if let Some(links) = &mut self.links {
-            links.set_node(node);
-        }
-    }
-
     pub(crate) fn new(
         ownership_entropy: pulsebeam_runtime::rand::Rng,
         socket_commands: Vec<mailbox::Sender<SocketCommand>>,
@@ -705,7 +675,7 @@ impl ControllerActor {
             mailbox::bounded(const { std::num::NonZeroUsize::new(16_384).unwrap() });
         let (deletion_tx, deletion_rx) = pulsebeam_runtime::sync::mpsc::channel(API_COMMAND_BUDGET);
         Self {
-            links: None,
+            ownership_epoch: pulsebeam_runtime::time::Instant::now(),
             core: ControllerCore::with_sockets(socket_count),
             placement: placement::Placement::default(),
             execution: None,
@@ -725,8 +695,6 @@ impl ControllerActor {
             peer_selections: peer_ownership::Selections::default(),
             provisioned_peers: Vec::new(),
             admitted_boots: None,
-            regional_mesh: None,
-            regional_routing: None,
             ownership_entropy,
             receipt_trust: None,
             publisher_handoffs: publisher_handoffs::PublisherHandoffs::default(),
@@ -856,10 +824,6 @@ impl ControllerActor {
             )
             .min();
         let egress_ready = self.has_ready_egress();
-        let trusted = self
-            .receipt_trust
-            .as_ref()
-            .is_some_and(ownership::receipt::Authority::ready);
         pulsebeam_runtime::select! {
             biased;
             _ = shutdown.cancelled() => return None,
@@ -872,13 +836,7 @@ impl ControllerActor {
             true = self.native_ready_rx.readable() => {},
             () = poll_fn(|cx| Self::poll_materializations(&mut self.materializations, cx)) => {},
             () = poll_fn(|cx| {
-                let links = &mut self.links;
-                let now = pulsebeam_runtime::time::Instant::now();
-                if self.provisioned_peers.iter_mut().any(|peer| {
-                        peer.poll_control(cx).is_ready() || (trusted && links.as_mut()
-                            .is_some_and(|links| peer.poll_target_samples(links, now, cx)))
-                    })
-                {
+                if self.provisioned_peers.iter_mut().any(|peer|peer.poll_control(cx).is_ready()){
                     Poll::Ready(())
                 } else {
                     Poll::Pending
@@ -913,9 +871,6 @@ impl ControllerActor {
         self.drive_regional_boots(started);
         self.drive_provisioned_peers(started);
         self.advance_materializations();
-        if let Some(links) = &mut self.links {
-            links.reap();
-        }
         let mut endpoint_events: usize = 0;
         for _ in 0..ENDPOINT_EVENT_BUDGET {
             let Ok(event) = endpoint_event_rx.try_recv() else {
@@ -957,37 +912,6 @@ impl ControllerActor {
             ControllerCommand::InspectOwnership { reply } => {
                 let ready = matches!(&self.receipt_trust,Some(ownership::receipt::Authority::Provisioned(trust)) if self.provisioned_claim_views_ready(trust,Instant::now()));
                 let _ = reply.send(ready);
-                None
-            }
-            ControllerCommand::InspectMediaProtection {
-                room,
-                publication,
-                reply,
-            } => {
-                let protected = self.regional_routing.as_ref().is_some_and(|routing| {
-                    routing.protected_media(self, room, publication, Instant::now())
-                });
-                let _ = reply.send(protected);
-                None
-            }
-            ControllerCommand::DrainMediaRelay {
-                room,
-                publication,
-                relay: (node, generation),
-                reply,
-            } => {
-                let drained = self.regional_routing.take().is_some_and(|mut routing| {
-                    let result = routing.drain_media_relay(
-                        self,
-                        room,
-                        publication,
-                        crate::cluster::mesh::Member { node, generation },
-                        Instant::now(),
-                    );
-                    self.regional_routing = Some(routing);
-                    result
-                });
-                let _ = reply.send(drained);
                 None
             }
             ControllerCommand::Admission(command) => {
@@ -2324,11 +2248,6 @@ impl ControllerActor {
         outcome: TrackLifecycleOutcome,
         displaced: Option<(ConnectionId, &EndpointControl)>,
     ) {
-        if let Some(scope) = outcome.withdraw_import
-            && let Some(links) = &mut self.links
-        {
-            links.withdraw_import(scope);
-        }
         let mut operations = outcome.operations.into_iter().peekable();
         while let Some(operation) = operations.next() {
             let connection = operation.connection();
@@ -2362,13 +2281,6 @@ impl ControllerActor {
             TrackLifecycleOperation::ParticipantEffect {
                 effect, lifetime, ..
             } => EndpointChange::Effect(effect, lifetime),
-            TrackLifecycleOperation::MatchImport(grant) => {
-                let source = self
-                    .links
-                    .as_ref()?
-                    .imported_source(grant.publication(), Instant::now())?;
-                EndpointChange::install(grant, source, None)
-            }
             TrackLifecycleOperation::Install {
                 grant,
                 source,
@@ -2379,134 +2291,6 @@ impl ControllerActor {
                 EndpointChange::Fence(WriterFence::Revoke(grant, done))
             }
         })
-    }
-
-    fn stage_peer_wan_live_receive(
-        &mut self,
-        now: pulsebeam_runtime::time::Instant,
-        spec: super::link::wan::WanLiveReceiveSpec,
-    ) -> Option<peer_ownership::relay::fabric::WanLiveRouteAck> {
-        let publication = spec.source.publisher.publication;
-        let scope = if spec.path.transit().is_some() {
-            None
-        } else {
-            Some(self.lifecycle.import_scope(spec.source.room, publication)?)
-        };
-        let links = self.links.as_mut()?;
-        let ack = links.stage_wan_live_receive(now, spec, scope).ok()?;
-        if scope.is_some()
-            && let Some(source) = links.imported_source(publication, now)
-        {
-            for grant in self.lifecycle.viewers(publication) {
-                if let Some(control) = self.core.registry.control(grant.connection()) {
-                    control.offer(EndpointChange::install(grant.clone(), source.clone(), None));
-                }
-            }
-        }
-        Some(ack)
-    }
-
-    fn receive_wan_video_budget(
-        &mut self,
-        network: pulsebeam_link::NetworkId,
-        budget: peer_ownership::target_demand::Budget,
-        now: pulsebeam_runtime::time::Instant,
-    ) {
-        let Some(expires) = budget.expires(now) else {
-            return;
-        };
-        let Some((ack, cutoff, route_expires)) = self.links.as_mut().and_then(|links| {
-            links.accept_wan_video_share(
-                network,
-                budget.label,
-                budget.incarnation,
-                budget.generation,
-                now,
-            )
-        }) else {
-            return;
-        };
-        if let Some(stats) = self
-            .lifecycle
-            .source_exact(ack.room, ack.publication)
-            .and_then(crate::track::Track::stats)
-        {
-            stats.refresh_wan_video_budget(
-                ack.incarnation,
-                cutoff,
-                budget.bps,
-                expires.min(route_expires),
-                now,
-            );
-        }
-    }
-
-    fn drive_wan_target_demands(
-        &mut self,
-        network: pulsebeam_link::NetworkId,
-        lane: &pulsebeam_link::PeerControl,
-        epoch: pulsebeam_runtime::time::Instant,
-        now: pulsebeam_runtime::time::Instant,
-    ) {
-        use pulsebeam_runtime::time::Duration;
-        if !lane.is_ready() {
-            return;
-        }
-        let Some(links) = &mut self.links else { return };
-        links.drive_wan_target_demands(network, now, |ack, generation, projection, expires| {
-            let demand = peer_ownership::target_demand::Demand {
-                label: ack.media_binding.ssrc(),
-                incarnation: ack.incarnation,
-                generation,
-                projection,
-                ttl_ms: if projection.is_some() {
-                    crate::fabric::target_demand::LEASE_MS
-                } else {
-                    0
-                },
-            };
-            let deadline = now
-                .checked_add(Duration::from_millis(150))
-                .unwrap_or(now)
-                .min(expires);
-            let Some(cutoff) = deadline
-                .checked_duration_since(epoch)
-                .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
-                .map(pulsebeam_link::LinkTime)
-            else {
-                return false;
-            };
-            demand
-                .encode()
-                .is_some_and(|frame| lane.try_send(frame, cutoff).is_ok())
-        });
-    }
-
-    fn sample_wan_publisher_anchors(
-        &mut self,
-        snapshot: &ownership::observations::Snapshot,
-    ) -> Vec<PublisherAnchorSample<(ProjectRoomKey, crate::fabric::PublisherAnchor)>> {
-        snapshot
-            .iter()
-            .flat_map(|(endpoint, fact)| {
-                fact.publications.iter().filter_map(|publication| {
-                    let connection = fact.claim.connection();
-                    let key = publication
-                        .data_publisher(connection)
-                        .map(|publisher| publisher.publication)
-                        .or_else(|| publication.wan_rtp_publication().map(|(key, _)| key))?;
-                    Some((endpoint.room, key, connection))
-                })
-            })
-            .take(peer_ownership::relay::LIMIT)
-            .filter_map(|(room, publication, connection)| {
-                let publisher =
-                    self.lifecycle
-                        .network_publisher(room, publication, &self.core.registry)?;
-                (publisher.anchor.connection == connection)
-                    .then(|| ((room, publisher.anchor), publisher.sample(None)))
-            })
-            .collect()
     }
 
     fn flush_command_backlog(&mut self) -> bool {
@@ -3523,11 +3307,7 @@ mod replacement_tests {
             let now = Instant::now();
             let session = owner
                 .peer_ownership
-                .open(
-                    boot.node_id(),
-                    NonZeroU64::new(boot.generation()).unwrap(),
-                    None,
-                )
+                .open(boot.node_id(), NonZeroU64::new(boot.generation()).unwrap())
                 .unwrap();
             let fact = EndpointFact {
                 claim: ownership::ClaimRank::root(meta.connection_id),
@@ -3573,91 +3353,6 @@ mod replacement_tests {
         }
     }
 
-    pub(super) struct OriginFixture {
-        _actor: crate::fabric::PublicationActor,
-        _publisher: crate::fabric::Publisher,
-        _driver: crate::fabric::Driver,
-    }
-
-    pub(super) fn regional_origin_publisher(
-        now: pulsebeam_runtime::time::Instant,
-        wall: SystemTime,
-        expiry: u64,
-    ) -> (
-        ControllerActor,
-        ProjectRoomKey,
-        crate::fabric::PublisherAnchor,
-        OriginFixture,
-    ) {
-        use crate::{entity::TrackKind, fabric::Emission, fabric::RtpSourceEncoding};
-
-        let (mut actor, _receivers) = actor_with_receivers(1);
-        let room = RoomId::new("stage").unwrap();
-        let scope = ProjectRoomKey::fixture(room);
-        let participant = ParticipantId::new("publisher").unwrap();
-        let connection = connection_id(1);
-        let socket = SocketId::new(0);
-        let transport = actor.core.reserve_transport(socket);
-        actor
-            .commit_reserved_candidate(
-                participant,
-                room,
-                transport,
-                connection,
-                authorization_lease(expiry, wall, now, "stage", room, participant),
-                SignalingProtocol::State,
-                wall,
-            )
-            .unwrap();
-        let meta = crate::track::TrackMeta {
-            room: scope,
-            id: crate::entity::fixture_publication(connection, TrackKind::Audio, "feed"),
-            origin: participant,
-            connection_id: connection,
-            track_id: Some(crate::entity::TrackId::new("feed").unwrap()),
-        };
-        let publication = meta.id;
-        actor.handle_endpoint_event((
-            connection,
-            EndpointEvent::TrackPublished(crate::control::native::fixture::audio_track(
-                meta.clone(),
-            )),
-        ));
-        let (_control, publication_actor, _driver) = crate::fabric::Control::fixture(publication);
-        let origin = publication_actor
-            .publisher(
-                Emission::new(pulsebeam_core::fabric::Profile::Opus, &[]).unwrap(),
-                None,
-            )
-            .unwrap();
-        assert!(
-            actor
-                .lifecycle
-                .set_local_rtp_source_ready(
-                    &meta,
-                    RtpSourceEncoding {
-                        primary: 73_u32.into(),
-                        rid: None,
-                        payload_type: 111_u8.into(),
-                    },
-                    origin.source(),
-                    &actor.core.registry,
-                )
-                .is_some()
-        );
-        let publisher = actor
-            .lifecycle
-            .network_publisher(scope, publication, &actor.core.registry)
-            .unwrap()
-            .anchor;
-        let owner = OriginFixture {
-            _actor: publication_actor,
-            _publisher: origin,
-            _driver,
-        };
-        (actor, scope, publisher, owner)
-    }
-
     fn actor_with_sockets(socket_count: usize) -> ControllerActor {
         actor_with_receivers(socket_count).0
     }
@@ -3678,7 +3373,7 @@ mod replacement_tests {
         }
         (
             ControllerActor {
-                links: None,
+                ownership_epoch: pulsebeam_runtime::time::Instant::now(),
                 core: ControllerCore::with_sockets(socket_count),
                 placement: placement::Placement::default(),
                 execution: None,
@@ -3698,8 +3393,6 @@ mod replacement_tests {
                 peer_selections: peer_ownership::Selections::default(),
                 provisioned_peers: Vec::new(),
                 admitted_boots: None,
-                regional_mesh: None,
-                regional_routing: None,
                 ownership_entropy: pulsebeam_runtime::rand::seeded_rng(19),
                 receipt_trust: None,
                 publisher_handoffs: publisher_handoffs::PublisherHandoffs::default(),
@@ -7055,8 +6748,7 @@ mod replacement_tests {
         let mut subscriber_commands = left_sockets.pop().unwrap();
         let mut left_commands = left_sockets.pop().unwrap();
         let mut right_commands = right_sockets.pop().unwrap();
-        let link = pulsebeam_link::LinkControl::new().unwrap();
-        left.links = Some(crate::control::link::Links::new(link, now));
+        left.set_ownership_epoch(now);
         admit(&mut left, connection_id(1));
         let losing_address = left
             .core
@@ -7637,7 +7329,7 @@ mod replacement_tests {
             let deadline = now + Duration::from_secs(1);
             let session = actor
                 .peer_ownership
-                .open(issuer.node, issuer.incarnation, None)
+                .open(issuer.node, issuer.incarnation)
                 .unwrap();
             actor
                 .peer_ownership
@@ -7673,7 +7365,7 @@ mod replacement_tests {
         trust.install_checkpoint(snapshot).unwrap();
         let remote_session = actor
             .peer_ownership
-            .open(remote.node, remote.incarnation, None)
+            .open(remote.node, remote.incarnation)
             .unwrap();
         actor
             .peer_ownership
@@ -8100,7 +7792,7 @@ mod replacement_tests {
         );
         let remote_session = actor
             .peer_ownership
-            .open(remote.node, remote.incarnation, None)
+            .open(remote.node, remote.incarnation)
             .unwrap();
         actor
             .peer_ownership
@@ -8114,7 +7806,7 @@ mod replacement_tests {
             .unwrap();
         assert_eq!(retry, offer);
         let witness_session = open_view(&mut actor, witness_issuer, Box::new([]));
-        let retry_on_wire = protected_ownership_lane(now)(retry);
+        let retry_on_wire = ownership_stream()(retry);
         let ack = successor
             .receive_publisher_handoff(session, Frame::decode(&retry_on_wire).unwrap())
             .unwrap();
@@ -8331,7 +8023,7 @@ mod replacement_tests {
         let successor = owner.successor(connection_id(3)).unwrap();
         assert!(!actor.candidate_is_newer(endpoint, ungranted));
 
-        let session = actor.peer_ownership.open(remote.node, epoch, None).unwrap();
+        let session = actor.peer_ownership.open(remote.node, epoch).unwrap();
         let Some(Authority::Provisioned(trust)) = actor.receipt_trust.as_mut() else {
             unreachable!()
         };
@@ -8447,8 +8139,8 @@ mod replacement_tests {
         assert!(!actor.candidate_is_newer(endpoint, ungranted));
     }
 
-    #[test]
-    fn standby_control_fences_selection_across_authenticated_lanes() {
+    #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+    async fn standby_control_fences_selection_across_authenticated_lanes() {
         use crate::control::controller::ownership::{
             ClaimRank,
             observations::{EndpointFact, PublicationFact},
@@ -8543,17 +8235,31 @@ mod replacement_tests {
             participant: alternate_publisher,
             ..endpoint
         };
-        let mut links = pulsebeam_link::LinkControl::new().unwrap();
-        let primary_route = links.reserve_network_id().unwrap();
-        let standby_route = links.reserve_network_id().unwrap();
-        let alternate_route = links.reserve_network_id().unwrap();
+        let [primary_route, standby_route, alternate_route] =
+            [2, 3, 4].map(|v| crate::cluster::fabric::provision::Id(NonZeroU64::new(v).unwrap()));
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::cluster::fabric::provision::tests::isolated_roster(
+            dir.path(),
+            std::num::NonZeroUsize::new(3).unwrap(),
+            endpoint.room.fabric_namespace(),
+            &[
+                (issuer.node, primary_route),
+                (source.node, standby_route),
+                (alternate.node, alternate_route),
+            ],
+        )
+        .await
+        .unwrap();
+        actor.lifecycle = crate::control::lifecycle::TrackLifecycle::with_publishers(Some(
+            host.registrar().unwrap(),
+        ));
         let authority_session = actor
             .peer_ownership
-            .open(issuer.node, issuer.incarnation, Some(primary_route))
+            .open(issuer.node, issuer.incarnation)
             .unwrap();
         let standby_session = actor
             .peer_ownership
-            .open(source.node, source.generation, Some(standby_route))
+            .open(source.node, source.generation)
             .unwrap();
         actor
             .peer_ownership
@@ -8600,7 +8306,7 @@ mod replacement_tests {
         );
         let alternate_session = actor
             .peer_ownership
-            .open(alternate.node, alternate.generation, Some(alternate_route))
+            .open(alternate.node, alternate.generation)
             .unwrap();
         note_encoder(
             &mut actor,
@@ -8622,8 +8328,8 @@ mod replacement_tests {
             installed(&actor),
             [(primary.publication, connection, primary_route)]
         );
-        let mut authority_lane = protected_ownership_lane(runtime_now);
-        let mut encoder_lane = protected_ownership_lane(runtime_now);
+        let mut authority_lane = ownership_stream();
+        let mut encoder_lane = ownership_stream();
         let accept = |actor: &mut ControllerActor, session, wire: Box<[u8]>| {
             actor.receive_standby_control(
                 session,
@@ -8688,7 +8394,7 @@ mod replacement_tests {
         accept(
             &mut actor,
             alternate_session,
-            protected_ownership_lane(runtime_now)(advertise_alternate.encode().unwrap()),
+            ownership_stream()(advertise_alternate.encode().unwrap()),
         )
         .unwrap();
         assert_eq!(
@@ -8735,7 +8441,7 @@ mod replacement_tests {
             [(source.publication, encoder, standby_route)]
         );
         assert_eq!(actor.lifecycle.ingress_sources(encoder_endpoint).count(), 0);
-        actor.close_link_peer(standby_route);
+        actor.close_ownership_peer(standby_session).unwrap();
         assert!(installed(&actor).is_empty());
         actor.reconcile_peer_sources(endpoint, runtime_now);
         assert!(
@@ -8743,12 +8449,12 @@ mod replacement_tests {
             "neither a reachable primary nor another granted encoder may replace the selection"
         );
 
-        let replacement_route = links.reserve_network_id().unwrap();
+        let replacement_route = standby_route;
         let replacement_session = actor
             .peer_ownership
-            .open(source.node, source.generation, Some(replacement_route))
+            .open(source.node, source.generation)
             .unwrap();
-        let mut replacement_lane = protected_ownership_lane(runtime_now);
+        let mut replacement_lane = ownership_stream();
         assert_eq!(
             receive(&mut actor, standby_session, advertise(encoder_publisher)),
             Err(Error::NoAuthority)
@@ -8799,11 +8505,7 @@ mod replacement_tests {
         // even when that claim has no route of its own.
         let rival = actor
             .peer_ownership
-            .open(
-                pulsebeam_core::identity::NodeId::new(),
-                NonZeroU64::MIN,
-                None,
-            )
+            .open(pulsebeam_core::identity::NodeId::new(), NonZeroU64::MIN)
             .unwrap();
         actor
             .peer_ownership
@@ -8867,80 +8569,20 @@ mod replacement_tests {
         );
     }
 
-    fn protected_ownership_lane(
-        now: pulsebeam_runtime::time::Instant,
-    ) -> impl FnMut(Box<[u8]>) -> Box<[u8]> {
-        use std::num::NonZeroU64;
-
-        use pulsebeam_link::{LinkTime, wan};
-
-        let now = now.into_std();
-        let client_key = wan::LocalIdentity::generate().unwrap();
-        let server_key = wan::LocalIdentity::generate().unwrap();
-        let client_pin = client_key.fingerprint();
-        let server_pin = server_key.fingerprint();
-        let mut links = pulsebeam_link::LinkControl::new().unwrap();
-        let mut build = |role, credential, expected_peer, port| {
-            wan::Driver::with_pinned_peer(
-                pulsebeam_link::NetworkPeer {
-                    endpoint: ([127, 0, 0, 1], port).into(),
-                    role,
-                    credential,
-                    expected_peer,
-                },
-                links.reserve_network_id().unwrap(),
-                NonZeroU64::MIN,
-                wan::Limits {
-                    packet_budget: pulsebeam_core::fabric::canonical::Budget::MAX,
-                    active_bindings: 1,
-                    epoch_bindings: 1,
-                },
-                now,
-                now,
-            )
-            .unwrap()
-        };
-        let (mut client, tx) = build(wan::Role::Client, client_key, server_pin, 10001);
-        let (mut server, mut rx) = build(wan::Role::Server, server_key, client_pin, 10002);
-        let mut pump = move || {
-            let mut wire = std::collections::VecDeque::new();
-            let enqueue = |wire: &mut std::collections::VecDeque<_>,
-                           to: std::net::SocketAddr,
-                           bytes: &[u8]| {
-                wire.push_back((to, bytes.to_vec()));
-                wan::SocketOutcome::Accepted { bytes: bytes.len() }
-            };
-            client
-                .tick(now, &mut |to, bytes| enqueue(&mut wire, to, bytes))
-                .unwrap();
-            server
-                .tick(now, &mut |to, bytes| enqueue(&mut wire, to, bytes))
-                .unwrap();
-            for _ in 0..64 {
-                let Some((to, packet)) = wire.pop_front() else {
-                    return;
-                };
-                let target = if to.port() == 10001 {
-                    &mut server
-                } else {
-                    &mut client
-                };
-                assert!(
-                    target
-                        .receive(now, target.binding(), &packet, None, &mut |to, bytes| {
-                            enqueue(&mut wire, to, bytes)
-                        })
-                        .unwrap()
-                        .is_none()
-                );
-            }
-            panic!("WAN control exchange did not quiesce");
-        };
-        pump();
-        assert!(tx.is_ready() && rx.is_ready());
+    fn ownership_stream() -> impl FnMut(Box<[u8]>) -> Box<[u8]> {
+        use futures_lite::future::{block_on, poll_once};
+        use pulsebeam_link::{CONTROL_FRAME_BYTES, LinkTime, StreamControl};
+        let limit = std::num::NonZeroUsize::new(CONTROL_FRAME_BYTES).unwrap();
+        let (tx, mut sender) = StreamControl::new_authenticated(limit);
+        let (mut rx, mut receiver) = StreamControl::new_authenticated(limit);
         move |bytes| {
             tx.try_send(bytes, LinkTime(u64::MAX)).unwrap();
-            pump();
+            let (frame, _) = block_on(poll_once(sender.directions().0.recv()))
+                .unwrap()
+                .unwrap();
+            block_on(poll_once(receiver.directions().1.send(frame)))
+                .unwrap()
+                .unwrap();
             rx.try_recv().unwrap()
         }
     }

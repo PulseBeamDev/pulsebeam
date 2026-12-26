@@ -110,29 +110,6 @@ impl ResourcePermissions {
         }
     }
 
-    pub(super) fn export_subscribe_scope(
-        &self,
-        project: ProjectId,
-        selector: SubscriptionSelector,
-    ) -> Option<pulsebeam_core::auth::grants::SubscribeScope> {
-        if !selector.project.matches(project) {
-            return None;
-        }
-        let Self::Grants { grants, .. } = self else {
-            return None;
-        };
-        grants.subscribe_scope(
-            selector.room.literal().as_ref().map(RoomId::as_str),
-            selector
-                .participant
-                .literal()
-                .as_ref()
-                .map(ParticipantId::as_str),
-            selector.kind.literal().map(grant_kind),
-            selector.track.literal().as_ref().map(TrackId::as_str),
-        )
-    }
-
     pub(super) fn allows_selector_match(
         &self,
         project: ProjectId,

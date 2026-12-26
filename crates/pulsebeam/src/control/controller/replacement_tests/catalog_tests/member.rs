@@ -150,11 +150,7 @@ async fn wildcard_subscribe_wakes_on_the_matching_declaration_and_withdraws_with
     let boot = origin.boot();
     let session = viewer
         .peer_ownership
-        .open(
-            boot.node_id(),
-            NonZeroU64::new(boot.generation()).unwrap(),
-            None,
-        )
+        .open(boot.node_id(), NonZeroU64::new(boot.generation()).unwrap())
         .unwrap();
     let endpoint = EndpointKey {
         room,

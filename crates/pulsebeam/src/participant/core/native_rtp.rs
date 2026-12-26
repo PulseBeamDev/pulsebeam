@@ -18,7 +18,6 @@ struct RtpPublication {
     binding: CompiledRtpBinding,
     described: bool,
     enabled: bool,
-    local_demand: bool,
     demanded: bool,
     retiring: bool,
     lifetime: Option<PublicationLifetime>,
@@ -487,7 +486,6 @@ impl Connection {
                 binding,
                 described,
                 enabled,
-                local_demand: false,
                 demanded: false,
                 retiring: false,
                 lifetime: None,
@@ -511,7 +509,7 @@ impl Connection {
         );
     }
 
-    pub(super) fn reconcile_rtp_demand(&mut self, track: PublicationKey, local: Option<bool>) {
+    pub(super) fn reconcile_rtp_demand(&mut self, track: PublicationKey, demanded: bool) {
         let Some(reference) = self.native_rtp.tracks.get(track.as_bytes()).copied() else {
             return;
         };
@@ -521,22 +519,6 @@ impl Connection {
         if source.track.id() != track {
             return;
         }
-        if let Some(local) = local {
-            source.local_demand = local;
-        }
-        let demanded = source.local_demand
-            || source
-                .binding
-                .description()
-                .encodings
-                .iter()
-                .any(|encoding| {
-                    self.media_ingress
-                        .get(&encoding.primary)
-                        .is_some_and(|binding| {
-                            binding.publication() == track && binding.interest.is_some()
-                        })
-                });
         if demanded == source.demanded {
             return;
         }

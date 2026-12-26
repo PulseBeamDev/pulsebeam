@@ -79,6 +79,7 @@ impl RoomRegistry {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn has_room(&self, room: &ProjectRoomKey) -> bool {
         self.participants_by_room.contains_key(room)
     }

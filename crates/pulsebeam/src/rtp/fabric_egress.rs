@@ -127,7 +127,6 @@ pub struct OutputEvidence {
     pub(crate) output_position: u64,
     pub(crate) marker: bool,
     pub(crate) ingress: Option<(NonZeroU64, std::time::Instant)>,
-    pub(crate) capture: Option<pulsebeam_clock::deadline::Timing>,
 }
 
 pub(crate) type CandidatePacket<'a> = (u64, &'a OwnedPacket, OutputEvidence);

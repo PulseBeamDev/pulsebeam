@@ -14,12 +14,9 @@ fn continuations_are_scoped_to_the_exact_cut_and_expire() {
         connection: ConnectionId::new(),
         authorization: 1,
         member: Some(11),
-        coverage: responders::Cut {
-            local: owner::Revision {
-                presence: 2,
-                publications: 3,
-            },
-            peers: Box::new([]),
+        coverage: owner::Revision {
+            presence: 2,
+            publications: 3,
         },
     };
     let position = Position {
@@ -40,17 +37,12 @@ fn continuations_are_scoped_to_the_exact_cut_and_expire() {
         Ok(())
     );
     let mut presence = cut.clone();
-    presence.coverage.local.presence += 1;
+    presence.coverage.presence += 1;
     let mut publications = cut.clone();
-    publications.coverage.local.publications += 1;
-    let mut responders = cut.clone();
-    responders.coverage.peers = Box::new([(
-        (pulsebeam_core::identity::NodeId::new(), NonZeroU64::MIN),
-        None,
-    )]);
+    publications.coverage.publications += 1;
     let mut discovery = cut.clone();
     discovery.member = Some(12);
-    for changed in [presence, publications, responders, discovery] {
+    for changed in [presence, publications, discovery] {
         assert_eq!(
             continuation.require_current(&codec, now, Some(&changed)),
             Err(wire::FailureCode::ResourceGone)

@@ -6,7 +6,6 @@ use super::*;
 use crate::cluster::{
     REGIONAL_FRAME_BYTES,
     generation_floor_transition::{Decision, Floor, Observation, Source, decide},
-    hierarchy::RegionTree,
     identity::Identity,
 };
 
@@ -16,17 +15,6 @@ fn member(node: NodeId, generation: u64) -> Member {
         node,
         generation: NonZeroU64::new(generation).unwrap_or(NonZeroU64::MIN),
     }
-}
-
-fn tree(local: Member, peer: Member) -> Result<RegionTree> {
-    let mut tree: RegionTree = serde_json::from_value(serde_json::json!({
-        "regions": [{"name":"hub", "parent":null, "members":[
-            {"node":local.node,"generation":local.generation,"role":"edge"},
-            {"node":peer.node,"generation":peer.generation,"role":"router"}
-        ]}], "borders": []
-    }))?;
-    tree.begin_boot_admission(local)?;
-    Ok(tree)
 }
 
 #[test]
@@ -60,21 +48,11 @@ fn regional_boot_model_owner_table() {
         }
     }
 
-    let local = member(NodeId::new(), 1);
-    let peer = member(NodeId::new(), 1);
+    let peer = NodeId::new();
     for old in 0..=2 {
         for new in 1..=2 {
-            let mut tree = tree(local, peer).unwrap();
-            if old != 0 {
-                assert!(tree.admit_boot(member(peer.node, old)));
-            }
-            let next = member(peer.node, new);
-            let before = tree.current_member(peer.node);
-            let result = tree.admit_boot(next);
-            assert_eq!(
-                tree.current_member(peer.node),
-                if result { Some(next) } else { before }
-            );
+            let result =
+                member(peer, new).meets_floor(NonZeroU64::new(old).unwrap_or(NonZeroU64::MIN));
             println!("BOOT_APPLY {old} {new} {result}");
         }
     }
@@ -84,7 +62,6 @@ fn regional_boot_model_owner_table() {
 async fn regional_boot_delayed_delivery_survives_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let identity = Identity::allocate(dir.path()).unwrap();
-    let local = member(identity.node_id, 1);
     let peer = member(NodeId::new(), 1);
     let next = member(peer.node, 2);
     let epoch = [11; 16];
@@ -110,7 +87,7 @@ async fn regional_boot_delayed_delivery_survives_reopen() {
 
     let (tx, rx) = mpsc::channel(1);
     let (admitted, mut accepted) = mpsc::channel(1);
-    let broker = task::spawn(run(store, rx, admitted, None, CancellationToken::new()));
+    let broker = task::spawn(run(store, rx, admitted, CancellationToken::new()));
     let (first, _first_stream) = candidate(peer, 1);
     assert!(tx.send(first).await.is_ok());
     let delayed = accepted.recv().await.unwrap();
@@ -124,7 +101,7 @@ async fn regional_boot_delayed_delivery_survives_reopen() {
     let store = Store::open(dir.path(), &identity, epoch).unwrap();
     let (tx, rx) = mpsc::channel(1);
     let (admitted, mut accepted) = mpsc::channel(1);
-    let broker = task::spawn(run(store, rx, admitted, None, CancellationToken::new()));
+    let broker = task::spawn(run(store, rx, admitted, CancellationToken::new()));
     let (stale, _stale_stream) = candidate(peer, 1);
     let (current, _current_stream) = candidate(next, 2);
     assert!(tx.send(stale).await.is_ok());
@@ -137,11 +114,6 @@ async fn regional_boot_delayed_delivery_survives_reopen() {
 
     // The earlier result was already backed before the lane closed. Its
     // delayed application is not evidence that the newer floor rolled back.
-    let mut tree = tree(local, peer).unwrap();
-    assert!(tree.admit_boot(delayed.peer()));
-    assert_eq!(tree.current_member(peer.node), Some(peer));
-    assert!(tree.admit_boot(recovered.peer()));
-    tree.withdraw_boot(delayed.peer());
-    assert!(!tree.admit_boot(delayed.peer()));
-    assert_eq!(tree.current_member(peer.node), Some(next));
+    assert!(recovered.peer().meets_floor(delayed.peer().generation));
+    assert!(!delayed.peer().meets_floor(recovered.peer().generation));
 }

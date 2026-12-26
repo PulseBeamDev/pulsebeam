@@ -680,6 +680,7 @@ impl NativeSession {
         Some((track, super::track_kind(subscription.kind)?))
     }
 
+    #[cfg(test)]
     pub(in crate::control) fn receives_publication(
         &self,
         reference: u64,
@@ -689,6 +690,7 @@ impl NativeSession {
             .is_some_and(|(track, _)| track.publication_id == publication)
     }
 
+    #[cfg(test)]
     pub(in crate::control) fn wants_media(&self, reference: u64) -> bool {
         self.active_receiver(reference).is_some()
             || self.rows.get(&Key::Owned(reference)).is_some_and(|row| {

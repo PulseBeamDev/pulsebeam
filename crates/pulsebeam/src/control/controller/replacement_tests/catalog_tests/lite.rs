@@ -1,7 +1,5 @@
 use super::*;
-use crate::control::controller::catalog::{owner, responders};
-use pulsebeam_core::identity::NodeId;
-use pulsebeam_runtime::time::{Instant, sleep};
+use pulsebeam_runtime::time::sleep;
 use std::{collections::BTreeSet, num::NonZeroU64};
 use wire::{
     control_catalog_page::Progress, control_catalog_record::Value, control_catalog_result::Outcome,
@@ -104,7 +102,6 @@ async fn lite_catalog_retries_and_paginates_one_coherent_cut() {
     let mut request = first_request();
     // Treat the first response as lost; the retried request has to scan without a retained reply.
     let first = page(exchange(&mut actor, &mut endpoint, &request).1);
-    assert!(actor.catalog.current_future_interests().next().is_none());
     let mut page_one = page(exchange(&mut actor, &mut endpoint, &request).1);
     assert_eq!(page_one.records, first.records);
     assert!(page_one.view_revision > first.view_revision);
@@ -224,68 +221,4 @@ async fn lite_catalog_retries_and_paginates_one_coherent_cut() {
         wire::FailureCode::PermissionDenied,
     );
     assert!(endpoint.output_datagram().is_none());
-}
-
-#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-async fn lite_catalog_never_completes_without_fresh_scoped_coverage() {
-    let (mut actor, _receivers) = actor_with_receivers(1);
-    let (mut remote_owner, _remote_receivers) = actor_with_receivers(1);
-    let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
-    let (_, connection, lease, mut endpoint) = register_viewer(&mut actor, project);
-    let scope = responders::ReadScope {
-        room: source_room(project),
-        viewer: connection,
-        authorization: lease.revision,
-    };
-    let track = publish_catalog_audio(&mut remote_owner, scope.room);
-    let remote = owner::RoomQuery::authorized(&remote_owner, scope, lease.permissions()).unwrap();
-    let peer = (NodeId::new(), NonZeroU64::MIN);
-    let drive = |actor: &mut ControllerActor, observations: &[responders::Observation<'_>]| {
-        actor.service_native_connections();
-        let mut catalog = std::mem::take(&mut actor.catalog);
-        catalog.service_with_coverage(actor, &[peer], observations);
-        actor.catalog = catalog;
-    };
-    let reply = |fresh_until| {
-        responders::Observation::Ready(responders::Reply {
-            peer,
-            declaration: responders::DeclarationId {
-                stream: NonZeroU64::MIN,
-                interest: NonZeroU64::MIN,
-                changed_at: NonZeroU64::MIN,
-            },
-            fresh_until,
-            view: &remote,
-        })
-    };
-    let request = first_request();
-    send(&endpoint, &request);
-    drive(&mut actor, &[reply(Instant::now())]);
-    assert!(endpoint.output_datagram().is_none());
-    send(&endpoint, &request);
-    drive(&mut actor, &[]);
-    assert!(endpoint.output_datagram().is_none());
-    sleep(Duration::from_secs(5)).await;
-    drive(&mut actor, &[]);
-    failure(
-        receive(&mut endpoint, &request).1,
-        wire::FailureCode::ResourceGone,
-    );
-    assert!(actor.catalog.current_future_interests().next().is_none());
-
-    let fresh_request = wire::ControlCatalogRequest {
-        query: 2,
-        request: 2,
-        ..request
-    };
-    send(&endpoint, &fresh_request);
-    drive(
-        &mut actor,
-        &[reply(
-            Instant::now().checked_add(Duration::from_secs(1)).unwrap(),
-        )],
-    );
-    let page = page(receive(&mut endpoint, &fresh_request).1);
-    assert!(matches!(page.progress, Some(Progress::Complete(_))));
-    assert!(page.records.iter().any(|row| matches!(&row.value, Some(Value::Track(value)) if value.publication_id == track.id().as_str())));
 }

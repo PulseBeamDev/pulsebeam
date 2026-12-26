@@ -320,8 +320,7 @@ pub(crate) fn rtc_enqueued(packet: &crate::fabric::Packet) {
 }
 
 pub(crate) fn actor_offer(packet: &crate::fabric::Packet, enqueued: usize) {
-    if packet.parent().is_some() && packet.image.header().profile == Profile::Opus && enqueued != 0
-    {
+    if packet.remote() && packet.image.header().profile == Profile::Opus && enqueued != 0 {
         super::record_routing_counter("fabric_network_opus_receive");
         if let Some(bytes) = packet.image.wan_received_bytes() {
             super::record_wan_opus_wire_bytes(usize::from(bytes.get()));

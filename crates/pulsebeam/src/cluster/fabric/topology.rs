@@ -367,11 +367,12 @@ impl Region {
             let index = links.neighbor.binary_search(&to).ok()?;
             u16::try_from(links.cost.get(index).copied().unwrap_or_default()).ok()
         };
-        match (offer(a, b), offer(b, a)) {
-            (Some(0), Some(0)) => 100,
-            (Some(x), Some(y)) => x.max(y),
-            _ => 0,
-        }
+        let (outbound, inbound) = (offer(a, b), offer(b, a));
+        search::bilateral_weight(
+            outbound.is_some() && inbound.is_some(),
+            outbound.unwrap_or_default(),
+            inbound.unwrap_or_default(),
+        )
     }
 
     /// Return only trees in this router's connected component. A remote

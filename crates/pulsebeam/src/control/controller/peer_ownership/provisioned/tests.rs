@@ -2,41 +2,16 @@
 
 use std::{net::SocketAddr, num::NonZeroUsize, path::Path};
 
-use chitchat::transport::{Socket, UdpSocket};
-use pulsebeam_core::{
-    auth::ApiSigningKey,
-    fabric::{self, FabricPacket, Header, Profile},
-};
-use pulsebeam_link::{LinkControl, LinkError};
-use pulsebeam_runtime::{net::tcp, sync::CancellationToken, task, time};
+use pulsebeam_core::auth::ApiSigningKey;
+use pulsebeam_runtime::sync::CancellationToken;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 
-use crate::{
-    cluster::{self, RegionTree, RegionalControlConfig, regional::Adjacency},
-    control::link::{
-        Links,
-        wan::ImportScope,
-        wan::{ReceivePath, WanLiveReceiveSpec},
-    },
-    entity::{ConnectionId, ProjectId, RoomId, TrackKind},
-    fabric::Emission,
-    link::wan_host,
-};
-
 use super::*;
+use crate::cluster::{self, mesh};
 
 const REGION: &str = "regional-lanes";
 const EPOCH: [u8; 16] = [9; 16];
 const HOSTNAMES: [&str; 2] = ["regional-edge.test", "regional-router.test"];
-const ROLES: [Role; 2] = [Role::Edge, Role::Router];
-
-#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn regional_control_is_ready_before_pinned_wan_media_delivery() {
-    time::timeout(Duration::from_secs(5), prove_regional_lanes())
-        .await
-        .expect("regional control and pinned WAN delivery deadline");
-}
-
 pub(crate) async fn ownership_members(
     dirs: [&Path; 2],
     namespace: String,
@@ -297,16 +272,13 @@ async fn admitted_ownership_boot_fences_the_old_lane_even_if_the_new_lane_closed
     let _stale = offer(first, 1);
     let _current = offer(next, 2);
     drop(tx);
-    boot.admit_sessions(candidates, proofs, None, CancellationToken::new())
+    boot.admit_sessions(candidates, proofs, CancellationToken::new())
         .await
         .unwrap();
 
     let mut actor = actor(Some(local.registrar().unwrap()));
-    actor.set_links(LinkControl::new().unwrap(), Instant::now());
     actor.add_ownership_peer(peer, None).unwrap();
-    let sibling = actor
-        .open_ownership_peer(NodeId::new(), first, None)
-        .unwrap();
+    let sibling = actor.open_ownership_peer(NodeId::new(), first).unwrap();
     let now = Instant::now();
     actor
         .admit_ownership_boot(admissions.try_recv().unwrap(), now)
@@ -314,7 +286,7 @@ async fn admitted_ownership_boot_fences_the_old_lane_even_if_the_new_lane_closed
     actor.drive_provisioned_peers(now);
     actor.drive_provisioned_peers(now + transfer::RETRY);
     let old = actor.peer_ownership.active_session(node, first).unwrap();
-    assert!(actor.peer_ownership.media_route(old).is_none());
+    assert_eq!(actor.peer_ownership.session_origin(old), Ok((node, first)));
 
     let later = now + REOPEN;
     actor
@@ -336,228 +308,6 @@ async fn admitted_ownership_boot_fences_the_old_lane_even_if_the_new_lane_closed
     assert!(actor.peer_ownership.session_origin(sibling).is_ok());
     service.finish().await.unwrap();
     other.finish().await.unwrap();
-}
-
-async fn prove_regional_lanes() {
-    let origin = Instant::now();
-    let root = tempfile::tempdir().unwrap();
-    let dirs = [root.path().join("edge"), root.path().join("router")];
-    issue_control_identities(root.path(), [&dirs[0], &dirs[1]]);
-
-    let loopback: SocketAddr = "[::1]:0".parse().unwrap();
-    let mut options = dirs.map(|data_dir| cluster::Options {
-        cluster_id: REGION.into(),
-        topology: cluster::Topology::SingleNode,
-        listen: loopback,
-        advertise: loopback,
-        seeds: vec![],
-        data_dir,
-        ownership_peers: vec![],
-        enrolled_peers: vec![],
-        region_tree: None,
-        protected_base_stream_bps: None,
-    });
-    let gossip = [
-        UdpSocket::open(loopback).await.unwrap(),
-        UdpSocket::open(loopback).await.unwrap(),
-    ];
-    let mut nodes = Vec::new();
-    for (options, gossip) in options.iter_mut().zip(gossip) {
-        options.listen = gossip.local_addr().unwrap();
-        options.advertise = options.listen;
-        drop(gossip);
-        let (service, member) = cluster::Service::start(options.clone()).await.unwrap();
-        nodes.push(member.node_id());
-        service.finish().await.unwrap();
-    }
-    let keys = [17, 18].map(|seed| ApiSigningKey::from_seed([seed; 32]));
-    let generation = NonZeroU64::new(2).unwrap();
-    let members: Vec<_> = (0..2)
-        .map(|i| serde_json::json!({"node": nodes[i], "generation": generation, "role": ROLES[i], "boot_key": keys[i].public_key()}))
-        .collect();
-    let tree: RegionTree = serde_json::from_value(serde_json::json!({
-        "regions": [{"name": REGION, "members": members}], "borders": []
-    }))
-    .unwrap();
-
-    let (edge_media, edge_port) =
-        wan_host::Service::bind(loopback, origin, None, crate::fabric::Control::new())
-            .await
-            .unwrap();
-    let mut fabric = crate::fabric::Control::new();
-    let mut imports = fabric.capture_publication_actor();
-    let (router_media, router_port) = wan_host::Service::bind(loopback, origin, None, fabric)
-        .await
-        .unwrap();
-    let media_addr = [edge_media.local_addr(), router_media.local_addr()];
-    let edge_reservation = tcp::bind(loopback).await.unwrap();
-    let router_reservation = tcp::bind(loopback).await.unwrap();
-    let control_addr = [
-        edge_reservation.local_addr().unwrap(),
-        router_reservation.local_addr().unwrap(),
-    ];
-    let ports = control_ports(
-        root.path(),
-        options.each_ref().map(|o| o.data_dir.as_path()),
-        control_addr,
-    );
-    let stop = CancellationToken::new();
-    let mut actors = [actor(None), actor(None)];
-    let [edge, router] = &mut actors;
-    edge.set_links(LinkControl::new().unwrap(), origin);
-    router.set_links(LinkControl::new().unwrap(), origin);
-    let mut services = Vec::new();
-    let mut admissions = Vec::new();
-    let mut control_tasks = Vec::new();
-    let mut media_pins = Vec::new();
-    let mut adjacencies = Vec::new();
-    for (i, (actor, wan)) in actors.iter_mut().zip([edge_port, router_port]).enumerate() {
-        let other = 1 - i;
-        let config = RegionalControlConfig {
-            region: REGION.into(),
-            role: ROLES[i],
-            peer_role: ROLES[other],
-            link_cost: NonZeroU16::MIN,
-            tls: ports[i].clone(),
-        };
-        let mut spec = EnrolledPeer {
-            local: (nodes[i], generation),
-            remote: (nodes[other], generation),
-            listen: media_addr[i],
-            transport: media_addr[other],
-            regional_control: Some(config.clone()),
-            relay_from: None,
-            protected_egress_bps: None,
-            authority_epoch: EPOCH,
-            receipt_key: keys[i].clone(),
-            peer_receipt_key: keys[other].public_key(),
-        };
-        let options = &mut options[i];
-        options.topology = cluster::Topology::MultiNode;
-        options.enrolled_peers.push(spec.clone());
-        options.region_tree = Some(tree.clone());
-        options.clone().enroll_regional_boots().await.unwrap();
-        let (mut service, member) = cluster::Service::start(options.clone()).await.unwrap();
-        let boot = service.boot.take().unwrap();
-        assert_eq!(member.node_id(), boot.member.node);
-        assert_eq!(member.generation(), boot.member.generation.get());
-        assert_eq!(boot.member.generation, generation);
-        let identity = pulsebeam_link::wan::LocalIdentity::generate().unwrap();
-        let pin = identity.fingerprint();
-        media_pins.push(pin);
-        let credentials = MediaCredentials::new(spec.transport, identity, nodes[i], nodes[other]);
-        spec.local.1 = boot.member.generation;
-        actor
-            .add_enrolled_ownership_peer(
-                spec,
-                wan,
-                credentials,
-                (ROLES[i], ROLES[other]),
-                mesh::LinkCost::Fixed(config.link_cost),
-            )
-            .unwrap();
-        let peer = &mut actor.provisioned_peers[0];
-        assert!(matches!(
-            peer.transport
-                .open(actor.links.as_mut().unwrap(), peer.mesh_member()),
-            Err(LinkError::Closed)
-        ));
-        let (candidate, candidates) = mpsc::channel(1);
-        let (admitted, admission) = mpsc::channel(1);
-        adjacencies.push((config, boot.member, nodes[other], pin, candidate));
-        control_tasks.push(task::spawn(boot.admit_sessions(
-            candidates,
-            admitted,
-            None,
-            stop.child_token(),
-        )));
-        admissions.push(admission);
-        services.push(service);
-    }
-
-    drop((edge_reservation, router_reservation));
-    // Open the listener before starting either control driver.
-    let mut drivers = Vec::new();
-    for (config, member, remote, pin, candidate) in adjacencies {
-        let adjacency = Adjacency::open_boot(config, member, remote, EPOCH, pin.to_bytes(), &tree)
-            .await
-            .unwrap();
-        drivers.push((adjacency, candidate));
-    }
-    for (adjacency, candidate) in drivers {
-        control_tasks.push(task::spawn(adjacency.run_boot(
-            origin,
-            candidate,
-            stop.child_token(),
-        )));
-    }
-
-    for (i, (actor, admissions)) in actors.iter_mut().zip(&mut admissions).enumerate() {
-        let admitted = admissions.recv().await.expect("durably admitted mTLS boot");
-        actor
-            .admit_ownership_boot(admitted, Instant::now())
-            .unwrap();
-        let Transport::Regional { media, .. } = &actor.provisioned_peers[0].transport else {
-            panic!("expected enrolled regional transport");
-        };
-        let peer = media.peer.as_ref().unwrap();
-        assert_eq!(peer.expected_peer, media_pins[1 - i]);
-        assert_eq!(peer.credential.fingerprint(), media_pins[i]);
-    }
-    assert_ne!(media_pins[0], media_pins[1]);
-    let room = ProjectRoomKey {
-        project: ProjectId::new(),
-        room: RoomId::new(REGION).unwrap(),
-    };
-    let [edge, router] = &mut actors;
-    prove_control_round_trip(lane(edge), lane(router), room).await;
-
-    let (sender, edge_control) = open_media(edge);
-    let (receiver, router_control) = open_media(router);
-    let edge_task = task::spawn(edge_media.activate(stop.child_token()).unwrap());
-    let router_task = task::spawn(router_media.activate(stop.child_token()).unwrap());
-    let (source, tx, media_binding) = open_data(
-        edge.links.as_mut().unwrap(),
-        router.links.as_mut().unwrap(),
-        [sender, receiver],
-        room,
-        &mut imports,
-    )
-    .await;
-    let mut import = imports.try_recv().unwrap();
-    let packet = FabricPacket::new(
-        Header {
-            profile: Profile::Opaque,
-            marker: true,
-            position: pulsebeam_core::fabric::canonical::Position::new(0x1_8000).unwrap(),
-            timestamp: 1,
-        },
-        &[],
-        bytes::Bytes::from_static(b"regional data delivery"),
-    )
-    .unwrap();
-    let _export = source.export_fixture(tx, packet.clone()).unwrap();
-    let image = time::timeout(Duration::from_secs(2), import.next_import())
-        .await
-        .expect("pinned WAN media did not reach the imported publication");
-    assert!(
-        image
-            .parent()
-            .is_some_and(|p| p.ingress.association == receiver && p.media_binding == media_binding)
-    );
-    assert_eq!(image.position, 0x1_8000);
-    assert!(image.image.same_content(&packet));
-
-    assert!(edge_control.is_ready() && router_control.is_ready());
-    stop.cancel();
-    edge_task.await.unwrap().unwrap();
-    router_task.await.unwrap().unwrap();
-    for task in control_tasks {
-        task.await.unwrap().unwrap();
-    }
-    for service in services {
-        service.finish().await.unwrap();
-    }
 }
 
 pub(crate) fn control_ports(
@@ -609,142 +359,4 @@ pub(crate) fn actor(publishers: Option<cluster::fabric::provision::Registrar>) -
         vec![],
         publishers,
     )
-}
-
-fn lane(actor: &mut ControllerActor) -> &mut PeerControl {
-    let Transport::Regional { port, .. } = &mut actor.provisioned_peers[0].transport else {
-        panic!("expected regional control");
-    };
-    let ControlSessions::Enrolled {
-        lane: Some(lane), ..
-    } = &mut port.sessions
-    else {
-        panic!("expected ready, admitted control before opening the WAN data association");
-    };
-    assert!(lane.is_ready());
-    lane
-}
-
-async fn prove_control_round_trip(
-    edge: &mut PeerControl,
-    router: &mut PeerControl,
-    room: ProjectRoomKey,
-) {
-    let wanted = Declaration {
-        project: room.project,
-        room: room.room,
-        kind: Kind::Queryable,
-    };
-    let mut requesting = Exchange::new(Role::Edge, Role::Router);
-    let mut answering = Exchange::new(Role::Router, Role::Edge);
-    let now = Instant::now();
-    let live = LinkTime::from_nanos(u64::MAX);
-    requesting.step(&[wanted].into(), |_| false, edge, live, now);
-    assert!(answering.receive(&router.recv().await.unwrap(), now));
-    answering.step(&Default::default(), |key| key == wanted, router, live, now);
-    assert!(requesting.receive(&edge.recv().await.unwrap(), now));
-    assert!(requesting.ready(wanted, now).unwrap().present);
-}
-
-fn open_media(actor: &mut ControllerActor) -> (NetworkId, PeerControl) {
-    let peer = &mut actor.provisioned_peers[0];
-    let links = actor.links.as_mut().unwrap();
-    let (network, lane) = peer.transport.open(links, peer.mesh_member()).unwrap();
-    let network = network.unwrap();
-    assert!(lane.is_ready());
-    assert!(links.is_wan_peer(network));
-    (network, lane)
-}
-
-async fn open_data(
-    sender: &mut Links,
-    receiver: &mut Links,
-    [sender_peer, receiver_peer]: [NetworkId; 2],
-    room: ProjectRoomKey,
-    imports: &mut pulsebeam_queue::Receiver<crate::fabric::Driver>,
-) -> (WanSource, wan_host::WanTx, fabric::wan::MediaBinding) {
-    let now = Instant::now();
-    let deadline = now + Duration::from_secs(5);
-    let start = 0x1_8000;
-    let connection = ConnectionId::from_bytes([7; 16]);
-    let publication =
-        crate::entity::fixture_publication(connection, TrackKind::Data, "regional-data");
-    let publisher = PublisherAnchor {
-        publication,
-        connection,
-        incarnation: NonZeroU64::MIN,
-        emission: Emission::OPAQUE,
-    };
-    let scope = ImportScope {
-        room,
-        publication,
-        publisher: connection,
-        ingress: receiver_peer,
-    };
-    let source = WanSource {
-        room,
-        publisher,
-        sequence_anchor: start,
-        timing: None,
-        ladder: None,
-        origin: None,
-        lineage: None,
-        offer_cut: None,
-    };
-    let spec = || WanLiveReceiveSpec {
-        peer: receiver_peer,
-        source,
-        canonical_ingress: receiver_peer,
-        path: ReceivePath::Provisioned(None),
-        expires: deadline,
-    };
-    // The socket owner rejects receive installs until its DTLS path has a lease.
-    // Retry only after a rejected install is reaped, not while one is pending.
-    let ack = time::timeout(Duration::from_secs(2), async {
-        loop {
-            let staged = receiver
-                .stage_wan_live_receive(Instant::now(), spec(), Some(scope))
-                .unwrap();
-            loop {
-                if let Some(ack) = receiver.wan_offers(receiver_peer).first() {
-                    assert_eq!(staged, *ack);
-                    return *ack;
-                }
-                if !receiver.wan_receive_pending_for_test(receiver_peer) {
-                    drop(imports.try_recv().unwrap());
-                    break;
-                }
-                time::sleep(Duration::from_millis(1)).await;
-            }
-        }
-    })
-    .await
-    .expect("pinned WAN receive media_binding was not accepted");
-    // The receiver's lease does not order the sender's socket task.
-    let tx = time::timeout(Duration::from_secs(2), async {
-        loop {
-            let (_cutoff, mut pending) = sender
-                .stage_wan_publisher_transport(
-                    sender_peer,
-                    crate::control::link::wan::PublisherSendSpec {
-                        source,
-                        ack,
-                        expires: deadline,
-                        protected_wire_bps: None,
-                    },
-                    Instant::now(),
-                )
-                .unwrap();
-            loop {
-                match pending.poll() {
-                    Poll::Ready(Some(tx)) => return tx,
-                    Poll::Ready(None) => break,
-                    Poll::Pending => time::sleep(Duration::from_millis(1)).await,
-                }
-            }
-        }
-    })
-    .await
-    .expect("pinned WAN send media_binding was not accepted");
-    (source, tx, ack.media_binding)
 }

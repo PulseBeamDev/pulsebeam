@@ -1,23 +1,15 @@
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
-use std::num::{NonZeroU16, NonZeroU64};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use pulsebeam_core::auth::{ApiPublicKey, ApiSigningKey};
-use pulsebeam_link::{
-    NetworkPeer,
-    wan::{self, Fingerprint, LocalIdentity},
-};
 use pulsebeam_membership::NodeId;
 use serde::Deserialize;
 
-use super::{
-    declarations::Role,
-    hierarchy::{Adjacency, RegionTree, valid_region_name},
-    mesh::Member,
-};
+use super::MembershipOptions;
 
 pub(crate) const MAX_PROVISIONED_PEERS: usize = 16;
 
@@ -174,73 +166,10 @@ pub struct ReceiptPeer {
     pub peer_receipt_key: ApiPublicKey,
 }
 
-impl<T> From<ProvisionedPeer<T>> for ReceiptPeer {
-    fn from(peer: ProvisionedPeer<T>) -> Self {
-        Self {
-            local: peer.local,
-            remote: peer.remote,
-            authority_epoch: peer.authority_epoch,
-            receipt_key: peer.receipt_key,
-            peer_receipt_key: peer.peer_receipt_key,
-        }
-    }
-}
-
-/// Identities pinned for one ownership Link. Never reuse a DTLS
-/// private key across committed incarnations or between nodes.
-#[derive(Clone)]
-pub struct ProvisionedPeer<T = NetworkPeer> {
-    pub listen: SocketAddr,
-    pub local: (NodeId, NonZeroU64),
-    pub remote: (NodeId, NonZeroU64),
-    pub transport: T,
-    /// Explicit programmatic selection of the WAN carrier, with no fallback.
-    pub regional_control: Option<RegionalControlConfig>,
-    /// Explicitly allow WAN sources from this pinned upstream on this outgoing edge.
-    pub relay_from: Option<NodeId>,
-    /// Wire-rate budget provisioned for protected live sends on this directed hop.
-    pub protected_egress_bps: Option<NonZeroU64>,
-    pub authority_epoch: [u8; 16],
-    pub receipt_key: ApiSigningKey,
-    pub peer_receipt_key: ApiPublicKey,
-}
-
-/// Provisioned policy without a DTLS pin. The peer pin is supplied by an admitted boot.
-pub type EnrolledPeer = ProvisionedPeer<SocketAddr>;
-
-impl<T> std::fmt::Debug for ProvisionedPeer<T> {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.debug_struct("ProvisionedPeer")
-            .field("listen", &self.listen)
-            .field("local", &self.local)
-            .field("remote", &self.remote)
-            .finish_non_exhaustive()
-    }
-}
-
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub cluster: Option<ClusterConfig>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RegionalControlConfig {
-    pub(crate) region: String,
-    pub(crate) role: Role,
-    pub(crate) peer_role: Role,
-    #[serde(default = "super::mesh::default_link_cost")]
-    #[cfg_attr(
-        feature = "sim",
-        expect(
-            dead_code,
-            reason = "part of the shared config schema; simulation injects its own regional link settings"
-        )
-    )]
-    pub(crate) link_cost: NonZeroU16,
-    #[serde(flatten)]
-    pub(crate) tls: OwnershipTls,
 }
 
 /// Pinned ownership channel. Neither its credentials nor its addresses
@@ -255,24 +184,6 @@ pub struct OwnershipTls {
     pub private_key_pem: PathBuf,
     pub peer_ca_pem: PathBuf,
     pub peer_certificate_der: PathBuf,
-}
-
-impl RegionalControlConfig {
-    pub(super) fn scoped<'a>(
-        &self,
-        tree: &'a RegionTree,
-        local: (NodeId, NonZeroU64),
-        peer: (NodeId, NonZeroU64),
-    ) -> Result<Adjacency<'a>> {
-        let scope = tree
-            .adjacency(peer_member(local), peer_member(peer))
-            .context("regional adjacency is not authorized by the configured region tree")?;
-        ensure!(
-            scope.local_region == self.region && scope.roles == (self.role, self.peer_role),
-            "regional adjacency identity or roles do not agree with the region tree"
-        );
-        Ok(scope)
-    }
 }
 
 pub(super) fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
@@ -385,58 +296,18 @@ impl ServerConfig {
             );
             seeds.insert(resolved);
         }
-        let (ownership_peers, enrolled_peers) = if cluster.adjacency.is_empty() {
-            ensure!(
-                !cluster.boot_admission,
-                "boot admission requires regional adjacencies"
-            );
-            (Vec::new(), Vec::new())
-        } else {
-            ensure!(
-                cluster.topology == Topology::MultiNode,
-                "[[cluster.adjacency]] requires multi_node topology"
-            );
-            ensure!(
-                cluster.adjacency.len() <= MAX_PROVISIONED_PEERS,
-                "too many provisioned adjacencies"
-            );
-            let peers = cluster.adjacency;
-            let enrolled = cluster.boot_admission;
-            pulsebeam_runtime::task::spawn_blocking(move || -> Result<_> {
-                if enrolled {
-                    Ok((
-                        vec![],
-                        peers
-                            .into_iter()
-                            .map(PeerConfig::resolve_enrolled)
-                            .collect::<Result<_>>()?,
-                    ))
-                } else {
-                    Ok((
-                        peers
-                            .into_iter()
-                            .map(PeerConfig::resolve)
-                            .collect::<Result<_>>()?,
-                        vec![],
-                    ))
-                }
-            })
-            .await
-            .context("regional adjacency credential worker failed")??
-        };
         let options = Options {
-            cluster_id: cluster.id,
+            membership: MembershipOptions {
+                cluster_id: cluster.id,
+                listen,
+                advertise,
+                seeds: seeds.into_iter().collect(),
+                data_dir,
+            },
             topology: cluster.topology,
-            listen,
-            advertise,
-            seeds: seeds.into_iter().collect(),
-            data_dir,
-            ownership_peers,
-            enrolled_peers,
-            region_tree: cluster.region_tree,
-            protected_base_stream_bps: cluster.protected_base_stream_bps,
+            deployment: cluster.deployment,
         };
-        options.validate_topology()?;
+        options.validate()?;
         Ok(Some(options))
     }
 }
@@ -452,96 +323,7 @@ pub struct ClusterConfig {
     seeds: Vec<String>,
     #[serde(default)]
     gossip: GossipConfig,
-    #[serde(default)]
-    adjacency: Vec<PeerConfig>,
-    #[serde(default)]
-    boot_admission: bool,
-    region_tree: Option<RegionTree>,
-    protected_base_stream_bps: Option<NonZeroU64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PeerConfig {
-    listen: SocketAddr,
-    local_node: NodeId,
-    local_generation: NonZeroU64,
-    certificate_der: Option<PathBuf>,
-    key_pkcs8_der: Option<PathBuf>,
-    peer_node: NodeId,
-    peer_generation: NonZeroU64,
-    peer_endpoint: SocketAddr,
-    peer_sha256: Option<String>,
-    authority_epoch: String,
-    receipt_key_file: PathBuf,
-    peer_receipt_key: ApiPublicKey,
-    protected_egress_bps: Option<NonZeroU64>,
-    regional_control: RegionalControlConfig,
-}
-
-impl PeerConfig {
-    fn resolve(self) -> Result<ProvisionedPeer> {
-        let expected_peer = self
-            .peer_sha256
-            .as_deref()
-            .and_then(parse_hex)
-            .map(Fingerprint::from_bytes)
-            .context("cluster.adjacency.peer_sha256 must be 64 hexadecimal digits")?;
-        let certificate = read_identity_file(
-            self.certificate_der
-                .as_deref()
-                .context("missing Link certificate path")?,
-        )
-        .context("reading Link certificate")?;
-        let key = read_identity_file(
-            self.key_pkcs8_der
-                .as_deref()
-                .context("missing Link private key path")?,
-        )
-        .context("reading Link private key")?;
-        let credential = LocalIdentity::from_der(certificate, key)
-            .map_err(|_| anyhow::anyhow!("invalid Link certificate or PKCS#8 key"))?;
-        let transport = NetworkPeer {
-            endpoint: self.peer_endpoint,
-            credential,
-            expected_peer,
-            role: if self.local_node < self.peer_node {
-                wan::Role::Client
-            } else {
-                wan::Role::Server
-            },
-        };
-        self.with_transport(transport)
-    }
-
-    fn resolve_enrolled(self) -> Result<EnrolledPeer> {
-        ensure!(
-            self.certificate_der.is_none()
-                && self.key_pkcs8_der.is_none()
-                && self.peer_sha256.is_none(),
-            "boot admission derives DTLS credentials and pins; remove the fixed Link certificate, key and peer pin"
-        );
-        let endpoint = self.peer_endpoint;
-        self.with_transport(endpoint)
-    }
-
-    fn with_transport<T>(self, transport: T) -> Result<ProvisionedPeer<T>> {
-        let authority_epoch = parse_hex(&self.authority_epoch)
-            .context("cluster.adjacency.authority_epoch must be 32 hexadecimal digits")?;
-        let receipt_key = read_receipt_key(&self.receipt_key_file)?;
-        Ok(ProvisionedPeer {
-            listen: self.listen,
-            local: (self.local_node, self.local_generation),
-            remote: (self.peer_node, self.peer_generation),
-            authority_epoch,
-            receipt_key,
-            peer_receipt_key: self.peer_receipt_key,
-            regional_control: Some(self.regional_control),
-            relay_from: None,
-            protected_egress_bps: self.protected_egress_bps,
-            transport,
-        })
-    }
+    deployment: Option<Deployment>,
 }
 
 fn parse_hex<const N: usize>(input: &str) -> Option<[u8; N]> {
@@ -608,238 +390,38 @@ pub enum Topology {
 }
 
 /// Resolved host-owned configuration. The membership engine never reads paths or DNS.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Options {
-    pub cluster_id: String,
+    pub membership: MembershipOptions,
     pub topology: Topology,
-    pub listen: SocketAddr,
-    pub advertise: SocketAddr,
-    pub seeds: Vec<SocketAddr>,
-    pub data_dir: PathBuf,
-    pub ownership_peers: Vec<ProvisionedPeer>,
-    pub enrolled_peers: Vec<EnrolledPeer>,
-    pub region_tree: Option<RegionTree>,
-    /// Opt in to staging two warm base legs for eligible regional receives.
-    /// The configured worst-case wire rate is reserved on each directed hop.
-    pub protected_base_stream_bps: Option<NonZeroU64>,
+    pub deployment: Option<Deployment>,
 }
 
 impl Options {
-    pub(super) fn validate_topology(&self) -> Result<()> {
-        ensure!(
-            self.protected_base_stream_bps.is_none() || self.region_tree.is_some(),
-            "protected base streams require a region tree"
-        );
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.topology == Topology::SingleNode {
+            let membership = &self.membership;
             ensure!(
-                self.seeds.is_empty(),
-                "cluster.topology = 'single_node' does not allow seeds"
+                self.deployment.is_none() && membership.seeds.is_empty(),
+                "single_node cannot have a deployment or seeds"
             );
             ensure!(
-                self.listen.ip().is_loopback() && self.listen == self.advertise,
-                "cluster.topology = 'single_node' requires identical loopback listen and advertise endpoints"
-            );
-        }
-        if !self.enrolled_peers.is_empty() {
-            ensure!(
-                self.ownership_peers.is_empty(),
-                "cannot mix fixed and enrolled regional adjacencies"
-            );
-            let tree = self
-                .region_tree
-                .as_ref()
-                .context("enrolled adjacencies require a region tree")?;
-            ensure!(
-                tree.has_discovery_keys(),
-                "enrolled regional discovery requires a boot_key for every roster member"
-            );
-            ensure!(
-                self.enrolled_peers.iter().all(|peer| {
-                    tree.discovery_key(peer_member(peer.local))
-                        == Some(peer.receipt_key.public_key())
-                        && tree.discovery_key(peer_member(peer.remote))
-                            == Some(peer.peer_receipt_key)
-                }),
-                "regional boot keys must match the enrolled node receipt keys"
-            );
-            #[cfg(not(feature = "sim"))]
-            ensure!(
-                self.enrolled_peers
-                    .iter()
-                    .all(|peer| peer.regional_control.is_some()),
-                "enrolled adjacencies require pinned regional control"
-            );
-            return self.validate_peers(&self.enrolled_peers, |endpoint| *endpoint);
-        }
-        for peer in &self.ownership_peers {
-            ensure!(
-                peer.transport.expected_peer != peer.transport.credential.fingerprint(),
-                "peer and local DTLS pins must differ"
+                membership.listen.ip().is_loopback() && membership.listen == membership.advertise,
+                "single_node requires identical loopback listen and advertise endpoints"
             );
         }
-        self.validate_peers(&self.ownership_peers, |transport| transport.endpoint)
-    }
-
-    fn validate_peers<T>(
-        &self,
-        peers: &[ProvisionedPeer<T>],
-        endpoint: impl Fn(&T) -> SocketAddr,
-    ) -> Result<()> {
-        ensure!(
-            peers.len() <= MAX_PROVISIONED_PEERS,
-            "too many provisioned ownership peers"
-        );
-        let mut listeners = BTreeSet::new();
-        let mut endpoints = BTreeSet::new();
-        let mut nodes = BTreeSet::new();
-        let first = peers.first();
-        let regional = peers.iter().any(|peer| peer.regional_control.is_some());
-        if let Some(tree) = &self.region_tree {
-            let first =
-                first.context("region tree requires configured node identity and adjacencies")?;
-            ensure!(
-                tree.region(peer_member(first.local)).is_some(),
-                "local node is not in the configured region tree"
-            );
-            #[cfg(not(feature = "sim"))]
-            ensure!(
-                regional,
-                "region tree requires regional control adjacencies"
-            );
-        }
-        let mut local_region = None;
-        let mut control_listeners = BTreeSet::new();
-        let mut control_endpoints = BTreeSet::new();
-        if regional {
-            OwnershipTls::ipv6(self.listen, true).context("cluster.gossip.listen")?;
-            OwnershipTls::ipv6(self.advertise, false).context("cluster.advertise_host")?;
-            for &seed in &self.seeds {
-                OwnershipTls::ipv6(seed, false).context("cluster.seeds")?;
-            }
-        }
-        for peer in peers {
-            let peer_endpoint = endpoint(&peer.transport);
-            if let Some(tree) = &self.region_tree {
-                ensure!(
-                    peer.relay_from.is_none()
-                        && tree
-                            .adjacency(peer_member(peer.local), peer_member(peer.remote))
-                            .is_some(),
-                    "hierarchical adjacencies must follow the configured region tree"
-                );
-            }
-            if regional {
-                let control = peer
-                    .regional_control
-                    .as_ref()
-                    .context("all regional adjacencies require regional control")?;
-                ensure!(
-                    valid_region_name(&control.region),
-                    "invalid regional control region name"
-                );
-                if let Some(tree) = &self.region_tree {
-                    control.scoped(tree, peer.local, peer.remote)?;
-                } else {
-                    ensure!(
-                        control.role.adjacent(control.peer_role),
-                        "invalid regional adjacency roles"
-                    );
-                }
-                let scope = (control.region.as_str(), control.role);
-                ensure!(
-                    local_region.get_or_insert(scope) == &scope,
-                    "all regional adjacencies must share a local region and role"
-                );
-                OwnershipTls::ipv6(peer.listen, false).context("cluster.adjacency.listen")?;
-                OwnershipTls::ipv6(peer_endpoint, false)
-                    .context("cluster.adjacency.peer_endpoint")?;
-                OwnershipTls::ipv6(control.tls.listen, true)
-                    .context("cluster.adjacency.regional_control.listen")?;
-                OwnershipTls::ipv6(control.tls.endpoint, false)
-                    .context("cluster.adjacency.regional_control.endpoint")?;
-                ensure!(
-                    control_listeners.insert(control.tls.listen)
-                        && control_endpoints.insert(control.tls.endpoint),
-                    "regional control adjacencies require distinct listeners and endpoints"
-                );
-                ensure!(
-                    !control.tls.peer_name.is_empty() && control.tls.peer_name.len() <= 253,
-                    "regional control requires a provisioned peer certificate name"
-                );
-            }
-            if let Some(upstream) = peer.relay_from {
-                ensure!(
-                    upstream != peer.remote.0
-                        && peers.iter().any(|candidate| {
-                            candidate.remote.0 == upstream && candidate.relay_from.is_none()
-                        }),
-                    "WAN transit requires a distinct pinned upstream without an export policy"
-                );
-            }
-            if let Some(first) = first {
-                ensure!(
-                    first.local == peer.local
-                        && first.authority_epoch == peer.authority_epoch
-                        && first.receipt_key.public_key() == peer.receipt_key.public_key(),
-                    "ownership peers must share the local identity and authority epoch"
-                );
-            }
-            if peers.len() > 1 {
-                ensure!(
-                    listeners.insert(peer.listen)
-                        && endpoints.insert(peer_endpoint)
-                        && nodes.insert(peer.remote.0),
-                    "multiple ownership peers require distinct WAN listeners, endpoints and nodes"
-                );
-            }
-            ensure!(
-                self.topology == Topology::MultiNode,
-                "provisioned peers require multi_node topology"
-            );
-            ensure!(
-                peer.local.0 != peer.remote.0,
-                "peer node must be different from the local node"
-            );
-            ensure!(
-                peer.listen.port() != 0
-                    && !peer.listen.ip().is_multicast()
-                    && !peer.listen.ip().is_unspecified()
-                    && !matches!(peer.listen.ip(), IpAddr::V4(ip) if ip.is_broadcast()),
-                "Fabric WAN must listen on a fixed unicast address"
-            );
-            let remote = unique_endpoint(std::iter::once(peer_endpoint))
-                .context("invalid ownership peer endpoint")?;
-            ensure!(
-                remote.is_ipv4() == peer.listen.is_ipv4(),
-                "ownership Link endpoints must use the same address family"
-            );
-            ensure!(
-                remote != peer.listen,
-                "ownership peer endpoint must differ from the local listener"
-            );
-            ensure!(
-                peer.authority_epoch != [0; 16],
-                "ownership authority epoch must be nonzero"
-            );
-            ensure!(
-                peer.receipt_key.public_key() != peer.peer_receipt_key,
-                "peer and local receipt keys must differ"
-            );
-        }
-        ensure!(
-            listeners.is_disjoint(&endpoints),
-            "ownership listeners cannot also be peer endpoints"
-        );
-        ensure!(
-            control_listeners.is_disjoint(&control_endpoints),
-            "control listeners cannot also be peer endpoints"
-        );
         Ok(())
     }
-}
 
-fn peer_member((node, generation): (NodeId, NonZeroU64)) -> Member {
-    Member { node, generation }
+    pub async fn enroll_regional_boots(self) -> Result<()> {
+        self.validate()?;
+        let prepared = self
+            .deployment
+            .context("missing [cluster.deployment] for ownership enrollment")?
+            .prepare()
+            .await?;
+        prepared.enroll(self.membership.data_dir).await
+    }
 }
 
 async fn resolve_host(host: &str, port: u16) -> Result<SocketAddr> {
@@ -971,170 +553,19 @@ mod tests {
         );
     }
 
-    #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-    async fn regional_adjacencies_require_exact_pins_and_bounded_multi_node_configuration() {
-        let local = NodeId::new();
-        let remote = NodeId::new();
-        let receipt_public = ApiSigningKey::from_seed([27; 32]).public_key();
-        let config = |topology: &str, fingerprint: &str, count: usize| {
-            let mut body = format!(
-                "[cluster]\nid='test'\ntopology='{topology}'\nadvertise_host='::1'\n[cluster.gossip]\nlisten='[::1]:7946'\n"
-            );
-            let peer = format!(
-                "[[cluster.adjacency]]\nlisten='[::1]:9000'\n\
-                 local_node='{local}'\nlocal_generation=2\npeer_node='{remote}'\npeer_generation=2\n\
-                 peer_endpoint='[::1]:9001'\npeer_sha256='{fingerprint}'\n\
-                 certificate_der='unused'\nkey_pkcs8_der='unused'\n\
-                 authority_epoch='0123456789abcdef0123456789abcdef'\n\
-                 receipt_key_file='unused'\npeer_receipt_key='{receipt_public}'\n\
-                 [cluster.adjacency.regional_control]\nregion='test'\nrole='edge'\npeer_role='router'\n\
-                 listen='[::1]:9002'\nendpoint='[::1]:9003'\npeer_name='router.example'\n\
-                 certificate_pem='unused'\nprivate_key_pem='unused'\npeer_ca_pem='unused'\npeer_certificate_der='unused'\n"
-            );
-            body.push_str(&peer.repeat(count));
-            let config = toml::from_str::<ServerConfig>(&body).unwrap();
-            assert_eq!(config.cluster.as_ref().unwrap().adjacency.len(), count);
-            config.resolve(Some("state".into()))
-        };
-        let valid = "aB".repeat(32);
-        assert_eq!(parse_hex::<32>(&valid).unwrap(), [0xab; 32]);
-        assert!(parse_hex::<32>(&"+a".repeat(32)).is_none());
-        let err = config("multi_node", "invalid", 2).await.unwrap_err();
-        assert!(format!("{err:#}").contains("peer_sha256"));
-        let err = config("single_node", &valid, 1).await.unwrap_err();
-        assert!(format!("{err:#}").contains("requires multi_node"));
-        let err = config(
-            "multi_node",
-            &valid,
-            MAX_PROVISIONED_PEERS.saturating_add(1),
-        )
-        .await
-        .unwrap_err();
-        assert!(format!("{err:#}").contains("too many provisioned adjacencies"));
-        assert!(
-            toml::from_str::<ServerConfig>(
-                "[cluster]\nid='test'\nadvertise_host='::1'\n[cluster.ownership_peer]"
-            )
-            .is_err()
-        );
-    }
-
-    #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-    async fn regional_inter_node_addresses_reject_non_native_ipv6() {
-        let dir = tempfile::tempdir().unwrap();
-        let cert_path = dir.path().join("cert.der");
-        let key_path = dir.path().join("key.der");
-        let receipt_path = dir.path().join("receipt.key");
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let cert = rcgen::CertificateParams::default()
-            .self_signed(&key)
-            .unwrap();
-        std::fs::write(&cert_path, cert.der().as_ref()).unwrap();
-        std::fs::write(&key_path, key.serialize_der()).unwrap();
-        std::fs::write(
-            &receipt_path,
-            ApiSigningKey::from_seed([1; 32]).to_secret_string(),
-        )
-        .unwrap();
-        let local = NodeId::new();
-        let peer = NodeId::new();
-        let peer_key = ApiSigningKey::from_seed([2; 32]).public_key();
-        let pin = "ab".repeat(32);
-        let valid = format!(
-            "[cluster]\nid='regional'\nadvertise_host='fd00::1'\nseeds=['[fd00::2]:7946']\n\
-             [cluster.gossip]\nlisten='[::]:7946'\n\
-             [[cluster.adjacency]]\nlisten='[::1]:9000'\n\
-             local_node='{local}'\nlocal_generation=1\npeer_node='{peer}'\npeer_generation=1\n\
-             peer_endpoint='[::1]:9001'\npeer_sha256='{pin}'\n\
-             certificate_der={cert_path:?}\nkey_pkcs8_der={key_path:?}\n\
-             authority_epoch='0123456789abcdef0123456789abcdef'\n\
-             receipt_key_file={receipt_path:?}\npeer_receipt_key='{peer_key}'\n\
-             [cluster.adjacency.regional_control]\nregion='test'\nrole='edge'\npeer_role='router'\n\
-             listen='[::]:9002'\nendpoint='[::1]:9003'\npeer_name='neighbor.test'\n\
-             certificate_pem='server.pem'\nprivate_key_pem='server-key.pem'\npeer_ca_pem='peer-ca.pem'\npeer_certificate_der='peer.der'\n"
-        );
-        async fn resolve(text: &str) -> Result<Options> {
-            Ok(toml::from_str::<ServerConfig>(text)
-                .unwrap()
-                .resolve(Some("state".into()))
-                .await?
-                .unwrap())
-        }
-        let options = resolve(&valid).await.unwrap();
-        assert_eq!(options.advertise, "[fd00::1]:7946".parse().unwrap());
-        assert_eq!(options.seeds, ["[fd00::2]:7946".parse().unwrap()]);
-        assert_eq!(options.ownership_peers.len(), 1);
-        #[cfg(not(feature = "sim"))]
-        {
-            let regional = options.ownership_peers[0]
-                .regional_control
-                .as_ref()
-                .unwrap();
-            assert_eq!(regional.link_cost, super::super::mesh::default_link_cost());
-            assert_eq!(regional.tls.certificate_pem, Path::new("server.pem"));
-            assert_eq!(regional.tls.private_key_pem, Path::new("server-key.pem"));
-            assert_eq!(regional.tls.peer_ca_pem, Path::new("peer-ca.pem"));
-            assert_eq!(regional.tls.peer_certificate_der, Path::new("peer.der"));
-        }
-
-        // V4-mapped addresses are SocketAddr::V6, so the family checks alone
-        // cannot reject them. Each configured role must enforce the policy.
-        for (field, good, mapped) in [
-            (
-                "cluster.gossip.listen",
-                "[::]:7946",
-                "[::ffff:127.0.0.1]:7946",
-            ),
-            ("cluster.advertise_host", "fd00::1", "::ffff:127.0.0.1"),
-            ("cluster.seeds", "[fd00::2]:7946", "[::ffff:127.0.0.2]:7946"),
-            (
-                "cluster.adjacency.listen",
-                "[::1]:9000",
-                "[::ffff:127.0.0.1]:9000",
-            ),
-            (
-                "cluster.adjacency.peer_endpoint",
-                "[::1]:9001",
-                "[::ffff:127.0.0.1]:9001",
-            ),
-            (
-                "cluster.adjacency.regional_control.listen",
-                "[::]:9002",
-                "[::ffff:127.0.0.1]:9002",
-            ),
-            (
-                "cluster.adjacency.regional_control.endpoint",
-                "[::1]:9003",
-                "[::ffff:127.0.0.1]:9003",
-            ),
+    #[test]
+    fn legacy_media_and_boot_configuration_is_not_accepted() {
+        for field in [
+            "adjacency = []",
+            "region_tree = {}",
+            "protected_base_stream_bps = 2000000",
+            "boot_admission = true",
+            "[[cluster.adjacency]]\npeer_sha256='aa'",
         ] {
-            let error = resolve(&valid.replace(good, mapped)).await.unwrap_err();
-            assert_eq!(error.to_string(), field);
-            assert!(format!("{error:#}").contains("IPv6"));
-        }
-        let ipv4_gossip = valid
-            .replace("[::]:7946", "0.0.0.0:7946")
-            .replace("fd00::1", "127.0.0.1")
-            .replace("[fd00::2]:7946", "127.0.0.2:7946");
-        assert_eq!(
-            resolve(&ipv4_gossip).await.unwrap_err().to_string(),
-            "cluster.gossip.listen"
-        );
-        for (concrete, rejected) in [
-            ("[::1]:9000", "[::]:9000"),
-            ("[::1]:9001", "127.0.0.1:9001"),
-            ("[::]:9002", "[fe80::1%1]:9002"),
-            ("[::1]:9003", "[::]:9003"),
-            ("[::1]:9003", "[ff02::1]:9003"),
-            ("[::1]:9003", "[fe80::1]:9003"),
-            ("[::1]:9003", "[::1]:0"),
-        ] {
-            let error = resolve(&valid.replace(concrete, rejected))
-                .await
-                .unwrap_err();
+            let document = format!("[cluster]\nid='test'\nadvertise_host='::1'\n{field}");
             assert!(
-                format!("{error:#}").contains("IPv6"),
-                "{rejected}: {error:#}"
+                toml::from_str::<ServerConfig>(&document).is_err(),
+                "{field}"
             );
         }
     }
@@ -1156,6 +587,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(config.topology, Topology::MultiNode);
+        let config = config.membership;
         assert_eq!(config.listen, "0.0.0.0:7946".parse().unwrap());
         assert_eq!(config.advertise, "127.0.0.1:7946".parse().unwrap());
         assert!(config.seeds.is_empty());

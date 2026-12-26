@@ -70,65 +70,10 @@ impl Binding {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Parents {
-    last: u64,
-    live: Vec<Receive>,
-}
-
-struct Receive {
-    tag: NonZeroU64,
-    path: crate::link::wan_host::ReturnPath,
-    media_binding: pulsebeam_core::fabric::wan::MediaBinding,
-}
-
-impl Parents {
-    fn qualify(
-        &mut self,
-        packet: &crate::fabric::Packet,
-        evidence: &mut OutputEvidence,
-    ) -> Option<()> {
-        let Some(parent) = packet.parent() else {
-            return Some(());
-        };
-        let expires = packet.live_deadline()?;
-        let tag = if let Some(receive) = self
-            .live
-            .iter()
-            .find(|old| old.path.cutoff.id() == parent.path.cutoff.id())
-        {
-            (receive.media_binding == parent.media_binding).then_some(receive.tag)?
-        } else {
-            self.live.retain(|receive| receive.path.cutoff.is_live());
-            if self.live.len() >= crate::fabric::MAX_BRANCHES {
-                return None;
-            }
-            let tag = NonZeroU64::new(self.last.checked_add(1)?)?;
-            self.last = tag.get();
-            self.live.push(Receive {
-                tag,
-                path: parent.path.clone(),
-                media_binding: parent.media_binding,
-            });
-            tag
-        };
-        evidence.ingress = Some((tag, expires.into_std()));
-        evidence.capture = parent.capture;
-        Some(())
-    }
-
-    fn get(&self, tag: NonZeroU64) -> Option<&Receive> {
-        self.live
-            .iter()
-            .find(|receive| receive.tag == tag && receive.path.cutoff.is_live())
-    }
-}
-
 pub(super) enum Output {
     Media {
         mid: Mid,
         sender: pulsebeam_rtc::SenderId,
-        parents: Parents,
     },
     Sctp {
         writer: pulsebeam_rtc::RtpDataChannel,
@@ -148,20 +93,14 @@ impl Output {
         &mut self,
         owner: &mut super::Connection,
         delivery: &Delivery,
-        mut output: OutputEvidence,
+        output: OutputEvidence,
         now: Instant,
         unix_now: u64,
     ) -> Result<(), AdmissionError> {
         let position = delivery.packet.position;
         match self {
-            Output::Media {
-                mid,
-                sender,
-                parents,
-            } => {
-                if owner.direct_sender(*mid, *sender).is_none()
-                    || parents.qualify(&delivery.packet, &mut output).is_none()
-                {
+            Output::Media { mid, sender } => {
+                if owner.direct_sender(*mid, *sender).is_none() {
                     return Err(AdmissionError::Rtc(
                         pulsebeam_rtc::WriteError::UnknownStream,
                     ));
@@ -218,7 +157,6 @@ pub(super) fn whole(delivery: &Delivery, dependency_descriptors: bool) -> Option
         output_position: delivery.projected,
         marker: image.header().marker,
         ingress: None,
-        capture: None,
     })
 }
 
@@ -312,7 +250,7 @@ impl Inbox {
         })
     }
 
-    pub(super) fn publish_viewers(&self, owner: &super::Connection, now: Instant, unix_now: u64) {
+    pub(super) fn publish_viewers(&self, owner: &super::Connection, unix_now: u64) {
         for binding in self
             .bindings
             .values()
@@ -320,7 +258,7 @@ impl Inbox {
         {
             binding
                 .authority
-                .publish_viewer(owner.viewer_projection(binding, now, unix_now));
+                .publish_viewer(owner.viewer_projection(binding, unix_now));
         }
     }
 
@@ -420,28 +358,14 @@ impl Inbox {
         }
     }
 
-    fn resolve(&self, scope: MediaScope) -> Option<(&Match, Option<&Receive>)> {
-        let binding = self.bindings.get(&direct_id(scope)?)?;
-        let parent = if let Some(tag) = scope.provenance() {
-            let Output::Media { parents, .. } = &binding.output else {
-                return None;
-            };
-            Some(parents.get(tag)?)
-        } else {
-            None
-        };
-        Some((&binding.authority, parent))
-    }
-
     pub(super) fn authority(&self, scope: MediaScope) -> Option<&Match> {
-        let (authority, parent) = self.resolve(scope)?;
-        parent
-            .is_none_or(|receive| receive.path.cutoff.is_live())
-            .then_some(authority)
+        if scope.provenance().is_some() {
+            return None;
+        }
+        Some(&self.bindings.get(&direct_id(scope)?)?.authority)
     }
-
     pub(super) fn request_repair(&self, miss: pulsebeam_rtc::RepairMiss) {
-        let Some((authority, parent)) = self.resolve(miss.scope()) else {
+        let Some(authority) = self.authority(miss.scope()) else {
             return;
         };
         let repair = crate::fabric::ViewerRepair {
@@ -449,18 +373,15 @@ impl Inbox {
             authority: authority.clone(),
             sink: self.sink.clone(),
         };
-        if let Some(parent) = parent {
-            parent.path.request(parent.media_binding, repair);
-        } else if let Some(position) = miss.scope().source_position() {
+        if let Some(position) = miss.scope().source_position() {
             authority.source().request_repair(position, repair);
         }
     }
 
     pub(super) fn permit(&self, scope: MediaScope) -> Option<crate::fabric::WritePermit> {
-        let (authority, parent) = self.resolve(scope)?;
+        let authority = self.authority(scope)?;
         Some(crate::fabric::WritePermit {
             authority: authority.clone(),
-            parent: parent.map(|receive| receive.path.cutoff.clone()),
             expires: scope.expires(),
         })
     }
@@ -522,25 +443,10 @@ impl Inbox {
                 return Some(self.hold(delivery, arrival));
             }
             if let Some(miss) = delivery.repair {
-                if let Some((authority, parent)) = self.resolve(miss.scope())
+                if let Some(authority) = self.authority(miss.scope())
                     && authority.id() == delivery.authority.id()
-                    && match (parent, delivery.packet.parent()) {
-                        (None, None) => true,
-                        (Some(parent), Some(input)) => {
-                            input.path.cutoff.id() == parent.path.cutoff.id()
-                                && input.media_binding == parent.media_binding
-                        }
-                        _ => false,
-                    }
                 {
-                    let emission = authority.source().emission();
-                    if parent.is_some() && emission.datagram_limit().is_some() {
-                        if let Some(image) = emission.client_image(&delivery.packet.image) {
-                            owner.restore_repair(now, *miss, image.payload());
-                        }
-                    } else {
-                        owner.restore_repair(now, *miss, delivery.packet.image.payload());
-                    }
+                    owner.restore_repair(now, *miss, delivery.packet.image.payload());
                 }
                 continue;
             }

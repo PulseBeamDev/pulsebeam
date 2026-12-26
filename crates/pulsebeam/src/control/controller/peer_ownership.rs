@@ -1,6 +1,4 @@
 pub(crate) mod provisioned;
-pub(in crate::control) mod relay;
-pub(super) mod target_demand;
 pub(super) mod transfer;
 
 use std::{
@@ -10,7 +8,6 @@ use std::{
 };
 
 use pulsebeam_core::identity::NodeId;
-use pulsebeam_link::NetworkId;
 #[cfg(test)]
 use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_runtime::time::Instant;
@@ -41,7 +38,7 @@ impl PublicationFact {
         router: crate::cluster::fabric::provision::Id,
         publisher: ParticipantId,
     ) -> Option<Ingress> {
-        Some(Ingress::Member(
+        Some(Ingress(
             router,
             publisher,
             crate::fabric::subscriber::ImportFormat {
@@ -356,7 +353,7 @@ impl ControllerActor {
         }
         match *action {
             Action::Open(node, incarnation, reply) => {
-                let _ = reply.send(self.open_ownership_peer(node, incarnation, None));
+                let _ = reply.send(self.open_ownership_peer(node, incarnation));
             }
             Action::Close(session, reply) => {
                 let _ = reply.send(self.close_ownership_peer(session));
@@ -401,21 +398,7 @@ impl ControllerActor {
         &mut self,
         node: NodeId,
         incarnation: NonZeroU64,
-        network: Option<NetworkId>,
     ) -> Result<Session, Error> {
-        if network.is_some_and(|network| {
-            self.links.as_ref().is_none_or(|links| {
-                !links.accepts_ownership(
-                    network,
-                    crate::cluster::mesh::Member {
-                        node,
-                        generation: incarnation,
-                    },
-                )
-            })
-        }) {
-            return Err(Error::Closed);
-        }
         let affected: BTreeSet<_> = self
             .peer_ownership
             .endpoints_for_node(node)
@@ -424,12 +407,12 @@ impl ControllerActor {
                     .affected(|entry| entry.source.node == node || entry.owner.issuer.node == node),
             )
             .collect();
-        let session = self.peer_ownership.open(node, incarnation, network)?;
+        let session = self.peer_ownership.open(node, incarnation)?;
         self.reconcile_peer_source_changes(affected, Instant::now());
         Ok(session)
     }
 
-    fn close_ownership_peer(&mut self, session: Session) -> Result<(), Error> {
+    pub(super) fn close_ownership_peer(&mut self, session: Session) -> Result<(), Error> {
         let affected: BTreeSet<_> = self
             .peer_ownership
             .endpoints_for_session(session)
@@ -449,23 +432,6 @@ impl ControllerActor {
     pub(super) fn expire_peer_sources(&mut self, now: Instant) {
         let mut affected = self.peer_ownership.expire(now);
         affected.extend(self.peer_selections.expire(now));
-        self.reconcile_peer_source_changes(affected, now);
-    }
-
-    pub(super) fn close_link_peer(&mut self, network: NetworkId) {
-        if let Some(links) = &mut self.links {
-            links.close_peer(network);
-        }
-        let now = Instant::now();
-        let mut affected: BTreeSet<_> = self
-            .peer_selections
-            .affected(|entry| {
-                self.peer_selections.encoder(entry).is_some_and(|encoder| {
-                    self.peer_ownership.media_route(encoder.session) == Some(network)
-                })
-            })
-            .collect();
-        affected.extend(self.peer_ownership.detach_media(network));
         self.reconcile_peer_source_changes(affected, now);
     }
 
@@ -517,49 +483,6 @@ impl ControllerActor {
                         && !superseded(&track, fact.claim)
                     {
                         install.push((track, ingress));
-                    }
-                }
-            }
-        } else {
-            let desired = self
-                .core
-                .registry
-                .get_endpoint(endpoint)
-                .is_none()
-                .then(|| {
-                    self.peer_ownership.ingress(
-                        endpoint,
-                        now,
-                        |rank| !self.peer_lineage_retired(endpoint, rank),
-                        |peer| {
-                            self.links
-                                .as_ref()
-                                .is_some_and(|links| links.is_wan_peer(peer))
-                        },
-                    )
-                })
-                .flatten();
-            if let Some((network, fact)) = desired {
-                let connection = fact.claim.connection();
-                for publication in &fact.publications {
-                    if let Some(track) = publication.media_track(endpoint, connection)
-                        && !superseded(&track, fact.claim)
-                    {
-                        // A newly observed exact WAN replica does not end the
-                        // published source or its installed receiver bindings.
-                        let ingress = self
-                            .lifecycle
-                            .ingress_peer(endpoint.room, track.id())
-                            .filter(|&current| {
-                                current != network
-                                    && self.links.as_ref().is_some_and(|links| {
-                                        links.is_wan_peer(current) && links.is_wan_peer(network)
-                                    })
-                                    && self.peer_ownership.network_fact(current, endpoint, now)
-                                        == Some(fact)
-                            })
-                            .unwrap_or(network);
-                        install.push((track, Ingress::Peer(ingress)));
                     }
                 }
             }
@@ -617,7 +540,7 @@ impl ControllerActor {
         now: Instant,
     ) -> Option<(crate::track::Track, Ingress, Option<EndpointKey>)> {
         let endpoint = entry.owner.endpoint;
-        let (session, publisher, (track, publication)) = if entry.primary {
+        let (publisher, (track, publication)) = if entry.primary {
             let origin = self.peer_ownership.session_origin(entry.authority).ok()?;
             let fact = self
                 .peer_ownership
@@ -631,26 +554,21 @@ impl ControllerActor {
                 )?;
                 Some((track, publication))
             })?;
-            (entry.authority, None, selected)
+            (None, selected)
         } else {
             let encoder = self.peer_selections.encoder(entry)?;
             if now >= encoder.deadline {
                 return None;
             }
             (
-                encoder.session,
                 Some(encoder.publisher),
                 self.observed_encoder(encoder, now)?,
             )
         };
-        let ingress = if let Some(member) = self.lifecycle.member() {
-            publication.member_ingress(
-                member.origin(entry.source.node)?,
-                publisher.unwrap_or(endpoint).participant,
-            )?
-        } else {
-            Ingress::Peer(self.peer_ownership.media_route(session)?)
-        };
+        let ingress = publication.member_ingress(
+            self.lifecycle.member()?.origin(entry.source.node)?,
+            publisher.unwrap_or(endpoint).participant,
+        )?;
         Some((track, ingress, publisher))
     }
 
@@ -836,7 +754,7 @@ impl ControllerActor {
             meta.id == track.id()
                 && meta.connection_id == track.meta().connection_id
                 && peer == network
-                && (!matches!(peer, Ingress::Member(..)) || meta.track_id == track.meta().track_id)
+                && meta.track_id == track.meta().track_id
         };
         for (meta, peer) in &current {
             if !install

@@ -13,7 +13,6 @@ use pulsebeam_membership::NodeId;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    boot_announcement::VerifiedBoot,
     generation_floor_transition::{
         self as transition, Begin, DurableResult, Floor, Observation, Source,
     },
@@ -243,17 +242,6 @@ impl Store {
         )
     }
 
-    pub(super) fn discover(&mut self, proof: &VerifiedBoot) -> Result<bool> {
-        self.advance(
-            proof.origin.node,
-            Observation {
-                generation: proof.origin.generation.get(),
-                boot_id: None,
-            },
-            File::sync_all,
-        )
-    }
-
     fn committed(&self) -> Result<&BTreeMap<NodeId, Floor>> {
         self.floors
             .as_ref()
@@ -371,45 +359,13 @@ mod tests {
     }
 
     #[test]
-    fn discovered_floor_is_durable_and_cannot_admit_a_direct_boot() {
-        use crate::cluster::{
-            boot_announcement::{Announcement, Scope},
-            mesh::Member,
-        };
-        use pulsebeam_core::auth::ApiSigningKey;
-
+    fn legacy_discovery_slots_never_grant_ownership() {
         let root = tempfile::tempdir().unwrap();
         let identity = Identity::allocate(root.path()).unwrap();
         let direct = NodeId::new();
         let routed = NodeId::new();
         let floor = generation(2);
-        let scope = Scope {
-            epoch: EPOCH,
-            roster: [5; 32],
-        };
-        let key = ApiSigningKey::from_seed([6; 32]);
-        let proof = |node, value| {
-            let origin = Member {
-                node,
-                generation: generation(value),
-            };
-            let frame = Announcement::encode(scope, origin, 1_000, &key);
-            Announcement::decode(&frame)
-                .unwrap()
-                .verify(scope, key.public_key(), 1_000)
-                .unwrap()
-        };
-        assert!(
-            Store::enroll(
-                root.path(),
-                &identity,
-                EPOCH,
-                [(direct, floor)],
-                [(direct, floor)]
-            )
-            .is_err()
-        );
-        let mut store = Store::enroll(
+        Store::enroll(
             root.path(),
             &identity,
             EPOCH,
@@ -417,27 +373,14 @@ mod tests {
             [(routed, floor)],
         )
         .unwrap();
-        assert!(!store.discover(&proof(direct, 5)).unwrap());
-        assert!(store.admit(direct, floor, pin(1)).unwrap());
-        assert!(store.discover(&proof(routed, 5)).unwrap());
-        assert!(!store.admit(routed, generation(6), pin(2)).unwrap());
-        drop(store);
-
         let mut store = Store::open(root.path(), &identity, EPOCH).unwrap();
         assert!(
             store
-                .check_slots([(direct, floor)], [(routed, floor)])
-                .is_ok()
-        );
-        assert!(
-            store
-                .check_slots([(routed, floor)], [(direct, floor)])
+                .check_slots([(direct, floor), (routed, floor)], [])
                 .is_err()
         );
-        assert!(!store.discover(&proof(routed, 4)).unwrap());
-        assert!(store.discover(&proof(routed, 5)).unwrap());
+        assert!(!store.admit(routed, generation(6), pin(2)).unwrap());
         assert!(store.admit(direct, floor, pin(1)).unwrap());
-        assert!(!store.admit(direct, floor, pin(2)).unwrap());
     }
 
     #[test]

@@ -1,174 +1,8 @@
-use pulsebeam_core::fabric::{ExtensionKind, FabricPacket, Header, Profile};
+use pulsebeam_core::fabric::Profile;
 
 use super::*;
 use crate::entity::PublicationKey;
-use crate::{
-    SocketId,
-    entity::{ConnectionId, TrackKind},
-};
-
-#[test]
-fn imported_images_retain_their_exact_parent_across_binding_replacement() {
-    use pulsebeam_link::{FabricIngress, LinkControl, NodeRouteKey};
-
-    let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-    let now = Instant::now();
-    let receiver = ConnectionId::new();
-    let publication =
-        crate::entity::fixture_publication(receiver, TrackKind::Audio, "fabric-network");
-
-    let mut link = LinkControl::new().unwrap();
-    let association = link.reserve_network_id().unwrap();
-    let binding = link.reserve_wan_binding(association).unwrap();
-    let adjacent = link.reserve_wan_binding(association).unwrap();
-    let media_binding = pulsebeam_core::fabric::wan::MediaBinding::new(
-        Profile::Opus,
-        0,
-        std::num::NonZeroU32::new(0x0100_0000).unwrap(),
-        0,
-    )
-    .unwrap();
-    let input = crate::fabric::LiveInput {
-        ingress: FabricIngress {
-            association,
-            key: NodeRouteKey::from_bytes([1, 0, 0, 0]),
-        },
-        publication,
-        incarnation: std::num::NonZeroU64::MIN,
-        sequence_anchor: 0,
-        emission: Emission::new(Profile::Opus, &[]).unwrap(),
-        media_binding,
-    };
-    let mut control = crate::fabric::Control::new();
-    let mut launched = control.capture_publication_actor();
-    let import = crate::fabric::Import::new(
-        &control,
-        publication,
-        input.emission,
-        input.incarnation,
-        None,
-    )
-    .unwrap();
-    let publisher = import.publisher();
-    let mut actor =
-        pulsebeam_runtime::rt::ManagedService::without_socket(launched.try_recv().unwrap());
-    let (sink, mut inbox) = control.subscriber(receiver, None).unwrap();
-    let _authority = control
-        .try_install(
-            &publisher.source(),
-            &sink,
-            crate::fabric::subscriber::Subscriber::new(receiver, publication),
-        )
-        .unwrap();
-
-    let position = (1 << 32) | 0x7fff;
-    let packet = || {
-        FabricPacket::new(
-            Header {
-                profile: Profile::Opus,
-                marker: false,
-                position: pulsebeam_core::fabric::canonical::Position::new(position).unwrap(),
-                timestamp: 0,
-            },
-            &[],
-            bytes::Bytes::from_static(&[1]),
-        )
-        .unwrap()
-    };
-    let received = |packet,
-                    media_binding: pulsebeam_core::fabric::wan::MediaBinding,
-                    position,
-                    cutoff|
-     -> crate::fabric::SharedPacket {
-        crate::fabric::Packet::imported(
-            packet,
-            position,
-            now,
-            crate::fabric::Parent {
-                hop_position: 0,
-                ingress: FabricIngress {
-                    key: NodeRouteKey::from_bytes(media_binding.ssrc().get().to_be_bytes()),
-                    ..input.ingress
-                },
-                expires: now + std::time::Duration::from_millis(50),
-                media_binding,
-                path: crate::link::wan_host::ReceiveGate::fixture(cutoff),
-                domain: crate::fabric::InputDomain::Full,
-                capture: None,
-            },
-        )
-        .into()
-    };
-    let image = || received(packet(), media_binding, position, binding.clone());
-    let capture = pulsebeam_clock::deadline::Timing {
-        instant: pulsebeam_clock::time::GlobalInstant::from_nanos(0),
-        absolute_uncertainty_ns: None,
-        quality: pulsebeam_clock::domain::Quality::Degraded,
-    };
-    let timing = pulsebeam_clock::deadline::PacketTiming::new(
-        position,
-        input.emission.capture_rate().unwrap(),
-        capture,
-    )
-    .unwrap();
-    assert_eq!(
-        timing.capture_for(position, packet().header().timestamp),
-        Some(capture)
-    );
-    assert_eq!(timing.capture_for(1, packet().header().timestamp), None);
-    assert_eq!(timing.capture_for(position, 1), None);
-    let first = image();
-    assert!(!received(packet(), media_binding, 1, binding.clone()).live(now));
-    publisher.publish(first.clone());
-    publisher.publish(first);
-    crate::fabric::turn(&mut actor);
-    let delivered = inbox.try_receive().unwrap();
-    assert_eq!(delivered.packet.position, position);
-    assert_eq!(
-        delivered.packet.parent().unwrap().path.cutoff.id(),
-        binding.id()
-    );
-    assert!(inbox.try_receive().is_none());
-    let next_ssrc = std::num::NonZeroU32::new(0x0200_0000).unwrap();
-    let next_start = position + 1;
-    let next_window =
-        pulsebeam_core::fabric::wan::MediaBinding::new(Profile::Opus, 0, next_ssrc, 0).unwrap();
-
-    let next_image = |position| {
-        received(
-            FabricPacket::new(
-                Header {
-                    position: pulsebeam_core::fabric::canonical::Position::new(position).unwrap(),
-                    ..packet().header()
-                },
-                &[],
-                bytes::Bytes::from_static(&[2]),
-            )
-            .unwrap(),
-            next_window,
-            position,
-            adjacent.clone(),
-        )
-    };
-    let incoming = next_image(next_start);
-    publisher.publish(incoming);
-    crate::fabric::turn(&mut actor);
-    assert_eq!(inbox.try_receive().unwrap().packet.position, next_start);
-    binding.fence();
-    let following = next_image(next_start + 1);
-    assert!(!image().live(now));
-    assert!(following.live(now));
-    publisher.publish(image());
-    publisher.publish(following);
-    crate::fabric::turn(&mut actor);
-    let delivered = inbox.try_receive().unwrap();
-    assert_eq!(delivered.packet.position, next_start + 1);
-    assert_eq!(
-        delivered.packet.parent().unwrap().path.cutoff.id(),
-        adjacent.id()
-    );
-    assert!(inbox.try_receive().is_none());
-}
+use crate::{SocketId, entity::ConnectionId};
 
 pub(crate) struct DirectRtpOrigin {
     execution: Bindings,
@@ -230,7 +64,7 @@ pub(crate) struct DirectRtpFixture {
     pub(crate) origin: DirectRtpOrigin,
     execution: Bindings,
     receiver: ConnectionId,
-    driver: pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>,
+    driver: Option<pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>>,
     grants: crate::fabric::subscriber::Interests,
     publication: PublicationKey,
     source: crate::fabric::Source,
@@ -291,7 +125,9 @@ impl DirectRtpFixture {
             origin,
             execution,
             receiver,
-            driver: pulsebeam_runtime::rt::ManagedService::without_socket(driver),
+            driver: Some(pulsebeam_runtime::rt::ManagedService::without_socket(
+                driver,
+            )),
             grants: Default::default(),
             publication,
             source,
@@ -314,8 +150,9 @@ impl DirectRtpFixture {
             None,
         )
         .unwrap();
-        self.driver =
-            pulsebeam_runtime::rt::ManagedService::without_socket(launched.try_recv().unwrap());
+        self.driver = Some(pulsebeam_runtime::rt::ManagedService::without_socket(
+            launched.try_recv().unwrap(),
+        ));
         self.source = import.publisher().source();
         import
     }
@@ -407,8 +244,15 @@ impl DirectRtpFixture {
         self.source.available_ingress()
     }
 
+    pub(crate) fn finish_fabric(&mut self) {
+        assert!(
+            std::pin::pin!(self.driver.take().unwrap())
+                .poll(&mut Context::from_waker(std::task::Waker::noop()))
+                .is_ready()
+        );
+    }
     pub(crate) fn drive_fabric(&mut self) {
-        crate::fabric::turn(&mut self.driver);
+        crate::fabric::turn(self.driver.as_mut().unwrap());
     }
 
     pub(crate) fn poll_wake(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
@@ -732,59 +576,6 @@ impl FabricRtpFixture {
         &mut self.execution
     }
 
-    pub(crate) fn verify_opus_anchor(
-        &mut self,
-        publication: PublicationKey,
-        now: Instant,
-        expected: u64,
-    ) {
-        use crate::fabric::PublisherAnchor;
-        let connection = self.publisher().connection_id;
-        let other = self.receiver().connection_id;
-        let (primary, source) = self.publisher().installed_publisher(publication);
-        let anchor = PublisherAnchor {
-            publication,
-            connection,
-            incarnation: source.incarnation(),
-            emission: source.emission(),
-        };
-        let mut sample = |anchor, now| {
-            let mut receipt = crate::fabric::NetworkPublisher {
-                anchor,
-                source: &source,
-                primary,
-            }
-            .sample(None);
-            self.publisher().poll_publisher_requests(now);
-            receipt
-                .try_recv()
-                .ok()
-                .flatten()
-                .map(|sample| sample.sequence)
-        };
-        assert_eq!(sample(anchor, now), Some(expected));
-        for wrong in [
-            PublisherAnchor {
-                connection: other,
-                ..anchor
-            },
-            PublisherAnchor {
-                incarnation: std::num::NonZeroU64::new(anchor.incarnation.get() + 1).unwrap(),
-                ..anchor
-            },
-            PublisherAnchor {
-                emission: Emission::new(Profile::Opus, &[ExtensionKind::AudioLevel]).unwrap(),
-                ..anchor
-            },
-        ] {
-            assert_eq!(sample(wrong, now), None);
-        }
-        assert_eq!(
-            sample(anchor, now + std::time::Duration::from_secs(1)),
-            None
-        );
-    }
-
     #[cfg(feature = "transport-conformance")]
     pub(crate) fn publisher_socket(&mut self) -> SocketId {
         self.publisher_execution().socket_id
@@ -883,72 +674,4 @@ impl FabricRtpFixture {
         self.udp.submit(send);
         assert!(self.receiver().poll_udp_receipt());
     }
-}
-
-#[test]
-fn wan_publisher_refresh_requires_a_live_exact_route_and_budget() {
-    use std::num::NonZeroU32;
-
-    use pulsebeam_core::fabric::wan::MediaBinding;
-    use pulsebeam_runtime::time::Duration;
-
-    let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-    let start = Instant::now();
-    let publication =
-        crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Video, "video");
-    let emission = Emission::new(Profile::H264, &[]).unwrap();
-    let media_binding =
-        MediaBinding::new(Profile::H264, 0, NonZeroU32::new(7).unwrap(), 0).unwrap();
-    let expires_at = start + Duration::from_secs(4);
-    let (mut fixture, peer, tx) =
-        crate::link::wan_host::SendFixture::new(media_binding, expires_at);
-    let tx = fixture.publisher(peer, &tx);
-    let now = Instant::now();
-
-    let lifetime = tx.cutoff();
-    let parent = crate::link::wan_host::ParentSend {
-        cutoff: lifetime,
-        media_binding,
-    };
-    let request = parent.refresh(expires_at).unwrap();
-    assert!(!tx.request_refresh(request.clone(), now));
-    let (_control, actor, driver) = crate::fabric::Control::fixture(publication);
-    let (signal, mut inbox) =
-        crate::fabric::RefreshInbox::channel(std::task::Waker::noop().clone(), true, false, false);
-    let publisher = actor.publisher(emission, Some(signal)).unwrap();
-    let mut driver = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
-    let (reply, mut receipt) = pulsebeam_runtime::sync::oneshot::channel();
-    let origin = publisher.source();
-    origin.export(tx.clone(), reply);
-    assert!(!origin.has_exports());
-    assert!(receipt.try_recv().is_err());
-    assert!(!tx.request_refresh(request.clone(), now));
-    crate::fabric::turn(&mut driver);
-    assert!(receipt.try_recv().unwrap());
-    assert!(origin.has_exports());
-    let (duplicate, mut outcome) = pulsebeam_runtime::sync::oneshot::channel();
-    origin.export(tx.clone(), duplicate);
-    crate::fabric::turn(&mut driver);
-    assert!(!outcome.try_recv().unwrap());
-    let mut refresh = crate::fabric::FabricRefresh::new(NonZeroU32::new(123).unwrap());
-    let send = |ssrc| {
-        assert_eq!(ssrc, 123);
-        true
-    };
-    assert!(tx.request_refresh(request.clone(), now));
-    assert!(inbox.take(0, || false));
-    assert!(refresh.request(now, send));
-    let retry = now + crate::track::KEYFRAME_DEBOUNCE;
-    assert!(tx.request_refresh(request.clone(), now));
-    assert!(!inbox.take(0, || {
-        refresh.blocked_until(retry - Duration::from_millis(1)) == Some(retry)
-    }));
-    assert!(inbox.take(0, || { refresh.blocked_until(retry).is_some() }));
-    assert!(refresh.request(retry, send));
-    assert!(tx.request_refresh(request.clone(), retry));
-    tx.retire_publisher();
-    crate::fabric::turn(&mut driver);
-    assert!(!origin.has_exports());
-    assert!(!inbox.take(0, || false));
-    assert!(!tx.request_refresh(request, retry));
 }
