@@ -971,7 +971,7 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
                 });
             let (owner_runtime, owner, owner_token) = make_agent(0, "owner", true)?;
             let (encoder_runtime, encoder, encoder_token) = make_agent(1, "encoder", true)?;
-            let (_, viewer, _) = make_agent(2, "viewer", false)?;
+            let (viewer_runtime, viewer, _) = make_agent(2, "viewer", false)?;
             let (_, primary_listener, _) = make_agent(0, "primary-listener", false)?;
             let (_, standby_listener, _) = make_agent(1, "standby-listener", false)?;
             let (_, _, viewing, _, independent_viewing) = tokio::try_join!(
@@ -1189,6 +1189,7 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
             .await
             .context("standby selection timed out")??;
 
+            let events = viewer_runtime.events();
             let phase = Cell::new("reserve successor");
             let bind_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
             let (_successor, publication, input, _pipe, _warm_successor) =
@@ -1275,7 +1276,21 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
                 );
                 anyhow::Ok(())
             };
-            tokio::select! { result = pump_successor => result, result = receive => result }
+            // The raw encoder may reappear while the logical source is absent.
+            // The viewer must wait for a fresh offer, not request the raw encoder.
+            let monitor = async {
+                use pulsebeam_agent_native::{AgentEvent, StreamUpdate};
+                loop {
+                    match events.next().await {
+                        StreamUpdate::Value(AgentEvent::Core(pulsebeam_agent_core::Notification::ServerError(error))) => {
+                            anyhow::bail!("unexpected handoff rejection: {error}");
+                        }
+                        StreamUpdate::Value(_) => {}
+                        _ => anyhow::bail!("lost handoff observations"),
+                    }
+                }
+            };
+            tokio::select! { result = pump_successor => result, result = receive => result, result = monitor => result }
         }
         .await
         .map_err(|error: anyhow::Error| anyhow::anyhow!("{error:#}").into())

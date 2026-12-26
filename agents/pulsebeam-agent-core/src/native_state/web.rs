@@ -443,11 +443,20 @@ impl NativeState {
                     || failure.code() != wire::FailureCode::ResourceGone
                 {
                     rejection = Some(failure);
-                } else if let Resource::ByteReception(selector) = &owned.resource
+                }
+                // A retired physical receiver cannot justify another allocation
+                // from its cached logical offer. Leave a newer offer untouched.
+                let lookup = match &owned.resource {
+                    Resource::Reception(slot) => Some(Resource::LogicalReception(slot.clone())),
+                    Resource::ByteReception(selector) if rejection.is_none() => {
+                        Some(Resource::LogicalData(selector.clone()))
+                    }
+                    _ => None,
+                };
+                if let Some(lookup) = lookup
                     && self.reference(&owned.resource) == Some(reference)
                     && let Some(Declaration::Subscription(binding)) = &owned.sent.declaration
-                    && let Some((offer, logical)) =
-                        self.logical_offer(&Resource::LogicalData(selector.clone()))
+                    && let Some((offer, logical)) = self.logical_offer(&lookup)
                     && logical
                         .source
                         .as_ref()
