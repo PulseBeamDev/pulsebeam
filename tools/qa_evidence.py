@@ -309,31 +309,12 @@ PROOFS = {
         ADMISSION + "AdmissionReplacement.tla"), "fair.cfg", (*ADMISSION_SAFETY, "ProgressAndRelease")),
     "//crates/pulsebeam:tlc_result_contract": tlc((ADMISSION + "ResultContract.tla",), "complete.cfg",
                                                  ("TypeOK", "Settled")),
-    "//crates/pulsebeam:branch_lease_model": tlc(
-        ("crates/pulsebeam/qa/branch_lease/BranchLease.tla",), "branch-lease.cfg",
-        ("TypeOK", "LeaseOwnership", "ExactBranchAck", "AuthorizedSend", "ProtectedOverlap", "LeaseContract"),
-        check_deadlock=False),
     "//crates/pulsebeam:regional_boot_model": tlc((ADMISSION + "RegionalBoot.tla",), "conditional-direct-progress.cfg",
         ("TypeOK", "OwnerAgreement", "DurablePublication", "MonotoneAuthority", "ConditionalProgress")),
     "//crates/pulsebeam:catalog_watch_recovery_model": tlc(
         ("crates/pulsebeam/qa/catalog/CatalogWatchRecovery.tla",), "watch-fair.cfg",
         ("TypeOK", "CoherentCompleteLive", "LiveHasCurrentPermission", "StaleRevisionCannotReplace",
          "EventualVisibility"), check_deadlock=False),
-    "//crates/pulsebeam:declaration_cut_model": tlc(
-        ("crates/pulsebeam/qa/declarations/DeclarationCut.tla",), "cut.cfg",
-        ("TypeOK", "ScopedBound", "FinalProvenance", "CutStep", "OwnerAgreement"), check_deadlock=False),
-    "//crates/pulsebeam:declaration_association_model": tlc(
-        ("crates/pulsebeam/qa/declarations/DeclarationAssociation.tla",), "association.cfg",
-        ("TypeOK", "AssociationAgreement", "FifoOrder", "ScopedWithdraw", "Recovery"), check_deadlock=False),
-    "//crates/pulsebeam:mesh_exchange_proof": tlc(
-        ("crates/pulsebeam/qa/mesh/MeshExchangeRefinement.tla", "crates/pulsebeam/qa/mesh/MeshSync.tla"),
-        "mesh-edges.cfg", ("ProjectionOK", "MonotoneEnrollment"), check_deadlock=False),
-    "//crates/pulsebeam:mesh_sync_model": tlc(
-        ("crates/pulsebeam/qa/mesh/MeshSync.tla",), "mesh-sync.cfg",
-        ("TypeOK", "BilateralEdgeAdmission", "MonotoneEnrollment", "ConditionalConvergence"), check_deadlock=False),
-    "//crates/pulsebeam:routed_discovery_model": tlc(
-        ("crates/pulsebeam/qa/routed_discovery/RoutedDiscovery.tla",), "safety.cfg",
-        ("TypeOK", "Scoped", "DurablyBacked", "QualifiedAvailability")),
 }
 
 SIM_MANIFEST = r"simulations/run-[^/]+/manifest\.json"

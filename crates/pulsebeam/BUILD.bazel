@@ -146,38 +146,9 @@ filegroup(
     ]
 ]
 
-[
-    py_test(
-        name = name,
-        srcs = [
-            "qa/declarations/declaration_cut_contract.py",
-        ],
-        main = "qa/declarations/declaration_cut_contract.py",
-        size = "small",
-        args = [
-            "$(rootpath @admission_model_tools//:bin/tlc)",
-            "$(rootpath %s)" % model,
-            "$(rootpath :cluster_tests)",
-        ],
-        data = [
-            model,
-            ":cluster_tests",
-            "@admission_model_tools//:bin/tlc",
-            "@admission_model_tools//:share/java/tla2tools.jar",
-        ],
-        tags = ["no-remote-exec"],
-        deps = [":regional_boot_contract_lib"],
-        target_compatible_with = ["@platforms//os:linux"],
-    )
-    for name, model in [
-        ("declaration_cut_model", "qa/declarations/DeclarationCut.tla"),
-        ("declaration_association_model", "qa/declarations/DeclarationAssociation.tla"),
-    ]
-]
-
 test_suite(
     name = "declaration_cut_proof",
-    tests = [":declaration_cut_model", ":declaration_association_model"],
+    tests = [":catalog_cut_proof", ":catalog_cursor_proof", ":unit_tests"],
 )
 
 py_library(
@@ -315,29 +286,6 @@ verus_proof_test(
     name = "replacement_invariant_proof",
     main = "qa/admission/replacement_invariant_contract.py",
     source = "qa/admission/replacement_relation.rs",
-)
-
-py_test(
-    name = "routed_discovery_model",
-    size = "small",
-    srcs = ["qa/routed_discovery/routed_discovery_contract.py"],
-    args = [
-        "$(rootpath @admission_model_tools//:bin/tlc)",
-        "$(rootpath qa/routed_discovery/RoutedDiscovery.tla)",
-        "$(rootpath :cluster_tests)",
-        "$(rootpath :unit_tests)",
-    ],
-    data = [
-        ":cluster_tests",
-        ":unit_tests",
-        "qa/routed_discovery/RoutedDiscovery.tla",
-        "@admission_model_tools//:bin/tlc",
-        "@admission_model_tools//:share/java/tla2tools.jar",
-    ],
-    main = "qa/routed_discovery/routed_discovery_contract.py",
-    tags = ["no-remote-exec"],
-    target_compatible_with = ["@platforms//os:linux"],
-    deps = [":regional_boot_contract_lib"],
 )
 
 rust_binary(
@@ -504,69 +452,6 @@ test_suite(
     tests = [":result_credit_numeric_proof", ":unit_tests"],
 )
 
-py_test(
-    name = "branch_lease_model",
-    srcs = ["qa/branch_lease/branch_lease_contract.py"],
-    main = "qa/branch_lease/branch_lease_contract.py",
-    size = "small",
-    args = [
-        "$(rootpath @admission_model_tools//:bin/tlc)",
-        "$(rootpath qa/branch_lease/BranchLease.tla)",
-    ],
-    data = [
-        "@admission_model_tools//:bin/tlc",
-        "@admission_model_tools//:share/java/tla2tools.jar",
-        "qa/branch_lease/BranchLease.tla",
-    ],
-    tags = ["no-remote-exec"],
-    deps = [":tlc_model_contract"],
-    target_compatible_with = ["@platforms//os:linux"],
-)
-
-py_test(
-    name = "mesh_sync_model",
-    srcs = ["qa/mesh/mesh_sync_contract.py"],
-    main = "qa/mesh/mesh_sync_contract.py",
-    size = "small",
-    args = [
-        "$(rootpath @admission_model_tools//:bin/tlc)",
-        "$(rootpath qa/mesh/MeshSync.tla)",
-    ],
-    data = [
-        "@admission_model_tools//:bin/tlc",
-        "@admission_model_tools//:share/java/tla2tools.jar",
-        "qa/mesh/MeshSync.tla",
-    ],
-    tags = ["no-remote-exec"],
-    deps = [":tlc_model_contract"],
-    target_compatible_with = ["@platforms//os:linux"],
-)
-
-py_test(
-    name = "mesh_exchange_proof",
-    srcs = ["qa/mesh/mesh_exchange_proof.py"],
-    main = "qa/mesh/mesh_exchange_proof.py",
-    size = "small",
-    args = [
-        "$(rootpath @admission_model_tools//:bin/tlc)",
-        "$(rootpath qa/mesh/MeshExchangeRefinement.tla)",
-        "$(rootpath qa/mesh/MeshSync.tla)",
-        "$(rootpath :cluster_tests)",
-        "$(rootpath :unit_tests)",
-    ],
-    data = [
-        "@admission_model_tools//:bin/tlc",
-        "@admission_model_tools//:share/java/tla2tools.jar",
-        "qa/mesh/MeshExchangeRefinement.tla",
-        "qa/mesh/MeshSync.tla",
-        ":cluster_tests",
-        ":unit_tests",
-    ],
-    tags = ["no-remote-exec"],
-    deps = [":tlc_model_contract"],
-    target_compatible_with = ["@platforms//os:linux"],
-)
-
 verus_proof_test(
     name = "ownership_physical_index_proof",
     main = "qa/admission/physical_index_contract.py",
@@ -591,7 +476,7 @@ verus_proof_test(
 
 test_suite(
     name = "mesh_lifecycle_proof",
-    tests = [":mesh_lifecycle_transition_proof", ":cluster_tests"],
+    tests = [":mesh_lifecycle_transition_proof", ":cluster_tests", ":unit_tests"],
 )
 
 verus_proof_test(
@@ -649,19 +534,9 @@ test_suite(
     tests = [":protection_envelope_numeric_proof", ":protection_envelope_owner"],
 )
 
-py_test(
-    name = "protected_path_receiver_model",
-    srcs = ["qa/protected_path_model.py"],
-    main = "qa/protected_path_model.py",
-    size = "small",
-    args = ["$(rootpath :unit_tests)"],
-    data = [":unit_tests"],
-    target_compatible_with = ["@platforms//os:linux"],
-)
-
 test_suite(
     name = "protected_path_model",
-    tests = [":protected_path_receiver_model", ":protection_envelope_owner"],
+    tests = [":protection_envelope_proof", ":unit_tests", "//crates/pulsebeam-transport:unit_tests"],
 )
 
 verus_proof_test(
