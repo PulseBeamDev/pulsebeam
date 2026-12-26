@@ -268,6 +268,23 @@ impl Default for NodeBuilder {
 }
 
 impl NodeBuilder {
+    async fn bind_internal(
+        source: Option<ListenerSource>,
+    ) -> Result<Option<internal::InternalContext>> {
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let listener = match source {
+            ListenerSource::Bind(addr) => bind_tcp_listener(addr)
+                .await
+                .context("binding internal metrics")?,
+            ListenerSource::PreBound(listener) => listener,
+        };
+        internal::InternalContext::init(listener)
+            .map(Some)
+            .context("initializing internal server")
+    }
+
     pub fn new() -> Self {
         Self {
             #[cfg(all(test, feature = "transport-conformance"))]
@@ -515,11 +532,17 @@ impl NodeBuilder {
                 let transit = deployment.transit_member.is_some();
                 let prepared = deployment.prepare().await?;
                 if transit {
+                    let internal = Self::bind_internal(self.internal_metrics).await?;
                     let active = prepared.start(options.membership).await?;
-                    return active
-                        .membership
-                        .run_transit(&active.host, shutdown, fabric_event)
-                        .await;
+                    let run =
+                        active
+                            .membership
+                            .run_transit(&active.host, shutdown.clone(), fabric_event);
+                    let Some(ctx) = internal else {
+                        return run.await;
+                    };
+                    pulsebeam_runtime::try_join!(run, ctx.serve_internal_http(shutdown))?;
+                    return Ok(());
                 }
                 return self.run_edge(options.membership, prepared, shutdown).await;
             }
@@ -724,21 +747,7 @@ impl NodeBuilder {
             .await
             .context("initializing the node media clock")?;
         // Register before launching services so they can cache their own metric handles.
-        let internal_ctx = match self.internal_metrics {
-            Some(source) => {
-                let listener = match source {
-                    ListenerSource::Bind(addr) => bind_tcp_listener(addr)
-                        .await
-                        .context("binding internal metrics")?,
-                    ListenerSource::PreBound(l) => l,
-                };
-                Some(
-                    internal::InternalContext::init(listener)
-                        .context("failed to spawn internal server")?,
-                )
-            }
-            None => None,
-        };
+        let internal_ctx = Self::bind_internal(self.internal_metrics).await?;
 
         let spare_core = pulsebeam_runtime::rt::spare_core(workers);
 

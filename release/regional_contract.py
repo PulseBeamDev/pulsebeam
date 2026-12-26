@@ -1,6 +1,7 @@
 """Release-binary scoped admission and active regional media recovery on loopback."""
 
 import argparse
+import base64
 from contextlib import ExitStack, contextmanager
 import json
 import os
@@ -87,38 +88,19 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
     fixture = json.loads(subprocess.check_output(
         [fixture_tool, directory, *map(str, [2] if recovery else fanouts)], env=env, timeout=10,
     ))
-    roles = ["edge", "router"]
-    cert_indices = [0, 1]
-    paths = [directory / f"node-{i}" for i in cert_indices]
-    peers = [(1,), (0,)]
+    # Ownership is a full mesh of application edges. The relay forwards
+    # Fabric traffic only, so losing it must not revoke client admission.
+    peers = [(2,), (2, 3), (0, 1), (1,)] if recovery else [(1,), (0,)]
+    edges = [i for i in range(len(peers)) if i != 2]
+    paths = [directory / f"node-{i}" for i in range(len(peers))]
     policy = directory / "leap-seconds.list"
-    clock_flags = []
-    if recovery:
-        extra = directory / "relay-fixture"
-        extra.mkdir()
-        subprocess.run([fixture_tool, extra], env=env, timeout=10, check=True,
-                       stdout=subprocess.DEVNULL)
-        fixture["receipts"].extend(json.loads(subprocess.check_output(
-            [media_tool, "--relay-fixture-keys", extra], env=env, timeout=10,
-        )))
-        roles += ["router", "edge"]
-        cert_indices += [0, 1]
-        paths += [extra / f"node-{i}" for i in (0, 1)]
-        # Publisher 1 -> relay 2 -> affected 0; publisher 1 -> direct control 3.
-        peers = [(2,), (2, 3), (0, 1), (1,)]
-        # Routed boot discovery requires a qualified local kernel clock. Do not
-        # change the runner's clock or provide a fallback that bypasses admission.
-        policy = Path("/usr/share/zoneinfo/leap-seconds.list")
-        assert policy.is_file(), f"routed boot discovery requires {policy}"
-        clock_flags = ["--unsmeared-utc"]
-    else:
-        # Pinned-peer admission does not require a synchronized discovery clock.
-        policy.write_text("#@ 4500000000\n2272060800 10 # 1972 origin\n2287785600 11 # July 1972\n")
-    ports = reserve_ports(sum(map(len, peers)), regional=True)
-    specs, spare = ports[:len(peers)], iter(ports[len(peers):])
-    links = {(index, peer): spec
-             for index, (adjacent, spec) in enumerate(zip(peers, specs, strict=True))
-             for peer, spec in zip(adjacent, [spec, *(next(spare) for _ in adjacent[1:])], strict=True)}
+    policy.write_text("#@ 4500000000\n2272060800 10 # 1972 origin\n2287785600 11 # July 1972\n")
+    directions = [(i, j) for i, neighbors in enumerate(peers) for j in neighbors]
+    issuers = [(i, j) for i in edges for j in edges if i != j]
+    ports = reserve_ports(len(directions) + len(issuers), regional=True)
+    specs = ports[:len(peers)]
+    links = dict(zip(directions, ports[:len(directions)], strict=True))
+    ownership = dict(zip(issuers, ports[len(directions):], strict=True))
 
     def state(index, name):
         return json.loads((paths[index] / "state" / name).read_text())
@@ -128,20 +110,18 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
         path, ports = paths[index], specs[index]
         log = path / "server.log"
         server_env = dict(env, RUST_LOG="pulsebeam=info" if profile_seconds else (
-            "pulsebeam=info,pulsebeam::control::controller::regional_routing=debug,"
-            "pulsebeam::link::wan_host=debug,pulsebeam::clock=debug"
+            "pulsebeam=info,pulsebeam::cluster=debug"
         ))
         with log.open("ab") as output, subprocess.Popen([
             str(binary), "--config", str(path / "server.toml"), "--data-dir", str(path / "state"),
             "--iface", "lo", "--rtc-port", str(ports["rtc"]), "--utc-policy", str(policy),
             "--http-listen", f"127.0.0.1:{ports['http']}",
             "--internal-listen", f"127.0.0.1:{ports['internal']}",
-            *clock_flags,
         ], cwd=path, env=server_env, stdout=output, stderr=subprocess.STDOUT) as node:
             try:
                 wait_for(node, lambda deadline: (
                     request(ports["internal"], "/healthz", deadline=deadline)[0] == 200
-                    and request(ports["http"], "/api/v1/native/webrtc", deadline=deadline)[0] == 405
+                    and (index not in edges or request(ports["http"], "/api/v1/native/webrtc", deadline=deadline)[0] == 405)
                 ), "internal and signaling listeners did not become live", startup=True)
                 yield node
             except Exception:
@@ -150,7 +130,7 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
                     try:
                         _, metrics, _ = request(ports["internal"], "/metrics")
                         print("\n".join(line for line in metrics.decode().splitlines()
-                                        if line.startswith(("fabric_wan", "regional_", "fabric_rtp"))))
+                                        if line.startswith(("pulsebeam_fabric", "regional_", "fabric_rtp"))))
                     except OSError:
                         pass
                 raise
@@ -169,65 +149,104 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
         with serve(index):
             pass
     ids = [state(index, "membership-state.json")["node_id"] for index in range(len(paths))]
-    members = "\n".join(
-        f'''[[cluster.region_tree.regions.members]]
-        node = "{ids[i]}"
-        generation = 1
-        role = "{roles[i]}"
-        catalog = true
-        boot_key = "{fixture['receipts'][i]}"
-        ''' + (f'media_key = "{fixture["receipts"][i]}"\n' if i == 1 else "")
-        for i in range(len(paths))
-    )
+    roster = f'''[cluster.deployment.fabric.roster]
+    ceiling = 1232
+    namespaces = ["{fixture['registry']['projectId']}/release-roster"]
+    normal_bps = 100000000
+    failover_bps = 100000000
+    interests = 64
+    declarations = 16
+    repair = true
+    gateways = []
+    '''
+    for i, path in enumerate(paths):
+        leaf = base64.urlsafe_b64encode((path / "tls.der").read_bytes()).decode().rstrip("=")
+        roster += f'''
+        [[cluster.deployment.fabric.roster.routers]]
+        id = "{i + 1}"
+        member = "{ids[i]}"
+        edge = {json.dumps(i in edges)}
+        region = 1
+        name = "node-{i}.smoke.test"
+        certificate_der = "{leaf}"
+        '''
+    for i, j in directions:
+        if i > j:
+            continue
+        roster += '''
+        [[cluster.deployment.fabric.roster.links]]
+        session_bps = 100000000
+        feedback_ms = 40
+        feedback_age_ms = 1000
+        setup_ms = 3000
+        active_ssrcs = 4
+        epoch_ssrcs = 8
+        '''
+        for local, remote in ((i, j), (j, i)):
+            end = links[local, remote]
+            roster += f'''
+            [[cluster.deployment.fabric.roster.links.ends]]
+            router = "{local + 1}"
+            tcp = "[::1]:{end['control']}"
+            udp_port = {end['wan']}
+            qualified_payload = 1232
+            egress = 1
+            qualified_bps = 200000000
+            '''
     configs = []
     for index, (path, ports) in enumerate(zip(paths, specs, strict=True)):
         config = path / "server.toml"
         contents = f'''[cluster]
         id = "release-contract"
         topology = "multi_node"
-        boot_admission = true
-        protected_base_stream_bps = 2000000
         advertise_host = "::1"
         [cluster.gossip]
         listen = "[::1]:{ports['gossip']}"
-        [cluster.region_tree]
-        borders = []
-        [[cluster.region_tree.regions]]
-        name = "loopback"
-        {members}
+        [cluster.deployment]
         '''
-        for peer in peers[index]:
-            local, remote = links[index, peer], links[peer, index]
+        if index in edges:
             contents += f'''
-            [[cluster.adjacency]]
-            listen = "[::1]:{local['wan']}"
+            boot_admission = true
+            [cluster.deployment.ownership]
             local_node = "{ids[index]}"
             local_generation = 1
-            peer_node = "{ids[peer]}"
-            peer_generation = 1
-            peer_endpoint = "[::1]:{remote['wan']}"
             authority_epoch = "01010101010101010101010101010101"
             receipt_key_file = {json.dumps(str(path / 'receipt.pkcs8'))}
-            peer_receipt_key = "{fixture['receipts'][peer]}"
-            protected_egress_bps = 8000000
-            [cluster.adjacency.regional_control]
-            region = "loopback"
-            role = "{roles[index]}"
-            peer_role = "{roles[peer]}"
-            listen = "[::1]:{local['control']}"
-            endpoint = "[::1]:{remote['control']}"
-            peer_name = "node-{cert_indices[peer]}.smoke.test"
-            certificate_pem = {json.dumps(str(path / 'tls.pem'))}
-            private_key_pem = {json.dumps(str(path / 'tls-key.pem'))}
-            peer_ca_pem = {json.dumps(str(paths[peer].parent / 'ca.pem'))}
-            peer_certificate_der = {json.dumps(str(paths[peer] / 'tls.der'))}
             '''
+            for peer in edges:
+                if peer == index:
+                    continue
+                contents += f'''
+                [[cluster.deployment.ownership.peers]]
+                node = "{ids[peer]}"
+                generation = 1
+                receipt_key = "{fixture['receipts'][peer]}"
+                [cluster.deployment.ownership.peers.tls]
+                listen = "[::1]:{ownership[index, peer]['control']}"
+                endpoint = "[::1]:{ownership[peer, index]['control']}"
+                peer_name = "node-{peer}.smoke.test"
+                certificate_pem = {json.dumps(str(path / 'tls.pem'))}
+                private_key_pem = {json.dumps(str(path / 'tls-key.pem'))}
+                peer_ca_pem = {json.dumps(str(directory / 'ca.pem'))}
+                peer_certificate_der = {json.dumps(str(paths[peer] / 'tls.der'))}
+                '''
+        else:
+            contents += f'transit_member = "{ids[index]}"\n'
+        contents += f'''
+        [[cluster.deployment.fabric.credentials]]
+        router = "{index + 1}"
+        certificate_pem = {json.dumps(str(path / 'tls.pem'))}
+        private_key_pem = {json.dumps(str(path / 'tls-key.pem'))}
+        peer_ca_pem = {json.dumps(str(directory / 'ca.pem'))}
+        {roster}
+        '''
         config.write_text(contents)
         configs.append(contents)
-        subprocess.run([
-            str(binary), "--config", str(config), "--data-dir", str(path / "state"),
-            "--enroll-regional-boots",
-        ], cwd=path, env=env, timeout=10, check=True)
+        if index in edges:
+            subprocess.run([
+                str(binary), "--config", str(config), "--data-dir", str(path / "state"),
+                "--enroll-regional-boots",
+            ], cwd=path, env=env, timeout=10, check=True)
 
     def bootstrap(*, room="release-roster", authenticated=True):
         port = specs[0]["http"]
@@ -257,7 +276,7 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
 
     def peer_ready():
         status, metrics, _ = request(specs[0]["internal"], "/metrics")
-        return status == 200 and b'regional_control_boot_slots{kind="direct",state="available"} 1' in metrics
+        return status == 200 and b"pulsebeam_fabric_sessions_live 1" in metrics.splitlines()
 
     def peer_floor(index=0, peer=1):
         floors = dict(state(index, "regional-generations.json")["floors"])
@@ -265,7 +284,8 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
         return (floor["generation"], floor["source"]["direct"]["media_leaf"])
 
     if recovery:
-        return active_relay_recovery(serve, specs, ids, peer_floor, media_tool, directory, env, fixture, bootstrap)
+        return active_relay_recovery(serve, specs, ids, lambda: state(2, "membership-state.json")["generation"],
+                                     media_tool, directory, env, fixture, bootstrap)
 
     with serve(0) as first:
         assert bootstrap(authenticated=False) == 401
@@ -311,7 +331,7 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
                 assert sample["exit"] == 0, f"clients failed at fanout {fanout}"
 
 
-def active_relay_recovery(serve, specs, ids, peer_floor, media_tool, directory, env, fixture, bootstrap):
+def active_relay_recovery(serve, specs, ids, relay_generation, media_tool, directory, env, fixture, bootstrap):
     def url(index):
         return f"http://127.0.0.1:{specs[index]['http']}"
 
@@ -319,11 +339,9 @@ def active_relay_recovery(serve, specs, ids, peer_floor, media_tool, directory, 
         status, metrics, _ = request(specs[index]["internal"], "/metrics")
         return status == 200 and expected.encode() in metrics.splitlines()
 
-    def boot_ready():
-        return all(metric_at(index, f'regional_control_boot_slots{{kind="direct",state="available"}} {count}')
-                   for index, count in enumerate((1, 2, 2, 1))) and metric_at(
-            0, 'regional_control_boot_slots{kind="routed",state="available"} 2',
-        )
+    def connected():
+        return all(metric_at(index, f"pulsebeam_fabric_sessions_live {count}")
+                   for index, count in enumerate((1, 2, 2, 1)))
 
     def wait_marker(witness, name, timeout):
         deadline = time.monotonic() + timeout
@@ -340,17 +358,17 @@ def active_relay_recovery(serve, specs, ids, peer_floor, media_tool, directory, 
     clients = {"tokens": wave["tokens"],
                "recovery": {"direct": url(3), "coordination": str(coordination)}}
     with ExitStack() as stack:
-        affected, origin, direct = (stack.enter_context(serve(index)) for index in (0, 1, 3))
+        affected = stack.enter_context(serve(0))
         assert bootstrap(authenticated=False) == 401
         assert bootstrap() == 503
+        origin, direct = (stack.enter_context(serve(index)) for index in (1, 3))
+        wait_for(affected, lambda: bootstrap() == 201, "ownership admission depended on a transit router")
         relay = stack.enter_context(serve(2))
-        wait_for(affected, lambda: metric_at(0, "regional_boot_discovery_clock_qualified 1"),
-                 "routed boot discovery requires a synchronized kernel UTC/TAI clock on the local runner")
-        wait_for(affected, boot_ready, "the only relay path and the direct control were not boot-admitted")
+        wait_for(affected, connected, "relay and direct Fabric sessions did not activate")
         status = bootstrap()
         assert status == 201, status
         assert bootstrap(room="out-of-scope") == 403
-        prior = [peer_floor(index, 2) for index in (0, 1)]
+        prior = relay_generation()
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as witness:
             try:
                 witness.stdin.write(json.dumps(clients))
@@ -366,14 +384,8 @@ def active_relay_recovery(serve, specs, ids, peer_floor, media_tool, directory, 
                 restart_ms = round((time.monotonic() - started) * 1000)
                 restarted = stack.enter_context(serve(2))
 
-                def restored():
-                    return boot_ready() and all(
-                        generation == old_generation + 1 and len(pin) == len(old_pin) == 32 and pin != old_pin
-                        for (generation, pin), (old_generation, old_pin) in
-                        zip((peer_floor(index, 2) for index in (0, 1)), prior, strict=True)
-                    )
-
-                wait_for(restarted, restored, "route did not admit the next relay boot on both sides")
+                wait_for(restarted, lambda: connected() and relay_generation() == prior + 1,
+                         "fresh relay boot did not restore both Fabric sessions")
                 eligible_ms = round((time.monotonic() - started) * 1000)
                 (coordination / "restored").touch()
                 stdout, _ = witness.communicate(timeout=40)
@@ -381,7 +393,7 @@ def active_relay_recovery(serve, specs, ids, peer_floor, media_tool, directory, 
             finally:
                 stop(witness)
         cleanup = time.monotonic()
-        wait_for_cleanup([affected, origin, restarted, direct], specs)
+        wait_for_cleanup([affected, origin, direct], [specs[i] for i in (0, 1, 3)])
         return {
             "scope": "installed local Linux x86_64 loopback only", "outcome": "interrupted_then_reacquired",
             "topology": {"origin": ids[1], "relay": ids[2], "affected": ids[0], "direct": ids[3],
@@ -389,8 +401,8 @@ def active_relay_recovery(serve, specs, ids, peer_floor, media_tool, directory, 
                          "alternate_routed_path": False},
             "relay_restart": {"clock": "host monotonic milliseconds since relay stop requested",
                               "stopped_ms": stopped_ms, "restart_requested_ms": restart_ms,
-                              "qualified_ms": eligible_ms, "prior_generation": prior[0][0],
-                              "recovered_generation": peer_floor(0, 2)[0]},
+                              "qualified_ms": eligible_ms, "prior_generation": prior,
+                              "recovered_generation": relay_generation()},
             "media": json.loads(stdout),
             "cleanup_seconds": time.monotonic() - cleanup,
         }

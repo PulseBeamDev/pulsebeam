@@ -152,11 +152,13 @@ pub struct SessionLimits {
 struct Lease<'a, E: FnMut(Result<Updates, Error>)> {
     owner: &'a RefCell<Routing>,
     key: SessionKey,
+    live: metrics::Gauge,
     emit: E,
 }
 
 impl<E: FnMut(Result<Updates, Error>)> Drop for Lease<'_, E> {
     fn drop(&mut self) {
+        self.live.decrement(1.0);
         let updates = self
             .owner
             .borrow_mut()

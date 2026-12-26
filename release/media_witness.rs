@@ -1,9 +1,4 @@
-use std::{
-    cell::RefCell,
-    fs, io,
-    path::Path,
-    time::Duration,
-};
+use std::{cell::RefCell, fs, io, path::Path, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use pulsebeam_agent_native::agent_core::{
@@ -13,7 +8,6 @@ use pulsebeam_agent_native::{
     Agent, Config, DecodedVideoObserver, Host, I420Frame, InputFrame, MediaStreamUpdate,
     OutputFrame, ReceiveMode, RemoteMedia, Subscription,
 };
-use pulsebeam_auth::keys::ApiSigningKey;
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinSet, time::Instant};
 
@@ -40,21 +34,6 @@ struct Recovery {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if let [mode, directory] = args.as_slice()
-        && mode == "--relay-fixture-keys"
-    {
-        let mut receipts = Vec::new();
-        for index in 0..2 {
-            let key = ApiSigningKey::from_seed([71 + index; 32]);
-            fs::write(
-                Path::new(directory).join(format!("node-{index}/receipt.pkcs8")),
-                key.to_secret_string(),
-            )?;
-            receipts.push(key.public_key());
-        }
-        println!("{}", json!(receipts));
-        return Ok(());
-    }
     let [source, destination, metrics, seconds, publisher_id]: [String; 5] =
         args.try_into().map_err(|_| {
             anyhow::anyhow!("expected three endpoints, sample seconds, and a publisher ID")
@@ -248,7 +227,7 @@ async fn decoded(
             reports.push(report);
             subscriptions.push(subscription);
         }
-        check_unprotected(metrics).await?;
+        check_single_session(metrics).await?;
         anyhow::Ok(reports)
     };
     tokio::select! {
@@ -447,9 +426,7 @@ impl RecoveryTiming {
     fn callback_report(&mut self, limit: usize) -> [Value; 2] {
         self.callbacks.each_mut().map(|rx| {
             // Snapshot the backlog so reporting finishes even while callbacks arrive.
-            let entries: Vec<_> = (0..rx.len())
-                .map_while(|_| rx.try_recv().ok())
-                .collect();
+            let entries: Vec<_> = (0..rx.len()).map_while(|_| rx.try_recv().ok()).collect();
             json!(&entries[entries.len().saturating_sub(limit)..])
         })
     }
@@ -745,7 +722,7 @@ async fn next_frame(remote: &RemoteMedia) -> Result<()> {
     }
 }
 
-async fn check_unprotected(endpoint: &str) -> Result<()> {
+async fn check_single_session(endpoint: &str) -> Result<()> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(2))
@@ -757,12 +734,11 @@ async fn check_unprotected(endpoint: &str) -> Result<()> {
         .error_for_status()?
         .text()
         .await?;
-    for state in ["degraded", "protected"] {
-        let expected = format!("regional_media_protection_sources{{state=\"{state}\"}} 0");
-        ensure!(
-            report.lines().any(|line| line == expected),
-            "expected {expected} during live decode with only one route"
-        );
-    }
+    ensure!(
+        report
+            .lines()
+            .any(|line| line == "pulsebeam_fabric_sessions_live 1"),
+        "expected one authenticated neighbor during live decode"
+    );
     Ok(())
 }

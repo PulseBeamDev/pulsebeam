@@ -133,7 +133,14 @@ impl Routing {
             router.endpoints.insert(key, endpoint.clone());
             (key, updates)
         };
-        let mut lease = Lease { owner, key, emit };
+        let live = metrics::gauge!("pulsebeam_fabric_sessions_live");
+        live.increment(1.0);
+        let mut lease = Lease {
+            owner,
+            key,
+            live,
+            emit,
+        };
         // The lease must already exist if projection or replay fails.
         let initial = {
             let mut router = owner.borrow_mut();

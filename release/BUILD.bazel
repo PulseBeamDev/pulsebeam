@@ -145,7 +145,6 @@ rust_binary(
     testonly = True,
     deps = [
         "//agents/pulsebeam-agent-native",
-        "//crates/pulsebeam-auth",
         "@crates//:anyhow",
         "@crates//:reqwest",
         "@crates//:serde",

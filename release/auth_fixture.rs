@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::write(fixture.join("ca.pem"), ca.self_signed(&ca_key)?.pem())?;
     let issuer = Issuer::from_params(&ca, ca_key);
     let mut receipts = Vec::new();
-    for node in 0..2 {
+    for node in 0..4 {
         let path = fixture.join(format!("node-{node}"));
         fs::create_dir(&path)?;
         let mut params = CertificateParams::new(vec![format!("node-{node}.smoke.test")])?;
