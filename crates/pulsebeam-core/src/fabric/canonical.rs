@@ -354,17 +354,8 @@ impl Binding {
         budget: Budget,
         bytes: Bytes,
     ) -> Result<(OwnedPacket, Transmission), WireError> {
-        self.decode_image(budget, &bytes, |payload| bytes.slice_ref(payload))
-    }
-
-    pub(super) fn decode_image(
-        self,
-        budget: Budget,
-        bytes: &[u8],
-        retain: impl FnOnce(&[u8]) -> Bytes,
-    ) -> Result<(OwnedPacket, Transmission), WireError> {
-        let (original, tx) = self.decode(budget, bytes)?;
-        let mut packet = original.image(retain(original.payload))?;
+        let (original, tx) = self.decode(budget, &bytes)?;
+        let mut packet = original.image(bytes.slice_ref(original.payload))?;
         let protected = u16::try_from(bytes.len().strict_add(SRTP_GCM_TAG_BYTES))
             .map_err(|_| WireError::Oversize)?;
         packet.wan_received_bytes = std::num::NonZeroU16::new(protected);

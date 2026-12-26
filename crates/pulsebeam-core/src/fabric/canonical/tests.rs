@@ -13,6 +13,90 @@ mod vectors;
 use vectors::{BARE, IMAGE, LONG, RTX};
 
 #[test]
+fn peer_binding_carries_source_gaps_without_spending_a_hop_sequence() {
+    let route = Binding {
+        profile: Profile::H264,
+        primary: 1,
+        repair: None,
+    };
+    let mut out = [0; 64];
+    for (n, sequence) in [(100, 800), (102, 801), (101, 802)] {
+        let image = crate::fabric::FabricPacket::new(
+            Header {
+                position: crate::fabric::canonical::Position::new(n).unwrap(),
+                timestamp: 42,
+                marker: false,
+                profile: Profile::H264,
+            },
+            &[],
+            [0x61],
+        )
+        .unwrap();
+        let len = route
+            .write(
+                MAX,
+                image.original().unwrap(),
+                Transmission {
+                    sequence,
+                    osn: None,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(len, 25);
+        let (received, hop) = route
+            .decode_owned(MAX, Bytes::copy_from_slice(&out[..len]))
+            .unwrap();
+        assert_eq!(hop.sequence, sequence);
+        assert_eq!(received.header(), image.header());
+        assert_eq!(received.wan_received_bytes().unwrap().get(), 41);
+        assert_eq!(received.payload(), image.payload());
+    }
+}
+
+#[test]
+fn described_input_requires_verified_target_count() {
+    let route = Binding {
+        profile: Profile::Opus,
+        primary: 1,
+        repair: None,
+    };
+    let image = crate::fabric::FabricPacket::new(
+        Header {
+            position: 42u32.into(),
+            timestamp: 42,
+            marker: true,
+            profile: Profile::Opus,
+        },
+        &[Extension {
+            kind: crate::fabric::ExtensionKind::DependencyDescriptor,
+            value: &[0xc0, 0, 42, 0x22, 0x60],
+        }],
+        [0xf8],
+    )
+    .unwrap();
+    let mut out = [0; 64];
+    assert_eq!(image.original(), Err(WireError::ExtensionValue));
+    let image = image.with_target_count(3).unwrap();
+    let tx = Transmission {
+        sequence: 800,
+        osn: None,
+    };
+    assert_eq!(
+        route.write(MAX, image.original().unwrap(), tx, &mut out[..32]),
+        Err(WireError::OutputTooSmall)
+    );
+    let len = route
+        .write(MAX, image.original().unwrap(), tx, &mut out)
+        .unwrap();
+    let (decoded, _) = route
+        .decode_owned(MAX, Bytes::copy_from_slice(&out[..len]))
+        .unwrap();
+    assert_eq!(decoded.dependencies(), image.dependencies());
+    assert_eq!(decoded.payload(), image.payload());
+}
+
+#[test]
 fn local_rtp_clock_projects_from_one_anchor_through_rollover() {
     use std::time::{Duration, Instant};
     let start = Instant::now();

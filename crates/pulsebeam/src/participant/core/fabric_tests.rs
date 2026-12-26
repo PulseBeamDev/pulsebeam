@@ -1521,7 +1521,10 @@ async fn drive_publication_at(
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_publisher() {
     use crate::socket::bindings::FabricRtpFixture;
-    use pulsebeam_core::fabric::{Profile, wan::MediaBinding};
+    use pulsebeam_core::fabric::{
+        Profile,
+        canonical::{Binding, Budget, Transmission},
+    };
     use str0m::media::{Direction, KeyframeRequestKind, MediaKind};
 
     let (mut tx, tx_config, tx_leg, tx_mid, tx_pt) =
@@ -1666,7 +1669,11 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
 
     let frames: Vec<_> = std::iter::from_fn(|| observer.try_receive()).collect();
     assert_eq!(frames.len(), 3);
-    let media_binding = MediaBinding::from_tuple([102, 0, 5, 6, 7, 8], 0).unwrap();
+    let media_binding = Binding {
+        profile: Profile::H264,
+        primary: 0x05060708,
+        repair: None,
+    };
     let mut large_positions = Vec::new();
     for frame in frames {
         let offer = frame.packet;
@@ -1681,12 +1688,22 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
         let mut image = [0; 1174];
         let sequence = 799 + u16::try_from(large_positions.len()).unwrap();
         assert_eq!(
-            media_binding.write(sequence, &offer.image, &mut image),
+            media_binding.write(
+                Budget::MAX,
+                offer.image.original().unwrap(),
+                Transmission {
+                    sequence,
+                    osn: None
+                },
+                &mut image
+            ),
             Ok(1174)
         );
         assert_eq!(image[0..2], [0x90, 0xe6]);
-        let (hop, decoded) = media_binding.decode(&image).unwrap();
-        assert_eq!(hop, sequence);
+        let (decoded, hop) = media_binding
+            .decode_owned(Budget::MAX, bytes::Bytes::copy_from_slice(&image))
+            .unwrap();
+        assert_eq!(hop.sequence, sequence);
         assert_eq!(decoded.header().position.get(), offer.position);
         assert!(decoded.same_content(&offer.image));
     }

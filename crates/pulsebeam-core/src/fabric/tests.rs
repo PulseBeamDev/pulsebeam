@@ -40,7 +40,7 @@ fn source_content_includes_timestamp_and_full_position() {
 
 #[test]
 fn only_verified_dependency_metadata_crosses_the_peer_boundary() {
-    use std::num::NonZeroU32;
+    use canonical::{Binding, Budget, Transmission};
 
     // The constructor sorts the reversed input before RTP projection.
     // Profile masks below are independent of the production registry lookup.
@@ -100,11 +100,22 @@ fn only_verified_dependency_metadata_crosses_the_peer_boundary() {
                     let source = source
                         .with_target_count(if described { 3 } else { 0 })
                         .unwrap();
-                    let window =
-                        wan::MediaBinding::new(profile, 3, NonZeroU32::MIN, mask << 2).unwrap();
-                    let len = window.write(800, &source, &mut rtp).unwrap();
-                    let (received, image) = window.decode(&rtp[..len]).unwrap();
-                    assert_eq!(received, 800);
+                    let binding = Binding {
+                        profile,
+                        primary: 1,
+                        repair: None,
+                    };
+                    let tx = Transmission {
+                        sequence: 800,
+                        osn: None,
+                    };
+                    let len = binding
+                        .write(Budget::MAX, source.original().unwrap(), tx, &mut rtp)
+                        .unwrap();
+                    let (image, received) = binding
+                        .decode_owned(Budget::MAX, bytes::Bytes::copy_from_slice(&rtp[..len]))
+                        .unwrap();
+                    assert_eq!(received.sequence, 800);
                     assert_eq!(image.header(), header);
                     assert_eq!(image.payload(), payload);
                     assert_eq!(image.dependencies(), source.dependencies());
@@ -116,7 +127,9 @@ fn only_verified_dependency_metadata_crosses_the_peer_boundary() {
                     );
                     assert_eq!(
                         len + SRTP_GCM_TAG_BYTES,
-                        wan::MediaBinding::protected_len(&source).unwrap()
+                        Budget::MAX
+                            .protected_len(source.dependencies().unwrap(), payload.len(), false)
+                            .unwrap()
                     );
                 }
             }

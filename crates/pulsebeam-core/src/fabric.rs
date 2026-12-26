@@ -176,8 +176,6 @@ pub enum WireError {
     ExtensionProfile,
     #[error("invalid Fabric extension value")]
     ExtensionValue,
-    #[error("packet envelope does not match the installed WAN binding")]
-    MediaBinding,
     #[error("output buffer too small for Fabric image")]
     OutputTooSmall,
 }
@@ -453,7 +451,6 @@ impl Form {
 
 pub mod canonical;
 pub mod media_source;
-pub mod wan;
 
 #[cfg(test)]
 mod tests;
