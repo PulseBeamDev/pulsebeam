@@ -6,7 +6,6 @@ mod srtcp_tx;
 mod write;
 
 use index::Counter;
-use write::{Dropped, Handoff, SocketOutcome};
 
 #[kani::proof]
 fn srtcp_write() {
@@ -98,45 +97,27 @@ fn wan_distinct() {
 
 #[kani::proof]
 fn wan_handoff() {
-    // An opaque pending identity and typed submission result, never bytes of a datagram.
-    let pending: u64 = kani::any();
     let wire_len: usize = kani::any();
     let bytes: usize = kani::any();
     let kind: u8 = kani::any();
-    let outcome = match kind {
-        0 => SocketOutcome::Accepted { bytes },
-        1 => SocketOutcome::AcceptedEct0 { bytes },
-        2 => SocketOutcome::WouldBlock,
-        3 => SocketOutcome::Failed,
-        4 => SocketOutcome::Mtu,
-        _ => SocketOutcome::Unknown,
-    };
-    let exact = kind < 2 && bytes == wire_len;
-    let correct = match write::finish(pending, wire_len, outcome) {
-        Handoff::Accepted(receipt) => {
-            exact && receipt.bytes() == wire_len && receipt.ect0() == (kind == 1)
-        }
-        Handoff::Retry(same) => kind == 2 && same == pending,
-        Handoff::Dropped(reason) => match reason {
-            Dropped::Uncertain => (kind < 2 && !exact) || kind > 4,
-            Dropped::Failed => kind == 3,
-            Dropped::Mtu => kind == 4,
-            Dropped::Stale => false,
-        },
-    };
-    kani::cover!(exact && kind == 0, "WAN exact unmarked write requested");
-    kani::cover!(exact && kind == 1, "WAN exact ECT0 write requested");
-    kani::cover!(kind < 2 && bytes < wire_len, "WAN short write requested");
+    let result = if kind == 0 { Ok(bytes) } else { Err(kind) };
+    let count = write::single(result, wire_len, || 0);
+    kani::cover!(kind == 0 && bytes == wire_len, "WAN exact write requested");
+    kani::cover!(kind == 0 && bytes < wire_len, "WAN short write requested");
     kani::cover!(
-        kind < 2 && bytes > wire_len,
+        kind == 0 && bytes > wire_len,
         "WAN over-counted write requested"
     );
-    kani::cover!(kind == 2, "WAN definite zero requested");
-    kani::cover!(kind == 3, "WAN failure requested");
-    kani::cover!(kind == 4, "WAN MTU refusal requested");
-    kani::cover!(kind > 4, "WAN uncertain write requested");
+    kani::cover!(kind != 0, "WAN socket error requested");
     assert!(
-        correct,
-        "WAN only exact success commits and only definite zero returns the same pending item"
+        count
+            == if kind != 0 {
+                Err(kind)
+            } else if bytes == wire_len {
+                Ok(1)
+            } else {
+                Err(0)
+            },
+        "WAN only exact success counts a datagram and all socket errors survive"
     );
 }

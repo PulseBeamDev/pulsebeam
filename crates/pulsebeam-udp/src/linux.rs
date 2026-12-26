@@ -321,20 +321,16 @@ impl Socket {
                         Some(&address),
                     )
                 };
-                match (pktinfo.as_ref(), ecn.as_ref()) {
+                let written = match (pktinfo.as_ref(), ecn.as_ref()) {
                     (Some(pktinfo), Some(ecn)) => send(&[*pktinfo, *ecn]),
                     (Some(control), None) | (None, Some(control)) => {
                         send(std::slice::from_ref(control))
                     }
                     (None, None) => send(&[]),
                 }
-                .map_err(io::Error::from)
-                .and_then(|bytes| {
-                    if bytes == entry.payload.len() {
-                        Ok(1)
-                    } else {
-                        Err(io::ErrorKind::WriteZero.into())
-                    }
+                .map_err(io::Error::from);
+                crate::write::single(written, entry.payload.len(), || {
+                    io::ErrorKind::WriteZero.into()
                 })
             };
             let mut attempted = false;

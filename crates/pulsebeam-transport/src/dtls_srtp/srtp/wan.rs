@@ -1,81 +1,20 @@
-//! Fabric WAN protection for one authenticated DTLS-SRTP key epoch.
-//!
-//! This does not select a carrier, authorize a route, qualify a path, or submit
-//! to a socket. The association owner must retire all windows with the epoch.
+//! Fabric SRTP state belongs to exactly one authenticated TLS session.
 
 use std::{collections::BTreeMap, num::NonZeroU32};
 
-use pulsebeam_core::packet::RtcpCompound;
-
-mod app;
-mod capability;
 pub mod fabric;
-mod feedback;
-pub mod handoff;
 mod index;
-pub mod path;
-pub mod session;
-mod write;
 
 use self::index::Counter;
 use super::{
-    CryptoProvider, KeyingMaterial, ReplayLimits, RtpHeaderFacts, SrtpError, SrtpLayer,
-    SrtpProfile, decrypt_rtp,
+    KeyingMaterial, ReplayLimits, RtpHeaderFacts, SrtpError, SrtpLayer, SrtpProfile, decrypt_rtp,
 };
 use pulsebeam_core::{rtp_serial::extend_u16, rtp_window::Receipts};
 
 pub use pulsebeam_core::fabric::canonical::Budget as PacketBudget;
 pub const MAX_DATAGRAM_BYTES: usize = pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES as usize;
-const BOOTSTRAP_BYTES: usize = 1200;
 const RTP_TAG_BYTES: usize = 16;
 const RTCP_TRAILER_BYTES: usize = 20;
-
-/// The top four SSRCs are reserved across both primary and repair namespaces.
-pub const MAX_MEDIA_SSRC: u32 = u32::MAX - 4;
-
-#[derive(Clone, Copy)]
-struct Senders {
-    control: NonZeroU32,
-    reporter: NonZeroU32,
-}
-
-impl Senders {
-    const CLIENT: Self = Self {
-        control: NonZeroU32::MAX,
-        reporter: NonZeroU32::new(u32::MAX - 1).unwrap(),
-    };
-    const SERVER: Self = Self {
-        control: NonZeroU32::new(u32::MAX - 2).unwrap(),
-        reporter: NonZeroU32::new(u32::MAX - 3).unwrap(),
-    };
-
-    fn check_header(self, bytes: &[u8]) -> Result<(), Error> {
-        let [_, kind, _, _, a, b, c, d, ..] = bytes else {
-            return Err(SrtpError::InvalidPacket.into());
-        };
-        let expected = match kind {
-            204 => self.control,
-            205 | 206 => self.reporter,
-            _ => return Err(SrtpError::InvalidPacket.into()),
-        };
-        if u32::from_be_bytes([*a, *b, *c, *d]) != expected.get() {
-            return Err(Error::Binding);
-        }
-        Ok(())
-    }
-
-    fn check_compound(self, plaintext: &[u8]) -> Result<(), Error> {
-        let invalid = |_| SrtpError::InvalidPacket;
-        for packet in RtcpCompound::parse(plaintext).map_err(invalid)? {
-            let packet = packet.map_err(invalid)?;
-            self.check_header(packet.as_bytes())?;
-            if packet.packet_type() == 204 && packet.as_bytes().len() != plaintext.len() {
-                return Err(Error::Binding);
-            }
-        }
-        Ok(())
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Direction {
@@ -102,182 +41,6 @@ pub enum Error {
 impl From<SrtpError> for Error {
     fn from(value: SrtpError) -> Self {
         Self::Protection(value)
-    }
-}
-
-struct SendRoute {
-    ssrc: u32,
-    spent: Option<u64>,
-}
-
-pub struct Protector {
-    crypto: SrtpLayer,
-    local: Senders,
-    remote: Senders,
-    send: Windows,
-    receive: Windows,
-    limits: Limits,
-}
-
-impl Protector {
-    /// Consume the authenticated exporter output from the configured Fabric WAN
-    /// association. Do not recreate the protector on a path change.
-    pub fn from_dtls_exporter(
-        exporter: pulsebeam_dtls::KeyingMaterial,
-        profile: pulsebeam_dtls::SrtpProfile,
-        role: pulsebeam_dtls::Role,
-        limits: Limits,
-    ) -> Result<Self, Error> {
-        if profile != pulsebeam_dtls::SrtpProfile::AEAD_AES_256_GCM {
-            return Err(SrtpError::UnsupportedProfile.into());
-        }
-        Self::new(
-            &exporter,
-            SrtpProfile::AEAD_AES_256_GCM,
-            role == pulsebeam_dtls::Role::Client,
-            &str0m::crypto::from_feature_flags(),
-            limits,
-        )
-    }
-
-    fn new(
-        exporter: &[u8],
-        profile: SrtpProfile,
-        active: bool,
-        provider: &CryptoProvider,
-        limits: Limits,
-    ) -> Result<Self, Error> {
-        if profile != SrtpProfile::AEAD_AES_256_GCM {
-            return Err(SrtpError::UnsupportedProfile.into());
-        }
-        if exporter.len() != profile.keying_material_len() {
-            return Err(SrtpError::InvalidPacket.into());
-        }
-        if limits.active_bindings == 0 || limits.active_bindings > limits.epoch_bindings {
-            return Err(Error::Binding);
-        }
-        Ok(Self {
-            local: if active {
-                Senders::CLIENT
-            } else {
-                Senders::SERVER
-            },
-            remote: if active {
-                Senders::SERVER
-            } else {
-                Senders::CLIENT
-            },
-            crypto: SrtpLayer::new(
-                KeyingMaterial::new(exporter),
-                profile,
-                active,
-                provider,
-                ReplayLimits {
-                    rtp_bytes: 0,
-                    rtcp_bytes: 2 * super::RTCP_REPLAY_STATE_BYTES,
-                },
-                0,
-            )?,
-            send: Windows::default(),
-            receive: Windows::default(),
-            limits,
-        })
-    }
-
-    pub fn install(&mut self, direction: Direction, ssrc: NonZeroU32) -> Result<(), Error> {
-        if ssrc.get() > MAX_MEDIA_SSRC {
-            return Err(Error::Binding);
-        }
-        let limits = self.limits;
-        self.windows(direction).install(ssrc, direction, limits)
-    }
-
-    pub fn retire(&mut self, direction: Direction, ssrc: NonZeroU32) {
-        self.windows(direction).retire(ssrc);
-    }
-
-    fn windows(&mut self, direction: Direction) -> &mut Windows {
-        match direction {
-            Direction::Send => &mut self.send,
-            Direction::Receive => &mut self.receive,
-        }
-    }
-
-    fn seal_rtp(&mut self, plaintext: &mut [u8]) -> Result<(Vec<u8>, u64), Error> {
-        let layout = self
-            .crypto
-            .rtp_layout(plaintext.len())?
-            .check_limit(Some(self.limits.packet_budget.bytes()))?;
-        let ssrc = rtp_header(plaintext, 0)?.ssrc;
-        let Some(Stream::Send { counter, .. }) = self.send.active_mut(ssrc) else {
-            return Err(Error::Binding);
-        };
-        self.crypto.reserve_output(layout)?;
-        // Spend before AEAD, even if protection or local submission fails.
-        let index = counter.spend().ok_or(Error::Exhausted)?;
-        let [.., hi, lo] = index.to_be_bytes();
-        plaintext
-            .get_mut(2..4)
-            .ok_or(Error::Binding)?
-            .copy_from_slice(&[hi, lo]);
-        Ok((self.crypto.seal_rtp(plaintext, index)?, index))
-    }
-
-    #[cfg(test)]
-    fn open_rtp(&mut self, sealed: &[u8]) -> Result<Vec<u8>, Error> {
-        if sealed.len() > self.limits.packet_budget.bytes() {
-            return Err(SrtpError::OutputTooLarge.into());
-        }
-        self.open_parsed_rtp(sealed, &rtp_header(sealed, RTP_TAG_BYTES)?)
-            .map(|(_, clear)| clear)
-    }
-
-    fn open_parsed_rtp(
-        &mut self,
-        sealed: &[u8],
-        header: &RtpHeaderFacts<'_>,
-    ) -> Result<(u64, Vec<u8>), Error> {
-        self.receive
-            .admit_receive(header.ssrc, header.sequence, |index| {
-                decrypt_rtp(&mut self.crypto.rx, sealed, header, index)
-            })
-    }
-
-    fn rtcp_limit(&self, packet: &[u8]) -> usize {
-        if matches!(packet, [0x82, 204, ..]) {
-            self.limits.packet_budget.bytes()
-        } else {
-            BOOTSTRAP_BYTES.min(self.limits.packet_budget.bytes())
-        }
-    }
-
-    fn seal_rtcp(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
-        self.local.check_compound(plaintext)?;
-        let layout = self
-            .crypto
-            .rtcp_layout(plaintext.len())?
-            .check_limit(Some(self.rtcp_limit(plaintext)))?;
-        self.crypto.reserve_output(layout)?;
-        Ok(self.crypto.seal_rtcp(plaintext)?)
-    }
-
-    fn open_rtcp(&mut self, sealed: &[u8]) -> Result<(Vec<u8>, u32), Error> {
-        if sealed.len() > self.rtcp_limit(sealed) {
-            return Err(SrtpError::OutputTooLarge.into());
-        }
-        if sealed.len() < 8 + RTCP_TRAILER_BYTES {
-            return Err(SrtpError::InvalidPacket.into());
-        }
-        let (_, index) = sealed.split_last_chunk().ok_or(SrtpError::InvalidPacket)?;
-        let index = u32::from_be_bytes(*index);
-        if index & 0x8000_0000 == 0 {
-            return Err(SrtpError::InvalidPacket.into());
-        }
-        // Reject unknown cleartext senders before they can claim replay storage.
-        self.remote.check_header(sealed)?;
-        let plaintext = self.crypto.unprotect_rtcp(sealed)?;
-        self.remote.check_compound(&plaintext)?;
-        Ok((plaintext, index & 0x7fff_ffff))
     }
 }
 
@@ -343,20 +106,12 @@ impl Windows {
         self.entries.get_mut(&ssrc)?.as_mut()
     }
 
+    #[cfg(test)]
     fn next(&self, ssrc: u32) -> Option<u64> {
         let Stream::Send { counter, .. } = self.entries.get(&ssrc)?.as_ref()? else {
             return None;
         };
         counter.peek()
-    }
-
-    fn sent_index(&self, ssrc: u32, sequence: u16) -> Option<u64> {
-        let Stream::Send { counter, first, .. } = self.entries.get(&ssrc)?.as_ref()? else {
-            return None;
-        };
-        let highest = counter.peek().unwrap_or(1 << 48).checked_sub(1)?;
-        let index = extend_u16(sequence, highest).ok()?;
-        (*first..=highest).contains(&index).then_some(index)
     }
 
     fn received_index(&self, ssrc: u32, sequence: u16) -> Option<u64> {
@@ -415,6 +170,3 @@ fn rtp_header(packet: &[u8], trailer: usize) -> Result<RtpHeaderFacts<'_>, SrtpE
     }
     RtpHeaderFacts::parse(body).map_err(|_| SrtpError::InvalidPacket)
 }
-
-#[cfg(test)]
-mod tests;

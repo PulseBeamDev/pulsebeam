@@ -16,7 +16,7 @@ SOURCES = {
     "harness": "qa/transmit_index_proof.rs",
     "counter": "src/dtls_srtp/srtp/srtcp_tx.rs",
     "index": "src/dtls_srtp/srtp/wan/index.rs",
-    "write": "src/dtls_srtp/srtp/wan/write.rs",
+    "write": "crates/pulsebeam-udp/src/write.rs",
 }
 ASSERTIONS = {
     "srtcp_write": (
@@ -26,7 +26,7 @@ ASSERTIONS = {
     "wan_counter": ("WAN spends only a 48-bit index", "WAN initial SEQ uses the lower half"),
     "wan_distinct": ("WAN advances once and never reuses an index",),
     "wan_handoff": (
-        "WAN only exact success commits and only definite zero returns the same pending item",
+        "WAN only exact success counts a datagram and all socket errors survive",
     ),
 }
 COVERS = {
@@ -38,9 +38,8 @@ COVERS = {
                     "WAN maximal initial entropy requested"),
     "wan_distinct": ("WAN rollover requested", "WAN terminal pair requested"),
     "wan_handoff": (
-        "WAN exact unmarked write requested", "WAN exact ECT0 write requested",
-        "WAN short write requested", "WAN over-counted write requested", "WAN definite zero requested",
-        "WAN failure requested", "WAN MTU refusal requested", "WAN uncertain write requested",
+        "WAN exact write requested", "WAN short write requested",
+        "WAN over-counted write requested", "WAN socket error requested",
     ),
 }
 # Each control modifies one staged shipping leaf in its own Kani invocation.
@@ -132,7 +131,8 @@ def main():
 
     identity = proof_identity(
         owner="//crates/pulsebeam-transport:srtp_transmit_index_numeric_proof", engine="kani",
-        sources={f"crates/pulsebeam-transport/{path}": digests[key] for key, path in SOURCES.items()}
+        sources={(path if key == "write" else f"crates/pulsebeam-transport/{path}"): digests[key]
+                 for key, path in SOURCES.items()}
         | {"crates/pulsebeam-transport/qa/transmit_index_kani.py": sha256(Path(__file__))},
         features=(*FLAGS, TRIPLE, env["RUSTFLAGS"]),
         tools={"kani": "0.68.0", "cbmc": "6.11.0", "rustc": RUSTC, "solver": "cadical"},
@@ -142,7 +142,7 @@ def main():
     )
     write_receipt(receipts, identity,
                   domain="arbitrary u32 SRTCP counts and typed write results; arbitrary WAN index,"
-                  " initial entropy, and typed handoff outcomes; pairs under one fixed transmit owner",
+                  " initial entropy, and scalar UDP results; pairs under one fixed transmit owner",
                   trust=("pinned Kani compiler and CBMC machine model",
                          "owner tests cover the shipping adapter and path wiring; no traffic or encryption is modeled"),
                   cost=cost)

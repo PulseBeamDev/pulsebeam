@@ -138,9 +138,11 @@ impl Socket {
             let Some(entry) = group.first() else {
                 return Ok(0);
             };
-            self.socket
-                .try_send_to(entry.payload, entry.destination)
-                .map(|_| 1)
+            crate::write::single(
+                self.socket.try_send_to(entry.payload, entry.destination),
+                entry.payload.len(),
+                || io::ErrorKind::WriteZero.into(),
+            )
         })
     }
 }

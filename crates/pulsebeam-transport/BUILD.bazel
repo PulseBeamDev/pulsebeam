@@ -87,7 +87,7 @@ standalone_kani_test(
         "harness": "qa/transmit_index_proof.rs",
         "counter": "src/dtls_srtp/srtp/srtcp_tx.rs",
         "index": "src/dtls_srtp/srtp/wan/index.rs",
-        "write": "src/dtls_srtp/srtp/wan/write.rs",
+        "write": "//crates/pulsebeam-udp:src/write.rs",
     },
     deps = ["//tools:kani_runner"],
 )

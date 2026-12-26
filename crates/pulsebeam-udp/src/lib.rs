@@ -87,6 +87,8 @@ mod linux;
 mod portable;
 #[cfg(feature = "sim")]
 pub mod simulation;
+#[cfg(not(feature = "sim"))]
+mod write;
 #[cfg(all(
     target_os = "linux",
     not(any(feature = "sim", feature = "portable-scalar"))
