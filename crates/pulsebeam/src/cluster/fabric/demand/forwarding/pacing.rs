@@ -118,6 +118,8 @@ impl Queue {
                 continue;
             }
             if let Some(wire) = p.permit.submit(packet, now, sessions)? {
+                metrics::histogram!("pulsebeam_fabric_pacing_delay_seconds")
+                    .record(AGE.saturating_sub(p.expires.saturating_duration_since(now)));
                 self.resume = Some(now);
                 return Ok(Some(wire));
             }

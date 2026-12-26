@@ -51,7 +51,21 @@ def wait_for_cleanup(nodes, specs):
         wait_for(node, participants_gone, "publisher or viewer state did not return to baseline")
 
 
+def fabric_totals(specs):
+    # The process and interface counters include client traffic as well.
+    totals = dict.fromkeys(("udp_bytes_total", "primary_packets_total", "sessions_closed_total",
+                           "feedback_age_seconds_count", "feedback_age_seconds_sum",
+                           "pacing_delay_seconds_count", "pacing_delay_seconds_sum"), 0)
+    for ports in specs:
+        status, metrics, _ = request(ports["internal"], "/metrics")
+        assert status == 200
+        for key in totals:
+            totals[key] += sum(metric_values(metrics, "pulsebeam_fabric_" + key))
+    return totals
+
+
 def run_profile(command, clients, nodes, specs, fanout, seconds, env):
+    initial_fabric = fabric_totals(specs)
     before = [process_usage(node) for node in nodes]
     wire_before = loopback_received_bytes()
     start = time.monotonic()
@@ -60,7 +74,8 @@ def run_profile(command, clients, nodes, specs, fanout, seconds, env):
     elapsed = time.monotonic() - start
     wire_bytes = loopback_received_bytes() - wire_before
     after = [process_usage(node) for node in nodes]
-    sample = {"fanout": fanout, "wall_seconds": elapsed, "loopback_received_bytes": wire_bytes,
+    fabric = {key: value - initial_fabric[key] for key, value in fabric_totals(specs).items()}
+    sample = {"fabric": fabric, "fanout": fanout, "wall_seconds": elapsed, "loopback_received_bytes": wire_bytes,
               "processes": [{"baseline_resident_kib": initial["resident_kib"],
                              **{**final, "cpu_seconds": final["cpu_seconds"] - initial["cpu_seconds"]}}
                             for initial, final in zip(before, after)], "exit": result.returncode}
@@ -75,6 +90,8 @@ def run_profile(command, clients, nodes, specs, fanout, seconds, env):
         )
         sample["decode_gaps_over_350_ms"] = sum(viewer.get("gaps_over_350_ms", 0)
                                                 for viewer in sample["viewers"])
+        if sample["viewers_with_first_decode"]:
+            assert fabric["primary_packets_total"] > 0 and fabric["udp_bytes_total"] > 0, fabric
         wait_for_cleanup(nodes, specs)
         sample["cleanup_seconds"] = time.monotonic() - start - elapsed
     print("release profile sample:", json.dumps(sample), flush=True)

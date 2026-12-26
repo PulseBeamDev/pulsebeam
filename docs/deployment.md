@@ -159,7 +159,17 @@ to certificate pins and receipt keys across peers.
 - Check `/healthz` and scrape `pulsebeam_fabric_sessions_live` from
   `/metrics` on the internal listener. After startup, compare the count with
   the expected local neighbor sessions. This measures authenticated sessions,
-  not ownership admission, UDP reachability or viewer quality.
+  not ownership admission, UDP reachability or viewer quality. A rise in
+  `pulsebeam_fabric_sessions_closed_total` counts session exits, including
+  planned replacements. Check the node logs for the cause.
+- Compare changes in `pulsebeam_fabric_primary_packets_total` and
+  `pulsebeam_fabric_udp_bytes_total`. The first counts submitted primary
+  packets. The second includes protected feedback and repairs but excludes
+  IP and UDP headers. Idle sessions still send reports.
+- Check `pulsebeam_fabric_feedback_age_seconds` for elapsed time from a
+  transmission to its correlated feedback. Missing feedback gives no sample.
+  `pulsebeam_fabric_pacing_delay_seconds` covers only deferred primaries that
+  reached protection. Neither measurement is a client playout delay.
 - Pin a publisher and viewers to different edges. Verify discovery while
   idle, decode after subscribing, and continued discovery after the last
   viewer releases. Keep each client's requests on its issuing edge.

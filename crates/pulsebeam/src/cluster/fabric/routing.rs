@@ -159,6 +159,7 @@ struct Lease<'a, E: FnMut(Result<Updates, Error>)> {
 impl<E: FnMut(Result<Updates, Error>)> Drop for Lease<'_, E> {
     fn drop(&mut self) {
         self.live.decrement(1.0);
+        metrics::counter!("pulsebeam_fabric_sessions_closed_total").increment(1);
         let updates = self
             .owner
             .borrow_mut()

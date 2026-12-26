@@ -26,6 +26,9 @@ pub(super) struct Endpoint {
     remote: SocketAddr,
     changed: Notify,
     mtu_failed: Cell<bool>,
+    protected_bytes: metrics::Counter,
+    primary_packets: metrics::Counter,
+    feedback_age: metrics::Histogram,
     pub(super) expires: Cell<Instant>,
     origin: Instant,
 }
@@ -51,6 +54,9 @@ impl Endpoint {
             remote: SocketAddr::new(policy.remote.ip(), policy.peer.udp_port.get()),
             changed: Notify::new(),
             mtu_failed: Cell::new(false),
+            protected_bytes: metrics::counter!("pulsebeam_fabric_udp_bytes_total"),
+            primary_packets: metrics::counter!("pulsebeam_fabric_primary_packets_total"),
+            feedback_age: metrics::histogram!("pulsebeam_fabric_feedback_age_seconds"),
             expires: Cell::new(Instant::now()),
             origin: Instant::now(),
         })
@@ -69,6 +75,13 @@ impl Endpoint {
             "Fabric UDP path no longer supports the protected ceiling"
         );
         Ok(())
+    }
+    fn send_primary(&self, packet: &Datagram) -> SubmissionResult {
+        let result = self.send(packet);
+        if matches!(result, SubmissionResult::Submitted { .. }) {
+            self.primary_packets.increment(1);
+        }
+        result
     }
     fn send(&self, packet: &Datagram) -> SubmissionResult {
         if self.mtu_failed.get() {
@@ -105,10 +118,13 @@ impl Endpoint {
             .borrow_mut()
             .try_send_one(self.remote, &packet.bytes, None, false);
         match (report.accepted, report.stop) {
-            (1, _) => SubmissionResult::Submitted {
-                index: packet.index,
-                bytes: packet.bytes.len(),
-            },
+            (1, _) => {
+                self.protected_bytes.increment(packet.bytes.len() as u64);
+                SubmissionResult::Submitted {
+                    index: packet.index,
+                    bytes: packet.bytes.len(),
+                }
+            }
             (_, Some(SendStop::Blocked)) => SubmissionResult::Blocked,
             (_, Some(stop)) if stop.is_path_mtu_error() => self.reject_mtu(),
             _ => SubmissionResult::Failed,
@@ -152,6 +168,11 @@ impl Endpoint {
                     crate::sim_metrics::record_feedback(local.ip(), packet.source.ip(), &report);
                     updates.0.append(&mut changes.0);
                     if !report.observations.is_empty() {
+                        let now = Instant::now().into_std();
+                        for observation in &report.observations {
+                            self.feedback_age
+                                .record(now.saturating_duration_since(observation.sent));
+                        }
                         updates.0.push(Output::Observed(key, report.observations));
                     }
                     repairs.extend(report.feedback.into_iter().filter_map(|f| match f {
@@ -329,7 +350,7 @@ impl Routing {
         if let Some(queue) = self.pacing.get_mut(&key) {
             match queue.poll(now, &self.declarations, &self.demands, &mut self.sessions) {
                 Ok(Some(packet)) => {
-                    socket.send(&packet);
+                    socket.send_primary(&packet);
                 }
                 Ok(None) => self.collect_stops(key, &mut updates),
                 Err(error) => updates.0.push(Output::Fence(error)),
@@ -374,7 +395,7 @@ impl Routing {
             {
                 socket.wake();
             }
-            socket.send(&packet)
+            socket.send_primary(&packet)
         }))
     }
 
