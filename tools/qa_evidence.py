@@ -294,8 +294,8 @@ PROOFS = {
     "//crates/pulsebeam:mesh_path_proof": verus("crates/pulsebeam/src/cluster/mesh/search.rs",
         "shortest_paths: terminating exact minimum simple paths and reachability, including lexicographic ties"),
     "//crates/pulsebeam:protection_envelope_numeric_proof": verus(
-        "crates/pulsebeam/src/link/wan_host/egress/protection.rs",
-        "Envelope::funding: exact complete IPv6 plus UDP plus protected payload debit, capped rate accrual and strict deadline"),
+        "crates/pulsebeam-transport/src/dtls_srtp/srtp/wan/fabric/congestion/charge.rs",
+        "reserve: exact rounded IP serialization debit and bounded burst admission including outstanding debt"),
     "//crates/pulsebeam:reference_snapshot_numeric_proof": verus("crates/pulsebeam/src/clock/reference/projection.rs",
         "project: checked monotone wall projection, exact qualification, aged uncertainty and expiry"),
     "//crates/pulsebeam-runtime:migration_ownership_proof": verus(

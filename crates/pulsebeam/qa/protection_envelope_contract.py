@@ -1,26 +1,38 @@
-"""Verify the shipped directed-window funding decision and calibrate wire cost."""
+"""Verify the media debit shared by Fabric's source, path and egress pacers."""
 
-from checked_proof import Claim, run_claim
+from checked_proof import Claim, require, run_claim
 
 
-EXACT_DEBIT = "out.credit as int == self.replenished(now) - (protected_udp_bytes as int + 48) * 8_000_000_000"
+POST = "Some(ns) => ns as int == (bytes as int * 8_000_000_000 + bps as int - 1) / bps as int,"
+
+
+def compose(leaf):
+    signature = "pub(super) fn reserve(bps: u64, bytes: u64, debt: u128, burst: u128) -> Option<u128> {"
+    require(leaf.count(signature) == 1, "missing unique charge transition")
+    contract = """fn reserve(bps: u64, bytes: u64, debt: u128, burst: u128) -> (out: Option<u128>)
+    ensures
+        out.is_some() == (bps > 0 && debt as int + (bytes as int * 8_000_000_000 + bps as int - 1) / bps as int <= burst as int),
+        match out {
+            """ + POST + """
+            None => true,
+        },
+    {"""
+    return "use vstd::prelude::*;\nverus! {\n" + leaf.replace(signature, contract) + "}\n"
+
 
 if __name__ == "__main__":
     run_claim(Claim(
         owner="//crates/pulsebeam:protection_envelope_numeric_proof",
-        source_path="crates/pulsebeam/src/link/wan_host/egress/protection.rs",
-        function="Envelope::funding",
-        postcondition=EXACT_DEBIT,
-        false_postcondition=EXACT_DEBIT.replace("+ 48", "+ 40"),
-        property_name="exact complete IPv6 plus UDP plus protected payload debit, capped rate accrual and strict deadline",
-        domain="all u128 socket-clock ticks and balances, u64 reserved rates and u32 datagram lengths",
+        source_path="crates/pulsebeam-transport/src/dtls_srtp/srtp/wan/fabric/congestion/charge.rs",
+        function="reserve",
+        checked_arithmetic=("is_some", "from", "saturating_mul", "saturating_add", "saturating_sub", "checked_div"),
+        postcondition=POST,
+        false_postcondition=POST.replace("8_000_000_000", "7_000_000_000"),
+        property_name="exact rounded IP serialization debit and bounded burst admission including outstanding debt",
+        domain="all u64 IP byte counts and bit rates, u128 nanosecond debts and burst allowances",
         trust=(
-            "socket owner supplies monotone relative nanoseconds and the earlier packet and route deadline",
-            "protected length is Prepared::wire_len, anchored by the WAN wire-size owner witness",
-            "one socket owner selects the exact directed window (binding and descriptor) and installs once",
-            "the owner applies the quote only at accepted or uncertain submission before the next quote",
-            "credit is not evidence of a fresh path, media departure or receipt",
+            "the pacer supplies IP bytes including transport overhead and the current outstanding debt",
+            "the driver injects only a function contract into the production arithmetic",
+            "a reservation is not evidence of socket acceptance or delivery",
         ),
-        spec_checks=("UDP_IPV6_BYTES", "NANOBITS_PER_BYTE"),
-        exec_checks=("wire_cost", "Envelope::new", "Envelope::rate", "Envelope::available"),
-    ))
+    ), compose=compose)

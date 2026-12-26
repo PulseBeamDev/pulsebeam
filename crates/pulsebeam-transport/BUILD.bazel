@@ -8,6 +8,7 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy_test", "rust_libr
 package(default_visibility = ["//visibility:public"])
 filegroup(name = "workflow_inputs", srcs = glob(["*.md"], allow_empty = True))
 exports_files(["Cargo.toml"])
+exports_files(["src/dtls_srtp/srtp/wan/fabric/congestion/charge.rs"], visibility = ["//crates/pulsebeam:__pkg__"])
 filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"]) + ["qa/association_transport_transitions.rs"])
 
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")

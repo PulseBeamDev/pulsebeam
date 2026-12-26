@@ -18,11 +18,24 @@ pub enum Pressure {
     Stopped,
 }
 
+mod charge;
+
 fn cost(bps: u64, size: usize) -> Duration {
-    let ns = (size as u128)
-        .saturating_mul(8_000_000_000)
-        .div_ceil(u128::from(bps.max(1)));
+    let ns = charge::reserve(bps, size as u64, 0, u128::MAX).unwrap_or(u128::MAX);
     Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
+}
+
+fn reserve_media(
+    now: Instant,
+    next: Option<Instant>,
+    bps: u64,
+    bytes: usize,
+    burst: Duration,
+) -> Option<Instant> {
+    let start = next.unwrap_or(now).max(now);
+    let debt = start.saturating_duration_since(now).as_nanos();
+    let debit = charge::reserve(bps, bytes as u64, debt, burst.as_nanos())?;
+    start.checked_add(Duration::from_nanos(u64::try_from(debit).ok()?))
 }
 
 /// One physical egress on the member's routing service. Keep debt through
@@ -63,10 +76,8 @@ impl Egress {
         Ok(())
     }
     fn media(&self, now: Instant, bytes: usize) -> Result<(), Pressure> {
-        let next = self.finish(now, bytes).ok_or(Pressure::Pacing)?;
-        if next.saturating_duration_since(now) > self.burst {
-            return Err(Pressure::Pacing);
-        }
+        let next = reserve_media(now, self.next.get(), self.bps.get(), bytes, self.burst)
+            .ok_or(Pressure::Pacing)?;
         self.next.set(Some(next));
         Ok(())
     }
@@ -79,10 +90,27 @@ struct Pacer {
 }
 impl Pacer {
     fn reserve(&self, now: Instant, bps: u64, bytes: usize, mtu: usize) -> Option<Instant> {
-        let cost = |size| cost(bps, size);
-        let next = self.next.unwrap_or(now).max(now).checked_add(cost(bytes))?;
-        (next.saturating_duration_since(now) <= cost(mtu).saturating_mul(2)).then_some(next)
+        reserve_media(now, self.next, bps, bytes, cost(bps, mtu).saturating_mul(2))
     }
+}
+
+#[test]
+fn zero_rate_cannot_borrow_a_burst_and_fractional_debt_rounds_up() {
+    let start = Instant::now();
+    let pacer = Pacer::default();
+    assert!(pacer.reserve(start, 0, 1, 1).is_none());
+    let first = pacer.reserve(start, 3_000_000_000, 1, 1).unwrap();
+    assert_eq!(first.duration_since(start), Duration::from_nanos(3));
+    let second = Pacer { next: Some(first) }
+        .reserve(start, 3_000_000_000, 1, 1)
+        .unwrap();
+    assert_eq!(second.duration_since(start), Duration::from_nanos(6));
+    let full = Pacer { next: Some(second) };
+    assert!(
+        full.reserve(start + Duration::from_nanos(2), 3_000_000_000, 1, 1)
+            .is_none()
+    );
+    assert!(full.reserve(first, 3_000_000_000, 1, 1).is_some());
 }
 
 struct Sample {

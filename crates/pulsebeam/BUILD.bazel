@@ -626,7 +626,7 @@ test_suite(
 verus_proof_test(
     name = "protection_envelope_numeric_proof",
     main = "qa/protection_envelope_contract.py",
-    source = "src/link/wan_host/egress/protection.rs",
+    source = "//crates/pulsebeam-transport:src/dtls_srtp/srtp/wan/fabric/congestion/charge.rs",
 )
 
 py_test(
@@ -635,12 +635,12 @@ py_test(
     main = "qa/exact_rust_witnesses.py",
     size = "small",
     args = [
-        "$(rootpath :transport_conformance)",
-        "link::wan_host::tests::protected_send_receipts_charge_only_live_bindings_on_the_hop",
-        "link::wan_host::tests::protected_boundary_datagrams_reach_only_activated_bindings",
-        "link::wan_host::tests::warm_receive_relays_authenticated_media_without_a_local_subscriber",
+        "$(rootpath //crates/pulsebeam-transport:unit_tests)",
+        "dtls_srtp::srtp::wan::fabric::tests::congestion::primary_and_one_shot_repair_share_path_debt_without_spending_refused_indices",
+        "dtls_srtp::srtp::wan::fabric::tests::congestion::replicated_media_and_reports_share_ip_debt_across_association_replacement",
+        "dtls_srtp::srtp::wan::fabric::tests::committed_protection_attempts_exhaust_the_whole_direction",
     ],
-    data = [":transport_conformance"],
+    data = ["//crates/pulsebeam-transport:unit_tests"],
     target_compatible_with = ["@platforms//os:linux"],
 )
 
