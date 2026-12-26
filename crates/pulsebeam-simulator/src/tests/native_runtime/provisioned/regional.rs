@@ -174,9 +174,10 @@ fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
     let mut sim = crate::tests::common::network(seed, Duration::from_secs(65))
         .hosts(ips.into_iter().chain([client]))?;
     // Compare one and two shaped hops with the same background delay.
-    // Independent 0..100 ms jitter can overwhelm the 35 ms hop under test.
+    // Both last miles must preserve order. With jitter on B, its SCTP
+    // FORWARD-TSN can overtake the held Latest payload after release.
     let baseline = Duration::from_millis(10);
-    for (from, to) in [(client, ips[0]), (ips[2], client)]
+    for (from, to) in [(client, ips[0]), (ips[2], client), (ips[3], client)]
         .into_iter()
         .chain(EDGES.map(|(from, to)| (ips[from], ips[to])))
     {
@@ -207,7 +208,7 @@ fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
             &relay,
         )
         .await
-        .map_err(Into::into)
+        .map_err(|error| format!("{error:#}").into())
     })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(15))
         .map_err(|error| anyhow::anyhow!("regional weighted routes: {error:#}"))
