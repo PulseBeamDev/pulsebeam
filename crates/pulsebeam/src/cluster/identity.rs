@@ -20,11 +20,6 @@ struct State {
     generation: u64,
 }
 
-enum ExpectedIdentity {
-    Exact(NodeId, NonZeroU64),
-    Enrolled(NodeId),
-}
-
 pub(super) struct Identity {
     pub node_id: NodeId,
     pub generation: u64,
@@ -46,19 +41,28 @@ impl Identity {
         directory: &Path,
         expected: (NodeId, NonZeroU64),
     ) -> Result<Self> {
-        Self::allocate_with_sync(
-            directory,
-            Some(ExpectedIdentity::Exact(expected.0, expected.1)),
-            File::sync_all,
-        )
+        Self::allocate_with_sync(directory, Some(expected), File::sync_all)
     }
 
     pub(super) fn allocate_enrolled(directory: &Path, node: NodeId) -> Result<Self> {
-        Self::allocate_with_sync(
-            directory,
-            Some(ExpectedIdentity::Enrolled(node)),
-            File::sync_all,
-        )
+        let identity = Self::lock_enrolled(directory, node)?;
+        let next = identity.next_generation()?;
+        identity.commit(directory, next, File::sync_all)
+    }
+
+    pub(super) fn allocate_admitted<T>(
+        directory: &Path,
+        (node, minimum): (NodeId, NonZeroU64),
+        admit: impl FnOnce(&Self, NonZeroU64) -> Result<T>,
+    ) -> Result<(Self, T)> {
+        let identity = Self::lock_enrolled(directory, node)?;
+        let next = identity.next_generation()?;
+        ensure!(
+            next >= minimum,
+            "next identity is below regional enrollment"
+        );
+        let admission = admit(&identity, next)?;
+        Ok((identity.commit(directory, next, File::sync_all)?, admission))
     }
 
     pub(super) fn lock_enrolled(directory: &Path, node: NodeId) -> Result<Self> {
@@ -123,45 +127,59 @@ impl Identity {
 
     fn allocate_with_sync(
         directory: &Path,
-        expected: Option<ExpectedIdentity>,
+        expected: Option<(NodeId, NonZeroU64)>,
         sync: impl Fn(&File) -> std::io::Result<()>,
     ) -> Result<Self> {
         let lock = Self::lock(directory)?;
-        let mut state = match Self::read_state(directory)? {
-            Some(state) => state,
+        let identity = match Self::read_state(directory)? {
+            Some(state) => Self {
+                node_id: state.node_id,
+                generation: state.generation,
+                lock,
+            },
             None => {
                 ensure!(
                     expected.is_none(),
                     "provisioned ownership requires existing membership identity"
                 );
-                State {
-                    version: 1,
+                Self {
                     node_id: NodeId::new(),
                     generation: 0,
+                    lock,
                 }
             }
         };
-        state.generation = state
-            .generation
-            .checked_add(1)
-            .context("membership generation exhausted")?;
-        match expected {
-            Some(ExpectedIdentity::Exact(node, generation)) => ensure!(
-                node == state.node_id && generation.get() == state.generation,
+        let next = identity.next_generation()?;
+        if let Some((node, generation)) = expected {
+            ensure!(
+                node == identity.node_id && generation == next,
                 "provisioned ownership identity does not match the node's next membership incarnation"
-            ),
-            Some(ExpectedIdentity::Enrolled(node)) => ensure!(
-                node == state.node_id,
-                "regional enrollment does not match the stored membership identity"
-            ),
-            None => {}
+            );
         }
+        identity.commit(directory, next, sync)
+    }
+
+    fn next_generation(&self) -> Result<NonZeroU64> {
+        self.generation
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .context("membership generation exhausted")
+    }
+
+    fn commit(
+        mut self,
+        directory: &Path,
+        next: NonZeroU64,
+        sync: impl Fn(&File) -> std::io::Result<()>,
+    ) -> Result<Self> {
+        let state = State {
+            version: 1,
+            node_id: self.node_id,
+            generation: next.get(),
+        };
         replace_json(directory, STATE, NEXT, &state, sync)?;
-        Ok(Self {
-            node_id: state.node_id,
-            generation: state.generation,
-            lock,
-        })
+        self.generation = next.get();
+        Ok(self)
     }
 }
 

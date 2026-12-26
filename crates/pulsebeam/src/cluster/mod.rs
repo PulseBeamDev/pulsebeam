@@ -376,23 +376,21 @@ impl MembershipOptions {
                         direct,
                         discovered,
                     } => {
-                        let identity =
-                            identity::Identity::allocate_enrolled(&self.data_dir, local.0)?;
-                        let generation = NonZeroU64::new(identity.generation)
-                            .context("empty committed boot generation")?;
-                        anyhow::ensure!(
-                            generation >= local.1,
-                            "committed identity is below regional enrollment"
-                        );
-                        let store =
-                            generation_floor::Store::open(&self.data_dir, &identity, epoch)?;
-                        store.check_slots(direct, discovered)?;
-                        let boot = admission::LocalBoot::new(
-                            mesh::Member {
-                                node: local.0,
-                                generation,
+                        let (identity, boot) = identity::Identity::allocate_admitted(
+                            &self.data_dir,
+                            local,
+                            |identity, generation| {
+                                let store =
+                                    generation_floor::Store::open(&self.data_dir, identity, epoch)?;
+                                store.check_slots(direct, discovered)?;
+                                admission::LocalBoot::new(
+                                    mesh::Member {
+                                        node: local.0,
+                                        generation,
+                                    },
+                                    store,
+                                )
                             },
-                            store,
                         )?;
                         return Ok((identity, Some(boot), handoffs));
                     }
@@ -417,6 +415,7 @@ impl MembershipOptions {
 }
 
 impl Service {
+    #[cfg(not(all(test, feature = "cluster-tests")))]
     pub(crate) async fn start(options: Options) -> Result<(Self, MemberBoot)> {
         let (membership, boot) = options.startup()?;
         membership.start(boot).await
@@ -586,86 +585,66 @@ mod tests {
 
     #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
     async fn enrolled_startup_rotates_boot_identity_without_reprovisioning() {
-        use declarations::Role;
         use pulsebeam_core::auth::ApiSigningKey;
         use pulsebeam_membership::NodeId;
-        use std::num::{NonZeroU16, NonZeroU64};
 
         let dir = tempfile::tempdir().unwrap();
-        let identity = identity::Identity::allocate(dir.path()).unwrap();
-        let local = identity.node_id;
-        drop(identity);
+        let local = identity::Identity::allocate(dir.path()).unwrap().node_id;
         let remote = NodeId::new();
-        let local_key = ApiSigningKey::from_seed([17; 32]);
-        let remote_key = ApiSigningKey::from_seed([18; 32]).public_key();
+        let next = NonZeroU64::new(2).unwrap();
+        let peer = ReceiptPeer {
+            local: (local, next),
+            remote: (remote, NonZeroU64::MIN),
+            receipt_key: ApiSigningKey::from_seed([17; 32]),
+            peer_receipt_key: ApiSigningKey::from_seed([18; 32]).public_key(),
+            authority_epoch: [7; 16],
+        };
+        let policy = |peer| BootPolicy::edge(&[(peer, ())], true).unwrap().1;
         let ports = UdpSocket::open("[::1]:0".parse().unwrap()).await.unwrap();
         let listen = ports.local_addr().unwrap();
         drop(ports);
-        let min = NonZeroU64::MIN;
-        let options = Options {
+        let options = MembershipOptions {
             cluster_id: "enrolled-startup".into(),
-            topology: Topology::MultiNode,
             listen,
             advertise: listen,
             seeds: vec![],
             data_dir: dir.path().to_owned(),
-            ownership_peers: vec![],
-            enrolled_peers: vec![EnrolledPeer {
-                listen: "[::1]:9010".parse().unwrap(),
-                local: (local, min),
-                remote: (remote, min),
-                transport: "[::1]:9011".parse().unwrap(),
-                regional_control: Some(RegionalControlConfig {
-                    region: "test".into(),
-                    role: Role::Edge,
-                    peer_role: Role::Router,
-                    link_cost: NonZeroU16::MIN,
-                    tls: OwnershipTls {
-                    listen: "[::1]:9020".parse().unwrap(),
-                    endpoint: "[::1]:9021".parse().unwrap(),
-                    peer_name: "neighbor.test".into(),
-                    certificate_pem: "/unused".into(),
-                    private_key_pem: "/unused".into(),
-                    peer_ca_pem: "/unused".into(),
-                    peer_certificate_der: "/unused".into(),
-                    },
-                }),
-                relay_from: None,
-                protected_egress_bps: None,
-                authority_epoch: [7; 16],
-                receipt_key: local_key.clone(),
-                peer_receipt_key: remote_key,
-            }],
-            region_tree: Some(
-                serde_json::from_value(serde_json::json!({
-                    "regions": [{"name":"test", "members":[
-                        {"node":local, "generation":1, "role":"edge", "boot_key": local_key.public_key()},
-                        {"node":remote, "generation":1, "role":"router", "boot_key": remote_key}
-                    ]}],
-                    "borders": []
-                }))
-                .unwrap(),
-            ),
-            protected_base_stream_bps: None,
         };
-        let rejected = Service::start(options.clone()).await.err().unwrap();
+        let enroll = || policy(peer.clone()).enroll(options.data_dir.clone());
+        let start = |peer| options.clone().start(policy(peer));
+        let rejected = start(peer.clone()).await.err().unwrap();
         assert!(format!("{rejected:#}").contains("opening enrolled regional generation floors"));
-        options.clone().enroll_regional_boots().await.unwrap();
-        assert!(options.clone().enroll_regional_boots().await.is_err());
+        enroll().await.unwrap();
+        assert!(enroll().await.is_err());
 
-        let (first, member) = Service::start(options.clone()).await.unwrap();
+        // Failed starts cannot walk the stored identity up to a higher minimum.
+        let mut future = peer.clone();
+        future.local.1 = next.checked_add(1).unwrap();
+        for _ in 0..2 {
+            let Err(rejected) = start(future.clone()).await else {
+                panic!("a rejected boot advanced the local generation")
+            };
+            assert!(format!("{rejected:#}").contains("below regional enrollment"));
+        }
+        let mut incompatible = peer.clone();
+        incompatible.remote.0 = NodeId::new();
+        let rejected = start(incompatible).await.err().unwrap();
+        assert!(format!("{rejected:#}").contains("configured enrollment slots"));
+
+        let (first, member) = start(peer.clone()).await.unwrap();
+        assert_eq!(member.generation(), next.get());
         assert!(first.handoffs.is_some());
         let first_boot = first.boot.as_ref().unwrap();
         let prior = first_boot.member;
         let old_id = first_boot.boot_id;
         assert_eq!(prior.node, local);
-        assert!(options.clone().enroll_regional_boots().await.is_err());
+        assert!(enroll().await.is_err());
         assert_eq!(member.node_id(), prior.node);
         assert_eq!(member.generation(), prior.generation.get());
         first.finish().await.unwrap();
         assert!(identity::Identity::allocate(dir.path()).is_err());
         drop(member);
-        let (restarted, _member) = Service::start(options).await.unwrap();
+        let (restarted, _member) = start(peer.clone()).await.unwrap();
         let current = restarted.boot.as_ref().unwrap();
         assert_eq!(current.member.node, local);
         assert_eq!(current.member.generation.get(), prior.generation.get() + 1);
