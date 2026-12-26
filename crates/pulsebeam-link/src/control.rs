@@ -9,9 +9,8 @@ use std::{
 use super::{Fence, LinkTime, Ordering, SendErrorKind, Shared};
 
 pub const CONTROL_FRAME_BYTES: usize = 1024;
-pub(super) const NOT_READY: u64 = 0;
-pub(super) const READY: u64 = 1;
-pub(super) const CLOSED: u64 = 2;
+const READY: u64 = 1;
+const CLOSED: u64 = 2;
 const CAPACITY: std::num::NonZeroUsize = const { std::num::NonZeroUsize::new(16).unwrap() };
 
 pub struct PeerControl {
@@ -20,7 +19,7 @@ pub struct PeerControl {
     inbound: pulsebeam_queue::Receiver<Box<[u8]>>,
     frame_bytes: usize,
     // Dropping the controller end must wake a stream blocked outside its mailboxes.
-    _stream_lifetime: Option<pulsebeam_queue::Sender<()>>,
+    _stream_lifetime: pulsebeam_queue::Sender<()>,
 }
 
 impl PeerControl {
@@ -35,9 +34,6 @@ impl PeerControl {
     pub fn try_send(&self, bytes: Box<[u8]>, expires_at: LinkTime) -> Result<(), SendErrorKind> {
         if self.is_closed() {
             return Err(SendErrorKind::Closed);
-        }
-        if !self.is_ready() {
-            return Err(SendErrorKind::NotReady);
         }
         if bytes.len() > self.frame_bytes {
             return Err(SendErrorKind::TooLarge);
@@ -78,15 +74,9 @@ impl PeerControl {
     }
 }
 
-pub(super) struct Chunk {
-    pub(super) bytes: Box<[u8]>,
-    pub(super) expires_at: LinkTime,
-}
-
-pub(super) struct HostLane {
-    pub(super) outgoing: pulsebeam_queue::Receiver<Chunk>,
-    pub(super) incoming: pulsebeam_queue::Sender<Box<[u8]>>,
-    pub(super) pending: Option<Chunk>,
+struct Chunk {
+    bytes: Box<[u8]>,
+    expires_at: LinkTime,
 }
 
 /// The transport end of one ordered control stream. Construct it only after
@@ -103,16 +93,22 @@ impl StreamControl {
     pub fn new_authenticated(frame_bytes: std::num::NonZeroUsize) -> (PeerControl, Self) {
         let state = Shared::new(Fence::new(READY));
         let frame_bytes = frame_bytes.get();
-        let (mut peer, host) = pair_with_limit(state.clone(), frame_bytes);
+        let (outbound, outgoing) = pulsebeam_queue::bounded(CAPACITY);
+        let (incoming, inbound) = pulsebeam_queue::bounded(CAPACITY);
         let (stream_lifetime, peer_closed) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
-        peer._stream_lifetime = Some(stream_lifetime);
         (
-            peer,
+            PeerControl {
+                state: state.clone(),
+                outbound,
+                inbound,
+                frame_bytes,
+                _stream_lifetime: stream_lifetime,
+            },
             Self {
                 state,
-                outbound: StreamOutbound(host.outgoing),
+                outbound: StreamOutbound(outgoing),
                 inbound: StreamInbound {
-                    incoming: host.incoming,
+                    incoming,
                     frame_bytes,
                 },
                 peer_closed,
@@ -173,29 +169,6 @@ impl StreamInbound {
             .await
             .map_err(|_| SendErrorKind::Closed)
     }
-}
-
-pub(super) fn pair(state: Shared<Fence>) -> (PeerControl, HostLane) {
-    pair_with_limit(state, CONTROL_FRAME_BYTES)
-}
-
-fn pair_with_limit(state: Shared<Fence>, frame_bytes: usize) -> (PeerControl, HostLane) {
-    let (outbound, outgoing) = pulsebeam_queue::bounded(CAPACITY);
-    let (incoming, inbound) = pulsebeam_queue::bounded(CAPACITY);
-    (
-        PeerControl {
-            state,
-            outbound,
-            inbound,
-            frame_bytes,
-            _stream_lifetime: None,
-        },
-        HostLane {
-            outgoing,
-            incoming,
-            pending: None,
-        },
-    )
 }
 
 #[cfg(test)]

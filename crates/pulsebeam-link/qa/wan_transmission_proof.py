@@ -1,4 +1,4 @@
-"""Check that both WAN transport and Link reach their protected transmission witnesses."""
+"""Check the Fabric session, forwarding and protected transport witnesses."""
 
 import hashlib
 import os
@@ -12,18 +12,24 @@ from tools.proof_receipt import proof_identity, require, write_receipt
 
 OWNER = "//crates/pulsebeam-link:wan_transmission_proof"
 WITNESSES = {
-    "link": (
-        "wan::tests::exact_binding_gates_link_delivery_of_full_position",
-        "wan::tests::protected_nack_resolves_to_the_writer_and_rtx_reenters_the_primary",
+    "fabric": (
+        "cluster::fabric::session::tests::fresh_mutual_tls_binds_one_export_and_transfers_ordered_frames",
+        "cluster::fabric::session::tests::protected_udp_uses_the_current_tls_epoch_in_both_directions",
+        "cluster::fabric::session::tests::discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role",
+        "cluster::fabric::session::tests::control_eof_cancels_media_before_the_session_slot_reopens",
+        "cluster::fabric::demand::tests::cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media",
+        "cluster::fabric::demand::tests::paced_video_rechecks_selection_and_expiry_before_spending_indices",
+        "cluster::fabric::demand::tests::video_fanout_prunes_per_child_and_rechecks_selection_before_sealing",
     ),
     "transport": (
-        "dtls_srtp::srtp::wan::tests::rollover_and_late_packets_share_one_authenticated_replay_context",
-        "dtls_srtp::srtp::wan::tests::only_definite_zero_handoff_retries_the_same_seal",
-        "dtls_srtp::srtp::wan::session::tests::srtcp_accounts_for_accepted_loss_not_unsent_holes",
-        "dtls_srtp::srtp::wan::session::tests::srtcp_nack_and_rtx_use_the_exact_live_primary_in_both_directions",
-        "dtls_srtp::srtp::wan::session::tests::live_deadline_renewal_keeps_binding_without_extending_prepared_packets",
-        "dtls_srtp::srtp::wan::tests::queued_media_is_fenced_by_mtu_path_lease_and_binding_retirement",
-        "dtls_srtp::srtp::wan::session::tests::authenticated_offer_retries_lost_accept_and_each_direction_proves_its_path",
+        "dtls_srtp::srtp::wan::fabric::tests::primary_and_repair_share_a_key_but_not_a_sequence_or_replay_window",
+        "dtls_srtp::srtp::wan::fabric::tests::receiver_partition_pair_install_is_atomic_and_retirement_terminal",
+        "dtls_srtp::srtp::wan::fabric::tests::committed_protection_attempts_exhaust_the_whole_direction",
+        "dtls_srtp::srtp::wan::fabric::tests::history::repair_consumes_one_exact_nack_and_rechecks_selection_authority_age_and_budget",
+        "dtls_srtp::srtp::wan::fabric::tests::reports::delayed_nack_pairs_unchanged_authenticated_highest_and_excludes_old_aliases",
+        "dtls_srtp::srtp::wan::fabric::tests::correlation::repeated_highest_lifts_both_wraps_and_rejects_reordered_snapshots",
+        "dtls_srtp::srtp::wan::fabric::tests::statistics::startup_loss_and_ongoing_displacement_use_separate_authenticated_limits",
+        "dtls_srtp::srtp::wan::fabric::schedule::tests::only_unfilled_primary_transmission_gaps_trigger_one_nack",
     ),
 }
 
@@ -48,14 +54,14 @@ def main():
     cases = tuple(case for group in WITNESSES.values() for case in group)
     identity = proof_identity(
         owner=OWNER, engine="rust-libtest-wan-transmission", sources=sources,
-        features=("native-dtls-srtp", "independent-ssrc-index", "socket-handoff-outcome"),
+        features=("fabric-tls-exporter", "independent-ssrc-index", "committed-attempts"),
         tools={"rust-libtest": "embedded in Bazel Rust test binaries"}, properties=cases,
     )
     write_receipt(
         Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"]), identity,
-        domain="Bounded owner traces for authenticated establishment, lease renewal, directional bindings, rollover, NACK, RTX and exact socket outcomes.",
+        domain="Bounded owner traces for authenticated establishment, replacement, directional bindings, rollover, NACK, RTX and attempt limits.",
         trust=(
-            "Virtual time and local queues distinguish lease/authority from successful operation of an actual host network.",
+            "Loopback and virtual time do not establish deployment path quality or independent peer interoperability.",
             "The host owns nonfragmentation, the MTU error oracle and exact reporting of kernel acceptance.",
             "Regional reachability and publication installation are established by their own witnesses.",
         ),
