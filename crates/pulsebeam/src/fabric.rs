@@ -1630,7 +1630,7 @@ impl Fanout {
             if self.gap && authority.request_direct_entry() {
                 self.gap = false;
             }
-            let _queued = out.try_send(Delivery {
+            let _ = out.try_send(Delivery {
                 #[cfg(feature = "sim")]
                 publication_worker: Some(worker),
                 authority: authority.clone(),
@@ -1640,10 +1640,6 @@ impl Fanout {
                 repair: None,
                 dd: self.dd.clone(),
             });
-            #[cfg(feature = "sim")]
-            if _queued.is_ok() {
-                crate::sim_metrics::wan_repair::actor_offer(&self.packet, 1);
-            }
         }
         *budget > 0 || self.through == self.frontier.applied
     }
@@ -1906,8 +1902,6 @@ impl Driver {
             let coordinate = (key, packet.position);
             let next = self.held.range(coordinate..=(key, u64::MAX)).next();
             if next.is_some_and(|(pending, _)| *pending == coordinate) {
-                #[cfg(feature = "sim")]
-                crate::sim_metrics::wan_repair::actor_offer(&packet, 0);
                 return;
             }
             let frontier = next.map_or(observed, |(_, held)| observed.min(held.frontier));
@@ -1981,8 +1975,6 @@ impl Driver {
             &publication.source.0,
             now,
         ) else {
-            #[cfg(feature = "sim")]
-            crate::sim_metrics::wan_repair::actor_offer(&packet, 0);
             return;
         };
         // A reordered client fragment can arrive before its structure. Only

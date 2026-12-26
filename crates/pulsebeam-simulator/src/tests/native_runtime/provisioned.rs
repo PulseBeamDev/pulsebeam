@@ -2613,11 +2613,10 @@ async fn prove_wan_opus_repair(
     })
     .await
     .with_context(|| format!(
-        "fresh Native PCM from the provisioned Opus primary: endpoint RTP={:?}, WAN peak={}, WAN enqueued={}, WAN encode rejected={}, PCM={decoded_pcm}",
+        "fresh Native PCM from the provisioned Opus primary: endpoint RTP={:?}, WAN peak={}, WAN primary arrivals={}, PCM={decoded_pcm}",
         observation.peaks(),
         wan_opus_wire_peak(),
         routing_counter("fabric_network_opus_receive").saturating_sub(before),
-        routing_counter("fabric_wan_opus_encode_rejected"),
     ))??;
     let wire = observation.peaks();
     drop(observation);
