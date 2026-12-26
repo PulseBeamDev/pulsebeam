@@ -4,7 +4,7 @@
 
 Gossip is unauthenticated and unencrypted. Restrict it to trusted networks.
 Cluster IDs and seeds confer no authority. Multi-node Native admission needs
-provisioned ownership Link and fresh peer authority even without seeds.
+provisioned ownership channels and fresh peer authority even without seeds.
 Single-node successor receipts are process-local.
 
 Allocate a durable generation under the node identity lock before gossip.
@@ -20,39 +20,28 @@ expiry preserves replay protection. Node identity alone is not fencing.
 
 ## Regional paths
 
-Keep pinned DTLS credentials, receipt keys and regional TLS credentials
-separate from tenant signing keys. Reserve each direction independently.
-Regional TLS and the protected peer control lane MUST both make progress
-without a live media window.
+Use [Fabric v0](../rfcs/fabric.xml) for discovery and delivery. Provision
+router IDs independently of membership IDs. A gateway MUST keep separate
+router identities and routing state on each side of a regional boundary.
+A member boot advances the incarnation of its routers before they advertise.
 
-A handshake alone grants no media access. Require a verified pin, usable
-DTLS-SRTP exporter, agreed packet capabilities, a qualified path and an
-authorized live window. A failed full-size probe (1,232 protected UDP
-payload bytes) limits that path, not a sibling.
+An authenticated ownership channel establishes receipt and boot authority,
+not a media route. Its loss MUST fence dependent grants even if Fabric stays
+connected. Transit MUST NOT require ownership of an application endpoint.
+Keep receipt keys and router credentials separate from tenant signing keys.
 
-Each export is a subscriber and each import a publisher. Retain original
-parent, expiry and lineage at [hop boundaries](routing.md#peer-boundaries).
+## Capacity and failure
 
-## Capacity, standby and handoff
+Qualify both directions for the common protected payload ceiling. Reserve
+normal and failover capacity against the actual shared bottleneck, including
+feedback and repair. A healthy sibling MUST NOT supply evidence of progress
+for a silent receiver. A connected control session alone proves neither
+usable UDP nor spare capacity.
 
-Capacity follows real resources: service slots, bounded queues, writer space
-and regional reservations. Admission can fail before a new endpoint or branch
-becomes live. It MUST release partial reservations without evicting unrelated
-work. A slow subscriber can lose its own copy without blocking another sink.
+Use [one live supply](routing.md#peer-boundaries) rather than overlapping
+standby media. Rebuild affected paths from surviving inputs. A path failure
+does not retire a publication or change the ownership of a client connection.
+Application handoff still requires the successor to establish ownership
+before its predecessor drains.
 
-Keep protected standby capacity independent of the active path. Retain a
-usable base until the replacement entry is proved and admitted. During an
-authorized overlap, both legs remain subject to their own grants and deadlines.
-A rejected entry cannot displace the incumbent. The successor MUST establish
-ownership before its predecessor drains.
-
-## Failure and reconstruction
-
-On a peer boot change, invalidate that peer's read cut, ingress and branch
-authority together. Rebuild from current declarations and leases. Reusing a
-name, alias or SSRC does not make a late packet or response current. A new
-parent cannot adopt work held under the old parent's grant. Other memberships
-remain independent.
-
-Regional recovery simulations and installed-binary checks do not establish
-fleet availability or capacity.
+Simulation and installed loopback do not establish fleet availability or capacity.

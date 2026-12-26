@@ -86,100 +86,88 @@ UDP address is reachable from the client.
 
 ## Qualify a regional topology before using it
 
-Multi-node routing requires explicit provisioning. Gossip is an observation
-service, not a source of authority, and is neither authenticated nor encrypted.
-Put it on a trusted, access-restricted network. Keep regional control and WAN
-media on dedicated authenticated adjacencies.
+Fabric v0 is experimental. Use the same server version on every node and
+rehearse on a private network before relying on it. There is no fallback to
+older regional protocols. Gossip is neither authenticated nor encrypted.
+Restrict it to trusted hosts even when the media network is private.
 
-For an in-region protection rehearsal, put a publisher and a subscriber on
-separate nodes. Place two relays in independent failure domains, each with a
-route from publisher to subscriber that does not go through the other relay.
-Make each link's interface, switch and uplink failure domains explicit. Two
-logical routes on one shared uplink do not protect against loss of that uplink.
+### Prepare identities and paths
 
-- Use `cluster.topology = "multi_node"` and `cluster.boot_admission = true`.
-  Give each node a separate writable `--data-dir`. To allocate a new node ID,
-  start once with `cluster.topology = "single_node"`, no peers, and matching
-  loopback gossip listen and advertise addresses. Record the node ID from the
-  membership startup log, then stop the node. Never copy or roll back this state.
-- Give every node the same `[cluster.region_tree]` roster, including regions,
-  gateway pairs, node IDs, roles, catalog flags and public keys. Set each
-  member's `boot_key` to its receipt verification key. Use `media_key` only for
-  members permitted to sign routed media. Roster generations and the local and
-  peer generations on `[[cluster.adjacency]]` are enrollment minimums, not
-  fixed active boots.
-- Set fixed unicast IPv6 WAN endpoints, a common `authority_epoch`, the local
-  `receipt_key_file`, and the `peer_receipt_key` for each adjacency. Do not set
-  `certificate_der`, `key_pkcs8_der`, or `peer_sha256` in boot admission mode.
-  `[cluster.adjacency.regional_control]` specifies the IPv6 TCP endpoints, roles,
-  TLS name, CA, and peer certificate in DER form. Both sides check the exact TLS
-  leaf; the dialing side also checks the TLS name. Restrict these ports to the
-  configured peers. Keep private TLS and receipt keys separate from API keys.
-- Set `cluster.protected_base_stream_bps` for the subscribed base stream and
-  `protected_egress_bps` independently for each qualified directed adjacency.
-  Reserve enough capacity for the surviving route before accepting protected
-  traffic. Do not infer a capacity limit from the configured values alone.
-- Give every node a stable HTTPS origin. Keep a Native admission request and its
-  returned `Location` on the issuing node. Recovery on another node requires a
-  new admission ticket. Test with clients pinned to **different** origins; room
-  hashing is not a substitute for discovery or authorization across nodes.
+1. Give each member a separate writable `--data-dir`. Allocate its node ID
+   by starting once with `cluster.topology = "single_node"`, no peers, and
+   matching loopback gossip listen and advertise addresses. Record the node
+   ID from the membership startup log and stop the server. Never copy or roll
+   back this directory.
+2. Set `cluster.topology = "multi_node"`. Distribute the same
+   `[cluster.deployment.fabric.roster]` to all members. List the exact
+   `namespaces` (`project-id/room-id`) allowed to cross the network. Set
+   `interests` and `declarations` for the workload, including idle discovery.
+   Use `gateways = []` for one region.
+3. In each `[[cluster.deployment.fabric.roster.routers]]` entry, assign
+   `id` as a quoted nonzero decimal 64-bit number. Set `member` to the node
+   ID, `region` to a positive integer and `edge` to true only for application
+   endpoints. Give each router its own certificate, with `name` matching its
+   DNS identity and `certificate_der` containing unpadded URL-safe base64
+   of the leaf DER. For each local router, add a
+   `[[cluster.deployment.fabric.credentials]]` entry with `router` and paths
+   `certificate_pem`, `private_key_pem` and `peer_ca_pem`. Allow both client
+   and server authentication.
+4. Under each `[[cluster.deployment.fabric.roster.links]]`, define two
+   `[[cluster.deployment.fabric.roster.links.ends]]` entries with `router`,
+   `tcp` (IP and port), `udp_port` on that IP, `cost`, `qualified_payload`,
+   `egress` and `qualified_bps`. Restrict these ports to the configured
+   neighbors. The lower router ID initiates TLS. Test the roster's common
+   `ceiling` (512 to 1,232 protected UDP payload bytes) in both directions.
+5. Set roster `normal_bps`, `failover_bps` and `repair`. Size each link's
+   `session_bps` for media, reports and repairs. Use the same `egress` ID
+   for directions sharing a bottleneck on one member. Include paused and
+   repair sources in `active_ssrcs`, and replacements in `epoch_ssrcs`.
+   Set `setup_ms`, `feedback_ms` and `feedback_age_ms`. If startup rejects
+   the feedback budget, reduce the admitted workload or increase verified
+   capacity. Increasing a configured rate does not provision bandwidth.
 
-Before starting each node with this regional configuration, run the matching
-server once while the node is offline:
+### Enroll application edges
+
+A transit-only member sets `cluster.deployment.transit_member` to its node
+ID. Omit ownership and enrollment on that member. Do not direct client
+requests to it.
+
+For restartable edges, set `cluster.deployment.boot_admission = true`.
+Under `[cluster.deployment.ownership]`, configure `local_node`,
+`local_generation`, a common nonzero 32-hex-digit `authority_epoch` and a
+private `receipt_key_file`. Add a `[[cluster.deployment.ownership.peers]]`
+entry for each other edge with its `node`, `generation` and public
+`receipt_key`. These generations are enrollment minimums. Use distinct
+IPv6 TCP addresses for `listen` and `endpoint` under each peer's `tls`
+table. Supply `peer_name` and file paths for `certificate_pem`,
+`private_key_pem`, `peer_ca_pem` and `peer_certificate_der`. Keep private
+keys separate from tenant signing keys.
+
+With each edge offline, enroll once:
 
 ```sh
 pulsebeam --config /app/region.toml --data-dir /app/state --enroll-regional-boots
 ```
 
-For the container, pass those arguments to the image used above, with the node's
-configuration, credential files, and writable state directory mounted at the
-configured paths. Enrollment refuses to overwrite existing floors. For normal
-starts, omit `--enroll-regional-boots` and use the same configuration and state
-directory. The peers negotiate a new DTLS pin after each restart. Do not rerun
-enrollment or change the configured generations for a routine restart.
-
-::: warning Qualify boot discovery and recovery in your topology
-Non-neighbor discovery requires a qualified host clock. Configure the host's
-unsmeared UTC discipline, current leap-second policy, and `--unsmeared-utc`.
-An unqualified clock leaves remote targets unavailable for discovery. An unknown
-catalog owner keeps results partial. Check actual decoding and route recovery
-before enabling an unattended rollout. Do not erase either durable state file to
-force recovery; missing or corrupt state requires explicit reprovisioning.
-TLS and receipt-key changes still require coordinated pin changes.
-:::
+Start normally with the same configuration and state directory, omitting
+`--enroll-regional-boots`. Never delete the generation floors to force a
+restart. Missing or corrupt state requires reprovisioning. Coordinate changes
+to certificate pins and receipt keys across peers.
 
 ## Check protection and recover service
 
-Scrape `/metrics` on the internal listener. `regional_control_boot_slots`
-counts available and unavailable `direct` control lanes and `routed` boot slots.
-If routed slots stay unavailable and `regional_boot_discovery_clock_qualified`
-is zero, check the host clock and leap-second policy before investigating routes.
-Even a synchronized host can lose qualification if its kernel reports more
-than 100 ms of maximum error between clock updates.
-These gauges do not indicate that a media path is carrying traffic.
-
-`regional_media_protection_sources` reports aggregate receiver-side source counts
-by `state`. It covers resolved regional protection demand considered by the
-receiver planner, not all sessions. `protected` means two fresh protected receive
-legs, `degraded` means one leg remains from an established pair, and `unavailable`
-means no fresh protected legs. Media can still play on an ordinary route when
-protection is unavailable. Zero across all three can mean no eligible demand.
-Always verify that the receiver decoded media as well as checking these counts.
-
-- During a controlled rehearsal with eligible media playing, check that the
-  source is protected before removing a route. Cut one independent path and
-  confirm video continues on the survivor; cutting all paths is a recovery test,
-  not a continuity test. Use receiver decode and the protection counts together.
-- For workloads that require protection, investigate a persistent nonzero
-  `degraded` or `unavailable` count. Check both routes, the authority views,
-  configured directed budgets, and
-  `fabric_wan_egress_peak_departure_queue_age_seconds`. Set sustained timing,
-  queue and resource alerts from your measured envelope. Server queue time is
-  not a receiver playout deadline.
-- Before a drain, establish that the replacement is receiving fresh protected
-  media and has headroom. Do not stop the process on the strength of liveness
-  alone. If protection does not return, stop admitting new protected work and
-  resolve the failed route or provisioning before continuing maintenance.
+- Check `/healthz` and scrape `pulsebeam_fabric_sessions_live` from
+  `/metrics` on the internal listener. After startup, compare the count with
+  the expected local neighbor sessions. This measures authenticated sessions,
+  not ownership admission, UDP reachability or viewer quality.
+- Pin a publisher and viewers to different edges. Verify discovery while
+  idle, decode after subscribing, and continued discovery after the last
+  viewer releases. Keep each client's requests on its issuing edge.
+- Test loss of a relay and of UDP alone. Check decode on the affected
+  branch and an independent viewer. Fabric selects one supply at a time,
+  so a replacement can interrupt playback. A lost transit path should not
+  revoke independent ownership. Verify bidirectional payload capacity before
+  returning a failed path to service. Do not infer recovery from TLS alone.
 - During API key rotation, deploy a registry with both public keys before signing
   new tokens with the replacement. Remove the old key only after the overlap
   window. The registry is loaded at startup. For clustered registry updates,

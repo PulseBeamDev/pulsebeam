@@ -11,7 +11,7 @@ busy loop on blocked sends.
 
 ## Authentication and paths
 
-Use fresh entropy per peer. DTLS requires handshake completion, the expected
+Use fresh entropy per client association. DTLS requires handshake completion, the expected
 fingerprint and a usable SRTP export before installing protection. Never log
 key material. DTLS cipher choice does not select the SRTP profile.
 
@@ -19,8 +19,8 @@ Classify a shared UDP port by first byte and installed association. TURN
 ChannelData wins overlapping ranges only for known TURN sources. Classification
 is not authentication. Keep the original local/remote tuple and receive time
 until consuming authenticated path evidence. Neither the latest input nor
-connection establishment proves a route. Peer media also needs a
-[qualified directional window](cluster.md#regional-paths).
+connection establishment proves a route. Inter-router media requires a
+[qualified Fabric path](cluster.md#regional-paths).
 
 ## Binding lifetime
 

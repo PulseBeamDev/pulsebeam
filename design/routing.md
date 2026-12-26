@@ -8,18 +8,16 @@ current placement.
 ## Install a publication and its subscribers
 
 1. The controller admits a track for a specific publisher connection in a
-   project and room. The catalog revision at admission identifies this
-   publication lifetime inside the node. Later catalog changes do not change
-   that lifetime.
+   project and room. The publication UUID identifies this lifetime independently
+   of catalog revisions and hop-local declaration IDs.
 2. Discovery can identify a source but cannot grant delivery. The controller
    binds a receive reference to one publication lifetime. It reconciles enabled,
    authorized targets with existing grants. Withdrawal closes a grant before
    queued changes reach the endpoint. Disabled references still learn when the
    publication ends.
 3. The publishing endpoint reports the installed encoding and its Fabric source.
-   For a peer import, Link supplies the source for an authenticated receive
-   window. A transit demand can retain the import without granting any local
-   viewer access.
+   A receiver assigns a binding only for nonzero Demand. Transit can
+   retain the import without granting any local viewer access.
 4. The receiving endpoint installs the source, its sink and the exact grant
    together. WHEP can take a whole base encoding. A selected receiver needs
    dependency evidence for its target.
@@ -70,10 +68,13 @@ so retire the flow. Drain MUST progress even with all input slots occupied.
 
 ## Peer boundaries
 
-A peer window binds a source and direction to a live association. Link exports
-projected RTP and imports authenticated packets as a publisher. A relay MUST
-hold both the ingress authority and its own outgoing grant. Replacing a
-parent cannot renew the authority of packets already held for that parent.
+The Fabric member owns peer sessions. Use mutually authenticated TLS for
+ordered control and its session exporter for SRTP media and SRTCP reports
+and feedback. Local handles never cross the network.
 
-Media uses SRTP. Feedback and small peer control messages use SRTCP.
-Regional stream control uses TLS. Local handles never cross the network.
+Observation MUST NOT request media. Combine authorized selections per
+publication and send Demand to one eligible supply. A relay MUST recheck the
+input declaration, session, output binding and current selection before
+protection. Retire the old supply before installing its replacement. Preserve
+original-position admission history for continuing outputs, not queued work
+from the old parent. A new route is not evidence of decoder loss.

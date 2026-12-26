@@ -8,7 +8,7 @@ cross a connection. Exactly one worker may poll a service at a time.
 | Socket | UDP demux, flow aliases, endpoint inbox registrations and protected writes | One fixed owner per data worker |
 | Endpoint | One connection's protocol state, applied bindings, receiver selection, pacing and outstanding writer receipts | Movable |
 | Publication | One source's packet history, eligibility frontier and resumable fanout | Movable independently of the endpoint |
-| Link host | Peer association and protected hop I/O | Pinned |
+| Fabric member | Regional projections, neighbor sessions, bindings and protected hop I/O | One host per member |
 
 ICE-TCP keeps framing and the partial-write cursor at the socket. Control
 and optional TCP I/O run separately from packet processing. Simulation
