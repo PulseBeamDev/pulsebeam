@@ -35,6 +35,23 @@ const MAX_REMOTE_FRESHNESS: Duration = Duration::from_secs(30);
 #[cfg(test)]
 type Reply<T> = oneshot::Sender<Result<T, Error>>;
 
+impl PublicationFact {
+    fn member_ingress(
+        &self,
+        router: crate::cluster::fabric::provision::Id,
+        publisher: ParticipantId,
+    ) -> Option<Ingress> {
+        Some(Ingress::Member(
+            router,
+            publisher,
+            crate::fabric::subscriber::ImportFormat {
+                emission: self.member_emission()?,
+                data_source: self.fabric_data_source,
+            },
+        ))
+    }
+}
+
 type Logical = (TrackKind, TrackId);
 
 struct Selection {
@@ -482,10 +499,10 @@ impl ControllerActor {
                     .is_some_and(|entry| claim <= entry.owner.rank)
             })
         };
+        let mut install = Vec::new();
         if let Some(member) = self.lifecycle.member() {
             // The ownership fact describes a permitted source, never a
             // delivery path. Only an exact matching Declare can supply it.
-            let mut install = Vec::new();
             if self.core.registry.get_endpoint(endpoint).is_none()
                 && let Some((node, fact)) =
                     self.peer_ownership.member_owner(endpoint, now, |rank| {
@@ -494,67 +511,56 @@ impl ControllerActor {
                 && let Some(router) = member.origin(node)
             {
                 for publication in &fact.publications {
-                    if let Some(emission) = publication.member_emission()
+                    if let Some(ingress) = publication.member_ingress(router, endpoint.participant)
                         && let Some(track) =
                             publication.media_track(endpoint, fact.claim.connection())
                         && !superseded(&track, fact.claim)
                     {
-                        install.push((
-                            track,
-                            Ingress::Member(
-                                router,
-                                crate::fabric::subscriber::ImportFormat {
-                                    emission,
-                                    data_source: publication.fabric_data_source,
-                                },
-                            ),
-                        ));
+                        install.push((track, ingress));
                     }
                 }
             }
-            self.apply_peer_source_image(endpoint, install);
-            return;
-        }
-        let desired = self
-            .core
-            .registry
-            .get_endpoint(endpoint)
-            .is_none()
-            .then(|| {
-                self.peer_ownership.ingress(
-                    endpoint,
-                    now,
-                    |rank| !self.peer_lineage_retired(endpoint, rank),
-                    |peer| {
-                        self.links
-                            .as_ref()
-                            .is_some_and(|links| links.is_wan_peer(peer))
-                    },
-                )
-            })
-            .flatten();
-        let mut install = Vec::new();
-        if let Some((network, fact)) = desired {
-            let connection = fact.claim.connection();
-            for publication in &fact.publications {
-                if let Some(track) = publication.media_track(endpoint, connection)
-                    && !superseded(&track, fact.claim)
-                {
-                    // A newly observed exact WAN replica does not end the
-                    // published source or its installed receiver bindings.
-                    let ingress = self
-                        .lifecycle
-                        .ingress_peer(endpoint.room, track.id())
-                        .filter(|&current| {
-                            current != network
-                                && self.links.as_ref().is_some_and(|links| {
-                                    links.is_wan_peer(current) && links.is_wan_peer(network)
-                                })
-                                && self.peer_ownership.network_fact(current, endpoint, now)
-                                    == Some(fact)
-                        })
-                        .unwrap_or(network);
-                    install.push((track, Ingress::Peer(ingress)));
+        } else {
+            let desired = self
+                .core
+                .registry
+                .get_endpoint(endpoint)
+                .is_none()
+                .then(|| {
+                    self.peer_ownership.ingress(
+                        endpoint,
+                        now,
+                        |rank| !self.peer_lineage_retired(endpoint, rank),
+                        |peer| {
+                            self.links
+                                .as_ref()
+                                .is_some_and(|links| links.is_wan_peer(peer))
+                        },
+                    )
+                })
+                .flatten();
+            if let Some((network, fact)) = desired {
+                let connection = fact.claim.connection();
+                for publication in &fact.publications {
+                    if let Some(track) = publication.media_track(endpoint, connection)
+                        && !superseded(&track, fact.claim)
+                    {
+                        // A newly observed exact WAN replica does not end the
+                        // published source or its installed receiver bindings.
+                        let ingress = self
+                            .lifecycle
+                            .ingress_peer(endpoint.room, track.id())
+                            .filter(|&current| {
+                                current != network
+                                    && self.links.as_ref().is_some_and(|links| {
+                                        links.is_wan_peer(current) && links.is_wan_peer(network)
+                                    })
+                                    && self.peer_ownership.network_fact(current, endpoint, now)
+                                        == Some(fact)
+                            })
+                            .unwrap_or(network);
+                        install.push((track, Ingress::Peer(ingress)));
+                    }
                 }
             }
         }
@@ -580,14 +586,14 @@ impl ControllerActor {
                     && let Some((track, network, publisher)) = self.selected_encoder(entry, now)
                 {
                     if let Some(publisher) = publisher.filter(|publisher| *publisher != endpoint)
-                        && self.lifecycle.ingress_peer(endpoint.room, track.id()) == Some(network)
                         && let Some(raw) = self.lifecycle.source_exact(endpoint.room, track.id())
+                        && self.lifecycle.direct_source(raw) == Some(network)
                         && raw.meta().origin == publisher.participant
                         && raw.meta().connection_id == track.meta().connection_id
                     {
                         rehome.push((publisher, raw.meta().clone()));
                     }
-                    install.push((track, Ingress::Peer(network)));
+                    install.push((track, network));
                 }
             }
         }
@@ -609,31 +615,50 @@ impl ControllerActor {
         &self,
         entry: &Selection,
         now: Instant,
-    ) -> Option<(crate::track::Track, NetworkId, Option<EndpointKey>)> {
+    ) -> Option<(crate::track::Track, Ingress, Option<EndpointKey>)> {
         let endpoint = entry.owner.endpoint;
-        if entry.primary {
+        let (session, publisher, (track, publication)) = if entry.primary {
             let origin = self.peer_ownership.session_origin(entry.authority).ok()?;
-            let network = self.peer_ownership.media_route(entry.authority)?;
             let fact = self
                 .peer_ownership
                 .endpoint(entry.authority, endpoint, now)?;
-            return fact.publications.iter().find_map(|publication| {
-                entry
-                    .source
-                    .materialize(endpoint, origin, fact.claim.connection(), publication)
-                    .map(|track| (track, network, None))
-            });
-        }
-        let encoder = self.peer_selections.encoder(entry)?;
-        if now >= encoder.deadline {
-            return None;
-        }
-        let network = self.peer_ownership.media_route(encoder.session)?;
-        let track = self.observed_encoder(encoder, now)?;
-        Some((track, network, Some(encoder.publisher)))
+            let selected = fact.publications.iter().find_map(|publication| {
+                let track = entry.source.materialize(
+                    endpoint,
+                    origin,
+                    fact.claim.connection(),
+                    publication,
+                )?;
+                Some((track, publication))
+            })?;
+            (entry.authority, None, selected)
+        } else {
+            let encoder = self.peer_selections.encoder(entry)?;
+            if now >= encoder.deadline {
+                return None;
+            }
+            (
+                encoder.session,
+                Some(encoder.publisher),
+                self.observed_encoder(encoder, now)?,
+            )
+        };
+        let ingress = if let Some(member) = self.lifecycle.member() {
+            publication.member_ingress(
+                member.origin(entry.source.node)?,
+                publisher.unwrap_or(endpoint).participant,
+            )?
+        } else {
+            Ingress::Peer(self.peer_ownership.media_route(session)?)
+        };
+        Some((track, ingress, publisher))
     }
 
-    fn observed_encoder(&self, encoder: &Encoder, now: Instant) -> Option<crate::track::Track> {
+    fn observed_encoder(
+        &self,
+        encoder: &Encoder,
+        now: Instant,
+    ) -> Option<(crate::track::Track, &PublicationFact)> {
         let origin = self.peer_ownership.session_origin(encoder.session).ok()?;
         let fact = self
             .peer_ownership
@@ -655,12 +680,13 @@ impl ControllerActor {
             return None;
         }
         fact.publications.iter().find_map(|publication| {
-            encoder.source.materialize(
+            let track = encoder.source.materialize(
                 encoder.owner.endpoint,
                 origin,
                 fact.claim.connection(),
                 publication,
-            )
+            )?;
+            Some((track, publication))
         })
     }
 

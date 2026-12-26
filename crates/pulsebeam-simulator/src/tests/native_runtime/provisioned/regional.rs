@@ -99,8 +99,7 @@ impl Fixture {
             &[publisher, border_a, border_b, viewer],
             &[(0, 1), (1, 2), (2, 3)],
             seed,
-            None,
-            RoutingFixture::Regional(&mut fixture),
+            &mut fixture,
         )?;
         Ok((
             sim,
@@ -242,7 +241,7 @@ fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
         ROOM,
         super::fabric::Edges {
             control: Some((0, control)),
-            receivers: vec![3, 2],
+            receipt_pairs: vec![(0, 3), (0, 2)],
             ..Default::default()
         },
     )?;
@@ -279,7 +278,7 @@ fn install_region(
         seed,
         ROOM,
         super::fabric::Edges {
-            receivers: vec![2, 1],
+            receipt_pairs: vec![(0, 2), (0, 1)],
             foreign_registry: foreign_registry.map(|registry| (2, registry)),
             ..Default::default()
         },
@@ -575,8 +574,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
         &ips,
         &[(0, 1), (0, 2), (1, 3), (2, 3)],
         seed,
-        None,
-        RoutingFixture::Regional(&mut fixture),
+        &mut fixture,
     )?;
     let key = pulsebeam_server::insecure_dev_api_key()?;
     let expires = std::time::SystemTime::now()
@@ -913,7 +911,7 @@ fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
         ROOM,
         super::fabric::Edges {
             control: Some((5, control)),
-            receivers: vec![5, 6],
+            receipt_pairs: vec![(0, 5), (0, 6)],
             // Budget two primary/RTX pairs across four successive trees.
             reporting: Some((
                 NonZeroUsize::new(16).unwrap(),

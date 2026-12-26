@@ -85,6 +85,7 @@ pub(super) type Transit =
 pub(super) struct Members {
     pub identities: Vec<(super::NodeId, NonZeroU64)>,
     pub transit: Vec<Transit>,
+    pub standby: Vec<tokio::sync::mpsc::Receiver<super::SimStandbyControl>>,
 }
 
 pub(super) struct Edges {
@@ -94,7 +95,8 @@ pub(super) struct Edges {
         usize,
         pulsebeam_runtime::sync::oneshot::Sender<pulsebeam::link::Control>,
     )>,
-    pub receivers: Vec<usize>,
+    pub receipt_pairs: Vec<(usize, usize)>,
+    pub standby: bool,
     pub reporting: Option<(NonZeroUsize, std::num::NonZeroU32)>,
     pub foreign_registry: Option<(usize, pulsebeam_core::auth::KeyRegistry)>,
     pub reorder_ms: Option<std::num::NonZeroU32>,
@@ -107,7 +109,8 @@ impl Default for Edges {
             workers: 1,
             regions: vec![],
             control: None,
-            receivers: vec![],
+            receipt_pairs: vec![],
+            standby: false,
             reporting: None,
             foreign_registry: None,
             reorder_ms: None,
@@ -151,28 +154,28 @@ pub(super) fn install_members<const N: usize>(
         workers,
         reorder_ms,
         ownership,
-        mut receivers,
+        mut receipt_pairs,
         mut control,
         foreign_registry,
         ..
     } = setup;
     let mut peers = std::array::from_fn::<_, N, _>(|_| Vec::new());
     let mut lanes = Vec::new();
-    let issuer = ApiSigningKey::from_seed([11; 32]);
-    if receivers.is_empty() {
-        receivers.push(last);
+    if receipt_pairs.is_empty() {
+        receipt_pairs.push((0, last));
     }
-    for (index, member) in receivers.into_iter().enumerate() {
-        anyhow::ensure!(
-            member > 0 && member < N && peers[member].is_empty(),
-            "invalid SDK edge"
-        );
-        let key = ApiSigningKey::from_seed([u8::try_from(12 + index)?; 32]);
+    let keys = (0..N)
+        .map(|index| Ok(ApiSigningKey::from_seed([u8::try_from(11 + index)?; 32])))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for (source, member) in receipt_pairs {
+        anyhow::ensure!(source < member && member < N, "invalid SDK edge");
+        let issuer = &keys[source];
+        let key = &keys[member];
         let (lane, [left, right]) = super::regional::ControlBridge::pair();
         lanes.push(lane);
         for (a, b, local, remote, port) in [
-            (0, member, &issuer, &key, left),
-            (member, 0, &key, &issuer, right),
+            (source, member, issuer, key, left),
+            (member, source, key, issuer, right),
         ] {
             peers[a].push((
                 ReceiptPeer {
@@ -189,6 +192,7 @@ pub(super) fn install_members<const N: usize>(
     let applications = peers.each_ref().map(|p| !p.is_empty());
     let mut bridges = Some((lanes, ownership));
     let mut transit = vec![];
+    let mut standby = vec![];
     let room = ProjectRoomKey {
         project: *DEVELOPMENT_PROJECT_ID,
         room: RoomId::new(room).unwrap(),
@@ -252,9 +256,15 @@ pub(super) fn install_members<const N: usize>(
             transit.push(rx);
             tx
         });
-        let boot = RefCell::new(Some((config, options, edge, operator)));
+        let standby_control = setup.standby.then(|| {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            standby.push(rx);
+            tx
+        });
+        let boot = RefCell::new(Some((config, options, edge, operator, standby_control)));
         sim.serve(ips[i], move || {
-            let (config, options, edge, operator) = boot.take().expect("fixed generation");
+            let (config, options, edge, operator, standby_control) =
+                boot.take().expect("fixed generation");
             async move {
                 let Some((peers, bridge, registry, control)) = edge else {
                     let active = Deployment {
@@ -309,6 +319,9 @@ pub(super) fn install_members<const N: usize>(
                 if let Some(control) = control {
                     node = node.with_provisioned_link_control(control);
                 }
+                if let Some(tx) = standby_control {
+                    node = node.with_sim_standby_control(tx);
+                }
                 if let Some(registry) = registry {
                     node = node.with_key_registry(registry);
                 }
@@ -321,6 +334,7 @@ pub(super) fn install_members<const N: usize>(
     Ok(Members {
         identities: slots.to_vec(),
         transit,
+        standby,
     })
 }
 

@@ -11,6 +11,7 @@ use std::{collections::BTreeMap, task::Poll};
 /// Literal lookups and selectors resolve names, never packet selections.
 pub(super) struct Read {
     _interest: InterestLease,
+    pub(super) delegated: Option<PublicationId>,
     matches: watch::Receiver<Option<BTreeMap<PublicationId, Publication>>>,
 }
 
@@ -19,6 +20,7 @@ impl Read {
         lifecycle: &TrackLifecycle,
         name: SourceLookupKey,
         lease: &AuthorizationLease,
+        delegated: Option<Publication>,
     ) -> Option<Self> {
         let (_, selector) = InterestKey::Exact(name).project_selector()?;
         if lease.authority.project_id != name.room.project
@@ -28,13 +30,14 @@ impl Read {
         {
             return None;
         }
-        Self::subscribe(lifecycle, selector, lease, || {})
+        Self::subscribe(lifecycle, selector, lease, delegated, || {})
     }
 
     fn subscribe(
         lifecycle: &TrackLifecycle,
         selector: SubscriptionSelector,
         lease: &AuthorizationLease,
+        delegated: Option<Publication>,
         wake: impl Fn() + Send + 'static,
     ) -> Option<Self> {
         let project = lease.authority.project_id;
@@ -50,20 +53,37 @@ impl Read {
         let expiry = lease.expiry();
         let (interest, prepared) = lifecycle.member_interest()?;
         let (writer, matches) = watch::channel(None);
+        let selected = delegated.as_ref().map(|p| p.id);
         prepared
             .submit(move |namespaces| {
-                let scope = match selector.room.literal() {
-                    Some(room) => TrackScope::Room(ProjectRoomKey { project, room }),
-                    None => TrackScope::Project(project, namespaces),
-                };
-                let grant = selector.pattern().pending(scope, &grants, move |_, _| {
+                let live = move || {
                     !expiry.is_expired_at(
                         SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_secs(),
                     )
-                })?;
+                };
+                let grant = if let Some(publication) = delegated {
+                    // The lease authorizes the logical name. A validated owner
+                    // selection extends only to this exact encoder publication.
+                    let exact = crate::cluster::fabric::interest::Selector::new(
+                        publication.namespace.clone(),
+                        publication.key.clone(),
+                        Some(publication.id),
+                    )?;
+                    crate::cluster::fabric::edge::Grant::observe(exact, move |p| {
+                        live() && p == &publication
+                    })
+                } else {
+                    let scope = match selector.room.literal() {
+                        Some(room) => TrackScope::Room(ProjectRoomKey { project, room }),
+                        None => TrackScope::Project(project, namespaces),
+                    };
+                    selector
+                        .pattern()
+                        .pending(scope, &grants, move |_, _| live())?
+                };
                 Ok(grant.with_view(move |revision, records| {
                     writer.send_replace(
                         revision.map(|_| records.map(|p| (p.id, p.clone())).collect()),
@@ -74,6 +94,7 @@ impl Read {
             .ok()?;
         Some(Self {
             _interest: interest,
+            delegated: selected,
             matches,
         })
     }
@@ -159,7 +180,7 @@ impl SourceLookupIndex {
                 self.member_reads.entry(owner)
                 && let Some(&InterestKey::Selector(_, selector)) = self.by_owner.get(&owner)
                 && let Some(read) =
-                    Read::subscribe(lifecycle, selector, lease, handoff.selector_wake())
+                    Read::subscribe(lifecycle, selector, lease, None, handoff.selector_wake())
             {
                 entry.insert(read);
             }
@@ -232,7 +253,7 @@ mod tests {
             AuthorizationLease::from_verified(auth.clone(), SystemTime::now(), Instant::now())
                 .unwrap()
         };
-        assert!(Read::open(&lifecycle, source, &grant("discover")).is_none());
+        assert!(Read::open(&lifecycle, source, &grant("discover"), None).is_none());
         let lease = grant("subscribe");
         assert!(
             Read::open(
@@ -241,7 +262,8 @@ mod tests {
                     participant: viewer,
                     ..source
                 },
-                &lease
+                &lease,
+                None
             )
             .is_none()
         );
@@ -252,7 +274,13 @@ mod tests {
         let (result, ()) = pulsebeam_runtime::join!(host.run(stop.clone(), |_, _| {}), async {
             let now = Instant::now();
             let first = index
-                .refresh_reads(connection, 1, now, vec![source, source], member)
+                .refresh_reads(
+                    connection,
+                    1,
+                    now,
+                    vec![(source, None), (source, None)],
+                    member,
+                )
                 .unwrap();
             let owner = index.read_owner(connection, source, 1, now).unwrap();
             assert_eq!(index.member_reads.len(), 1);
@@ -261,7 +289,7 @@ mod tests {
             read.matches.changed().await.unwrap();
             assert!(matches!(read.resolve(&lifecycle, None), Poll::Ready(None)));
             let retry = now + Duration::from_secs(2);
-            index.refresh_reads(connection, 1, retry, vec![source], member);
+            index.refresh_reads(connection, 1, retry, vec![(source, None)], member);
             let next = index
                 .refresh_reads(connection, 1, first, vec![], member)
                 .unwrap();
@@ -272,7 +300,7 @@ mod tests {
                     .is_none()
             );
             assert!(index.member_reads.is_empty());
-            index.refresh_reads(connection, 1, next, vec![source], member);
+            index.refresh_reads(connection, 1, next, vec![(source, None)], member);
             assert_ne!(
                 index.read_owner(connection, source, 1, next).unwrap(),
                 owner

@@ -37,11 +37,6 @@ mod public_rtc;
 mod regional;
 pub(super) use regional::ControlBridge;
 
-enum RoutingFixture<'a> {
-    Direct,
-    Regional(&'a mut regional::Fixture),
-}
-
 #[test]
 #[ignore = "run the live takeover once with the admission refinement replay"]
 fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
@@ -904,17 +899,24 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
     let mut sim = crate::tests::common::network(seed, Duration::from_secs(25))
         .hosts(ips.into_iter().chain([client]))?;
     let root = crate::tests::native_runtime::cluster_dir()?;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(3);
-    let identities = install_nodes(
+    let pairs = [(0, 1), (0, 2), (1, 2)];
+    let fabric::Members {
+        identities,
+        standby: mut controls,
+        ..
+    } = fabric::install_members(
         &mut sim,
         root.path(),
-        &ips,
-        &[(0, 1), (0, 2), (1, 2)],
+        ips,
+        &pairs,
         seed,
-        Some(&tx),
-        RoutingFixture::Direct,
+        "standby",
+        fabric::Edges {
+            receipt_pairs: pairs.to_vec(),
+            standby: true,
+            ..Default::default()
+        },
     )?;
-    drop(tx);
     sim.start(client, async move {
         async move {
             let key = pulsebeam_server::insecure_dev_api_key()?;
@@ -924,9 +926,14 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
             let make_agent = |index: usize, subject, publisher| -> anyhow::Result<_> {
                 let signed = pulsebeam_server::sign_participant_token(
                     &key,
-                    &serde_json::from_value(json!([
-                        {"rooms":["standby"],"allow":["join","publish","discover","subscribe"]}
-                    ]))?,
+                    &serde_json::from_value(if subject=="viewer" {
+                        json!([
+                            {"rooms":["standby"],"allow":["join"]},
+                            {"rooms":["standby"],"allow":["discover","subscribe"],"participant":"owner"}
+                        ])
+                    } else {
+                        json!([{"rooms":["standby"],"allow":["join","publish","discover","subscribe"]}])
+                    })?,
                     subject,
                     wall_now + 60,
                 )?;
@@ -1022,13 +1029,14 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             };
-            let mut controls = std::collections::BTreeMap::new();
-            for _ in 0..3 {
-                let (index, control) = rx.recv().await.context("standby controller startup")?;
-                controls.insert(index, control);
-            }
-            let owner_control = &controls[&0];
-            let encoder_control = &controls[&1];
+            let owner_control = &controls[0]
+                .recv()
+                .await
+                .context("owner controller startup")?;
+            let encoder_control = &controls[1]
+                .recv()
+                .await
+                .context("encoder controller startup")?;
             let generation = viewing.generation.context("viewer generation")?.get();
             let select = async {
                 let (first, second) = tokio::try_join!(
@@ -1588,8 +1596,7 @@ fn install_nodes(
     ips: &[IpAddr],
     edges: &[(usize, usize)],
     seed: u64,
-    standby: Option<&tokio::sync::mpsc::Sender<(usize, SimStandbyControl)>>,
-    mut routing: RoutingFixture<'_>,
+    fixture: &mut regional::Fixture,
 ) -> anyhow::Result<Vec<(NodeId, NonZeroU64)>> {
     let nodes: Vec<_> = ips
         .iter()
@@ -1604,24 +1611,15 @@ fn install_nodes(
             anyhow::Ok((ip, data_dir, identity, transport, receipts))
         })
         .collect::<anyhow::Result<_>>()?;
-    let mut regional_ports = match &mut routing {
-        RoutingFixture::Regional(fixture) => fixture.ports(nodes.len(), edges),
-        _ => (0..nodes.len()).map(|_| Vec::new()).collect(),
-    };
-    let region_tree = match &routing {
-        RoutingFixture::Regional(fixture) => fixture.region_tree(|index| {
-            let (_, _, (node, generation), _, key) = &nodes[index];
-            (*node, *generation, key.public_key())
-        })?,
-        _ => None,
-    };
+    let mut regional_ports = fixture.ports(nodes.len(), edges);
+    let region_tree = fixture.region_tree(|index| {
+        let (_, _, (node, generation), _, key) = &nodes[index];
+        (*node, *generation, key.public_key())
+    })?;
     for (index, (ip, data_dir, identity, credential, receipt_key)) in nodes.iter().enumerate() {
         let ip = *ip;
         let gossip = (ip, 7946).into();
-        let protection = match &routing {
-            RoutingFixture::Regional(fixture) => fixture.protection.as_ref(),
-            _ => None,
-        };
+        let protection = fixture.protection.as_ref();
         let ownership_peers = edges
             .iter()
             .enumerate()
@@ -1668,28 +1666,22 @@ fn install_nodes(
                 .filter(|plan| plan.viewer == index)
                 .map(|plan| plan.wire_bps),
         };
-        let standby = standby.cloned();
-        let link_control = std::cell::RefCell::new(match &mut routing {
-            RoutingFixture::Regional(fixture) => fixture
+        let link_control = std::cell::RefCell::new(
+            fixture
                 .protection
                 .as_mut()
                 .filter(|plan| plan.viewer == index)
                 .and_then(|plan| plan.control.take()),
-            _ => None,
+        );
+        let enrolled = fixture.enrollment.as_mut().map(|plan| {
+            let restart = (index == 0).then(|| plan.restart.take()).flatten();
+            (plan.reports.clone(), restart)
         });
-        let enrolled = match &mut routing {
-            RoutingFixture::Regional(fixture) => fixture.enrollment.as_mut().map(|plan| {
-                let restart = (index == 0).then(|| plan.restart.take()).flatten();
-                (plan.reports.clone(), restart)
-            }),
-            _ => None,
-        };
         let enrolled = std::cell::RefCell::new(enrolled);
         let ports = std::cell::RefCell::new(std::mem::take(&mut regional_ports[index]));
         let identities: Vec<_> = nodes.iter().map(|entry| entry.2.0).collect();
         sim.serve(ip, move || {
             let options = options.clone();
-            let standby = standby.clone();
             let link_control = link_control.borrow_mut().take();
             let enrolled = enrolled.borrow_mut().take();
             let ports = std::mem::take(&mut *ports.borrow_mut())
@@ -1711,15 +1703,6 @@ fn install_nodes(
                 }
                 for (peer, roles, cost, lane) in ports {
                     node = node.with_sim_regional_port(peer, roles, cost, lane);
-                }
-                if let Some(standby) = standby {
-                    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-                    node = node.with_sim_standby_control(tx);
-                    tokio::task::spawn_local(async move {
-                        if let Some(control) = rx.recv().await {
-                            let _ = standby.send((index, control)).await;
-                        }
-                    });
                 }
                 node.run(tokio_util::sync::CancellationToken::new())
                     .await
@@ -1807,6 +1790,7 @@ fn prove_provisioned_cluster(
     let fabric::Members {
         identities,
         transit,
+        ..
     } = match (mode, edges) {
         (core_ffi::DataDelivery::Latest, [_, _, _, _]) => fabric::install_members::<4>(
             &mut sim,

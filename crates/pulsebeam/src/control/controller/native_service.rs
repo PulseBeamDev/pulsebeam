@@ -169,7 +169,10 @@ impl SourceLookupIndex {
         connection: ConnectionId,
         revision: u64,
         now: Instant,
-        requested: Vec<SourceLookupKey>,
+        requested: Vec<(
+            SourceLookupKey,
+            Option<crate::cluster::fabric::edge::Publication>,
+        )>,
         member: Option<(
             &crate::control::lifecycle::TrackLifecycle,
             &AuthorizationLease,
@@ -193,17 +196,26 @@ impl SourceLookupIndex {
             self.by_owner.remove(&id);
             self.member_reads.remove(&id);
         }
-        for source in requested {
+        for (source, delegated) in requested {
             if let Some(id) = self.read_owner(connection, source, revision, now) {
-                // Do not renew a rejected registration indefinitely. The
-                // original read deadline bounds refusal and admission retry.
-                if self.member_reads.get(&id).is_some_and(member::Read::active)
-                    && let Some(InterestKey::Read { expires, .. }) = self.by_owner.get_mut(&id)
-                    && let Some(until) = now.checked_add(super::regional_routing::ROUTED_READ_TTL)
+                if let Some(read) = self.member_reads.get(&id)
+                    && read.delegated != delegated.as_ref().map(|p| p.id)
                 {
-                    *expires = until;
+                    self.by_owner.remove(&id);
+                    self.member_reads.remove(&id);
+                    count = count.saturating_sub(1);
+                } else {
+                    // Do not renew a rejected registration indefinitely. The
+                    // original read deadline bounds refusal and admission retry.
+                    if self.member_reads.get(&id).is_some_and(member::Read::active)
+                        && let Some(InterestKey::Read { expires, .. }) = self.by_owner.get_mut(&id)
+                        && let Some(until) =
+                            now.checked_add(super::regional_routing::ROUTED_READ_TTL)
+                    {
+                        *expires = until;
+                    }
+                    continue;
                 }
-                continue;
             }
             if count >= LOOKUP_WAKE_BUDGET {
                 break;
@@ -216,7 +228,7 @@ impl SourceLookupIndex {
             };
             let owner = (connection, InterestOwner::Read(next));
             if let Some((lifecycle, lease)) = member {
-                let Some(read) = member::Read::open(lifecycle, source, lease) else {
+                let Some(read) = member::Read::open(lifecycle, source, lease, delegated) else {
                     continue;
                 };
                 self.member_reads.insert(owner, read);
@@ -896,7 +908,10 @@ impl ControllerActor {
                         if self.lifecycle.member().is_some()
                             && track.is_none_or(|track| self.lifecycle.member_import(track))
                         {
-                            reads.push(source);
+                            reads.push((
+                                source,
+                                track.and_then(|t| self.lifecycle.delegated_publication(t)),
+                            ));
                             return self
                                 .source_lookup_index
                                 .read_owner(connection, source, revision, now)
@@ -919,7 +934,7 @@ impl ControllerActor {
                                 return Poll::Ready(None);
                             }
                         } else {
-                            reads.push(source);
+                            reads.push((source, None));
                         }
                         Poll::Pending
                     },
@@ -1268,7 +1283,7 @@ mod source_lookup_index_tests {
         let key = SourceLookupKey::from_address(room.project, &address).unwrap();
         let now = Instant::now();
         let expires = index
-            .refresh_reads(first, 1, now, vec![key, key], None)
+            .refresh_reads(first, 1, now, vec![(key, None), (key, None)], None)
             .unwrap();
         let read = index.read_owner(first, key, 1, now).unwrap();
         assert_eq!(index.by_owner.len(), 1);
@@ -1276,7 +1291,7 @@ mod source_lookup_index_tests {
         assert!(index.read_owner(first, key, 2, now).is_none());
         assert!(index.read_owner(first, key, 1, expires).is_none());
         index.set_owner((first, 1), Some(InterestKey::Exact(key)));
-        index.refresh_reads(first, 1, expires, vec![key], None);
+        index.refresh_reads(first, 1, expires, vec![(key, None)], None);
         assert_ne!(index.read_owner(first, key, 1, expires).unwrap(), read);
         assert_eq!(index.by_owner.len(), 2);
         assert_eq!(index.refresh_reads(first, 2, expires, vec![], None), None);

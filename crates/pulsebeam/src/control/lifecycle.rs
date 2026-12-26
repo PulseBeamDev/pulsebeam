@@ -215,6 +215,7 @@ pub(super) enum Ingress {
     Peer(pulsebeam_link::NetworkId),
     Member(
         crate::cluster::fabric::provision::Id,
+        crate::entity::ParticipantId,
         crate::fabric::subscriber::ImportFormat,
     ),
 }
@@ -234,10 +235,13 @@ impl Ingress {
     }
 
     fn publication(self, track: &Track) -> Option<crate::cluster::fabric::edge::Publication> {
-        let Self::Member(router, format) = self else {
+        let Self::Member(router, publisher, format) = self else {
             return None;
         };
-        let name = super::topology::named_track(track)?.in_project(track.meta().room.project);
+        // A receipt may select an encoder under a logical owner. The
+        // declaration still names the original publishing participant.
+        let mut name = super::topology::named_track(track)?.in_project(track.meta().room.project);
+        name.participant = publisher;
         let crate::cluster::fabric::routing::Input::Publish {
             id,
             namespace,
@@ -698,7 +702,20 @@ impl TrackLifecycle {
         self.direct_source(track)?.peer()
     }
 
-    fn direct_source(&self, track: &Track) -> Option<Ingress> {
+    pub(super) fn delegated_publication(
+        &self,
+        track: &Track,
+    ) -> Option<crate::cluster::fabric::edge::Publication> {
+        let ingress @ Ingress::Member(_, publisher, _) = self.direct_source(track)? else {
+            return None;
+        };
+        if publisher == track.meta().origin {
+            return None;
+        }
+        ingress.publication(track)
+    }
+
+    pub(super) fn direct_source(&self, track: &Track) -> Option<Ingress> {
         let identity = TrackAncestry::from_track(track);
         self.ingress.get(&identity).copied().filter(|_| {
             !self
@@ -1347,7 +1364,8 @@ impl TrackLifecycle {
         let receipts = (!change.closed.is_empty() && native_origin)
             .then(|| self.draining.entry(publication_id).or_default());
         stager.revoke(change.closed, receipts);
-        if let Some(ingress @ Ingress::Member(_, format)) = self.ingress.get(&identity).copied() {
+        if let Some(ingress @ Ingress::Member(_, _, format)) = self.ingress.get(&identity).copied()
+        {
             if let (Some(registrar), Some(publication)) =
                 (self.member(), ingress.publication(track))
             {
