@@ -1,12 +1,11 @@
 use std::{
     cell::{Cell, RefCell},
-    num::{NonZeroU16, NonZeroUsize},
+    num::NonZeroUsize,
     rc::Rc,
 };
 
-use pulsebeam::cluster::{RegionTree, SimLinkCost, SimRegionalRole};
+use pulsebeam::cluster::fabric::provision::Operator;
 use pulsebeam_agent_native::ffi::{DataPublication, DataSubscription, Watch};
-use pulsebeam_core::auth::ApiPublicKey;
 use pulsebeam_link::{PeerControl, StreamControl};
 use pulsebeam_runtime::sync::mpsc;
 
@@ -20,98 +19,6 @@ mod replay;
 mod scale;
 
 pub(super) use recovery::Enrollment;
-
-pub(super) struct Fixture {
-    roles: Vec<SimRegionalRole>,
-    costs: Vec<[SimLinkCost; 2]>,
-    streams: Vec<ControlBridge>,
-    hierarchy: Option<Hierarchy>,
-    pub(super) protection: Option<ProtectionFixture>,
-}
-
-pub(super) struct ProtectionFixture {
-    pub(super) viewer: usize,
-    pub(super) wire_bps: NonZeroU64,
-    pub(super) constrained_hop: Option<(usize, usize)>,
-    pub(super) control: Option<pulsebeam_runtime::sync::oneshot::Sender<pulsebeam::link::Control>>,
-}
-
-impl ProtectionFixture {
-    pub(super) fn egress_bps(&self, source: usize, destination: usize) -> NonZeroU64 {
-        if self.constrained_hop == Some((source, destination)) {
-            NonZeroU64::MIN
-        } else {
-            self.wire_bps
-        }
-    }
-}
-
-struct Hierarchy {
-    regions: &'static [(&'static str, Option<&'static str>, &'static [usize])],
-    borders: &'static [(usize, usize)],
-    owner: usize,
-}
-
-type Port = (
-    usize,
-    (SimRegionalRole, SimRegionalRole),
-    SimLinkCost,
-    mpsc::Receiver<PeerControl>,
-);
-
-impl Fixture {
-    pub(super) fn connect(&mut self) {
-        for control in &mut self.streams {
-            control.connect();
-        }
-    }
-
-    pub(super) fn region_tree(
-        &self,
-        identity: impl Fn(usize) -> (NodeId, NonZeroU64, ApiPublicKey),
-    ) -> anyhow::Result<Option<RegionTree>> {
-        let Some(hierarchy) = &self.hierarchy else {
-            return Ok(None);
-        };
-        let regions: Vec<_> = hierarchy.regions.iter().map(|&(name, parent, nodes)| {
-            let members: Vec<_> = nodes.iter().map(|&index| {
-                let (node, generation, key) = identity(index);
-                let owner = hierarchy.owner == index;
-                json!({"node":node, "generation":generation, "role":self.roles[index], "catalog":owner, "media_key": owner.then_some(key) })
-            }).collect();
-            json!({"name":name, "parent":parent, "members":members})
-        }).collect();
-        let borders: Vec<_> = hierarchy
-            .borders
-            .iter()
-            .map(|&(child, parent)| json!({"child":identity(child).0, "parent":identity(parent).0}))
-            .collect();
-        Ok(Some(serde_json::from_value(
-            json!({"regions":regions, "borders":borders}),
-        )?))
-    }
-
-    pub(super) fn ports(&mut self, count: usize, edges: &[(usize, usize)]) -> Vec<Vec<Port>> {
-        let mut ports: Vec<Vec<_>> = (0..count).map(|_| Vec::new()).collect();
-        for (&(left, right), costs) in edges.iter().zip(&self.costs) {
-            let (bridge, [left_rx, right_rx]) = ControlBridge::pair();
-            ports[left].push((
-                right,
-                (self.roles[left], self.roles[right]),
-                costs[0].clone(),
-                left_rx,
-            ));
-            ports[right].push((
-                left,
-                (self.roles[right], self.roles[left]),
-                costs[1].clone(),
-                right_rx,
-            ));
-            self.streams.push(bridge);
-        }
-        ports
-    }
-}
 
 pub(in crate::tests::native_runtime) struct ControlBridge {
     ports: [mpsc::Sender<PeerControl>; 2],
@@ -422,17 +329,18 @@ async fn catalog_feed(
 }
 
 #[test]
-fn regional_h264_protected_pair_withdraws_on_standby_loss() -> anyhow::Result<()> {
+fn regional_h264_protected_inactive_path_churn_preserves_the_selected_supply() -> anyhow::Result<()>
+{
     prove_h264_protection(ProtectionCase::StandbyLoss)
 }
 
 #[test]
-fn regional_h264_protected_playback_survives_abrupt_primary_loss() -> anyhow::Result<()> {
+fn regional_h264_protected_playback_recovers_after_abrupt_primary_loss() -> anyhow::Result<()> {
     prove_h264_protection(ProtectionCase::Playout(playout::Case::PrimaryLoss))
 }
 
 #[test]
-fn regional_h264_protected_playback_survives_planned_primary_drain() -> anyhow::Result<()> {
+fn regional_h264_protected_playback_recovers_after_planned_primary_drain() -> anyhow::Result<()> {
     prove_h264_protection(ProtectionCase::Playout(playout::Case::PlannedDrain))
 }
 
@@ -442,8 +350,8 @@ fn regional_h264_protected_oracle_rejects_a_late_base_picture() -> anyhow::Resul
 }
 
 #[test]
-fn regional_h264_protected_repair_uses_an_independent_relay() -> anyhow::Result<()> {
-    prove_h264_protection(ProtectionCase::IndependentRepair)
+fn regional_h264_protected_repair_stays_on_the_selected_hop() -> anyhow::Result<()> {
+    prove_h264_protection(ProtectionCase::HopRepair)
 }
 
 #[test]
@@ -452,7 +360,7 @@ fn regional_h264_protected_pair_reports_isolation_and_recovers_degraded() -> any
 }
 
 #[test]
-fn regional_h264_protected_pair_refuses_a_constrained_hop() -> anyhow::Result<()> {
+fn regional_h264_protected_refuses_a_constrained_backup_before_startup() -> anyhow::Result<()> {
     prove_h264_protection(ProtectionCase::InsufficientCapacity)
 }
 
@@ -467,7 +375,7 @@ enum ProtectionCase {
     LateViewer,
     StandbyLoss,
     Playout(playout::Case),
-    IndependentRepair,
+    HopRepair,
     TotalIsolation,
     InsufficientCapacity,
 }
@@ -477,11 +385,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
         lite_media::dd_video::{Graph, Replay, TRACK, connect_dd_publisher, replay},
         native_state::spatial_vp9::{expect_height, open_logical_h264},
     };
-    use SimRegionalRole::{Edge, Router};
-    use pulsebeam::entity::ProjectRoomKey;
     use pulsebeam_agent_core::media::units::Codec;
-    use pulsebeam_core::identity::{PublicationKey, RoomId, TrackKind};
-
     let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
@@ -500,33 +404,40 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
     .hosts(ips.into_iter().chain([client]).chain(control_ip))?;
     let root = crate::tests::native_runtime::cluster_dir()?;
 
+    const LINKS: [(usize, usize); 4] = [(0, 1), (0, 2), (1, 3), (2, 3)];
+    if matches!(scenario, ProtectionCase::InsufficientCapacity) {
+        let dirs: [_; 4] = std::array::from_fn(|i| root.path().join(i.to_string()));
+        let [(config, _), ..] = pulsebeam::cluster::fabric::session::fixture::simulated_region(
+            dirs.each_ref().map(std::path::PathBuf::as_path),
+            ips,
+            &LINKS,
+        )?;
+        let mut roster = config.roster;
+        roster.clone().validate()?;
+        let required = roster.links[3].session_bps.get();
+        roster.links[3].ends[0].qualified_bps = NonZeroU64::new(required - 1).unwrap();
+        let failure = roster
+            .validate()
+            .err()
+            .context("unqualified backup admitted")?;
+        anyhow::ensure!(
+            failure.to_string().contains("oversubscribed Fabric egress"),
+            "{failure:#}"
+        );
+        return Ok(());
+    }
     let (control, inspect) = pulsebeam_runtime::sync::oneshot::channel();
-    let mut fixture = Fixture {
-        roles: vec![Router, Router, Router, Edge],
-        costs: [30, 60, 30, 60]
-            .map(|cost| std::array::from_fn(|_| SimLinkCost::new(NonZeroU16::new(cost).unwrap())))
-            .into(),
-        streams: Vec::new(),
-        hierarchy: Some(Hierarchy {
-            regions: &[("region", None, &[0, 1, 2, 3])],
-            borders: &[],
-            owner: 0,
-        }),
-        protection: Some(ProtectionFixture {
-            viewer: 3,
-            wire_bps: NonZeroU64::new(2_000_000).unwrap(),
-            constrained_hop: matches!(scenario, ProtectionCase::InsufficientCapacity)
-                .then_some((2, 3)),
-            control: Some(control),
-        }),
-    };
-    let nodes = install_nodes(
+    let members = super::fabric::install_members(
         &mut sim,
         root.path(),
-        &ips,
-        &[(0, 1), (0, 2), (1, 3), (2, 3)],
+        ips,
+        &LINKS,
         seed,
-        &mut fixture,
+        "stage",
+        super::fabric::Edges {
+            control: Some((3, control)),
+            ..Default::default()
+        },
     )?;
     let key = pulsebeam_server::insecure_dev_api_key()?;
     let expires = std::time::SystemTime::now()
@@ -547,8 +458,11 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
         authorization::ControlViewer::install(&mut sim, ip, ips[3], publisher_name, TRACK)
     });
     sim.start(client, async move {
-        fixture.connect();
         let inspect = inspect.await?;
+        let edge=inspect.fabric().context("H264 viewer Fabric operator")?;
+        let mut transit=members.transit.into_iter();
+        let primary=transit.next().context("primary relay")?.await?;
+        let arms=playout::Arms::observe([ips[1],ips[2]],ips[3]);
         let (mut publisher, source) = connect_dd_publisher(
             (ips[0], 7070).into(),
             client,
@@ -558,11 +472,6 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
         )
         .await?;
         let id = source.id.as_str();
-        let room = ProjectRoomKey {
-            project: *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID,
-            room: RoomId::new("stage")?,
-        };
-        let publication = PublicationKey::new(TrackKind::Video, id.parse()?);
         let source_log = RefCell::new(playout::SourcePictures::default());
         let mut record = |picture| source_log.borrow_mut().record(picture);
         let mode = match scenario {
@@ -572,43 +481,16 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
         };
         let send = replay(&mut publisher, &source, mode);
         let observe = async {
-            anyhow::ensure!(
-                !inspect
-                    .media_protection(room, publication)
-                    .await
-                    .map_err(relay_error)?
-            );
-            if let Some(control_viewer) = control_viewer {
-                return authorization::prove_cutoff(
-                    client,
-                    [ips[1], ips[2], ips[3]],
-                    publisher_name,
-                    TRACK,
-                    id,
-                    control_viewer,
-                    || async {
-                        inspect
-                            .media_protection(room, publication)
-                            .await
-                            .map_err(relay_error)
-                    },
-                )
-                .await;
+            anyhow::ensure!(arms.counts()==[0,0]);
+            if let Some(control_viewer)=control_viewer {
+                return authorization::prove_cutoff(client,[ips[1],ips[3]],publisher_name,TRACK,id,control_viewer,&arms).await;
             }
             if let ProtectionCase::Playout(case) = scenario {
                 let viewer = token("video-viewer", &["join", "subscribe"])?;
                 return playout::prove(
                     case,
                     &source_log,
-                    playout::Route {
-                        room,
-                        publication,
-                        primary: nodes[1],
-                        relays: [ips[1], ips[2]],
-                        edge: ips[3],
-                        inspect: &inspect,
-                        primary_control: &mut fixture.streams[2],
-                    },
+                    playout::Route {primary:&primary, edge:ips[3], operator:edge,arms:&arms},
                     playout::Viewer {
                         client,
                         token: viewer.token,
@@ -645,27 +527,8 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                 anyhow::ensure!(refreshes() > before, "late viewer did not refresh the remote publisher");
                 return Ok(());
             }
-            let wait = |expected| {
-                let inspect = &inspect;
-                async move {
-                    loop {
-                        if inspect
-                            .media_protection(room, publication)
-                            .await
-                            .map_err(relay_error)?
-                            == expected
-                        {
-                            return anyhow::Ok(());
-                        }
-                        pulsebeam_runtime::time::sleep(Duration::from_millis(25)).await;
-                    }
-                }
-            };
-            use pulsebeam_runtime::time::{Instant, sleep, timeout};
-            if !matches!(scenario, ProtectionCase::InsufficientCapacity) {
-                timeout(Duration::from_secs(4), wait(true))
-                    .await.context("independent H264 paths never became warm")??;
-            }
+            use pulsebeam_runtime::time::{Instant,sleep,timeout};
+            arms.require_primary()?;
             let frame = || timeout(Duration::from_millis(350), async {
                 loop {
                     if let Some(frame) = viewer.playback(sink).try_next_frame() {
@@ -678,44 +541,12 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                 ProtectionCase::AuthorizationCutoff
                 | ProtectionCase::LateViewer
                 | ProtectionCase::Playout(_) => unreachable!("handled before warming the pair"),
-                ProtectionCase::InsufficientCapacity => {
-                    anyhow::ensure!(
-                        !inspect.drain_media_relay(room, publication, nodes[1]).await.map_err(relay_error)?,
-                        "drained a live primary with no qualified replacement"
-                    );
-                    for _ in 0..40 {
-                        anyhow::ensure!(
-                            !inspect.media_protection(room, publication).await.map_err(relay_error)?,
-                            "underprovisioned hop admitted protection"
-                        );
-                        sleep(Duration::from_millis(25)).await;
-                    }
-                }
-                ProtectionCase::IndependentRepair => {
+                ProtectionCase::InsufficientCapacity => unreachable!("rejected before startup"),
+                ProtectionCase::HopRepair => {
                     use pulsebeam::sim_metrics::wan_repair;
-                    wan_repair::arm_protected_h264(
-                        ((ips[1], 7445).into(), (ips[3], 7445).into()),
-                        ((ips[2], 7446).into(), (ips[3], 7446).into()),
-                    );
-                    timeout(Duration::from_secs(3), async {
-                        loop {
-                            if let Some(report) = wan_repair::protected_report()
-                                && report.independent_offers != 0
-                            {
-                                break report;
-                            }
-                            sleep(Duration::from_millis(5)).await;
-                        }
-                    }).await.map_err(|_| anyhow::anyhow!(
-                        "exact H264 repair did not arrive over the independent relay: {:?}",
-                        wan_repair::protected_report(),
-                    )).and_then(|report| {
-                        anyhow::ensure!(report.dropped_full == 1 && report.dropped_protected == [1, 1],
-                            "all copies of the exact position must be lost: {report:?}");
-                        anyhow::ensure!(report.independent_offers == 1 && report.repaired_timestamp == Some(report.timestamp),
-                            "repair did not fill the original position exactly once: {report:?}");
-                        Ok(())
-                    })?;
+                    wan_repair::arm_h264(((ips[1],7445).into(),(ips[3],7445).into()));
+                    authorization::wait_repair().await?;
+                    arms.require_primary()?;
                 }
                 ProtectionCase::TotalIsolation => {
                     let fresh_picture = async |previous: u32| {
@@ -731,49 +562,35 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                         }).await.context("no newer 720p decode after restoring the WAN path")
                     };
                     let before = frame().await.context("no picture before losing both WAN arms")?;
-                    for relay in [ips[1], ips[2]] {
-                        pulsebeam_sim_net::set_pair(relay, ips[3],pulsebeam_sim_net::Path::Partitioned)?;
-                    }
-                    timeout(Duration::from_secs(2), wait(false))
-                        .await.context("protection remained admitted in isolation")??;
+                    let inactive=edge.disable(4,3).await?;
+                    let active=edge.disable(4,2).await?;
+                    sleep(Duration::from_millis(400)).await;
                     while viewer.playback(sink).try_next_frame().is_some() {}
                     sleep(Duration::from_millis(400)).await;
-                    anyhow::ensure!(viewer.playback(sink).try_next_frame().is_none(), "viewer decoded during total WAN isolation");
-                    // Restore only the primary. Playback may recover, but the
-                    // still-isolated standby cannot justify protection again.
-                    pulsebeam_sim_net::set_pair(ips[1], ips[3],pulsebeam_sim_net::Path::Open)?;
-                    let degraded = fresh_picture(before.rtp_timestamp).await?;
-                    anyhow::ensure!(!inspect.media_protection(room, publication).await.map_err(relay_error)?,
-                        "a single restored path readmitted protection");
-                    let mut watermark = degraded;
-                    while let Some(picture) = viewer.playback(sink).try_next_frame() {
-                        watermark = picture.rtp_timestamp;
-                    }
-                    // Packet delivery can return even when feedback timeout has
-                    // closed the old standby association.
-                    pulsebeam_sim_net::set_pair(ips[2], ips[3],pulsebeam_sim_net::Path::Open)?;
-                    fresh_picture(watermark).await?;
+                    anyhow::ensure!(viewer.playback(sink).try_next_frame().is_none(),"viewer decoded during total WAN isolation");
+                    edge.restore(active,1232,1232).await?;
+                    let degraded=fresh_picture(before.rtp_timestamp).await?;
+                    anyhow::ensure!(!edge.status(4,3).await?.connected);
+                    edge.restore(inactive,1232,1232).await?;
+                    fresh_picture(degraded).await?;
+                    arms.require_primary()?;
                 }
                 ProtectionCase::StandbyLoss => {
                     while viewer.playback(sink).try_next_frame().is_some() {}
                     let mut previous = frame().await.context("no H264 picture before churn")?.rtp_timestamp;
-                    for control_cut in [true, false, false] {
+                    for _ in 0..3 {
                         let transition = async {
-                            if control_cut {
-                                fixture.streams[3].disconnect().await;
-                            } else {
-                                pulsebeam_sim_net::set_path(ips[2], ips[3],pulsebeam_sim_net::Path::Partitioned)?;
-                            }
-                            timeout(Duration::from_secs(2), wait(false))
-                                .await.context("protection stayed admitted without a fresh standby")??;
-                            if control_cut {
-                                fixture.streams[3].connect();
-                            } else {
-                                pulsebeam_sim_net::set_path(ips[2], ips[3],pulsebeam_sim_net::Path::Open)?;
-                            }
-                            timeout(Duration::from_secs(4), wait(true))
-                                .await.context("protection did not rewarm after standby rejoined")??;
-                            anyhow::Ok(())
+                            let ticket=edge.disable(4,3).await?;
+                            anyhow::ensure!(!edge.status(4,3).await?.connected);
+                            sleep(Duration::from_millis(350)).await;
+                            edge.restore(ticket,1232,1232).await?;
+                            timeout(Duration::from_secs(4),async {
+                                while !edge.status(4,3).await?.connected {
+                                    sleep(Duration::from_millis(25)).await;
+                                }
+                                anyhow::Ok(())
+                            }).await.context("backup session did not return")??;
+                            arms.require_primary()
                         };
                         let playback = async {
                             loop {
@@ -801,12 +618,10 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                 println!("[simulation-premise] regional-path both-arms-lost-stable-repair");
             }
             if matches!(scenario, ProtectionCase::StandbyLoss) {
-                let traffic = || pulsebeam::sim_metrics::routing_counter("fabric_wan_protected_sent");
-                anyhow::ensure!(traffic() > 0, "the warmed pair sent no protected packets");
+                arms.require_primary()?;
+                let traffic=||arms.counts();
                 timeout(Duration::from_secs(2), viewer.remove_owned(1, 3))
                     .await.context("subscriber withdrawal was not confirmed")??;
-                timeout(Duration::from_secs(4), wait(false))
-                    .await.context("protection remained admitted without a subscriber")??;
                 timeout(Duration::from_secs(4), async {
                     let mut counters = traffic();
                     let mut quiet_since = Instant::now();
@@ -823,7 +638,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
             Ok(())
         };
         pulsebeam_runtime::select! { result = observe => result, result = send => result }
-            .map_err(Into::into)
+            .map_err(|error|format!("{error:#}").into())
     })?;
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))
         .map_err(|error| anyhow::anyhow!("regional H264 protection ({scenario:?}): {error:#}"))

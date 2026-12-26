@@ -507,13 +507,6 @@ impl WanHost {
                         continue;
                     };
                     let media_binding = request.primary().descriptor();
-                    if media_binding.profile() == pulsebeam_core::fabric::Profile::H264 {
-                        crate::sim_metrics::wan_repair::protected_nack(
-                            (self.socket.local_addr(), binding.peer),
-                            media_binding.ssrc(),
-                            request.position(),
-                        );
-                    }
                     crate::sim_metrics::record_wan_nack(
                         (self.socket.local_addr().ip(), binding.peer.ip()),
                         media_binding,
@@ -535,25 +528,17 @@ impl WanHost {
         peer: SocketAddr,
         bytes: Box<[u8]>,
     ) -> Option<Box<[u8]>> {
-        use crate::sim_metrics::{self, wan_repair};
-        use pulsebeam_core::fabric::Profile;
-
+        use crate::sim_metrics;
         let edge = (peer.ip(), local.ip());
-        let protected_probe = wan_repair::protected_edge(peer, local);
-        if !protected_probe && !sim_metrics::wan_loss_armed(edge) {
+        if !sim_metrics::wan_loss_armed(edge) {
             return Some(bytes);
         }
-        let [0x80 | 0x90, pt, hi, lo, t0, t1, t2, t3, a, b, c, d, ..] = bytes.as_ref() else {
+        let [0x80 | 0x90, pt, _, _, _, _, _, _, a, b, c, d, ..] = bytes.as_ref() else {
             return Some(bytes);
         };
         let Some(label) = NonZeroU32::new(u32::from_be_bytes([*a, *b, *c, *d])) else {
             return Some(bytes);
         };
-        let timestamp = u32::from_be_bytes([*t0, *t1, *t2, *t3]);
-        let sequence = u16::from_be_bytes([*hi, *lo]);
-        if protected_probe && wan_repair::block_protected_rtx((peer, local), label, timestamp) {
-            return None;
-        }
         let Some(route) = self.receives.get(&label) else {
             return Some(bytes);
         };
@@ -566,23 +551,7 @@ impl WanHost {
         let Some(position) = sim_metrics::wan_repair::original_position(&bytes) else {
             return Some(bytes);
         };
-        match media_binding.profile() {
-            Profile::H264
-                if protected_probe
-                    && wan_repair::protected_loss(
-                        (peer, local),
-                        self.id,
-                        route.domain,
-                        position,
-                        timestamp,
-                        (label, route.repair.as_ref()?.alias, sequence),
-                    ) =>
-            {
-                None
-            }
-            _ if sim_metrics::drop_wan_primary(edge, position) => None,
-            _ => Some(bytes),
-        }
+        (!sim_metrics::drop_wan_primary(edge, position)).then_some(bytes)
     }
 
     async fn drive(
@@ -723,10 +692,6 @@ impl WanHost {
             route
                 .publication
                 .activate(route.input, &route.path.cutoff, &route.deadline);
-        }
-        #[cfg(feature = "sim")]
-        if image.repaired && route.domain == InputDomain::Protected {
-            crate::sim_metrics::wan_repair::protected_rtx(self.id, spec.ssrc, position, &packet);
         }
         let parent = crate::fabric::Parent {
             hop_position: image.hop_position,

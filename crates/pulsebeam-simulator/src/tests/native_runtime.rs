@@ -1143,10 +1143,6 @@ async fn prove_joined_recovery(
     }))
 }
 
-fn relay_error(error: impl std::fmt::Debug) -> anyhow::Error {
-    anyhow::anyhow!("Link relay provisioning: {error:?}")
-}
-
 #[test]
 fn native_claims_h264_and_av1_senders_after_join() {
     mixed_codec_slots(NATIVE_RUNTIME_SEED);

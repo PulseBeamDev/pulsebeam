@@ -87,12 +87,12 @@ impl ControlViewer {
 
 pub(super) async fn prove_cutoff(
     client: IpAddr,
-    [primary, standby, edge]: [IpAddr; 3],
+    [primary, edge]: [IpAddr; 2],
     publisher: &str,
     track: &str,
     publication: &str,
     control: ControlViewer,
-    protected: impl AsyncFn() -> anyhow::Result<bool>,
+    arms: &playout::Arms,
 ) -> anyhow::Result<()> {
     let ControlViewer {
         publication: announce,
@@ -121,16 +121,20 @@ pub(super) async fn prove_cutoff(
     // No other local interest can keep the import alive across renewal.
     renew(&viewer, sign(SUBJECT, &["join", "subscribe"], 90)?).await?;
     let before = wire.peaks().received_count;
+    // A decoded callback can already be queued at renewal.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while wire.peaks().received_count == before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("no fresh RTP after renewal")?;
     let (renewed, picture) = next_picture(&feed, &frames, publication).await?;
     anyhow::ensure!(
         renewed == revoked_receiver,
         "expiry-only renewal rebound the receiver"
     );
     ensure_newer(previous, picture)?;
-    anyhow::ensure!(
-        wire.peaks().received_count > before,
-        "no fresh RTP after renewal"
-    );
     announce
         .send(publication.to_owned())
         .map_err(|_| anyhow::anyhow!("control viewer left"))?;
@@ -139,37 +143,24 @@ pub(super) async fn prove_cutoff(
         .context("authorized viewer's RTP observer")?;
     tokio::time::timeout(Duration::from_secs(4), async {
         let _ = decoded.wait_for(|progress| progress.count > 0).await?;
-        while !protected().await? {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        arms.require_primary()?;
         anyhow::Ok(())
     })
     .await
     .context("both viewers did not receive the Protected H264 source")??;
 
-    wan_repair::arm_protected_h264(
-        ((primary, 7445).into(), (edge, 7445).into()),
-        ((standby, 7446).into(), (edge, 7446).into()),
-    );
+    wan_repair::arm_h264(((primary, 7445).into(), (edge, 7445).into()));
     let pending = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if let Some(proof) = wan_repair::protected_report().filter(|p| p.independent_requested)
-            {
-                return proof;
+            if let Some(report) = wan_repair::report().filter(|p| p.nack_reports > 0) {
+                return report;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
-    .context("no protected repair was requested before credential replacement")?;
-    anyhow::ensure!(
-        pending.dropped_full == 1
-            && pending.dropped_protected == [1, 1]
-            && pending.independent_offers == 0,
-        "repair was not pending: {pending:?}"
-    );
-    pulsebeam_sim_net::set_pair(standby, edge, pulsebeam_sim_net::Path::Held)?;
-
+    .context("no NACK before cutoff")?;
+    pulsebeam_sim_net::set_pair(primary, edge, pulsebeam_sim_net::Path::Held)?;
     let control_before = (*decoded.borrow(), control_wire.peaks().received_count);
     let updates = feed.updates()?;
     renew(&viewer, sign(SUBJECT, &["join"], 120)?).await?;
@@ -192,13 +183,12 @@ pub(super) async fn prove_cutoff(
     })
     .await
     .context("revoked subscription did not report a permission cutoff")??;
-    let at_revocation =
-        wan_repair::protected_report().context("repair lost its reached identity")?;
+    let at_revocation = wan_repair::report().context("repair lost its reached identity")?;
     anyhow::ensure!(
-        at_revocation.position == pending.position && at_revocation.independent_offers == 0,
+        at_revocation.position == pending.position && at_revocation.repair_offers == 0,
         "repair was not pending at the effective cutoff: {at_revocation:?}"
     );
-    pulsebeam_sim_net::set_pair(standby, edge, pulsebeam_sim_net::Path::Open)?;
+    pulsebeam_sim_net::set_pair(primary, edge, pulsebeam_sim_net::Path::Open)?;
 
     // Keep both viewer sessions and their UDP associations live throughout the drain.
     tokio::time::sleep(Duration::from_millis(350)).await;
@@ -214,13 +204,7 @@ pub(super) async fn prove_cutoff(
     }
     tokio::time::sleep_until(until).await;
     // Account for all repair offers through the entire revoked observation window.
-    let repaired = wan_repair::protected_report().context("repair observation did not finish")?;
-    anyhow::ensure!(
-        repaired.position == pending.position
-            && repaired.repaired_timestamp == Some(pending.timestamp)
-            && repaired.independent_offers == 1,
-        "the pending repair did not serve just the authorized viewer: {repaired:?}"
-    );
+    wait_repair().await?;
     anyhow::ensure!(
         wire.peaks().received_count == at_cutoff,
         "revoked viewer still received RTP on its native socket"
@@ -238,11 +222,7 @@ pub(super) async fn prove_cutoff(
     )?;
     anyhow::ensure!(feed.state().execution != core_ffi::PublicationExecution::Installed);
     anyhow::ensure!(viewer.support_report().connection_id.as_ref() == Some(&connection));
-    anyhow::ensure!(
-        protected().await?,
-        "revocation suspended the remaining viewer's protection"
-    );
-
+    arms.require_primary()?;
     frames.close();
     renew(&viewer, sign(SUBJECT, &["join", "subscribe"], 180)?).await?;
     wait_mixed_video_installed(&feed).await.with_context(|| {
@@ -272,6 +252,32 @@ pub(super) async fn prove_cutoff(
         "restored authority did not resume RTP ingress"
     );
     anyhow::ensure!(viewer.support_report().connection_id == Some(connection));
+    Ok(())
+}
+
+pub(super) async fn wait_repair() -> anyhow::Result<()> {
+    let p = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(report) = wan_repair::report()
+                .filter(|p| p.late_original_matches.is_some() && p.rtc_enqueues > 0)
+            {
+                return report;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("H264 repair not delivered: {:?}", wan_repair::report()))?;
+    anyhow::ensure!(
+        p.repaired_timestamp == Some(p.live_wire_timestamp)
+            && p.nack_reports > 0
+            && p.repair_attempts == 1
+            && p.repair_offers == 1
+            && p.late_original_matches == Some(true)
+            && p.late_original_offers == Some(0)
+            && p.rtc_enqueues == 1,
+        "expected one exact H264 repair to one authorized receiver: {p:?}"
+    );
     Ok(())
 }
 

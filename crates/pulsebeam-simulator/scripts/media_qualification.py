@@ -79,12 +79,12 @@ COLD_AV1 = tuple(
             source="lite", receiver="rtc-wire", codec="av1", structure="l3t1-dd", capability="selectable", startup=startup)
     for startup in ("cold-180p", "cold-180p-promoted-720p")
 )
-PROTECTED_H264 = tuple(
-    witness("protected-base", "production_soak", REGIONAL_CASE + "regional::regional_h264_protected_" + name, 14,
+RECOVERED_H264 = tuple(
+    witness("regional", "production_soak", REGIONAL_CASE + "regional::regional_h264_protected_" + name, 14,
             source="lite", receiver="native-rtc", codec="h264", structure="l1t3-dd", capability="selectable",
-            predicate="source-base-pictures-decoded-on-time", protection="protected-base", fault=fault)
-    for name, fault in (("playback_survives_abrupt_primary_loss", "abrupt-primary-loss"),
-                        ("playback_survives_planned_primary_drain", "planned-primary-drain"))
+            predicate="recovered-source-base-pictures-decoded-on-time", fault=fault)
+    for name, fault in (("playback_recovers_after_abrupt_primary_loss", "abrupt-primary-loss"),
+                        ("playback_recovers_after_planned_primary_drain", "planned-primary-drain"))
 )
 LOCAL_H264 = tuple(
     witness(path, owner, NATIVE_CASE + "sdp::" + owner, 3,
@@ -97,7 +97,7 @@ REGIONAL_H264 = (
 )
 EXECUTED_WITNESSES = {
     "cold-regional-av1": COLD_AV1,
-    "protected-regional-h264": PROTECTED_H264,
+    "recovered-regional-h264": RECOVERED_H264,
     "wan-opus-exact-repair": (
         witness("direct-wan", "media_fast", REGIONAL_CASE + "provisioned_wan_opus_direct_repair_reaches_listener", 1,
                 source="native-rtc", receiver="native-rtc", codec="opus", structure="stereo", capability="audio",
@@ -212,7 +212,7 @@ def matrix(contract, corpus):
         evidence_key = row["evidence"]
         witnesses = EXECUTED_WITNESSES.get(evidence_key, ())
         inventory_key = INVENTORY_EVIDENCE.get(evidence_key, evidence_key)
-        if evidence_key == "protected-regional-h264":
+        if evidence_key == "recovered-regional-h264":
             inventory_key = "native-h264-selectable" if row["endpoint"] == "native-rtc" else "lite-h264-temporal"
         inventory = PROOFS.get(inventory_key, "unqualified inventory") if witnesses else PROOFS[inventory_key]
         for endpoint in row["endpoint"].split(","):

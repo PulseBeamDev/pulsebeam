@@ -184,6 +184,7 @@ impl Endpoint {
                                 original.profile,
                                 pulsebeam_core::fabric::Profile::Opus
                                     | pulsebeam_core::fabric::Profile::Av1
+                                    | pulsebeam_core::fabric::Profile::H264
                             ) {
                                 if original.profile == pulsebeam_core::fabric::Profile::Opus
                                     && arrival.transmission.osn.is_none()

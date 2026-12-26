@@ -11,16 +11,9 @@ use std::{
 };
 
 use anyhow::Context;
-use pulsebeam::{
-    cluster::{Options, ProvisionedPeer, Topology, prepare_provisioned_fixture},
-    node::SimStandbyControl,
-};
+use pulsebeam::node::SimStandbyControl;
 use pulsebeam_agent_native::{NativeReceiverInfo, ffi::VideoFrames};
-use pulsebeam_core::{auth::ApiSigningKey, identity::NodeId};
-use pulsebeam_link::{
-    NetworkPeer,
-    wan::{self, LocalIdentity},
-};
+use pulsebeam_core::identity::NodeId;
 use serde_json::{Value, json};
 use tracing_subscriber::{Layer, layer::SubscriberExt};
 
@@ -1603,119 +1596,6 @@ pub(super) fn install_recovery(
         },
     )?
     .identities)
-}
-
-fn install_nodes(
-    sim: &mut pulsebeam_sim_net::Driver,
-    root: &std::path::Path,
-    ips: &[IpAddr],
-    edges: &[(usize, usize)],
-    seed: u64,
-    fixture: &mut regional::Fixture,
-) -> anyhow::Result<Vec<(NodeId, NonZeroU64)>> {
-    let nodes: Vec<_> = ips
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(index, ip)| {
-            let host = u8::try_from(index + 1)?;
-            let data_dir = root.join(host.to_string());
-            let identity = prepare_provisioned_fixture(&data_dir)?;
-            let transport = LocalIdentity::generate().map_err(relay_error)?;
-            let receipts = ApiSigningKey::from_seed([60 + host; 32]);
-            anyhow::Ok((ip, data_dir, identity, transport, receipts))
-        })
-        .collect::<anyhow::Result<_>>()?;
-    let mut regional_ports = fixture.ports(nodes.len(), edges);
-    let region_tree = fixture.region_tree(|index| {
-        let (_, _, (node, generation), _, key) = &nodes[index];
-        (*node, *generation, key.public_key())
-    })?;
-    for (index, (ip, data_dir, identity, credential, receipt_key)) in nodes.iter().enumerate() {
-        let ip = *ip;
-        let gossip = (ip, 7946).into();
-        let protection = fixture.protection.as_ref();
-        let ownership_peers = edges
-            .iter()
-            .enumerate()
-            .filter_map(|(edge, &(from, to))| {
-                let (other, role) = if from == index {
-                    (to, wan::Role::Client)
-                } else if to == index {
-                    (from, wan::Role::Server)
-                } else {
-                    return None;
-                };
-                let (remote_ip, _, remote, remote_credential, remote_key) = &nodes[other];
-                let port = 7443 + u16::try_from(edge).unwrap();
-                Some(ProvisionedPeer {
-                    listen: (ip, port).into(),
-                    local: *identity,
-                    remote: *remote,
-                    transport: NetworkPeer {
-                        endpoint: (*remote_ip, port).into(),
-                        credential: credential.clone(),
-                        expected_peer: remote_credential.fingerprint(),
-                        role,
-                    },
-                    regional_control: None,
-                    relay_from: None,
-                    protected_egress_bps: protection.map(|plan| plan.egress_bps(index, other)),
-                    authority_epoch: [91; 16],
-                    receipt_key: receipt_key.clone(),
-                    peer_receipt_key: remote_key.public_key(),
-                })
-            })
-            .collect();
-        let options = Options {
-            enrolled_peers: Vec::new(),
-            cluster_id: "provisioned-witness".into(),
-            topology: Topology::MultiNode,
-            listen: gossip,
-            advertise: gossip,
-            seeds: Vec::new(),
-            data_dir: data_dir.clone(),
-            ownership_peers,
-            region_tree: region_tree.clone(),
-            protected_base_stream_bps: protection
-                .filter(|plan| plan.viewer == index)
-                .map(|plan| plan.wire_bps),
-        };
-        let link_control = std::cell::RefCell::new(
-            fixture
-                .protection
-                .as_mut()
-                .filter(|plan| plan.viewer == index)
-                .and_then(|plan| plan.control.take()),
-        );
-        let ports = std::cell::RefCell::new(std::mem::take(&mut regional_ports[index]));
-        let identities: Vec<_> = nodes.iter().map(|entry| entry.2.0).collect();
-        sim.serve(ip, move || {
-            let options = options.clone();
-            let link_control = link_control.borrow_mut().take();
-            let ports = std::mem::take(&mut *ports.borrow_mut())
-                .into_iter()
-                .map(|(remote, roles, cost, lane)| (identities[remote], roles, cost, lane))
-                .collect::<Vec<_>>();
-            async move {
-                let mut node = sfu_node_builder(ip, pulsebeam_runtime::rand::seeded_rng(seed), 1)
-                    .with_cluster(options);
-                if let Some(control) = link_control {
-                    node = node.with_provisioned_link_control(control);
-                }
-                for (peer, roles, cost, lane) in ports {
-                    node = node.with_sim_regional_port(peer, roles, cost, lane);
-                }
-                node.run(tokio_util::sync::CancellationToken::new())
-                    .await
-                    .map_err(Into::into)
-            }
-        })?;
-    }
-    Ok(nodes
-        .into_iter()
-        .map(|(_, _, identity, _, _)| identity)
-        .collect())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

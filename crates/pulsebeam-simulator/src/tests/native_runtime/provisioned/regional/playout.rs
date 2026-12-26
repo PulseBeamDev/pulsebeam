@@ -1,11 +1,9 @@
 use std::{collections::BTreeMap, net::SocketAddr, ops::Range};
 
-use pulsebeam::entity::ProjectRoomKey;
 use pulsebeam_agent_native::{
     DecodedVideoObserver, EncodedVideoObservation, EncodedVideoObserver, NativeReceiverInfo,
     OutputFrame, ReceiveMode,
 };
-use pulsebeam_core::identity::PublicationKey;
 use pulsebeam_core::packet::RtpPacket;
 use pulsebeam_runtime::{
     net::shaper::observe_directed_udp,
@@ -23,11 +21,10 @@ use crate::tests::{
     lite_media::dd_video::{H264BasePicture, PROTECTED_H264_MARKER},
 };
 
-// Fixture envelope: L1T3 H264, 2 Mb/s reserved per independent arm, 5 ms
+// Fixture envelope: L1T3 H264, a single supply over a diamond, 5 ms
 // one-way propagation per hop, no incidental network loss or reordering.
 const PLAYOUT: Duration = Duration::from_millis(250);
 const WINDOW: Duration = Duration::from_secs(2);
-const ROUTE_LOSS_DELAY: Duration = Duration::from_millis(500);
 const MIN_BASE_PICTURES: usize = 14;
 
 #[derive(Clone, Copy, Debug)]
@@ -61,21 +58,49 @@ impl SourcePictures {
 }
 
 pub(super) struct Route<'a> {
-    pub room: ProjectRoomKey,
-    pub publication: PublicationKey,
-    pub primary: (NodeId, NonZeroU64),
-    pub relays: [IpAddr; 2],
+    pub primary: &'a Operator,
     pub edge: IpAddr,
-    pub inspect: &'a pulsebeam::link::Control,
-    pub primary_control: &'a mut ControlBridge,
+    pub operator: &'a Operator,
+    pub arms: &'a Arms,
 }
 
-impl Route<'_> {
-    async fn admitted(&self) -> anyhow::Result<bool> {
-        self.inspect
-            .media_protection(self.room, self.publication)
-            .await
-            .map_err(relay_error)
+pub(super) struct Arms {
+    counts: Rc<RefCell<[usize; 2]>>,
+    _guard: pulsebeam_runtime::net::shaper::DirectedUdpObservation,
+    relays: [IpAddr; 2],
+}
+
+impl Arms {
+    pub(super) fn observe(relays: [IpAddr; 2], edge: IpAddr) -> Self {
+        let counts = Rc::new(RefCell::new([0; 2]));
+        let seen = counts.clone();
+        let [primary, standby] = relays;
+        let edges = [(primary, 7445), (standby, 7446)]
+            .map(|(from, port)| (SocketAddr::new(from, port), SocketAddr::new(edge, port)));
+
+        let guard = observe_directed_udp(move |from, to, bytes| {
+            if let Some(i) = edges.iter().position(|edge| *edge == (from, to))
+                && RtpPacket::parse(bytes).is_ok_and(|p| matches!(p.payload_type(), 102 | 103))
+            {
+                seen.borrow_mut()[i] += 1;
+            }
+        });
+        Self {
+            counts,
+            _guard: guard,
+            relays,
+        }
+    }
+    pub(super) fn counts(&self) -> [usize; 2] {
+        *self.counts.borrow()
+    }
+    pub(super) fn require_primary(&self) -> anyhow::Result<()> {
+        let [live, idle] = self.counts();
+        anyhow::ensure!(
+            live > 0 && idle == 0,
+            "unexpected H264 deliveries on the two paths: {live}, {idle}"
+        );
+        Ok(())
     }
 }
 
@@ -85,34 +110,6 @@ pub(super) struct Viewer<'a> {
     pub publisher: &'a str,
     pub track: &'a str,
     pub publication: &'a str,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct WanMarker {
-    timestamp: u32,
-    at: Duration,
-}
-
-// Join the clear DD end-of-picture identity on the exact two sockets.
-// ID 1 precedes the descriptor, even on a repeat transmission.
-fn wan_marker(bytes: &[u8]) -> Option<(u16, WanMarker)> {
-    let packet = RtpPacket::parse(bytes).ok()?;
-    if !packet.marker() || !matches!(packet.payload_type(), 102 | 103) {
-        return None;
-    }
-    let dd = packet.extensions().ok()?.find(|ext| ext.id() == 2)?.value();
-    let [flags, high, low, ..] = dd else {
-        return None;
-    };
-    (flags & 0x40 != 0).then(|| {
-        (
-            u16::from_be_bytes([*high, *low]),
-            WanMarker {
-                timestamp: packet.timestamp(),
-                at: elapsed(),
-            },
-        )
-    })
 }
 
 fn elapsed() -> Duration {
@@ -281,25 +278,6 @@ pub(super) async fn prove(
         },
     )?;
 
-    let arms = Rc::new(RefCell::new(BTreeMap::<u16, [Option<WanMarker>; 2]>::new()));
-    let arm_guard = {
-        let arms = arms.clone();
-        let [primary, standby] = route.relays;
-        let edges = [(primary, 7445), (standby, 7446)].map(|(from, port)| {
-            (
-                SocketAddr::new(from, port),
-                SocketAddr::new(route.edge, port),
-            )
-        });
-        observe_directed_udp(move |from, to, bytes| {
-            if let Some(arm) = edges.iter().position(|edge| *edge == (from, to))
-                && let Some((number, marker)) = wan_marker(bytes)
-            {
-                arms.borrow_mut().entry(number).or_default()[arm].get_or_insert(marker);
-            }
-        })
-    };
-
     let feed = agent
         .room("stage".into())?
         .participant(viewer.publisher.into())?
@@ -314,71 +292,92 @@ pub(super) async fn prove(
     .await
     .context("H264 native callback subscription")??;
     let mut native = NativePictures::default();
-    timeout(Duration::from_secs(4), async {
-        loop {
-            let admitted = route.admitted().await?;
-            native.collect(&mut rx)?;
-            let now = elapsed();
-            let carrying = source.borrow().pictures.iter().rev()
-                .take_while(|p| now.saturating_sub(p.generated) <= PLAYOUT)
-                .any(|&picture| {
-                    let Some([Some(primary), Some(standby)]) = arms.borrow().get(&picture.number).copied() else { return false; };
-                    primary.timestamp == standby.timestamp
-                        && [primary.at, standby.at].into_iter().all(|at| (picture.generated..now).contains(&at))
-                        && native.check(picture).is_ok()
-                });
-            if admitted && carrying { return anyhow::Ok(()); }
-            sleep(Duration::from_millis(5)).await;
-        }
-    }).await.with_context(|| format!("no on-time decoded source base picture observed on both admitted WAN arms (source={}, marked={}, decoded={}, WAN={})",
-        source.borrow().pictures.len(), native.encoded.len(), native.decoded.len(), arms.borrow().len()))??;
-    drop(arm_guard);
-    anyhow::ensure!(feed.state().source_track_id.as_deref() == Some(viewer.publication));
-
-    let start = elapsed();
-    let window = start..start + WINDOW;
-    match case {
-        Case::LatePicture => source.borrow_mut().hold_from = Some(start),
-        Case::PrimaryLoss | Case::PlannedDrain => {
-            if matches!(case, Case::PlannedDrain) {
-                anyhow::ensure!(
-                    route
-                        .inspect
-                        .drain_media_relay(route.room, route.publication, route.primary)
-                        .await
-                        .map_err(relay_error)?,
-                    "refused a drain with a qualified replacement"
-                );
-                anyhow::ensure!(!route.admitted().await?, "drained leg was still admitted");
+    let mut wait_live = async |since: Duration| {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                native.collect(&mut rx)?;
+                if source
+                    .borrow()
+                    .pictures
+                    .iter()
+                    .rev()
+                    .take_while(|p| p.generated >= since)
+                    .any(|&p| native.check(p).is_ok())
+                {
+                    return anyhow::Ok(());
+                }
+                sleep(Duration::from_millis(5)).await;
             }
-            pulsebeam_sim_net::set_pair(
-                route.relays[0],
-                route.edge,
-                pulsebeam_sim_net::Path::Partitioned,
-            )?;
-            // Keep the pre-cut ordinary route selected for the initial bridge.
-            sleep(ROUTE_LOSS_DELAY).await;
-            route.primary_control.disconnect().await;
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "no fresh on-time decode since {since:?}: {:?}",
+                route.arms.counts()
+            )
+        })?
+    };
+    wait_live(Duration::ZERO).await?;
+    route.arms.require_primary()?;
+    let cut = elapsed();
+    match case {
+        Case::LatePicture => source.borrow_mut().hold_from = Some(cut),
+        Case::PrimaryLoss | Case::PlannedDrain => {
+            if matches!(case, Case::PrimaryLoss) {
+                pulsebeam_sim_net::set_pair(
+                    route.arms.relays[0],
+                    route.edge,
+                    pulsebeam_sim_net::Path::Partitioned,
+                )?;
+            } else {
+                route.primary.disable(2, 4).await?;
+            }
+            let (detected, forwarded) = timeout(Duration::from_secs(6), async {
+                let mut detected = None;
+                let mut forwarded = None;
+                loop {
+                    if !route.operator.status(4, 2).await?.connected {
+                        detected.get_or_insert_with(|| elapsed() - cut);
+                    }
+                    if route.arms.counts()[1] > 0 {
+                        forwarded.get_or_insert_with(|| elapsed() - cut);
+                    }
+                    if let (Some(d), Some(f)) = (detected, forwarded) {
+                        break anyhow::Ok((d, f));
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .context("replacement did not carry H264")??;
+            wait_live(elapsed()).await?;
+            println!(
+                "H264 {case:?} since cut (5 ms samples): detected={detected:?} replacement RTP={forwarded:?} fresh base decode={:?}",
+                elapsed() - cut
+            );
         }
     }
-
+    let start = elapsed();
+    let window = start..start + WINDOW;
+    let before = route.arms.counts();
     // Include the full deadline of the last generated picture, and count any
     // duplicate callbacks during the observation tail, including late copies.
     sleep((window.end + PLAYOUT).saturating_sub(elapsed())).await;
     if !matches!(case, Case::LatePicture) {
-        timeout(Duration::from_secs(2), async {
-            while route.admitted().await? {
-                sleep(Duration::from_millis(25)).await;
-            }
-            anyhow::Ok(())
-        })
-        .await
-        .context("protection remained admitted after path loss")??;
+        let after = route.arms.counts();
+        anyhow::ensure!(
+            after[0] == before[0] && after[1] > before[1],
+            "supply did not settle: {before:?} -> {after:?}"
+        );
     }
     native.collect(&mut rx)?;
     anyhow::ensure!(feed.state().source_track_id.as_deref() == Some(viewer.publication));
     let source = source.borrow();
     let due = due_pictures(&source, window)?;
+    anyhow::ensure!(
+        native.decoded.values().all(|times| times.len() == 1),
+        "duplicate H264 decode during replacement"
+    );
     let result = native.check_window(due);
     if matches!(case, Case::LatePicture) {
         let held = source
@@ -400,7 +399,7 @@ pub(super) async fn prove(
             picture.number, picture.timestamp, picture.generated, picture.generated + PLAYOUT,
         ))?;
         media_claims::emit(MediaClaim {
-            predicate: "source-base-pictures-decoded-on-time",
+            predicate: "recovered-source-base-pictures-decoded-on-time",
             source_endpoint: "lite",
             receiver_endpoint: "native-rtc",
             direction: "publish-to-subscribe",
@@ -410,7 +409,7 @@ pub(super) async fn prove(
             structure: "l1t3-dd",
             admission: "admitted",
             startup: "warm",
-            protection: "protected-base",
+            protection: "none",
             fault: match case {
                 Case::PrimaryLoss => "abrupt-primary-loss",
                 Case::PlannedDrain => "planned-primary-drain",

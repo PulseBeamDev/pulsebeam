@@ -44,18 +44,6 @@ impl LinkBranch {
         if decision.priority == Priority::Prune {
             return;
         }
-        let _sent = self.tx.send_live(now, packet);
-        #[cfg(feature = "sim")]
-        if _sent
-            && packet.parent().is_none()
-            && matches!(self.projection, LinkProjection::Base)
-            && packet.image.header().marker
-        {
-            crate::sim_metrics::wan_repair::select_protected_base(
-                packet.position,
-                packet.position,
-                packet.image.header().timestamp,
-            );
-        }
+        self.tx.send_live(now, packet);
     }
 }

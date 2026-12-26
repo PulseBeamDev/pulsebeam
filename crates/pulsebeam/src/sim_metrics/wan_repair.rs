@@ -1,14 +1,12 @@
 use std::{cell::RefCell, net::SocketAddr, num::NonZeroU32};
 
 use pulsebeam_core::fabric::Profile;
-use pulsebeam_link::NetworkId;
 
 use crate::cluster::fabric::topology::SessionKey;
 use pulsebeam_core::fabric::OwnedPacket;
 
 thread_local! {
     static PROBE: RefCell<Option<Fault>> = const { RefCell::new(None) };
-    static PROTECTED: RefCell<Option<ProtectedProbe>> = const { RefCell::new(None) };
 }
 
 type Edge = (SocketAddr, SocketAddr);
@@ -23,156 +21,6 @@ pub(crate) fn original_position(wire: &[u8]) -> Option<u64> {
         return None;
     };
     Some(u64::from_be_bytes([0, 0, a, b, c, d, e, f]))
-}
-
-struct ProtectedProbe {
-    edges: [Edge; 2],
-    target: Option<ProtectedReport>,
-    networks: [Option<NetworkId>; 2],
-    blocked: [Option<NonZeroU32>; 2],
-    standby: Option<(NonZeroU32, u16)>,
-    repaired: Option<OwnedPacket>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct ProtectedReport {
-    pub position: u64,
-    pub full_position: u64,
-    pub timestamp: u32,
-    pub dropped_full: usize,
-    pub dropped_protected: [usize; 2],
-    pub independent_requested: bool,
-    pub independent_offers: usize,
-    pub repaired_timestamp: Option<u32>,
-}
-
-pub fn arm_protected_h264(primary: Edge, standby: Edge) {
-    PROTECTED.with_borrow_mut(|probe| {
-        *probe = Some(ProtectedProbe {
-            edges: [primary, standby],
-            target: None,
-            networks: [None; 2],
-            blocked: [None; 2],
-            standby: None,
-            repaired: None,
-        });
-    });
-}
-
-pub fn protected_report() -> Option<ProtectedReport> {
-    PROTECTED.with_borrow(|probe| probe.as_ref()?.target)
-}
-
-pub(crate) fn protected_edge(peer: SocketAddr, local: SocketAddr) -> bool {
-    PROTECTED.with_borrow(|probe| {
-        probe
-            .as_ref()
-            .is_some_and(|probe| probe.edges.contains(&(peer, local)))
-    })
-}
-
-pub(crate) fn select_protected_base(full_position: u64, position: u64, timestamp: u32) {
-    PROTECTED.with_borrow_mut(|probe| {
-        if let Some(probe) = probe {
-            probe.target.get_or_insert(ProtectedReport {
-                position,
-                timestamp,
-                full_position,
-                dropped_full: 0,
-                dropped_protected: [0; 2],
-                independent_requested: false,
-                independent_offers: 0,
-                repaired_timestamp: None,
-            });
-        }
-    });
-}
-
-pub(crate) fn protected_loss(
-    edge: Edge,
-    network: NetworkId,
-    domain: crate::fabric::InputDomain,
-    position: u64,
-    timestamp: u32,
-    pair: (NonZeroU32, NonZeroU32, u16),
-) -> bool {
-    use crate::fabric::InputDomain;
-    PROTECTED.with_borrow_mut(|probe| {
-        let Some(probe) = probe else {
-            return false;
-        };
-        let Some(index) = probe.edges.iter().position(|&candidate| candidate == edge) else {
-            return false;
-        };
-        let Some(target) = probe.target.as_mut().filter(|target| {
-            target.timestamp == timestamp
-                && position
-                    == match domain {
-                        InputDomain::Full => target.full_position,
-                        InputDomain::Protected => target.position,
-                    }
-        }) else {
-            return false;
-        };
-        if domain == InputDomain::Full {
-            target.dropped_full += 1;
-            probe.blocked[0] = Some(pair.1);
-            return true;
-        }
-        probe.networks[index] = Some(network);
-        if index == 0 {
-            probe.blocked[1] = Some(pair.1);
-        } else {
-            probe.standby = Some((pair.0, pair.2));
-        }
-        target.dropped_protected[index] += 1;
-        true
-    })
-}
-
-pub(crate) fn block_protected_rtx(edge: Edge, alias: NonZeroU32, timestamp: u32) -> bool {
-    PROTECTED.with_borrow(|probe| {
-        probe.as_ref().is_some_and(|probe| {
-            edge == probe.edges[0]
-                && probe.blocked.contains(&Some(alias))
-                && probe
-                    .target
-                    .is_some_and(|target| target.timestamp == timestamp)
-        })
-    })
-}
-
-pub(crate) fn protected_nack(edge: Edge, primary: NonZeroU32, index: u64) {
-    let [.., hi, lo] = index.to_be_bytes();
-    PROTECTED.with_borrow_mut(|probe| {
-        if let Some(probe) = probe
-            && edge == probe.edges[1]
-            && probe.standby == Some((primary, u16::from_be_bytes([hi, lo])))
-            && let Some(target) = &mut probe.target
-        {
-            target.independent_requested = true;
-        }
-    });
-}
-
-pub(crate) fn protected_rtx(
-    network: NetworkId,
-    primary: NonZeroU32,
-    position: u64,
-    packet: &OwnedPacket,
-) {
-    PROTECTED.with_borrow_mut(|probe| {
-        if let Some(probe) = probe
-            && probe.networks[1] == Some(network)
-            && probe.standby.is_some_and(|(ssrc, _)| ssrc == primary)
-            && let Some(target) = &mut probe.target
-            && target.position == position
-            && target.independent_requested
-        {
-            target.repaired_timestamp = Some(packet.header().timestamp);
-            probe.repaired = Some(packet.clone());
-        }
-    });
 }
 
 struct Lost {
@@ -240,6 +88,10 @@ struct Target {
 
 pub fn arm(from: SocketAddr, to: SocketAddr, after: Option<u64>) {
     arm_media((from, to), Profile::Opus, after);
+}
+
+pub fn arm_h264(edge: Edge) {
+    arm_media(edge, Profile::H264, None);
 }
 
 pub fn arm_av1(edge: Edge) {
@@ -449,7 +301,7 @@ pub(crate) fn dd_cursor_before_first_offer(position: u64, cursor: Option<u64>) {
 }
 
 pub(crate) fn rtc_enqueued(packet: &crate::fabric::Packet) {
-    if !packet.remote() || packet.image.header().profile != Profile::Av1 {
+    if !packet.remote() || !matches!(packet.image.header().profile, Profile::Av1 | Profile::H264) {
         return;
     }
     let position = packet.position;
@@ -457,7 +309,7 @@ pub(crate) fn rtc_enqueued(packet: &crate::fabric::Packet) {
     PROBE.with_borrow_mut(|probe| {
         if let Some(target) = probe
             .as_mut()
-            .filter(|probe| probe.profile == Profile::Av1)
+            .filter(|probe| probe.profile == packet.image.header().profile)
             .and_then(|probe| probe.target.as_mut())
             && target.report.position == position
             && target.report.live_wire_timestamp == timestamp
@@ -468,29 +320,8 @@ pub(crate) fn rtc_enqueued(packet: &crate::fabric::Packet) {
 }
 
 pub(crate) fn actor_offer(packet: &crate::fabric::Packet, enqueued: usize) {
-    let Some(parent) = packet.parent() else {
-        return;
-    };
-    let ingress = parent.ingress;
-    let profile = packet.image.header().profile;
-    if parent.domain == crate::fabric::InputDomain::Protected {
-        PROTECTED.with_borrow_mut(|probe| {
-            if let Some(probe) = probe
-                && probe.networks[1] == Some(ingress.association)
-                && probe.networks[0] != probe.networks[1]
-                && probe
-                    .repaired
-                    .as_ref()
-                    .is_some_and(|image| std::ptr::eq(image.payload(), packet.image.payload()))
-                && let Some(target) = &mut probe.target
-                && target.position == packet.position
-            {
-                target.independent_offers += enqueued;
-            }
-        });
-    }
-
-    if profile == Profile::Opus && enqueued != 0 {
+    if packet.parent().is_some() && packet.image.header().profile == Profile::Opus && enqueued != 0
+    {
         super::record_routing_counter("fabric_network_opus_receive");
         if let Some(bytes) = packet.image.wan_received_bytes() {
             super::record_wan_opus_wire_bytes(usize::from(bytes.get()));
