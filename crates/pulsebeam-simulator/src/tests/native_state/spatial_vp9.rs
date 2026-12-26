@@ -295,7 +295,12 @@ pub(in crate::tests) async fn expect_height(
             }
         }
         if run >= SUSTAINED_HEIGHT_MIN_FRAMES {
-            tracing::debug!(label, height, ?heights, "VP9 decoded height sustained");
+            tracing::debug!(
+                label,
+                height,
+                ?heights,
+                "spatial video decoded height sustained"
+            );
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1205,19 +1210,19 @@ pub(in crate::tests) async fn check_viewer_isolation(
 
     let udp = host.observe_udp_rtp(server.ip());
     let connect = async |subject: &str, max_height| {
-        let (mut viewer, outputs) = connect_viewer(server, host.clone(), subject, &["vp9"]).await?;
-        let (binding, sink) = outputs.into_iter().next().context("VP9 receive slot")?;
+        let (mut viewer, outputs) = connect_viewer(server, host.clone(), subject, &["av1"]).await?;
+        let (binding, sink) = outputs.into_iter().next().context("AV1 receive slot")?;
         let Some(wire::track_binding::Transport::Rtp(rtp)) = &binding.transport else {
-            anyhow::bail!("VP9 viewer did not bind RTP");
+            anyhow::bail!("AV1 viewer did not bind RTP");
         };
         let ssrc = rtp
             .encodings
             .first()
             .and_then(|encoding| encoding.ssrc)
-            .context("VP9 viewer primary SSRC")?;
+            .context("AV1 viewer primary SSRC")?;
         udp.watch_receive_edge(ssrc);
         viewer
-            .lookup_video("stage", "vp9-source", "spatial-camera", publication)
+            .lookup_video("stage", "av1-source", "spatial-camera", publication)
             .await?;
         install(
             &mut viewer,
@@ -1232,12 +1237,12 @@ pub(in crate::tests) async fn check_viewer_isolation(
     let ((low, low_sink, low_ssrc), (high, high_sink, high_ssrc)) =
         tokio::time::timeout(wait, async {
             tokio::try_join!(
-                connect("vp9-viewer-low", 180),
-                connect("vp9-viewer-high", 720)
+                connect("av1-viewer-low", 180),
+                connect("av1-viewer-high", 720)
             )
         })
         .await
-        .context("install two logical VP9 viewers")??;
+        .context("install two logical AV1 viewers")??;
     tokio::try_join!(
         expect_height(
             low.playback(low_sink),
@@ -1254,10 +1259,10 @@ pub(in crate::tests) async fn check_viewer_isolation(
             false
         ),
     )?;
-    let low_edge = udp.receive_edge(low_ssrc).context("low VP9 socket edge")?;
+    let low_edge = udp.receive_edge(low_ssrc).context("low AV1 socket edge")?;
     let high_edge = udp
         .receive_edge(high_ssrc)
-        .context("high VP9 socket edge")?;
+        .context("high AV1 socket edge")?;
     anyhow::ensure!(
         low_edge != high_edge && low_edge != wan && high_edge != wan,
         "shared hop and both endpoint legs must be distinct: {wan:?}, {low_edge:?}, {high_edge:?}"
@@ -1339,7 +1344,7 @@ pub(in crate::tests) async fn check_viewer_isolation(
         anyhow::ensure!(
             udp.receive_edge(high_ssrc) == Some(high_edge)
                 && udp.receive_edge(low_ssrc) == Some(low_edge),
-            "VP9 receiver changed socket edges during the isolation witness"
+            "AV1 receiver changed socket edges during the isolation witness"
         );
         Ok(())
     };

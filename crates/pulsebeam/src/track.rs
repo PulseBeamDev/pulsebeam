@@ -502,8 +502,18 @@ pub(crate) enum ImportWindow {
 }
 
 impl VideoStats {
-    pub(crate) fn acquiring(&self) -> bool {
-        self.0.load().import == Some(ImportWindow::Acquire)
+    pub(crate) fn needs_spatial_sample(&self, ceiling: u32) -> bool {
+        let snapshot = self.0.load();
+        let [(_, stats)] = snapshot.layers.as_slice() else {
+            return false;
+        };
+        match snapshot.import {
+            Some(ImportWindow::Acquire) => stats
+                .decode_target_heights
+                .get(..usize::from(stats.decode_targets))
+                .is_some_and(|heights| heights.iter().all(|&h| h > 0 && u32::from(h) <= ceiling)),
+            _ => false,
+        }
     }
     pub(crate) fn observe_import_ladder(
         &self,

@@ -524,20 +524,21 @@ impl Input {
                         self.transit = None;
                     }
                 }
+                monitor.measure_fabric_targets(packet.arrival, measurement.sample);
+                let ladder = monitor.measured_spatial_ladder().filter(|ladder| {
+                    self.transit.is_none()
+                        || ladder.fps.iter().enumerate().all(|(i, fps)| {
+                            ladder.context.active_targets & (1 << i) == 0 || *fps > 0
+                        })
+                });
                 let window = self.transit.as_mut().map(|path| {
                     path.observe(
                         packet.arrival,
                         position,
                         packet.image.header().timestamp,
                         packet.image.payload().len(),
+                        ladder.is_some(),
                     )
-                });
-                monitor.measure_fabric_targets(packet.arrival, measurement.sample);
-                let ladder = monitor.measured_spatial_ladder().filter(|ladder| {
-                    window.is_none()
-                        || ladder.fps.iter().enumerate().all(|(i, fps)| {
-                            ladder.context.active_targets & (1 << i) == 0 || *fps > 0
-                        })
                 });
                 stats.observe_import_ladder(ladder, window);
             }

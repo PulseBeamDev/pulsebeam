@@ -22,6 +22,7 @@ impl Transit {
         position: u64,
         timestamp: u32,
         bytes: usize,
+        priced: bool,
     ) -> ImportWindow {
         // Late originals and repairs cannot rewind the arrival clock.
         if self.high.is_some_and(|high| position <= high) {
@@ -29,14 +30,14 @@ impl Transit {
         }
         self.high = Some(position);
         if self.last != Some(timestamp) {
-            self.picture(now, timestamp);
+            self.picture(now, timestamp, priced);
             self.last = Some(timestamp);
         }
         self.bytes = self.bytes.saturating_add(bytes as u64);
         self.phase
     }
 
-    fn picture(&mut self, now: Instant, timestamp: u32) {
+    fn picture(&mut self, now: Instant, timestamp: u32, priced: bool) {
         let since = *self.since.get_or_insert(now);
         let age = now.saturating_duration_since(since);
         match self.phase {
@@ -45,10 +46,15 @@ impl Transit {
                 if age >= FABRIC_SAMPLE_WINDOW.saturating_add(Duration::from_millis(500)) =>
             {
                 self.phase = ImportWindow::Normal;
+                self.since = Some(now);
             }
-            // A downshift can empty the queue without improving the path.
-            // Wait for several cost windows before another bounded sample.
-            ImportWindow::Restricted(_) if age >= FABRIC_SAMPLE_WINDOW.saturating_mul(3) => {
+            // A downshift can empty a congested queue or prune the very
+            // targets whose prices are needed to upgrade. Allow another
+            // bounded sample after several cost windows in either case.
+            ImportWindow::Restricted(_) | ImportWindow::Normal
+                if (!priced || matches!(self.phase, ImportWindow::Restricted(_)))
+                    && age >= FABRIC_SAMPLE_WINDOW.saturating_mul(3) =>
+            {
                 self.phase = ImportWindow::Acquire;
                 self.since = Some(now);
                 self.reset(now, timestamp);
@@ -102,22 +108,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pruned_ladder_can_be_sampled_again_after_the_hold() {
+        let mut path = Transit::default();
+        let start = Instant::now();
+        let mut picture = |ms: u32, priced| {
+            path.observe(
+                start
+                    .checked_add(Duration::from_millis(u64::from(ms)))
+                    .unwrap(),
+                u64::from(ms),
+                ms.saturating_mul(90),
+                1000,
+                priced,
+            )
+        };
+        use ImportWindow::{Acquire, Normal};
+        assert_eq!(picture(0, false), Acquire);
+        assert_eq!(picture(2000, true), Normal);
+        assert_eq!(picture(6499, false), Normal);
+        assert_eq!(picture(6500, true), Normal);
+        assert_eq!(picture(6501, false), Acquire);
+    }
+
+    #[test]
     fn only_growing_picture_delay_restricts_the_current_import() {
         let mut path = Transit::default();
         let start = Instant::now();
         let at = |ms| start.checked_add(Duration::from_millis(ms)).unwrap();
         let rtp = |ms: u32| (u32::MAX - 4500).wrapping_add(ms.saturating_mul(90));
         use ImportWindow::{Acquire, Restricted};
-        assert_eq!(path.observe(start, 1, rtp(0), 1000), Acquire);
-        assert_eq!(path.observe(at(120), 2, rtp(100), 1000), Acquire);
-        assert_eq!(path.observe(at(140), 3, rtp(100), 1000), Acquire);
-        assert_eq!(path.observe(at(170), 4, rtp(150), 1000), Acquire);
-        assert_eq!(path.observe(at(190), 2, rtp(100), 5000), Acquire);
-        assert_eq!(path.observe(at(250), 5, rtp(200), 1000), Restricted(64_000));
+        assert_eq!(path.observe(start, 1, rtp(0), 1000, true), Acquire);
+        assert_eq!(path.observe(at(120), 2, rtp(100), 1000, true), Acquire);
+        assert_eq!(path.observe(at(140), 3, rtp(100), 1000, true), Acquire);
+        assert_eq!(path.observe(at(170), 4, rtp(150), 1000, true), Acquire);
+        assert_eq!(path.observe(at(190), 2, rtp(100), 5000, true), Acquire);
         assert_eq!(
-            path.observe(at(4700), 6, rtp(4650), 1000),
+            path.observe(at(250), 5, rtp(200), 1000, true),
             Restricted(64_000)
         );
-        assert_eq!(path.observe(at(4750), 7, rtp(4700), 1000), Acquire);
+        assert_eq!(
+            path.observe(at(4700), 6, rtp(4650), 1000, true),
+            Restricted(64_000)
+        );
+        assert_eq!(path.observe(at(4750), 7, rtp(4700), 1000, true), Acquire);
     }
 }

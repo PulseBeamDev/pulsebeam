@@ -454,7 +454,7 @@ fn provisioned_wan_shared_hop_keeps_opus_and_av1_base_playing() -> anyhow::Resul
 }
 
 #[test]
-fn provisioned_wan_vp9_viewer_socket_isolation() -> anyhow::Result<()> {
+fn provisioned_wan_av1_viewer_socket_isolation() -> anyhow::Result<()> {
     prove_spatial_cold_start(SpatialPath::ViewerIsolation)
 }
 
@@ -470,7 +470,10 @@ enum SpatialPath {
 fn prove_spatial_cold_start(path: SpatialPath) -> anyhow::Result<()> {
     let routed = path == SpatialPath::Regional;
     let shared_hop = path == SpatialPath::SharedHop;
-    let av1 = shared_hop || path == SpatialPath::Av1;
+    let av1 = matches!(
+        path,
+        SpatialPath::SharedHop | SpatialPath::Av1 | SpatialPath::ViewerIsolation
+    );
     let publisher_name = if av1 { "av1-source" } else { "vp9-source" };
     let isolation = path == SpatialPath::ViewerIsolation;
     let run_for = if isolation {
@@ -550,9 +553,9 @@ fn prove_spatial_cold_start(path: SpatialPath) -> anyhow::Result<()> {
             let (mut publisher, source) = connect(source_client).await?;
             publish
                 .send(source.id.clone())
-                .map_err(|_| anyhow::anyhow!("VP9 viewers left before source publication"))?;
+                .map_err(|_| anyhow::anyhow!("AV1 viewers left before source publication"))?;
             pulsebeam_runtime::select! {
-                result = replay(&mut publisher, &source, Replay::Responsive(Graph::InterLayer)) => result?,
+                result = replay(&mut publisher, &source, Replay::Responsive(Graph::Av1Spatial)) => result?,
                 _ = viewer_done => {},
             }
             Ok(())
@@ -561,7 +564,7 @@ fn prove_spatial_cold_start(path: SpatialPath) -> anyhow::Result<()> {
             let _viewer_lifetime = viewer_lifetime;
             let publication = publication
                 .await
-                .context("VP9 source exited before publishing")?;
+                .context("AV1 source exited before publishing")?;
             check_viewer_isolation(
                 (egress, 7070).into(),
                 NativeHost::bind(client)?,
@@ -571,8 +574,12 @@ fn prove_spatial_cold_start(path: SpatialPath) -> anyhow::Result<()> {
             .await?;
             Ok(())
         })?;
-        return run_sim_or_timeout(&mut sim, Duration::from_secs(run_for + 5))
-            .map_err(|error| anyhow::anyhow!("VP9 viewer isolation: {error:#}"));
+        return run_sim_or_timeout(&mut sim, Duration::from_secs(run_for + 5)).map_err(|error| {
+            anyhow::anyhow!(
+                "AV1 viewer isolation: {error:#}, enqueued {}",
+                pulsebeam::sim_metrics::routing_counter("fabric_rtp_av1_wan_enqueued")
+            )
+        });
     }
     sim.start(client, async move {
         if let Some(fixture) = &mut regional {

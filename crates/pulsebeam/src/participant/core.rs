@@ -1284,15 +1284,19 @@ impl Connection {
         let publication = binding.authority.grant().publication();
         let target =
             self.direct_selected_target(binding.output.key(), publication, selector.encoding)?;
-        // An unrestricted remote viewer starts with whole Demand. Preserve
-        // that input for one measurement window before narrowing it to the
-        // allocator's choice. The endpoint still forwards only its selection.
-        if self.downstream.video.uncapped_spatial(binding.output.key())
+        // Only sample the full ladder for a viewer that can select every
+        // advertised height. Endpoint forwarding still uses the allocation.
+        if binding.authority.grant().imported()
+            && binding.authority.profile() == pulsebeam_core::fabric::Profile::Av1
+            && let Some(ceiling) = self
+                .downstream
+                .video
+                .spatial_sample_ceiling(binding.output.key())
             && self
                 .native_receivers
                 .video_source(binding.output.key(), publication)
                 .and_then(Track::stats)
-                .is_some_and(|stats| stats.acquiring())
+                .is_some_and(|stats| stats.needs_spatial_sample(ceiling))
         {
             return Some(crate::fabric::target_demand::Viewer::WHOLE);
         }

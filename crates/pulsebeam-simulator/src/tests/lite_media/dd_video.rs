@@ -610,10 +610,16 @@ pub(in crate::tests) async fn replay(
     source: &Source,
     mode: Replay<'_>,
 ) -> Result<()> {
-    // Start on actual demand, not at publication. Otherwise the first
-    // picture has to catch up for the entire regional installation delay.
-    let explicit = matches!(mode, Replay::ExplicitTargets(_));
-    if explicit || matches!(mode, Replay::OnDemand(_) | Replay::ObserveH264(_)) {
+    // A capped viewer needs the publisher's structure before it can
+    // allocate a target. Responsive replay starts without waiting for PLI.
+    let explicit = matches!(
+        mode,
+        Replay::ExplicitTargets(_) | Replay::Responsive(Graph::Av1Spatial)
+    );
+    if matches!(
+        mode,
+        Replay::ExplicitTargets(_) | Replay::OnDemand(_) | Replay::ObserveH264(_)
+    ) {
         lite::refresh(publisher, source.scope).await?;
     }
     let wait_for_refresh = matches!(mode, Replay::OnRefresh(_));
