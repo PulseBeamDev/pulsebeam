@@ -12,6 +12,7 @@ use pulsebeam_transport::dtls_srtp::wan::{Direction, Error as MediaError, fabric
 use std::{borrow::BorrowMut, collections::BTreeMap};
 
 pub mod forwarding;
+mod permit;
 
 #[cfg(test)]
 mod tests;
@@ -267,7 +268,7 @@ impl Demands {
         port: Port,
         serial: u64,
     ) -> Result<Option<(PublicationId, &Declare)>, Error> {
-        if serial == 0 || serial > declarations.greatest_issued(port) {
+        if !permit::issued(serial, declarations.greatest_issued(port)) {
             return Err(Error::Invalid(port));
         }
         Ok(declarations.issued(port, serial))
@@ -323,18 +324,23 @@ impl Demands {
         let Some((id, record)) = Self::live(declarations, port, declaration_id)? else {
             return Ok(());
         };
-        if selection == 0 && (primary_ssrc != 0 || rtx_ssrc != 0) {
-            return Err(Error::Invalid(port));
-        }
-        let repair = (rtx_ssrc != 0).then_some(rtx_ssrc);
-        if let Some(old) = self.children.get_mut(&(id, port))
-            && old.declaration_id == declaration_id
-            && old
-                .binding
-                .is_some_and(|b| b.primary == primary_ssrc && b.repair == repair)
-        {
-            old.selection = selection;
-            return Ok(());
+        let previous = self.children.get_mut(&(id, port));
+        let current = previous.as_ref().and_then(|request| {
+            let binding = request.binding?;
+            Some((
+                request.declaration_id,
+                binding.primary,
+                binding.repair.unwrap_or(0),
+            ))
+        });
+        let action = permit::classify(current, declaration_id, selection, primary_ssrc, rtx_ssrc);
+        match action {
+            permit::Action::Invalid => return Err(Error::Invalid(port)),
+            permit::Action::Reselect => {
+                previous.ok_or(Error::Invalid(port))?.selection = selection;
+                return Ok(());
+            }
+            permit::Action::Withdraw | permit::Action::Replace => {}
         }
         if let Some(old) = self.children.remove(&(id, port)).and_then(|r| r.binding) {
             association.retire(
@@ -342,10 +348,10 @@ impl Demands {
                 old.primary,
             );
         }
-        if selection != 0 {
+        if matches!(action, permit::Action::Replace) {
             let binding = Binding {
                 primary: primary_ssrc,
-                repair,
+                repair: (rtx_ssrc != 0).then_some(rtx_ssrc),
                 profile: profile(record, port)?,
             };
             association

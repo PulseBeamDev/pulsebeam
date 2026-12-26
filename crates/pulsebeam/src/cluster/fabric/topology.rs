@@ -1,5 +1,6 @@
 //! Regional link-state flooding and rooted shortest-path trees (Fabric §9).
 
+mod version;
 use super::{Body, Links, encode};
 use crate::cluster::{MAX_PROVISIONED_PEERS, mesh::search};
 use std::{
@@ -218,11 +219,7 @@ impl Region {
 
     fn commit(&mut self, mut next: Links) -> Result<(), Error> {
         self.roster.authorize(&next)?;
-        next.serial = self
-            .local
-            .serial
-            .checked_add(1)
-            .ok_or(Error::RestartRequired)?;
+        next.serial = version::advance(self.local.serial).ok_or(Error::RestartRequired)?;
         self.local = next;
         self.trees.clear();
         Ok(())
@@ -339,12 +336,15 @@ impl Region {
         self.roster.authorize(&links)?;
         let owner = links.owner;
         if let Some(previous) = self.snapshot(owner) {
-            let version = |l: &Links| (l.incarnation, l.serial);
-            if version(&links) < version(previous) || previous == &links {
-                return Ok(Change::unchanged());
-            }
-            if version(&links) == version(previous) || owner == self.local.owner {
-                return Err(Error::VersionConflict);
+            match version::classify(
+                (previous.incarnation, previous.serial),
+                (links.incarnation, links.serial),
+                owner == self.local.owner,
+                previous == &links,
+            ) {
+                version::Update::Ignore => return Ok(Change::unchanged()),
+                version::Update::Conflict => return Err(Error::VersionConflict),
+                version::Update::Install => {}
             }
         }
         self.trees.clear();

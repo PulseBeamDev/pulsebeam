@@ -553,12 +553,13 @@ fn live_demand_replaces_a_complete_pair_at_capacity_and_rejects_reuse() {
         rtx_ssrc: 0x2345678a,
         ..select
     };
-    for demand in [install, select, replace] {
+    for (demand, installation) in [(install, 1), (select, 1), (replace, 2)] {
         demands
             .receive(&declarations, child, &mut media, demand)
             .unwrap();
         let branch = demands.child(P, Port::Peer(child)).unwrap();
         assert_eq!(branch.selection, demand.selection);
+        assert_eq!(branch.installed, installation);
         assert_eq!(branch.binding.unwrap().primary, demand.primary_ssrc);
     }
     demands

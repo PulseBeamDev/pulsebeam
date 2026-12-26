@@ -586,7 +586,7 @@ test_suite(
 verus_proof_test(
     name = "mesh_lifecycle_transition_proof",
     main = "qa/mesh_lifecycle_contract.py",
-    source = "src/cluster/mesh/lifecycle.rs",
+    source = "src/cluster/fabric/topology/version.rs",
 )
 
 test_suite(
@@ -667,7 +667,7 @@ test_suite(
 verus_proof_test(
     name = "media_permit_admission_proof",
     main = "qa/media_permit/permit_check_contract.py",
-    source = "src/control/controller/regional_routing/media_permit/permit_check.rs",
+    source = "src/cluster/fabric/demand/permit.rs",
 )
 
 py_test(
@@ -676,10 +676,10 @@ py_test(
     main = "qa/exact_rust_witnesses.py",
     args = [
         "$(rootpath :unit_tests)",
-        "control::controller::regional_routing::media_permit::tests::media_permit_pins_origin_incarnation_scope_binding_descriptor_and_expiry",
-        "control::controller::regional_routing::media_branch::tests::regional_origin_retains_only_installed_authority_during_view_refresh",
-        "control::controller::regional_routing::media_branch::tests::regional_origin_rejects_pending_install_during_view_refresh",
-        "control::controller::regional_routing::media_branch::tests::regional_origin_fences_ineligible_and_changed_grants_during_view_refresh",
+        "cluster::fabric::demand::tests::live_demand_replaces_a_complete_pair_at_capacity_and_rejects_reuse",
+        "cluster::fabric::demand::tests::cost_flip_stops_live_parent_before_replacement_and_fences_delayed_media",
+        "cluster::fabric::demand::tests::paced_video_rechecks_selection_and_expiry_before_spending_indices",
+        "cluster::fabric::provision::tests::worker_ingress_rechecks_queued_authority_and_age_before_admission",
     ],
     data = [":unit_tests"],
     size = "small",
@@ -696,7 +696,8 @@ py_test(
     main = "qa/exact_rust_witnesses.py",
     args = [
         "$(rootpath :transport_conformance)",
-        "control::link::wan::tests::wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_close",
+        "cluster::fabric::session::tests::discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role",
+        "cluster::fabric::session::tests::control_eof_cancels_media_before_the_session_slot_reopens",
     ],
     data = [":transport_conformance"],
     size = "small",

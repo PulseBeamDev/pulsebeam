@@ -286,11 +286,12 @@ PROOFS = {
         "replacement_publish_refines_step: exact selected applied receipt to publication refines Commit; "
         "reject and retry stutter at the publication cut",
     )),
+    "//crates/pulsebeam:mesh_lifecycle_transition_proof": verus(
+        "crates/pulsebeam/src/cluster/fabric/topology/version.rs",
+        "classify: strictly newer remote Links only, equal version consistency and checked serial advancement"),
     "//crates/pulsebeam:media_permit_admission_proof": verus(
-        "crates/pulsebeam/src/control/controller/regional_routing/media_permit/permit_check.rs",
-        "permit_check: exact admission and remaining lease time after the checked path and signed window"),
-    "//crates/pulsebeam:mesh_lifecycle_transition_proof": verus("crates/pulsebeam/src/cluster/mesh/lifecycle.rs",
-        "route_action: one-second live-route hold and disjoint nonduplicate standby paths"),
+        "crates/pulsebeam/src/cluster/fabric/demand/permit.rs",
+        "classify: issued declaration range, zero withdrawal and exact live SSRC pair retention"),
     "//crates/pulsebeam:mesh_path_proof": verus("crates/pulsebeam/src/cluster/mesh/search.rs",
         "shortest_paths: terminating exact minimum simple paths and reachability, including lexicographic ties"),
     "//crates/pulsebeam:protection_envelope_numeric_proof": verus(
