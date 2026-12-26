@@ -494,10 +494,14 @@ impl Input {
 
             if let Some(RefreshSignal::Import(stats)) = feedback {
                 // Price the authenticated import once, before local fanout.
-                // Declare carries no ladder and PT 98 has no picture feedback.
+                // Declare carries no layer prices.
                 let monitor = self.imported.get_or_insert_with(|| {
                     Box::new(crate::rtp::monitor::StreamMonitor::new(
-                        crate::entity::TrackKind::Data,
+                        if profile == Profile::Opaque {
+                            crate::entity::TrackKind::Data
+                        } else {
+                            crate::entity::TrackKind::Video
+                        },
                         String::new(),
                         crate::rtp::monitor::StreamStats::new(false, 0, 0),
                     ))

@@ -19,6 +19,7 @@ pub(in crate::participant) struct Selector {
     // A Link source already identifies one encoding across its SSRC windows.
     pub(in crate::participant) encoding: Option<RtpSourceEncoding>,
     active: Option<Selection>,
+    spatial_start: Option<Instant>,
     // Fabric selectors are already scoped to one installation. Only
     // legacy Link inputs also multiplex parent windows within that scope.
     context: Option<(Option<pulsebeam_link::BindingId>, ProjectionContext)>,
@@ -56,8 +57,17 @@ impl Selector {
         Self {
             encoding,
             active: None,
+            spatial_start: None,
             context: None,
         }
+    }
+
+    pub(in crate::participant) fn measuring_spatial(&self, now: Instant) -> bool {
+        // Leave room for the next allocator pass and its entry picture.
+        let window = crate::rtp::monitor::FABRIC_SAMPLE_WINDOW
+            .saturating_add(std::time::Duration::from_millis(500));
+        self.spatial_start
+            .is_some_and(|start| now.saturating_duration_since(start) < window)
     }
 
     pub(super) fn lose_context(&mut self) {
@@ -250,6 +260,17 @@ pub(super) fn deliver(
             .packet
             .parent()
             .map(|parent| parent.path.cutoff.id());
+        if authority.profile() == pulsebeam_core::fabric::Profile::Av1
+            && authority.grant().cutoff().is_import()
+            && dd
+                .qualified
+                .descriptor
+                .attached_structure
+                .as_ref()
+                .is_some_and(|s| s.spatial_layer_count() > 1)
+        {
+            selector.spatial_start.get_or_insert(now);
+        }
         let attachment = dd.qualified.structure_sequence;
         let attached = attachment == delivery.packet.position
             || selector.context.is_some_and(|(previous, context)| {

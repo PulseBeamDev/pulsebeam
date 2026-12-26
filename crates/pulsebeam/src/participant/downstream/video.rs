@@ -554,6 +554,16 @@ impl VideoAllocator {
         }
     }
 
+    pub(crate) fn uncapped_spatial(&self, output: VideoOutput) -> bool {
+        self.slots.values().any(|slot| {
+            slot.output == output
+                && !slot.paused
+                && slot.exact_target.is_none()
+                && slot.height_ceiling.is_none()
+                && slot.max_height == u32::MAX
+        })
+    }
+
     pub(crate) fn selected_source(
         &self,
         output: VideoOutput,

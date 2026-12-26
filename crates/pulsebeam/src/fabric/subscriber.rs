@@ -426,10 +426,7 @@ impl Interests {
         }
         Some(Remote {
             project: track.meta().room.project,
-            stats: track.stats().filter(|_| {
-                matches!(publication.profile, pulsebeam_core::fabric::Profile::Opaque)
-                    && format.emission.selects_dd_encoding()
-            }),
+            stats: track.stats().filter(|_| format.emission.spatial_targets()),
             interest: self.reserve(grant, |handle| registrar.prepare(handle))?,
             owner: RemoteOwner {
                 grant: grant.clone(),

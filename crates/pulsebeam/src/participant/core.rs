@@ -1284,6 +1284,14 @@ impl Connection {
         let publication = binding.authority.grant().publication();
         let target =
             self.direct_selected_target(binding.output.key(), publication, selector.encoding)?;
+        // An unrestricted remote viewer starts with whole Demand. Preserve
+        // that input for one measurement window before narrowing it to the
+        // allocator's choice. The endpoint still forwards only its selection.
+        if selector.measuring_spatial(now)
+            && self.downstream.video.uncapped_spatial(binding.output.key())
+        {
+            return Some(crate::fabric::target_demand::Viewer::WHOLE);
+        }
         Some(selector.demand(
             pulsebeam_core::dd::evidence::DecodeTarget::new(target)?,
             self.wan_allowed_targets(binding.output.key(), publication, now),

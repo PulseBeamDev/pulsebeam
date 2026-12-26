@@ -17,6 +17,7 @@ pub(in crate::tests) enum Check {
     ColdStart {
         publisher: &'static str,
         track: &'static str,
+        av1: bool,
         prove_relay_projection: bool,
         shared_hop: Option<(SocketAddr, SocketAddr)>,
     },
@@ -329,13 +330,7 @@ pub(in crate::tests) async fn receive(
     } else {
         1
     };
-    let codec = if matches!(
-        check,
-        Check::ColdStart {
-            shared_hop: Some(_),
-            ..
-        }
-    ) {
+    let codec = if matches!(check, Check::ColdStart { av1: true, .. }) {
         "av1"
     } else {
         "vp9"
