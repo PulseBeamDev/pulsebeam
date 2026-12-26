@@ -1,14 +1,13 @@
 use std::{cell::RefCell, net::SocketAddr, num::NonZeroU32};
 
-use pulsebeam_core::fabric::{Profile, wan::MediaBinding};
-use pulsebeam_link::{NetworkId, wan::Ecn};
+use pulsebeam_core::fabric::Profile;
+use pulsebeam_link::NetworkId;
 
 use crate::cluster::fabric::topology::SessionKey;
 use pulsebeam_core::fabric::OwnedPacket;
 
 thread_local! {
-    static AUDIO: RefCell<Option<AudioFault>> = const { RefCell::new(None) };
-    static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };
+    static PROBE: RefCell<Option<Fault>> = const { RefCell::new(None) };
     static PROTECTED: RefCell<Option<ProtectedProbe>> = const { RefCell::new(None) };
 }
 
@@ -176,25 +175,10 @@ pub(crate) fn protected_rtx(
     });
 }
 
-struct Probe {
-    from: SocketAddr,
-    to: SocketAddr,
-    profile: Profile,
-    target: Option<Target>,
-}
-
 struct Lost {
     position: u64,
     rtx: (NonZeroU32, u16),
     attempts: usize,
-}
-
-struct Target {
-    association: NetworkId,
-    alias: NonZeroU32,
-    held: Option<(Box<[u8]>, Option<Ecn>)>,
-    repaired_packet: Option<OwnedPacket>,
-    report: Report,
 }
 
 #[derive(Clone, Debug)]
@@ -212,7 +196,6 @@ pub struct Report {
     pub late_original_matches: Option<bool>,
     pub repair_offers: usize,
     pub late_original_offers: Option<usize>,
-    pub repair_admitted: bool,
     pub dd_cursor_before_first_offer: Option<u64>,
     pub rtc_enqueues: usize,
 }
@@ -233,21 +216,21 @@ impl Report {
             late_original_matches: None,
             repair_offers: 0,
             late_original_offers: None,
-            repair_admitted: false,
             dd_cursor_before_first_offer: None,
             rtc_enqueues: 0,
         }
     }
 }
 
-struct AudioFault {
+struct Fault {
+    profile: Profile,
     edge: Edge,
     after: Option<u64>,
     lost: Option<Lost>,
-    target: Option<AudioTarget>,
+    target: Option<Target>,
 }
 
-struct AudioTarget {
+struct Target {
     receiver: Option<SessionKey>,
     held: Option<Vec<u8>>,
     primary_index: u64,
@@ -256,9 +239,18 @@ struct AudioTarget {
 }
 
 pub fn arm(from: SocketAddr, to: SocketAddr, after: Option<u64>) {
-    AUDIO.with_borrow_mut(|probe| {
-        *probe = Some(AudioFault {
-            edge: (from, to),
+    arm_media((from, to), Profile::Opus, after);
+}
+
+pub fn arm_av1(edge: Edge) {
+    arm_media(edge, Profile::Av1, None);
+}
+
+fn arm_media(edge: Edge, profile: Profile, after: Option<u64>) {
+    PROBE.with_borrow_mut(|probe| {
+        *probe = Some(Fault {
+            profile,
+            edge,
             after,
             lost: None,
             target: None,
@@ -267,7 +259,7 @@ pub fn arm(from: SocketAddr, to: SocketAddr, after: Option<u64>) {
 }
 
 pub fn is_repaired_opus(payload: &[u8]) -> bool {
-    AUDIO
+    PROBE
         .with_borrow(|probe| {
             probe
                 .as_ref()?
@@ -280,8 +272,8 @@ pub fn is_repaired_opus(payload: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-pub fn opus_report() -> Option<Report> {
-    AUDIO.with_borrow(|probe| {
+pub fn report() -> Option<Report> {
+    PROBE.with_borrow(|probe| {
         let probe = probe.as_ref()?;
         let mut report = probe.target.as_ref()?.report.clone();
         if let Some(lost) = &probe.lost {
@@ -294,16 +286,16 @@ pub fn opus_report() -> Option<Report> {
 
 // Hold only the committed ciphertext. Return it to the same UDP socket
 // after the receiver has authenticated the RTX, never to the decoder.
-pub(crate) fn delayed_opus(edge: Edge) -> Option<Vec<u8>> {
-    AUDIO.with_borrow_mut(|probe| {
+pub(crate) fn delayed_primary(edge: Edge) -> Option<Vec<u8>> {
+    PROBE.with_borrow_mut(|probe| {
         let target = probe.as_mut().filter(|p| p.edge == edge)?.target.as_mut()?;
         target.report.opened_repair?;
         target.held.take()
     })
 }
 
-pub(crate) fn hold_opus(edge: Edge, bytes: &[u8], index: u64) -> bool {
-    AUDIO.with_borrow_mut(|probe| {
+pub(crate) fn hold_primary(edge: Edge, bytes: &[u8], index: u64) -> bool {
+    PROBE.with_borrow_mut(|probe| {
         let Some(probe) = probe.as_mut().filter(|p| p.edge == edge) else {
             return false;
         };
@@ -316,7 +308,7 @@ pub(crate) fn hold_opus(edge: Edge, bytes: &[u8], index: u64) -> bool {
         let Some(position) = original_position(bytes) else {
             return false;
         };
-        let [primary, rtx] = Profile::Opus.payload_types().unwrap();
+        let [primary, rtx] = probe.profile.payload_types().unwrap();
         // A reordered full-ceiling PCM probe can arrive after switching to
         // encoded observation. That primary has no space for the RTX OSN.
         if packet.payload_type() == primary
@@ -325,7 +317,7 @@ pub(crate) fn hold_opus(edge: Edge, bytes: &[u8], index: u64) -> bool {
             && probe.target.is_none()
             && probe.after.is_none_or(|after| position > after)
         {
-            probe.target = Some(AudioTarget {
+            probe.target = Some(Target {
                 receiver: None,
                 held: Some(bytes.to_vec()),
                 primary_index: index,
@@ -354,7 +346,7 @@ pub(crate) fn hold_opus(edge: Edge, bytes: &[u8], index: u64) -> bool {
             return false;
         };
         target.report.repair_attempts += 1;
-        if probe.lost.is_none() {
+        if probe.profile == Profile::Opus && probe.lost.is_none() {
             probe.lost = Some(Lost {
                 position,
                 rtx: (ssrc, packet.sequence()),
@@ -368,8 +360,8 @@ pub(crate) fn hold_opus(edge: Edge, bytes: &[u8], index: u64) -> bool {
     })
 }
 
-pub(crate) fn opus_nack(edge: Edge, ssrc: u32, index: u64) {
-    AUDIO.with_borrow_mut(|probe| {
+pub(crate) fn nack(edge: Edge, ssrc: u32, index: u64) {
+    PROBE.with_borrow_mut(|probe| {
         if let Some(target) = probe
             .as_mut()
             .filter(|p| p.edge == edge)
@@ -382,17 +374,17 @@ pub(crate) fn opus_nack(edge: Edge, ssrc: u32, index: u64) {
     });
 }
 
-pub(crate) fn opus_arrival(
+pub(crate) fn arrival(
     edge: Edge,
     key: SessionKey,
     ssrc: u32,
     tx: pulsebeam_core::fabric::canonical::Transmission,
     original: pulsebeam_core::fabric::canonical::Original<'_>,
 ) {
-    AUDIO.with_borrow_mut(|probe| {
+    PROBE.with_borrow_mut(|probe| {
         let Some(target) = probe
             .as_mut()
-            .filter(|p| p.edge == edge)
+            .filter(|p| p.edge == edge && p.profile == original.profile)
             .and_then(|p| p.target.as_mut())
             .filter(|t| t.report.position == original.position.get())
         else {
@@ -422,8 +414,8 @@ pub(crate) fn opus_arrival(
     });
 }
 
-pub(crate) fn opus_admission(key: SessionKey, ssrc: u32, position: u64, admitted: bool) {
-    AUDIO.with_borrow_mut(|probe| {
+pub(crate) fn admission(key: SessionKey, ssrc: u32, position: u64, admitted: bool) {
+    PROBE.with_borrow_mut(|probe| {
         let Some(target) = probe
             .as_mut()
             .and_then(|p| p.target.as_mut())
@@ -443,121 +435,11 @@ pub(crate) fn opus_admission(key: SessionKey, ssrc: u32, position: u64, admitted
     });
 }
 
-pub fn arm_vp9(from: SocketAddr, to: SocketAddr) {
-    PROBE.with_borrow_mut(|probe| {
-        *probe = Some(Probe {
-            from,
-            to,
-            profile: Profile::Vp9,
-            target: None,
-        });
-    });
-}
-
-pub fn report() -> Option<Report> {
-    PROBE.with_borrow(|probe| Some(probe.as_ref()?.target.as_ref()?.report.clone()))
-}
-
-pub(crate) fn active(from: SocketAddr, to: SocketAddr) -> bool {
-    PROBE.with_borrow(|probe| {
-        probe
-            .as_ref()
-            .is_some_and(|probe| probe.from == from && probe.to == to)
-    })
-}
-
-pub(crate) fn filter(
-    association: NetworkId,
-    bytes: Box<[u8]>,
-    ecn: Option<Ecn>,
-    media_binding: MediaBinding,
-    position: u64,
-    wire_timestamp: u32,
-    alias: NonZeroU32,
-) -> Option<Box<[u8]>> {
-    let label = media_binding.ssrc();
-    PROBE.with_borrow_mut(|probe| {
-        let Some(probe) = probe
-            .as_mut()
-            .filter(|probe| probe.profile == media_binding.profile())
-        else {
-            return Some(bytes);
-        };
-        if probe.target.is_none() {
-            probe.target = Some(Target {
-                association,
-                alias,
-                held: Some((bytes, ecn)),
-                repaired_packet: None,
-                report: Report::new(position, label, wire_timestamp),
-            });
-            return None;
-        }
-        Some(bytes)
-    })
-}
-
-pub(crate) fn authenticated(
-    association: NetworkId,
-    media_binding: MediaBinding,
-    position: u64,
-    packet: &OwnedPacket,
-    rtx: Option<&[u8]>,
-) {
-    PROBE.with_borrow_mut(|probe| {
-        let Some(probe) = probe
-            .as_mut()
-            .filter(|probe| probe.profile == media_binding.profile())
-        else {
-            return;
-        };
-        let Some(target) = probe.target.as_mut() else {
-            return;
-        };
-        if target.association != association || target.report.position != position {
-            return;
-        }
-        if media_binding.ssrc() != target.report.live {
-            return;
-        }
-        if let Some([_, _, hi, lo, _, _, _, _, a, b, c, d, ..]) = rtx {
-            let Some(alias) = NonZeroU32::new(u32::from_be_bytes([*a, *b, *c, *d])) else {
-                return;
-            };
-            if alias != target.alias {
-                return;
-            }
-            target.report.opened_repair = Some((alias, u16::from_be_bytes([*hi, *lo])));
-            target.report.repaired_timestamp = Some(packet.header().timestamp);
-            target.repaired_packet = Some(packet.clone());
-        } else {
-            target.report.late_original_matches = Some(
-                target
-                    .repaired_packet
-                    .as_ref()
-                    .is_some_and(|image| image.same_content(packet)),
-            );
-        }
-    });
-}
-
-pub(crate) fn release_original(association: NetworkId) -> Option<(Box<[u8]>, Option<Ecn>)> {
-    PROBE.with_borrow_mut(|probe| {
-        let probe = probe.as_mut()?;
-        let target = probe.target.as_mut()?;
-        target
-            .report
-            .opened_repair
-            .filter(|_| target.association == association)?;
-        target.held.take()
-    })
-}
-
 pub(crate) fn dd_cursor_before_first_offer(position: u64, cursor: Option<u64>) {
     PROBE.with_borrow_mut(|probe| {
         if let Some(target) = probe
             .as_mut()
-            .filter(|probe| probe.profile == Profile::Vp9)
+            .filter(|probe| probe.profile == Profile::Av1)
             .and_then(|probe| probe.target.as_mut())
             && target.report.position == position
         {
@@ -567,16 +449,15 @@ pub(crate) fn dd_cursor_before_first_offer(position: u64, cursor: Option<u64>) {
 }
 
 pub(crate) fn rtc_enqueued(packet: &crate::fabric::Packet) {
-    if packet.parent().is_none() || packet.image.header().profile != Profile::Vp9 {
+    if !packet.remote() || packet.image.header().profile != Profile::Av1 {
         return;
     }
-    super::record_routing_counter("fabric_rtp_vp9_wan_enqueued");
     let position = packet.position;
     let timestamp = packet.image.header().timestamp;
     PROBE.with_borrow_mut(|probe| {
         if let Some(target) = probe
             .as_mut()
-            .filter(|probe| probe.profile == Profile::Vp9)
+            .filter(|probe| probe.profile == Profile::Av1)
             .and_then(|probe| probe.target.as_mut())
             && target.report.position == position
             && target.report.live_wire_timestamp == timestamp
@@ -608,47 +489,11 @@ pub(crate) fn actor_offer(packet: &crate::fabric::Packet, enqueued: usize) {
             }
         });
     }
-    if profile == Profile::Vp9 && enqueued != 0 {
-        super::record_routing_counter("fabric_network_vp9_branch_offer");
-    }
+
     if profile == Profile::Opus && enqueued != 0 {
         super::record_routing_counter("fabric_network_opus_receive");
         if let Some(bytes) = packet.image.wan_received_bytes() {
             super::record_wan_opus_wire_bytes(usize::from(bytes.get()));
         }
     }
-    admitted(packet, ingress.association, enqueued);
-}
-
-pub(crate) fn admitted(packet: &crate::fabric::Packet, association: NetworkId, enqueued: usize) {
-    let profile = packet.image.header().profile;
-    let position = packet.position;
-    PROBE.with_borrow_mut(|probe| {
-        let Some(target) = probe
-            .as_mut()
-            .filter(|probe| probe.profile == profile)
-            .and_then(|probe| probe.target.as_mut())
-        else {
-            return;
-        };
-        if target.association != association || target.report.position != position {
-            return;
-        }
-        if target
-            .repaired_packet
-            .as_ref()
-            .is_some_and(|image| std::ptr::eq(image.payload(), packet.image.payload()))
-        {
-            target.report.repair_admitted = true;
-            target.report.repair_offers = target.report.repair_offers.saturating_add(enqueued);
-        } else if target.report.late_original_matches.is_some() {
-            target.report.late_original_offers = Some(
-                target
-                    .report
-                    .late_original_offers
-                    .unwrap_or(0)
-                    .saturating_add(enqueued),
-            );
-        }
-    });
 }

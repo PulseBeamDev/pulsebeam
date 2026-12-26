@@ -375,16 +375,10 @@ impl WanHost {
                 break;
             };
             #[cfg(feature = "sim")]
-            let Some(bytes) = self.filter_simulated_loss(local, binding.peer, bytes, ecn) else {
+            let Some(bytes) = self.filter_simulated_loss(local, binding.peer, bytes) else {
                 continue;
             };
             self.receive_datagram(now, binding, &bytes, arrival, ecn)?;
-        }
-        #[cfg(feature = "sim")]
-        if crate::sim_metrics::wan_repair::active(binding.peer, local)
-            && let Some((bytes, ecn)) = crate::sim_metrics::wan_repair::release_original(self.id)
-        {
-            self.receive_datagram(now, binding, &bytes, now, ecn)?;
         }
         self.send_pending_nacks(now);
         self.drain_media(now);
@@ -504,16 +498,6 @@ impl WanHost {
         self.sync_lease(now);
         match received {
             Ok(Some(wan::Ingress::Media(image))) => {
-                #[cfg(feature = "sim")]
-                if crate::sim_metrics::wan_repair::active(binding.peer, self.socket.local_addr()) {
-                    crate::sim_metrics::wan_repair::authenticated(
-                        self.id,
-                        image.route.descriptor(),
-                        image.packet.header().position.get(),
-                        &image.packet,
-                        image.repaired.then_some(bytes),
-                    );
-                }
                 self.deliver(image, arrival, now);
             }
             Ok(Some(wan::Ingress::Feedback(requests))) => {
@@ -550,15 +534,13 @@ impl WanHost {
         local: SocketAddr,
         peer: SocketAddr,
         bytes: Box<[u8]>,
-        ecn: Option<wan::Ecn>,
     ) -> Option<Box<[u8]>> {
         use crate::sim_metrics::{self, wan_repair};
         use pulsebeam_core::fabric::Profile;
 
         let edge = (peer.ip(), local.ip());
-        let media_probe = wan_repair::active(peer, local);
         let protected_probe = wan_repair::protected_edge(peer, local);
-        if !media_probe && !protected_probe && !sim_metrics::wan_loss_armed(edge) {
+        if !protected_probe && !sim_metrics::wan_loss_armed(edge) {
             return Some(bytes);
         }
         let [0x80 | 0x90, pt, hi, lo, t0, t1, t2, t3, a, b, c, d, ..] = bytes.as_ref() else {
@@ -585,20 +567,6 @@ impl WanHost {
             return Some(bytes);
         };
         match media_binding.profile() {
-            Profile::Vp9 if media_probe => {
-                let Some(rtx) = route.repair.as_ref() else {
-                    return Some(bytes);
-                };
-                wan_repair::filter(
-                    self.id,
-                    bytes,
-                    ecn,
-                    media_binding,
-                    position,
-                    timestamp,
-                    rtx.alias,
-                )
-            }
             Profile::H264
                 if protected_probe
                     && wan_repair::protected_loss(

@@ -82,7 +82,7 @@ impl Endpoint {
         {
             use crate::sim_metrics::{fabric_loss, wan_repair};
             let edge = (self.socket.borrow().local_addr(), self.remote);
-            if let Some(held) = wan_repair::delayed_opus(edge) {
+            if let Some(held) = wan_repair::delayed_primary(edge) {
                 assert_eq!(
                     self.socket
                         .borrow_mut()
@@ -91,7 +91,7 @@ impl Endpoint {
                     1
                 );
             }
-            if wan_repair::hold_opus(edge, &packet.bytes, packet.index)
+            if wan_repair::hold_primary(edge, &packet.bytes, packet.index)
                 || fabric_loss((edge.0.ip(), edge.1.ip()), &packet.bytes, packet.index)
             {
                 return SubmissionResult::Submitted {
@@ -180,8 +180,14 @@ impl Endpoint {
                         #[cfg(feature = "sim")]
                         if let Some(original) = arrival.current(&router.demands, router.budget) {
                             let edge = (packet.source.ip(), local.ip());
-                            if original.profile == pulsebeam_core::fabric::Profile::Opus {
-                                if arrival.transmission.osn.is_none() {
+                            if matches!(
+                                original.profile,
+                                pulsebeam_core::fabric::Profile::Opus
+                                    | pulsebeam_core::fabric::Profile::Av1
+                            ) {
+                                if original.profile == pulsebeam_core::fabric::Profile::Opus
+                                    && arrival.transmission.osn.is_none()
+                                {
                                     crate::sim_metrics::record_routing_counter(
                                         "fabric_network_opus_receive",
                                     );
@@ -189,7 +195,7 @@ impl Endpoint {
                                         packet.payload.len(),
                                     );
                                 }
-                                crate::sim_metrics::wan_repair::opus_arrival(
+                                crate::sim_metrics::wan_repair::arrival(
                                     (packet.source, local),
                                     key,
                                     arrival.ssrc,
@@ -223,7 +229,7 @@ impl Endpoint {
         }
         for (ssrc, index) in repairs {
             #[cfg(feature = "sim")]
-            crate::sim_metrics::wan_repair::opus_nack(
+            crate::sim_metrics::wan_repair::nack(
                 (self.socket.borrow().local_addr(), self.remote),
                 ssrc,
                 index,

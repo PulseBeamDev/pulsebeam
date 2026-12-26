@@ -365,28 +365,6 @@ fn prove_provisioned_lite(case: LiteCase) -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!("peer Lite: {error:#}"))
 }
 
-fn provisioned_video_pair(
-    seed: u64,
-    latency: Duration,
-    duration: Duration,
-    root: &std::path::Path,
-    routing: RoutingFixture<'_>,
-    extra_host: Option<IpAddr>,
-) -> anyhow::Result<(pulsebeam_sim_net::Driver, [IpAddr; 3])> {
-    let (mut sim, hosts @ [publisher, viewer, _]) =
-        video_pair(seed, latency, duration, extra_host)?;
-    install_nodes(
-        &mut sim,
-        root,
-        &[publisher, viewer],
-        &[(0, 1)],
-        seed,
-        None,
-        routing,
-    )?;
-    Ok((sim, hosts))
-}
-
 fn video_pair(
     seed: u64,
     latency: Duration,
@@ -815,10 +793,10 @@ async fn observe_shared_hop_opus(
 }
 
 #[test]
-fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()> {
+fn provisioned_wan_av1_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()> {
     use crate::tests::{
         common::native::NativeHost,
-        lite_media::dd_video::{Replay, connect_publisher, replay},
+        lite_media::dd_video::{Replay, connect_dd_publisher, replay},
         native_state::spatial_vp9::{Check, receive},
     };
 
@@ -827,16 +805,27 @@ fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()
     fastrand::seed(seed);
     let root = crate::tests::native_runtime::cluster_dir()?;
 
-    let (mut sim, [ingress, egress, client]) = provisioned_video_pair(
+    let (mut sim, [ingress, egress, client]) = video_pair(
         seed,
         Duration::from_millis(5),
-        Duration::from_secs(32),
-        root.path(),
-        RoutingFixture::Direct,
+        Duration::from_secs(40),
         None,
     )?;
+    let (control, inspect) = pulsebeam_runtime::sync::oneshot::channel();
+    fabric::install_members(
+        &mut sim,
+        root.path(),
+        [ingress, egress],
+        &[(0, 1)],
+        seed,
+        "stage",
+        fabric::Edges {
+            control: Some((0, control)),
+            ..Default::default()
+        },
+    )?;
     let counter = pulsebeam::sim_metrics::routing_counter;
-    let ladder_before = counter("wan_spatial_ladder_installed");
+    let ladder_before = counter("fabric_import_av1_ladder");
     sim.start(client, async move {
         let key = pulsebeam_server::insecure_dev_api_key()?;
         let expires = std::time::SystemTime::now()
@@ -848,14 +837,15 @@ fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()
             &serde_json::from_value(json!([
                 {"rooms":["stage"],"allow":["join","publish","discover"]}
             ]))?,
-            "vp9-source",
+            "av1-source",
             expires,
         )?;
-        let (mut publisher, source) = connect_publisher(
+        let (mut publisher, source) = connect_dd_publisher(
             (ingress, 7070).into(),
             client,
             (ingress, 3478).into(),
             &token.token,
+            pulsebeam_agent_core::media::units::Codec::Av1,
         )
         .await?;
         let id = source.id.clone();
@@ -866,7 +856,8 @@ fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()
                 host,
                 &id,
                 Check::WanRepair {
-                    publisher: "vp9-source",
+                    operator:inspect.await.context("issuer control")?.fabric().context("issuer operator")?.clone(),
+                    publisher: "av1-source",
                     track: "spatial-camera",
                     edge: ((ingress, 7443).into(), (egress, 7443).into()),
                 },
@@ -874,33 +865,30 @@ fn provisioned_wan_vp9_dd_decodes_and_recovers_after_loss() -> anyhow::Result<()
             )
             .await?;
             tokio::time::timeout(Duration::from_secs(5), async {
-                while counter("wan_spatial_ladder_installed") <= ladder_before {
+                while counter("fabric_import_av1_ladder") <= ladder_before {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
             .await
-            .map_err(|_| anyhow::anyhow!("receiving edge never installed a measured VP9 ladder"))?;
+            .map_err(|_| anyhow::anyhow!("receiving edge never installed a measured AV1 ladder"))?;
             Ok::<_, anyhow::Error>(())
         };
         pulsebeam_runtime::select! {
             result = receive_and_observe => result?,
-            result = replay(&mut publisher, &source, Replay::OnDemand(Graph::InterLayer)) => result?,
+            result = replay(&mut publisher, &source, Replay::Responsive(Graph::Av1Spatial)) => result?,
         }
         Ok(())
     })?;
-    let before = counter("fabric_rtp_vp9_wan_enqueued");
+    let before = counter("fabric_rtp_av1_wan_enqueued");
     run_sim_or_timeout(&mut sim, Duration::from_secs(25)).map_err(|error| {
         anyhow::anyhow!(
-            "two-node VP9 WAN simulation failed: {error:#}; WAN receives={}, DD structure reports={}, branch offers={}, RTC RTP enqueued={}",
-            counter("fabric_network_vp9_receive"),
-            counter("fabric_network_vp9_dd_structure"),
-            counter("fabric_network_vp9_branch_offer"),
-            counter("fabric_rtp_vp9_wan_enqueued") - before,
+            "two-node AV1 WAN simulation failed: {error:#}; RTC RTP enqueued={}",
+            counter("fabric_rtp_av1_wan_enqueued") - before,
         )
     })?;
     anyhow::ensure!(
-        counter("fabric_rtp_vp9_wan_enqueued") > before,
-        "no VP9 RTP reached the RTC sender over the WAN"
+        counter("fabric_rtp_av1_wan_enqueued") > before,
+        "no AV1 RTP reached the RTC sender over the WAN"
     );
     Ok(())
 }
@@ -2822,7 +2810,7 @@ async fn prove_wan_opus_repair(
                     if wan_repair::is_repaired_opus(&payload) {
                         let matching = stock_opus_fixture().iter().cycle().take(submitted)
                             .filter(|input| input.payload == payload).count();
-                        anyhow::ensure!(matching == 1 && !observed, "ambiguous or duplicate repaired Opus output: matched={matching}, observed={observed}, edge={armed:?}, report={:?}", wan_repair::opus_report());
+                        anyhow::ensure!(matching == 1 && !observed, "ambiguous or duplicate repaired Opus output: matched={matching}, observed={observed}, edge={armed:?}, report={:?}", wan_repair::report());
                         observed = true;
                     }
                     if armed.is_none() && payload != original.payload {
@@ -2830,7 +2818,7 @@ async fn prove_wan_opus_repair(
                         repair_wire = Some(client.observe_udp_rtp_pair(publisher_ip, viewer_ip));
                         wan_repair::arm(edge.0, edge.1, None);
                         armed = Some(edge);
-                    } else if observed && let Some(report) = wan_repair::opus_report()
+                    } else if observed && let Some(report) = wan_repair::report()
                         && let Some(late_offers) = report.late_original_offers
                     {
                         let first = report.dropped_repair.ok_or_else(|| anyhow::anyhow!("missing first repair fault"))?;
@@ -2865,7 +2853,7 @@ async fn prove_wan_opus_repair(
                 }
             }
         }
-    }).await.map_err(|_| anyhow::anyhow!("WAN Opus repair did not converge: edge={armed:?} observed={observed}; {:?}; subscriber={:?}; ingress={}", wan_repair::opus_report(), remote.state(), routing_counter("fabric_network_opus_receive")))??;
+    }).await.map_err(|_| anyhow::anyhow!("WAN Opus repair did not converge: edge={armed:?} observed={observed}; {:?}; subscriber={:?}; ingress={}", wan_repair::report(), remote.state(), routing_counter("fabric_network_opus_receive")))??;
     let wire = repair_wire
         .context("endpoint RTP observation at the WAN fault")?
         .peaks();

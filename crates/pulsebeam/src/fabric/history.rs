@@ -371,7 +371,7 @@ impl Input {
         let late = high.is_some_and(|high| position < high);
         #[cfg(feature = "sim")]
         if packet.remote()
-            && packet.image.header().profile == Profile::Vp9
+            && packet.image.header().profile == Profile::Av1
             && self.seen.check(position).is_ok()
         {
             crate::sim_metrics::wan_repair::dd_cursor_before_first_offer(position, high);
@@ -462,16 +462,6 @@ impl Input {
             Some((dd, status)) => (Some(dd), status),
             None => (None, FrameStatus::Unresolved),
         };
-        #[cfg(feature = "sim")]
-        if packet.remote() && packet.image.header().profile == Profile::Vp9 {
-            crate::sim_metrics::record_routing_counter("fabric_network_vp9_receive");
-            if qualified
-                .as_ref()
-                .is_some_and(|dd| dd.descriptor.attached_structure.is_some())
-            {
-                crate::sim_metrics::record_routing_counter("fabric_network_vp9_dd_structure");
-            }
-        }
 
         let endpoint = match feedback {
             Some(RefreshSignal::Endpoint(feedback)) => {
@@ -540,6 +530,10 @@ impl Input {
                         ladder.is_some(),
                     )
                 });
+                #[cfg(feature = "sim")]
+                if profile == Profile::Av1 && ladder.is_some() {
+                    crate::sim_metrics::record_routing_counter("fabric_import_av1_ladder");
+                }
                 stats.observe_import_ladder(ladder, window);
             }
             if let Some((feedback, out)) = endpoint {

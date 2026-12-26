@@ -10,6 +10,7 @@ use crate::tests::common::media_claims::{self, MediaClaim};
 
 pub(in crate::tests) enum Check {
     WanRepair {
+        operator: pulsebeam::cluster::fabric::provision::Operator,
         publisher: &'static str,
         track: &'static str,
         edge: (SocketAddr, SocketAddr),
@@ -327,25 +328,13 @@ pub(in crate::tests) async fn receive(
         )
         .await;
     }
-    // An exact RTP binding is single-use. Reserve a second negotiated receive
-    // slot so logical recovery does not require reopening the PeerConnection.
-    let slots = if matches!(check, Check::WanRepair { .. }) {
-        2
-    } else {
-        1
-    };
-    let codec = if matches!(check, Check::ColdStart { .. }) {
+    let codec = if matches!(check, Check::ColdStart { .. } | Check::WanRepair { .. }) {
         "av1"
     } else {
         "vp9"
     };
-    let (mut viewer, outputs) = connect_viewer(
-        address,
-        host,
-        &format!("{codec}-viewer"),
-        &vec![codec; slots],
-    )
-    .await?;
+    let (mut viewer, outputs) =
+        connect_viewer(address, host, &format!("{codec}-viewer"), &[codec]).await?;
     let mut outputs = outputs.into_iter();
     let (binding, sink) = outputs.next().context("missing initial video slot")?;
     let reference = 1;
@@ -359,7 +348,7 @@ pub(in crate::tests) async fn receive(
     )
     .then_some(180);
     let mut spec = video_subscription(publication, binding, ceiling);
-    let installed = if let Check::WanRepair {
+    if let Check::WanRepair {
         publisher, track, ..
     }
     | Check::ColdStart {
@@ -379,16 +368,11 @@ pub(in crate::tests) async fn receive(
     };
     start_replay()?;
     match check {
-        Check::WanRepair {
-            edge,
-            publisher,
-            track,
-            ..
-        } => {
+        Check::WanRepair { edge, operator, .. } => {
             use pulsebeam::sim_metrics::wan_repair;
             let wait = Duration::from_secs(5);
             expect_height(viewer.playback(sink), "WAN delivery", 720, wait, false).await?;
-            wan_repair::arm_vp9(edge.0, edge.1);
+            wan_repair::arm_av1(edge);
             tokio::time::timeout(wait, async {
                 while !wan_repair::report()
                     .is_some_and(|report| report.late_original_offers.is_some())
@@ -399,7 +383,7 @@ pub(in crate::tests) async fn receive(
             .await
             .with_context(|| {
                 format!(
-                    "WAN VP9 exact repair did not converge: {:?}",
+                    "WAN AV1 exact repair did not converge: {:?}",
                     wan_repair::report()
                 )
             })?;
@@ -413,28 +397,31 @@ pub(in crate::tests) async fn receive(
                 false,
             )
             .await?;
-            let report = wan_repair::report().context("missing WAN VP9 repair report")?;
+            let report = wan_repair::report().context("missing WAN AV1 repair report")?;
             anyhow::ensure!(
                 report
                     .opened_repair
                     .is_some_and(|(label, _)| label != report.live)
                     && report.repaired_timestamp == Some(report.live_wire_timestamp)
                     && report.late_original_matches == Some(true)
-                    && report.repair_admitted,
-                "WAN repair did not return the exact VP9 packet to fanout: {report:?}"
+                    && report.repair_offers == 1
+                    && report.repair_attempts == 1
+                    && report.nack_reports > 0
+                    && report.late_original_offers == Some(0),
+                "WAN repair did not return the exact AV1 packet to fanout: {report:?}"
             );
             let cursor = report
                 .dd_cursor_before_first_offer
-                .context("missing VP9 DD cursor at repair")?;
+                .context("missing AV1 DD cursor at repair")?;
             if cursor >= report.position {
                 anyhow::ensure!(
                     report.rtc_enqueues == 0,
-                    "late VP9 repair rewound output: {report:?}"
+                    "late AV1 repair rewound output: {report:?}"
                 );
             } else {
                 anyhow::ensure!(
                     report.rtc_enqueues == 1,
-                    "in-order VP9 repair did not reach output exactly once: {report:?}"
+                    "in-order AV1 repair did not reach output exactly once: {report:?}"
                 );
             }
 
@@ -454,57 +441,35 @@ pub(in crate::tests) async fn receive(
                 viewer.playback(sink).try_next_frame().is_none(),
                 "viewer decoded during the inter-node cut"
             );
-            // A short outage can recover on the same association without a
-            // withdrawal. Hold this cut through the original binding's cutoff.
-            let (binding, replacement_sink) =
-                outputs.next().context("missing replacement VP9 slot")?;
+            // A session loss withdraws the supply, not the logical viewer.
+            // Wait for the old session to fail, then qualify the restored
+            // path without installing a new resource or RTC binding.
             tokio::time::timeout(Duration::from_secs(21), async {
-                use wire::control_result::Outcome;
-                loop {
-                    match viewer.result().await? {
-                        Outcome::Live(live)
-                            if live.publication_id == publication
-                                && live.track.as_ref() == Some(&installed) => {}
-                        Outcome::Gone(failure)
-                            if failure.code() == wire::FailureCode::ResourceGone =>
-                        {
-                            break;
-                        }
-                        other => anyhow::bail!("original binding changed before cutoff: {other:?}"),
-                    }
+                while operator.status(1, 2).await?.connected {
                     anyhow::ensure!(
                         viewer.playback(sink).try_next_frame().is_none(),
                         "viewer decoded during transient route settlement"
                     );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
+                let ticket = operator.disable(1, 2).await?;
                 pulsebeam_sim_net::set_path(
                     edge.0.ip(),
                     edge.1.ip(),
                     pulsebeam_sim_net::Path::Open,
                 )?;
-                viewer
-                    .lookup_video("stage", publisher, track, publication)
-                    .await?;
-                install(
-                    &mut viewer,
-                    2,
-                    2,
-                    &video_subscription(publication, binding, None),
-                )
-                .await?;
+                operator.restore(ticket, 1232, 1232).await?;
                 expect_height(
-                    viewer.playback(replacement_sink),
+                    viewer.playback(sink),
                     "WAN recovery after directed partition",
                     720,
-                    wait,
+                    Duration::from_secs(10),
                     false,
                 )
                 .await
             })
             .await
-            .context(
-                "WAN VP9 logical subscription did not recover within the lease and reopen budget",
-            )?
+            .context("WAN AV1 session did not reconnect within the recovery budget")?
         }
         Check::ColdStart {
             prove_relay_projection,
@@ -1382,16 +1347,8 @@ async fn check_shared_hop_squeeze(
     );
     let start = Instant::now();
     let mut last_frame = start;
-    let counters = || {
-        [
-            "fabric_network_vp9_receive",
-            "fabric_network_vp9_branch_offer",
-            "fabric_rtp_vp9_wan_enqueued",
-            "fabric_rtp_av1_wan_enqueued",
-        ]
-        .map(pulsebeam::sim_metrics::routing_counter)
-    };
-    let mut last_frame_counters = counters();
+    let enqueued = || pulsebeam::sim_metrics::routing_counter("fabric_rtp_av1_wan_enqueued");
+    let mut last_enqueued = enqueued();
     let mut worst_gap = Duration::ZERO;
     let mut base = None;
     let mut heights = [0; 3];
@@ -1403,17 +1360,13 @@ async fn check_shared_hop_squeeze(
             base = None;
         }
         while let Some(frame) = sink.try_next_frame() {
-            let current = counters();
+            let current = enqueued();
             let gap = now - last_frame;
             if gap >= Duration::from_millis(100) {
-                let delta = std::array::from_fn::<_, 4, _>(|i| {
-                    current[i].saturating_sub(last_frame_counters[i])
-                });
                 tracing::debug!(?gap, elapsed = ?(now - start), first_height = frame.height,
-                    vp9_receives = delta[0], vp9_branch_offers = delta[1], vp9_enqueued = delta[2],
-                    av1_enqueued = delta[3], ?stats, "video decode resumed during WAN squeeze");
+                    av1_enqueued = current.saturating_sub(last_enqueued), ?stats, "video decode resumed during WAN squeeze");
             }
-            last_frame_counters = current;
+            last_enqueued = current;
             last_frame = now;
             let index = match frame.height {
                 180 => 0,

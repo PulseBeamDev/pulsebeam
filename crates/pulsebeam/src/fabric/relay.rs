@@ -42,26 +42,20 @@ impl LinkBranch {
             );
         }
         if decision.priority == Priority::Prune {
-            #[cfg(feature = "sim")]
-            if packet.parent().is_some() {
-                crate::sim_metrics::record_routing_counter("fabric_wan_relay_pruned_packets");
-            }
             return;
         }
         let _sent = self.tx.send_live(now, packet);
         #[cfg(feature = "sim")]
-        if _sent {
-            if let Some(parent) = packet.parent() {
-                crate::sim_metrics::wan_repair::admitted(packet, parent.ingress.association, 1);
-            } else if matches!(self.projection, LinkProjection::Base)
-                && packet.image.header().marker
-            {
-                crate::sim_metrics::wan_repair::select_protected_base(
-                    packet.position,
-                    packet.position,
-                    packet.image.header().timestamp,
-                );
-            }
+        if _sent
+            && packet.parent().is_none()
+            && matches!(self.projection, LinkProjection::Base)
+            && packet.image.header().marker
+        {
+            crate::sim_metrics::wan_repair::select_protected_base(
+                packet.position,
+                packet.position,
+                packet.image.header().timestamp,
+            );
         }
     }
 }

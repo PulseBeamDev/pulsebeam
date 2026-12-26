@@ -270,8 +270,8 @@ impl Context {
             budget,
         );
         #[cfg(feature = "sim")]
-        if packet.profile == super::Profile::Opus {
-            crate::sim_metrics::wan_repair::opus_admission(
+        if matches!(packet.profile, super::Profile::Opus | super::Profile::Av1) {
+            crate::sim_metrics::wan_repair::admission(
                 arrival.key,
                 arrival.ssrc,
                 packet.position.get(),
