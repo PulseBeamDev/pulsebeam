@@ -32,6 +32,42 @@ impl<'a> RoomQuery<'a> {
         self.member = Some(view);
     }
 
+    // Ownership and Declare travel independently. A live, authorized
+    // ownership fact without its declaration means coverage is incomplete.
+    pub(super) fn check_coverage(
+        &self,
+        view: &super::member::View,
+        after: &mut Option<crate::entity::PublicationKey>,
+        budget: &mut usize,
+    ) -> std::task::Poll<bool> {
+        use std::task::Poll;
+        let local = &self.local;
+        let lifecycle = &local.controller.lifecycle;
+        for track in lifecycle.room_sources_after(local.room, *after) {
+            let Some(remaining) = budget.checked_sub(1) else {
+                return Poll::Pending;
+            };
+            *budget = remaining;
+            *after = Some(track.id());
+            let publisher = track.meta().origin.as_str();
+            if lifecycle.member_import(track)
+                && local.permissions.allows_source_at_room(
+                    Action::Discover,
+                    local.room.room.as_str(),
+                    Some(publisher),
+                    track,
+                )
+                && !view.records(publisher).iter().any(|p| {
+                    p.id == track.id().publication_id()
+                        && lifecycle.declared_source(local.room, p).is_some()
+                })
+            {
+                return Poll::Ready(false);
+            }
+        }
+        Poll::Ready(true)
+    }
+
     pub(in crate::control::controller) fn authorized(
         controller: &'a ControllerActor,
         scope: ReadScope,

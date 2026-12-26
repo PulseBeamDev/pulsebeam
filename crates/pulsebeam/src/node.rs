@@ -36,6 +36,25 @@ pub enum OwnershipPort {
     ),
 }
 
+#[cfg(feature = "sim")]
+impl OwnershipPort {
+    pub async fn prepare(
+        config: crate::cluster::fabric::provision::MemberConfig,
+        peers: Vec<(crate::cluster::ReceiptPeer, Self)>,
+    ) -> Result<crate::cluster::PreparedDeployment<Self>> {
+        let enrolled = peers
+            .iter()
+            .all(|(_, port)| matches!(port, OwnershipPort::Enrolled(_)));
+        anyhow::ensure!(
+            peers
+                .iter()
+                .all(|(_, port)| matches!(port, OwnershipPort::Enrolled(_)) == enrolled),
+            "mixed ownership boot policies"
+        );
+        crate::cluster::PreparedDeployment::simulated_edge(config, peers, enrolled).await
+    }
+}
+
 struct ClientUdp {
     sockets: Vec<pulsebeam_udp::BoundUdpSocket>,
     advertised: Vec<SocketAddr>,
@@ -198,7 +217,7 @@ pub enum IceTcpConfig {
     },
 }
 
-/// The generation and media pin of an enrolled node on a simulated authenticated lane.
+/// The generation and boot identity on a simulated authenticated ownership lane.
 #[cfg(feature = "sim")]
 #[derive(Clone, Copy)]
 pub struct SimRegionalBoot {
@@ -580,27 +599,16 @@ impl NodeBuilder {
     pub async fn run_sim_edge(
         self,
         membership: crate::cluster::MembershipOptions,
-        config: crate::cluster::fabric::provision::MemberConfig,
-        peers: Vec<(crate::cluster::ReceiptPeer, OwnershipPort)>,
+        deployment: crate::cluster::PreparedDeployment<OwnershipPort>,
         shutdown: CancellationToken,
     ) -> Result<()> {
-        use crate::cluster::{PreparedDeployment, Topology};
+        use crate::cluster::Topology;
         anyhow::ensure!(
             self.cluster.is_none()
                 && self.sim_regional_ports.is_empty()
                 && self.sim_enrolled_ports.is_empty(),
             "conflicting simulated cluster authorities"
         );
-        let enrolled = peers
-            .iter()
-            .all(|(_, port)| matches!(port, OwnershipPort::Enrolled(_)));
-        anyhow::ensure!(
-            peers
-                .iter()
-                .all(|(_, port)| matches!(port, OwnershipPort::Enrolled(_)) == enrolled),
-            "mixed ownership boot policies"
-        );
-        let deployment = PreparedDeployment::simulated_edge(config, peers, enrolled).await?;
         let udp = self.bind_client_udp().await?;
         let active = deployment.start(membership).await?;
         self.run_joined(

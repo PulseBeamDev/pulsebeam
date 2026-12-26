@@ -45,8 +45,6 @@ mod media_ingress;
 mod media_permit;
 mod media_protection;
 mod media_read;
-#[cfg(feature = "sim")]
-mod sim;
 
 use crate::control::link::wan::RegionalStream as Link;
 use forwarding::{Arrival, Forwarding, Links, Router};
@@ -367,11 +365,7 @@ impl Routing {
         if let Some(old) = previous
             && old != member
         {
-            #[cfg(feature = "sim")]
-            let held = sim::before_replacement(self.local, old, &self.inbox);
             self.withdraw_boot(old);
-            #[cfg(feature = "sim")]
-            sim::after_replacement(self.local, old, member, &self.inbox, held);
         }
         // Unrelated reads and branches keep their original leases. A restarted
         // target no longer has the old boot's catalog row and window namespace.
@@ -486,16 +480,7 @@ impl Routing {
             .any(|member| member == self.local);
         let wall_now = SystemTime::now();
         self.media_branches.expire(now, wall_now);
-        while let Some((from, bytes)) = {
-            #[cfg(feature = "sim")]
-            {
-                sim::pop_inbox(self.local, &mut self.inbox)
-            }
-            #[cfg(not(feature = "sim"))]
-            {
-                self.inbox.pop_front()
-            }
-        } {
+        while let Some((from, bytes)) = self.inbox.pop_front() {
             match self.forwarding.receive(&router, from, &bytes, now) {
                 Some(Arrival::Request(ticket, request)) if serve => {
                     if let Some(MessageOnStream::Get(id, get)) = neighbor::decode(request)

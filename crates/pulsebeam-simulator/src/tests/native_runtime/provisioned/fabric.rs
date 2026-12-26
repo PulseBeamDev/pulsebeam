@@ -97,6 +97,7 @@ pub(super) struct Edges {
     )>,
     pub receipt_pairs: Vec<(usize, usize)>,
     pub standby: bool,
+    pub enrollment: Option<super::regional::Enrollment>,
     pub reporting: Option<(NonZeroUsize, std::num::NonZeroU32)>,
     pub foreign_registry: Option<(usize, pulsebeam_core::auth::KeyRegistry)>,
     pub reorder_ms: Option<std::num::NonZeroU32>,
@@ -111,6 +112,7 @@ impl Default for Edges {
             control: None,
             receipt_pairs: vec![],
             standby: false,
+            enrollment: None,
             reporting: None,
             foreign_registry: None,
             reorder_ms: None,
@@ -155,6 +157,7 @@ pub(super) fn install_members<const N: usize>(
         reorder_ms,
         ownership,
         mut receipt_pairs,
+        mut enrollment,
         mut control,
         foreign_registry,
         ..
@@ -171,8 +174,13 @@ pub(super) fn install_members<const N: usize>(
         anyhow::ensure!(source < member && member < N, "invalid SDK edge");
         let issuer = &keys[source];
         let key = &keys[member];
-        let (lane, [left, right]) = super::regional::ControlBridge::pair();
-        lanes.push(lane);
+        let [left, right] = if enrollment.is_some() {
+            [None, None]
+        } else {
+            let (lane, ports) = super::regional::ControlBridge::pair();
+            lanes.push(lane);
+            ports.map(Some)
+        };
         for (a, b, local, remote, port) in [
             (source, member, issuer, key, left),
             (member, source, key, issuer, right),
@@ -185,7 +193,7 @@ pub(super) fn install_members<const N: usize>(
                     receipt_key: local.clone(),
                     peer_receipt_key: remote.public_key(),
                 },
-                pulsebeam::node::OwnershipPort::Exact(port),
+                port,
             ));
         }
     }
@@ -198,6 +206,16 @@ pub(super) fn install_members<const N: usize>(
         room: RoomId::new(room).unwrap(),
     };
     let mut namespaces = vec![room.fabric_namespace()];
+    if enrollment.is_some() {
+        namespaces.push(
+            ProjectRoomKey {
+                room: RoomId::new(super::regional::Enrollment::DIRECT_ROOM).unwrap(),
+                ..room
+            }
+            .fabric_namespace(),
+        );
+        namespaces.sort();
+    }
     if let Some((_, registry)) = &foreign_registry {
         namespaces.push(
             ProjectRoomKey {
@@ -245,6 +263,7 @@ pub(super) fn install_members<const N: usize>(
             (
                 ports,
                 bridges.take(),
+                enrollment.as_mut().map(|plan| plan.for_member(i)),
                 registry,
                 control
                     .take_if(|(member, _)| *member == i)
@@ -266,7 +285,7 @@ pub(super) fn install_members<const N: usize>(
             let (config, options, edge, operator, standby_control) =
                 boot.take().expect("fixed generation");
             async move {
-                let Some((peers, bridge, registry, control)) = edge else {
+                let Some((peers, bridge, enrolled, registry, control)) = edge else {
                     let active = Deployment {
                         fabric: config,
                         transit_member: Some(member),
@@ -293,6 +312,25 @@ pub(super) fn install_members<const N: usize>(
                         .await
                         .map_err(Into::into);
                 };
+                let builder = || {
+                    super::sfu_node_builder(
+                        ips[i],
+                        pulsebeam_runtime::rand::seeded_rng(seed),
+                        workers,
+                    )
+                };
+                if let Some(plan) = enrolled {
+                    return plan
+                        .run(
+                            i,
+                            builder,
+                            options,
+                            config,
+                            peers.into_iter().map(|(peer, _)| peer).collect(),
+                        )
+                        .await
+                        .map_err(Into::into);
+                }
                 let _ownership = bridge
                     .map(|(mut lanes, control)| {
                         for lane in &mut lanes {
@@ -311,11 +349,7 @@ pub(super) fn install_members<const N: usize>(
                         anyhow::Ok(lanes)
                     })
                     .transpose()?;
-                let mut node = super::sfu_node_builder(
-                    ips[i],
-                    pulsebeam_runtime::rand::seeded_rng(seed),
-                    workers,
-                );
+                let mut node = builder();
                 if let Some(control) = control {
                     node = node.with_provisioned_link_control(control);
                 }
@@ -325,7 +359,13 @@ pub(super) fn install_members<const N: usize>(
                 if let Some(registry) = registry {
                     node = node.with_key_registry(registry);
                 }
-                node.run_sim_edge(options, config, peers, CancellationToken::new())
+                use pulsebeam::node::OwnershipPort;
+                let peers = peers
+                    .into_iter()
+                    .map(|(peer, port)| (peer, OwnershipPort::Exact(port.unwrap())))
+                    .collect();
+                let deployment = OwnershipPort::prepare(config, peers).await?;
+                node.run_sim_edge(options, deployment, CancellationToken::new())
                     .await
                     .map_err(Into::into)
             }

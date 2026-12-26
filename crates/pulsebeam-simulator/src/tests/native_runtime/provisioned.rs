@@ -1688,31 +1688,18 @@ fn install_nodes(
                 .filter(|plan| plan.viewer == index)
                 .and_then(|plan| plan.control.take()),
         );
-        let enrolled = fixture.enrollment.as_mut().map(|plan| {
-            let restart = (index == 0).then(|| plan.restart.take()).flatten();
-            (plan.reports.clone(), restart)
-        });
-        let enrolled = std::cell::RefCell::new(enrolled);
         let ports = std::cell::RefCell::new(std::mem::take(&mut regional_ports[index]));
         let identities: Vec<_> = nodes.iter().map(|entry| entry.2.0).collect();
         sim.serve(ip, move || {
             let options = options.clone();
             let link_control = link_control.borrow_mut().take();
-            let enrolled = enrolled.borrow_mut().take();
             let ports = std::mem::take(&mut *ports.borrow_mut())
                 .into_iter()
                 .map(|(remote, roles, cost, lane)| (identities[remote], roles, cost, lane))
                 .collect::<Vec<_>>();
             async move {
-                let builder = || sfu_node_builder(ip, pulsebeam_runtime::rand::seeded_rng(seed), 1);
-                if let Some((reports, restart)) = enrolled {
-                    return regional::run_enrolled_fixture_node(
-                        index, builder, options, ports, reports, restart,
-                    )
-                    .await
-                    .map_err(Into::into);
-                }
-                let mut node = builder().with_cluster(options);
+                let mut node = sfu_node_builder(ip, pulsebeam_runtime::rand::seeded_rng(seed), 1)
+                    .with_cluster(options);
                 if let Some(control) = link_control {
                     node = node.with_provisioned_link_control(control);
                 }

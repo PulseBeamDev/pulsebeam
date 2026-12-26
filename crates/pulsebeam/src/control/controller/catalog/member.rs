@@ -30,6 +30,10 @@ pub(super) struct View {
 }
 
 impl View {
+    pub(super) fn records(&self, publisher: &str) -> &[Publication] {
+        self.publishers.get(publisher).map_or(&[], Vec::as_slice)
+    }
+
     pub(super) fn next(&self, after: Option<&str>) -> Option<(&str, &[Publication])> {
         self.publishers
             .range::<str, _>((after.map_or(Unbounded, Excluded), Unbounded))

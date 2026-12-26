@@ -438,7 +438,7 @@ REGIONAL_SIMULATIONS = {
         ("cross-tenant-reconnect",)),
     SIM_PACKAGE + "routed_media_recovery": RegionalSimulation(
         REGIONAL_CASE + "recovery::routed_media_recovery",
-        ("live-routed-clock-loss-recovery", "stale-old-boot-reply-retired"), seed=1),
+        ("live-fabric-path-requalification", "stale-ownership-boot-retired"), seed=1),
     DIRECTED_REPLAY_OWNER: RegionalSimulation(REGIONAL_CASE + "replay::directed_cut_and_repair",
                                               member=REGIONAL_MANIFEST),
 }

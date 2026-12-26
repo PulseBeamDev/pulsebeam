@@ -68,6 +68,7 @@ struct Watch {
     participant: ParticipantId,
     scope: Option<Scope>,
     cut: Option<CatalogCut>,
+    coverage_after: Option<crate::entity::PublicationKey>,
     build: Option<Build>,
     interest: Option<responders::ReadScope>,
     gap: bool,
@@ -89,6 +90,7 @@ impl Watch {
             participant,
             scope: None,
             cut: None,
+            coverage_after: None,
             build: None,
             interest: None,
             gap: false,
@@ -731,6 +733,15 @@ impl CatalogRuntime {
             .build
             .as_mut()
             .ok_or(wire::FailureCode::InternalFailure)?;
+        if let Some(member::State::Ready(view)) = state.as_deref() {
+            match local.check_coverage(view, &mut watch.coverage_after, candidates) {
+                std::task::Poll::Pending => return Ok(()),
+                std::task::Poll::Ready(false) => {
+                    return self.coverage_unavailable(controller, key, watch);
+                }
+                std::task::Poll::Ready(true) => {}
+            }
+        }
         match watch.page.scan(build, &responders, candidates)? {
             page::Scan::Wait => Ok(()),
             page::Scan::Refill => Self::refill(watch),

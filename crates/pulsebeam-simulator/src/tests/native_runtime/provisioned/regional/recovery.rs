@@ -1,6 +1,6 @@
 use pulsebeam::{
-    node::{NodeBuilder, SimRegionalBoot},
-    sim_metrics::regional_permit,
+    cluster::{MembershipOptions, ReceiptPeer, fabric::provision::MemberConfig},
+    node::{NodeBuilder, OwnershipPort, SimRegionalBoot},
 };
 use pulsebeam_runtime::sync::oneshot;
 use tokio::time::{sleep, timeout};
@@ -12,125 +12,107 @@ const DIRECT_ROOM: &str = "direct-during-routed-recovery";
 const DEADLINE: Duration = Duration::from_secs(5);
 
 type Session = (SimRegionalBoot, PeerControl);
-type FixturePort = (
-    NodeId,
-    (SimRegionalRole, SimRegionalRole),
-    SimLinkCost,
-    mpsc::Receiver<PeerControl>,
-);
 
 pub(in crate::tests::native_runtime::provisioned) struct Enrollment {
-    pub(in crate::tests::native_runtime::provisioned) reports: mpsc::Sender<Online>,
-    pub(in crate::tests::native_runtime::provisioned) restart: Option<oneshot::Receiver<()>>,
+    reports: mpsc::Sender<Online>,
+    restart: Option<oneshot::Receiver<()>>,
 }
 
-pub(in crate::tests::native_runtime::provisioned) struct Online {
+struct Online {
     index: usize,
     node: NodeId,
     boot: SimRegionalBoot,
-    ports: Vec<(usize, mpsc::Sender<Session>)>,
+    ports: Vec<mpsc::Sender<Session>>,
 }
 
-thread_local! {
-    static REFERENCE_AVAILABLE: Cell<bool> = const { Cell::new(true) };
-}
-
-struct RestoreReference;
-
-impl Drop for RestoreReference {
-    fn drop(&mut self) {
-        REFERENCE_AVAILABLE.set(true);
-    }
-}
-
-fn reference_sample() -> Option<i64> {
-    REFERENCE_AVAILABLE.get().then(crate::sim_unix_nanos)
-}
-
-pub(in crate::tests::native_runtime::provisioned) async fn run_enrolled_fixture_node(
-    index: usize,
-    builder: impl Fn() -> NodeBuilder,
-    mut options: Options,
-    ports: Vec<FixturePort>,
-    reports: mpsc::Sender<Online>,
-    mut restart: Option<oneshot::Receiver<()>>,
-) -> anyhow::Result<()> {
-    let node_id = options
-        .ownership_peers
-        .first()
-        .context("enrolled recovery node has no peers")?
-        .local
-        .0;
-    options.enrolled_peers = std::mem::take(&mut options.ownership_peers)
-        .into_iter()
-        .map(|peer| pulsebeam::cluster::EnrolledPeer {
-            listen: peer.listen,
-            local: peer.local,
-            remote: peer.remote,
-            transport: peer.transport.endpoint,
-            regional_control: peer.regional_control,
-            relay_from: peer.relay_from,
-            protected_egress_bps: peer.protected_egress_bps,
-            authority_epoch: peer.authority_epoch,
-            receipt_key: peer.receipt_key,
-            peer_receipt_key: peer.peer_receipt_key,
-        })
-        .collect();
-    options.clone().enroll_regional_boots().await?;
-    loop {
-        let mut node = builder().with_cluster(options.clone());
-        if index == 3 {
-            node = node.sim_utc_reference(reference_sample);
-        }
-        let mut senders = Vec::new();
-        for (peer_index, (peer, _, cost, _)) in ports.iter().enumerate() {
-            let (tx, rx) = mpsc::channel(1);
-            node = node.with_sim_enrolled_regional_port(*peer, cost.clone(), rx);
-            senders.push((peer_index, tx));
-        }
-        let (notify, boot) = oneshot::channel();
-        let shutdown = CancellationToken::new();
-        let run = node
-            .with_sim_regional_boot_report(notify)
-            .run(shutdown.clone());
-        let report = async {
-            let Ok(boot) = boot.await else {
-                return anyhow::Ok(());
-            };
-            reports
-                .send(Online {
-                    index,
-                    node: node_id,
-                    boot,
-                    ports: senders,
-                })
-                .await?;
-            anyhow::Ok(())
-        };
-        let service = async {
-            tokio::pin!(run);
-            if let Some(restart) = restart.take() {
-                tokio::select! {
-                    result = &mut run => { result?; return anyhow::Ok(false); }
-                    result = restart => result?,
-                }
-                shutdown.cancel();
-                run.await?;
-                Ok(true)
+impl Enrollment {
+    pub(in crate::tests::native_runtime::provisioned) const DIRECT_ROOM: &'static str = DIRECT_ROOM;
+    pub(in crate::tests::native_runtime::provisioned) fn for_member(
+        &mut self,
+        index: usize,
+    ) -> Self {
+        Self {
+            reports: self.reports.clone(),
+            restart: if index == 0 {
+                self.restart.take()
             } else {
-                run.await?;
-                Ok(false)
+                None
+            },
+        }
+    }
+
+    pub(in crate::tests::native_runtime::provisioned) async fn run(
+        mut self,
+        index: usize,
+        builder: impl Fn() -> NodeBuilder,
+        options: MembershipOptions,
+        config: MemberConfig,
+        peers: Vec<ReceiptPeer>,
+    ) -> anyhow::Result<()> {
+        let node_id = peers.first().context("missing ownership peer")?.local.0;
+        let mut first = true;
+        loop {
+            let node = builder();
+            let mut senders = Vec::new();
+            let ports = peers
+                .iter()
+                .cloned()
+                .map(|peer| {
+                    let (tx, rx) = mpsc::channel(1);
+                    senders.push(tx);
+                    (peer, OwnershipPort::Enrolled(rx))
+                })
+                .collect();
+            let deployment = OwnershipPort::prepare(config.clone(), ports).await?;
+            if first {
+                deployment.enroll(options.data_dir.clone()).await?;
+                first = false;
             }
-        };
-        if !tokio::try_join!(service, report)
-            .with_context(|| format!("running enrolled regional node {index}"))?
-            .0
-        {
-            return Ok(());
+            let (notify, boot) = oneshot::channel();
+            let shutdown = CancellationToken::new();
+            let run = node.with_sim_regional_boot_report(notify).run_sim_edge(
+                options.clone(),
+                deployment,
+                shutdown.clone(),
+            );
+            let report = async {
+                let Ok(boot) = boot.await else {
+                    return anyhow::Ok(());
+                };
+                self.reports
+                    .send(Online {
+                        index,
+                        node: node_id,
+                        boot,
+                        ports: senders,
+                    })
+                    .await?;
+                anyhow::Ok(())
+            };
+            let service = async {
+                tokio::pin!(run);
+                if let Some(restart) = self.restart.take() {
+                    tokio::select! {
+                        result = &mut run => { result?; return anyhow::Ok(false); }
+                        result = restart => result?,
+                    }
+                    shutdown.cancel();
+                    run.await?;
+                    Ok(true)
+                } else {
+                    run.await?;
+                    Ok(false)
+                }
+            };
+            if !tokio::try_join!(service, report)
+                .with_context(|| format!("running enrolled regional node {index}"))?
+                .0
+            {
+                return Ok(());
+            }
         }
     }
 }
-
 fn connect(
     a: &Online,
     a_port: usize,
@@ -140,8 +122,8 @@ fn connect(
     let capacity = NonZeroUsize::new(64 * 1024).unwrap();
     let (ab, a_stream) = StreamControl::new_authenticated(capacity);
     let (ba, b_stream) = StreamControl::new_authenticated(capacity);
-    a.ports[a_port].1.try_send((b.boot, ab))?;
-    b.ports[b_port].1.try_send((a.boot, ba))?;
+    a.ports[a_port].try_send((b.boot, ab))?;
+    b.ports[b_port].try_send((a.boot, ba))?;
     Ok(tokio::task::spawn_local(bridge(a_stream, b_stream)))
 }
 
@@ -154,16 +136,41 @@ fn routed_media_recovery() -> anyhow::Result<()> {
 
     let (report, reports) = mpsc::channel(4);
     let (restart, restart_request) = oneshot::channel();
-    let (mut sim, [origin, _, direct, recipient, client], _) = Fixture::cold_path_with_enrollment(
+    let subnet = reserve_subnet();
+    let [origin, relay, direct, recipient, client] =
+        [1, 2, 3, 4, 5].map(|host| subnet_ip(subnet, host));
+    let latency = Duration::from_millis(5);
+    let mut sim = pulsebeam_sim_net::Config {
         seed,
+        stop: Duration::from_secs(24),
+        latency: latency..=latency,
+        ..Default::default()
+    }
+    .hosts([origin, relay, direct, recipient, client])?;
+    let mut members = super::super::fabric::install_members(
+        &mut sim,
         root.path(),
-        Some(Enrollment {
-            reports: report,
-            restart: Some(restart_request),
-        }),
+        [origin, relay, direct, recipient],
+        &[(0, 1), (1, 2), (2, 3)],
+        seed,
+        ROOM,
+        super::super::fabric::Edges {
+            regions: vec![
+                NonZeroU64::MIN,
+                NonZeroU64::new(2).unwrap(),
+                NonZeroU64::new(2).unwrap(),
+            ],
+            receipt_pairs: vec![(0, 3), (2, 3)],
+            enrollment: Some(Enrollment {
+                reports: report,
+                restart: Some(restart_request),
+            }),
+            ..Default::default()
+        },
     )?;
+    let relay = members.transit.pop().context("transit operator")?;
     sim.start(client, async move {
-        observe_recovery([origin, direct, recipient, client], reports, restart)
+        observe_recovery([origin, direct, recipient, client], reports, restart, relay)
             .await
             .map_err(|error| format!("{error:#}").into())
     })?;
@@ -175,17 +182,20 @@ async fn observe_recovery(
     [origin, direct, recipient, client]: [IpAddr; 4],
     mut reports: mpsc::Receiver<Online>,
     restart: oneshot::Sender<()>,
+    relay: super::super::fabric::Transit,
 ) -> anyhow::Result<()> {
-    let mut online: [Option<Online>; 4] = std::array::from_fn(|_| None);
-    for _ in 0..online.len() {
-        let node = next_boot(&mut reports).await?;
-        let index = node.index;
-        anyhow::ensure!(online[index].replace(node).is_none());
-    }
-    let [a, b, c, d] = online.map(Option::unwrap);
-    let a_b = connect(&a, 0, &b, 0)?;
-    let _b_c = connect(&b, 1, &c, 0)?;
-    let _c_d = connect(&c, 1, &d, 0)?;
+    let [a, c, d] = [
+        next_boot(&mut reports).await?,
+        next_boot(&mut reports).await?,
+        next_boot(&mut reports).await?,
+    ];
+    let mut online = [a, c, d];
+    online.sort_by_key(|node| node.index);
+    let [a, c, d] = online;
+    anyhow::ensure!((a.index, c.index, d.index) == (0, 2, 3));
+    let a_d = connect(&a, 0, &d, 0)?;
+    let _c_d = connect(&c, 0, &d, 1)?;
+    let operator = relay.await?;
     let (publisher, _) = regional_agent(client, origin, "alice", &["join", "publish"])?;
     let (viewer, viewer_runtime) = regional_agent(
         client,
@@ -230,14 +240,7 @@ async fn observe_recovery(
     let direct_source = publish_feed_in(&direct_publisher, DIRECT_ROOM).await?;
     let direct_id = warm(&direct_source, &direct_feed, b"direct-before").await?;
 
-    // Hold one real origin reply at its first hop, not on the transport bridge.
-    let mut permit = regional_permit::hold(b.node, (a.node, a.boot.generation), original.clone());
-    let queued = timeout(DEADLINE, &mut permit.queued)
-        .await
-        .context("no old DATA permit queued at the first hop")??;
-
-    REFERENCE_AVAILABLE.set(false);
-    let _restore_reference = RestoreReference;
+    let ticket = operator.disable(2, 1).await?;
     let cutoff = catalog_partial(&watch, revision).await?;
     anyhow::ensure!(warm(&direct_source, &direct_feed, b"direct-during").await? == direct_id);
     assert_cutoff(&source, &routed_feed, &watch)
@@ -245,8 +248,8 @@ async fn observe_recovery(
         .context("old boot during cutoff")?;
 
     publisher.close().await?;
-    a_b.abort();
-    anyhow::ensure!(a_b.await.unwrap_err().is_cancelled());
+    a_d.abort();
+    anyhow::ensure!(a_d.await.unwrap_err().is_cancelled());
     restart
         .send(())
         .map_err(|()| anyhow::anyhow!("source restart request closed"))?;
@@ -256,34 +259,34 @@ async fn observe_recovery(
             && replacement.node == a.node
             && replacement.boot.generation > a.boot.generation
     );
-    let _a_b = connect(&replacement, 0, &b, 0)?;
-    let retired = timeout(DEADLINE, &mut permit.replacement)
-        .await
-        .context("first hop did not admit the successor boot")??;
-    anyhow::ensure!(
-        retired.successor == (replacement.node, replacement.boot.generation)
-            && retired.pending_before
-            && !retired.pending_after,
-        "old DATA permit {queued:?} was not cancelled by boot replacement: {retired:?}"
-    );
+    let _a_d = connect(&replacement, 0, &d, 0)?;
     let (new_publisher, _) = regional_agent(client, origin, "alice", &["join", "publish"])?;
     let new_source = publish_feed(&new_publisher).await?;
     assert_cutoff(&new_source, &routed_feed, &watch)
         .await
         .context("new boot before requalification")?;
-    REFERENCE_AVAILABLE.set(true);
+    operator.restore(ticket, 1232, 1232).await?;
     let (_, fresh) = catalog_feed(&watch, cutoff, |id| id.is_some_and(|id| id != original))
         .await
         .with_context(|| watch_summary(&watch))?;
     let fresh = fresh.context("requalified catalog had no replacement source")?;
+    // A late authenticated transport from the previous incarnation must
+    // close without replacing the accepted successor's ownership stream.
+    let (stale, mut wire) = StreamControl::new_authenticated(NonZeroUsize::new(64 * 1024).unwrap());
+    d.ports[0].try_send((a.boot, stale))?;
+    let (outgoing, _incoming) = wire.directions();
+    anyhow::ensure!(
+        timeout(DEADLINE, outgoing.recv()).await?.is_none(),
+        "retired boot received ownership traffic"
+    );
     receive_fresh(&new_source, &routed_feed, &fresh).await?;
     anyhow::ensure!(warm(&direct_source, &direct_feed, b"direct-after").await? == direct_id);
     anyhow::ensure!(
         viewer.snapshot()?.generation == viewer_generation
             && direct_viewer.snapshot()?.generation == direct_generation
     );
-    println!("[simulation-premise] regional-path live-routed-clock-loss-recovery");
-    println!("[simulation-premise] regional-path stale-old-boot-reply-retired");
+    println!("[simulation-premise] regional-path live-fabric-path-requalification");
+    println!("[simulation-premise] regional-path stale-ownership-boot-retired");
     Ok(())
 }
 
@@ -374,7 +377,7 @@ async fn catalog_partial(watch: &Watch, after: u64) -> anyhow::Result<u64> {
         anyhow::bail!("regional watch closed")
     })
     .await
-    .context("clock loss did not degrade the routed catalog")?
+    .context("path withdrawal did not degrade the routed catalog")?
 }
 
 async fn assert_cutoff(
@@ -397,10 +400,20 @@ async fn assert_cutoff(
         anyhow::bail!("routed subscription closed after cutoff")
     };
     let publish = async {
+        // Catalog and exact source lookups refresh independently.
+        timeout(DEADLINE, async {
+            while feed.state().source_track_id.is_some()
+                || watch.state().status != core_ffi::WatchStatus::Partial
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("cutoff did not reach both catalog and subscription")?;
         for _ in 0..8 {
             anyhow::ensure!(
                 watch.state().status == core_ffi::WatchStatus::Partial,
-                "catalog recovered without a reference"
+                "catalog recovered before path requalification"
             );
             let binding = feed.state();
             anyhow::ensure!(

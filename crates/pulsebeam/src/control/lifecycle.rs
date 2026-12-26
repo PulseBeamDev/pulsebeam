@@ -860,6 +860,14 @@ impl TrackLifecycle {
         self.topology.publisher_sources(room, publisher, connection)
     }
 
+    pub(super) fn room_sources_after(
+        &self,
+        room: ProjectRoomKey,
+        after: Option<PublicationKey>,
+    ) -> impl Iterator<Item = &Track> {
+        self.topology.room_sources_after(room, after)
+    }
+
     #[cfg(test)]
     pub(super) fn sources_in_room(&self, room_id: ProjectRoomKey) -> impl Iterator<Item = &Track> {
         self.topology.sources_in_room(room_id)

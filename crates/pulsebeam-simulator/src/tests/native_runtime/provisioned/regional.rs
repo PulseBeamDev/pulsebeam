@@ -19,7 +19,7 @@ mod recovery;
 mod replay;
 mod scale;
 
-pub(super) use recovery::run_enrolled_fixture_node;
+pub(super) use recovery::Enrollment;
 
 pub(super) struct Fixture {
     roles: Vec<SimRegionalRole>,
@@ -27,7 +27,6 @@ pub(super) struct Fixture {
     streams: Vec<ControlBridge>,
     hierarchy: Option<Hierarchy>,
     pub(super) protection: Option<ProtectionFixture>,
-    pub(super) enrollment: Option<recovery::Enrollment>,
 }
 
 pub(super) struct ProtectionFixture {
@@ -61,53 +60,6 @@ type Port = (
 );
 
 impl Fixture {
-    pub(super) fn cold_path_with_enrollment(
-        seed: u64,
-        root: &std::path::Path,
-        enrollment: Option<recovery::Enrollment>,
-    ) -> anyhow::Result<(pulsebeam_sim_net::Driver, [IpAddr; 5], Self)> {
-        use SimRegionalRole::{Gateway, Router};
-        let mut fixture = Self {
-            roles: vec![Router, Gateway, Gateway, Router],
-            costs: vec![std::array::from_fn(|_| SimLinkCost::new(NonZeroU16::MIN)); 3],
-            streams: Vec::new(),
-            protection: None,
-            enrollment,
-            hierarchy: Some(Hierarchy {
-                regions: &[
-                    ("parent", None, &[0, 1]),
-                    ("child", Some("parent"), &[2, 3]),
-                ],
-                borders: &[(2, 1)],
-                owner: 0,
-            }),
-        };
-        let subnet = reserve_subnet();
-        let [publisher, border_a, border_b, viewer, client] =
-            [1, 2, 3, 4, 5].map(|host| subnet_ip(subnet, host));
-        let latency = Duration::from_millis(5);
-        let mut sim = pulsebeam_sim_net::Config {
-            seed,
-            stop: Duration::from_secs(24),
-            latency: latency..=latency,
-            ..Default::default()
-        }
-        .hosts([publisher, border_a, border_b, viewer, client])?;
-        install_nodes(
-            &mut sim,
-            root,
-            &[publisher, border_a, border_b, viewer],
-            &[(0, 1), (1, 2), (2, 3)],
-            seed,
-            &mut fixture,
-        )?;
-        Ok((
-            sim,
-            [publisher, border_a, border_b, viewer, client],
-            fixture,
-        ))
-    }
-
     pub(super) fn connect(&mut self) {
         for control in &mut self.streams {
             control.connect();
@@ -125,7 +77,7 @@ impl Fixture {
             let members: Vec<_> = nodes.iter().map(|&index| {
                 let (node, generation, key) = identity(index);
                 let owner = hierarchy.owner == index;
-                json!({"node":node, "generation":generation, "role":self.roles[index], "catalog":owner, "media_key": owner.then_some(key), "boot_key": self.enrollment.as_ref().map(|_| key) })
+                json!({"node":node, "generation":generation, "role":self.roles[index], "catalog":owner, "media_key": owner.then_some(key) })
             }).collect();
             json!({"name":name, "parent":parent, "members":members})
         }).collect();
@@ -559,7 +511,6 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
             borders: &[],
             owner: 0,
         }),
-        enrollment: None,
         protection: Some(ProtectionFixture {
             viewer: 3,
             wire_bps: NonZeroU64::new(2_000_000).unwrap(),

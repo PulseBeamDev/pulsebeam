@@ -165,6 +165,7 @@ fn read_receipt_key(path: &Path) -> Result<ApiSigningKey> {
 }
 
 /// Receipt authority is pinned to the committed boot, not to a media session.
+#[derive(Clone)]
 pub struct ReceiptPeer {
     pub local: (NodeId, NonZeroU64),
     pub remote: (NodeId, NonZeroU64),

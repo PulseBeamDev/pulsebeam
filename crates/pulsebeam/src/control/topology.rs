@@ -49,7 +49,7 @@ struct Publication {
 #[derive(Debug, Default)]
 struct RoomTrackTopology {
     catalog_version: u64,
-    tracks: HashMap<PublicationKey, Publication>,
+    tracks: std::collections::BTreeMap<PublicationKey, Publication>,
     by_publisher: HashMap<ParticipantId, BTreeSet<PublicationKey>>,
     by_incarnation: HashMap<(ParticipantId, ConnectionId), BTreeSet<PublicationKey>>,
     references: usize,
@@ -179,6 +179,19 @@ impl TrackTopology {
         visit: impl FnMut(NamedTrack),
     ) -> Option<NamedTrack> {
         self.named.scan(project, selector, after, budget, visit)
+    }
+
+    pub(super) fn room_sources_after(
+        &self,
+        room: ProjectRoomKey,
+        after: Option<PublicationKey>,
+    ) -> impl Iterator<Item = &Track> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.rooms.get(&room).into_iter().flat_map(move |room| {
+            room.tracks
+                .range((after.map_or(Unbounded, Excluded), Unbounded))
+                .map(|(_, publication)| &publication.track)
+        })
     }
 
     #[cfg(test)]

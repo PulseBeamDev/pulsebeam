@@ -159,8 +159,10 @@ impl Read {
         };
         match track {
             Some(track) if Self::declared(matches, lifecycle, track) => Poll::Ready(Some(track)),
-            None if matches.is_empty() => Poll::Ready(None),
-            // The ownership image and the declaration arrive independently.
+            // A completed empty view must clear the previous offer even
+            // when independent ownership still describes that publication.
+            _ if matches.is_empty() => Poll::Ready(None),
+            // A declaration alone cannot identify an authorized source.
             _ => Poll::Pending,
         }
     }
