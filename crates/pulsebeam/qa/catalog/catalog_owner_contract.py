@@ -6,26 +6,23 @@ import re
 import subprocess
 
 
-RESPONDERS = "control::controller::catalog::responders::tests::"
+EDGE = "cluster::fabric::edge::tests::"
+DECLARE = "cluster::fabric::declaration::tests::"
 WATCH = "control::controller::replacement_tests::catalog_tests::"
-HIERARCHY = "cluster::hierarchy::tests::"
-DECLARATIONS = "cluster::declarations::exchange::tests::"
 CUT = (
-    RESPONDERS + "configured_cut_requires_current_evidence_from_each_owner",
-    RESPONDERS + "coverage_counts_only_fresh_distinct_expected_incarnations_and_merges_in_order",
-    RESPONDERS + "finalized_empty_room_counts_for_only_its_live_scope_and_stream",
-    RESPONDERS + "conflicting_visible_owners_fail_closed",
-    HIERARCHY + "sibling_routes_use_the_parent_and_only_pinned_gateway_pairs",
-    HIERARCHY + "enrolled_roster_has_stable_policy_but_authorizes_only_admitted_boots",
-    DECLARATIONS + "scoped_interest_final_delta_and_withdraw_use_one_lane",
-    WATCH + "unavailable_configured_catalog_owner_is_not_covered_by_a_gateway",
-    WATCH + "sibling_catalog_requeries_through_parent_and_fails_over_gateways",
-    WATCH + "watch_reconciles_delayed_scoped_readiness_and_expired_coverage",
+    EDGE + "enumeration_ends_before_future_matches_and_never_discloses_denied_publications",
+    EDGE + "scoped_handle_projects_all_filters_atomically_and_enumerates_overlap_once",
+    EDGE + "observer_cuts_advance_only_for_visible_changes_and_close_on_release",
+    EDGE + "temporary_absence_preserves_selection_and_history_and_refuses_untracked_matches",
+    DECLARE + "observation_crosses_two_boundaries_and_release_drains_both_directions",
+    DECLARE + "crossed_withdrawals_cannot_revive_an_inactive_supply_or_reuse_its_id",
+    DECLARE + "selected_gateway_overwrites_ingress_and_never_returns_to_the_supplying_region",
+    WATCH + "empty_catalog_recovers_a_lost_first_publisher_wake",
+    WATCH + "catalog_query_capacity_refuses_only_excess_work",
 )
 CURSOR = (
     "control::controller::catalog::tests::continuations_are_scoped_to_the_exact_cut_and_expire",
-    RESPONDERS + "coverage_counts_only_fresh_distinct_expected_incarnations_and_merges_in_order",
-    WATCH + "regional_get_merges_filtered_native_pages_and_fences_a_replaced_lease",
+    WATCH + "lite::lite_catalog_retries_and_paginates_one_coherent_cut",
     WATCH + "catalog_paginates_presence_independently_of_known_source_subscription",
 )
 
