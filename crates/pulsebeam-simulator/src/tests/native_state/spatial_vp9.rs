@@ -17,7 +17,6 @@ pub(in crate::tests) enum Check {
     ColdStart {
         publisher: &'static str,
         track: &'static str,
-        av1: bool,
         prove_relay_projection: bool,
         shared_hop: Option<(SocketAddr, SocketAddr)>,
     },
@@ -335,7 +334,7 @@ pub(in crate::tests) async fn receive(
     } else {
         1
     };
-    let codec = if matches!(check, Check::ColdStart { av1: true, .. }) {
+    let codec = if matches!(check, Check::ColdStart { .. }) {
         "av1"
     } else {
         "vp9"
@@ -513,20 +512,22 @@ pub(in crate::tests) async fn receive(
             ..
         } => {
             if prove_relay_projection {
-                let counter =
-                    || pulsebeam::sim_metrics::routing_counter("fabric_wan_relay_pruned_packets");
-                let before = counter();
+                let counter = pulsebeam::sim_metrics::routing_counter;
+                let pruned = counter("fabric_origin_base_pruned");
+                let relayed = counter("fabric_relay_base_forwarded");
                 let wait = Duration::from_secs(8);
                 expect_height(
                     viewer.playback(sink),
-                    "regional cold VP9 at base",
+                    "regional cold AV1 at base",
                     180,
                     wait,
                     true,
                 )
                 .await?;
                 tokio::time::timeout(wait, async {
-                    while counter() == before {
+                    while counter("fabric_origin_base_pruned") == pruned
+                        || counter("fabric_relay_base_forwarded") == relayed
+                    {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 })
@@ -534,7 +535,7 @@ pub(in crate::tests) async fn receive(
                 .context("regional egress never projected the authorized base demand")?;
                 expect_height(
                     viewer.playback(sink),
-                    "projected regional VP9 base",
+                    "projected regional AV1 base",
                     180,
                     wait,
                     true,
@@ -551,7 +552,7 @@ pub(in crate::tests) async fn receive(
                 });
                 tokio::time::timeout(wait, install(&mut viewer, reference, 2, &spec))
                     .await
-                    .context("regional VP9 promotion did not retain its original binding")??;
+                    .context("regional AV1 promotion did not retain its original binding")??;
             }
             expect_height(
                 viewer.playback(sink),
@@ -570,7 +571,7 @@ pub(in crate::tests) async fn receive(
                         direction: "publish-to-subscribe",
                         path: "regional",
                         grade: "decoded",
-                        codec: "vp9",
+                        codec: "av1",
                         structure: "l3t1-dd",
                         admission: "admitted",
                         startup,

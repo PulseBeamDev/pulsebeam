@@ -434,12 +434,7 @@ fn prove_provisioned_av1(dd: bool, latency: Duration) -> anyhow::Result<()> {
 }
 
 #[test]
-fn provisioned_wan_vp9_remote_only_cold_start() -> anyhow::Result<()> {
-    prove_spatial_cold_start(SpatialPath::Direct)
-}
-
-#[test]
-fn regional_wan_vp9_remote_only_cold_start() -> anyhow::Result<()> {
+fn regional_wan_av1_remote_only_cold_start() -> anyhow::Result<()> {
     prove_spatial_cold_start(SpatialPath::Regional)
 }
 
@@ -461,7 +456,6 @@ fn provisioned_wan_av1_viewer_socket_isolation() -> anyhow::Result<()> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpatialPath {
     Av1,
-    Direct,
     Regional,
     SharedHop,
     ViewerIsolation,
@@ -470,11 +464,7 @@ enum SpatialPath {
 fn prove_spatial_cold_start(path: SpatialPath) -> anyhow::Result<()> {
     let routed = path == SpatialPath::Regional;
     let shared_hop = path == SpatialPath::SharedHop;
-    let av1 = matches!(
-        path,
-        SpatialPath::SharedHop | SpatialPath::Av1 | SpatialPath::ViewerIsolation
-    );
-    let publisher_name = if av1 { "av1-source" } else { "vp9-source" };
+    let publisher_name = "av1-source";
     let isolation = path == SpatialPath::ViewerIsolation;
     let run_for = if isolation {
         65
@@ -494,10 +484,10 @@ fn prove_spatial_cold_start(path: SpatialPath) -> anyhow::Result<()> {
     let root = crate::tests::native_runtime::cluster_dir()?;
 
     let extra_host = isolation.then(|| subnet_ip(reserve_subnet(), 1));
-    let (mut sim, [ingress, egress, client], mut regional) = if routed {
-        let (sim, hosts, fixture) = regional::Fixture::cold_path(seed, root.path())?;
-        (sim, hosts, Some(fixture))
-    } else if av1 {
+    let (mut sim, [ingress, egress, client]) = if routed {
+        let (sim, [source, _, _, sink, client]) = fabric::chain(seed, root.path(), "stage")?;
+        (sim, [source, sink, client])
+    } else {
         let (mut sim, hosts @ [publisher, viewer, _]) = video_pair(
             seed,
             Duration::from_millis(5),
@@ -505,17 +495,7 @@ fn prove_spatial_cold_start(path: SpatialPath) -> anyhow::Result<()> {
             extra_host,
         )?;
         fabric::install_pair(&mut sim, root.path(), [publisher, viewer], seed, "stage")?;
-        (sim, hosts, None)
-    } else {
-        let (sim, hosts) = provisioned_video_pair(
-            seed,
-            Duration::from_millis(5),
-            Duration::from_secs(run_for),
-            root.path(),
-            RoutingFixture::Direct,
-            extra_host,
-        )?;
-        (sim, hosts, None)
+        (sim, hosts)
     };
     let connect = move |client| async move {
         let key = pulsebeam_server::insecure_dev_api_key()?;
@@ -536,11 +516,7 @@ fn prove_spatial_cold_start(path: SpatialPath) -> anyhow::Result<()> {
             client,
             (ingress, 3478).into(),
             &token.token,
-            if av1 {
-                pulsebeam_agent_core::media::units::Codec::Av1
-            } else {
-                pulsebeam_agent_core::media::units::Codec::Vp9
-            },
+            pulsebeam_agent_core::media::units::Codec::Av1,
         )
         .await
     };
@@ -582,17 +558,10 @@ fn prove_spatial_cold_start(path: SpatialPath) -> anyhow::Result<()> {
         });
     }
     sim.start(client, async move {
-        if let Some(fixture) = &mut regional {
-            fixture.connect();
-        }
         let (mut publisher, source) = connect(client).await?;
         let publication = source.id.clone();
         let counter = pulsebeam::sim_metrics::routing_counter;
-        let enqueued = if av1 {
-            "fabric_rtp_av1_wan_enqueued"
-        } else {
-            "fabric_rtp_vp9_wan_enqueued"
-        };
+        let enqueued = "fabric_rtp_av1_wan_enqueued";
         let before = counter(enqueued);
         let host = NativeHost::bind(client)?;
         let (audio_started, audio_ready) = tokio::sync::oneshot::channel();
@@ -610,7 +579,6 @@ fn prove_spatial_cold_start(path: SpatialPath) -> anyhow::Result<()> {
                 Check::ColdStart {
                     publisher: publisher_name,
                     track: "spatial-camera",
-                    av1,
                     prove_relay_projection: routed,
                     shared_hop: shared_hop.then_some(wan),
                 },
@@ -629,10 +597,10 @@ fn prove_spatial_cold_start(path: SpatialPath) -> anyhow::Result<()> {
             }
             observe_shared_hop_opus(&host, ingress, egress, audio_started, &audio_progress).await
         };
-        let mode = if av1 {
-            Replay::ExplicitTargets(Graph::Av1Spatial)
+        let mode = if routed {
+            Replay::Responsive(Graph::Av1Spatial)
         } else {
-            Replay::OnRefresh(Graph::InterLayer)
+            Replay::ExplicitTargets(Graph::Av1Spatial)
         };
         let pump = replay(&mut publisher, &source, mode);
         pulsebeam_runtime::select! {

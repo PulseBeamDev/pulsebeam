@@ -376,9 +376,22 @@ impl<'a> Dispatch<'a, '_> {
             return;
         };
         let mut send = |destination, mask| {
-            if let Some(decision) = self.packet.dd.select(mask)
-                && decision.priority != Priority::Prune
-            {
+            let Some(decision) = self.packet.dd.select(mask) else {
+                return;
+            };
+            #[cfg(feature = "sim")]
+            if mask == 1 && matches!(destination, Destination::Peer(_)) {
+                match (input.relay(), decision.priority) {
+                    (None, Priority::Prune) => {
+                        crate::sim_metrics::record_routing_counter("fabric_origin_base_pruned");
+                    }
+                    (Some(_), priority) if priority != Priority::Prune => {
+                        crate::sim_metrics::record_routing_counter("fabric_relay_base_forwarded");
+                    }
+                    _ => {}
+                }
+            }
+            if decision.priority != Priority::Prune {
                 submit(destination, self.packet, decision.priority);
             }
         };

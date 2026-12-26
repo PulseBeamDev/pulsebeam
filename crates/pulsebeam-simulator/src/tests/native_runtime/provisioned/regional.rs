@@ -61,15 +61,6 @@ type Port = (
 );
 
 impl Fixture {
-    pub(super) fn cold_path(
-        seed: u64,
-        root: &std::path::Path,
-    ) -> anyhow::Result<(pulsebeam_sim_net::Driver, [IpAddr; 3], Self)> {
-        let (sim, [publisher, _, _, viewer, client], fixture) =
-            Self::cold_path_with_enrollment(seed, root, None)?;
-        Ok((sim, [publisher, viewer, client], fixture))
-    }
-
     pub(super) fn cold_path_with_enrollment(
         seed: u64,
         root: &std::path::Path,

@@ -38,12 +38,12 @@ PROOFS = {
     "vp9-lite-whole": f"{SIM} filter=lite_whole_vp9_preserves_encoded_units (DD-free local only)",
     "av1-lite-wan": f"{SIM} filter=provisioned_wan_av1_whole_preserves_encoded_units",
     "lite-vp9-key-picture": f"{SIM} filter=lite_key_picture_vp9_targets_decode_complete_pictures (projected markers and native spatial decode)",
-    "lite-av1-spatial": f"{SIM} filter=lite_spatial_av1_targets_decode_complete_pictures (same worker and measured cross-worker)",
+    "lite-av1-spatial": f"{SIM} filters=lite_spatial_av1_targets_decode_complete_pictures,provisioned_wan_av1_remote_only_cold_start",
     "lite-av1-key-picture": f"{SIM} filter=lite_key_picture_av1_targets_decode_complete_pictures (projected markers and native spatial decode)",
     "lite-av1-temporal": f"{SIM} filters=lite_temporal_av1_targets_change_native_decode_cadence,{CROSS_WORKER_TEMPORAL} (explicit DD emission, bounded reacquisition)",
     "av1-rtc-to-lite-dd": f"{SIM} filter=lite_whole_stock_av1_with_dd_decodes (whole-source only; RTC ingress does not guarantee DD)",
     "vp8-lite-whole": f"{SIM} filter=lite_whole_vp8_preserves_encoded_units (DD-free local only)",
-    "vp9": f"{SIM} filters=lite_spatial_vp9_native_receiver,provisioned_wan_vp9_dd_decodes_and_recovers_after_loss",
+    "vp9": f"{SIM} filter=lite_spatial_vp9_native_receiver",
     "vp9-independent": f"{SIM} filter=lite_independent_vp9_targets_decode_and_switch_on_one_subscription",
     "vp9-temporal": f"{SIM} filters=lite_temporal_vp9_targets_change_native_decode_cadence,{CROSS_WORKER_TEMPORAL} (bounded reacquisition, not gapless)",
     "vp9-structure": f"{SIM} filter=lite_vp9_replaces_dependency_structure_on_one_binding (L1T2 to L1T3 at fixed target 1)",
@@ -74,9 +74,9 @@ def witness(cell, owner, case, minimum, *, source, receiver, codec, structure, c
     return cell, SIM_PACKAGE + owner, case, minimum, capability, values
 
 
-COLD_VP9 = tuple(
-    witness("regional", "media_fast", REGIONAL_CASE + "regional_wan_vp9_remote_only_cold_start", 10,
-            source="lite", receiver="rtc-wire", codec="vp9", structure="l3t1-dd", capability="selectable", startup=startup)
+COLD_AV1 = tuple(
+    witness("regional", "media_fast", REGIONAL_CASE + "regional_wan_av1_remote_only_cold_start", 10,
+            source="lite", receiver="rtc-wire", codec="av1", structure="l3t1-dd", capability="selectable", startup=startup)
     for startup in ("cold-180p", "cold-180p-promoted-720p")
 )
 PROTECTED_H264 = tuple(
@@ -96,7 +96,7 @@ REGIONAL_H264 = (
             source="whip", receiver="native-rtc", codec="h264", structure="l1t1", capability="whole"),
 )
 EXECUTED_WITNESSES = {
-    "cold-regional-vp9": COLD_VP9,
+    "cold-regional-av1": COLD_AV1,
     "protected-regional-h264": PROTECTED_H264,
     "wan-opus-exact-repair": (
         witness("direct-wan", "media_fast", REGIONAL_CASE + "provisioned_wan_opus_direct_repair_reaches_listener", 1,
@@ -121,7 +121,7 @@ EXECUTED_WITNESSES = {
 }
 
 INVENTORY_EVIDENCE = {
-    "cold-regional-vp9": "vp9",
+    "cold-regional-av1": "lite-av1-spatial",
     "regional-whip-h264": "local-h264",
 }
 

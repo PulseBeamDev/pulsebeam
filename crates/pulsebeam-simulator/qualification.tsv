@@ -8,7 +8,8 @@ native-rtc	receive	H264	L1T1	whole	observed	observed	gap	gap	qualified-decoded	g
 native-rtc	receive	AV1	L1T1	whole	gap	gap	gap	gap	gap	gap	native-av1
 rtc-wire	receive	AV1	L1T1	whole	observed	observed	gap	warm	gap	gap	av1-no-dd
 rtc-wire	receive	AV1	L1T1+DD	whole	observed	observed	gap	warm	gap	gap	av1-dd
-rtc-wire	receive	VP9	L3T1+DD	selectable	observed	observed	gap	warm	qualified-decoded	gap	cold-regional-vp9
+rtc-wire	receive	VP9	L3T1+DD	selectable	observed	observed	gap	blocked	blocked	gap	vp9
+rtc-wire	receive	AV1	L3T1+DD	selectable	gap	gap	gap	observed	qualified-decoded	gap	cold-regional-av1
 rtc-wire	receive	VP9	S3T1+DD	selectable	observed	gap	gap	gap	gap	gap	vp9-independent
 web-rtc	publish	H264	L1T1	whole	observed	gap	gap	gap	gap	gap	browser
 web-rtc	receive	H264	L1T1	whole	observed	gap	gap	gap	gap	gap	browser
@@ -21,7 +22,7 @@ lite	receive	H264	L1T3+DD	selectable	observed	observed	gap	observed	gap	gap	lite
 lite	both	VP8	L1T1	whole	observed	gap	gap	blocked	blocked	gap	vp8-lite-whole
 lite	both	VP8	L1T3+DD	selectable	observed	observed	gap	blocked	blocked	gap	lite-vp8-temporal
 lite	both	VP9	L1T1	whole	observed	gap	gap	blocked	blocked	gap	vp9-lite-whole
-lite	publish	VP9	L3T1+DD	selectable	observed	observed	gap	warm	qualified-decoded	gap	cold-regional-vp9
+lite	publish	VP9	L3T1+DD	selectable	observed	observed	gap	blocked	blocked	gap	vp9
 lite	publish	VP9	S3T1+DD	selectable	observed	gap	gap	gap	gap	gap	vp9-independent
 lite	both	VP9	L1T2+DD	selectable	observed	gap	gap	gap	gap	gap	vp9-structure
 lite	both	VP9	L1T3+DD	selectable	observed	observed	gap	gap	gap	gap	vp9-temporal
@@ -30,7 +31,8 @@ lite	publish	VP9	other-corpus+DD	selectable	candidate	candidate	candidate	candid
 lite	both	AV1	L1T1	whole	gap	gap	gap	observed	gap	gap	av1-lite-wan
 lite	receive	AV1	L1T1+DD	whole	observed	gap	gap	gap	gap	gap	av1-rtc-to-lite-dd
 lite	both	AV1	L1T3+DD	selectable	observed	observed	gap	blocked	blocked	gap	lite-av1-temporal
-lite	both	AV1	L3T1+DD	selectable	observed	observed	gap	blocked	blocked	gap	lite-av1-spatial
+lite	publish	AV1	L3T1+DD	selectable	observed	observed	gap	observed	qualified-decoded	gap	cold-regional-av1
+lite	receive	AV1	L3T1+DD	selectable	observed	observed	gap	blocked	blocked	gap	lite-av1-spatial
 lite	both	AV1	L3T1_KEY+DD	selectable	observed	gap	gap	blocked	blocked	gap	lite-av1-key-picture
 lite	receive	AV1	other-corpus	whole	gap	gap	gap	gap	gap	gap	codecs
 lite	receive	VP8	other-corpus	whole	gap	gap	gap	gap	gap	gap	codecs
