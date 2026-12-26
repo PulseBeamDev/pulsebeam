@@ -494,7 +494,7 @@ fn prove_spatial_cold_start(path: SpatialPath) -> anyhow::Result<()> {
     let (mut sim, [ingress, egress, client], mut regional) = if routed {
         let (sim, hosts, fixture) = regional::Fixture::cold_path(seed, root.path())?;
         (sim, hosts, Some(fixture))
-    } else if path == SpatialPath::Av1 {
+    } else if av1 {
         let (mut sim, hosts @ [publisher, viewer, _]) = video_pair(
             seed,
             Duration::from_millis(5),

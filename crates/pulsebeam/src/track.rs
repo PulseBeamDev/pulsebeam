@@ -376,6 +376,7 @@ impl TrackMonitor {
     fn snapshot(&self) -> VideoStatsSnapshot {
         VideoStatsSnapshot {
             layers: self.layer_states(),
+            import: None,
             wan_ladder: None,
             wan_budget: None,
         }
@@ -440,6 +441,7 @@ mod wan_budget;
 #[derive(Debug, Clone, Default)]
 struct VideoStatsSnapshot {
     layers: TrackStates,
+    import: Option<ImportWindow>,
     wan_ladder: Option<WanLadderLease>,
     wan_budget: Option<wan_budget::Lease>,
 }
@@ -491,24 +493,42 @@ impl VideoTrack {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub(crate) enum ImportWindow {
+    #[default]
+    Acquire,
+    Normal,
+    Restricted(u32),
+}
+
 impl VideoStats {
+    pub(crate) fn acquiring(&self) -> bool {
+        self.0.load().import == Some(ImportWindow::Acquire)
+    }
     pub(crate) fn observe_import_ladder(
         &self,
         ladder: Option<crate::rtp::monitor::MeasuredTargetLadder>,
+        import: Option<ImportWindow>,
     ) {
         let snapshot = self.0.load();
         let &[(encoding, mut stats)] = snapshot.layers.as_slice() else {
             return;
         };
-        if stats
-            .spatial_ladder
-            .map(|l| (l.context, l.payload_bps, l.heights, l.fps))
-            == ladder.map(|l| (l.context, l.payload_bps, l.heights, l.fps))
+        if import == snapshot.import
+            && stats
+                .spatial_ladder
+                .map(|l| (l.context, l.payload_bps, l.heights, l.fps))
+                == ladder.map(|l| (l.context, l.payload_bps, l.heights, l.fps))
         {
             return;
         }
         stats.spatial_ladder = ladder;
+        #[cfg(feature = "sim")]
+        if matches!(import, Some(ImportWindow::Restricted(_))) {
+            crate::sim_metrics::record_routing_counter("fabric_wan_spatial_budget_published");
+        }
         self.0.store(Arc::new(VideoStatsSnapshot {
+            import,
             layers: vec![(encoding, stats)],
             ..Default::default()
         }));
@@ -625,6 +645,7 @@ impl Track {
             stats.spatial_dd = true;
             state.0.store(Arc::new(VideoStatsSnapshot {
                 layers: vec![(encoding, stats)],
+                import: None,
                 wan_ladder: next,
                 wan_budget: match (current.wan_ladder, next) {
                     (Some(previous), Some(next)) if previous.publisher == next.publisher => current
@@ -658,6 +679,7 @@ impl VideoStats {
                     )
                 })
                 .collect(),
+            import: None,
             wan_ladder: None,
             wan_budget: None,
         };
@@ -685,6 +707,10 @@ impl VideoStats {
 
     pub(crate) fn wan_allowed_targets(&self, now: Instant) -> Option<u32> {
         let snapshot = self.0.load();
+        if let Some(ImportWindow::Restricted(bps)) = snapshot.import {
+            let ladder = snapshot.layers.first()?.1.spatial_ladder?;
+            return Some(wan_budget::apply(ladder, bps).context.active_targets);
+        }
         let lease = snapshot.wan_ladder.filter(|lease| now < lease.expires)?;
         let budget = snapshot
             .wan_budget
@@ -696,6 +722,13 @@ impl VideoStats {
     pub(crate) fn allocation_layer_states(&self, now: Instant) -> TrackStates {
         let snapshot = self.0.load();
         let mut layers = snapshot.layers.clone();
+        if let Some(ImportWindow::Restricted(bps)) = snapshot.import
+            && let [(_, stats)] = layers.as_mut_slice()
+        {
+            stats.spatial_ladder = stats
+                .spatial_ladder
+                .map(|ladder| wan_budget::apply(ladder, bps));
+        }
         if let ([(_, stats)], Some(lease)) = (layers.as_mut_slice(), snapshot.wan_ladder)
             && now < lease.expires
         {

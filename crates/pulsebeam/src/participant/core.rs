@@ -1287,8 +1287,12 @@ impl Connection {
         // An unrestricted remote viewer starts with whole Demand. Preserve
         // that input for one measurement window before narrowing it to the
         // allocator's choice. The endpoint still forwards only its selection.
-        if selector.measuring_spatial(now)
-            && self.downstream.video.uncapped_spatial(binding.output.key())
+        if self.downstream.video.uncapped_spatial(binding.output.key())
+            && self
+                .native_receivers
+                .video_source(binding.output.key(), publication)
+                .and_then(Track::stats)
+                .is_some_and(|stats| stats.acquiring())
         {
             return Some(crate::fabric::target_demand::Viewer::WHOLE);
         }

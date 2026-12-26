@@ -1,3 +1,5 @@
+mod transit;
+
 use pulsebeam_core::{
     dd::evidence::{FrameStatus, Frames, Qualified, SourceContext},
     fabric::{ExtensionKind, Profile},
@@ -338,6 +340,7 @@ struct Input {
     frames: Frames,
     pending: Measurement,
     imported: Option<Box<crate::rtp::monitor::StreamMonitor>>,
+    transit: Option<Box<transit::Transit>>,
 }
 
 impl Input {
@@ -510,8 +513,33 @@ impl Input {
                 if let Some(facts) = measurement.structure {
                     monitor.apply_stream_facts(facts);
                 }
+                if profile == Profile::Av1
+                    && let Some(facts) = measurement.structure
+                {
+                    if facts.temporal_only == Some(false)
+                        && facts.decode_targets.is_some_and(|count| count > 1)
+                    {
+                        self.transit.get_or_insert_with(Default::default);
+                    } else {
+                        self.transit = None;
+                    }
+                }
+                let window = self.transit.as_mut().map(|path| {
+                    path.observe(
+                        packet.arrival,
+                        position,
+                        packet.image.header().timestamp,
+                        packet.image.payload().len(),
+                    )
+                });
                 monitor.measure_fabric_targets(packet.arrival, measurement.sample);
-                stats.observe_import_ladder(monitor.measured_spatial_ladder());
+                let ladder = monitor.measured_spatial_ladder().filter(|ladder| {
+                    window.is_none()
+                        || ladder.fps.iter().enumerate().all(|(i, fps)| {
+                            ladder.context.active_targets & (1 << i) == 0 || *fps > 0
+                        })
+                });
+                stats.observe_import_ladder(ladder, window);
             }
             if let Some((feedback, out)) = endpoint {
                 // A slow owner coalesces counters, never packet images or a backlog of observations.
