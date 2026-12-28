@@ -760,7 +760,7 @@ impl Pair {
         use pulsebeam_proto::state::datagram::{MAX_CONTROL_BYTES, encode_resource_request};
         let id = self.resource_channel.unwrap();
         for _ in 0..40 {
-            if owner.web_resource_channel.is_some() && self.peer.channel(id).is_some() {
+            if owner.client.control_channel().is_some() && self.peer.channel(id).is_some() {
                 break;
             }
             self.step(owner, None);
@@ -1137,7 +1137,7 @@ async fn exercise_member_data_match(
             track.clone(),
             encoding,
             source,
-            fixture.publisher().signaling_profile,
+            fixture.publisher().client.profile(),
             fixture.receiver(),
             [],
         );
@@ -1269,7 +1269,7 @@ async fn exercise_member_data_match(
                         .data_channel_installation(installation),
                     Some(pulsebeam_rtc::DataChannelInstallationState::Open { .. })
                 ));
-                assert!(fixture.receiver().disconnect_reason.is_none());
+                assert!(fixture.receiver().client.reason().is_none());
                 break;
             }
             leaf.restore(right, 1232, 1232, emit).unwrap();
@@ -1498,7 +1498,7 @@ async fn exercise_direct_data_match(
             .receivers
             .contains_key(&reference)
     );
-    assert!(fixture.receiver().disconnect_reason.is_none());
+    assert!(fixture.receiver().client.reason().is_none());
     assert!(
         !subscriber
             .data_received
@@ -1565,7 +1565,7 @@ async fn refused_described_opus_primary_invalidates_only_its_output_dependencies
     let publication = PublicationKey::Audio(PublicationId::mint());
     let (mut rx, mut config, mid, ..) =
         endpoint_pair(MediaKind::Audio, Direction::RecvOnly, true, None);
-    config.resources.bind_fixture_receiver(publication);
+    config.resources.slots.bind_fixture_receiver(publication);
     let grant = Subscriber::new(config.connection_id, publication);
     let mut owner = Connection::new(config, pulsebeam_runtime::rt::EndpointWake::pair().1).0;
     rx.connect(&mut owner);
@@ -1715,15 +1715,17 @@ async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media()
         ParticipantEffect::TrackPublished { publication_id },
         lifetime,
     );
-    connection.authorization_expiry =
-        pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(native_data::unix_now());
+    connection.client.set_fixture_expiry(
+        pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(native_data::unix_now()),
+    );
     assert!(
         connection
             .prepare_whip_rtp_ingress(publication_id)
             .is_none()
     );
-    connection.authorization_expiry =
-        pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(native_data::unix_now() + 60);
+    connection.client.set_fixture_expiry(
+        pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(native_data::unix_now() + 60),
+    );
     let (authorized, qualified) = connection.prepare_whip_rtp_ingress(publication_id).unwrap();
     assert_eq!(authorized.id, publication_id);
     let ingress = ingress.unwrap();
@@ -1899,7 +1901,8 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
         .unwrap();
     fixture
         .receiver()
-        .negotiated
+        .client
+        .slots
         .bind_fixture_receiver(publication);
     let (mut driver, observer) = fixture.install_stock(publication, ingress.unwrap());
     let mut observer = observer.unwrap();
@@ -3350,9 +3353,9 @@ impl NativeParticipantUdp {
         assert_eq!(binding.emission().profile(), profile);
         let receiver = self.fixture.receiver();
         if profile == pulsebeam_core::fabric::Profile::Av1 {
-            receiver.negotiated.bind_fixture_receiver(publication);
+            receiver.client.slots.bind_fixture_receiver(publication);
         } else {
-            let [media] = receiver.negotiated.slots.media_sections() else {
+            let [media] = receiver.client.slots.media_sections() else {
                 panic!("one WHEP receiver")
             };
             assert_eq!(media.receive_publication, Some(publication));
@@ -3474,7 +3477,7 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
         crate::entity::TrackKind::Video,
         "stock",
     );
-    receiver.negotiated.bind_fixture_receiver(publication);
+    receiver.client.slots.bind_fixture_receiver(publication);
     let [.., a, b, _, _, _, _] = *receiver.connection_id.as_bytes();
     let first_output_sequence = u16::from_be_bytes([a, b]);
     assert_eq!(endpoint.native.dd_id.is_some(), filtered);
@@ -3928,7 +3931,7 @@ async fn exercise_remote_rtp(
             raw
         })
     };
-    let profile = path.origin.with_sink().0.signaling_profile;
+    let profile = path.origin.with_sink().0.client.profile();
     let native = usize::from(profile == SignalingProtocol::State);
     let (_publication, mut activity) =
         path.install_member(origin.registrar().unwrap(), source.clone(), [], profile);
@@ -4477,9 +4480,9 @@ async fn exercise_native_opus(route: AudioPath) {
             path.stage_udp(handoff);
             path.set_receivers(&[]);
             assert!(
-                path.receiver().disconnect_reason.is_none(),
+                path.receiver().client.reason().is_none(),
                 "{:?}",
-                path.receiver().disconnect_reason
+                path.receiver().client.reason()
             );
             path.assert_udp_refused(handoff);
             assert_eq!(
@@ -4625,7 +4628,7 @@ impl RankedVideo {
         if profile == Profile::Vp8 {
             assert!(answer.contains(&format!("a=rtcp-fb:{rx_pt} ccm fir")));
         }
-        config.resources.bind_fixture_receiver(publication_id);
+        config.resources.slots.bind_fixture_receiver(publication_id);
         config.resources.whep_video = Some(Box::new(self.track.clone()));
         let grant = fabric::subscriber::Subscriber::new(config.connection_id, publication_id);
         let mut viewer = Connection::new(config, pulsebeam_runtime::rt::EndpointWake::pair().1).0;
@@ -7477,7 +7480,7 @@ async fn protected_ranked_video_splices_across_installations_on_one_timeline() {
         for _ in 0..20 {
             tx.step(owner, None);
         }
-        assert!(owner.disconnect_reason.is_none());
+        assert!(owner.client.reason().is_none());
     };
     let key = RANKED_VP8_ENTRY.to_vec();
     send(
@@ -9239,7 +9242,8 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
         .unwrap();
     fixture
         .receiver()
-        .negotiated
+        .client
+        .slots
         .bind_fixture_receiver(publication);
     let clock_origin = publisher.clock.monotonic.max(pair.clock.monotonic);
     publisher.clock.monotonic = clock_origin;

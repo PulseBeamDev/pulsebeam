@@ -46,7 +46,7 @@ impl NativeParticipant {
     pub(in crate::participant::core) fn pump(&mut self, sink: &mut PipelineSinkRef<'_>) {
         for _ in 0..32 {
             self.service_control();
-            if self.endpoint.disconnect_reason.is_some() {
+            if self.endpoint.client.reason().is_some() {
                 return;
             }
             if !self
@@ -389,9 +389,9 @@ fn sctp_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation() {
 
 #[test]
 fn bootstrap_failure_belongs_to_the_exact_reserved_installation() {
-    let stale = participant().negotiated.slots.web_resource_channel.unwrap();
+    let stale = participant().client.slots.web_resource_channel.unwrap();
     let mut participant = participant();
-    let current = participant.negotiated.slots.web_resource_channel.unwrap();
+    let current = participant.client.slots.web_resource_channel.unwrap();
     assert_eq!(current.channel(), stale.channel());
     assert_ne!(current, stale);
     let mut reports = Default::default();
@@ -410,8 +410,8 @@ fn bootstrap_failure_belongs_to_the_exact_reserved_installation() {
     ] {
         participant.handle_event(Instant::now(), Event::DataChannel(event), &mut sink);
     }
-    assert!(participant.disconnect_reason.is_none());
-    assert!(participant.web_resource_channel.is_none());
+    assert!(participant.client.reason().is_none());
+    assert!(participant.client.control_channel().is_none());
     assert_eq!(
         participant.transport.data_channel_installation(current),
         Some(pulsebeam_rtc::DataChannelInstallationState::Pending)
@@ -424,7 +424,7 @@ fn bootstrap_failure_belongs_to_the_exact_reserved_installation() {
         &mut sink,
     );
     assert!(matches!(
-        participant.disconnect_reason,
+        participant.client.reason(),
         Some(DisconnectReason::SignalingClosed)
     ));
 }
@@ -446,7 +446,7 @@ fn declaration_without_a_usable_binding_is_not_invented_execution() {
     participant.change(1, 1, Some(spec), &mut sink);
     assert_eq!(participant.native_execution.sequence, 0);
     assert!(participant.native_execution.pending.is_empty());
-    assert!(participant.disconnect_reason.is_none());
+    assert!(participant.client.reason().is_none());
     assert!(participant.native_data.publications.is_empty());
     assert!(participant.native_data.channels.is_empty());
     assert!(participant.native_data.deadlines.is_empty());
@@ -578,15 +578,15 @@ fn terminal_handoff_fences_prefetched_and_in_flight_work_without_blocking_output
         }
         participant.signaling.replace_grant(100, u64::MAX);
         participant.observe_native_authority();
-        assert!(participant.native_terminal);
-        assert_eq!(participant.authorization_expiry.unix_seconds(), 0);
+        assert!(participant.client.terminal());
+        assert_eq!(participant.client.expiry().unix_seconds(), 0);
         assert!(!participant.native_scope_authorized(work.scope(), unix_now()));
         assert!(participant.native_data.publications.is_empty());
         assert!(participant.native_data.channels.is_empty());
         assert!(participant.native_data.deadline().is_none());
         assert!(participant.native_receivers.deadline().is_none());
         assert!(sink.published().is_empty());
-        assert!(participant.disconnect_reason.is_none());
+        assert!(participant.client.reason().is_none());
         let terminal = participant
             .native_handoff
             .as_mut()
@@ -631,7 +631,7 @@ fn contradictory_execution_fact_terminates_its_connection() {
     );
     assert!(participant.native_execution.pending.is_empty());
     assert!(matches!(
-        participant.disconnect_reason,
+        participant.client.reason(),
         Some(DisconnectReason::SignalingOutput)
     ));
 }
@@ -659,7 +659,7 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
             .preparation_current(&work, unix_now())
             .unwrap()
     );
-    assert!(participant.disconnect_reason.is_none());
+    assert!(participant.client.reason().is_none());
     let delayed = participant
         .signaling
         .prepare_execution(&work, unix_now(), None, |_| panic!("publication context"))
@@ -785,9 +785,10 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
     assert!(matches!(participant.outcome(1, 1), Outcome::Gone(_)));
     participant.change(1, 3, None, &mut sink);
     assert!(matches!(participant.outcome(1, 3), Outcome::Retired(_)));
-    assert!(participant.disconnect_reason.is_none());
-    participant.authorization_expiry =
-        pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(unix_now());
+    assert!(participant.client.reason().is_none());
+    participant.client.set_fixture_expiry(
+        pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(unix_now()),
+    );
     assert!(!participant.fabric_io_authorized());
-    assert!(participant.disconnect_reason.is_none());
+    assert!(participant.client.reason().is_none());
 }

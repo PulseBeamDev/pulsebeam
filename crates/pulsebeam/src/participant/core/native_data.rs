@@ -240,25 +240,16 @@ impl Connection {
     }
 
     pub(super) fn observe_native_authority(&mut self) {
-        if self.native_terminal {
+        if self.client.terminal() {
             return;
         }
         let Some(handoff) = &mut self.native_handoff else {
             return;
         };
-        if handoff.execution_stopped() {
-            self.native_terminal = true;
-            // Fence media and topic I/O without blocking the terminal resource datagram.
-            self.authorization_expiry =
-                pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0);
+        if self.client.synchronize(handoff.grant_update()) {
             self.quiesce_native_data();
             self.quiesce_native_receivers();
             self.quiesce_native_rtp();
-        } else if let Some((revision, expiry)) = handoff.grant_update()
-            && revision > self.authorization_revision
-        {
-            self.authorization_revision = revision;
-            self.authorization_expiry = expiry;
         }
     }
 
@@ -274,12 +265,7 @@ impl Connection {
     }
 
     pub(super) fn admit_native_preparation(&mut self, work: Preparation) -> bool {
-        if self.native_terminal
-            || self
-                .native_handoff
-                .as_ref()
-                .is_some_and(EndpointHandoff::execution_stopped)
-        {
+        if self.client.stopped() {
             return false;
         }
         if !self.native_execution.begin(work.scope()) {
@@ -300,23 +286,12 @@ impl Connection {
     }
 
     pub(super) fn native_scope_authorized(&self, scope: ExecutionScope, now: u64) -> bool {
-        !self.native_terminal
-            && !self
-                .native_handoff
-                .as_ref()
-                .is_some_and(EndpointHandoff::execution_stopped)
-            && scope.authorization == self.authorization_revision
-            && !self.authorization_expiry.is_expired_at(now)
-            && self.disconnect_reason.is_none()
+        self.client.current(scope.authorization, now)
     }
 
     pub(super) fn native_callback_fenced(&self, binding: u64) -> bool {
-        self.native_terminal
-            || self
-                .native_handoff
-                .as_ref()
-                .is_some_and(EndpointHandoff::execution_stopped)
-            || self.disconnect_reason.is_some()
+        self.client.stopped()
+            || self.client.reason().is_some()
             || self.native_execution.is_fenced(binding)
     }
 
@@ -725,7 +700,7 @@ impl Connection {
     }
 
     pub(crate) fn poll_channel_feedback(&mut self, now: Instant) -> Option<Instant> {
-        if !self.fabric_io_authorized() || self.disconnect_reason.is_some() {
+        if !self.fabric_io_authorized() || self.client.reason().is_some() {
             return None;
         }
         let mut deadline: Option<Instant> = None;

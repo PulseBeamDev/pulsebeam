@@ -7,6 +7,8 @@ use pulsebeam_rtc::{AcceptError, LocalCandidate};
 pub mod datagram;
 pub mod egress;
 pub mod ingress;
+mod lifecycle;
+pub use lifecycle::{Connection, DisconnectReason, MAX_UPSTREAM_SLOT_PER_TYPE};
 pub mod media;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignalingProtocol {

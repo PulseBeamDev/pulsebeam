@@ -358,7 +358,7 @@ impl Connection {
             ReceiveTransport::Rtp(rtp) => rtp
                 .install(
                     &mut self.transport,
-                    self.negotiated.slots.media(rtp.mid()).is_some(),
+                    self.client.slots.media(rtp.mid()).is_some(),
                 )
                 .map(|()| (true, None))
                 .map_err(ExecutionFailureKind::from),
@@ -1234,7 +1234,7 @@ impl Connection {
             return;
         };
         if !receiver.routes_retired
-            || self.disconnect_reason.is_some()
+            || self.client.reason().is_some()
             || receiver.installation.is_some_and(|installation| {
                 self.native_receivers
                     .resetting_writers

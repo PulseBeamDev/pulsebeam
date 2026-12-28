@@ -35,5 +35,5 @@ fn unowned_topic_channels_cannot_create_routes() {
     );
     assert!(sink.published().is_empty());
     assert!(sink.owned_subscriptions().is_empty());
-    assert!(connection.disconnect_reason.is_none());
+    assert!(connection.client.reason().is_none());
 }

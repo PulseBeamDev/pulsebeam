@@ -26,17 +26,6 @@ pub struct NegotiatedResources {
     pub(crate) native_handoff: Option<super::native::handoff::EndpointHandoff>,
 }
 
-#[cfg(test)]
-impl NegotiatedResources {
-    pub(crate) fn bind_fixture_receiver(&mut self, publication: crate::entity::PublicationKey) {
-        let [media] = self.slots.media_sections() else {
-            panic!("fixture needs a single receiver")
-        };
-        let mut bindings = pulsebeam_endpoint::client::webrtc::MediaTracks::default();
-        bindings.insert(media.kind, publication).unwrap();
-        self.slots.bind_whep(&bindings).unwrap();
-    }
-}
 pub struct Negotiator {
     candidates: Vec<LocalCandidate>,
     #[cfg(test)]

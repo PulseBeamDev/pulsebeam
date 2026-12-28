@@ -218,5 +218,5 @@ pub(super) fn check(
         participant.outcome(7, 12),
         wire::control_result::Outcome::Retired(_)
     ));
-    assert!(participant.disconnect_reason.is_none());
+    assert!(participant.client.reason().is_none());
 }

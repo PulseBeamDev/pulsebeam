@@ -106,7 +106,7 @@ fn desire(
     spec: Option<wire::ResourceSpec>,
 ) {
     participant.change(reference, revision, spec, sink);
-    assert!(participant.disconnect_reason.is_none());
+    assert!(participant.client.reason().is_none());
 }
 
 pub(super) fn check_prebound(source: &Track) {
@@ -308,5 +308,5 @@ pub(super) fn check(source: &Track) {
             .is_none()
     );
     assert_eq!(sink.owned_unsubscribes(), [5, 7, 1, 3].map(resource));
-    assert!(participant.disconnect_reason.is_none());
+    assert!(participant.client.reason().is_none());
 }

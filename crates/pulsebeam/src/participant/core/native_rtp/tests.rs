@@ -396,7 +396,7 @@ fn unsupported_congestion_control_rejects_before_source_installation() {
         assert!(sink.published().is_empty());
         assert!(participant.native_rtp.ssrcs.is_empty());
         assert!(participant.native_rtp.mids.is_empty());
-        assert!(participant.disconnect_reason.is_none());
+        assert!(participant.client.reason().is_none());
 
         participant.change(2, 2, Some(spec(true)), &mut sink);
         participant.live(2, 2);
@@ -430,7 +430,7 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     let mut reports = std::collections::VecDeque::new();
     let mut sink = PipelineSinkRef::new(&mut reports, &participant);
     participant.change(1, 1, Some(spec(true)), &mut sink);
-    assert!(participant.disconnect_reason.is_none());
+    assert!(participant.client.reason().is_none());
     let live = participant.live(1, 1);
     assert_eq!(live.activity, Some(wire::MediaActivity::Idle as i32));
     let source = participant
@@ -557,9 +557,10 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
             .admits_ingress(0, id, source_lifetime)
     );
 
-    let expiry = participant.authorization_expiry;
-    participant.authorization_expiry =
-        pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(1);
+    let expiry = participant.client.expiry();
+    participant
+        .client
+        .set_fixture_expiry(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(1));
     participant.change(1, 5, None, &mut sink);
     assert!(participant.native_rtp.publications[&resource(1)].retiring);
     assert!(
@@ -603,8 +604,8 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     ));
     assert!(participant.native_rtp.publications.is_empty());
     assert!(participant.upstream.track_mut(retired_slot).is_none());
-    assert!(participant.disconnect_reason.is_none());
-    participant.authorization_expiry = expiry;
+    assert!(participant.client.reason().is_none());
+    participant.client.set_fixture_expiry(expiry);
 
     for (revision, descriptor) in [(6, false), (7, true)] {
         participant.change(
@@ -766,5 +767,5 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
     );
     participant.complete_native_resource_cutoff(resource(7), true);
     assert!(participant.native_rtp.publications.is_empty());
-    assert!(participant.disconnect_reason.is_none());
+    assert!(participant.client.reason().is_none());
 }

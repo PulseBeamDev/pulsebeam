@@ -672,7 +672,7 @@ impl Connection {
 
     pub(super) fn native_resource_ended(&mut self, reference: u64) {
         self.fence_native_resource(reference);
-        if self.disconnect_reason.is_some() {
+        if self.client.reason().is_some() {
             return;
         }
         self.record_native_resource_observation(

@@ -1,4 +1,6 @@
 use pulsebeam_core::identity::{ParticipantId, RoomId, TrackId};
+pub mod channel;
+pub(in crate::client) use channel::ResourceChannel;
 pub mod negotiation;
 pub mod rtp;
 use pulsebeam_rtc::DataChannelConfig;

@@ -82,7 +82,7 @@ impl DirectRtpFixture {
     ) -> Self {
         let mut execution = Bindings::fixture(SocketId::new(0), 2);
         let receiver_id = receiver.connection_id;
-        receiver.resources.bind_fixture_receiver(publication);
+        receiver.resources.slots.bind_fixture_receiver(publication);
         let address = SocketBinding::new(execution.socket_id, 1);
         assert!(execution.add_participant(
             address,

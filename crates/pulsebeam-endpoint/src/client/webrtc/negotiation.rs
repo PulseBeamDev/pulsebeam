@@ -32,6 +32,16 @@ fn parse_offer_with_audio_template(
 }
 
 impl Slots {
+    #[cfg(feature = "test-utils")]
+    pub fn bind_fixture_receiver(&mut self, publication: PublicationKey) {
+        let [media] = self.media_sections() else {
+            panic!("fixture needs a single receiver")
+        };
+        let mut bindings = super::MediaTracks::default();
+        bindings.insert(media.kind, publication).unwrap();
+        self.bind_whep(&bindings).unwrap();
+    }
+
     pub fn name_whip_tracks(
         &mut self,
         session: &SessionInfo,

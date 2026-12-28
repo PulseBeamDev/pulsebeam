@@ -10,7 +10,7 @@ use crate::{
 use pulsebeam_runtime::time::Instant;
 use std::collections::BTreeMap;
 
-pub(crate) const MAX_UPSTREAM_SLOT_PER_TYPE: usize = 32;
+use pulsebeam_endpoint::client::MAX_UPSTREAM_SLOT_PER_TYPE;
 pub(crate) const MAX_UPSTREAM_ENCODED_STREAMS: usize =
     MAX_UPSTREAM_SLOT_PER_TYPE * (1 + crate::track::MAX_SIMULCAST_LAYERS);
 

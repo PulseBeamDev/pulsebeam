@@ -28,7 +28,7 @@ use crate::participant::{
     batcher::UdpWork,
     downstream::Downstream,
     transport::{RtcDriver, SdpSender, TransportPollOutput},
-    upstream::{MAX_UPSTREAM_SLOT_PER_TYPE, Upstream, UpstreamSlotKey},
+    upstream::{Upstream, UpstreamSlotKey},
 };
 use pulsebeam_endpoint::client::egress::{
     AdmissionError, CandidatePacket, SenderLeg, SourceMetadata,
@@ -42,20 +42,7 @@ const PACKETS_PER_TURN: usize = 4;
 const PACKET_WORK: usize = POLL_WORK_BUDGET.div_ceil(PACKETS_PER_TURN);
 const NATIVE_PREPARATION_BUDGET: usize = 32;
 
-#[derive(thiserror::Error, Debug)]
-pub enum DisconnectReason {
-    #[error("RTC connection closed: {0:?}")]
-    RtcClosed(pulsebeam_rtc::CloseReason),
-    #[error("Native signaling input error")]
-    SignalingInput,
-    #[error("Native signaling output error")]
-    SignalingOutput,
-    #[error("Native signaling channel closed")]
-    SignalingClosed,
-    #[error("Exceeded upstream SDP track limit ({MAX_UPSTREAM_SLOT_PER_TYPE} per media kind)")]
-    TooManyUpstreamTracks,
-}
-
+pub use pulsebeam_endpoint::client::DisconnectReason;
 pub use pulsebeam_endpoint::client::EndpointRtc;
 pub struct ConnectionConfig {
     pub scope: entity::ConnectionScope,
@@ -255,8 +242,8 @@ pub struct Connection {
     // Warm: touched per poll cycle
     upstream: Upstream,
     sdp_senders: HashMap<Mid, (SdpSender, pulsebeam_app::owner::Activation)>,
-    negotiated: NegotiatedResources,
-    signaling_profile: SignalingProtocol,
+    client: pulsebeam_endpoint::client::Connection,
+    whep_video: Option<Box<Track>>,
     media_ingress: HashMap<u32, Box<BoundFabricIngress>>,
     media_egress: std::collections::BTreeMap<Mid, FabricRtpOutput>,
     direct_rtp: Option<super::direct_rtp::Inbox>,
@@ -270,13 +257,7 @@ pub struct Connection {
     native_rtp: native_rtp::NativeRtp,
 
     // Cold: touched rarely
-    disconnect_reason: Option<DisconnectReason>,
     native_handoff: Option<EndpointHandoff>,
-    native_terminal: bool,
-    web_resource_channel: Option<pulsebeam_rtc::DataChannelInstallation>,
-    web_resource_sequence: u16,
-    authorization_expiry: pulsebeam_core::auth::AuthorizationExpiry,
-    authorization_revision: u64,
     last_slow_poll: Instant,
     pub(crate) scope: entity::ConnectionScope,
 }
@@ -329,19 +310,20 @@ impl Connection {
             connection_id: cfg.connection_id,
             upstream: Upstream::new(ctx),
             sdp_senders: HashMap::new(),
-            negotiated: cfg.resources,
-            signaling_profile: cfg.profile,
+            client: pulsebeam_endpoint::client::Connection::new(
+                cfg.profile,
+                cfg.resources.slots,
+                cfg.authorization_expiry,
+                native_handoff
+                    .as_ref()
+                    .map(EndpointHandoff::execution_guard),
+            ),
+            whep_video: cfg.resources.whep_video,
             media_ingress: HashMap::new(),
             media_egress: Default::default(),
             direct_rtp: None,
             downstream: Downstream::new(ctx),
-            disconnect_reason: None,
             native_handoff,
-            native_terminal: false,
-            web_resource_channel: None,
-            web_resource_sequence: 0,
-            authorization_expiry: cfg.authorization_expiry,
-            authorization_revision: 1,
             last_slow_poll: now,
             native_data: native_data::NativeData::default(),
             native_execution: native_data::NativeExecution::default(),
@@ -355,7 +337,7 @@ impl Connection {
             .downstream
             .video
             .set_simulator_subscriber(cfg.participant_id);
-        if participant.negotiated.slots.web_resource_channel.is_some()
+        if participant.client.slots.web_resource_channel.is_some()
             && participant.native_handoff.is_none()
         {
             participant.disconnect(DisconnectReason::SignalingOutput);
@@ -489,7 +471,7 @@ impl Connection {
             wake: self.wake.clone(),
             grant: match &self.native_handoff {
                 Some(handoff) => crate::fabric::EndpointGrant::Renewable(handoff.execution_guard()),
-                None => crate::fabric::EndpointGrant::Fixed(self.authorization_expiry),
+                None => crate::fabric::EndpointGrant::Fixed(self.client.expiry()),
             },
         }
     }
@@ -803,7 +785,7 @@ impl Connection {
         publication: PublicationKey,
         profile: pulsebeam_core::fabric::Profile,
     ) -> Option<(Mid, u32, pulsebeam_rtc::CodecProfile)> {
-        if self.signaling_profile != SignalingProtocol::Whep {
+        if self.client.profile() != SignalingProtocol::Whep {
             return None;
         }
         let kind = match publication.kind() {
@@ -811,16 +793,11 @@ impl Connection {
             TrackKind::Video => MediaKind::Video,
             TrackKind::Data => return None,
         };
-        let media = self
-            .negotiated
-            .slots
-            .media_sections()
-            .iter()
-            .find(|media| {
-                media.receive_publication == Some(publication)
-                    && media.kind == kind
-                    && media.direction == Direction::SendOnly
-            })?;
+        let media = self.client.slots.media_sections().iter().find(|media| {
+            media.receive_publication == Some(publication)
+                && media.kind == kind
+                && media.direction == Direction::SendOnly
+        })?;
         if profile == pulsebeam_core::fabric::Profile::Opaque {
             return None;
         }
@@ -930,7 +907,7 @@ impl Connection {
         if requires_dd {
             leg = leg.with_required_dd_evidence(self.initial_output_frame());
         }
-        if self.signaling_profile == SignalingProtocol::Whep {
+        if self.client.profile() == SignalingProtocol::Whep {
             // Only an answer-declared FID permits omitting MID at the wire ceiling.
             if let Some(pair) = self.transport.fabric_rtp_answer_fid(mid, primary) {
                 leg = leg.with_answer_fid(pair);
@@ -1238,11 +1215,7 @@ impl Connection {
         self.transport.write_channel_entry(batch, || {
             let unix_now = native_data::unix_now();
             authority.is_live_at(unix_now)
-                && !self
-                    .native_handoff
-                    .as_ref()
-                    .is_some_and(EndpointHandoff::execution_stopped)
-                && !self.authorization_expiry.is_expired_at(unix_now)
+                && self.client.live(unix_now)
                 && parents.next().is_some_and(|packet| packet.usable(now))
         })
     }
@@ -1399,7 +1372,7 @@ impl Connection {
     }
 
     fn wan_allowed_targets(&self, output: VideoOutput, publication: PublicationKey) -> Option<u32> {
-        let source = if self.signaling_profile == SignalingProtocol::Whep {
+        let source = if self.client.profile() == SignalingProtocol::Whep {
             self.downstream.video.track(&publication)?
         } else {
             self.native_receivers.video_source(output, publication)?
@@ -1513,7 +1486,7 @@ impl Connection {
         &mut self,
         publication: PublicationKey,
     ) -> Option<(crate::track::TrackMeta, RtpIngress)> {
-        if self.signaling_profile != SignalingProtocol::Whip || !self.fabric_io_authorized() {
+        if self.client.profile() != SignalingProtocol::Whip || !self.fabric_io_authorized() {
             return None;
         }
         let mid = self.upstream.mid_for_track_id(publication)?;
@@ -1554,7 +1527,7 @@ impl Connection {
         lifetime: PublicationLifetime,
         inputs: impl IntoIterator<Item = RtpIngress> + AsRef<[RtpIngress]>,
     ) -> Option<InstalledSources> {
-        if self.signaling_profile != SignalingProtocol::Whip
+        if self.client.profile() != SignalingProtocol::Whip
             && self.native_rtp.source_lifetime(publication) != Some(lifetime)
         {
             return None;
@@ -1573,7 +1546,7 @@ impl Connection {
         for (index, ingress) in group.iter().enumerate() {
             ingress.source_encoding()?;
             let emission = ingress.emission();
-            if self.signaling_profile == SignalingProtocol::Whip
+            if self.client.profile() == SignalingProtocol::Whip
                 && self.upstream.publication_for_mid(ingress.mid()?)? != publication
             {
                 return None;
@@ -1595,7 +1568,7 @@ impl Connection {
             }
         }
 
-        let port = if self.signaling_profile == SignalingProtocol::Whip {
+        let port = if self.client.profile() == SignalingProtocol::Whip {
             let mid = self.upstream.mid_for_track_id(publication)?;
             let (_, activation) = self.sdp_senders.get(&mid)?;
             if activation.publication() != publication
@@ -1714,7 +1687,7 @@ impl Connection {
         for binding in self.media_ingress.values_mut() {
             let active = binding.active(
                 &self.native_rtp,
-                self.signaling_profile == SignalingProtocol::Whip,
+                self.client.profile() == SignalingProtocol::Whip,
             );
             if !active {
                 continue;
@@ -1771,23 +1744,11 @@ impl Connection {
     }
 
     fn fabric_io_authorized(&self) -> bool {
-        !self.native_terminal
-            && !self
-                .native_handoff
-                .as_ref()
-                .is_some_and(EndpointHandoff::execution_stopped)
-            && self.media_ingress_authorized()
+        self.client.live(native_data::unix_now())
     }
 
     fn retain_media_ingress(&mut self, retain: impl Fn(&BoundFabricIngress) -> bool) {
         self.media_ingress.retain(|_, binding| retain(binding));
-    }
-
-    fn media_ingress_authorized(&self) -> bool {
-        self.disconnect_reason.is_none()
-            && !self
-                .authorization_expiry
-                .is_expired_at(native_data::unix_now())
     }
 
     fn poll_transport(&mut self) -> (TransportPollOutput, bool) {
@@ -1809,7 +1770,7 @@ impl Connection {
         {
             return (self.transport.poll_output(None), false);
         }
-        let whip = self.signaling_profile == SignalingProtocol::Whip;
+        let whip = self.client.profile() == SignalingProtocol::Whip;
         let native_rtp = &mut self.native_rtp;
         let ingress = &mut self.media_ingress;
         let mut observed = false;
@@ -1856,12 +1817,7 @@ impl Connection {
             }
             Event::SenderReport(report) => self.handle_sender_report(now, report),
             Event::EncodingDiscovered(info) => {
-                if self.native_terminal
-                    || self
-                        .native_handoff
-                        .as_ref()
-                        .is_some_and(EndpointHandoff::execution_stopped)
-                {
+                if self.client.stopped() {
                     return;
                 }
                 let Ok(mid) = Mid::new(&info.mid) else {
@@ -1932,20 +1888,12 @@ impl Connection {
                 installation,
                 config,
             }) => {
-                if self.negotiated.slots.web_resource_channel == Some(installation) {
-                    if matches!(
-                        self.transport.data_channel_installation(installation),
-                        Some(pulsebeam_rtc::DataChannelInstallationState::Open { .. })
-                    ) && pulsebeam_endpoint::client::webrtc::web_resource_config()
-                        == Some(config)
-                    {
-                        self.web_resource_channel =
-                            self.negotiated.slots.web_resource_channel.take();
-                    } else {
-                        self.disconnect(DisconnectReason::SignalingInput);
-                    }
-                } else if self.web_resource_channel != Some(installation) {
-                    self.native_data_opened(installation, config, events);
+                match self.client.open_channel(installation, config, || {
+                    self.transport.data_channel_installation(installation)
+                }) {
+                    Ok(true) => {}
+                    Ok(false) => self.native_data_opened(installation, config, events),
+                    Err(reason) => self.disconnect(reason),
                 }
             }
             Event::DataChannel(DataChannelEvent::ResetComplete { installation, .. }) => {
@@ -1961,7 +1909,7 @@ impl Connection {
                 self.evaluate_native_preparations(events);
             }
             Event::DataChannel(DataChannelEvent::InstallationFailed { installation }) => {
-                if self.negotiated.slots.web_resource_channel == Some(installation) {
+                if self.client.slots.web_resource_channel == Some(installation) {
                     self.disconnect(DisconnectReason::SignalingClosed);
                     return;
                 }
@@ -1970,8 +1918,9 @@ impl Connection {
             }
             Event::DataChannel(DataChannelEvent::Closed { installation }) => {
                 if self
-                    .web_resource_channel
-                    .or(self.negotiated.slots.web_resource_channel)
+                    .client
+                    .control_channel()
+                    .or(self.client.slots.web_resource_channel)
                     == Some(installation)
                 {
                     self.disconnect(DisconnectReason::SignalingClosed);
@@ -1983,13 +1932,9 @@ impl Connection {
                 installation,
                 message,
             }) => {
-                if Some(installation) == self.web_resource_channel {
-                    use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
-                    if let Some(payload) = SctpResourceRtp::new(
-                        ResourceSender::Client,
-                        pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES,
-                    )
-                    .and_then(|profile| profile.payload(&message))
+                if Some(installation) == self.client.control_channel() {
+                    if let Some(payload) =
+                        pulsebeam_endpoint::client::webrtc::channel::payload(&message)
                         && let Some(handoff) = &self.native_handoff
                         && !handoff.input_datagram(payload)
                     {
@@ -2007,7 +1952,7 @@ impl Connection {
 
     fn evaluate_native_preparations(&mut self, events: &mut PipelineSinkRef<'_>) {
         self.observe_native_authority();
-        if self.native_terminal {
+        if self.client.terminal() {
             return;
         }
         if self.native_handoff.is_some() {
@@ -2021,7 +1966,7 @@ impl Connection {
                 };
                 self.native_preparation_budget = self.native_preparation_budget.saturating_sub(1);
                 self.execute_native_command(command, events);
-                if self.disconnect_reason.is_some() {
+                if self.client.reason().is_some() {
                     break;
                 }
             }
@@ -2041,8 +1986,8 @@ impl Connection {
         if self.native_handoff.is_some() {
             return;
         }
-        let mut video = self.negotiated.whep_video.take();
-        for media in self.negotiated.slots.media_sections() {
+        let mut video = self.whep_video.take();
+        for media in self.client.slots.media_sections() {
             if media.direction == Direction::SendOnly
                 && media.kind == MediaKind::Video
                 && self.transport.stream_tx_ssrc(media.mid).is_some()
@@ -2070,7 +2015,7 @@ impl Connection {
             return *current == selected && activation.current(crate::clock::unix_now());
         }
         let Some(sender) = self
-            .negotiated
+            .client
             .slots
             .media(mid)
             .filter(|media| media.direction == Direction::RecvOnly)
@@ -2090,7 +2035,7 @@ impl Connection {
         } else {
             None
         };
-        let (Some(slot), Some(track)) = (self.negotiated.slots.publisher(mid), sender.publish_name)
+        let (Some(slot), Some(track)) = (self.client.slots.publisher(mid), sender.publish_name)
         else {
             return false;
         };
@@ -2189,8 +2134,7 @@ impl Connection {
     }
 
     fn poll_resource_datagram(&mut self) {
-        use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
-        if self.web_resource_channel.is_none() && !self.transport.uses_native_control() {
+        if self.client.control_channel().is_none() && !self.transport.uses_native_control() {
             return;
         }
         let Some(payload) = self
@@ -2200,28 +2144,21 @@ impl Connection {
         else {
             return;
         };
-        let Some(channel) = self.web_resource_channel else {
+        let Some(channel) = self.client.control_channel() else {
             self.transport.write_native_control(payload);
             return;
         };
-        let sequence = self.web_resource_sequence;
-        self.web_resource_sequence = sequence.wrapping_add(1);
-        if let Some(packet) = SctpResourceRtp::new(
-            ResourceSender::Edge,
-            pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES,
-        )
-        .and_then(|profile| profile.packet(sequence, 0, &payload))
-        {
+        if let Some(packet) = self.client.frame(&payload) {
             self.transport.write_web_control(channel, packet);
         }
     }
 
     fn disconnect(&mut self, reason: DisconnectReason) {
-        if self.disconnect_reason.is_some() {
+        if self.client.reason().is_some() {
             return;
         }
         plog_info!(self.log_ctx(), %reason, "Connection disconnecting");
-        self.disconnect_reason = Some(reason);
+        self.client.disconnect(reason);
         self.media_ingress.clear();
         self.transport.disconnect();
     }
@@ -2336,7 +2273,7 @@ mod rtc_clock_tests {
                     }
                 );
                 let mut connection = Connection::new(config, std::task::Waker::noop().clone()).0;
-                assert!(connection.disconnect_reason.is_none());
+                assert!(connection.client.reason().is_none());
                 for section in media {
                     if profile == SignalingProtocol::State {
                         assert!(
@@ -2590,19 +2527,19 @@ mod rtc_clock_tests {
         assert!(participant.native_execution_current(old_scope, 100));
         replace(2, 150);
         participant.observe_native_authority();
-        assert_eq!(participant.authorization_revision, 2);
-        assert_eq!(participant.authorization_expiry.unix_seconds(), 150);
+        assert_eq!(participant.client.revision(), 2);
+        assert_eq!(participant.client.expiry().unix_seconds(), 150);
         replace(1, 300);
         replace(2, 400);
         participant.observe_native_authority();
-        assert_eq!(participant.authorization_revision, 2);
-        assert_eq!(participant.authorization_expiry.unix_seconds(), 150);
+        assert_eq!(participant.client.revision(), 2);
+        assert_eq!(participant.client.expiry().unix_seconds(), 150);
         replace(3, 155);
         replace(4, 160);
         replace(3, 170);
         participant.observe_native_authority();
-        assert_eq!(participant.authorization_revision, 4);
-        assert_eq!(participant.authorization_expiry.unix_seconds(), 160);
+        assert_eq!(participant.client.revision(), 4);
+        assert_eq!(participant.client.expiry().unix_seconds(), 160);
         assert!(!participant.native_execution_current(old_scope, 100));
         let current = crate::participant::policy::ExecutionScope {
             sequence: 2,
@@ -2810,14 +2747,17 @@ mod upstream_route_table_tests {
         connection.fabric = Some(control);
         let ingress = |primary, rid: &str, dd| configured(primary, rid, dd, None, None);
         let low = || configured(77, "q", true, Some(177), None);
-        connection.authorization_expiry =
-            pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0);
+        connection
+            .client
+            .set_fixture_expiry(pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(0));
         assert!(
             connection
                 .install_encodings(publication_id, old, [low()])
                 .is_none()
         );
-        connection.authorization_expiry = crate::entity::fixture_authorization_expiry();
+        connection
+            .client
+            .set_fixture_expiry(crate::entity::fixture_authorization_expiry());
         let wrong_kind = PublicationKey::Audio(publication_id.publication_id());
         assert!(
             connection
