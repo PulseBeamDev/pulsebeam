@@ -400,7 +400,7 @@ async fn exchange(enrolled: bool) -> Result<()> {
             pulsebeam_runtime::time::sleep(Duration::from_millis(10)).await;
         }
         ensure!(!discovered(&sender_a));
-        let data_a = DataLeg::open(&a, &sender_b, TOPIC, DataDelivery::Latest)?;
+        let mut data_a = DataLeg::open(&a, &sender_b, TOPIC, DataDelivery::Latest)?;
         while !discovered(&sender_a) {
             pulsebeam_runtime::time::sleep(Duration::from_millis(10)).await;
         }
@@ -419,7 +419,7 @@ async fn exchange(enrolled: bool) -> Result<()> {
             pulsebeam_runtime::time::sleep(Duration::from_millis(10)).await;
         }
         ensure!(observed(&*low()?, 2).is_none());
-        let data_b = DataLeg::open(&b, &sender_a, TOPIC, DataDelivery::Latest)?;
+        let mut data_b = DataLeg::open(&b, &sender_a, TOPIC, DataDelivery::Latest)?;
         pulsebeam_runtime::try_join!(data_a.ready(), data_b.ready())?;
         let data = DualStackData {
             pair_a,
@@ -472,8 +472,8 @@ async fn exchange(enrolled: bool) -> Result<()> {
         const BOTH: &[u8] = b"one upstream copy, two local receivers";
         data.data_a.sender.send(BOTH.to_vec()).await?;
         pulsebeam_runtime::try_join!(
-            received(&fanout, &data.sender_a, BOTH),
-            received(&data.data_b.receiver, &data.sender_a, BOTH)
+            received(&fanout, &data.sender_a, &data.data_b.publication, BOTH),
+            data.data_b.received(&data.sender_a, BOTH)
         )?;
         data.data_b.receiver.close().await?;
         let operator = left.fabric().context("missing trusted Fabric control")?;
@@ -515,7 +515,7 @@ async fn exchange(enrolled: bool) -> Result<()> {
             ensure!(up.authorized && up.connected && up.withdrawal.is_none());
             let probe = format!("replacement session, continuing output {round}").into_bytes();
             data.data_a.sender.send(probe.clone()).await?;
-            received(&fanout, &data.sender_a, &probe).await?;
+            received(&fanout, &data.sender_a, &data.data_b.publication, &probe).await?;
         }
         pulsebeam_runtime::try_join!(data.data_a.receiver.close(), fanout.close())?;
         while !idle()? || low()?.declarations().supply(reverse).is_some() {

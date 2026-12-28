@@ -1,4 +1,4 @@
-//! Real dual-stack UDP and isolated ICE-TCP SDK/application witnesses.
+//! Real dual-stack SDK witnesses for UDP, isolated ICE-TCP and Native ICE-TCP with Lite UDP.
 use super::*;
 use crate::SocketBinding;
 use anyhow::{anyhow, bail, ensure};
@@ -46,18 +46,18 @@ impl Protocol {
 
 #[derive(Clone, Copy)]
 enum DataWitness {
-    LiveUdp,
+    WithLite(Protocol),
     ReliableUdp { split: bool },
-    LiveTcp,
+    TcpOnly,
 }
 
 impl DataWitness {
     fn needs_migration(self) -> bool {
-        matches!(self, Self::LiveUdp | Self::LiveTcp)
+        matches!(self, Self::WithLite(_) | Self::TcpOnly)
     }
 
     fn checks_fresh_reconnect(self) -> bool {
-        matches!(self, Self::ReliableUdp { split: false } | Self::LiveTcp)
+        matches!(self, Self::ReliableUdp { split: false } | Self::TcpOnly)
     }
 
     fn split_workers(self) -> bool {
@@ -66,14 +66,15 @@ impl DataWitness {
 
     fn protocol(self) -> Protocol {
         match self {
-            Self::LiveUdp | Self::ReliableUdp { .. } => Protocol::Udp,
-            Self::LiveTcp => Protocol::Tcp,
+            Self::WithLite(protocol) => protocol,
+            Self::ReliableUdp { .. } => Protocol::Udp,
+            Self::TcpOnly => Protocol::Tcp,
         }
     }
 
     fn topic_mode(self) -> DataDelivery {
         match self {
-            Self::LiveUdp | Self::LiveTcp => DataDelivery::Latest,
+            Self::WithLite(_) | Self::TcpOnly => DataDelivery::Latest,
             Self::ReliableUdp { .. } => DataDelivery::Reliable,
         }
     }
@@ -108,20 +109,23 @@ fn constrain_answer(
     answer: &str,
     family: Family,
     port: u16,
-    protocol: Protocol,
+    witness: DataWitness,
 ) -> Result<(String, AnswerEvidence)> {
+    let protocol = witness.protocol();
+    let mixed = matches!(witness, DataWitness::WithLite(Protocol::Tcp));
     let mut candidates = Vec::new();
+    let mut lite_udp = Vec::new();
     let mut filtered = Vec::new();
     for line in answer.split("\r\n") {
         if line.starts_with("a=candidate:") {
             let fields: Vec<_> = line.split_ascii_whitespace().collect();
+            let transport = fields.get(2).context("candidate transport missing")?;
+            let for_lite = mixed && transport.eq_ignore_ascii_case("udp");
             ensure!(
-                fields
-                    .get(2)
-                    .is_some_and(|p| p.eq_ignore_ascii_case(protocol.as_str())),
+                for_lite || transport.eq_ignore_ascii_case(protocol.as_str()),
                 "server advertised an unexpected transport"
             );
-            if protocol == Protocol::Tcp {
+            if !for_lite && protocol == Protocol::Tcp {
                 ensure!(
                     fields.windows(2).any(|pair| pair == ["tcptype", "passive"]),
                     "server ICE-TCP candidate is not passive"
@@ -142,6 +146,12 @@ fn constrain_answer(
                 ip.is_loopback() && candidate_port == port,
                 "unusable or unexpected advertised candidate: {address}"
             );
+            // Lite requires advertised UDP addresses. Only the Native SDK
+            // answer is narrowed to the selected TCP family in a mixed run.
+            if for_lite {
+                lite_udp.push(address);
+                continue;
+            }
             candidates.push(address);
             if Family::of(ip) != family {
                 continue;
@@ -152,8 +162,14 @@ fn constrain_answer(
     for required in [Family::V4.address(port), Family::V6.address(port)] {
         ensure!(
             candidates.contains(&required),
-            "actual server answer lacks required candidate {required}"
+            "actual server answer lacks required {protocol:?} candidate {required}"
         );
+        if mixed {
+            ensure!(
+                lite_udp.contains(&required),
+                "missing Lite UDP candidate {required}"
+            );
+        }
     }
     let route = answer
         .lines()
@@ -208,7 +224,7 @@ impl AsyncHttpClient for FamilyHttp {
                 .and_then(Value::as_str)
                 .context("native HTTP answer missing")?;
             let (filtered, evidence) =
-                constrain_answer(answer, self.family, self.port, self.witness.protocol())?;
+                constrain_answer(answer, self.family, self.port, self.witness)?;
             *body
                 .get_mut("answer")
                 .context("native HTTP answer missing")? = Value::String(filtered);
@@ -227,6 +243,53 @@ struct SelectedPair {
     remote: SocketAddr,
 }
 
+fn statistics_records(report: &Value) -> Result<Vec<&Value>> {
+    match report {
+        Value::Array(records) => Ok(records.iter().collect()),
+        Value::Object(records) => Ok(records.values().collect()),
+        _ => bail!("statistics report is not a collection"),
+    }
+}
+
+fn transport_progress(agent: &Agent, family: &str) -> Result<()> {
+    let statistics = agent.statistics();
+    let snapshot = statistics.borrow();
+    let stats = snapshot.as_ref().context("missing Native statistics")?;
+    let report: Value = serde_json::from_slice(&stats.report_json)?;
+    let records = statistics_records(&report)?;
+    for row in &records {
+        if row["kind"] == "video" && (row["type"] == "inbound-rtp" || row["type"] == "outbound-rtp")
+        {
+            tracing::info!(
+                family, stats.generation, stats.timestamp_us,
+                direction = %row["type"], mid = %row["mid"], ssrc = %row["ssrc"],
+                sent = %row["packetsSent"], received = %row["packetsReceived"],
+                lost = %row["packetsLost"], frames = %row["framesReceived"],
+                encoded = %row["framesEncoded"], decoded = %row["framesDecoded"],
+                dropped = %row["framesDropped"], pli = %row["pliCount"], nack = %row["nackCount"],
+                "Native video progress"
+            );
+        }
+    }
+    let channels: Vec<_> = records
+        .into_iter()
+        .filter(|row| row["type"] == "data-channel")
+        .map(|row| {
+            serde_json::json!({
+                "id": row["dataChannelIdentifier"],
+                "state": row["state"],
+                "sent": row["messagesSent"],
+                "received": row["messagesReceived"],
+                "bytesSent": row["bytesSent"],
+                "bytesReceived": row["bytesReceived"],
+            })
+        })
+        .collect();
+    let channels = Value::Array(channels);
+    tracing::info!(family, stats.generation, stats.timestamp_us, %channels, "Native DATA progress");
+    Ok(())
+}
+
 fn selected_pair(
     stats: &NativeStatistics,
     generation: u64,
@@ -239,11 +302,7 @@ fn selected_pair(
     );
     let report: Value =
         serde_json::from_slice(&stats.report_json).context("invalid statistics JSON")?;
-    let records: Vec<&Value> = match &report {
-        Value::Array(records) => records.iter().collect(),
-        Value::Object(records) => records.values().collect(),
-        _ => bail!("statistics report is not a collection"),
-    };
+    let records = statistics_records(&report)?;
     let find = |id: &str| -> Result<&Value> {
         let matches: Vec<_> = records
             .iter()
@@ -348,12 +407,14 @@ async fn publisher_ready(sender: &DataPublication) -> Result<()> {
 struct DataLeg {
     sender: DataPublication,
     receiver: DataReceiver,
+    publication: String,
 }
 
 impl DataLeg {
     fn open(agent: &Agent, remote: &str, topic: &str, mode: DataDelivery) -> Result<Self> {
         Ok(Self {
             sender: agent.data(topic.into(), mode)?.publish()?,
+            publication: String::new(),
             receiver: agent
                 .room(ROOM.into())?
                 .participant(remote.into())?
@@ -362,11 +423,78 @@ impl DataLeg {
         })
     }
 
-    async fn ready(&self) -> Result<()> {
+    async fn exchange_maximum(
+        &self,
+        other: &Self,
+        sender_a: &str,
+        sender_b: &str,
+        protocol: Protocol,
+    ) -> Result<()> {
+        use pulsebeam_agent_native::agent_core::message::MAX_BYTES;
+        let mode = self.sender.state().delivery;
+        ensure!(other.sender.state().delivery == mode);
+        // Distinguish topics, directions and fragment offsets, even at the record limit.
+        let base = match mode {
+            DataDelivery::Latest => 0x1000_0000_u32,
+            DataDelivery::Reliable => 0x2000_0000,
+            DataDelivery::Unreliable => 0x3000_0000,
+        };
+        let bytes = |start: u32| {
+            (start..)
+                .flat_map(u32::to_be_bytes)
+                .take(MAX_BYTES)
+                .collect::<Vec<_>>()
+        };
+        let from_a = bytes(base);
+        let from_b = bytes(base | 0x8000_0000);
+        let started = Instant::now();
+        let elapsed = || Instant::now().saturating_duration_since(started);
+        tracing::info!(?protocol, ?mode, to_ipv4 = %self.publication, to_ipv6 = %other.publication, "starting maximum DATA exchange");
+        let send = async |leg: &Self, family, bytes: &[u8]| {
+            leg.sender.send(bytes.to_vec()).await?;
+            tracing::info!(?protocol, ?mode, family, elapsed = ?elapsed(), "maximum DATA send accepted");
+            anyhow::Ok(())
+        };
+        let receive = async |leg: &Self, family, sender: &str, bytes: &[u8]| {
+            leg.received(sender, bytes).await.with_context(|| {
+                format!(
+                    "{protocol:?} {mode:?} DATA at {family} after {:?}",
+                    elapsed()
+                )
+            })?;
+            tracing::info!(?protocol, ?mode, family, elapsed = ?elapsed(), "maximum DATA delivered");
+            anyhow::Ok(())
+        };
+        pulsebeam_runtime::try_join!(send(self, "IPv4", &from_a), send(other, "IPv6", &from_b))
+            .with_context(|| format!("send maximum {mode:?} DATA"))?;
+        pulsebeam_runtime::try_join!(
+            receive(other, "IPv6", sender_a, &from_a),
+            receive(self, "IPv4", sender_b, &from_b),
+        )
+        .with_context(|| format!("receive maximum {mode:?} DATA"))?;
+        tracing::info!(
+            ?protocol,
+            ?mode,
+            bytes = MAX_BYTES,
+            "EXERCISED maximum DATA in both directions"
+        );
+        Ok(())
+    }
+
+    async fn received(&self, sender: &str, expected: &[u8]) -> Result<()> {
+        received(&self.receiver, sender, &self.publication, expected).await
+    }
+
+    async fn ready(&mut self) -> Result<()> {
         pulsebeam_runtime::try_join!(
             publisher_ready(&self.sender),
             receiver_ready(&self.receiver)
         )?;
+        self.publication = self
+            .receiver
+            .state()
+            .source_track_id
+            .context("installed DATA source missing")?;
         Ok(())
     }
 }
@@ -431,7 +559,12 @@ async fn ready(
     }
 }
 
-fn recipient_payload(event: &DataEvent, sender: &str, expected: &[u8]) -> Result<()> {
+fn recipient_payload(
+    event: &DataEvent,
+    sender: &str,
+    publication: &str,
+    expected: &[u8],
+) -> Result<()> {
     let DataEvent::Message {
         participant_id,
         publication_id,
@@ -439,10 +572,13 @@ fn recipient_payload(event: &DataEvent, sender: &str, expected: &[u8]) -> Result
         ..
     } = event
     else {
-        bail!("expected a complete DATA unit");
+        bail!("expected a complete DATA unit, received {event:?}");
     };
     ensure!(
-        participant_id == sender && !publication_id.is_empty() && data == expected,
+        participant_id == sender
+            && !publication.is_empty()
+            && publication_id == publication
+            && data == expected,
         "recipient application sender/publication/payload mismatch"
     );
     Ok(())
@@ -497,11 +633,16 @@ fn retired(connection: &ConnectionState, has_statistics: bool) -> Result<()> {
     Ok(())
 }
 
-async fn received(receiver: &DataReceiver, sender: &str, expected: &[u8]) -> Result<()> {
+async fn received(
+    receiver: &DataReceiver,
+    sender: &str,
+    publication: &str,
+    expected: &[u8],
+) -> Result<()> {
     let DataUpdate::Event { event } = receiver.next().await? else {
         bail!("DATA receiver closed before delivery");
     };
-    recipient_payload(&event, sender, expected)?;
+    recipient_payload(&event, sender, publication, expected)?;
     tracing::info!(
         bytes = expected.len(),
         "EXERCISED recipient application DATA unit"
@@ -547,8 +688,8 @@ impl DualStackData {
             self.data_b.sender.send(B_TO_A.to_vec()),
         )?;
         pulsebeam_runtime::try_join!(
-            received(&self.data_b.receiver, &self.sender_a, A_TO_B),
-            received(&self.data_a.receiver, &self.sender_b, B_TO_A),
+            self.data_b.received(&self.sender_a, A_TO_B),
+            self.data_a.received(&self.sender_b, B_TO_A),
         )?;
         Ok(())
     }
@@ -583,8 +724,8 @@ async fn connect_data(
     })
     .await
     .context("dual-stack connection or selected-pair deadline")??;
-    let data_a = DataLeg::open(a, &sender_b, TOPIC, mode)?;
-    let data_b = DataLeg::open(b, &sender_a, TOPIC, mode)?;
+    let mut data_a = DataLeg::open(a, &sender_b, TOPIC, mode)?;
+    let mut data_b = DataLeg::open(b, &sender_a, TOPIC, mode)?;
     let remaining = CONNECT.saturating_sub(Instant::now().saturating_duration_since(started));
     pulsebeam_runtime::time::timeout(remaining, async {
         pulsebeam_runtime::try_join!(data_a.ready(), data_b.ready())
@@ -633,7 +774,10 @@ async fn move_and_rollback(
         .await
         .err()
         .context("expired placement was adopted")?;
-    ensure!(expired.kind() == std::io::ErrorKind::TimedOut);
+    ensure!(
+        expired.kind() == std::io::ErrorKind::TimedOut,
+        "service {id} on worker {source} did not roll back: {expired}"
+    );
     ensure!(control.wait_for_snapshot(observed).await? == (source, 1));
     control
         .move_service(id, destination, Instant::now() + DELIVERY)
@@ -657,7 +801,6 @@ async fn witness(
     lite_endpoint: Option<(&str, rustls::pki_types::CertificateDer<'static>)>,
 ) -> Result<()> {
     let protocol = candidate.protocol();
-    let mode = candidate.topic_mode();
     let data = connect_data(a, b, port, candidate).await?;
     let DualStackData {
         pair_a,
@@ -698,10 +841,10 @@ async fn witness(
             let rtc_probe = async {
                 const PROBE: &[u8] = b"RTC DATA alongside Lite video";
                 data_a.sender.send(PROBE.to_vec()).await?;
-                received(&data_b.receiver, sender_a, PROBE).await
+                data_b.received(sender_a, PROBE).await
             };
             let (handle, (rtc, _)) = active.as_ref().context("missing live endpoint observations")?;
-            let relocate = async {
+            let select_publisher = async {
                 let lite = handle.wait_for_snapshot(|snapshot| {
                     snapshot.workers.iter().flat_map(|worker| {
                         worker.services.iter().map(move |service| (worker.worker, service))
@@ -709,23 +852,26 @@ async fn witness(
                         && !rtc.iter().any(|(id, _)| *id == service.id))
                     .map(|(worker, service)| (service.id, worker))
                 }).await?;
-                move_and_rollback(handle, lite).await
+                anyhow::Ok(move_and_rollback(handle, lite))
             };
-            Box::pin(lite::witness(endpoint, certificate.as_ref(), rtc_probe, relocate)).await?;
+            Box::pin(lite::witness(endpoint, certificate.as_ref(), a, b, rtc_probe, select_publisher)).await?;
         }
-        let lossy = if matches!(candidate, DataWitness::LiveUdp) {
-            const LOSSY_TOPIC: &str = "dual-stack-lossy";
-            let leg_a = DataLeg::open(a, sender_b, LOSSY_TOPIC, DataDelivery::Unreliable)?;
-            let leg_b = DataLeg::open(b, sender_a, LOSSY_TOPIC, DataDelivery::Unreliable)?;
-            tracing::info!("waiting for both Lossy DATA routes before migration");
-            pulsebeam_runtime::try_join!(
-                async { leg_a.ready().await.context("IPv4 Lossy DATA route") },
-                async { leg_b.ready().await.context("IPv6 Lossy DATA route") },
-            )?;
-            Some((leg_a, leg_b))
-        } else {
-            None
-        };
+        let mut siblings = Vec::new();
+        for (topic, delivery) in [
+            ("dual-stack-lossy", DataDelivery::Unreliable),
+            ("dual-stack-ordered", DataDelivery::Reliable),
+        ] {
+            if !candidate.needs_migration()
+                || (delivery == DataDelivery::Reliable && !matches!(candidate, DataWitness::TcpOnly))
+            {
+                continue;
+            }
+            let mut leg_a = DataLeg::open(a, sender_b, topic, delivery)?;
+            let mut leg_b = DataLeg::open(b, sender_a, topic, delivery)?;
+            pulsebeam_runtime::try_join!(leg_a.ready(), leg_b.ready())
+                .with_context(|| format!("{delivery:?} DATA routes before migration"))?;
+            siblings.push((leg_a, leg_b));
+        }
         if let Some((migration, (endpoints, publications))) = active {
             let during_a = b"IPv4 application delivery during endpoint handoff";
             let during_b = b"IPv6 application delivery during endpoint handoff";
@@ -740,59 +886,30 @@ async fn witness(
                 },
                 async {
                     data_a.sender.send(during_a.to_vec()).await?;
-                    received(&data_b.receiver, sender_a, during_a).await?;
+                    data_b.received(sender_a, during_a).await?;
                     tracing::info!(?protocol, "EXERCISED IPv4-to-IPv6 delivery during handoff");
                     anyhow::Ok(())
                 },
                 async {
                     data_b.sender.send(during_b.to_vec()).await?;
-                    received(&data_a.receiver, sender_b, during_b).await?;
+                    data_a.received(sender_b, during_b).await?;
                     tracing::info!(?protocol, "EXERCISED IPv6-to-IPv4 delivery during handoff");
                     anyhow::Ok(())
                 },
             )?;
         }
-        let size = if matches!(candidate, DataWitness::ReliableUdp { .. }) {
-            pulsebeam_agent_native::agent_core::message::MAX_BYTES
-        } else {
-1024
-        };
-        let max_a = vec![0x5a; size];
-        let max_b = vec![0xa5; size];
-        pulsebeam_runtime::try_join!(
-            data_a.sender.send(max_a.clone()),
-            data_b.sender.send(max_b.clone()),
-        )
-        .context("send DATA boundary payload on the selected pair")?;
-        pulsebeam_runtime::try_join!(
-            received(&data_b.receiver, sender_a, &max_a),
-            received(&data_a.receiver, sender_b, &max_b)
-        )
-        .context("receive DATA boundary payload on both families")?;
-        if let Some((leg_a, leg_b)) = &lossy {
-            pulsebeam_runtime::try_join!(
-                leg_a.sender.send(max_a.to_vec()),
-                leg_b.sender.send(max_b.to_vec()),
-            )
-            .context("send maximum-fragment Lossy DATA")?;
-            pulsebeam_runtime::try_join!(
-                received(&leg_b.receiver, sender_a, &max_a),
-                received(&leg_a.receiver, sender_b, &max_b),
-            )
-            .context("receive maximum-fragment Lossy DATA")?;
-            tracing::info!("EXERCISED capped maximum-fragment Lossy DATA on both families");
+        data_a.exchange_maximum(data_b, sender_a, sender_b, protocol).await?;
+        for (leg_a, leg_b) in &siblings {
+            leg_a.exchange_maximum(leg_b, sender_a, sender_b, protocol).await?;
         }
         if migration.is_some() {
             tracing::info!(
                 "EXERCISED independent publication and endpoint moves and fresh delivery on both families"
             );
-        } else {
-            tracing::info!(
-                split_workers = candidate.split_workers(),
-                ?mode,
-                bytes = size,
-                "EXERCISED DATA boundary payload on the selected pair"
-            );
+        }
+        if matches!(candidate, DataWitness::TcpOnly) {
+            lite::verify_tcp_playback(b, a).await.context("ICE-TCP Native playback")?;
+            tracing::info!("EXERCISED Native Opus and H.264 over IPv6 to IPv4 ICE-TCP");
         }
         pulsebeam_runtime::try_join!(
             ready(a, pair_a.remote, Some(pair_a), protocol),
@@ -809,7 +926,17 @@ async fn witness(
         anyhow::Ok(())
     })
     .await
-    .context("FAILED: 30s bidirectional application payload/live-family deadline")??;
+    .context("FAILED: 30s bidirectional application payload/live-family deadline")
+    .and_then(|result| result)
+    .inspect_err(|_| {
+        // A successful send means local admission, not fragment delivery.
+        // Use the last sampled counters without waiting past the deadline.
+        for (agent, family) in [(a, "IPv4"), (b, "IPv6")] {
+            if let Err(error) = transport_progress(agent, family) {
+                tracing::warn!(family, %error, "Native transport statistics unavailable");
+            }
+        }
+    })?;
     tracing::info!(
         protocol = ?protocol, "EXERCISED concurrent real IPv4/IPv6 selected pairs, DTLS/SCTP, bidirectional recipient application probes"
     );
@@ -825,8 +952,17 @@ async fn spawn_peers(
 ) -> Result<()> {
     for (family, name) in [(Family::V4, "v4"), (Family::V6, "v6")] {
         let (answer, evidence) = watch::channel(None);
+        let mut settings = config(endpoint, name)?;
+        if matches!(
+            (witness, family),
+            (DataWitness::WithLite(_) | DataWitness::TcpOnly, Family::V6)
+        ) {
+            settings.media.audio_input =
+                pulsebeam_agent_native::AudioInput::EncodedOpus { channels: 1 };
+            settings.media.video_input = pulsebeam_agent_native::VideoInput::EncodedH264;
+        }
         let agent = Agent::spawn(
-            config(endpoint, name)?,
+            settings,
             Host::new(Box::new(FamilyHttp {
                 client: reqwest::Client::new(),
                 family,
@@ -877,7 +1013,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
         let mut options = pulsebeam_udp::BindOptions::new(addr);
         options.reuse_port = true;
         options.max_datagram_bytes = pulsebeam_udp::MAX_DATAGRAM_BYTES;
-        if protocol == Protocol::Udp {
+        if !matches!(candidate, DataWitness::TcpOnly) {
             options.nonfragmenting_max_datagram_bytes =
                 std::num::NonZeroU16::new(PROTECTED_UDP_CEILING);
         }
@@ -918,12 +1054,15 @@ async fn run(candidate: DataWitness) -> Result<()> {
     } else {
         None
     };
-    let builder = match protocol {
-        Protocol::Udp => builder.udp_only(),
-        Protocol::Tcp => builder.tcp_only(),
+    let builder = match candidate {
+        DataWitness::WithLite(Protocol::Tcp) => builder,
+        DataWitness::TcpOnly => builder.tcp_only(),
+        DataWitness::WithLite(Protocol::Udp) | DataWitness::ReliableUdp { .. } => {
+            builder.udp_only()
+        }
     };
     let shutdown = CancellationToken::new();
-    let placement = if matches!(candidate, DataWitness::LiveUdp) {
+    let placement = if matches!(candidate, DataWitness::WithLite(_)) {
         let tls = placement::tls()?;
         let https = TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("https://{}", https.local_addr()?);
@@ -933,6 +1072,8 @@ async fn run(candidate: DataWitness) -> Result<()> {
         None
     };
     let advertised = builder.advertised_udp_addrs()?;
+    #[cfg(target_os = "linux")]
+    let host = pulsebeam_runtime::testing::thread_scheduling();
     let mut node = pulsebeam_runtime::task::spawn_local(builder.run_bound(
         ClientUdp {
             sockets,
@@ -972,6 +1113,15 @@ async fn run(candidate: DataWitness) -> Result<()> {
                 node_observed = true;
                 bail!("production node exited before qualification: {result:?}");
             }
+        }
+        // Only traffic proves the node has finished starting on this shared executor.
+        #[cfg(target_os = "linux")]
+        {
+            let current = pulsebeam_runtime::testing::thread_scheduling();
+            ensure!(
+                current == host,
+                "node changed host scheduling: {host:?} -> {current:?}"
+            );
         }
         let original = answer_routes(&answers, port)?;
 let [a,b]=original.map(|address|address.socket);
@@ -1052,8 +1202,13 @@ ensure!((a!=b)==candidate.split_workers(),"unexpected socket assignment: {a:?}, 
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn concurrent_dual_stack_sdk_payloads() -> Result<()> {
+    let protocol = match std::env::var("PULSEBEAM_NATIVE_ICE_PROTOCOL").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("udp") => Protocol::Udp,
+        Ok("tcp") => Protocol::Tcp,
+        _ => bail!("PULSEBEAM_NATIVE_ICE_PROTOCOL must be udp or tcp"),
+    };
     pulsebeam_runtime::task::LocalSet::new()
-        .run_until(run(DataWitness::LiveUdp))
+        .run_until(run(DataWitness::WithLite(protocol)))
         .await
 }
 
@@ -1074,14 +1229,15 @@ async fn split_worker_dual_stack_ordered_sdk_payloads() -> Result<()> {
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn concurrent_dual_stack_tcp_sdk_payloads() -> Result<()> {
     pulsebeam_runtime::task::LocalSet::new()
-        .run_until(run(DataWitness::LiveTcp))
+        .run_until(run(DataWitness::TcpOnly))
         .await
 }
 
 #[test]
 fn answer_evidence_rejects_missing_family_and_preserves_non_candidates() -> Result<()> {
     let answer = "v=0\r\na=ice-ufrag:redacted\r\na=candidate:1 1 udp 1 127.0.0.1 9000 typ host\r\na=candidate:2 1 udp 1 ::1 9000 typ host\r\n";
-    let (filtered, _) = constrain_answer(answer, Family::V6, 9000, Protocol::Udp)?;
+    let udp = DataWitness::WithLite(Protocol::Udp);
+    let (filtered, _) = constrain_answer(answer, Family::V6, 9000, udp)?;
     ensure!(
         filtered == "v=0\r\na=ice-ufrag:redacted\r\na=candidate:2 1 udp 1 ::1 9000 typ host\r\n",
         "non-candidate SDP changed"
@@ -1093,10 +1249,33 @@ fn answer_evidence_rejects_missing_family_and_preserves_non_candidates() -> Resu
         filtered,
     ] {
         ensure!(
-            constrain_answer(&invalid, Family::V6, 9000, Protocol::Udp).is_err(),
+            constrain_answer(&invalid, Family::V6, 9000, udp).is_err(),
             "invalid advertisement accepted"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn mixed_answer_requires_both_families_per_transport_but_only_passes_native_tcp() -> Result<()> {
+    let udp = "a=candidate:1 1 udp 1 127.0.0.1 9000 typ host\r\na=candidate:2 1 udp 1 ::1 9000 typ host\r\n";
+    let tcp = udp
+        .replace("udp", "tcp")
+        .replace("host", "host tcptype passive");
+    let answer = format!("{udp}{tcp}");
+    let mixed = DataWitness::WithLite(Protocol::Tcp);
+    let (filtered, _) = constrain_answer(&answer, Family::V6, 9000, mixed)?;
+    assert_eq!(
+        filtered,
+        "a=candidate:2 1 tcp 1 ::1 9000 typ host tcptype passive\r\n"
+    );
+    for line in answer.lines() {
+        let missing = answer.replace(line, "");
+        assert!(constrain_answer(&missing, Family::V6, 9000, mixed).is_err());
+    }
+    let active = answer.replace("passive", "active");
+    assert!(constrain_answer(&active, Family::V6, 9000, mixed).is_err());
+    assert!(constrain_answer(&answer, Family::V6, 9000, DataWitness::TcpOnly).is_err());
     Ok(())
 }
 
@@ -1109,7 +1288,7 @@ fn qualification_rejects_missing_payload_sequential_peers_and_unretired_graphs()
         to: 1,
     };
     ensure!(
-        recipient_payload(&gap, "v4", A_TO_B).is_err(),
+        recipient_payload(&gap, "v4", "publication", A_TO_B).is_err(),
         "gap without a complete DATA unit qualified"
     );
     let message = DataEvent::Message {
@@ -1120,13 +1299,17 @@ fn qualification_rejects_missing_payload_sequential_peers_and_unretired_graphs()
         participant_id: "v4".into(),
         data: A_TO_B.to_vec(),
     };
-    recipient_payload(&message, "v4", A_TO_B)?;
+    recipient_payload(&message, "v4", "publication", A_TO_B)?;
     ensure!(
-        recipient_payload(&message, "v6", A_TO_B).is_err(),
+        recipient_payload(&message, "v4", "replacement", A_TO_B).is_err(),
+        "different publication from the same sender qualified"
+    );
+    ensure!(
+        recipient_payload(&message, "v6", "publication", A_TO_B).is_err(),
         "wrong sender qualified"
     );
     ensure!(
-        recipient_payload(&message, "v4", B_TO_A).is_err(),
+        recipient_payload(&message, "v4", "publication", B_TO_A).is_err(),
         "wrong payload qualified"
     );
     live_generation(&ConnectionState::Connected, Some(1), 1)?;

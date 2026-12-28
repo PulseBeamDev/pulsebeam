@@ -56,8 +56,11 @@ fn init() {
     );
     let subscriber = tracing_subscriber::fmt().with_test_writer();
     #[cfg(feature = "transport-conformance")]
-    let subscriber =
-        subscriber.with_env_filter("warn,pulsebeam::node=info,pulsebeam::ice_tcp=debug");
+    let subscriber = subscriber.with_env_filter(concat!(
+        "warn,pulsebeam::node=info,pulsebeam::ice_tcp=debug,",
+        "pulsebeam::participant::core::native_data=debug,",
+        "pulsebeam::participant::direct_rtp::selected=debug",
+    ));
     #[cfg(not(feature = "transport-conformance"))]
     let subscriber = subscriber.with_max_level(tracing::Level::DEBUG);
     let _ = subscriber.try_init();

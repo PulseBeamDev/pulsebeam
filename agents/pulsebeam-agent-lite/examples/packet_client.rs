@@ -251,31 +251,47 @@ impl Encoded {
     }
 }
 
-/// First independent frame of a single-target H.264 source. Pass each result
-/// to Sender::submit and keep it on WouldBlock before advancing the iterator.
-pub fn keyframe(
+/// Single-target H.264 with each inter picture referencing the preceding
+/// picture. Keep the publisher and logical packet sequence across frames.
+/// Retain a refused payload before advancing the iterator.
+pub fn h264_frame(
+    writer: &mut descriptor::Publisher,
+    sequence: u32,
     budget: PacketBudget,
     timestamp: u32,
+    entry: bool,
     annex_b: Vec<u8>,
-) -> Result<impl Iterator<Item = Result<RtpPayload, descriptor::WriteError>>, &'static str> {
+) -> Result<impl Iterator<Item = Result<RtpPayload, descriptor::WriteError>> + '_, &'static str> {
     let packets = H264::new(budget)
         .ok_or("insufficient H.264 payload budget")?
-        .packetize(0, timestamp, annex_b)
+        .packetize(sequence, timestamp, annex_b)
         .map_err(|_| "invalid access unit")?;
-    let template = FrameDependencyTemplate {
+    let independent = FrameDependencyTemplate {
         dtis: [DecodeTargetIndication::Switch].into_iter().collect(),
         ..Default::default()
     };
-    let facts = DependencyDescriptor {
-        frame_dependencies: template.clone(),
-        attached_structure: Some(Box::new(TemplateDependencyStructure {
-            decode_target_count: 1,
-            templates: [template].into_iter().collect(),
-            ..Default::default()
-        })),
+    let dependent = FrameDependencyTemplate {
+        dtis: [DecodeTargetIndication::Required].into_iter().collect(),
+        frame_diffs: [1].into_iter().collect(),
         ..Default::default()
     };
-    let mut writer = descriptor::Publisher::new(0);
+    let facts = DependencyDescriptor {
+        template_id: u8::from(!entry),
+        frame_number: writer.next_frame(),
+        frame_dependencies: if entry {
+            independent.clone()
+        } else {
+            dependent.clone()
+        },
+        attached_structure: entry.then(|| {
+            Box::new(TemplateDependencyStructure {
+                decode_target_count: 1,
+                templates: [independent, dependent].into_iter().collect(),
+                ..Default::default()
+            })
+        }),
+        ..Default::default()
+    };
     Ok(packets.map(move |packet| {
         let dd = writer.write(&packet, packet.first.then_some(&facts))?;
         Ok(RtpPayload {
@@ -413,11 +429,11 @@ impl Pictures {
         &mut self,
         at: Instant,
         released: Option<Released>,
-    ) -> Result<Option<h264::AccessUnit>, Discontinuity> {
+    ) -> Result<Option<(DependencyDescriptor, h264::AccessUnit)>, Discontinuity> {
         let Some(picture) = self.assemble(at, released)? else {
             return Ok(None);
         };
-        let [frame] = picture.frames.as_slice() else {
+        let Ok([frame]) = <[_; 1]>::try_from(picture.frames) else {
             return Err(Discontinuity::Conflict);
         };
         let mut decoder = h264::Depacketizer::new();
@@ -427,7 +443,7 @@ impl Pictures {
                 .push(part.as_ref(), i == 0, fragments.peek().is_none())
                 .map_err(|_| Discontinuity::Conflict)?
             {
-                return Ok(Some(unit));
+                return Ok(Some((frame.start, unit)));
             }
         }
         Err(Discontinuity::Conflict)
