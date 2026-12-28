@@ -127,7 +127,7 @@ proof fn physical_lifecycle<I>(i: I, received: I, occupied: bool, applied: bool)
             Edit::Finish(received, applied), false) is Refused,
         decide(Some(Physical { incarnation: i, phase: Phase::InFlight }), Edit::Finish(i, false), false)
             == Step::Set(Physical { incarnation: i, phase: Phase::Failed }),
-        decide(Some(Physical { incarnation: i, phase: Phase::Failed }), Edit::Retry, false)
+        decide(Some(Physical { incarnation: i, phase: Phase::Failed }), Edit::Queue, false)
             == Step::Set(Physical { incarnation: i, phase: Phase::Queued }),
         decide(Some(Physical { incarnation: i, phase: Phase::Failed }), Edit::Finish(i, true), false)
             is Refused,

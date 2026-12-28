@@ -787,7 +787,6 @@ impl ControllerActor {
         self.terminate_incarnation(
             endpoint.participant,
             meta,
-            None,
             ConnectionEnd::Replaced(Some(successor.connection)),
         );
         Ok(receiver)

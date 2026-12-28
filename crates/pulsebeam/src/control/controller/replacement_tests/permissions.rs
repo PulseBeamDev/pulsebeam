@@ -506,7 +506,7 @@ fn selector_viewer(
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-async fn replacing_whip_with_different_names_withdraws_a_completed_selector_match() {
+async fn closing_one_whip_withdraws_only_its_completed_selector_match() {
     use pulsebeam_proto::state::{self as wire, control_selector_page_result::Outcome, datagram};
     let (mut actor, _receivers) = actor_with_receivers(1);
     let room = RoomId::new("sdp-scope").unwrap();
@@ -573,7 +573,9 @@ async fn replacing_whip_with_different_names_withdraws_a_completed_selector_matc
     let before = page(&mut actor, 1);
     assert_eq!(before.total, 1);
     publish(&mut actor, connection_id(3), "ambient");
-    let after = page(&mut actor, 2);
+    assert_eq!(page(&mut actor, 2).total, 1);
+    actor.remove_incarnation(writer, connection_id(1));
+    let after = page(&mut actor, 3);
     assert_eq!(after.total, 0);
     assert_ne!(before.cut, after.cut);
 }

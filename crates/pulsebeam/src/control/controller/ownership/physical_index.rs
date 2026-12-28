@@ -59,7 +59,6 @@ pub enum Edit<I> {
     Bind(I),
     Submit,
     Queue,
-    Retry,
     Start,
     Finish(I, bool),
     CancelUnbound,
@@ -99,7 +98,6 @@ spec fn decide<I>(prior: Option<Physical<I>>, edit: Edit<I>, occupied: bool) -> 
         (Some(p), Edit::Submit) if p.phase is Bound => Step::Set(Physical { phase: Phase::Live, ..p }),
         (Some(p), Edit::Queue) if p.phase is Live || p.phase is Failed =>
             Step::Set(Physical { phase: Phase::Queued, ..p }),
-        (Some(p), Edit::Retry) if p.phase is Failed => Step::Set(Physical { phase: Phase::Queued, ..p }),
         (Some(p), Edit::Start) if p.phase is Queued => Step::Set(Physical { phase: Phase::InFlight, ..p }),
         (Some(p), Edit::Finish(i, success)) if p.incarnation == i && p.phase is InFlight =>
             if success { Step::Remove } else { Step::Set(Physical { phase: Phase::Failed, ..p }) },
@@ -120,7 +118,7 @@ fn step<I: Copy + Eq>(prior: Option<Physical<I>>, edit: Edit<I>, occupied: bool)
         (None, Edit::CancelUnbound) => Step::Remove,
         (Some(p @ Physical { phase: Phase::Bound, .. }), Edit::Submit) => Step::Set(Physical { phase: Phase::Live, ..p }),
         (Some(p @ Physical { phase: Phase::Live, .. }), Edit::Queue)
-        | (Some(p @ Physical { phase: Phase::Failed, .. }), Edit::Queue | Edit::Retry) =>
+        | (Some(p @ Physical { phase: Phase::Failed, .. }), Edit::Queue) =>
             Step::Set(Physical { phase: Phase::Queued, ..p }),
         (Some(p @ Physical { phase: Phase::Queued, .. }), Edit::Start) => Step::Set(Physical { phase: Phase::InFlight, ..p }),
         (Some(p @ Physical { phase: Phase::InFlight, .. }), Edit::Finish(incarnation, success)) if p.incarnation == incarnation => {

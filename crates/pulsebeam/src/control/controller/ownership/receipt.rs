@@ -92,6 +92,7 @@ pub(in crate::control) trait LineageTrust: PeerTrust + Send {
         expires_at: u64,
         now: u64,
     ) -> Result<(), Error>;
+    #[cfg(test)]
     fn retire(&mut self, endpoint: EndpointKey, rank: ClaimRank);
     fn is_retired(&self, endpoint: EndpointKey, rank: ClaimRank) -> bool;
 }
@@ -201,6 +202,7 @@ impl LineageTrust for StandaloneTrust {
         Ok(())
     }
 
+    #[cfg(test)]
     fn retire(&mut self, endpoint: EndpointKey, rank: ClaimRank) {
         if let Some(lineage) = self.lineages.get_mut(&(endpoint, rank.lineage())) {
             lineage.retired = true;

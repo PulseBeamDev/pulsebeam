@@ -595,7 +595,6 @@ struct MaterializationWork {
     reply: MaterializationReply,
     ack: oneshot::Receiver<ownership::Incarnation>,
     ready: Poll<Option<ownership::install::Applied<ownership::Incarnation>>>,
-    awaiting_predecessor_cutoff: bool,
     superseded: bool,
     cutoffs: DeleteWaiters,
     started: pulsebeam_runtime::time::Instant,
@@ -1164,7 +1163,7 @@ impl ControllerActor {
             wall_now,
         )?;
         if let Some(endpoint) =
-            endpoint.filter(|&endpoint| !self.candidate_is_newer(endpoint, claim))
+            endpoint.filter(|&endpoint| !self.can_install_connection(endpoint, claim))
         {
             if self.reserved_handoff_connection(endpoint) == Some(claim.connection()) {
                 // The durable handoff can arrive before peer views reflect the predecessor cutoff.
@@ -1178,13 +1177,6 @@ impl ControllerActor {
             self.reserved_handoff_connection(endpoint) != Some(state.connection_id)
         }) {
             return Err(ControllerError::Superseded.into());
-        }
-        if endpoint.is_some_and(|endpoint| {
-            self.materializations.iter().any(|work| {
-                work.awaiting_predecessor_cutoff && work.pending.endpoint() == Some(endpoint)
-            })
-        }) {
-            return Err(ownership::Error::QuiescencePending.into());
         }
         if self.materializations.len() >= MAX_PENDING_MATERIALIZATIONS
             || self.materializations.try_reserve(1).is_err()
@@ -1216,8 +1208,6 @@ impl ControllerActor {
                 return Err(error.into());
             }
         };
-        let live = self.ownership.live_predecessor(&ticket);
-        self.fence_predecessors(&ticket, claim, live);
         self.advance_materializations();
         let lease = &pending.authorization;
         if let Err(error) = self
@@ -1233,8 +1223,7 @@ impl ControllerActor {
             tracing::trace!(target: log::ADMISSION_REFINEMENT,
                 event = "reserved", project = %pending.scope.project,
                 candidate = %pending.connection_id(), socket = pending.transport.socket.index(),
-                transport = %pending.transport, owned = true,
-                predecessor = live.as_ref().map(|prior| tracing::field::display(prior.connection)));
+                transport = %pending.transport, owned = true);
         }
         pending.owned = Some(OwnedMaterialization {
             ticket: ticket.clone(),
@@ -1256,24 +1245,6 @@ impl ControllerActor {
     ) -> Result<ownership::ClaimRank, OwnedAdmissionError> {
         if let Some(receipt) = successor {
             return self.successor_rank(receipt, endpoint, connection, wall_now);
-        }
-        if endpoint.is_some_and(|key| {
-            self.core.registry.get_endpoint(key).is_some()
-                    || self
-                        .materializations
-                        .iter()
-                        .any(|work| work.pending.endpoint() == Some(key))
-                    // A durable handoff reserves the exact candidate, but admission
-                    // still waits for the remote claim to disappear from fresh views.
-                    || (self.reserved_handoff_connection(key) != Some(connection)
-                        && self
-                            .peer_ownership
-                            .highest(key, Instant::now(), |rank| {
-                                !self.peer_lineage_retired(key, rank)
-                            })
-                            .is_some())
-        }) {
-            return Err(ControllerError::Superseded.into());
         }
         Ok(ownership::ClaimRank::root(connection))
     }
@@ -1353,55 +1324,6 @@ impl ControllerActor {
         }
     }
 
-    fn retire_defeated_lineage(
-        &mut self,
-        previous: &crate::control::registry::ParticipantMeta,
-        winner: ownership::ClaimRank,
-    ) {
-        if let (Some(endpoint), Some(previous), Some(trust)) = (
-            previous.endpoint(),
-            previous.claim,
-            self.receipt_trust.as_deref_mut(),
-        ) && previous.lineage() != winner.lineage()
-        {
-            trust.retire(endpoint, previous);
-        }
-    }
-
-    fn fence_predecessors(
-        &mut self,
-        ticket: &ownership::Ticket,
-        winner: ownership::ClaimRank,
-        keep: Option<ownership::Incarnation>,
-    ) {
-        for incarnation in self.ownership.predecessors(ticket) {
-            if keep == Some(incarnation) {
-                continue;
-            }
-            for work in &mut self.materializations {
-                if work.pending.incarnation() == incarnation {
-                    work.superseded = true;
-                }
-            }
-            let previous = self
-                .core
-                .registry
-                .get_incarnation(incarnation.participant, incarnation.connection)
-                .filter(|meta| meta.transport == incarnation.transport)
-                .cloned();
-            if let Some(meta) = previous {
-                self.retire_defeated_lineage(&meta, winner);
-                self.terminate_incarnation(
-                    incarnation.participant,
-                    meta,
-                    None,
-                    ConnectionEnd::Replaced(Some(winner.connection())),
-                );
-            }
-            self.ownership.retry_retirement(incarnation);
-        }
-    }
-
     fn submit_materialization(
         &mut self,
         pending: &PendingMaterialization,
@@ -1426,7 +1348,7 @@ impl ControllerActor {
         }
         if pending
             .endpoint()
-            .is_some_and(|endpoint| !self.candidate_is_newer(endpoint, pending.claim))
+            .is_some_and(|endpoint| !self.can_install_connection(endpoint, pending.claim))
         {
             return Err(ControllerError::Superseded);
         }
@@ -1505,7 +1427,6 @@ impl ControllerActor {
             reply,
             ack,
             ready: Poll::Pending,
-            awaiting_predecessor_cutoff: false,
             superseded: false,
             cutoffs: DeleteWaiters::new(),
             started: pulsebeam_runtime::time::Instant::now(),
@@ -1523,9 +1444,6 @@ impl ControllerActor {
             {
                 *slot = None;
             }
-            if pending.awaiting_predecessor_cutoff {
-                continue;
-            }
             if pending.ready.is_ready() {
                 return Poll::Ready(());
             }
@@ -1542,21 +1460,6 @@ impl ControllerActor {
             let Some(mut work) = self.materializations.pop_front() else {
                 break;
             };
-            if work.awaiting_predecessor_cutoff {
-                if work.superseded
-                    || !work.cutoffs.is_empty()
-                    || work
-                        .pending
-                        .owned
-                        .as_ref()
-                        .is_some_and(|owned| self.ownership.predecessors_retired(&owned.ticket))
-                {
-                    self.finish_materialization(work);
-                } else {
-                    self.materializations.push_back(work);
-                }
-                continue;
-            }
             if work.pending.command.is_some() {
                 let submitted = if work.superseded || !work.cutoffs.is_empty() {
                     Err(ControllerError::Superseded)
@@ -1583,43 +1486,12 @@ impl ControllerActor {
                     Err(oneshot::error::TryRecvError::Empty) => {}
                 }
             }
-            if work.ready.is_pending()
-                || (matches!(work.ready, Poll::Ready(Some(_)))
-                    && self.begin_predecessor_cutoff(&mut work))
-            {
+            if work.ready.is_pending() {
                 self.materializations.push_back(work);
             } else {
                 self.finish_materialization(work);
             }
         }
-    }
-
-    fn begin_predecessor_cutoff(&mut self, work: &mut MaterializationWork) -> bool {
-        let pending = &work.pending;
-        let (Some(owned), Some(endpoint)) = (pending.owned.as_ref(), pending.endpoint()) else {
-            return false;
-        };
-        let lease = &pending.authorization;
-        let wall_now = SystemTime::now();
-        if work.superseded
-            || !work.cutoffs.is_empty()
-            || !self.ownership.selected(&owned.ticket)
-            || self.ownership.live_predecessor(&owned.ticket).is_none()
-            || self
-                .validate_pending_successor(pending, Some(owned), wall_now)
-                .is_err()
-            || lease.is_expired_at(wall_now)
-            || !lease.matches_endpoint(endpoint.room, endpoint.participant)
-            || !lease.allows_current_room()
-            || (pending.profile == SignalingProtocol::State && lease.native_expiry().is_err())
-            || !self.candidate_is_newer(endpoint, pending.claim)
-            || !self.core.reserved(pending.transport)
-        {
-            return false;
-        }
-        self.fence_predecessors(&owned.ticket, pending.claim, None);
-        work.awaiting_predecessor_cutoff = true;
-        true
     }
 
     fn finish_materialization(&mut self, work: MaterializationWork) {
@@ -1632,8 +1504,6 @@ impl ControllerActor {
             cutoffs,
             ..
         } = work;
-        // A prepared transport has its own inbox. The predecessor's writer must
-        // still retire before ownership can commit the new connection.
         use ownership::install::{self, Finish};
         let incarnation = pending.incarnation();
         let Poll::Ready(applied) = ready else {
@@ -1657,7 +1527,7 @@ impl ControllerActor {
             || selected.is_err()
             || pending
                 .endpoint()
-                .is_some_and(|endpoint| !self.candidate_is_newer(endpoint, pending.claim))
+                .is_some_and(|endpoint| !self.can_install_connection(endpoint, pending.claim))
         {
             Err(ControllerError::Superseded)
         } else {
@@ -1711,12 +1581,7 @@ impl ControllerActor {
                     .unwrap_or_else(|| {
                         pulsebeam_runtime::fatal!("committed materialization lost its incarnation");
                     });
-                self.terminate_incarnation(
-                    incarnation.participant,
-                    meta,
-                    None,
-                    ConnectionEnd::Closed,
-                );
+                self.terminate_incarnation(incarnation.participant, meta, ConnectionEnd::Closed);
             } else if prepared || !cutoffs.is_empty() || self.ownership.has_incarnation(incarnation)
             {
                 self.retire_transport(incarnation, cutoffs);
@@ -1805,9 +1670,9 @@ impl ControllerActor {
         };
         self.core
             .registry
-            .get_endpoint(endpoint)
+            .get_incarnation(track.origin, connection)
             .is_some_and(|owner| {
-                owner.connection_id == track.connection_id
+                owner.endpoint() == Some(endpoint)
                     && track.connection_id == connection
                     && owner
                         .claim
@@ -2229,7 +2094,6 @@ impl ControllerActor {
             self.terminate_incarnation(
                 participant,
                 meta.clone(),
-                None,
                 ConnectionEnd::AuthorizationRevoked,
             );
             return Err(ControllerError::AuthorizationRejected);
@@ -2278,32 +2142,12 @@ impl ControllerActor {
 
 impl ControllerActor {
     fn publish_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
-        self.stage_lifecycle(outcome, None);
-    }
-
-    fn stage_lifecycle(
-        &mut self,
-        outcome: TrackLifecycleOutcome,
-        displaced: Option<(ConnectionId, &EndpointControl)>,
-    ) {
         let mut operations = outcome.operations.into_iter().peekable();
         while let Some(operation) = operations.next() {
             let connection = operation.connection();
-            // Replacement already removed the old registry row. Its FIFO still
-            // owns any final writer disposition, never the winner's FIFO.
-            let control = match (&operation, displaced) {
-                (TrackLifecycleOperation::Revoke(..), Some((old, route))) if connection == old => {
-                    Some(route)
-                }
-                _ => self.core.registry.control(connection),
-            };
-            if let Some(control) = control {
+            if let Some(control) = self.core.registry.control(connection) {
                 let adjacent = std::iter::from_fn(|| {
-                    operations.next_if(|next| {
-                        next.connection() == connection
-                            && (displaced.is_none_or(|(old, _)| old != connection)
-                                || matches!(next, TrackLifecycleOperation::Revoke(..)))
-                    })
+                    operations.next_if(|next| next.connection() == connection)
                 });
                 control.offer_all(
                     std::iter::once(operation)
@@ -2896,37 +2740,19 @@ impl ControllerActor {
             room,
             participant: participant_id,
         };
-        if !self.candidate_is_newer(endpoint, claim) {
+        if !self.can_install_connection(endpoint, claim) {
             return Err(ControllerError::Superseded);
         }
-        let previous = self
-            .core
+        self.core
             .registry
-            .commit_ranked_candidate(participant_id, room, binding, claim, profile, authorization)
+            .commit_connection(participant_id, room, binding, claim, profile, authorization)
             .map_err(|_| ControllerError::Superseded)?;
         self.record_admitted_authorization(connection_id);
-        if let Some(previous) = previous {
-            self.retire_defeated_lineage(&previous.meta, claim);
-            self.terminate_incarnation(
-                participant_id,
-                previous.meta,
-                Some(previous.control),
-                ConnectionEnd::Replaced(Some(connection_id)),
-            );
-        }
-        // The claim occupies the endpoint even before any source is ready.
         self.announce_ownership_change();
         self.reconcile_peer_source_changes(
             BTreeSet::from([endpoint]),
             pulsebeam_runtime::time::Instant::now(),
         );
-        // Retain the fence with bounded in-flight work, even if the replacement
-        // is removed before an older materialization acknowledges installation.
-        for work in &mut self.materializations {
-            if work.pending.endpoint() == Some(endpoint) && work.pending.claim < claim {
-                work.superseded = true;
-            }
-        }
         Ok(())
     }
 
@@ -2952,35 +2778,32 @@ impl ControllerActor {
         log::credential_event(true, project, jti, connection_id);
     }
 
-    fn candidate_is_newer(&self, endpoint: EndpointKey, claim: ownership::ClaimRank) -> bool {
-        let now = pulsebeam_runtime::time::Instant::now();
-        let remote_allows_admission = match self.receipt_trust.as_ref() {
-            // A newer connection ID or a successor receipt is not proof that a
-            // remote publisher has stopped. Do not preempt a live remote claim.
-            Some(ownership::receipt::Authority::Provisioned(trust)) => {
-                use ownership::receipt::PeerTrust as _;
-                self.handoff_permits(endpoint, trust.issuer(), claim.connection())
-                    && self
-                        .peer_ownership
-                        .highest(endpoint, now, |_| true)
-                        .is_none()
-                    && self.check_provisioned_claim_views(trust, now, Some(claim.connection()))
+    fn can_install_connection(&self, endpoint: EndpointKey, claim: ownership::ClaimRank) -> bool {
+        if self
+            .core
+            .registry
+            .get_connection(claim.connection())
+            .is_some()
+        {
+            return false;
+        }
+        if let Some(ownership::receipt::Authority::Provisioned(trust)) = &self.receipt_trust {
+            use ownership::receipt::PeerTrust as _;
+            if !self.handoff_permits(endpoint, trust.issuer(), claim.connection()) {
+                return false;
             }
-            _ => self
-                .peer_ownership
-                .highest(endpoint, now, |rank| {
-                    !self.peer_lineage_retired(endpoint, rank)
-                })
-                .is_none_or(|remote| claim > remote),
-        };
-        !self.peer_lineage_retired(endpoint, claim)
-            && remote_allows_admission
-            && self
-                .core
-                .registry
-                .get_endpoint(endpoint)
-                .and_then(|current| current.claim)
-                .is_none_or(|current| claim > current)
+            let now = Instant::now();
+            if !self.check_provisioned_claim_views(trust, now, Some(claim.connection())) {
+                return false;
+            }
+            if self.local_handoff_target(endpoint).is_some() {
+                return self
+                    .peer_ownership
+                    .highest(endpoint, now, |_| true)
+                    .is_none();
+            }
+        }
+        true
     }
 
     fn local_handoff_target(&self, endpoint: EndpointKey) -> Option<ConnectionId> {
@@ -3047,14 +2870,13 @@ impl ControllerActor {
         else {
             return;
         };
-        self.terminate_incarnation(participant, meta, None, ConnectionEnd::Closed);
+        self.terminate_incarnation(participant, meta, ConnectionEnd::Closed);
     }
 
     fn terminate_incarnation(
         &mut self,
         participant: ParticipantId,
         meta: crate::control::registry::ParticipantMeta,
-        displaced: Option<EndpointControl>,
         end: ConnectionEnd,
     ) {
         self.ownership.withdraw_incarnation(
@@ -3077,24 +2899,16 @@ impl ControllerActor {
             meta.connection_id,
             &self.core.registry,
         );
-        // A replacement already owns the registry slot. Lifecycle removal
-        // identifies the predecessor's exact withdrawals without a fresh lookup.
         for source in sources {
             self.notify_scoped_source_changed(&source);
         }
         for outcome in outcomes {
-            self.stage_lifecycle(
-                outcome,
-                displaced.as_ref().map(|route| (meta.connection_id, route)),
-            );
+            self.publish_track_lifecycle(outcome);
         }
-        let remove_current = displaced.is_none();
-        if remove_current {
-            let _ = self
-                .core
-                .remove_incarnation(&participant, meta.connection_id);
-        }
-        if remove_current && let Some(endpoint) = meta.endpoint() {
+        let _ = self
+            .core
+            .remove_incarnation(&participant, meta.connection_id);
+        if let Some(endpoint) = meta.endpoint() {
             self.announce_ownership_change();
             self.reconcile_peer_source_changes(
                 BTreeSet::from([endpoint]),
@@ -3152,7 +2966,6 @@ impl ControllerActor {
                 self.terminate_incarnation(
                     work.participant_id,
                     meta,
-                    None,
                     ConnectionEnd::AuthorizationExpired,
                 );
             } else if let Ok(lease) = lease.refresh_at(wall_now, runtime_now) {
@@ -4024,7 +3837,7 @@ mod replacement_tests {
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn replacement_and_join_loss_preserve_terminal_output_until_bounded_teardown() {
+    async fn revoking_one_connection_preserves_terminal_output_until_bounded_teardown() {
         use pulsebeam_proto::state::{ControlOwnershipRequest, datagram};
         for (blocked, revoke_join) in [(true, false), (false, false), (true, true), (false, true)] {
             let mut actor = actor();
@@ -4174,7 +3987,19 @@ mod replacement_tests {
                         wall,
                     )
                     .unwrap();
-                CloseReason::ParticipantReplaced
+                assert!(actor.current_incarnation(participant, old));
+                let previous = actor
+                    .core
+                    .registry
+                    .get_incarnation(participant, old)
+                    .unwrap()
+                    .clone();
+                actor.terminate_incarnation(
+                    participant,
+                    previous,
+                    ConnectionEnd::AuthorizationRevoked,
+                );
+                CloseReason::AuthorizationRevoked
             };
             assert!(
                 actor
@@ -4379,7 +4204,6 @@ mod replacement_tests {
                 reply: MaterializationReply::Create(reply),
                 ack: receiver,
                 ready: Poll::Pending,
-                awaiting_predecessor_cutoff: false,
                 superseded: false,
                 cutoffs: DeleteWaiters::new(),
                 started: pulsebeam_runtime::time::Instant::now(),
@@ -4526,6 +4350,11 @@ mod replacement_tests {
                 }
                 assert!(actor.command_backlog.is_empty());
 
+                actor
+                    .core
+                    .registry
+                    .remove_incarnation(&participant, connection)
+                    .unwrap();
                 let replacement = crate::SocketBinding::new(SocketId::new(other), 52);
                 actor
                     .core
@@ -4648,6 +4477,18 @@ mod replacement_tests {
                 UNIX_EPOCH,
             )
             .unwrap();
+        assert!(actor.current_incarnation(participant_id, connection_id(1)));
+        let previous = actor
+            .core
+            .registry
+            .get_incarnation(participant_id, connection_id(1))
+            .unwrap()
+            .clone();
+        actor.terminate_incarnation(
+            participant_id,
+            previous,
+            ConnectionEnd::AuthorizationRevoked,
+        );
         assert!(actor.retiring_native.contains_key(&connection_id(1)));
         let _current = native_endpoint(&mut actor, connection_id(2), participant_id, room_id);
         let authorization = VerifiedAuthorization {
@@ -4798,8 +4639,8 @@ mod replacement_tests {
         let expiry = u64::try_from(i64::MAX).unwrap();
         let lease = authorization_lease(expiry, UNIX_EPOCH, now, "late-cutoff", room, participant);
         let authorization = lease.authority.as_ref().clone();
-        let principal = ownership::PrincipalKey::from_verified(&authorization);
         let original = ownership::AttemptId(uuid::Uuid::from_u128(1));
+        let principal = ownership::PrincipalKey::from_verified(&authorization).scoped(original);
         let transport = actor.core.reserve_transport(SocketId::new(0));
         let binding =
             ownership::RequestBinding::for_native(b"original offer", "original credential")
@@ -4911,7 +4752,7 @@ mod replacement_tests {
             next_participant,
         );
         assert_eq!(
-            ownership::PrincipalKey::from_verified(&next_lease.authority),
+            ownership::PrincipalKey::from_verified(&next_lease.authority).scoped(original),
             principal
         );
         let message = |connection_id, offer: &str| OwnedRtcCreate {
@@ -4945,22 +4786,7 @@ mod replacement_tests {
             ))
         ));
         actor.set_ownership_mode(OwnershipMode::Standalone);
-        assert!(matches!(
-            actor.begin_owned_create(
-                message(connection_id(3), &offer),
-                attempt(one, None),
-                wall_now
-            ),
-            Err(OwnedAdmissionError::Request(ControllerError::Superseded))
-        ));
-        let receipt = ownership::receipt::issue_accepted(
-            actor.receipt_trust.as_deref_mut().unwrap(),
-            endpoint_for_authorization(&authorization).unwrap(),
-            ownership::ClaimRank::root(connection),
-            wall_now.duration_since(UNIX_EPOCH).unwrap().as_secs(),
-        )
-        .unwrap();
-        let replacement = |key| attempt(key, Some(receipt.proof.clone()));
+        let replacement = |key| attempt(key, None);
         let create = |message, key, reply| {
             let request = replacement(key);
             AdmissionCommand::create_http(
@@ -5028,31 +4854,6 @@ mod replacement_tests {
             Ok(ownership::Admission::Pending)
         ));
         drop(saturated);
-        let (reply, mut unsent_response) = oneshot::channel();
-        actor.process_admission(
-            create(message(connection_id(3), &offer), one, reply),
-            wall_now,
-        );
-        let unsent_transport = actor.materializations.back().unwrap().pending.transport;
-        assert_eq!(unsent_transport.socket, SocketId::new(0));
-        assert!(
-            actor.command_backlog.is_empty(),
-            "old physical work blocks new socket commands"
-        );
-        assert!(
-            actor.materializations.front().unwrap().superseded,
-            "claim fences pending work before a client close"
-        );
-        let (reply, _duplicate) = oneshot::channel();
-        assert!(matches!(
-            actor.submit_owned_create(
-                message(connection_id(99), &offer),
-                replacement(one),
-                reply,
-                wall_now,
-            ),
-            Err((_, OwnedAdmissionError::PendingHttp))
-        ));
         let (reply, mut next_response) = oneshot::channel();
         let next_ticket = actor
             .submit_owned_create(
@@ -5062,14 +4863,9 @@ mod replacement_tests {
                 wall_now,
             )
             .unwrap();
-        assert_eq!(
-            unsent_response.try_recv().unwrap().unwrap_err().status(),
-            axum::http::StatusCode::CONFLICT
-        );
         let next = &actor.materializations.back().unwrap().pending;
         let next_transport = next.transport;
-        assert_eq!(next_transport.socket, SocketId::new(1));
-        assert!(!actor.core.reserved(unsent_transport));
+        assert_eq!(next_transport.socket, SocketId::new(0));
         assert!(actor.core.reserved(next_transport));
         let expected_image = next.owned.as_ref().unwrap().image.as_ref().to_vec();
         let (reply, _duplicate) = oneshot::channel();
@@ -5082,14 +4878,16 @@ mod replacement_tests {
             ),
             Err((_, OwnedAdmissionError::PendingHttp))
         ));
-        assert!(actor.command_backlog.is_empty());
+        let (destination, next_command) = actor.command_backlog.pop_front().unwrap();
+        assert_eq!(destination, next_transport.socket);
+        assert!(!actor.materializations.front().unwrap().superseded);
         assert_eq!(actor.materializations.len(), 2);
         actor.ownership.retire(&old_ticket, now);
         assert!(actor.ownership.has_incarnation(incarnation));
-        assert_eq!(
-            actor.ownership.commit(&next_ticket, Vec::new(), now),
-            Err(ownership::Error::InvalidTransition)
-        );
+        assert!(matches!(
+            actor.ownership.result(&next_ticket, now),
+            Err(ownership::Error::ReplayUnavailable)
+        ));
 
         let (bytes, acks) = actor
             .begin_native_delete(
@@ -5215,8 +5013,6 @@ mod replacement_tests {
             .ownership
             .finish_retirement(&old_ticket, incarnation, true, now);
         actor.advance_materializations();
-        let (destination, next_command) = actor.command_backlog.pop_front().unwrap();
-        assert_eq!(destination, next_transport.socket);
         assert_eq!(bindings[0].participant_count(), 0);
         assert!(matches!(
             next_response.try_recv(),
@@ -5240,8 +5036,8 @@ mod replacement_tests {
         assert!(actor.delivery_budget.reserve().is_some());
         drop(held);
         bindings[destination.index()].on_command(next_command);
-        assert_eq!(bindings[0].participant_count(), 0);
-        assert_eq!(bindings[1].participant_count(), 2);
+        assert_eq!(bindings[0].participant_count(), 1);
+        assert_eq!(bindings[1].participant_count(), 1);
         actor.advance_materializations();
         let delivered = actor.ownership.result(&next_ticket, now).unwrap();
         assert_eq!(
@@ -5286,8 +5082,8 @@ mod replacement_tests {
             actor.ownership.result(&next_ticket, now).unwrap().as_ref(),
             delivered.as_ref()
         );
-        assert_eq!(bindings[0].participant_count(), 0);
-        assert_eq!(bindings[1].participant_count(), 2);
+        assert_eq!(bindings[0].participant_count(), 1);
+        assert_eq!(bindings[1].participant_count(), 1);
 
         {
             use axum::{
@@ -5486,13 +5282,31 @@ mod replacement_tests {
                 expected_headers["location"],
                 format!("/api/v1/native/{http_connection}")
             );
-            let mut rejected_candidate = create(&claim_token);
-            rejected_candidate.headers_mut().insert(
+            let mut independent = create(&claim_token);
+            independent.headers_mut().insert(
                 "idempotency-key",
                 axum::http::HeaderValue::from_static("e6309d90-49ec-4019-96ca-e01acbdf8fc8"),
             );
-            let rejected = mutate(app.clone(), rejected_candidate, &mut commands, &mut actor).await;
-            assert_eq!(rejected.status(), StatusCode::CONFLICT);
+            let mut opening = Box::pin(app.clone().oneshot(independent));
+            let command = pulsebeam_runtime::select! {
+                command=commands.recv()=>command.unwrap(),
+                response=&mut opening=>panic!("independent POST returned {} before admission",response.unwrap().status()),
+            };
+            assert!(actor.process_command(command).is_none());
+            let sibling = actor
+                .materializations
+                .back()
+                .unwrap()
+                .pending
+                .connection_id();
+            assert_ne!(sibling, http_connection);
+            let (destination, command) = actor.command_backlog.pop_front().unwrap();
+            bindings[destination.index()].on_command(command);
+            actor.advance_materializations();
+            let opened = opening.await.unwrap();
+            assert_eq!(opened.status(), StatusCode::CREATED);
+            assert_ne!(opened.headers()["location"], expected_headers["location"]);
+            assert!(actor.current_incarnation(http_participant, sibling));
             assert!(actor.current_incarnation(http_participant, http_connection));
             assert!(actor.command_backlog.is_empty());
             let changed_token = pulsebeam_server::sign_participant_token(
@@ -5726,6 +5540,7 @@ mod replacement_tests {
             let completed = actor.deletion_rx.recv().await.unwrap();
             actor.release_deletion(completed);
             assert_eq!(actor.deletion_bytes, credit);
+            assert!(actor.current_incarnation(http_participant, sibling));
         }
     }
 
@@ -6123,6 +5938,11 @@ mod replacement_tests {
                 reference: 5,
             },
         ));
+        actor
+            .core
+            .registry
+            .remove_incarnation(&publisher, connection_id(1))
+            .unwrap();
         let address = actor.core.reserve_transport(SocketId::new(0));
         actor
             .core
@@ -6749,7 +6569,7 @@ mod replacement_tests {
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn current_peer_snapshot_retires_only_the_local_loser() {
+    async fn peer_snapshots_do_not_evict_either_same_name_owner() {
         use ownership::observations::Error;
         use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -6788,13 +6608,6 @@ mod replacement_tests {
         let mut right_commands = right_sockets.pop().unwrap();
         left.set_ownership_epoch(now);
         admit(&mut left, connection_id(1));
-        let losing_address = left
-            .core
-            .registry
-            .get_connection(connection_id(1))
-            .unwrap()
-            .1
-            .transport;
         admit(&mut right, connection_id(2));
         let subscriber = ParticipantId::new("receiver").unwrap();
         let subscriber_connection = connection_id(3);
@@ -6853,7 +6666,7 @@ mod replacement_tests {
             .position(|(key, _)| key == same_endpoint)
             .unwrap();
         let (endpoint, low) = &left_view[publisher_index];
-        assert!(low.claim < high.claim);
+        assert_ne!(low.claim, high.claim);
         let endpoint = *endpoint;
         let receiver = left_view[1 - publisher_index].clone();
         assert_eq!(receiver.0.participant, subscriber);
@@ -6938,17 +6751,14 @@ mod replacement_tests {
             Err(Error::NeedsSnapshot)
         );
         right
-            .snapshot(from_left, two, left_view, fresh_until)
+            .snapshot(from_left, two, left_view.clone(), fresh_until)
             .await
             .unwrap();
         assert_eq!(right.read().await.unwrap(), right_view);
         left.snapshot(from_right, one, right_view.clone(), fresh_until)
             .await
             .unwrap();
-        assert_eq!(
-            left.read().await.unwrap().as_ref(),
-            std::slice::from_ref(&receiver)
-        );
+        assert_eq!(left.read().await.unwrap(), left_view);
         let mut withdrawn = false;
         for change in receiver_effects.changes() {
             match change {
@@ -6963,21 +6773,16 @@ mod replacement_tests {
                 _ => {}
             }
         }
-        assert!(
-            matches!(subscriber_commands.try_recv(), Ok(SocketCommand::Retire { connection, address })
-            if connection == connection_id(1) && address == losing_address)
-        );
         assert!(subscriber_commands.try_recv().is_err());
-        assert!(withdrawn, "local binding survived defeat");
-        let removed_track=left_effects.effects().any(|(effect,_)|matches!(effect,ParticipantEffect::TrackUnpublished{publication_id} if publication_id==low_publication));
-        let mut retired_transport = false;
-        while let Ok(command) = left_commands.try_recv() {
-            retired_transport |= matches!(command,SocketCommand::Retire{connection,..} if connection==connection_id(1));
-        }
+        assert!(!withdrawn);
         assert!(
-            removed_track && retired_transport,
-            "defeat publishes a cutoff for the local publication and transport"
+            !left_effects
+                .effects()
+                .any(|(effect, _)| matches!(effect, ParticipantEffect::TrackUnpublished { .. }))
         );
+        while let Ok(command) = left_commands.try_recv() {
+            assert!(!matches!(command, SocketCommand::Retire { .. }));
+        }
         assert!(
             !right_effects
                 .effects()
@@ -6997,15 +6802,7 @@ mod replacement_tests {
         left.snapshot(reconnected, one, Box::new([]), fresh_until)
             .await
             .unwrap();
-        publish(&left_events, connection_id(1));
-        assert_eq!(
-            left.read().await.unwrap().as_ref(),
-            std::slice::from_ref(&receiver)
-        );
-        assert!(
-            left_commands.try_recv().is_err(),
-            "late publication cannot recreate a defeated transport's state"
-        );
+        assert_eq!(left.read().await.unwrap(), left_view);
         shutdown.cancel();
         left_task.await.unwrap();
         right_task.await.unwrap();
@@ -7107,6 +6904,9 @@ mod replacement_tests {
                     UNIX_EPOCH,
                 )
                 .unwrap();
+            if sequence > 1 {
+                actor.remove_incarnation(participant_id, connection_id(sequence - 1));
+            }
         }
 
         let current = actor
@@ -7190,7 +6990,7 @@ mod replacement_tests {
     }
 
     #[test]
-    fn controller_orders_commits_and_fences_every_stale_teardown_source() {
+    fn stale_teardown_cannot_cancel_an_independent_pending_installation() {
         let mut actor = actor();
         let room_id = RoomId::new("replacement").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
@@ -7242,7 +7042,6 @@ mod replacement_tests {
             reply: MaterializationReply::Create(reply),
             ack: receiver,
             ready: Poll::Pending,
-            awaiting_predecessor_cutoff: false,
             superseded: false,
             cutoffs: DeleteWaiters::new(),
             started: pulsebeam_runtime::time::Instant::now(),
@@ -7313,19 +7112,9 @@ mod replacement_tests {
         })
         .unwrap();
         actor.advance_materializations();
-        assert!(matches!(
-            response.try_recv().unwrap(),
-            Err(ControllerError::Superseded)
-        ));
+        assert!(response.try_recv().unwrap().is_ok());
         assert!(actor.materializations.is_empty());
-        assert!(
-            actor
-                .core
-                .registry
-                .get_participant(&participant_id)
-                .is_none(),
-            "late installation cannot resurrect a superseded connection after its replacement was deleted"
-        );
+        assert!(actor.current_incarnation(participant_id, connection_id(2)));
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -7440,8 +7229,8 @@ mod replacement_tests {
             transport,
         };
         let rank = ClaimRank::root(connection);
-        let principal = PrincipalKey::from_verified(&lease.authority);
         let key = ownership::AttemptId(uuid::Uuid::from_u128(7));
+        let principal = PrincipalKey::from_verified(&lease.authority).scoped(key);
         let request = RequestBinding::for_native(b"offer", "credential").unwrap();
         let Admission::Start(prepared) = actor
             .ownership
@@ -7747,7 +7536,7 @@ mod replacement_tests {
         actor.release_deletion(cutoff(true));
         assert_eq!(image(&actor).unwrap().claim, rank);
         assert!(!committed.is_finished());
-        actor.ownership.retry_retirement(incarnation);
+        actor.ownership.queue_retirement(incarnation);
         actor.ownership.start_retirement(&ticket);
         actor.release_deletion(cutoff(true));
         assert_eq!(image(&actor).unwrap().claim, rank);
@@ -7760,7 +7549,7 @@ mod replacement_tests {
         );
         assert!(!committed.is_finished());
         assert_eq!(image(&actor).unwrap().claim, rank);
-        assert!(!actor.candidate_is_newer(endpoint, ClaimRank::root(connection_id(9))));
+        assert!(!actor.can_install_connection(endpoint, ClaimRank::root(connection_id(9))));
         let target_origin = (remote.node, remote.incarnation);
         assert!(
             actor
@@ -7814,7 +7603,7 @@ mod replacement_tests {
                 .is_none()
         );
         let candidate = ClaimRank::root(target.connection);
-        assert!(!successor.candidate_is_newer(endpoint, candidate));
+        assert!(!successor.can_install_connection(endpoint, candidate));
         assert!(
             successor
                 .receive_publisher_handoff(session, Frame::decode(&offer).unwrap())
@@ -7843,7 +7632,7 @@ mod replacement_tests {
             .snapshot(remote_session, sequence, Box::new([]), now, deadline)
             .unwrap();
         assert_eq!(image(&actor).unwrap().claim, rank);
-        assert!(!actor.candidate_is_newer(endpoint, ClaimRank::root(connection_id(9))));
+        assert!(!actor.can_install_connection(endpoint, ClaimRank::root(connection_id(9))));
         let retry = actor
             .publisher_handoffs
             .offer(target_origin, now + Duration::from_millis(250))
@@ -7886,7 +7675,7 @@ mod replacement_tests {
         let witness_origin = (witness_issuer.node, witness_issuer.incarnation);
         let witness_offer = actor.publisher_handoffs.offer(witness_origin, now).unwrap();
         let ungranted = ClaimRank::root(connection_id(9));
-        assert!(!witness.candidate_is_newer(endpoint, ungranted));
+        assert!(witness.can_install_connection(endpoint, ungranted));
         assert!(
             witness
                 .receive_publisher_handoff(predecessor_view, Frame::decode(&witness_offer).unwrap())
@@ -7943,7 +7732,7 @@ mod replacement_tests {
             panic!("witness authority")
         };
         assert!(witness.provisioned_claim_views_ready(trust, now));
-        assert!(!witness.candidate_is_newer(endpoint, ungranted));
+        assert!(!witness.can_install_connection(endpoint, ungranted));
         drop(witness);
         assert!(!Store::load_fences(witness_dir.path()).unwrap().allows(
             handoff.scope,
@@ -7965,8 +7754,8 @@ mod replacement_tests {
         let store = Store::open(directory.path()).unwrap();
         assert!(store.current(handoff.scope).unwrap() == Some(handoff));
         assert!(store.pending().is_none());
-        assert!(successor.candidate_is_newer(endpoint, candidate));
-        assert!(!successor.candidate_is_newer(endpoint, ClaimRank::root(connection_id(9))));
+        assert!(successor.can_install_connection(endpoint, candidate));
+        assert!(!successor.can_install_connection(endpoint, ClaimRank::root(connection_id(9))));
         successor.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
             "127.0.0.1:6000".parse().unwrap(),
         )]);
@@ -8027,7 +7816,7 @@ mod replacement_tests {
     }
 
     #[test]
-    fn provisioned_admission_cannot_preempt_a_live_remote_owner_without_a_route() {
+    fn remote_publication_does_not_block_an_independent_local_connection() {
         use ownership::{
             ClaimRank,
             observations::EndpointFact,
@@ -8063,7 +7852,7 @@ mod replacement_tests {
         let owner = ClaimRank::root(connection_id(1));
         let ungranted = ClaimRank::root(connection_id(2));
         let successor = owner.successor(connection_id(3)).unwrap();
-        assert!(!actor.candidate_is_newer(endpoint, ungranted));
+        assert!(!actor.can_install_connection(endpoint, ungranted));
 
         let session = actor.peer_ownership.open(remote.node, epoch).unwrap();
         let Some(Authority::Provisioned(trust)) = actor.receipt_trust.as_mut() else {
@@ -8079,12 +7868,12 @@ mod replacement_tests {
             )
             .unwrap();
         trust.install_checkpoint(checkpoint).unwrap();
-        assert!(!actor.candidate_is_newer(endpoint, ungranted));
+        assert!(!actor.can_install_connection(endpoint, ungranted));
         actor
             .peer_ownership
             .snapshot(session, epoch, Box::new([]), now, deadline)
             .unwrap();
-        assert!(actor.candidate_is_newer(endpoint, ungranted));
+        assert!(actor.can_install_connection(endpoint, ungranted));
         actor
             .peer_ownership
             .snapshot(
@@ -8101,8 +7890,21 @@ mod replacement_tests {
                 deadline,
             )
             .unwrap();
-        assert!(!actor.candidate_is_newer(endpoint, ungranted));
-        assert!(!actor.candidate_is_newer(endpoint, successor));
+        let Some(Authority::Provisioned(trust)) = actor.receipt_trust.as_mut() else {
+            unreachable!()
+        };
+        let checkpoint = trust
+            .validate_checkpoint(
+                (remote.node, epoch),
+                NonZeroU64::new(2).unwrap(),
+                remote_trust.checkpoint(),
+                now,
+                deadline,
+            )
+            .unwrap();
+        trust.install_checkpoint(checkpoint).unwrap();
+        assert!(actor.can_install_connection(endpoint, ungranted));
+        assert!(actor.can_install_connection(endpoint, successor));
 
         // An empty newer image does not establish absence unless the retirement
         // checkpoint names the same cut.
@@ -8111,7 +7913,7 @@ mod replacement_tests {
             .peer_ownership
             .snapshot(session, revision, Box::new([]), now, deadline)
             .unwrap();
-        assert!(!actor.candidate_is_newer(endpoint, ungranted));
+        assert!(!actor.can_install_connection(endpoint, ungranted));
         let Some(Authority::Provisioned(trust)) = actor.receipt_trust.as_mut() else {
             unreachable!()
         };
@@ -8125,7 +7927,7 @@ mod replacement_tests {
             )
             .unwrap();
         trust.install_checkpoint(checkpoint).unwrap();
-        assert!(actor.candidate_is_newer(endpoint, ungranted));
+        assert!(actor.can_install_connection(endpoint, ungranted));
 
         use crate::cluster::handoff::{Handoff, Owner, Scope, Store};
         let directory = tempfile::tempdir().unwrap();
@@ -8156,8 +7958,8 @@ mod replacement_tests {
         actor
             .publisher_handoffs
             .restore(Store::load_fences(directory.path()).unwrap());
-        assert!(!actor.candidate_is_newer(endpoint, ungranted));
-        assert!(!actor.candidate_is_newer(endpoint, successor));
+        assert!(!actor.can_install_connection(endpoint, ungranted));
+        assert!(!actor.can_install_connection(endpoint, successor));
 
         let returned = Handoff {
             sequence: NonZeroU64::new(2).unwrap(),
@@ -8175,10 +7977,10 @@ mod replacement_tests {
         actor
             .publisher_handoffs
             .restore(Store::load_fences(directory.path()).unwrap());
-        assert!(actor.candidate_is_newer(endpoint, ungranted));
-        assert!(!actor.candidate_is_newer(endpoint, successor));
+        assert!(actor.can_install_connection(endpoint, ungranted));
+        assert!(!actor.can_install_connection(endpoint, successor));
         actor.peer_ownership.close(session).unwrap();
-        assert!(!actor.candidate_is_newer(endpoint, ungranted));
+        assert!(!actor.can_install_connection(endpoint, ungranted));
     }
 
     #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
@@ -8650,6 +8452,7 @@ mod replacement_tests {
                 )
                 .unwrap();
         }
+        actor.remove_incarnation(participant, stale);
         let make_track = |room: RoomId, connection_id: ConnectionId| {
             crate::track::Track::data_publication(
                 crate::track::TrackMeta {

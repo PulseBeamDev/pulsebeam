@@ -99,7 +99,7 @@ fn register_viewer_at(
     actor
         .core
         .registry
-        .commit_ranked_candidate(
+        .commit_connection(
             participant,
             ProjectRoomKey {
                 project,

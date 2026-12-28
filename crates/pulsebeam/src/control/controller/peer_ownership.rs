@@ -469,12 +469,9 @@ impl ControllerActor {
         if let Some(member) = self.lifecycle.member() {
             // The ownership fact describes a permitted source, never a
             // delivery path. Only an exact matching Declare can supply it.
-            if self.core.registry.get_endpoint(endpoint).is_none()
-                && let Some((node, fact)) =
-                    self.peer_ownership.member_owner(endpoint, now, |rank| {
-                        !self.peer_lineage_retired(endpoint, rank)
-                    })
-                && let Some(router) = member.origin(node)
+            if let Some((node, fact)) = self.peer_ownership.member_owner(endpoint, now, |rank| {
+                !self.peer_lineage_retired(endpoint, rank)
+            }) && let Some(router) = member.origin(node)
             {
                 for publication in &fact.publications {
                     if let Some(ingress) = publication.member_ingress(router, endpoint.participant)
@@ -488,9 +485,7 @@ impl ControllerActor {
             }
         }
         let mut rehome = Vec::new();
-        if self.core.registry.get_endpoint(endpoint).is_none()
-            && let Some(entries) = selections
-        {
+        if let Some(entries) = selections {
             let highest = self.peer_ownership.highest(endpoint, now, |rank| {
                 !self.peer_lineage_retired(endpoint, rank)
             });
@@ -812,10 +807,7 @@ impl ControllerActor {
             _ if checkpoint.is_some() => return Err(Error::Invalid),
             _ => None,
         };
-        let claims: Vec<_> = endpoints
-            .iter()
-            .map(|(endpoint, fact)| (*endpoint, fact.claim))
-            .collect();
+        let incoming: Vec<_> = endpoints.iter().map(|(endpoint, _)| *endpoint).collect();
         let mut affected: BTreeSet<_> =
             self.peer_ownership.endpoints_for_session(session).collect();
         let result = self
@@ -831,10 +823,7 @@ impl ControllerActor {
                     self.apply_remote_retirement(endpoint, lineage);
                 }
             }
-            for (endpoint, claim) in claims {
-                affected.insert(endpoint);
-                self.apply_remote_defeat(endpoint, claim);
-            }
+            affected.extend(incoming);
         }
         self.reconcile_peer_source_changes(affected, now);
         result
@@ -850,7 +839,6 @@ impl ControllerActor {
         fresh_until: Instant,
     ) -> Result<(), Error> {
         let endpoint = change.0;
-        let claim = change.1.as_ref().map(|fact| fact.claim);
         let now = Instant::now();
         let before = self.peer_ownership.endpoints_for_session(session).collect();
         let result = self.peer_ownership.delta(
@@ -862,9 +850,6 @@ impl ControllerActor {
             locally_bounded_deadline(now, fresh_until),
         );
         if result.is_ok() {
-            if let Some(claim) = claim {
-                self.apply_remote_defeat(endpoint, claim);
-            }
             self.reconcile_peer_source_changes(BTreeSet::from([endpoint]), now);
         } else if result != Err(Error::Stale) {
             self.reconcile_peer_source_changes(before, now);
@@ -984,31 +969,8 @@ impl ControllerActor {
             self.terminate_incarnation(
                 endpoint.participant,
                 previous,
-                None,
                 ConnectionEnd::Replaced(None),
             );
         }
-    }
-
-    fn apply_remote_defeat(&mut self, endpoint: EndpointKey, winner: ClaimRank) {
-        if self.peer_lineage_retired(endpoint, winner) {
-            return;
-        }
-        let Some(previous) = self
-            .core
-            .registry
-            .get_endpoint(endpoint)
-            .filter(|meta| meta.claim.is_some_and(|local| local < winner))
-            .cloned()
-        else {
-            return;
-        };
-        self.retire_defeated_lineage(&previous, winner);
-        self.terminate_incarnation(
-            endpoint.participant,
-            previous,
-            None,
-            ConnectionEnd::Replaced(Some(winner.connection())),
-        );
     }
 }

@@ -2287,6 +2287,20 @@ mod tests {
                     identity.publication_id,
                     &registry
                 )
+                .is_some()
+        );
+        registry
+            .remove_incarnation(&participant(1), connection)
+            .unwrap();
+        assert!(
+            lifecycle
+                .source(
+                    room(1),
+                    room(1),
+                    participant(2),
+                    identity.publication_id,
+                    &registry
+                )
                 .is_none()
         );
         assert!(

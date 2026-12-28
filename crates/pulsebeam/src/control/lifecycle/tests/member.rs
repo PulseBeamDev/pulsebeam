@@ -115,7 +115,7 @@ fn native_endpoint(
     let connection = ConnectionId::new();
     let (control, changes) = crate::socket::endpoint::Control::pair();
     registry
-        .commit_ranked_candidate(
+        .commit_connection(
             participant(seed),
             room(1),
             (

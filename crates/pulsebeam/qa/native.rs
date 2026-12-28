@@ -1,9 +1,5 @@
 //! Packet client executor for conformance, browser and simulated network tests.
-use std::{
-    collections::BTreeMap,
-    net::IpAddr,
-    time::Duration,
-};
+use std::{collections::BTreeMap, net::IpAddr, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use pulsebeam_agent_core::{
@@ -134,7 +130,10 @@ impl Client {
         check: JoinCheck,
         replacing: bool,
     ) -> Result<()> {
-        let previous=self.last_physical_delete.as_ref().map(|req|req.uri.clone());
+        let previous = self
+            .last_physical_delete
+            .as_ref()
+            .map(|req| req.uri.clone());
         let mut prepared = None;
         let mut refused_fingerprint = false;
         while let Some(effect) = self.agent.next_effect() {
@@ -152,13 +151,19 @@ impl Client {
                 Effect::Http(HttpEffect::Request {
                     operation, request, ..
                 }) => {
-                    if replacing && request.method==HttpMethod::Delete {
-                        ensure!(previous.as_ref()==Some(&request.uri),"deleted the wrong connection");
+                    if replacing && request.method == HttpMethod::Delete {
+                        ensure!(
+                            previous.as_ref() == Some(&request.uri),
+                            "deleted the wrong connection"
+                        );
                     }
                     let response = http.exchange(&request).await?;
                     if request.method != HttpMethod::Post {
                         ensure!(
-                            response.status == 204 || (replacing && request.method == HttpMethod::Delete && response.status==410),
+                            response.status == 204
+                                || (replacing
+                                    && request.method == HttpMethod::Delete
+                                    && response.status == 410),
                             "unexpected Native HTTP status {}",
                             response.status
                         );

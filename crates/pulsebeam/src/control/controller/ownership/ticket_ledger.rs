@@ -264,7 +264,7 @@ impl<K: Eq + Hash + Copy, F, R, W> Record<K, F, R, W> {
         requires lawful::<K>(),
         ensures pins == self.work_image().len(),
     {
-        self.work.len()
+        self.works().len()
     }
 
     pub(crate) fn fresh_slots(&self) -> (slots: &[Option<F>; FRESH_PER_PRINCIPAL])

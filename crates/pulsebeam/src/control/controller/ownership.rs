@@ -88,7 +88,7 @@ pub(crate) struct PrincipalKey {
     project: ProjectId,
     participant: ParticipantId,
     room: Option<RoomId>,
-    roomless_attempt: Option<AttemptId>,
+    attempt: Option<AttemptId>,
 }
 
 impl PrincipalKey {
@@ -97,15 +97,12 @@ impl PrincipalKey {
             project: authorization.project_id,
             participant: authorization.participant_id,
             room: authorization.room_id,
-            roomless_attempt: None,
+            attempt: None,
         }
     }
 
     pub(super) fn scoped(mut self, key: AttemptId) -> Self {
-        // Roomless requests share neither presence nor replacement rights.
-        if self.room.is_none() {
-            self.roomless_attempt = Some(key);
-        }
+        self.attempt = Some(key);
         self
     }
 }
@@ -116,7 +113,7 @@ impl Ord for PrincipalKey {
             .cmp(&other.project)
             .then_with(|| self.participant.as_str().cmp(other.participant.as_str()))
             .then_with(|| self.room.cmp(&other.room))
-            .then_with(|| self.roomless_attempt.cmp(&other.roomless_attempt))
+            .then_with(|| self.attempt.cmp(&other.attempt))
     }
 }
 
@@ -544,23 +541,6 @@ impl Authority {
             .is_some_and(|ticket| self.is_current(ticket))
     }
 
-    pub(super) fn live_predecessor(&self, ticket: &Ticket) -> Option<Incarnation> {
-        let accepted = self
-            .ledger()
-            .record(&ticket.principal)?
-            .data
-            .accepted
-            .as_ref()?;
-        let prior = Ticket {
-            principal: ticket.principal.clone(),
-            key: accepted.key,
-        };
-        if prior == *ticket || !self.is_current(&prior) {
-            return None;
-        }
-        Some(self.work(&prior)?.data.physical()?.incarnation)
-    }
-
     pub(super) fn withdraw_incarnation(
         &mut self,
         incarnation: Incarnation,
@@ -573,28 +553,9 @@ impl Authority {
         self.book.retiring_claims()
     }
 
+    #[cfg(test)]
     pub(super) fn selected(&self, ticket: &Ticket) -> bool {
         self.selection(ticket).is_ok()
-    }
-
-    pub(super) fn predecessors_retired(&self, ticket: &Ticket) -> bool {
-        self.ledger()
-            .record(&ticket.principal)
-            .is_some_and(|record| record.pins() == 1)
-    }
-
-    pub(crate) fn predecessors(&self, ticket: &Ticket) -> Vec<Incarnation> {
-        self.ledger()
-            .record(&ticket.principal)
-            .into_iter()
-            .flat_map(ticket_ledger::Record::works)
-            .filter(|(older, _)| **older != ticket.key)
-            .filter_map(|(_, work)| Some(work.data.physical()?.incarnation))
-            .collect()
-    }
-
-    pub(crate) fn retry_retirement(&mut self, incarnation: Incarnation) {
-        self.edit_incarnation(incarnation, Edit::Retry);
     }
 
     pub(crate) fn has_incarnation(&self, incarnation: Incarnation) -> bool {
@@ -615,12 +576,7 @@ impl Authority {
             .record(&ticket.principal)
             .ok_or(Error::Replaced)?
             .pins();
-        let permitted = if self.live_predecessor(ticket).is_some() {
-            2
-        } else {
-            1
-        };
-        if pins != permitted {
+        if pins != 1 {
             return Err(Error::QuiescencePending);
         }
         if !self.work(ticket).is_some_and(Work::pending)
@@ -829,7 +785,7 @@ mod tests {
             project: ProjectId::new(),
             participant: ParticipantId::new(name).unwrap(),
             room: Some(RoomId::new("main").unwrap()),
-            roomless_attempt: None,
+            attempt: Some(id(1)),
         }
     }
 
@@ -1191,7 +1147,7 @@ mod tests {
         );
         assert!(!authority.finish_retirement(&ticket, old, true, now));
         check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
-        authority.retry_retirement(old);
+        authority.queue_retirement(old);
         assert_eq!(authority.next_retirement(), Some((ticket.clone(), old)));
         check(&authority);
         authority.start_retirement(&ticket);
@@ -1245,14 +1201,13 @@ mod tests {
             .bind(&old, &authorization, old_incarnation)
             .unwrap();
         authority.submit(old_incarnation).unwrap();
-        let next = start(&mut authority, &alice, id(2), now);
+        let next = start(&mut authority, &alice.clone().scoped(id(2)), id(2), now);
         let rejected = incarnation(&alice, 2);
         assert_eq!(
             authority.bind(&next, &authorization, old_incarnation),
             Err(Error::InvalidTransition)
         );
         authority.bind(&next, &authorization, rejected).unwrap();
-        assert_eq!(authority.submit(rejected), Err(Error::QuiescencePending));
         authority.queue_retirement(rejected);
         assert_eq!(authority.next_retirement(), None);
         check_result_credit(&authority, 2 * MAX_RESULT_BYTES, 2 * MAX_RESULT_BYTES);
@@ -1264,7 +1219,10 @@ mod tests {
         assert!(authority.has_incarnation(old_incarnation));
         check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
         check(&authority);
-        assert_eq!(start(&mut authority, &alice, id(2), now), next);
+        assert_eq!(
+            start(&mut authority, &alice.clone().scoped(id(2)), id(2), now),
+            next
+        );
         // Retrying on the same socket must not reuse the previous binding.
         let replacement = Incarnation {
             transport: SocketBinding::new(rejected.transport.socket, rejected.transport.serial + 1),
@@ -1283,10 +1241,11 @@ mod tests {
         authority.cancel_bound(&next, rejected, now);
         assert!(authority.has_incarnation(replacement));
         assert!(!authority.can_commit_install(&next, replacement));
+        authority.submit_bound(&next, replacement).unwrap();
+        assert!(authority.can_commit_install(&next, replacement));
         authority.queue_retirement(old_incarnation);
         authority.start_retirement(&old);
         assert!(authority.finish_retirement(&old, old_incarnation, true, now));
-        authority.submit_bound(&next, replacement).unwrap();
         assert_eq!(
             authority.submit_bound(&next, replacement),
             Err(Error::InvalidTransition)
@@ -1373,7 +1332,7 @@ mod tests {
         check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
         assert_eq!(authority.expire(due, 1), 0);
         check(&authority);
-        authority.retry_retirement(incarnation);
+        authority.queue_retirement(incarnation);
         authority.start_retirement(&ticket);
         assert!(authority.finish_retirement(&ticket, incarnation, true, due));
         check_result_credit(&authority, 0, 0);
@@ -1491,7 +1450,7 @@ mod tests {
             project: alice.project,
             participant: ParticipantId::new("bob").unwrap(),
             room: alice.room,
-            roomless_attempt: None,
+            attempt: None,
         };
         let now = Instant::now();
         let a = id(1);
@@ -1605,7 +1564,7 @@ mod tests {
                 room_id: Some(room_id),
                 expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(10_000),
             };
-            let scoped = PrincipalKey::from_verified(&authorization);
+            let scoped = PrincipalKey::from_verified(&authorization).scoped(id(1));
             assert_eq!(scoped == principal, room == "main");
         }
         let key = id(42);

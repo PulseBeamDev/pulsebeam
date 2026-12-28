@@ -405,6 +405,7 @@ impl LineageTrust for Trust {
         self.check_coverage(issuer, (endpoint, rank.lineage()), expires_at)
     }
 
+    #[cfg(test)]
     fn retire(&mut self, endpoint: EndpointKey, rank: ClaimRank) {
         let key = (endpoint, rank.lineage());
         if self.retired(key) || self.blocked {

@@ -58,14 +58,12 @@ pub(super) struct Registered {
 
 pub struct RoomRegistry {
     connections: HashMap<ConnectionId, Registered>,
-    endpoints: HashMap<EndpointKey, ConnectionId>,
 }
 
 impl RoomRegistry {
     pub fn new() -> Self {
         Self {
             connections: HashMap::new(),
-            endpoints: HashMap::new(),
         }
     }
 
@@ -82,12 +80,6 @@ impl RoomRegistry {
         transport: SocketBinding,
     ) {
         let room = ProjectRoomKey::fixture(room_id);
-        if let Some(meta) = self.get_endpoint(EndpointKey {
-            room,
-            participant: participant_id,
-        }) {
-            self.remove_incarnation(&participant_id, meta.connection_id);
-        }
         self.commit_candidate(
             participant_id,
             room,
@@ -105,10 +97,10 @@ impl RoomRegistry {
     #[cfg(test)]
     fn fixture_endpoint(&self, participant_id: &ParticipantId) -> Option<EndpointKey> {
         let mut endpoints = self
-            .endpoints
-            .keys()
-            .filter(|key| &key.participant == participant_id);
-        let endpoint = endpoints.next().copied();
+            .connections()
+            .filter(|m| &m.participant_id == participant_id)
+            .filter_map(ParticipantMeta::endpoint);
+        let endpoint = endpoints.next();
         assert!(
             endpoints.next().is_none(),
             "ambiguous fixture participant; use a scoped key"
@@ -122,7 +114,11 @@ impl RoomRegistry {
     }
 
     pub(super) fn get_endpoint(&self, endpoint: EndpointKey) -> Option<&ParticipantMeta> {
-        Some(&self.connections.get(self.endpoints.get(&endpoint)?)?.meta)
+        let mut owners = self
+            .connections()
+            .filter(|meta| meta.endpoint() == Some(endpoint));
+        let only = owners.next()?;
+        owners.next().is_none().then_some(only)
     }
 
     pub(super) fn get_connection(
@@ -166,8 +162,8 @@ impl RoomRegistry {
         transport: SocketBinding,
         connection_id: ConnectionId,
         profile: SignalingProtocol,
-    ) -> Result<Option<ParticipantMeta>, CommitCandidateError> {
-        self.commit_ranked_candidate(
+    ) -> Result<(), CommitCandidateError> {
+        self.commit_connection(
             participant_id,
             room_id,
             (
@@ -180,12 +176,9 @@ impl RoomRegistry {
             profile,
             AuthorizationLease::fixture(room_id.into(), participant_id),
         )
-        .map(|previous| previous.map(|record| record.meta))
     }
 
-    /// Atomically installs a prepared local joined claim, using its validated
-    /// rank rather than comparing the physical transport IDs.
-    pub(super) fn commit_ranked_candidate(
+    pub(super) fn commit_connection(
         &mut self,
         participant_id: ParticipantId,
         room_id: ProjectRoomKey,
@@ -193,26 +186,17 @@ impl RoomRegistry {
         claim: ClaimRank,
         profile: SignalingProtocol,
         authorization: AuthorizationLease,
-    ) -> Result<Option<Registered>, CommitCandidateError> {
+    ) -> Result<(), CommitCandidateError> {
         let connection_id = claim.connection();
-        let endpoint = EndpointKey {
-            room: room_id,
-            participant: participant_id,
-        };
-        if self.connections.contains_key(&connection_id)
-            || self
-                .get_endpoint(endpoint)
-                .and_then(|current| current.claim)
-                .is_some_and(|current| current >= claim)
-        {
+        let std::collections::hash_map::Entry::Vacant(entry) =
+            self.connections.entry(connection_id)
+        else {
             return Err(CommitCandidateError::Superseded);
-        }
-
-        let previous = self.install_joined(
-            endpoint,
+        };
+        entry.insert(Registered {
             owner,
             control,
-            ParticipantMeta {
+            meta: ParticipantMeta {
                 participant_id,
                 scope: room_id.into(),
                 transport,
@@ -221,8 +205,8 @@ impl RoomRegistry {
                 authorization,
                 claim: Some(claim),
             },
-        );
-        Ok(previous)
+        });
+        Ok(())
     }
 
     pub(super) fn commit_unjoined(
@@ -258,25 +242,6 @@ impl RoomRegistry {
         Ok(())
     }
 
-    fn install_joined(
-        &mut self,
-        endpoint: EndpointKey,
-        owner: pulsebeam_app::owner::Owner,
-        control: Control,
-        meta: ParticipantMeta,
-    ) -> Option<Registered> {
-        let previous = self.endpoints.insert(endpoint, meta.connection_id);
-        self.connections.insert(
-            meta.connection_id,
-            Registered {
-                meta,
-                control,
-                owner,
-            },
-        );
-        previous.and_then(|connection| self.connections.remove(&connection))
-    }
-
     #[cfg(test)]
     pub fn remove_participant(&mut self, participant_id: &ParticipantId) -> Option<SocketBinding> {
         let endpoint = self.fixture_endpoint(participant_id)?;
@@ -291,11 +256,7 @@ impl RoomRegistry {
         connection_id: ConnectionId,
     ) -> Option<ParticipantMeta> {
         self.get_incarnation(*participant_id, connection_id)?;
-        let meta = self.connections.remove(&connection_id)?.meta;
-        if let Some(endpoint) = meta.endpoint() {
-            self.endpoints.remove(&endpoint);
-        }
-        Some(meta)
+        Some(self.connections.remove(&connection_id)?.meta)
     }
 
     pub(super) fn renew(
@@ -499,11 +460,7 @@ mod tests {
             Err(CommitCandidateError::Superseded)
         ));
         let other_connection = connection_id(2);
-        assert!(
-            join_second(&mut registry, other_connection)
-                .unwrap()
-                .is_none()
-        );
+        join_second(&mut registry, other_connection).unwrap();
         assert_eq!(
             registry
                 .get_connection(connection)
@@ -619,157 +576,50 @@ mod tests {
     }
 
     #[test]
-    fn failed_candidate_leaves_current_installed() {
-        let mut reg = RoomRegistry::new();
-        let room = room_id("failed-prepare");
+    fn same_endpoint_connections_are_independent_in_both_orders() {
+        let room = ProjectRoomKey::fixture(room_id("twins"));
         let participant = participant_id();
-        let current = connection_id(2);
-        reg.commit_candidate(
-            participant,
-            ProjectRoomKey::fixture(room),
-            transport(0, 1),
-            current,
-            SignalingProtocol::State,
-        )
-        .unwrap();
-
-        let failed = connection_id(1);
-        assert_eq!(
-            reg.commit_candidate(
-                participant,
-                ProjectRoomKey::fixture(room),
-                transport(0, 2),
-                failed,
-                SignalingProtocol::State,
-            ),
-            Err(CommitCandidateError::Superseded)
-        );
-
-        assert_eq!(
-            reg.get_participant(&participant).unwrap().connection_id,
-            current
-        );
-        assert_eq!(
-            reg.get_connection(current).map(|(owner, _)| owner),
-            Some(participant)
-        );
-        assert!(reg.get_connection(failed).is_none());
-    }
-
-    #[test]
-    fn joined_projection_orders_successors_by_lineage_not_physical_connection() {
-        let mut registry = RoomRegistry::new();
-        let participant = participant_id();
-        let room = ProjectRoomKey::fixture(room_id("successor"));
-        let mut install = |claim: ClaimRank, epoch| {
-            registry.commit_ranked_candidate(
-                participant,
-                room,
-                (
-                    transport(0, epoch),
-                    Control::pair().0,
-                    AuthorizationLease::fixture(room.into(), participant)
-                        .bind_owner(claim.connection())
-                        .unwrap(),
+        for (a, b) in [(1, 2), (2, 1)] {
+            let mut reg = RoomRegistry::new();
+            for id in [a, b] {
+                reg.commit_candidate(
+                    participant,
+                    room,
+                    transport(0, id.into()),
+                    connection_id(id),
+                    SignalingProtocol::State,
+                )
+                .unwrap();
+            }
+            assert!(
+                reg.get_endpoint(EndpointKey { room, participant })
+                    .is_none()
+            );
+            assert_eq!(
+                reg.commit_candidate(
+                    participant,
+                    room,
+                    transport(0, 3),
+                    connection_id(b),
+                    SignalingProtocol::State
                 ),
-                claim,
-                SignalingProtocol::State,
-                AuthorizationLease::fixture(room.into(), participant),
-            )
-        };
-        let root = ClaimRank::root(connection_id(4));
-        let successor = root.successor(connection_id(1)).unwrap();
-        assert!(install(root, 1).unwrap().is_none());
-        let predecessor = install(successor, 2).unwrap().unwrap();
-        assert_eq!(predecessor.meta.connection_id, root.connection());
-        assert!(matches!(
-            install(ClaimRank::root(connection_id(3)), 3),
-            Err(CommitCandidateError::Superseded)
-        ));
-        assert_eq!(
-            registry.get_participant(&participant).unwrap().claim,
-            Some(successor)
-        );
-    }
-
-    #[test]
-    fn candidates_committing_out_of_order_keep_largest_connection_id() {
-        let mut reg = RoomRegistry::new();
-        let room = room_id("ordering");
-        let participant = participant_id();
-        let older = connection_id(1);
-        let newer = connection_id(2);
-
-        reg.commit_candidate(
-            participant,
-            ProjectRoomKey::fixture(room),
-            transport(0, 2),
-            newer,
-            SignalingProtocol::State,
-        )
-        .unwrap();
-        assert_eq!(
-            reg.commit_candidate(
-                participant,
-                ProjectRoomKey::fixture(room),
-                transport(0, 1),
-                older,
-                SignalingProtocol::State,
-            ),
-            Err(CommitCandidateError::Superseded)
-        );
-
-        assert_eq!(
-            reg.get_participant(&participant).unwrap().connection_id,
-            newer
-        );
-        assert_eq!(
-            reg.get_connection(newer).map(|(owner, _)| owner),
-            Some(participant)
-        );
-        assert!(reg.get_connection(older).is_none());
-    }
-
-    #[test]
-    fn stale_lifecycle_work_cannot_remove_replacement() {
-        let mut reg = RoomRegistry::new();
-        let room = room_id("fencing");
-        let participant = participant_id();
-        let old = connection_id(1);
-        let current = connection_id(2);
-        reg.commit_candidate(
-            participant,
-            ProjectRoomKey::fixture(room),
-            transport(0, 1),
-            old,
-            SignalingProtocol::State,
-        )
-        .unwrap();
-        reg.commit_candidate(
-            participant,
-            ProjectRoomKey::fixture(room),
-            transport(0, 2),
-            current,
-            SignalingProtocol::State,
-        )
-        .unwrap();
-
-        // DELETE, close, transport failure, and expiry all converge on this
-        // exact-incarnation operation in the controller.
-        for _ in 0..4 {
-            assert!(reg.remove_incarnation(&participant, old).is_none());
+                Err(CommitCandidateError::Superseded)
+            );
+            assert!(
+                reg.remove_incarnation(&participant, connection_id(a))
+                    .is_some()
+            );
+            assert!(
+                reg.remove_incarnation(&participant, connection_id(a))
+                    .is_none()
+            );
+            assert_eq!(
+                reg.get_incarnation(participant, connection_id(b))
+                    .unwrap()
+                    .transport,
+                transport(0, b.into())
+            );
         }
-        assert_eq!(
-            reg.get_participant(&participant).unwrap().connection_id,
-            current
-        );
-        assert!(reg.get_connection(old).is_none());
-        assert_eq!(
-            reg.get_connection(current).map(|(owner, _)| owner),
-            Some(participant)
-        );
-        assert!(reg.remove_incarnation(&participant, current).is_some());
-        assert!(reg.get_connection(current).is_none());
     }
 
     #[test]
