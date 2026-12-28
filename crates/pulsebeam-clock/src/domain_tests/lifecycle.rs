@@ -107,6 +107,48 @@ fn noisy_sender_report_pairs_respect_physical_intervals_and_composed_reorder() {
 }
 
 #[test]
+fn report_order_distinguishes_replays_from_inconsistent_time() {
+    let mut clock = domain(5);
+    let track = clock.bind_track(0, ClockRate::OPUS).unwrap();
+    let current = sample(track, 48_000);
+    let mut first = sr(current, 1_000_000_000, 1_000_000_000);
+    first.uncertainty_ns = 100;
+    clock
+        .observe_sender_report(first, current.tick, first.received_at)
+        .unwrap();
+    let now = at(1_100_000_000);
+    let before = clock.project_rtp(current, now).unwrap();
+    for (tick, ns, reason) in [
+        (43_200, 900_000_000, Error::Stale),
+        (48_000, 1_000_000_000, Error::Stale),
+        (48_000, 1_000_000_200, Error::Stale),
+        (48_000, 1_000_000_201, Error::OutOfWindow),
+        (47_999, 1_000_000_000, Error::OutOfWindow),
+        (52_800, 1_000_000_000, Error::OutOfWindow),
+    ] {
+        for receipt in [first.received_at, now] {
+            let mut later = sr(sample(track, tick), ns, receipt.as_nanos());
+            later.uncertainty_ns = 100;
+            assert_eq!(
+                clock.observe_sender_report(later, current.tick, now),
+                Err(reason),
+                "{tick} at {ns} received at {receipt:?}"
+            );
+            assert_eq!(clock.project_rtp(current, now).unwrap(), before);
+        }
+    }
+    let consistent = sr(
+        sample(track, 52_800),
+        1_100_000_000,
+        first.received_at.as_nanos(),
+    );
+    assert_eq!(
+        clock.observe_sender_report(consistent, current.tick, now),
+        Err(Error::Stale)
+    );
+}
+
+#[test]
 fn capacity_refusal_preserves_the_frontier_and_reset_fences_the_old_track() {
     let mut clock = ClockDomain::new(
         Config {

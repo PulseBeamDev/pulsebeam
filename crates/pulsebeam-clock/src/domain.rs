@@ -127,7 +127,9 @@ impl ReportFit {
         let scale = line.per.checked_mul(PPM).ok_or(Error::Overflow)?;
         let mut feasible = DriftInterval::measured(line.origin.y, report.uncertainty_ns, scale)?;
         if let Some(previous) = previous {
-            if report.received_at <= previous.received_at || line.origin.x <= previous.line.origin.x
+            if report.received_at < previous.received_at
+                || (line.origin.x < previous.line.origin.x
+                    && line.origin.y < previous.line.origin.y)
             {
                 return Err(Error::Stale);
             }
@@ -139,13 +141,29 @@ impl ReportFit {
             let dy = i128::from(line.origin.y)
                 .checked_sub(i128::from(previous.line.origin.y))
                 .ok_or(Error::Overflow)?;
-            let nominal = dx.checked_mul(line.units).ok_or(Error::Overflow)?;
+            let nominal = dx
+                .checked_abs()
+                .and_then(|ticks| ticks.checked_mul(line.units))
+                .ok_or(Error::Overflow)?;
             let displacement = DriftInterval::displacement(nominal, config.max_drift_ppm)?;
+            if dx <= 0 {
+                // Nonadvancing RTP can only be a replay if its source-time
+                // interval still reaches the accepted fit at the previous tick.
+                feasible
+                    .advance(displacement)?
+                    .intersect(previous.feasible)?;
+                return Err(Error::Stale);
+            }
             feasible = previous
                 .feasible
                 .advance(displacement)?
                 .intersect(feasible)?;
 
+            // Reports in one receive batch can share an arrival time. A tie
+            // cannot refresh the fit, but it can contradict it.
+            if report.received_at == previous.received_at {
+                return Err(Error::Stale);
+            }
             let observed = dy.checked_mul(scale).ok_or(Error::Overflow)?;
             let clamped = displacement.clamp(observed);
             (line.units, line.per) = if clamped == observed {
