@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 
 use super::{Candidates, Error, Grant, Issuer, Owner, Source};
 use crate::{
-    cluster::handoff::Scope,
     control::controller::{
         ControllerActor, ownership::observations::Session, peer_ownership::EncoderAdvertisement,
     },
@@ -18,6 +17,14 @@ use crate::{
 
 const TAG: &[u8] = &[1, 0x0e];
 const LIMIT: usize = pulsebeam_link::CONTROL_FRAME_BYTES;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Scope {
+    project: pulsebeam_core::identity::ProjectId,
+    room: pulsebeam_core::identity::RoomId,
+    participant: ParticipantId,
+}
 
 #[derive(Serialize, Deserialize)]
 struct OwnerImage(Scope, Issuer, ConnectionId, u64, u64);

@@ -482,12 +482,6 @@ impl Authority {
         self.book.bind(ticket, incarnation)
     }
 
-    pub(super) fn accepted_incarnation(&self, incarnation: Incarnation) -> bool {
-        self.book
-            .ticket(&incarnation)
-            .is_some_and(|ticket| self.is_current(ticket))
-    }
-
     pub(super) fn withdraw_incarnation(
         &mut self,
         incarnation: Incarnation,

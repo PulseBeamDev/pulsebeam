@@ -211,9 +211,6 @@ impl ControllerActor {
             .get_incarnation(requester.participant, connection)
             .filter(|meta| meta.endpoint() == Some(requester))
             .ok_or(ControllerError::GrantGone)?;
-        if !self.handoff_permits(requester, issuer, connection) {
-            return Err(ControllerError::GrantGone);
-        }
         let lease = &meta.authorization;
         if lease.is_expired_at(wall_now)
             || !lease
@@ -346,11 +343,10 @@ impl ControllerActor {
         if self.standby_outbox.is_empty() {
             return;
         }
-        let Some(Authority::Provisioned(trust)) = self.receipt_trust.as_ref() else {
+        if !matches!(&self.receipt_trust, Some(Authority::Provisioned(_))) {
             self.standby_outbox.0.clear();
             return;
-        };
-        let issuer = trust.issuer();
+        }
         let unix_now = wall_now
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -358,7 +354,6 @@ impl ControllerActor {
         let mut outbox = std::mem::take(&mut self.standby_outbox);
         outbox.0.retain(|entry| {
             unix_now < entry.expires_at
-                && self.handoff_permits(entry.requester, issuer, entry.connection)
                 && self
                     .core
                     .registry

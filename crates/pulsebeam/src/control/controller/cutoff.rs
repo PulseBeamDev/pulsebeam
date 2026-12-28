@@ -53,11 +53,6 @@ impl Completion {
     }
 
     #[cfg(test)]
-    pub(super) fn for_test(ticket: Ticket, incarnation: Incarnation, success: bool) -> Self {
-        Self::new(ticket, incarnation, 1, success)
-    }
-
-    #[cfg(test)]
     pub(super) fn binding(&self) -> (&Ticket, Incarnation, u64) {
         (&self.ticket, self.incarnation, self.generation)
     }

@@ -13,7 +13,6 @@ mod native_service;
 pub(crate) mod operator;
 pub(crate) mod ownership;
 pub mod peer_ownership;
-mod publisher_handoffs;
 mod standby_egress;
 #[cfg(feature = "sim")]
 pub use standby_egress::sim::SimStandbyControl;
@@ -265,7 +264,6 @@ pub enum ControllerCommand {
     Admission(AdmissionCommand),
     #[cfg(test)]
     PeerOwnership(peer_ownership::Command),
-    PublisherHandoff(PublisherHandoffCommand),
     StandbyControl(StandbyControlCommand),
     CreateParticipant(
         Box<CreateParticipant>,
@@ -361,9 +359,6 @@ impl std::fmt::Debug for NativeResourceRequest {
         formatter.write_str("NativeResourceRequest([redacted])")
     }
 }
-
-#[derive(Debug)]
-pub struct PublisherHandoffCommand(Box<publisher_handoffs::Request>);
 
 #[derive(Debug)]
 pub struct StandbyControlCommand(Box<standby_egress::Request>);
@@ -652,7 +647,6 @@ pub struct ControllerActor {
         Option<pulsebeam_runtime::sync::mpsc::Receiver<crate::cluster::admission::AdmittedBoot>>,
     ownership_entropy: pulsebeam_runtime::rand::Rng,
     receipt_trust: Option<ownership::receipt::Authority>,
-    publisher_handoffs: publisher_handoffs::PublisherHandoffs,
     standby_outbox: standby_egress::Outbox,
     delivery_budget: creation::DeliveryBudget,
     materializations: VecDeque<MaterializationWork>,
@@ -703,7 +697,6 @@ impl ControllerActor {
             admitted_boots: None,
             ownership_entropy,
             receipt_trust: None,
-            publisher_handoffs: publisher_handoffs::PublisherHandoffs::default(),
             standby_outbox: standby_egress::Outbox::default(),
             delivery_budget: creation::DeliveryBudget::new(),
             materializations: VecDeque::new(),
@@ -715,13 +708,6 @@ impl ControllerActor {
             native_ready_rx,
             native_deadlines: BTreeSet::new(),
         }
-    }
-
-    pub(crate) fn set_publisher_handoff_store(
-        &mut self,
-        store: crate::cluster::handoff::Store,
-    ) -> anyhow::Result<()> {
-        self.publisher_handoffs.set_store(store)
     }
 
     pub(crate) fn set_ownership_mode(&mut self, mode: OwnershipMode) {
@@ -850,9 +836,6 @@ impl ControllerActor {
             }) => {},
             Some(bytes) = self.deletion_rx.recv() => {
                 self.release_deletion(bytes);
-            },
-            result = self.publisher_handoffs.wait_for_write() => {
-                self.publisher_handoffs.complete_write(result);
             },
             true = command_rx.readable() => {},
         }
@@ -1012,10 +995,6 @@ impl ControllerActor {
                 }
                 None
             }
-            ControllerCommand::PublisherHandoff(command) => {
-                self.process_publisher_handoff(*command.0, SystemTime::now());
-                None
-            }
             ControllerCommand::StandbyControl(command) => {
                 self.process_standby_control(
                     *command.0,
@@ -1106,15 +1085,7 @@ impl ControllerActor {
             binding,
             base_path,
         } = attempt;
-        let OwnedRtcCreate {
-            mut state,
-            bootstrap,
-        } = message;
-        if let Some(connection) = endpoint_for_authorization(&state.authorization.authority)
-            .and_then(|endpoint| self.reserved_handoff_connection(endpoint))
-        {
-            state.connection_id = connection;
-        }
+        let OwnedRtcCreate { state, bootstrap } = message;
         if !self
             .receipt_trust
             .as_ref()
@@ -1133,22 +1104,7 @@ impl ControllerActor {
             ownership::Admission::Replay(ticket) => return Ok(OwnedPreparation::Replay(ticket)),
             ownership::Admission::Start(prepared) => prepared,
         };
-        let endpoint = endpoint_for_authorization(&lease.authority);
-        let claim = state.connection_id;
-        if let Some(endpoint) =
-            endpoint.filter(|&endpoint| !self.can_install_connection(endpoint, claim))
-        {
-            if self.reserved_handoff_connection(endpoint) == Some(claim) {
-                // The durable handoff can arrive before peer views reflect the predecessor cutoff.
-                return Err(ownership::Error::QuiescencePending.into());
-            }
-            return Err(ControllerError::Superseded.into());
-        }
-        let handoff_target =
-            endpoint.filter(|&endpoint| self.local_handoff_target(endpoint).is_some());
-        if handoff_target.is_some_and(|endpoint| {
-            self.reserved_handoff_connection(endpoint) != Some(state.connection_id)
-        }) {
+        if !self.can_install_connection(state.connection_id) {
             return Err(ControllerError::Superseded.into());
         }
         if self.materializations.len() >= MAX_PENDING_MATERIALIZATIONS
@@ -1201,9 +1157,6 @@ impl ControllerActor {
             ticket: ticket.clone(),
             image,
         });
-        if let Some(endpoint) = handoff_target {
-            self.publisher_handoffs.consume_target(endpoint);
-        }
         Ok(OwnedPreparation::Start(ticket, Box::new(pending)))
     }
 
@@ -1229,10 +1182,7 @@ impl ControllerActor {
         if pending.owned.is_some() && pending.authorization.is_expired_at(SystemTime::now()) {
             return Err(ControllerError::AuthorizationExpired);
         }
-        if pending
-            .endpoint()
-            .is_some_and(|endpoint| !self.can_install_connection(endpoint, pending.claim))
-        {
+        if !self.can_install_connection(pending.claim) {
             return Err(ControllerError::Superseded);
         }
         let Some(owned) = &pending.owned else {
@@ -1408,9 +1358,7 @@ impl ControllerActor {
         let validation = if superseded
             || !cutoffs.is_empty()
             || selected.is_err()
-            || pending
-                .endpoint()
-                .is_some_and(|endpoint| !self.can_install_connection(endpoint, pending.claim))
+            || !self.can_install_connection(pending.claim)
         {
             Err(ControllerError::Superseded)
         } else {
@@ -1681,7 +1629,6 @@ impl ControllerActor {
             if let Some(incarnation) = result.finish(&mut self.ownership, Instant::now()) {
                 tracing::trace!(target: log::ADMISSION_REFINEMENT,
                     event = "retired", predecessor = %incarnation.connection, generation);
-                self.publisher_handoffs.cutoff_applied(incarnation);
             }
         }
         if let Some(result) = completed.publication
@@ -2639,7 +2586,7 @@ impl ControllerActor {
             room,
             participant: participant_id,
         };
-        if !self.can_install_connection(endpoint, claim) {
+        if !self.can_install_connection(claim) {
             return Err(ControllerError::Superseded);
         }
         self.core
@@ -2677,52 +2624,17 @@ impl ControllerActor {
         log::credential_event(true, project, jti, connection_id);
     }
 
-    fn can_install_connection(&self, endpoint: EndpointKey, claim: ConnectionId) -> bool {
+    fn can_install_connection(&self, claim: ConnectionId) -> bool {
         if self.core.registry.get_connection(claim).is_some() {
             return false;
         }
         if let Some(ownership::receipt::Authority::Provisioned(trust)) = &self.receipt_trust {
-            use ownership::receipt::PeerTrust as _;
-            if !self.handoff_permits(endpoint, trust.issuer(), claim) {
-                return false;
-            }
             let now = Instant::now();
             if !self.check_provisioned_claim_views(trust, now, Some(claim)) {
                 return false;
             }
-            if self.local_handoff_target(endpoint).is_some() {
-                return !self.peer_ownership.occupied(endpoint, now);
-            }
         }
         true
-    }
-
-    fn local_handoff_target(&self, endpoint: EndpointKey) -> Option<ConnectionId> {
-        use ownership::receipt::PeerTrust as _;
-        let ownership::receipt::Authority::Provisioned(trust) = self.receipt_trust.as_ref()? else {
-            return None;
-        };
-        self.publisher_handoffs
-            .local_target(endpoint, trust.issuer())
-    }
-
-    fn reserved_handoff_connection(&self, endpoint: EndpointKey) -> Option<ConnectionId> {
-        use ownership::receipt::PeerTrust as _;
-        let ownership::receipt::Authority::Provisioned(trust) = self.receipt_trust.as_ref()? else {
-            return None;
-        };
-        self.publisher_handoffs
-            .reserved_connection(endpoint, trust.issuer())
-    }
-
-    fn handoff_permits(
-        &self,
-        endpoint: EndpointKey,
-        issuer: ownership::receipt::Issuer,
-        connection: ConnectionId,
-    ) -> bool {
-        self.publisher_handoffs
-            .permits(endpoint, issuer, connection)
     }
 
     fn provisioned_claim_views_ready(
@@ -3116,7 +3028,6 @@ mod replacement_tests {
                 admitted_boots: None,
                 ownership_entropy: pulsebeam_runtime::rand::seeded_rng(19),
                 receipt_trust: None,
-                publisher_handoffs: publisher_handoffs::PublisherHandoffs::default(),
                 standby_outbox: standby_egress::Outbox::default(),
                 delivery_budget: creation::DeliveryBudget::new(),
                 materializations: VecDeque::new(),
@@ -6855,706 +6766,6 @@ mod replacement_tests {
         assert!(actor.current_incarnation(participant_id, connection_id(2)));
     }
 
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn provisioned_handoff_waits_for_physical_cutoff_and_all_pinned_peers() {
-        use ownership::{
-            Admission, Incarnation, PrincipalKey, RequestBinding,
-            receipt::{Authority, Issuer, epoch::Trust},
-        };
-        use pulsebeam_core::{auth::ApiSigningKey, identity::NodeId};
-        use std::num::NonZeroU64;
-
-        let mut actor = actor();
-        let now = pulsebeam_runtime::time::Instant::now();
-        let wall_now = SystemTime::now();
-        let expiry = wall_now.duration_since(UNIX_EPOCH).unwrap().as_secs() + 120;
-        let local = Issuer {
-            trust_domain: [1; 16],
-            node: NodeId::new(),
-            incarnation: NonZeroU64::MIN,
-        };
-        let remote = Issuer {
-            node: NodeId::new(),
-            ..local
-        };
-        let a = ApiSigningKey::from_seed([1; 32]);
-        let b = ApiSigningKey::from_seed([2; 32]);
-        let a_key = a.public_key();
-        let b_key = b.public_key();
-        let mut trust = Trust::new(local, a, remote, b_key).unwrap();
-        let remote_trust = Trust::new(remote, b, local, a_key).unwrap();
-        let witness_issuer = Issuer {
-            node: NodeId::new(),
-            ..local
-        };
-        let witness_key = ApiSigningKey::from_seed([3; 32]);
-        trust
-            .pin_peer(witness_issuer, witness_key.public_key())
-            .unwrap();
-        let mut witness_trust = Trust::new(witness_issuer, witness_key, local, a_key).unwrap();
-        witness_trust.pin_peer(remote, b_key).unwrap();
-        let sequence = NonZeroU64::MIN;
-        let deadline = now + Duration::from_secs(1);
-        let open_view = |actor: &mut ControllerActor, issuer: Issuer, endpoints| {
-            let now = pulsebeam_runtime::time::Instant::now();
-            let deadline = now + Duration::from_secs(1);
-            let session = actor
-                .peer_ownership
-                .open(issuer.node, issuer.incarnation)
-                .unwrap();
-            actor
-                .peer_ownership
-                .snapshot(session, sequence, endpoints, now, deadline)
-                .unwrap();
-            session
-        };
-        let install_view = |trust: &mut Trust, issuer: Issuer, checkpoint| {
-            let now = pulsebeam_runtime::time::Instant::now();
-            let deadline = now + Duration::from_secs(1);
-            let view = trust
-                .validate_checkpoint(
-                    (issuer.node, issuer.incarnation),
-                    sequence,
-                    checkpoint,
-                    now,
-                    deadline,
-                )
-                .unwrap();
-            trust.install_checkpoint(view).unwrap();
-        };
-        install_view(&mut trust, witness_issuer, witness_trust.checkpoint());
-        open_view(&mut actor, witness_issuer, Box::new([]));
-        let snapshot = trust
-            .validate_checkpoint(
-                (remote.node, remote.incarnation),
-                sequence,
-                remote_trust.checkpoint(),
-                now,
-                deadline,
-            )
-            .unwrap();
-        trust.install_checkpoint(snapshot).unwrap();
-        let remote_session = actor
-            .peer_ownership
-            .open(remote.node, remote.incarnation)
-            .unwrap();
-        actor
-            .peer_ownership
-            .snapshot(remote_session, sequence, Box::new([]), now, deadline)
-            .unwrap();
-        actor.receipt_trust = Some(Authority::Provisioned(Box::new(trust)));
-
-        use crate::cluster::handoff::{Owner, Store};
-        use publisher_handoffs::Frame;
-        let directory = tempfile::tempdir().unwrap();
-        actor
-            .set_publisher_handoff_store(Store::open(directory.path()).unwrap())
-            .unwrap();
-        let room = RoomId::new("cutoff-image").unwrap();
-        let participant = ParticipantId::new("publisher").unwrap();
-        let lease = authorization_lease(expiry, wall_now, now, room.as_str(), room, participant);
-        let room = ProjectRoomKey {
-            project: lease.authority.project_id,
-            room,
-        };
-        let endpoint = EndpointKey { room, participant };
-        let socket = SocketId::new(0);
-        let connection = connection_id(7);
-        let transport = actor.core.reserve_transport(socket);
-        let incarnation = Incarnation {
-            participant,
-            connection,
-            transport,
-        };
-        let rank = connection;
-        let key = ownership::AttemptId(uuid::Uuid::from_u128(7));
-        let principal = PrincipalKey::from_verified(&lease.authority).scoped(key);
-        let request = RequestBinding::for_native(b"offer", "credential").unwrap();
-        let Admission::Start(prepared) = actor
-            .ownership
-            .decide(&principal, key, request, now)
-            .unwrap()
-        else {
-            panic!("fresh attempt")
-        };
-        let ticket = actor.ownership.start(prepared, now).unwrap();
-        actor
-            .ownership
-            .bind(&ticket, &lease.authority, incarnation)
-            .unwrap();
-        actor.ownership.submit(incarnation).unwrap();
-        actor
-            .ownership
-            .commit(&ticket, b"answer".to_vec(), now)
-            .unwrap();
-        actor
-            .core
-            .registry
-            .commit_candidate(
-                participant,
-                room,
-                transport,
-                connection,
-                SignalingProtocol::State,
-            )
-            .unwrap();
-        actor
-            .core
-            .registry
-            .update_authorization(&participant, connection, lease);
-
-        let image = |actor: &ControllerActor| {
-            actor
-                .local_endpoint_snapshot()
-                .unwrap()
-                .into_vec()
-                .into_iter()
-                .find(|(key, _)| *key == endpoint)
-                .map(|(_, fact)| fact)
-        };
-        assert_eq!(image(&actor).unwrap().claim, rank);
-        let mut successor = self::actor();
-        let mut remote_trust = remote_trust;
-        let remote_checkpoint = remote_trust.checkpoint();
-        let issuer_checkpoint = || {
-            let trust =
-                Trust::new(local, ApiSigningKey::from_seed([1; 32]), remote, b_key).unwrap();
-            trust.checkpoint()
-        };
-        install_view(&mut remote_trust, local, issuer_checkpoint());
-        let session = open_view(&mut successor, local, Box::new([]));
-        successor.receipt_trust = Some(Authority::Provisioned(Box::new(remote_trust)));
-        let successor_dir = tempfile::tempdir().unwrap();
-        successor
-            .set_publisher_handoff_store(Store::open(successor_dir.path()).unwrap())
-            .unwrap();
-        let (handoff, _owner_endpoint) = super::super::native::handoff::pair(
-            connection,
-            actor.native_ready_tx.clone(),
-            crate::entity::fixture_authorization_expiry(),
-        );
-        actor.native_connections.insert(
-            connection,
-            NativeService {
-                handler: StateProtocolHandler::new(
-                    participant,
-                    Some(room.room),
-                    None,
-                    handoff,
-                    crate::control::native::fixture::web_resources(),
-                ),
-                deadline: None,
-            },
-        );
-        let keys = development_keys(room.project);
-        let key = pulsebeam_server::insecure_dev_api_key().unwrap();
-        let token_for = |subject: &str, room_pattern: &str| {
-            pulsebeam_server::sign_participant_token(
-                &key,
-                &full_grants(room_pattern),
-                subject,
-                expiry,
-            )
-            .unwrap()
-            .token
-        };
-        let principal_for = |subject: &str, room_pattern: &str| {
-            authenticate_participant_token(&keys, &token_for(subject, room_pattern), expiry - 120)
-                .unwrap()
-        };
-        struct PendingOperatorResponse(pulsebeam_runtime::task::JoinHandle<serde_json::Value>);
-        let operate = async |actor: &mut ControllerActor, request: serde_json::Value| {
-            let request = serde_json::to_vec(&request).unwrap();
-            let (sender, mut commands) = mailbox::bounded(std::num::NonZeroUsize::MIN);
-            let keys = keys.clone();
-            let response = pulsebeam_runtime::task::spawn(async move {
-                let response = operator::reply(&request, &keys, &sender).await.unwrap();
-                serde_json::from_slice::<serde_json::Value>(&response).unwrap()
-            });
-            let command = commands.recv().await.expect("operator dispatched handoff");
-            assert!(actor.process_command(command).is_none());
-            PendingOperatorResponse(response)
-        };
-        let prepare = serde_json::json!({
-            "token": token_for(participant.as_str(), "*"),
-            "action": {"operation": "prepare_handoff", "room": room.room},
-        });
-        let PendingOperatorResponse(prepared) = operate(&mut successor, prepare.clone()).await;
-        let prepared = prepared.await.unwrap();
-        assert_eq!(prepared["status"], "handoff_prepared");
-        let PendingOperatorResponse(repeated) = operate(&mut successor, prepare).await;
-        assert_eq!(repeated.await.unwrap(), prepared);
-        let target: Owner = serde_json::from_value(prepared["successor"].clone()).unwrap();
-        assert_eq!(target.node, remote.node);
-        assert!(successor.reserved_handoff_connection(endpoint).is_none());
-        let initiate = async |actor: &mut ControllerActor,
-                              subject: &str,
-                              room_pattern: &str,
-                              connection_id: ConnectionId,
-                              inspect: bool| {
-            let mut action = serde_json::json!({
-                "operation": if inspect { "handoff_status" } else { "handoff" },
-                "successor": target,
-                "sequence": sequence,
-            });
-            if inspect {
-                action["room"] = serde_json::json!(room.room);
-            }
-            operate(actor, serde_json::json!({
-                "token": token_for(subject, room_pattern), "connection": connection_id, "action": action,
-            })).await
-        };
-        let status = async |actor: &mut ControllerActor,
-                            subject: &str,
-                            room_pattern: &str,
-                            connection_id,
-                            inspect| {
-            let PendingOperatorResponse(response) =
-                initiate(actor, subject, room_pattern, connection_id, inspect).await;
-            response.await.unwrap()["status"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        };
-        assert_eq!(
-            status(&mut actor, "unrelated", "*", connection, false).await,
-            "unauthorized"
-        );
-        assert_eq!(
-            status(
-                &mut actor,
-                participant.as_str(),
-                "unjoined",
-                connection,
-                false
-            )
-            .await,
-            "unauthorized"
-        );
-        assert_eq!(
-            status(
-                &mut actor,
-                participant.as_str(),
-                "*",
-                target.connection,
-                false
-            )
-            .await,
-            "rejected"
-        );
-        assert_eq!(image(&actor).unwrap().claim, rank);
-        let publication = crate::entity::fixture_publication(
-            connection,
-            crate::entity::TrackKind::Audio,
-            "microphone",
-        );
-        let track = crate::control::native::fixture::audio_track(crate::track::TrackMeta {
-            room,
-            origin: participant,
-            connection_id: connection,
-            id: publication,
-            track_id: Some(crate::entity::TrackId::new("microphone").unwrap()),
-        });
-        assert!(
-            actor
-                .lifecycle
-                .publish(track, &actor.core.registry)
-                .is_some()
-        );
-        let standby = |actor: &mut ControllerActor, subject, operation| {
-            let (reply, receipt) = oneshot::channel();
-            let command = StandbyControlCommand::new(standby_egress::Request {
-                resource: NativeResourceRequest {
-                    principal: principal_for(subject, "*"),
-                    connection_id: connection,
-                },
-                publication,
-                operation,
-                reply,
-            });
-            assert!(
-                actor
-                    .process_command(ControllerCommand::StandbyControl(command))
-                    .is_none()
-            );
-            receipt
-        };
-        let source = |label: &str| ownership::receipt::standby::Source {
-            node: remote.node,
-            generation: remote.incarnation,
-            connection: target.connection,
-            publication: crate::entity::fixture_publication(
-                target.connection,
-                crate::entity::TrackKind::Audio,
-                label,
-            ),
-            track: crate::entity::TrackId::new(label).unwrap(),
-        };
-        let grant = |source, expires_at| standby_egress::Operation::Grant { source, expires_at };
-        let grant_expiry = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 20;
-        let encoder = source("microphone");
-        assert!(matches!(
-            standby(&mut actor, "unrelated", grant(encoder, grant_expiry))
-                .await
-                .unwrap(),
-            Err(ControllerError::AuthorizationRejected)
-        ));
-        assert!(matches!(
-            standby(
-                &mut actor,
-                participant.as_str(),
-                grant(source("other"), grant_expiry)
-            )
-            .await
-            .unwrap(),
-            Err(ControllerError::AuthorizationRejected)
-        ));
-        assert!(matches!(
-            standby(&mut actor, participant.as_str(), grant(encoder, expiry + 1))
-                .await
-                .unwrap(),
-            Err(ControllerError::AuthorizationExpired)
-        ));
-        let standby_egress::Receipt::Granted { owner, grant } = standby(
-            &mut actor,
-            participant.as_str(),
-            grant(encoder, grant_expiry),
-        )
-        .await
-        .unwrap()
-        .unwrap() else {
-            panic!("expected a grant, not queue admission")
-        };
-        assert_eq!(owner.endpoint, endpoint);
-        assert_eq!(owner.connection, rank);
-        assert!(actor.standby_outbox.is_empty());
-        assert!(matches!(
-            standby(
-                &mut actor,
-                participant.as_str(),
-                standby_egress::Operation::Select {
-                    revision: sequence,
-                    delegated: Some((encoder, grant)),
-                }
-            )
-            .await
-            .unwrap(),
-            Ok(standby_egress::Receipt::Queued)
-        ));
-        assert!(!actor.standby_outbox.is_empty());
-        let PendingOperatorResponse(committed) =
-            initiate(&mut actor, participant.as_str(), "*", connection, false).await;
-        actor.refresh_standby_outbox(now, wall_now);
-        assert!(actor.standby_outbox.is_empty());
-        assert!(actor.core.registry.get_endpoint(endpoint).is_none());
-        let retiring = image(&actor).unwrap();
-        assert_eq!(retiring.claim, rank);
-        assert!(retiring.publications.is_empty());
-        assert!(actor.retiring_native.contains_key(&connection));
-        assert!(actor.ownership.next_retirement().is_none());
-        pulsebeam_runtime::time::advance(Duration::from_millis(100)).await;
-        actor.service_native_connections();
-        assert!(!actor.retiring_native.contains_key(&connection));
-        assert_eq!(actor.ownership.next_retirement().unwrap().1, incarnation);
-        let cutoff = |success| NativeDeletionCompletion {
-            bytes: 0,
-            publication: None,
-            ownership: Some(cutoff::Completion::for_test(
-                ticket.clone(),
-                incarnation,
-                success,
-            )),
-        };
-        actor.ownership.start_retirement(&ticket);
-        actor.release_deletion(cutoff(false));
-        actor.release_deletion(cutoff(true));
-        assert_eq!(image(&actor).unwrap().claim, rank);
-        assert!(!committed.is_finished());
-        actor.ownership.queue_retirement(incarnation);
-        actor.ownership.start_retirement(&ticket);
-        actor.release_deletion(cutoff(true));
-        assert_eq!(image(&actor).unwrap().claim, rank);
-        assert!(!committed.is_finished());
-        let completion = actor.publisher_handoffs.wait_for_write().await;
-        actor.publisher_handoffs.complete_write(completion);
-        assert_eq!(
-            status(&mut actor, participant.as_str(), "*", connection, true).await,
-            "handoff_pending"
-        );
-        assert!(!committed.is_finished());
-        assert_eq!(image(&actor).unwrap().claim, rank);
-        assert!(!actor.can_install_connection(endpoint, connection_id(9)));
-        let target_origin = (remote.node, remote.incarnation);
-        assert!(
-            actor
-                .publisher_handoffs
-                .offer((remote.node, NonZeroU64::new(2).unwrap()), now)
-                .is_none()
-        );
-        let offer = actor.publisher_handoffs.offer(target_origin, now).unwrap();
-        let Some(Frame::Offer(proof)) = Frame::decode(&offer) else {
-            panic!("handoff offer")
-        };
-        let handoff = proof.handoff;
-        assert!(handoff.successor == target);
-        assert!(actor.publisher_handoffs.offer(target_origin, now).is_none());
-
-        pulsebeam_runtime::time::advance(Duration::from_secs(301)).await;
-        assert!(matches!(
-            successor.accept_publisher_handoff(session, *proof),
-            Err(ownership::receipt::Error::Unfresh)
-        ));
-        let now = pulsebeam_runtime::time::Instant::now();
-        let deadline = now + Duration::from_secs(1);
-        let refreshed = NonZeroU64::new(2).unwrap();
-        let Some(Authority::Provisioned(trust)) = successor.receipt_trust.as_mut() else {
-            panic!("successor authority");
-        };
-        let view = trust
-            .validate_checkpoint(
-                (local.node, local.incarnation),
-                refreshed,
-                issuer_checkpoint(),
-                now,
-                deadline,
-            )
-            .unwrap();
-        trust.install_checkpoint(view).unwrap();
-        successor
-            .peer_ownership
-            .snapshot(session, refreshed, Box::new([]), now, deadline)
-            .unwrap();
-
-        let mut modified = *proof;
-        modified.handoff.successor.connection = connection_id(9);
-        assert!(matches!(
-            successor.accept_publisher_handoff(session, modified),
-            Err(ownership::receipt::Error::Invalid)
-        ));
-        assert!(
-            successor
-                .receive_publisher_handoff(session, Frame::decode(&offer).unwrap())
-                .is_none()
-        );
-        let candidate = target.connection;
-        assert!(!successor.can_install_connection(endpoint, candidate));
-        assert!(
-            successor
-                .receive_publisher_handoff(session, Frame::decode(&offer).unwrap())
-                .is_none()
-        );
-        let result = successor.publisher_handoffs.wait_for_write().await;
-        successor.publisher_handoffs.complete_write(result);
-        let trust = actor.receipt_trust.take();
-        drop(actor);
-        assert_eq!(committed.await.unwrap()["status"], "outcome_unknown");
-        let mut actor = self::actor();
-        actor.receipt_trust = trust;
-        actor
-            .set_publisher_handoff_store(Store::open(directory.path()).unwrap())
-            .unwrap();
-        assert_eq!(
-            status(&mut actor, participant.as_str(), "*", connection, true).await,
-            "handoff_pending"
-        );
-        let remote_session = actor
-            .peer_ownership
-            .open(remote.node, remote.incarnation)
-            .unwrap();
-        actor
-            .peer_ownership
-            .snapshot(remote_session, sequence, Box::new([]), now, deadline)
-            .unwrap();
-        assert_eq!(image(&actor).unwrap().claim, rank);
-        assert!(!actor.can_install_connection(endpoint, connection_id(9)));
-        let retry = actor
-            .publisher_handoffs
-            .offer(target_origin, now + Duration::from_millis(250))
-            .unwrap();
-        assert_eq!(retry, offer);
-        let witness_session = open_view(&mut actor, witness_issuer, Box::new([]));
-        let retry_on_wire = ownership_stream()(retry);
-        let ack = successor
-            .receive_publisher_handoff(session, Frame::decode(&retry_on_wire).unwrap())
-            .unwrap();
-        let wrong = Frame::Committed([0; 64]);
-        actor.receive_publisher_handoff(remote_session, wrong);
-        assert_eq!(image(&actor).unwrap().claim, rank);
-        actor.receive_publisher_handoff(remote_session, Frame::decode(&ack).unwrap());
-        assert_eq!(image(&actor).unwrap().claim, rank);
-        assert!(
-            actor
-                .publisher_handoffs
-                .offer(target_origin, now + Duration::from_secs(1))
-                .is_none()
-        );
-
-        let mut witness = self::actor();
-        install_view(&mut witness_trust, local, issuer_checkpoint());
-        install_view(&mut witness_trust, remote, remote_checkpoint);
-        let predecessor_view = open_view(
-            &mut witness,
-            local,
-            image(&actor)
-                .into_iter()
-                .map(|fact| (endpoint, fact))
-                .collect(),
-        );
-        open_view(&mut witness, remote, Box::new([]));
-        witness.receipt_trust = Some(Authority::Provisioned(Box::new(witness_trust)));
-        let witness_dir = tempfile::tempdir().unwrap();
-        witness
-            .set_publisher_handoff_store(Store::open(witness_dir.path()).unwrap())
-            .unwrap();
-        let witness_origin = (witness_issuer.node, witness_issuer.incarnation);
-        let witness_offer = actor.publisher_handoffs.offer(witness_origin, now).unwrap();
-        let ungranted = connection_id(9);
-        assert!(witness.can_install_connection(endpoint, ungranted));
-        assert!(
-            witness
-                .receive_publisher_handoff(predecessor_view, Frame::decode(&witness_offer).unwrap())
-                .is_none()
-        );
-        let result = witness.publisher_handoffs.wait_for_write().await;
-        witness.publisher_handoffs.complete_write(result);
-        let witness_ack = witness
-            .receive_publisher_handoff(predecessor_view, Frame::decode(&witness_offer).unwrap())
-            .unwrap();
-        actor.receive_publisher_handoff(witness_session, Frame::decode(&witness_ack).unwrap());
-        assert_eq!(image(&actor).unwrap().claim, rank);
-        let confirmed = actor.publisher_handoffs.wait_for_write().await;
-        actor.publisher_handoffs.complete_write(confirmed);
-        assert_eq!(
-            status(&mut actor, participant.as_str(), "*", connection, true).await,
-            "handoff_completed"
-        );
-        assert_eq!(
-            status(&mut actor, "unrelated", "*", connection, true).await,
-            "handoff_not_found"
-        );
-        assert_eq!(
-            status(
-                &mut actor,
-                participant.as_str(),
-                "unjoined",
-                connection,
-                true
-            )
-            .await,
-            "unauthorized"
-        );
-
-        let withdrawn = NonZeroU64::new(2).unwrap();
-        let Some(Authority::Provisioned(trust)) = witness.receipt_trust.as_mut() else {
-            panic!("witness authority")
-        };
-        let view = trust
-            .validate_checkpoint(
-                (local.node, local.incarnation),
-                withdrawn,
-                issuer_checkpoint(),
-                now,
-                deadline,
-            )
-            .unwrap();
-        trust.install_checkpoint(view).unwrap();
-        witness
-            .peer_ownership
-            .snapshot(predecessor_view, withdrawn, Box::new([]), now, deadline)
-            .unwrap();
-        let Some(Authority::Provisioned(trust)) = witness.receipt_trust.as_ref() else {
-            panic!("witness authority")
-        };
-        assert!(witness.provisioned_claim_views_ready(trust, now));
-        assert!(!witness.can_install_connection(endpoint, ungranted));
-        drop(witness);
-        assert!(!Store::load_fences(witness_dir.path()).unwrap().allows(
-            handoff.scope,
-            Owner {
-                domain: witness_issuer.trust_domain,
-                node: witness_issuer.node,
-                generation: witness_issuer.incarnation,
-                connection: ungranted,
-            }
-        ));
-        assert!(
-            actor
-                .publisher_handoffs
-                .offer(target_origin, now + Duration::from_secs(1))
-                .is_none()
-        );
-        assert!(image(&actor).is_none());
-        drop(actor);
-        let store = Store::open(directory.path()).unwrap();
-        assert!(store.current(handoff.scope).unwrap() == Some(handoff));
-        assert!(store.pending().is_none());
-        assert!(successor.can_install_connection(endpoint, candidate));
-        assert!(!successor.can_install_connection(endpoint, connection_id(9)));
-        successor.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
-            "127.0.0.1:6000".parse().unwrap(),
-        )]);
-        let (_, offer) = crate::control::negotiator::application_only_test_connection_and_offer();
-        let proposed = connection_id(9);
-        let message = || OwnedRtcCreate {
-            state: ParticipantState {
-                connection_id: proposed,
-                authorization: authorization_lease(
-                    expiry,
-                    wall_now,
-                    now,
-                    room.room.as_str(),
-                    room.room,
-                    participant,
-                ),
-            },
-            bootstrap: OwnedBootstrap::Web(
-                pulsebeam_endpoint::client::webrtc::negotiation::parse_webrtc_offer(offer.clone())
-                    .unwrap(),
-            ),
-        };
-        let admit = |successor: &mut ControllerActor, key| {
-            successor.begin_owned_create(
-                message(),
-                OwnershipAttempt {
-                    key: ownership::AttemptId(uuid::Uuid::from_u128(key)),
-                    binding: RequestBinding::for_native(b"successor offer", "credential").unwrap(),
-                    base_path: axum::http::HeaderValue::from_static("/api/v1"),
-                },
-                wall_now,
-            )
-        };
-        let OwnedPreparation::Start(_, pending) = admit(&mut successor, 1).unwrap() else {
-            panic!("fresh target admission");
-        };
-        assert_eq!(pending.connection_id(), target.connection);
-        let retained = pending.owned.as_ref().unwrap().image.as_ref();
-        assert!(retained.starts_with(format!("/api/v1/native/{}", target.connection).as_bytes()));
-        assert!(
-            successor
-                .receive_publisher_handoff(session, Frame::Offer(proof))
-                .is_some()
-        );
-        assert!(successor.reserved_handoff_connection(endpoint).is_none());
-        assert!(matches!(
-            admit(&mut successor, 2),
-            Err(OwnedAdmissionError::Request(ControllerError::Superseded))
-        ));
-        drop(successor);
-        let fences = Store::load_fences(successor_dir.path()).unwrap();
-        assert!(fences.allows(handoff.scope, target));
-        assert!(!fences.allows(
-            handoff.scope,
-            Owner {
-                generation: NonZeroU64::new(2).unwrap(),
-                ..target
-            }
-        ));
-    }
-
     #[test]
     fn remote_publication_does_not_block_an_independent_local_connection() {
         use ownership::{
@@ -7590,8 +6801,8 @@ mod replacement_tests {
         };
         let owner = connection_id(1);
         let ungranted = connection_id(2);
-        let successor = connection_id(3);
-        assert!(!actor.can_install_connection(endpoint, ungranted));
+        let other = connection_id(3);
+        assert!(!actor.can_install_connection(ungranted));
 
         let session = actor.peer_ownership.open(remote.node, epoch).unwrap();
         let Some(Authority::Provisioned(trust)) = actor.receipt_trust.as_mut() else {
@@ -7607,12 +6818,12 @@ mod replacement_tests {
             )
             .unwrap();
         trust.install_checkpoint(checkpoint).unwrap();
-        assert!(!actor.can_install_connection(endpoint, ungranted));
+        assert!(!actor.can_install_connection(ungranted));
         actor
             .peer_ownership
             .snapshot(session, epoch, Box::new([]), now, deadline)
             .unwrap();
-        assert!(actor.can_install_connection(endpoint, ungranted));
+        assert!(actor.can_install_connection(ungranted));
         actor
             .peer_ownership
             .snapshot(
@@ -7642,8 +6853,8 @@ mod replacement_tests {
             )
             .unwrap();
         trust.install_checkpoint(checkpoint).unwrap();
-        assert!(actor.can_install_connection(endpoint, ungranted));
-        assert!(actor.can_install_connection(endpoint, successor));
+        assert!(actor.can_install_connection(ungranted));
+        assert!(actor.can_install_connection(other));
 
         // An empty newer image does not establish absence unless the retirement
         // checkpoint names the same cut.
@@ -7652,7 +6863,7 @@ mod replacement_tests {
             .peer_ownership
             .snapshot(session, revision, Box::new([]), now, deadline)
             .unwrap();
-        assert!(!actor.can_install_connection(endpoint, ungranted));
+        assert!(!actor.can_install_connection(ungranted));
         let Some(Authority::Provisioned(trust)) = actor.receipt_trust.as_mut() else {
             unreachable!()
         };
@@ -7666,60 +6877,9 @@ mod replacement_tests {
             )
             .unwrap();
         trust.install_checkpoint(checkpoint).unwrap();
-        assert!(actor.can_install_connection(endpoint, ungranted));
-
-        use crate::cluster::handoff::{Handoff, Owner, Scope, Store};
-        let directory = tempfile::tempdir().unwrap();
-        let transferred = Handoff {
-            scope: Scope {
-                project: endpoint.room.project,
-                room: endpoint.room.room,
-                participant: endpoint.participant,
-            },
-            sequence: epoch,
-            predecessor: Owner {
-                domain: local.trust_domain,
-                node: local.node,
-                generation: epoch,
-                connection: owner,
-            },
-            successor: Owner {
-                domain: remote.trust_domain,
-                node: remote.node,
-                generation: epoch,
-                connection: successor,
-            },
-        };
-        Store::open(directory.path())
-            .unwrap()
-            .commit(transferred)
-            .unwrap();
-        actor
-            .publisher_handoffs
-            .restore(Store::load_fences(directory.path()).unwrap());
-        assert!(!actor.can_install_connection(endpoint, ungranted));
-        assert!(!actor.can_install_connection(endpoint, successor));
-
-        let returned = Handoff {
-            sequence: NonZeroU64::new(2).unwrap(),
-            predecessor: transferred.successor,
-            successor: Owner {
-                connection: ungranted,
-                ..transferred.predecessor
-            },
-            ..transferred
-        };
-        Store::open(directory.path())
-            .unwrap()
-            .commit(returned)
-            .unwrap();
-        actor
-            .publisher_handoffs
-            .restore(Store::load_fences(directory.path()).unwrap());
-        assert!(actor.can_install_connection(endpoint, ungranted));
-        assert!(!actor.can_install_connection(endpoint, successor));
+        assert!(actor.can_install_connection(ungranted));
         actor.peer_ownership.close(session).unwrap();
-        assert!(!actor.can_install_connection(endpoint, ungranted));
+        assert!(!actor.can_install_connection(ungranted));
     }
 
     #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]

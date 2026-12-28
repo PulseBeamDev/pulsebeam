@@ -26,15 +26,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     ControllerCommand, ControllerError, ControllerSender, NativeResourceRequest,
-    PublisherHandoffCommand, StandbyControlCommand,
+    StandbyControlCommand,
     ownership::receipt::standby::{Source, wire::DelegationImage},
-    publisher_handoffs::Status as HandoffStatus,
     standby_egress::{Operation, Receipt, Request as StandbyRequest},
 };
-use crate::{
-    cluster::handoff::Owner,
-    entity::{ConnectionId, PublicationId, PublicationKey, RoomId, TrackId},
-};
+use crate::entity::{ConnectionId, PublicationId, PublicationKey, TrackId};
 
 const REQUEST_BYTES: usize = 16 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -82,25 +78,13 @@ enum Action {
         revision: NonZeroU64,
         delegation: Option<DelegationImage>,
     },
-    PrepareHandoff {
-        room: RoomId,
-    },
-    Handoff {
-        successor: Owner,
-        sequence: NonZeroU64,
-    },
-    HandoffStatus {
-        room: RoomId,
-        successor: Owner,
-        sequence: NonZeroU64,
-    },
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
     token: String,
-    connection: Option<ConnectionId>,
+    connection: ConnectionId,
     action: Action,
 }
 
@@ -109,10 +93,6 @@ struct Request {
 enum Response {
     Granted { delegation: Box<DelegationImage> },
     Queued,
-    HandoffPrepared { successor: Owner },
-    HandoffCompleted,
-    HandoffPending,
-    HandoffNotFound,
     InvalidRequest,
     Unauthorized,
     Unavailable,
@@ -153,74 +133,11 @@ async fn dispatch(bytes: &[u8], registry: &KeyRegistry, sender: &ControllerSende
     let Ok(principal) = authenticate_participant_token(registry, &token, now.as_secs()) else {
         return Response::Unauthorized;
     };
-    if let Action::PrepareHandoff { room } = action {
-        if connection.is_some() {
-            return Response::InvalidRequest;
-        }
-        let (reply, result) = oneshot::channel();
-        let command = PublisherHandoffCommand::prepare(principal, room, reply);
-        if sender
-            .try_send(ControllerCommand::PublisherHandoff(command))
-            .is_err()
-        {
-            return Response::Unavailable;
-        }
-        return match result.await {
-            Ok(Ok(successor)) => Response::HandoffPrepared { successor },
-            Ok(Err(error)) => error.into(),
-            Err(_) => Response::Unavailable,
-        };
-    }
-    let Some(connection_id) = connection else {
-        return Response::InvalidRequest;
-    };
     let resource = NativeResourceRequest {
         principal,
-        connection_id,
+        connection_id: connection,
     };
     let (publication, operation, grant_source) = match action {
-        Action::PrepareHandoff { .. } => return Response::InvalidRequest,
-        Action::Handoff {
-            successor,
-            sequence,
-        } => {
-            let (reply, result) = oneshot::channel();
-            if sender
-                .try_send(ControllerCommand::PublisherHandoff(
-                    PublisherHandoffCommand::new(resource, successor, sequence, reply),
-                ))
-                .is_err()
-            {
-                return Response::Unavailable;
-            }
-            return match result.await {
-                Ok(Ok(())) => Response::HandoffCompleted,
-                Ok(Err(ControllerError::ServiceUnavailable)) | Err(_) => Response::OutcomeUnknown,
-                Ok(Err(error)) => error.into(),
-            };
-        }
-        Action::HandoffStatus {
-            room,
-            successor,
-            sequence,
-        } => {
-            let (reply, result) = oneshot::channel();
-            let command =
-                PublisherHandoffCommand::inspect(resource, room, successor, sequence, reply);
-            if sender
-                .try_send(ControllerCommand::PublisherHandoff(command))
-                .is_err()
-            {
-                return Response::Unavailable;
-            }
-            return match result.await {
-                Ok(Ok(HandoffStatus::Pending)) => Response::HandoffPending,
-                Ok(Ok(HandoffStatus::Completed)) => Response::HandoffCompleted,
-                Ok(Ok(HandoffStatus::NotFound)) => Response::HandoffNotFound,
-                Ok(Err(error)) => error.into(),
-                Err(_) => Response::Unavailable,
-            };
-        }
         Action::Grant {
             publication,
             encoder,

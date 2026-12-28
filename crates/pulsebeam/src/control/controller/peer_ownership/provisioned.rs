@@ -7,7 +7,6 @@ use std::{
     time::Duration,
 };
 
-use super::super::publisher_handoffs::Frame as HandoffFrame;
 use super::{
     ControllerActor, Session,
     ownership::{
@@ -176,12 +175,6 @@ impl Association {
                     actor.receive_standby_control(session, frame, now, super::SystemTime::now());
                 continue;
             }
-            if let Some(frame) = HandoffFrame::decode(&bytes) {
-                if let Some(ack) = actor.receive_publisher_handoff(session, frame) {
-                    let _ = self.lane.try_send(ack, expires_at);
-                }
-                continue;
-            }
             match Frame::decode(&bytes) {
                 Some(Frame::ImageChanged) => self.image_refresh.pull = true,
                 Some(Frame::Pull(pull)) => {
@@ -296,9 +289,6 @@ impl Association {
         }
         if let Some(frame) = self.reader.pull(now) {
             let _ = self.lane.try_send(frame, expires_at);
-        }
-        if let Some(offer) = actor.publisher_handoffs.offer(remote, now) {
-            let _ = self.lane.try_send(offer, expires_at);
         }
         if !actor.standby_outbox.is_empty()
             && let Some(Authority::Provisioned(trust)) = &actor.receipt_trust

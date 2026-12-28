@@ -19,9 +19,7 @@ use crate::control::lifecycle::Ingress;
 use crate::entity::{EndpointKey, ParticipantId, TrackId, TrackKind};
 use ownership::{
     observations::{EndpointFact, Error, Observations, PublicationFact, Session, Snapshot},
-    receipt::{
-        Authority as ReceiptAuthority, Error as ReceiptError, Issuer, epoch::Checkpoint, standby,
-    },
+    receipt::{Authority as ReceiptAuthority, Error as ReceiptError, epoch::Checkpoint, standby},
 };
 
 const MAX_ORIGINS: usize = 64;
@@ -463,7 +461,6 @@ impl ControllerActor {
         if let Some(entries) = selections {
             for entry in entries.values() {
                 if entry.deadline.is_some_and(|deadline| now < deadline)
-                    && self.handoff_permits(endpoint, entry.owner.issuer, entry.owner.connection)
                     && self
                         .peer_ownership
                         .endpoint(entry.authority, endpoint, entry.owner.connection, now)
@@ -546,17 +543,6 @@ impl ControllerActor {
             encoder.source.connection,
             now,
         )?;
-        if !self.handoff_permits(
-            encoder.publisher,
-            Issuer {
-                trust_domain: encoder.owner.issuer.trust_domain,
-                node: origin.0,
-                incarnation: origin.1,
-            },
-            fact.claim,
-        ) {
-            return None;
-        }
         fact.publications.iter().find_map(|publication| {
             let track = encoder.source.materialize(
                 encoder.owner.endpoint,
@@ -679,11 +665,10 @@ impl ControllerActor {
         if origin != (owner.issuer.node, owner.issuer.incarnation) {
             return Err(ReceiptError::Scope);
         }
-        if !self.handoff_permits(endpoint, owner.issuer, owner.connection)
-            || self
-                .peer_ownership
-                .endpoint(authority_session, endpoint, owner.connection, now)
-                .is_none_or(|fact| fact.claim != owner.connection)
+        if self
+            .peer_ownership
+            .endpoint(authority_session, endpoint, owner.connection, now)
+            .is_none_or(|fact| fact.claim != owner.connection)
         {
             return Err(ReceiptError::NoAuthority);
         }
@@ -815,13 +800,7 @@ impl ControllerActor {
         let mut endpoints: BTreeMap<_, EndpointFact> = BTreeMap::new();
         let provisioned = matches!(self.receipt_trust, Some(ReceiptAuthority::Provisioned(_)));
         if provisioned {
-            // Logical withdrawal removes media immediately, but an endpoint
-            // remains occupied until the exact writer has settled.
-            for (endpoint, claim) in self
-                .ownership
-                .retiring_claims()
-                .chain(self.publisher_handoffs.retiring_claim())
-            {
+            for (endpoint, claim) in self.ownership.retiring_claims() {
                 endpoints
                     .entry((endpoint, claim))
                     .or_insert_with(|| EndpointFact {

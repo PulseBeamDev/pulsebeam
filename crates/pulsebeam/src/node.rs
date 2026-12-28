@@ -65,7 +65,7 @@ type Application<'a> = (
 struct Authority<'a> {
     mode: crate::control::controller::OwnershipMode,
     member: Option<BoundMember<'a>>,
-    handoffs: Option<crate::cluster::handoff::Store>,
+    edge_directory: Option<std::path::PathBuf>,
 }
 
 impl Authority<'_> {
@@ -73,7 +73,7 @@ impl Authority<'_> {
         Self {
             mode: crate::control::controller::OwnershipMode::Standalone,
             member: None,
-            handoffs: None,
+            edge_directory: None,
         }
     }
 }
@@ -610,7 +610,7 @@ impl NodeBuilder {
             anyhow::ensure!(
                 topology == Topology::MultiNode
                     && !peers.is_empty()
-                    && membership.handoffs.is_some(),
+                    && membership.edge_directory.is_some(),
                 "Fabric edge requires matching membership and receipt authority"
             );
             Some(BoundMember {
@@ -624,7 +624,7 @@ impl NodeBuilder {
         let authority = Authority {
             mode: ownership_mode,
             member,
-            handoffs: membership.handoffs.take(),
+            edge_directory: membership.edge_directory.take(),
         };
         let node = Box::pin(self.run_bound(udp, shutdown.clone(), authority));
         membership.supervise(node, shutdown).await
@@ -702,7 +702,7 @@ impl NodeBuilder {
         let Authority {
             mode: ownership_mode,
             mut member,
-            handoffs,
+            edge_directory,
         } = authority;
         let ClientUdp {
             sockets: udp_sockets,
@@ -719,11 +719,8 @@ impl NodeBuilder {
             })
             .transpose()?;
         let operator_listener = if self.operator_socket {
-            let directory = handoffs
-                .as_ref()
-                .context("operator socket requires publisher handoffs")?
-                .directory()
-                .to_owned();
+            let directory =
+                edge_directory.context("operator socket requires an application edge")?;
             Some(
                 pulsebeam_runtime::task::spawn_blocking(move || {
                     crate::control::controller::operator::bind(&directory)
@@ -908,9 +905,6 @@ impl NodeBuilder {
             publishers,
         );
         controller.set_ownership_mode(ownership_mode);
-        if let Some(store) = handoffs {
-            controller.set_publisher_handoff_store(store)?;
-        }
         controller.set_ownership_epoch(clock_origin);
         #[cfg(feature = "sim")]
         let mut sim_regional_boot = self.sim_regional_boot;

@@ -1,4 +1,4 @@
-//! Authenticated peer identities for explicit publisher handoff and encoder selection.
+//! Authenticated peer identities for encoder selection.
 use pulsebeam_core::{
     auth::{ApiPublicKey, ApiSigningKey},
     identity::NodeId,

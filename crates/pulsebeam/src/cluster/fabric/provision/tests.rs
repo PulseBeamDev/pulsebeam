@@ -148,7 +148,7 @@ certificate_der = "{}"
         .await
         .unwrap();
     assert_eq!(active.host.boot().generation(), 2);
-    assert!(active.membership.handoffs.is_none());
+    assert!(active.membership.edge_directory.is_none());
     assert!(active.peers.is_empty());
     assert!(active.host.router(id(u64::MAX)).is_some());
     assert!(matches!(

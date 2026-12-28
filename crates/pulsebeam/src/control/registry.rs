@@ -115,6 +115,7 @@ impl RoomRegistry {
         self.get_endpoint(self.fixture_endpoint(participant_id)?)
     }
 
+    #[cfg(test)]
     pub(super) fn get_endpoint(&self, endpoint: EndpointKey) -> Option<&ParticipantMeta> {
         let mut owners = self
             .connections()

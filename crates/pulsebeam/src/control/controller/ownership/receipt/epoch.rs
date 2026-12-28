@@ -90,14 +90,6 @@ impl Trust {
         Ok(())
     }
 
-    pub(in crate::control) fn pinned_origins(
-        &self,
-    ) -> impl Iterator<Item = (NodeId, NonZeroU64)> + '_ {
-        self.peers
-            .values()
-            .map(|peer| (peer.issuer.node, peer.issuer.incarnation))
-    }
-
     pub(in crate::control) fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
             issuer: self.issuer,

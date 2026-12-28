@@ -5,7 +5,6 @@ mod config;
 pub mod fabric;
 mod generation_floor;
 mod generation_floor_transition;
-pub(crate) mod handoff;
 mod identity;
 pub(crate) mod mesh;
 mod pinned_tls;
@@ -103,7 +102,7 @@ pub struct Service {
     #[cfg(all(test, feature = "cluster-tests"))]
     observations: pulsebeam_membership::Handle,
     pub(crate) boot: Option<admission::LocalBoot>,
-    pub(crate) handoffs: Option<handoff::Store>,
+    pub(crate) edge_directory: Option<PathBuf>,
 }
 
 /// Preflight must finish before allocating the next durable incarnation.
@@ -273,56 +272,47 @@ impl MembershipOptions {
         )
         .await?;
 
-        let (identity, boot, handoffs) =
-            pulsebeam_runtime::task::spawn_blocking(move || -> Result<_> {
-                // Refuse an unavailable or corrupt authority checkpoint before
-                // advancing the incarnation, not after starting membership.
-                let handoffs = match policy {
-                    #[cfg(not(all(test, feature = "cluster-tests")))]
-                    BootPolicy::Local => None,
-                    BootPolicy::Transit(_) => None,
-                    BootPolicy::Fixed(_) | BootPolicy::Enrolled { .. } => {
-                        Some(handoff::Store::open(&self.data_dir)?)
-                    }
-                };
-                let identity = match policy {
-                    #[cfg(not(all(test, feature = "cluster-tests")))]
-                    BootPolicy::Local => identity::Identity::allocate(&self.data_dir)?,
-                    BootPolicy::Transit(member) => {
-                        identity::Identity::allocate_enrolled(&self.data_dir, member)?
-                    }
-                    BootPolicy::Fixed(expected) => {
-                        identity::Identity::allocate_provisioned(&self.data_dir, expected)?
-                    }
-                    BootPolicy::Enrolled {
+        let edge_directory = matches!(&policy, BootPolicy::Fixed(_) | BootPolicy::Enrolled { .. })
+            .then(|| self.data_dir.clone());
+        let (identity, boot) = pulsebeam_runtime::task::spawn_blocking(move || -> Result<_> {
+            let identity = match policy {
+                #[cfg(not(all(test, feature = "cluster-tests")))]
+                BootPolicy::Local => identity::Identity::allocate(&self.data_dir)?,
+                BootPolicy::Transit(member) => {
+                    identity::Identity::allocate_enrolled(&self.data_dir, member)?
+                }
+                BootPolicy::Fixed(expected) => {
+                    identity::Identity::allocate_provisioned(&self.data_dir, expected)?
+                }
+                BootPolicy::Enrolled {
+                    local,
+                    epoch,
+                    direct,
+                    discovered,
+                } => {
+                    let (identity, boot) = identity::Identity::allocate_admitted(
+                        &self.data_dir,
                         local,
-                        epoch,
-                        direct,
-                        discovered,
-                    } => {
-                        let (identity, boot) = identity::Identity::allocate_admitted(
-                            &self.data_dir,
-                            local,
-                            |identity, generation| {
-                                let store =
-                                    generation_floor::Store::open(&self.data_dir, identity, epoch)?;
-                                store.check_slots(direct, discovered)?;
-                                admission::LocalBoot::new(
-                                    mesh::Member {
-                                        node: local.0,
-                                        generation,
-                                    },
-                                    store,
-                                )
-                            },
-                        )?;
-                        return Ok((identity, Some(boot), handoffs));
-                    }
-                };
-                Ok((identity, None, handoffs))
-            })
-            .await
-            .context("membership identity worker failed")??;
+                        |identity, generation| {
+                            let store =
+                                generation_floor::Store::open(&self.data_dir, identity, epoch)?;
+                            store.check_slots(direct, discovered)?;
+                            admission::LocalBoot::new(
+                                mesh::Member {
+                                    node: local.0,
+                                    generation,
+                                },
+                                store,
+                            )
+                        },
+                    )?;
+                    return Ok((identity, Some(boot)));
+                }
+            };
+            Ok((identity, None))
+        })
+        .await
+        .context("membership identity worker failed")??;
         let config = Config {
             cluster_id: self.cluster_id,
             incarnation: Incarnation {
@@ -334,7 +324,7 @@ impl MembershipOptions {
             seeds: self.seeds,
             metadata: Metadata::new(),
         };
-        Service::start_bound(config, identity, boot, handoffs, socket).await
+        Service::start_bound(config, identity, boot, edge_directory, socket).await
     }
 }
 
@@ -343,7 +333,7 @@ impl Service {
         config: Config,
         identity: identity::Identity,
         boot: Option<admission::LocalBoot>,
-        handoffs: Option<handoff::Store>,
+        edge_directory: Option<PathBuf>,
         socket: Box<dyn Socket>,
     ) -> Result<(Self, MemberBoot)> {
         let incarnation = config.incarnation.clone();
@@ -366,7 +356,7 @@ impl Service {
                 #[cfg(all(test, feature = "cluster-tests"))]
                 observations,
                 boot,
-                handoffs,
+                edge_directory,
             },
             MemberBoot(identity),
         ))
@@ -391,7 +381,7 @@ impl Service {
     ) -> Result<()> {
         self.check_member(host)?;
         anyhow::ensure!(
-            self.handoffs.is_none()
+            self.edge_directory.is_none()
                 && self.boot.is_none()
                 && matches!(
                     host.registrar(),
@@ -551,7 +541,7 @@ mod tests {
 
         let (first, member) = start(peer.clone()).await.unwrap();
         assert_eq!(member.generation(), next.get());
-        assert!(first.handoffs.is_some());
+        assert!(first.edge_directory.is_some());
         let first_boot = first.boot.as_ref().unwrap();
         let prior = first_boot.member;
         let old_id = first_boot.boot_id;

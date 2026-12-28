@@ -1000,7 +1000,7 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
             let frames = subscription.frames()?;
             let direct_frames = direct.frames()?;
             use pulsebeam_testdata::QualityVideoSource::{One, Zero};
-            let [primary_picture, successor_picture] = StandbyPicture::epochs(Zero)?;
+            let [primary_picture, parallel_picture] = StandbyPicture::epochs(Zero)?;
             let [standby_picture, standby_after_select] = StandbyPicture::epochs(One)?;
             let standby_marker = Cell::new(&standby_picture);
             let pump = async {
@@ -1180,54 +1180,19 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
             .context("standby selection timed out")??;
 
             let events = viewer_runtime.events();
-            let phase = Cell::new("reserve successor");
             let bind_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-            let (_successor, publication, input, _pipe, _warm_successor) =
-                tokio::time::timeout_at(bind_deadline, async {
-                    let prepared = submit_operator(
-                        encoder_control,
-                        &owner_token,
-                        None,
-                        &json!({"operation": "prepare_handoff", "room": "standby"}),
-                        "handoff_prepared",
-                    )
-                    .await?;
-                    let target = prepared.get("successor").context("reserved successor")?;
-                    phase.set("fence predecessor");
-                    submit_operator(
-                        owner_control,
-                        &owner_token,
-                        Some(owner_connection.as_str()),
-                        &json!({"operation": "handoff", "successor": target, "sequence": 1}),
-                        "handoff_completed",
-                    )
-                    .await?;
-                    anyhow::ensure!(!subscription.state().closed);
-                    phase.set("admit reserved successor");
-                    let (successor_runtime, successor, _) = make_agent(1, "owner", true)?;
-                    wait_connected(&successor, None).await?;
-                    let connection = successor_runtime
-                        .snapshot()
-                        .connection_id
-                        .context("successor connection")?;
-                    anyhow::ensure!(
-                        target.get("connection").and_then(Value::as_str)
-                            == Some(connection.as_str()),
-                        "unreserved successor connection"
-                    );
-                    phase.set("publish from successor");
-                    let publication = successor.video("camera".into())?.publish(None)?;
-                    let warm = subscribe(&standby_listener, "owner")?;
-                    let input = successor.create_video_input(Default::default()).await?;
-                    let pipe = input.pipe_to(&publication)?;
-                    anyhow::Ok((successor, publication, input, pipe, warm))
-                })
-                .await
-                .with_context(|| format!("planned handoff deadline: {}", phase.get()))??;
-            let pump_successor = async {
+            let (parallel_runtime, parallel, _) = make_agent(1, "owner", true)?;
+            wait_connected(&parallel, None).await?;
+            let connection = parallel_runtime.snapshot().connection_id.context("parallel connection")?;
+            anyhow::ensure!(connection != owner_connection);
+            let publication = parallel.video("camera".into())?.publish(None)?;
+            let _warm_parallel = subscribe(&standby_listener, "owner")?;
+            let input = parallel.create_video_input(Default::default()).await?;
+            let _pipe = input.pipe_to(&publication)?;
+            let pump_parallel = async {
                 loop {
                     input
-                        .submit(successor_picture.input(input.capture_time_us().await?))
+                        .submit(parallel_picture.input(input.capture_time_us().await?))
                         .await?;
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
@@ -1239,8 +1204,11 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
                     let id = admitted
                         .admission
                         .publication_id
-                        .context("successor publication")?;
+                        .context("parallel publication")?;
                     anyhow::ensure!(id != first_id && id.as_str() != selected.publication_id);
+                    anyhow::ensure!(owner_runtime.snapshot().connection_id.as_ref() == Some(&owner_connection));
+                    anyhow::ensure!(!subscription.state().closed);
+                    owner.close().await?;
                     tokio::try_join!(
                         selected.retire(),
                         wait_standby_binding(&subscription, id.as_str()),
@@ -1248,22 +1216,15 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
                     anyhow::Ok(id)
                 })
                 .await
-                .context("planned handoff deadline: bind successor to existing subscription")??;
+                .context("bind remaining publication after independent owner close")??;
                 let mut republished =
                     WarmVideoOutput::new(subscription.frames()?, generation, id.to_string());
                 republished
-                    .decode(&successor_picture, &primary_picture, false)
+                    .decode(&parallel_picture, &primary_picture, false)
                     .await
-                    .context("decode republished successor")?;
-                anyhow::ensure!(
-                    selected.receiver() != republished.receiver(),
-                    "successor reused the standby receiver"
-                );
-
-                anyhow::ensure!(
-                    owner_runtime.snapshot().connection_id.as_ref() != Some(&owner_connection),
-                    "predecessor still admitted after successor decode"
-                );
+                    .context("decode surviving publication")?;
+                anyhow::ensure!(selected.receiver() != republished.receiver());
+                anyhow::ensure!(parallel_runtime.snapshot().connection_id.as_ref() == Some(&connection));
                 anyhow::Ok(())
             };
             // The raw encoder may reappear while the logical source is absent.
@@ -1273,14 +1234,14 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
                 loop {
                     match events.next().await {
                         StreamUpdate::Value(AgentEvent::Core(pulsebeam_agent_core::Notification::ServerError(error))) => {
-                            anyhow::bail!("unexpected handoff rejection: {error}");
+                            anyhow::bail!("unexpected parallel publication rejection: {error}");
                         }
                         StreamUpdate::Value(_) => {}
-                        _ => anyhow::bail!("lost handoff observations"),
+                        _ => anyhow::bail!("lost parallel publication observations"),
                     }
                 }
             };
-            tokio::select! { result = pump_successor => result, result = receive => result, result = monitor => result }
+            tokio::select! { result = pump_parallel => result, result = receive => result, result = monitor => result }
         }
         .await
         .map_err(|error: anyhow::Error| anyhow::anyhow!("{error:#}").into())

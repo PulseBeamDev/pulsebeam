@@ -440,12 +440,6 @@ impl Observations {
         })
     }
 
-    pub(crate) fn occupied(&self, endpoint: EndpointKey, now: Instant) -> bool {
-        self.origins
-            .values()
-            .any(|origin| origin.is_fresh(now) && origin.endpoints.contains_key(&endpoint))
-    }
-
     pub(crate) fn endpoints_for_node(
         &self,
         node: NodeId,
@@ -730,7 +724,7 @@ mod tests {
             ),
             Err(Error::Invalid),
         );
-        assert!(!view.occupied(alice, now));
+        assert!(view.owners(alice, now).next().is_none());
         assert_eq!(
             view.snapshot(
                 renewed,
@@ -840,7 +834,7 @@ mod tests {
             view.endpoint(survivor, endpoint, connection_id(1), now)
                 .is_some()
         );
-        assert!(!view.occupied(endpoint, deadline));
+        assert!(view.owners(endpoint, deadline).next().is_none());
     }
 
     #[test]
@@ -968,7 +962,7 @@ mod tests {
             ),
             Err(Error::NeedsSnapshot)
         );
-        assert!(!view.occupied(alice, now));
+        assert!(view.owners(alice, now).next().is_none());
         assert_eq!(
             view.snapshot(
                 session,
@@ -1028,7 +1022,7 @@ mod tests {
             deadline,
         )
         .unwrap();
-        assert!(!view.occupied(bob, now));
+        assert!(view.owners(bob, now).next().is_none());
         assert_eq!(
             view.snapshot(
                 resumed,
