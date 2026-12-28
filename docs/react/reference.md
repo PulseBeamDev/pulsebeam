@@ -234,7 +234,7 @@ are copied and compared by value. Omit the cursor for the first page.
 | `WatchStatus.Partial`, `WatchStatus.Stale` | Results are incomplete or not current. A missing row does not prove absence. |
 | `WatchStatus.ResetRequired` | The continuation is no longer valid. Start again without a cursor. |
 | `page.revision()` | Identifies the catalog view, not the revision of the watch observer. |
-| `page.participants()` | Ordered rows with an application `id` and a `publications` array. Presence-only participants have no publications. |
+| `page.participants()` | Ordered publisher rows with an application `id` and a nonempty `publications` array. This is not a membership list. |
 | `publication.trackId`, `publication.id` | Application track name and exact admitted publication ID, respectively. Use `trackId` for logical lookup. |
 | `publication.kind.tag` | `Video`, `Audio`, or `Data`; message tracks expose `kind.inner.topicDelivery` on the Data variant. |
 | `page.hasMore()`, `page.nextCursor()` | Explicit continuation. Replace the watch to request the next page; do not append every page automatically. |

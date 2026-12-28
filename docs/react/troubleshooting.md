@@ -41,12 +41,12 @@ Read `agent.state()` for status, error, and the admitted room and participant ID
 
 | Symptom | Check |
 | --- | --- |
-| Can't join | Base endpoint, matching server/SDK version, unexpired token, same room, distinct participant credentials |
+| Can’t join | Base endpoint, matching server/SDK version, and a fresh, unexpired token for each connection |
 | HTTP request fails | TLS, mixed content, and CORS |
 | Joined, but transport stalls | Advertised media address and reachable ports in [deployment](/deployment) |
 | Temporary retry state | Runtime retries while join intent remains; closing the Agent ends it |
 | `AgentStatus.Failed` | Read the error. After correcting an admission denial, call `join(room)` again. For initialization failure or replacement, create a fresh keyed Agent after fixing the cause. |
-| Renewal fails | Backend token must keep the same participant identity and allow the intended room |
+| Renewal fails | Keep the same project and participant. Check the new grants for each operation you want to continue. |
 
 For more detail, use `logLevel: LogLevel.Debug` in the Agent config and enable
 Chrome's Verbose console level. Changing log level updates a hook-owned Agent
@@ -81,8 +81,8 @@ Check in order:
    withdraws the input without closing publication ownership.
 3. **Discovering or addressing a known peer?** For a roster, inspect the owned
    `useWatch(room, config)` handle's `state()`. Loading is not an empty page;
-   Failed carries an error. A Live page contains participants and publications,
-   including presence-only entries. There is no global `agent.participants` or
+   Failed carries an error. A Live page groups authorized publications by
+   participant ID. There is no global `agent.participants` or
    participant `tracks` listing. Known-address reception needs Subscribe, not
    Discover; discovery alone does not create receive ownership.
 4. **Owned?** Create the matching video or audio subscription with `useSubscribe`
@@ -104,7 +104,7 @@ participant ID, kind, and track ID.
 | Permission failure | Check Discover for the exact watched room. Subscribe grants do not authorize metadata. Correct authorization and create a new watch. |
 | Expired or invalid continuation | Choose First page, omitting the cursor. A cursor belongs to one room view and session. Restart on `WatchStatus.ResetRequired`. |
 | Eight-watch capacity error | Release unused watch owners. Closing only an update cursor does not release its watch. |
-| Participant without publications | Presence-only participants are valid. Do not invent subscriptions or hide the participant because the publication list is empty. |
+| Connected participant missing from the page | Check whether they published a track your token can discover. Track membership separately in your application. |
 | Media continues after watch close | Expected for an independently held subscription. Close the receive owner separately when it is no longer needed. |
 
 Use `state.page?.hasMore()` to enable Next page. Do not retry expired continuations in a

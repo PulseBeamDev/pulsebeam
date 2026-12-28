@@ -5,7 +5,6 @@
 Gossip is unauthenticated and unencrypted. Restrict it to trusted networks.
 Cluster IDs and seeds confer no authority. Multi-node Native admission needs
 provisioned ownership channels and fresh peer authority even without seeds.
-Single-node successor receipts are process-local.
 
 Allocate a durable generation under the node identity lock before gossip.
 Fail closed on corruption, exhaustion or persistence failure. Join the
@@ -41,7 +40,7 @@ usable UDP nor spare capacity.
 Use [one live supply](routing.md#peer-boundaries) rather than overlapping
 standby media. Rebuild affected paths from surviving inputs. A path failure
 does not retire a publication or change the ownership of a client connection.
-Application handoff still requires the successor to establish ownership
-before its predecessor drains.
+Discovery MUST preserve distinct publication UUIDs at the same address,
+regardless of whether each source is local or remote.
 
 Simulation and installed loopback do not establish fleet availability or capacity.

@@ -38,7 +38,9 @@ and allow camera/microphone access.
 Set `room` to an application room name such as `studio-a`. Room, participant,
 and track names use 1 to 36 ASCII letters, digits, underscores, or hyphens.
 Names are case-sensitive. The participant token supplies the publisher's
-identity and must grant Join and Publish for the room.
+identity and must grant Publish for the requested tracks in that room.
+If two sessions publish under the same name, each has its own publication ID.
+Use the session's own resource URL to stop only that session.
 
 If receivers need stable track names, set them in the endpoint URL. For
 example, use `/api/v1/whip?room=demo&track=video.camera&track=audio.mic` for a

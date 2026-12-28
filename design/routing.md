@@ -1,20 +1,20 @@
 # Packet routing
 
-A packet follows an installed publication and subscriber grant. The controller
-resolves names, permissions and subscription intent when these change. Packet
+A packet follows an installed publication and subscriber grant. App scopes
+authorized interests; Fabric resolves them as declarations change. Packet
 processing does not look up a room, a route to another worker or a service's
 current placement.
 
 ## Install a publication and its subscribers
 
-1. The controller admits a track for a specific publisher connection in a
-   project and room. The publication UUID identifies this lifetime independently
-   of catalog revisions and hop-local declaration IDs.
-2. Discovery can identify a source but cannot grant delivery. The controller
-   binds a receive reference to one publication lifetime. It reconciles enabled,
-   authorized targets with existing grants. Withdrawal closes a grant before
-   queued changes reach the endpoint. Disabled references still learn when the
-   publication ends.
+1. App admits a track for a specific publisher connection in a project and
+   room. Its UUID is independent of catalog revisions and hop-local declarations.
+2. A watch MUST NOT read values, install a binding or create demand. Incomplete
+   discovery and route loss MUST NOT imply retirement. Overlapping subscriptions
+   share delivery only for the same consumer and publication. Final release
+   ends that demand independently of any watch.
+   Revocation MUST fence local use, including queued work, without waiting for
+   discovery or remote acknowledgement.
 3. The publishing endpoint reports the installed encoding and its Fabric source.
    A receiver assigns a binding only for nonzero Demand. Transit can
    retain the import without granting any local viewer access.

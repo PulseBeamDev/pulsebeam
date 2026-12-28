@@ -118,7 +118,7 @@ stable; the SDK retains only its current page.
 Select publications only from the displayed page. A `Video` metadata entry maps
 to `room.participant(info.id).video(publication.trackId)`; use `.audio` or
 `.data` for the other kinds. Skip `info.id === agent.state().participantId` before
-creating receive owners. Presence-only entries still belong in the roster.
+creating receive owners if you want to exclude every connection with your ID.
 Equivalent lookups already preserve ownership across renders.
 
 For a selected pinned `remote` video handle, create reception explicitly with

@@ -3,6 +3,12 @@
 A worker runs services. It does not own a room or decide which packets may
 cross a connection. Exactly one worker may poll a service at a time.
 
+The server composes workers, routers and sockets. App binds authority and
+resource lifetimes to one connection. Endpoint runs one client lifecycle
+and media path; Native and WebRTC adapt negotiation and wire state. Fabric
+owns matching, discovery, demand and routing. These boundaries MUST NOT add
+a worker, queue hop or policy callback to packet forwarding.
+
 | Service | Owns | Placement |
 | --- | --- | --- |
 | Socket | UDP demux, flow aliases, endpoint inbox registrations and protected writes | One fixed owner per data worker |

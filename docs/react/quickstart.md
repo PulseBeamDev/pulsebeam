@@ -64,7 +64,7 @@ import { signParticipantToken, INSECURE_DEV_API_KEY } from "@pulsebeam/server";
 function issueToken(participant: string) {
   return signParticipantToken({
     apiKey: INSECURE_DEV_API_KEY,
-    grants: [{ rooms: ["demo"], allow: ["join", "publish", "subscribe"] }],
+    grants: [{ rooms: ["demo"], allow: ["publish", "subscribe"] }],
     participant,
     expiration: Math.floor(Date.now() / 1000) + 3600,
   });
@@ -101,8 +101,8 @@ that render on the server must load the SDK through a
 
 <<< ./Room.tsx
 
-Join and capture are independent. Join requests admission; it does not open
-the camera. Leaving stops sending and receiving but keeps the local preview
+Join connects the Agent and selects a default room. It does not open the camera
+or grant access to tracks. Leaving stops sending and receiving but keeps the local preview
 running. Unmount the component to release both the Agent and capture.
 
 ## 4. Try it
@@ -120,7 +120,7 @@ browser blocks audio, add a [playback retry button](/react/guides#remote-audio-a
 This example receives from an application-known participant ID; that requires
 Subscribe, not Discover. To let users choose from room metadata, grant Discover
 separately and use [one bounded `useWatch` page with explicit navigation](/react/guides#remote-discovery-and-video-receive-policy).
-A watch includes presence-only participants, never starts reception and can close
+A watch lists authorized publications grouped by participant. It never starts reception and can close
 without closing independent subscriptions. Do not replace known-address receive
 paths with a global participant listing or an automatic all-page scan.
 

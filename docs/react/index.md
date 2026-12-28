@@ -49,10 +49,16 @@ These concepts explain the quickstart after you have tried it:
    inert and room-pinned. `useSubscribe` owns exact reception independently of
    discovery and returns the SDK subscription; its `state()` reports execution.
 
-A room groups participants authorized to join it. Room and participant IDs are
-your application's names, not opaque connection IDs. The `camera` and `microphone`
-strings are track IDs chosen by your application. Keep IDs stable so logical
-track handles can follow media across temporary absence or replacement.
+A room names a set of tracks in your project. Calling `join(room)` connects
+the Agent and selects a default publishing room. Your backend controls
+membership and presence. The server checks each publication, watch and
+subscription against the token's grants for the requested room.
+
+Room, participant and track IDs are case-sensitive application names. Two
+connections for the same participant can publish `camera` simultaneously.
+Use the publication ID to distinguish them in a watch. Closing one connection
+leaves the other live. A logical track handle follows the name, not a specific
+publication ID.
 
 For live application messages, pass `agent.data(trackId)` to `usePublish`.
 To receive from one participant, pass

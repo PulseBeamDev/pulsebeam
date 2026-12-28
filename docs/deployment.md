@@ -56,9 +56,9 @@ If you are producing the image yourself, see [Runtime image](/releasing#runtime-
 4. Check liveness on the host with `curl -fsS http://127.0.0.1:6060/healthz`.
    Then use the [React quickstart](/react/quickstart) with the matching SDK archives
    and `https://media.example.com` as the endpoint. Your application backend must
-   authorize the user before signing a short-lived token. Grant `join` and
-   `publish` only to publishers, and grant `subscribe` and, when needed, `discover`
-   only for the rooms that viewer can access. Send the browser the token, never
+   authorize each connection before signing a short-lived token. Grant
+   `publish` only to publishers. Scope `subscribe` and, when needed, `discover`
+   to the rooms each viewer can access. Send the browser the token, never
    the signing key. Verify that a subscriber decodes the publisher's video. A
    successful `/healthz` alone does not verify signaling or media.
 
