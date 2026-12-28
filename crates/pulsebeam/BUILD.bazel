@@ -697,7 +697,7 @@ rust_test(
     crate_name = "pulsebeam",
     crate_root = "src/lib.rs",
     srcs = _SRCS,
-    compile_data = glob(["src/**"], exclude = ["src/**/*.rs"], allow_empty = True),
+    compile_data = _COMPILE_DATA + ["//crates/pulsebeam-testdata:live_video_replay_inputs"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     crate_features = ["sim"],
@@ -792,6 +792,10 @@ rust_test(
         "stock_av1_crosses_workers_and_decodes_without_primary_growth",
         "stock_av1_repairs_and_refreshes_on_capped_udp_without_primary_growth",
         "stock_opus_decodes_across_capped_whip_and_whep_udp",
+        "protected_ranked_h264_sequence",
+        "protected_ranked_vp8_sequence",
+        "protected_ranked_vp9_sequence",
+        "protected_ranked_av1_sequence",
         "native_maximum_encoded_opus_reaches_authenticated_rtp",
         # The controlled native driver takes an exclusive process-wide lease.
         "--test-threads=1",
@@ -799,6 +803,8 @@ rust_test(
     ],
     compile_data = _COMPILE_DATA + [
         "//crates/pulsebeam-rtc:controlled_peer_fixture_source",
+        "//crates/pulsebeam-testdata:independent_video_observations",
+        "//crates/pulsebeam-testdata:live_video_replay_inputs",
     ],
     lint_config = ":lints",
     aliases = aliases(normal = True, normal_dev = True, proc_macro_dev = True),

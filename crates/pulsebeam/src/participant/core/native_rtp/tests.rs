@@ -30,6 +30,60 @@ fn keyframe(ssrc: u32, first: u16, now: Instant) -> impl Iterator<Item = pulsebe
     })
 }
 
+impl Connection {
+    // Begin at the endpoint commitment boundary, without advertising an
+    // unqualified row in either Native control or peer negotiation.
+    pub(in crate::participant::core) fn committed_picture_fixture(
+        &mut self,
+        binding: CompiledRtpBinding,
+        row: pulsebeam_core::fabric::Profile,
+    ) -> Track {
+        self.transport
+            .update_compiled_rtp(CompiledRtpConfigurationPatch {
+                inbound: vec![binding.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        let id = entity::fixture_publication(self.connection_id, TrackKind::Video, "camera");
+        let meta = track::TrackMeta {
+            room: self.scope.joined_room().unwrap(),
+            id,
+            origin: self.participant_id,
+            connection_id: self.connection_id,
+            track_id: None,
+        };
+        let description = binding.description();
+        let ranked = track::RankedEncodings::ssrcs(
+            description
+                .encodings
+                .iter()
+                .map(|encoding| (encoding.primary.into(), encoding.rid.as_deref())),
+        )
+        .unwrap();
+        let (slot, track) = self
+            .upstream
+            .insert_managed_track(|| track::new_layered_encodings(meta, None, ranked))
+            .unwrap();
+        self.native_rtp.register(
+            resource(1),
+            Mid::new(&description.mid).unwrap(),
+            RtpPublication {
+                profile: crate::control::native::PublicationProfile::Pictures(row),
+                pictures: None,
+                track: track.clone(),
+                slot: Some(slot),
+                binding,
+                described: false,
+                enabled: true,
+                demanded: false,
+                retiring: false,
+                lifetime: None,
+            },
+        );
+        track
+    }
+}
+
 fn opus() -> wire::CodecFormat {
     wire::CodecFormat::from(wire::codec_format::Codec::Opus(
         wire::OpusParameters::default(),

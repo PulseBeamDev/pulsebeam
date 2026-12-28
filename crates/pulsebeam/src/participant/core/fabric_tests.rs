@@ -6,6 +6,7 @@ use std::{
     time::SystemTime,
 };
 
+use pulsebeam_agent_core::media::jitter;
 use pulsebeam_core::fabric::media_source::{Anchors, Limits};
 use pulsebeam_rtc::{AuthenticatedRtp, LocalCandidate};
 use str0m::{
@@ -161,6 +162,13 @@ impl ScopedTestUdp {
 }
 
 impl Pair {
+    fn deliver(&mut self, bytes: &[u8]) {
+        let packet = Receive::new(Protocol::Udp, self.local, self.remote, bytes).unwrap();
+        self.peer
+            .handle_input(str0m::Input::Receive(self.clock.monotonic.into(), packet))
+            .unwrap();
+    }
+
     fn stage_receiver_handoff(&mut self, fixture: &mut crate::socket::bindings::FabricRtpFixture) {
         for _ in 0..200 {
             self.step(fixture.receiver(), None);
@@ -393,6 +401,7 @@ fn endpoint_pair_with_control(
 
 enum VideoOffer {
     Standard(pulsebeam_core::fabric::Profile),
+    BurstRepair(pulsebeam_core::fabric::Profile),
     BackloggedVp8,
 }
 
@@ -405,9 +414,10 @@ fn endpoint_pair_at(
     video: Option<VideoOffer>,
     [local, remote]: [SocketAddr; 2],
 ) -> (EndpointPair, String) {
+    let burst_repair = matches!(video, Some(VideoOffer::BurstRepair(_)));
     let backlogged = matches!(video, Some(VideoOffer::BackloggedVp8));
     let video_profile = video.map(|offer| match offer {
-        VideoOffer::Standard(profile) => profile,
+        VideoOffer::Standard(profile) | VideoOffer::BurstRepair(profile) => profile,
         VideoOffer::BackloggedVp8 => pulsebeam_core::fabric::Profile::Vp8,
     });
     let clock = net::ReceiveTime {
@@ -479,11 +489,13 @@ fn endpoint_pair_at(
                                 "ccm fir".into(),
                             ]
                             .into()
+                        } else if burst_repair {
+                            ["transport-cc".into(), "nack pli".into(), "nack".into()].into()
                         } else {
                             ["transport-cc".into(), "nack pli".into()].into()
                         },
                     },
-                    repair: profile == Profile::Vp8,
+                    repair: burst_repair || profile == Profile::Vp8,
                 }],
                 extensions: crate::control::rtp::transport_capabilities(
                     &crate::control::rtp::capabilities(),
@@ -550,7 +562,8 @@ fn endpoint_pair_at(
     }
     let mut negotiator = crate::control::Negotiator::new(vec![LocalCandidate::Udp(local)]);
     // Exercise payload eviction on direct receivers with two full samples.
-    if matches!(video_profile, Some(Profile::Vp8 | Profile::H264))
+    if !burst_repair
+        && matches!(video_profile, Some(Profile::Vp8 | Profile::H264))
         && direction == str0m::media::Direction::RecvOnly
     {
         negotiator.limits.max_retransmission_bytes = 1_232;
@@ -4473,6 +4486,3313 @@ async fn exercise_native_opus(route: AudioPath) {
         received.sort_unstable();
         assert_eq!(received, targets, "outputs for N={n}");
     }
+}
+
+struct RankedVideo {
+    tx: Pair,
+    owner: Connection,
+    pt: u8,
+    track: crate::track::Track,
+    profile: pulsebeam_core::fabric::Profile,
+    actor: pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>,
+    spawned: pulsebeam_queue::Receiver<crate::fabric::Driver>,
+    inbox: crate::fabric::Subscriber,
+    observer: crate::fabric::Match,
+    _control: crate::control::native::fixture::NativeControl,
+    lifetime: PublicationLifetime,
+}
+
+struct RankedReceiver {
+    rx: Pair,
+    viewer: Connection,
+    rx_mid: Mid,
+    peer_mid: str0m::media::Mid,
+    rx_pt: u8,
+    first: crate::fabric::Match,
+}
+
+impl RankedReceiver {
+    fn offer_report(&mut self, at: Instant) -> Option<crate::participant::batcher::Handoff> {
+        self.rx.clock.monotonic = at;
+        self.rx.step(&mut self.viewer, None);
+        let report = self.viewer.staged_handoff();
+        assert_eq!(report.is_some(), self.viewer.media_clock.is_some());
+        let report = report?;
+        assert_eq!(report.scope.owner(), self.first.id().into());
+        assert!(report.scope.expires().is_none());
+        assert!(self.viewer.authorizes(report));
+        Some(report)
+    }
+
+    fn batch_report(&mut self, udp: &mut crate::participant::batcher::UdpBatch) {
+        self.viewer.dispatch_staged_media();
+        assert!(udp.fill(&mut self.viewer.take_udp_work()));
+    }
+
+    fn reinstall(
+        &mut self,
+        actor: &mut pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>,
+    ) {
+        let source = self.first.source();
+        let grant = self.first.grant().clone();
+        self.viewer.revoke_direct_rtp(&self.first);
+        assert!(!self.first.is_live());
+        assert!(
+            self.viewer
+                .install_direct_rtp(source, DirectInput::Local(None), grant)
+        );
+        crate::fabric::turn(actor);
+        let replacement = self.viewer.settle_direct_installs().next().unwrap();
+        assert_ne!(replacement.id(), self.first.id());
+        self.first = replacement;
+    }
+
+    fn allocate(&mut self, budget: crate::bitrate::Bitrate) {
+        let now = self.viewer.transport.clock().max(Instant::now());
+        self.viewer
+            .downstream
+            .video
+            .update_allocations(now, budget, |_, _| None);
+        self.viewer.drain_direct_rtp(now);
+    }
+}
+
+impl RankedVideo {
+    fn delay_head(&mut self, primary: u32) {
+        assert!(self.tx.delay_first.is_none());
+        self.tx.delay_first = Some(DelayedHead {
+            primary,
+            held: None,
+            markers: 0,
+        });
+    }
+
+    fn release_head(&mut self, markers: usize) {
+        let delay = self.tx.delay_first.take().unwrap();
+        assert_eq!(delay.markers, markers);
+        let mut head = delay.held.expect("missing withheld primary");
+        head.received_at = self.tx.clock;
+        self.owner.transport.enqueue_ingress(head, SocketId::new(0));
+        self.tx.step(&mut self.owner, None);
+    }
+
+    fn receiver_at(&mut self, receiver_pair: [SocketAddr; 2], repair: bool) -> RankedReceiver {
+        use crate::fabric;
+        use pulsebeam_core::fabric::Profile;
+        use str0m::media::{Direction, MediaKind};
+        let profile = self.profile;
+        let source = self.observer.source();
+        let publication_id = source.publication();
+        let ((mut rx, mut config, rx_mid, peer_mid, rx_pt, _), answer) = endpoint_pair_at(
+            MediaKind::Video,
+            Direction::RecvOnly,
+            true,
+            None,
+            false,
+            Some(if repair {
+                VideoOffer::BurstRepair(profile)
+            } else {
+                VideoOffer::Standard(profile)
+            }),
+            receiver_pair,
+        );
+        if profile == Profile::Vp8 {
+            assert!(answer.contains(&format!("a=rtcp-fb:{rx_pt} ccm fir")));
+        }
+        config.resources.bind_fixture_receiver(publication_id);
+        config.resources.whep_video = Some(Box::new(self.track.clone()));
+        let grant = fabric::subscriber::Subscriber::new(config.connection_id, publication_id);
+        let mut viewer = Connection::new(config, pulsebeam_runtime::rt::EndpointWake::pair().1).0;
+        rx.connect(&mut viewer);
+        viewer.fabric = self.owner.fabric.clone();
+        assert!(viewer.install_direct_rtp(source, DirectInput::Local(None), grant));
+        fabric::turn(&mut self.actor);
+        let first = viewer.settle_direct_installs().next().unwrap();
+
+        RankedReceiver {
+            rx,
+            viewer,
+            rx_mid,
+            peer_mid,
+            rx_pt,
+            first,
+        }
+    }
+
+    fn receiver(&mut self, repair: bool) -> RankedReceiver {
+        self.receiver_at(
+            [
+                "127.0.0.1:6001".parse().unwrap(),
+                "127.0.0.1:5001".parse().unwrap(),
+            ],
+            repair,
+        )
+    }
+
+    #[cfg(feature = "transport-conformance")]
+    async fn receiver_udp(&mut self, repair: bool) -> (RankedReceiver, ScopedTestUdp) {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        let cap = u16::try_from(pulsebeam_core::fabric::MAX_CLIENT_RTP_BYTES).unwrap();
+        let local = bind_fixture_udp(addr, cap).await;
+        let remote = std::net::UdpSocket::bind(addr).unwrap();
+        remote.set_nonblocking(true).unwrap();
+        let video = self.receiver_at([local.local_addr(), remote.local_addr().unwrap()], repair);
+        let primary = *video.viewer.transport.stream_tx_ssrc(video.rx_mid).unwrap();
+        let repair = video
+            .viewer
+            .transport
+            .fabric_rtp_answer_fid(video.rx_mid, primary)
+            .map(|pair| pair[1]);
+        let path = ScopedTestUdp {
+            local,
+            remote,
+            primary,
+            repair,
+            received_primary: 0,
+            primary_bytes: 0,
+            peak: 0,
+        };
+
+        (video, path)
+    }
+}
+
+fn ranked_video(row: pulsebeam_core::fabric::Profile) -> RankedVideo {
+    ranked_publisher(row, 2, false)
+}
+
+fn ranked_publisher(
+    row: pulsebeam_core::fabric::Profile,
+    highest: u8,
+    third_active: bool,
+) -> RankedVideo {
+    use crate::{fabric, socket::events::EndpointEvent};
+    use pulsebeam_core::fabric::Profile;
+    use pulsebeam_rtc::{
+        RtcpParameters, RtpBinding, RtpCodec, RtpCodecParameters, RtpEncoding, RtpExtensionMapping,
+    };
+    use str0m::media::{Direction, MediaKind};
+
+    let (profile, name) = match row {
+        Profile::H264Independent => (Profile::H264, "h264"),
+        Profile::Vp8 => (Profile::Vp8, "vp8"),
+        Profile::Vp9 => (Profile::Vp9, "vp9"),
+        Profile::Av1Independent => (Profile::Av1, "av1"),
+        _ => panic!("not an independent profile"),
+    };
+    let ((mut tx, mut config, _, _, pt, _), _) = endpoint_pair_at(
+        MediaKind::Video,
+        Direction::SendOnly,
+        true,
+        None,
+        true,
+        Some(VideoOffer::Standard(profile)),
+        [
+            "127.0.0.1:6000".parse().unwrap(),
+            "127.0.0.1:5000".parse().unwrap(),
+        ],
+    );
+    let _control = fabric_native_control(&mut config);
+    let mid = str0m::media::Mid::from("ranks");
+    // Keep 903 as the starting encoder across layouts. The paused
+    // middle rank in the full layout must still occupy its bit.
+    let primaries: &[u32] = match highest {
+        0 => &[903],
+        1 => &[905, 903],
+        2 if third_active => &[905, 903, 902],
+        2 => &[905, 902, 903],
+        _ => unreachable!(),
+    };
+    let repair_pt = config.rtc.sdp.as_ref().unwrap().inbound_media[0].codecs[0]
+        .retransmission_payload_type
+        .expect("negotiated RTX");
+    let parameters = if profile == Profile::Vp8 {
+        RtpCodecParameters {
+            name: Some("vp8".into()),
+            clock_rate: 90000,
+            channels: None,
+            fmtp: Default::default(),
+            feedback: [
+                "transport-cc".into(),
+                "nack".into(),
+                "nack pli".into(),
+                "ccm fir".into(),
+            ]
+            .into(),
+        }
+    } else {
+        let mut parameters =
+            crate::control::rtp::transport_capabilities(&crate::control::rtp::capabilities())
+                .unwrap()
+                .codecs
+                .into_iter()
+                .map(|codec| codec.parameters)
+                .find(|params| {
+                    params
+                        .name
+                        .as_deref()
+                        .is_some_and(|value| value.eq_ignore_ascii_case(name))
+                })
+                .unwrap();
+        parameters.feedback = ["transport-cc".into(), "nack".into(), "nack pli".into()].into();
+        parameters
+    };
+    let binding = config
+        .rtc
+        .connection
+        .rtp_binding_compiler()
+        .unwrap()
+        .compile(RtpBinding {
+            mid: mid.to_string(),
+            kind: pulsebeam_rtc::MediaKind::Video,
+            extmap_allow_mixed: Some(true),
+            codec: RtpCodec {
+                payload_type: pt,
+                repair_payload_type: Some(repair_pt),
+                parameters,
+            },
+            rtcp: RtcpParameters {
+                cname: "one-input-clock".into(),
+                reduced_size: false,
+            },
+            extensions: [
+                (4, pulsebeam_rtc::MID_EXTENSION),
+                (3, pulsebeam_rtc::TWCC_EXTENSION),
+            ]
+            .into_iter()
+            .map(|(id, uri)| RtpExtensionMapping {
+                id,
+                uri: uri.into(),
+            })
+            .collect(),
+            encodings: primaries
+                .iter()
+                .map(|&primary| RtpEncoding {
+                    primary,
+                    repair: Some(primary + 100),
+                    rid: None,
+                    active: primary != 902 || third_active,
+                })
+                .collect(),
+        })
+        .unwrap();
+    let (mut owner, _) = Connection::new(config, std::task::Waker::noop().clone());
+    tx.connect(&mut owner);
+    tx.peer.direct_api().declare_media(mid, MediaKind::Video);
+    // Lose the startup reports before both senders have a media clock.
+    tx.drop_sender_reports = true;
+    for (&primary, rid) in primaries.iter().zip(["z", "a", "m"]) {
+        tx.peer.direct_api().declare_stream_tx(
+            primary.into(),
+            Some((primary + 100).into()),
+            mid,
+            Some(rid.into()),
+        );
+    }
+    let track = owner.committed_picture_fixture(binding, row);
+    let publication_id = track.id();
+    let mut control = fabric::Control::new();
+    let mut spawned = control.capture_publication_actor();
+    owner.fabric = Some(control.clone());
+    let lifetime = PublicationLifetime(7);
+    let mut events = Default::default();
+    let mut apply = |owner: &mut Connection, effect, lifetime| {
+        let mut sink = PipelineSinkRef::new(&mut events, owner);
+        owner.apply(&mut sink, effect, lifetime);
+    };
+    apply(
+        &mut owner,
+        ParticipantEffect::TrackPublished { publication_id },
+        lifetime,
+    );
+    apply(
+        &mut owner,
+        ParticipantEffect::LocalDemand {
+            publication_id,
+            active: true,
+        },
+        lifetime,
+    );
+    let [
+        EndpointEvent::LocalFabricRtpSourceReady {
+            encoding, source, ..
+        },
+    ] = events.make_contiguous()
+    else {
+        panic!("one readiness event for {primaries:?}: {events:?}");
+    };
+    assert_eq!(*encoding.primary, primaries[0]);
+    assert_eq!(source.publication(), publication_id);
+    assert!(source.emission().independent_pictures());
+    assert!(!source.emission().selects_dd_encoding());
+    assert!(!source.emission().supports_wan_rtp());
+    let actor = pulsebeam_runtime::rt::ManagedService::without_socket(spawned.try_recv().unwrap());
+    assert!(spawned.try_recv().is_err());
+    let receiver = entity::ConnectionId::new();
+    let (sink, inbox) = control.subscriber(receiver, None).unwrap();
+    let observer = control
+        .try_install(
+            source,
+            &sink,
+            fabric::subscriber::Subscriber::new(receiver, publication_id),
+        )
+        .unwrap();
+    observer.publish_viewer(Some(fabric::target_demand::Viewer::WHOLE));
+    RankedVideo {
+        tx,
+        owner,
+        pt,
+        track,
+        profile,
+        actor,
+        spawned,
+        inbox,
+        observer,
+        _control,
+        lifetime,
+    }
+}
+
+struct RankedHandoff {
+    batch: crate::participant::batcher::UdpBatch,
+    expires: Option<std::time::Instant>,
+}
+
+fn stage_ranked(
+    viewer: &mut Connection,
+    rx: &mut Pair,
+    id: NonZeroU64,
+) -> Result<RankedHandoff, (usize, u64)> {
+    rx.clock.monotonic = rx.clock.monotonic.max(Instant::now());
+    // As in Connection::turn, service picture expiry even while the pacer
+    // is blocked. A send wakeup can fall after the picture deadline.
+    let mut before = viewer.transport.connection_stats();
+    let mut direct = viewer.drain_direct_rtp(rx.clock.monotonic);
+    let handoff = (0..=crate::fabric::MAX_AGE.as_millis())
+        .find_map(|_| {
+            if direct.is_some_and(|due| due <= rx.clock.monotonic) {
+                direct = viewer.drain_direct_rtp(rx.clock.monotonic);
+            }
+            rx.step(viewer, None);
+            if let Some(handoff) = viewer.staged_handoff() {
+                Some(Ok(handoff))
+            } else {
+                let after = viewer.transport.connection_stats();
+                if after.queued_media_bytes == 0 {
+                    return Some(Err((before.queued_media_bytes, before.rtp_bytes_in_flight)));
+                }
+                before = after;
+                None
+            }
+        })
+        .expect("ranked primary neither handed off nor expired")?;
+    assert_eq!(handoff.scope.owner(), id.into());
+    assert_eq!(handoff.scope.source_position(), None);
+    viewer.dispatch_staged_media();
+    let mut udp = crate::participant::batcher::UdpBatch::new(1);
+    assert!(udp.fill(&mut viewer.take_udp_work()));
+    Ok(RankedHandoff {
+        batch: udp,
+        expires: handoff.scope.expires(),
+    })
+}
+
+fn submit_ranked(viewer: &mut Connection, rx: &mut Pair, id: NonZeroU64, accept: bool) {
+    let RankedHandoff { batch, expires } = stage_ranked(viewer, rx, id).unwrap();
+    assert!(expires.is_some(), "expected a bounded picture");
+    submit_ranked_batch(viewer, rx, batch, accept, None);
+}
+
+fn submit_ranked_batch(
+    viewer: &mut Connection,
+    rx: &mut Pair,
+    mut udp: crate::participant::batcher::UdpBatch,
+    accept: bool,
+    loss: Option<&mut RtpLoss>,
+) {
+    assert_eq!(
+        udp.submit(|packets| {
+            assert_eq!(packets.len(), 1);
+            if !accept {
+                return 0;
+            }
+            let packet = &packets[0];
+            assert_eq!(packet.destination, rx.remote);
+            if !loss.is_some_and(|loss| loss.withhold(rx.clock.monotonic, packet.payload)) {
+                rx.deliver(packet.payload);
+            }
+            packets.len()
+        }),
+        usize::from(accept)
+    );
+    assert!(viewer.poll_udp_receipt());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RankedReplay {
+    Continuous,
+    // Unlike the cold recovery schedules, decode from the first entry
+    // through both rank changes, with a burst on the downgrade.
+    Playing,
+    // Identical admission to the continuous viewer. Only its first
+    // protected transport-wide feedback report is lost.
+    FeedbackGap,
+    Resume,
+    Retarget,
+    ColdDowngrade,
+    Return,
+    Shared,
+}
+
+impl RankedReplay {
+    fn returns(self) -> bool {
+        matches!(
+            self,
+            Self::Playing | Self::ColdDowngrade | Self::Return | Self::Shared
+        )
+    }
+    fn retargets(self) -> bool {
+        self == Self::Retarget || self.returns()
+    }
+
+    // Publisher repair, delayed alignment or lost feedback can exhaust
+    // the cold H.264 budget. A playing receiver has already accumulated
+    // feedback on the high stream.
+    fn deadline_loss(self, codec: pulsebeam_agent_core::media::units::Codec) -> Option<u16> {
+        use pulsebeam_agent_core::media::units::Codec;
+        match (self, codec) {
+            (Self::Resume | Self::FeedbackGap, Codec::H264) => Some(0),
+            (Self::Return | Self::Shared, Codec::H264) => Some(24),
+            _ => None,
+        }
+    }
+
+    fn client_loss(self, codec: pulsebeam_agent_core::media::units::Codec) -> Option<(u16, u16)> {
+        use pulsebeam_agent_core::media::units::Codec;
+        match self {
+            // Lose the head (including configuration), then exercise a burst
+            // on the return splice. For the later distinct H.264 IDR,
+            // skip configuration and lose two full fragments instead.
+            Self::Continuous | Self::Playing | Self::FeedbackGap => Some((24, 0)),
+            Self::Shared if codec == Codec::H264 => Some((48, 3)),
+            Self::Shared | Self::ColdDowngrade => Some((36, 0)),
+            _ => None,
+        }
+    }
+}
+
+macro_rules! protected_sequence {
+    ($test:ident, $profile:ident, $codec:ident, $name:literal) => {
+        #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+        async fn $test() {
+            use pulsebeam_agent_core::media::units::Codec;
+            let codec = Codec::$codec;
+            #[cfg(feature = "transport-conformance")]
+            let reference = std::rc::Rc::new(RankedReference {
+                observations: serde_json::from_slice(include_bytes!(concat!(
+                    "../../../../pulsebeam-testdata/fixtures/",
+                    $name,
+                    "-v1/L1T1/observations.json"
+                )))
+                .unwrap(),
+                pixels: std::array::from_fn(|_| std::cell::OnceCell::new()),
+            });
+            for (highest, replay) in [
+                (0, RankedReplay::Continuous),
+                (1, RankedReplay::Playing),
+                (2, RankedReplay::Continuous),
+                (2, RankedReplay::Playing),
+                (2, RankedReplay::Resume),
+                (2, RankedReplay::Retarget),
+                (2, RankedReplay::Return),
+                (2, RankedReplay::Shared),
+            ]
+            .into_iter()
+            .chain((codec == Codec::H264).then_some((1, RankedReplay::Resume)))
+            .chain((codec == Codec::H264).then_some((2, RankedReplay::ColdDowngrade)))
+            {
+                check_ranked_sequence(
+                    pulsebeam_core::fabric::Profile::$profile,
+                    codec,
+                    highest,
+                    replay,
+                    #[cfg(feature = "transport-conformance")]
+                    &reference,
+                    pulsebeam_testdata::wire_capture::Cursor::new(
+                        include_bytes!(concat!(
+                            "../../../../pulsebeam-testdata/fixtures/",
+                            $name,
+                            "-v1/L1T1/wire.bin"
+                        )),
+                        include_str!(concat!(
+                            "../../../../pulsebeam-testdata/fixtures/",
+                            $name,
+                            "-v1/L1T1/wire.tsv"
+                        )),
+                    )
+                    .unwrap(),
+                )
+                .await;
+            }
+        }
+    };
+}
+protected_sequence!(
+    protected_ranked_h264_sequence,
+    H264Independent,
+    H264,
+    "h264"
+);
+protected_sequence!(protected_ranked_vp8_sequence, Vp8, Vp8, "vp8");
+protected_sequence!(protected_ranked_vp9_sequence, Vp9, Vp9, "vp9");
+protected_sequence!(protected_ranked_av1_sequence, Av1Independent, Av1, "av1");
+
+async fn await_ranked_repair(video: &mut RankedVideo) -> Instant {
+    for _ in 0..crate::fabric::MAX_AGE.as_millis() {
+        let loss = video.tx.rtp_loss.as_ref().unwrap();
+        assert!(loss.repairs <= loss.sequences.len());
+        if loss.repairs == loss.sequences.len() && loss.held_repair.is_none() {
+            assert_eq!(loss.dropped, loss.repairs);
+            // A burst can leave only the marker, sent on the following turn.
+            let first = loss.first_ingress.unwrap();
+            let elapsed = video.tx.clock.monotonic.duration_since(first);
+            assert!(elapsed <= crate::fabric::MAX_AGE);
+            eprintln!(
+                "publisher {:?} loss={:?} rtx={} udp_bytes={} recovery_turn_us={}",
+                video.profile,
+                loss.sequences,
+                loss.repairs,
+                loss.repair_udp_bytes,
+                elapsed.as_micros()
+            );
+            video.tx.rtp_loss = None;
+            return first;
+        }
+        drive_publication_at(&mut video.actor, video.tx.clock.monotonic).await;
+        assert!(video.inbox.try_receive().is_none());
+        video.tx.step(&mut video.owner, None);
+    }
+    panic!("no publisher RTX before picture expiry");
+}
+
+fn check_ranked_payload(
+    row: pulsebeam_core::fabric::Profile,
+    payload: &[u8],
+    entry: bool,
+    index: u64,
+    marker: bool,
+) {
+    use pulsebeam_core::fabric::Profile;
+    match row {
+        Profile::Vp9 => {
+            // Only P, B and E survive. PictureID, layer indices, SS and Z are input-local.
+            let flags =
+                (u8::from(!entry) << 6) | (u8::from(index == 0) << 3) | (u8::from(marker) << 2);
+            assert_eq!(payload[0], flags);
+        }
+        Profile::Av1Independent => {
+            // The L1T1 sequence header fits one packet on both legs. The frame
+            // starts in its own W=1 packet, without a delimiter or internal size.
+            if entry && index == 0 {
+                assert_eq!(&payload[..2], &[0x18, 0x08]);
+                assert_eq!(payload.len(), 13);
+                assert!(!marker);
+            } else {
+                let first = index == u64::from(entry);
+                let flags = 0x10 | (u8::from(!first) << 7) | (u8::from(!marker) << 6);
+                assert_eq!(payload[0], flags);
+                if first {
+                    assert_eq!(payload[1], 0x30);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_ranked_publication(
+    video: &mut RankedVideo,
+    client: &mut RankedReceiver,
+    siblings: &mut [RankedPlayback],
+    picture: pulsebeam_core::dd::fixed::Picture,
+    timestamp: u32,
+    start: u64,
+) -> u64 {
+    use crate::fabric;
+    use pulsebeam_core::dd::fixed::Picture;
+    let row = client.first.profile();
+    let mut recipients = std::iter::once(client)
+        .chain(siblings.iter_mut().map(|playback| &mut playback.client))
+        .collect::<Vec<_>>();
+    // The packet observer is installed first. Its marker may precede the
+    // last receiver's copy by several bounded publication turns.
+    let rounds = recipients.len().div_ceil(fabric::FANOUT_BATCH);
+    for client in &mut recipients {
+        client.viewer.transport.advance_clock(Instant::now());
+    }
+    let mut position = start;
+    let mut complete = false;
+    for _ in 0..usize::from(fabric::LOCAL_POSITIONS) * rounds {
+        fabric::turn(&mut video.actor);
+        while !complete && let Some(delivery) = video.inbox.try_receive() {
+            let packet = delivery.packet;
+            assert_eq!(packet.position, position);
+            let header = packet.image.header();
+            assert_eq!(header.profile, row);
+            assert_eq!(header.timestamp, timestamp, "{row:?} {picture:?}");
+            check_ranked_payload(
+                row,
+                packet.image.payload(),
+                picture.distance.is_none(),
+                position - start,
+                header.marker,
+            );
+            let dd = packet.image.dependencies().unwrap();
+            assert_eq!(
+                Picture::decode(dd.count(), header.marker, dd.bytes()),
+                Some((picture, position == start))
+            );
+            position += 1;
+            complete = header.marker;
+        }
+        if complete {
+            for _ in 0..rounds {
+                fabric::turn(&mut video.actor);
+            }
+        }
+        for client in &mut recipients {
+            client.viewer.drain_direct_rtp(Instant::now());
+            if !complete {
+                assert_eq!(
+                    client
+                        .viewer
+                        .transport
+                        .connection_stats()
+                        .queued_media_bytes,
+                    0
+                );
+            }
+        }
+        if complete {
+            break;
+        }
+    }
+    assert!(
+        complete && (picture.distance.is_some() || position - start > 1),
+        "missing {row:?} picture {picture:?}"
+    );
+
+    position
+}
+
+async fn release_aligned_entry(video: &mut RankedVideo, reports: Instant) {
+    drive_publication_at(&mut video.actor, video.tx.clock.monotonic).await;
+    assert!(video.inbox.try_receive().is_none(), "unproven alignment");
+    assert!(video.tx.clock.monotonic < reports);
+    let at = video.tx.clock.monotonic;
+    let held_until = video.owner.poll_pictures(at).expect("pending alignment");
+    assert!(reports < held_until && held_until <= at + crate::fabric::MAX_AGE);
+    video.tx.drop_sender_reports = false;
+    video.tx.clock.monotonic = reports;
+    video.tx.step(&mut video.owner, None);
+    let now = video.tx.clock.monotonic;
+    assert_eq!(video.owner.poll_pictures(now), Some(now));
+}
+
+// Each primary has its own source clock, sequence space and reference depacketizer.
+struct RankedSource {
+    primary: u32,
+    offset: u32,
+    sequence: u64,
+    needs_boundary: bool,
+    input: pulsebeam_agent_core::media::units::Depacketizer<u32>,
+}
+
+impl RankedSource {
+    fn new(
+        primary: u32,
+        offset: u32,
+        sequence: u64,
+        codec: pulsebeam_agent_core::media::units::Codec,
+    ) -> Self {
+        use pulsebeam_agent_core::media::units::{Codec, Depacketizer};
+        Self {
+            primary,
+            offset,
+            sequence,
+            needs_boundary: codec == Codec::H264,
+            input: Depacketizer::new(primary, codec).with_av1_whole_source(),
+        }
+    }
+
+    fn send(
+        &mut self,
+        video: &mut RankedVideo,
+        now: Instant,
+        timestamp: u32,
+        packets: &[(
+            Duration,
+            pulsebeam_testdata::wire_capture::DescriptorRtp<'_>,
+        )],
+    ) -> pulsebeam_agent_core::media::units::Unit<u32> {
+        let (after, head) = &packets[0];
+        self.send_payloads(
+            video,
+            now,
+            timestamp,
+            packets.iter().map(|(at, packet)| {
+                assert_eq!((at, packet.timestamp), (after, head.timestamp));
+                (packet.marker, packet.payload)
+            }),
+        )
+    }
+
+    fn send_payloads<'a>(
+        &mut self,
+        video: &mut RankedVideo,
+        now: Instant,
+        timestamp: u32,
+        packets: impl ExactSizeIterator<Item = (bool, &'a [u8])>,
+    ) -> pulsebeam_agent_core::media::units::Unit<u32> {
+        use crate::fabric;
+        use pulsebeam_agent_core::media::units::{Event, OrderedPacket};
+        let local = timestamp.wrapping_add(self.offset);
+        let send = |tx: &mut Pair, sequence: u64, timestamp, marker, payload: &[u8]| {
+            tx.peer
+                .direct_api()
+                .stream_tx(&self.primary.into())
+                .unwrap()
+                .write_rtp(
+                    str0m::rtp::RtpWrite::new(
+                        video.pt.into(),
+                        sequence.into(),
+                        timestamp,
+                        now.into(),
+                        payload.to_vec(),
+                    )
+                    .marker(marker)
+                    .nackable(true),
+                );
+        };
+        if std::mem::take(&mut self.needs_boundary) {
+            // Join on the FU-A tail of a preceding picture. The captured
+            // STAP-A begins with SPS, not an independently provable AUD.
+            send(
+                &mut video.tx,
+                self.sequence - 1,
+                local.wrapping_sub(3000),
+                true,
+                &[0x5c, 0x41, 0x80],
+            );
+        }
+        let mut event = None;
+        let fragmented = packets.len() > 1;
+        for (marker, payload) in packets {
+            assert!(event.is_none());
+            if marker && fragmented {
+                // Pause just before the marker to check that nothing escaped early.
+                video.tx.step(&mut video.owner, None);
+                fabric::turn(&mut video.actor);
+                assert!(video.inbox.try_receive().is_none());
+            }
+            event = self
+                .input
+                .push(
+                    self.primary,
+                    OrderedPacket {
+                        sequence: self.sequence,
+                        timestamp: local,
+                        rtp_time: None,
+                        arrived_at: now.into_std(),
+                        marker,
+                        payload,
+                        descriptor: None,
+                    },
+                )
+                .unwrap();
+            send(&mut video.tx, self.sequence, local, marker, payload);
+            self.sequence += 1;
+        }
+        video.tx.step(&mut video.owner, None);
+        let Some(Event::Unit(unit)) = event else {
+            panic!("missing source picture on {}: {event:?}", self.primary)
+        };
+        unit
+    }
+}
+
+fn capture_index(number: u16) -> u16 {
+    match number {
+        0..36 => number,
+        36..48 => number - 12,
+        _ => (number - 48) % 36,
+    }
+}
+
+// Reframe the L1T1 capture as W=0 with a delimiter and sized OBUs.
+// The RTP element length counts only the first fragment, while the internal
+// frame size covers the coded bytes in all three packets.
+fn sized_av1_head(head: &[u8], middle: &[u8], tail: &[u8]) -> Vec<u8> {
+    let leb = |n: usize| {
+        assert!((128..16384).contains(&n));
+        [
+            u8::try_from(n & 127).unwrap() | 128,
+            u8::try_from(n >> 7).unwrap(),
+        ]
+    };
+
+    assert_eq!(&head[..3], &[0x68, 12, 8]);
+    assert_eq!((head[14], middle[0], tail[0]), (0x30, 0xd0, 0x90));
+    let body = &head[15..];
+    let size = body.len() + middle[1..].len() + tail[1..].len();
+    let mut input = vec![0x48, 1, 0x10, 13, 0x0a, 11];
+    input.extend_from_slice(&head[3..14]);
+    input.extend(leb(body.len() + 3));
+    input.push(0x32);
+    input.extend(leb(size));
+    input.extend_from_slice(body);
+    input
+}
+
+async fn check_ranked_sequence(
+    row: pulsebeam_core::fabric::Profile,
+    codec: pulsebeam_agent_core::media::units::Codec,
+    highest: u8,
+    replay: RankedReplay,
+    #[cfg(feature = "transport-conformance")] reference: &std::rc::Rc<RankedReference>,
+    mut capture: pulsebeam_testdata::wire_capture::Cursor<'_>,
+) {
+    use pulsebeam_agent_core::media::units::Codec;
+    use pulsebeam_core::dd::fixed::Picture;
+    use pulsebeam_testdata::wire_capture::{PacketKind, descriptor_rtp};
+    let mut video = ranked_publisher(row, highest, replay == RankedReplay::Shared);
+    assert_eq!(video.track.layers().len(), usize::from(highest) + 1);
+    eprintln!("{row:?} {replay:?} configured_primaries={}", highest + 1);
+    // The allocator climbs one available rung at startup. The shared
+    // run has all three active; the other three-rank runs pause rank 1.
+    let initial = if replay == RankedReplay::Shared {
+        1
+    } else {
+        highest
+    };
+    let mut playback = RankedPlayback::new(
+        &mut video,
+        initial,
+        replay,
+        codec,
+        #[cfg(feature = "transport-conformance")]
+        reference,
+    )
+    .await;
+    // A sustained replay is opt-in. Keep the short default loss and splice
+    // schedules, and count the independent packet observer against capacity.
+    let fanout = (replay == RankedReplay::Shared)
+        .then(|| std::env::var_os("PULSEBEAM_RANKED_VIEWERS"))
+        .flatten()
+        .map(|value| {
+            let count = value.to_str().unwrap().parse::<usize>().unwrap();
+            assert!((2..crate::fabric::MAX_BRANCHES).contains(&count));
+            count
+        });
+    let (viewers, sibling_replay) = match (replay, highest, codec) {
+        (RankedReplay::Shared, _, _) => (fanout.unwrap_or(4), RankedReplay::Continuous),
+        (RankedReplay::Continuous, 2, Codec::H264) => (2, RankedReplay::FeedbackGap),
+        _ => (1, RankedReplay::Continuous),
+    };
+    let mut siblings = Vec::new();
+    for _ in 1..viewers {
+        let sibling = RankedPlayback::new(
+            &mut video,
+            initial,
+            sibling_replay,
+            codec,
+            #[cfg(feature = "transport-conformance")]
+            reference,
+        )
+        .await;
+        assert_ne!(sibling.client.first.id(), playback.client.first.id());
+        assert_eq!(
+            sibling.client.first.source().publication(),
+            playback.client.first.source().publication()
+        );
+        siblings.push(sibling);
+    }
+    // After the return, split steady viewers across the ladder. The
+    // interrupted viewer stays on rank 1 even at the smallest fanout.
+    let cohort = |index: usize| {
+        if replay == RankedReplay::Shared {
+            [0u8, 2, 1][index % 3]
+        } else {
+            initial
+        }
+    };
+    // The second entry is 800 ms into the capture. Alignment and
+    // paced handoffs consume the same 120 ms budget.
+    let reports = video.tx.clock.monotonic + Duration::from_secs(1);
+    let origin = if replay.retargets() {
+        video.tx.step(&mut video.owner, None);
+        let wait_ms = if replay.returns() { 20 } else { 8 };
+        reports - Duration::from_millis(800 + wait_ms)
+    } else {
+        video.tx.clock.monotonic
+    };
+    // Even the shortest entry has three packets. In the shared schedule
+    // lose its head across rollover while the other viewer takes rank 0.
+    let missing: &[u16] = if replay == RankedReplay::Shared {
+        &[u16::MAX, 0]
+    } else {
+        &[0]
+    };
+    // H.264 needs a separate cold recovery run: waiting for two markers
+    // leaves too little of the original deadline for its first paced IDR.
+    let delayed = highest == 1 && (codec != Codec::H264 || replay == RankedReplay::Resume);
+    let repair_frame = match replay {
+        RankedReplay::Resume if delayed => 24,
+        RankedReplay::Continuous | RankedReplay::Shared => 24,
+        RankedReplay::Playing => 36,
+        _ => 0,
+    };
+    let mut packets = std::iter::from_fn(|| capture.next_due(Duration::MAX))
+        .filter(|record| record.kind == PacketKind::Rtp)
+        .map(|record| (record.send_after, descriptor_rtp(record.bytes).unwrap()))
+        .collect::<Vec<_>>();
+    let starts_with_aud = codec == Codec::H264 && (highest == 0 || delayed);
+    let delimited;
+    if starts_with_aud {
+        // Start without any preceding media. Prepend a complete I-only AUD
+        // to the capture's SPS/PPS STAP-A, leaving the slices unchanged.
+        let first = &mut packets[0].1;
+        let (&header, parameters) = first.payload.split_first().unwrap();
+        assert_eq!(header, 0x78);
+        delimited = [&[header, 0, 2, 9, 0x10][..], parameters].concat();
+        first.payload = &delimited;
+    }
+    let mut sized_entries = [Vec::new(), Vec::new()];
+    if codec == Codec::Av1 && highest == 1 {
+        let mut entries = packets
+            .split_inclusive_mut(|(_, p)| p.marker)
+            .filter(|frame| frame[0].1.payload[0] & 8 != 0);
+        for input in &mut sized_entries {
+            let [(_, head), (_, middle), (_, tail)] = entries.next().unwrap() else {
+                panic!("expected three captured AV1 entry fragments");
+            };
+            *input = sized_av1_head(head.payload, middle.payload, tail.payload);
+            head.payload = input;
+        }
+        assert!(entries.next().is_none());
+    }
+    let mut layered = Vec::new();
+    if codec == Codec::Vp9 && highest == 1 {
+        // The returning primary resumes at capture frame 24. Wrap both
+        // publisher indices there, preserving the captured SS and frame bytes.
+        let wrap = capture_index(repair_frame);
+        for (number, frame) in (0u16..).zip(packets.split_inclusive(|(_, p)| p.marker)) {
+            let [hi, lo] = (number.wrapping_sub(wrap) | 0x8000).to_be_bytes();
+            for (_, packet) in frame {
+                let (&[flags, old_hi, _], rest) = packet.payload.split_first_chunk().unwrap();
+                assert_eq!(flags & 0xb0, 0x80); // I, no L or F
+                assert_ne!(old_hi & 0x80, 0);
+                layered.push([&[flags | 0x20, hi, lo, 0, lo][..], rest].concat());
+            }
+        }
+        for ((_, packet), payload) in packets.iter_mut().zip(&layered) {
+            packet.payload = payload;
+        }
+    }
+    let partitioned;
+    if codec == Codec::Vp8 && highest == 1 {
+        use pulsebeam_core::media::{PacketBudget, vp8};
+        // The first L1T1 keyframe has one coefficient partition. Vary only
+        // its packetization; retain the capture's loss schedule and pixel oracle.
+        let first = packets
+            .split_inclusive_mut(|(_, p)| p.marker)
+            .next()
+            .unwrap();
+        let data: Vec<_> = first
+            .iter()
+            .flat_map(|(_, p)| {
+                let (descriptor, body) = vp8::Descriptor::parse(p.payload).unwrap();
+                assert_eq!(descriptor.partition_id, 0);
+                body.iter().copied()
+            })
+            .collect();
+        assert_eq!(&data[..3], &[0x30, 0x84, 0x01]);
+        let (control, coefficients) = data.split_at(10 + (0x018430 >> 5));
+        let parts = [control, coefficients];
+        partitioned = vp8::packetize(PacketBudget::new(1101).unwrap(), 0, 0, &parts)
+            .unwrap()
+            .collect::<Vec<_>>();
+        assert_eq!(partitioned.len(), first.len());
+        assert_eq!(partitioned[3].payload[0], 0x11);
+        for ((_, packet), replacement) in first.iter_mut().zip(&partitioned) {
+            assert_eq!(packet.marker, replacement.marker);
+            packet.payload = &replacement.payload;
+        }
+    }
+    let frames = packets
+        .split_inclusive(|(_, p)| p.marker)
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), 36);
+    // When the high encoder pauses for the downgrade, the return at
+    // picture 36 is its next picture after 23.
+    let preceding = frames[..usize::from(capture_index(repair_frame))]
+        .iter()
+        .map(|p| p.len() as u64)
+        .sum::<u64>();
+    let first_sequence = u64::from(u16::MAX) - preceding;
+    let mut high = RankedSource::new(903, 0, first_sequence, codec);
+    if starts_with_aud {
+        high.needs_boundary = false;
+    }
+    // Rank 0 starts at RTP 90000 while the publication is at 51520.
+    let mut low = RankedSource::new(905, 38_480, 500, codec);
+    // Keep the same report wait and cold congestion window as Return.
+    // The low encoder changes SPS and dimensions. Negotiate RTX for the return.
+    if replay == RankedReplay::ColdDowngrade {
+        use pulsebeam_testdata::{QualityVideoLayer, QualityVideoSource, quality_corpus_video};
+        let corpus = quality_corpus_video(QualityVideoSource::Zero, QualityVideoLayer::P180);
+        #[cfg(feature = "transport-conformance")]
+        {
+            playback.low_pixels = corpus.decode_reference().unwrap();
+        }
+        playback.low_corpus = Some(corpus);
+    }
+    let mut third = RankedSource::new(902, 38_480, 900, codec);
+    let mut slot = initial;
+    let mut position = 0;
+    let mut ordinal = 0;
+    let mut previous = [None; 3];
+    let mut next = |slot: u8, entry: bool| {
+        let last = previous[usize::from(slot)].replace(ordinal);
+        let picture = Picture {
+            slot,
+            number: ordinal,
+            distance: (!entry).then(|| ordinal - last.expect("prior picture")),
+        };
+        ordinal += 1;
+        picture
+    };
+    // The returning viewer encounters the same IDR 400 ms after the
+    // downgrade. After a partial H.264 switch it needs another idr_pic_id.
+    let end: u16 = if let Some(count) = fanout {
+        eprintln!("SUSTAINED {row:?} viewers={count} fps=30 seconds=60");
+        1800
+    } else if !replay.returns() {
+        36
+    } else if replay.deadline_loss(codec) == Some(24) {
+        60
+    } else {
+        48
+    };
+    // Reorder the first protected primary behind two markers, including
+    // the only positive start evidence for a cold H.264 picture.
+    if delayed {
+        video.delay_head(high.primary);
+    }
+    let mut cold = None;
+    for number in 0..end {
+        let source = capture_index(number);
+        let shift = u32::from(number - source) * 3000;
+        let packets = frames[usize::from(source)];
+        let (after, head) = &packets[0];
+        let now = origin + *after + Duration::from_millis(u64::from(shift / 90));
+        video.tx.clock.monotonic = video.tx.clock.monotonic.max(now);
+        let timestamp = head.timestamp.wrapping_add(shift);
+        if replay == RankedReplay::Shared && number == 0 {
+            // The first AU commits on the marker turn, one millisecond
+            // after the fragmented head. No publisher SR is needed.
+            assert!(packets.len() > 1);
+            let at = video.tx.clock.monotonic + Duration::from_millis(1);
+            video.owner.media_clock = Some(ranked_clock(at));
+            for viewer in std::iter::once(&mut playback).chain(&mut siblings) {
+                viewer.client.viewer.media_clock = Some(ranked_clock(at));
+                viewer.report_epoch = Some(at);
+            }
+        }
+        let switch = replay.retargets() && number == 24;
+        if switch || number == 36 {
+            slot = if switch { 0 } else { initial };
+            let budget = if switch {
+                crate::bitrate::Bitrate::from(250_000u64)
+            } else {
+                crate::bitrate::Bitrate::mbps(5)
+            };
+            playback.client.allocate(budget);
+            if switch {
+                assert_eq!(playback.client.first.picture_demand(), 1);
+            } else {
+                assert_ne!(playback.client.first.picture_demand() & (1 << initial), 0);
+            }
+        }
+        if replay == RankedReplay::Shared && number >= 37 {
+            if matches!(number, 37 | 40) {
+                for (index, viewer) in siblings.iter_mut().enumerate() {
+                    match (number, cohort(index)) {
+                        (37, 0) => {
+                            viewer
+                                .client
+                                .allocate(crate::bitrate::Bitrate::from(250_000u64));
+                            assert_eq!(viewer.client.first.picture_demand(), 1);
+                        }
+                        (40, 2) => {
+                            viewer.client.allocate(crate::bitrate::Bitrate::mbps(5));
+                            assert_eq!(viewer.client.first.picture_demand(), 0b110);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // Stagger the two alternative GOPs. Their entries arrive before
+            // the middle rank at the same sample, except the damaged one.
+            for (rank, start, sender) in [(0, 37, &mut low), (2, 42, &mut third)] {
+                let Some(age) = number.checked_sub(start) else {
+                    continue;
+                };
+                let sample = age % 36;
+                let arrival = video.tx.clock.monotonic;
+                let unit = sender.send(&mut video, now, timestamp, frames[usize::from(sample)]);
+                pulsebeam_runtime::time::sleep_until(video.tx.clock.monotonic).await;
+                position = check_ranked_publication(
+                    &mut video,
+                    &mut playback.client,
+                    &mut siblings,
+                    next(rank, matches!(sample, 0 | 24)),
+                    timestamp,
+                    position,
+                );
+                for (index, viewer) in siblings.iter_mut().enumerate() {
+                    if cohort(index) == rank {
+                        pulsebeam_runtime::task::yield_now().await;
+                        assert_eq!(viewer.client.first.picture_demand(), 1 << rank);
+                        viewer.receive(number, sample, now, arrival, &unit);
+                    }
+                }
+            }
+            if number == 40 {
+                video.delay_head(third.primary);
+                third.send(&mut video, now, timestamp, frames[24]);
+                drive_publication_at(&mut video.actor, video.tx.clock.monotonic).await;
+                assert!(video.inbox.try_receive().is_none());
+            }
+        }
+        if number == repair_frame {
+            video.tx.rtp_loss = Some(RtpLoss::new(903, 1003, missing));
+        }
+        let mut first_ingress = video.tx.clock.monotonic;
+        let sender = if slot == initial { &mut high } else { &mut low };
+        let expected = if slot == 0
+            && let Some(corpus) = &playback.low_corpus
+        {
+            let frame = corpus.frame(usize::from(number - 24)).unwrap();
+            let chunks = pulsebeam_core::h264::Packetizer::new(1100).packetize(frame.encoded);
+            sender.send_payloads(
+                &mut video,
+                now,
+                timestamp,
+                chunks
+                    .iter()
+                    .map(|chunk| (chunk.end_of_frame, chunk.payload.as_slice())),
+            )
+        } else {
+            sender.send(&mut video, now, timestamp, packets)
+        };
+        if delayed && number == 0 {
+            cold = Some((now, first_ingress, timestamp, expected));
+            continue;
+        }
+        if let Some((start, ingress, first_timestamp, entry)) = cold.take() {
+            drive_publication_at(&mut video.actor, video.tx.clock.monotonic).await;
+            assert!(video.inbox.try_receive().is_none());
+            video.release_head(2);
+            pulsebeam_runtime::time::sleep_until(video.tx.clock.monotonic).await;
+            position = check_ranked_publication(
+                &mut video,
+                &mut playback.client,
+                &mut [],
+                next(slot, true),
+                first_timestamp,
+                position,
+            );
+            playback.receive(0, 0, start, ingress, &entry);
+            // The late primary releases one AU in the transport callback.
+            // The normal endpoint turn must drain its successor without input.
+            let at = video.owner.transport.clock();
+            assert_eq!(video.owner.poll_pictures(at), Some(at));
+        }
+        if slot == initial && number == repair_frame {
+            first_ingress = await_ranked_repair(&mut video).await;
+        }
+        // The whole observer also demands rank 2. At the downgrade two
+        // entries await the same report turn while rank 1 stays in use.
+        if !siblings.is_empty() && switch {
+            third.send(&mut video, now, timestamp, packets);
+        }
+        if switch {
+            release_aligned_entry(&mut video, reports).await;
+        }
+        let entry = matches!(source, 0 | 24);
+        pulsebeam_runtime::time::sleep_until(video.tx.clock.monotonic).await;
+        position = check_ranked_publication(
+            &mut video,
+            &mut playback.client,
+            if slot == initial {
+                &mut siblings
+            } else {
+                &mut []
+            },
+            next(slot, entry),
+            timestamp,
+            position,
+        );
+        if sibling_replay == RankedReplay::FeedbackGap && number == 0 {
+            let admission = |receiver: &RankedReceiver| {
+                let stats = receiver.viewer.transport.connection_stats();
+                assert_eq!(stats.transmitted_rtp_bytes, 0);
+                assert_eq!(stats.rtp_bytes_in_flight, 0);
+                assert!(stats.queued_media_bytes > 0);
+                (
+                    stats.queued_media_bytes,
+                    stats.pacing_bitrate,
+                    receiver.viewer.transport.clock(),
+                )
+            };
+            let (queued, rate, at) = admission(&playback.client);
+            let [other] = siblings.as_slice() else {
+                unreachable!()
+            };
+            assert_eq!(admission(&other.client), (queued, rate, at));
+            let remaining = (first_ingress + crate::fabric::MAX_AGE).duration_since(at);
+            eprintln!(
+                "EXERCISED paired H264 admission queued_bytes={queued} pacing_bps={rate} remaining_us={}",
+                remaining.as_micros()
+            );
+        }
+        playback.receive(number, source, now, first_ingress, &expected);
+        if matches!(replay, RankedReplay::Playing | RankedReplay::ColdDowngrade)
+            && entry
+            && number >= playback.resume_at
+        {
+            assert_eq!(playback.client.first.picture_demand(), 1 << slot);
+        }
+        if siblings.is_empty() {
+            continue;
+        }
+        let (sample, arrival, unit) = if slot == initial {
+            (source, first_ingress, expected)
+        } else {
+            // Two normalized H264 entries exceed the shared ingress
+            // credits. Reacquire at a distinct IDR on the next sample;
+            // neither N nor the frame ordinal may include the refusal.
+            let third_start = if codec == Codec::H264 { 25 } else { 24 };
+            if number >= third_start {
+                if !switch {
+                    let sample = if codec == Codec::H264 {
+                        number - third_start
+                    } else {
+                        number
+                    };
+                    third.send(&mut video, now, timestamp, frames[usize::from(sample)]);
+                    pulsebeam_runtime::time::sleep_until(video.tx.clock.monotonic).await;
+                }
+                position = check_ranked_publication(
+                    &mut video,
+                    &mut playback.client,
+                    &mut siblings,
+                    next(2, number == third_start),
+                    timestamp,
+                    position,
+                );
+            }
+            // Keep the high encoder running for the sibling. Publish a
+            // different captured GOP at the same sample as the low slot.
+            let high_source = number - 24;
+            let mut arrival = video.tx.clock.monotonic;
+            let high_unit = high.send(&mut video, now, timestamp, frames[usize::from(high_source)]);
+            assert!(high_unit.data != expected.data, "rank payloads must differ");
+            if number == repair_frame {
+                arrival = await_ranked_repair(&mut video).await;
+            }
+            pulsebeam_runtime::time::sleep_until(video.tx.clock.monotonic).await;
+            let (first, rest) = siblings.split_first_mut().unwrap();
+            position = check_ranked_publication(
+                &mut video,
+                &mut first.client,
+                rest,
+                next(initial, entry),
+                timestamp,
+                position,
+            );
+            (high_source, arrival, high_unit)
+        };
+        for (index, sibling) in siblings.iter_mut().enumerate() {
+            let demand = match cohort(index) {
+                0 if number >= 37 => continue,
+                2 if number >= 42 => continue,
+                2 if number >= 40 => 0b110,
+                _ => 1 << initial,
+            };
+            // Each endpoint normally gets a separate poll budget. A single
+            // test task can exhaust it even on already-submitted UDP receipts.
+            pulsebeam_runtime::task::yield_now().await;
+            assert_eq!(sibling.client.first.picture_demand(), demand);
+            sibling.receive(number, sample, now, arrival, &unit);
+        }
+        if number == 40 {
+            // Completing the desired entry cannot revise a sample which
+            // the bridging rank has already delivered.
+            video.release_head(1);
+            pulsebeam_runtime::time::sleep_until(video.tx.clock.monotonic).await;
+            position = check_ranked_publication(
+                &mut video,
+                &mut playback.client,
+                &mut siblings,
+                next(2, true),
+                timestamp,
+                position,
+            );
+            for (index, viewer) in siblings.iter().enumerate() {
+                if cohort(index) == 2 {
+                    assert_eq!(viewer.client.first.picture_demand(), 0b110);
+                    let stats = viewer.client.viewer.transport.connection_stats();
+                    assert_eq!(stats.queued_media_bytes, 0);
+                }
+            }
+        }
+    }
+    let first_complete = match replay {
+        RankedReplay::Continuous | RankedReplay::Playing => 0,
+        RankedReplay::Return | RankedReplay::Shared if codec == Codec::H264 => 48,
+        _ => 24,
+    };
+    assert_eq!(playback.resume_at, first_complete);
+    if fanout.is_some() {
+        eprintln!("SUSTAINED {row:?} pictures={ordinal} originals={position}");
+    }
+    assert!(video.tx.rtp_loss.is_none());
+    playback.finish(end, slot, video.tx.refresh.len());
+    for (index, sibling) in siblings.into_iter().enumerate() {
+        let resumed = sibling_replay == RankedReplay::FeedbackGap;
+        assert_eq!(sibling.resume_at, if resumed { 24 } else { 0 });
+        sibling.finish(end, cohort(index), video.tx.refresh.len());
+    }
+}
+
+#[cfg(feature = "transport-conformance")]
+struct RankedReference {
+    observations: serde_json::Value,
+    pixels: [std::cell::OnceCell<Box<[u8]>>; 36],
+}
+
+const RANKED_UNIX_SECONDS: u64 = 1_750_000_000;
+
+fn ranked_clock(at: Instant) -> crate::clock::reference::MediaClock {
+    let tai = i64::try_from(RANKED_UNIX_SECONDS + 37).unwrap() * 1_000_000_000;
+    let global = pulsebeam_clock::time::GlobalInstant::from_tai_1970_nanos(tai).unwrap();
+    crate::clock::reference::MediaClock::fixture(at, global)
+}
+
+fn check_ranked_report(origin: u32, wall: SystemTime, rtp: u64) -> Duration {
+    let elapsed = wall
+        .duration_since(SystemTime::UNIX_EPOCH + Duration::from_secs(RANKED_UNIX_SECONDS))
+        .unwrap();
+    let ticks = u32::try_from(elapsed.as_nanos() * 90_000 / 1_000_000_000).unwrap();
+    let actual = u32::try_from(rtp).unwrap().wrapping_sub(origin);
+    assert!(actual.abs_diff(ticks) <= 1, "{actual} vs {ticks}");
+    elapsed
+}
+
+struct RankedPlayback {
+    client: RankedReceiver,
+    replay: RankedReplay,
+    jitter: jitter::Buffer<u8, str0m::rtp::RtpPacket, std::time::Instant>,
+    origin: Option<(u64, u32)>,
+    ordered: usize,
+    report_epoch: Option<Instant>,
+    pending_report: Option<(u32, Duration)>,
+    reports: usize,
+    #[cfg(feature = "transport-conformance")]
+    report_bytes: usize,
+    output: pulsebeam_agent_core::media::units::Depacketizer<u8>,
+    recovery: pulsebeam_agent_core::media::units::VideoRecovery<u8>,
+    described: bool,
+    dd_origin: Option<u16>,
+    completed: u16,
+    partial: Option<std::ops::Range<usize>>,
+    resume_at: u16,
+    #[cfg(feature = "transport-conformance")]
+    path: ScopedTestUdp,
+    #[cfg(feature = "transport-conformance")]
+    decoder: pulsebeam_rtc_simulation::OwnedVideoDecoder,
+    #[cfg(feature = "transport-conformance")]
+    reference: std::rc::Rc<RankedReference>,
+    low_corpus: Option<pulsebeam_testdata::QualityCorpusVideo>,
+    #[cfg(feature = "transport-conformance")]
+    low_pixels: Vec<u8>,
+    #[cfg(feature = "transport-conformance")]
+    last_delivery: Option<Instant>,
+    #[cfg(feature = "transport-conformance")]
+    max_gap: Duration,
+    #[cfg(feature = "transport-conformance")]
+    peak_queue: usize,
+}
+
+impl RankedPlayback {
+    async fn new(
+        publisher: &mut RankedVideo,
+        initial: u8,
+        replay: RankedReplay,
+        codec: pulsebeam_agent_core::media::units::Codec,
+        #[cfg(feature = "transport-conformance")] reference: &std::rc::Rc<RankedReference>,
+    ) -> Self {
+        use pulsebeam_agent_core::media::units::{Depacketizer, VideoRecovery};
+        use pulsebeam_core::dd::URIS;
+        let repair = replay.client_loss(codec).is_some();
+        #[cfg(feature = "transport-conformance")]
+        let (mut video, path) = publisher.receiver_udp(repair).await;
+        #[cfg(not(feature = "transport-conformance"))]
+        let mut video = publisher.receiver(repair);
+        video.allocate(crate::bitrate::Bitrate::mbps(5));
+        assert_eq!(video.first.picture_demand(), 1 << initial);
+
+        let primary = video.viewer.transport.stream_tx_ssrc(video.rx_mid).unwrap();
+        let described = URIS.into_iter().any(|uri| {
+            video
+                .viewer
+                .transport
+                .fabric_rtp_extension_id(video.rx_mid, primary.into(), uri)
+                .is_some()
+        });
+        let mut output = Depacketizer::new(1u8, codec);
+        let recovery = VideoRecovery::new(1u8);
+        #[cfg(feature = "transport-conformance")]
+        let decoder = {
+            use pulsebeam_agent_core::media::units::Codec;
+            use pulsebeam_rtc_simulation::{
+                Environment, VideoCodecFormat, VideoDecoderFactoryHandle,
+            };
+            let env = Environment::builder().build().unwrap();
+            let factory = VideoDecoderFactoryHandle::builtin().unwrap();
+            let format = VideoCodecFormat::new(match codec {
+                Codec::H264 => "H264",
+                Codec::Vp8 => "VP8",
+                Codec::Vp9 => "VP9",
+                Codec::Av1 => "AV1",
+                Codec::Opus => unreachable!(),
+            });
+            factory.create_decoder(&env, &format).unwrap()
+        };
+        if !described {
+            output = output.with_av1_whole_source();
+        }
+
+        Self {
+            client: video,
+            replay,
+            jitter: jitter::Buffer::new(1, jitter::Limits::default()),
+            origin: None,
+            ordered: 0,
+            report_epoch: None,
+            pending_report: None,
+            reports: 0,
+            #[cfg(feature = "transport-conformance")]
+            report_bytes: 0,
+            output,
+            recovery,
+            described,
+            dd_origin: None,
+            completed: 0,
+            partial: None,
+            resume_at: 0,
+            #[cfg(feature = "transport-conformance")]
+            path,
+            #[cfg(feature = "transport-conformance")]
+            decoder,
+            #[cfg(feature = "transport-conformance")]
+            reference: reference.clone(),
+            low_corpus: None,
+            #[cfg(feature = "transport-conformance")]
+            low_pixels: Vec::new(),
+            #[cfg(feature = "transport-conformance")]
+            last_delivery: None,
+            #[cfg(feature = "transport-conformance")]
+            max_gap: Duration::ZERO,
+            #[cfg(feature = "transport-conformance")]
+            peak_queue: 0,
+        }
+    }
+
+    fn next_packet(
+        &mut self,
+        deadline: Instant,
+        mut loss: Option<&mut RtpLoss>,
+    ) -> Result<str0m::rtp::RtpPacket, (usize, u64)> {
+        let video = &mut self.client;
+        let rx = &mut video.rx;
+        loop {
+            if let Some(event) = self.jitter.poll(rx.clock.monotonic.into_std()).unwrap() {
+                let jitter::Output::Packet { input, .. } = event else {
+                    panic!("client jitter deadline elapsed");
+                };
+                return Ok(input.packet);
+            }
+            if let Some(packet) = loss.as_deref_mut().and_then(RtpLoss::release_repair) {
+                // The later repair and at least one surviving primary must
+                // still be blocked behind the withheld repair.
+                let buffered = self.jitter.usage();
+                assert!(buffered.packets >= 2);
+                eprintln!(
+                    "blocked {:?} {:?} jitter_packets={} jitter_bytes={}",
+                    video.first.profile(),
+                    self.replay,
+                    buffered.packets,
+                    buffered.bytes
+                );
+                rx.clock.monotonic += Duration::from_millis(1);
+                rx.deliver(&packet);
+            } else {
+                let RankedHandoff { batch, expires } =
+                    match stage_ranked(&mut video.viewer, rx, video.first.id()) {
+                        // The marked primary can arrive before the receiver NACK.
+                        Err((0, _))
+                            if loss
+                                .as_ref()
+                                .is_some_and(|burst| burst.dropped > burst.repairs)
+                                && rx.clock.monotonic < deadline =>
+                        {
+                            continue;
+                        }
+                        result => result?,
+                    };
+                if let Some(expires) = expires {
+                    assert_eq!(expires, deadline.into_std());
+                } else {
+                    // A scoped sender report has no AU expiry. Its packet
+                    // count includes sent primaries still blocked in jitter.
+                    let (last, _, _) = video
+                        .viewer
+                        .transport
+                        .fabric_primary_progress(video.rx_mid)
+                        .unwrap();
+                    let count = u32::try_from(last - self.origin.unwrap().0 + 1).unwrap();
+                    let at = video
+                        .viewer
+                        .transport
+                        .clock()
+                        .duration_since(self.report_epoch.unwrap());
+                    assert!(self.pending_report.replace((count, at)).is_none());
+                }
+                #[cfg(not(feature = "transport-conformance"))]
+                submit_ranked_batch(&mut video.viewer, rx, batch, true, loss.as_deref_mut());
+                #[cfg(feature = "transport-conformance")]
+                {
+                    let mut batch = batch;
+                    assert_eq!(batch.flush_checked(&mut self.path.local), 1);
+                    assert!(video.viewer.poll_udp_receipt());
+                    let count = self.path.receive(|bytes| {
+                        assert_eq!(fixture_srtcp(bytes), expires.is_none());
+                        if fixture_srtcp(bytes) {
+                            self.report_bytes += bytes.len();
+                        }
+                        if !loss
+                            .as_deref_mut()
+                            .is_some_and(|loss| loss.withhold(rx.clock.monotonic, bytes))
+                        {
+                            rx.deliver(bytes);
+                        }
+                    });
+                    assert_eq!(count, 1);
+                }
+            }
+            if self.replay == RankedReplay::FeedbackGap && self.ordered == 0 {
+                let mut lost = 0;
+                rx.peer_datagrams(|batch| {
+                    // SRTCP leaves the RTPFB header and its FMT visible.
+                    if fixture_srtcp(&batch.buf)
+                        && matches!(batch.buf.as_slice(), [first, 205, ..] if first & 0x1f == 15)
+                    {
+                        lost += 1;
+                    } else {
+                        video
+                            .viewer
+                            .transport
+                            .enqueue_ingress(batch, SocketId::new(0));
+                    }
+                });
+                assert_eq!(lost, 1, "expected one initial TWCC report");
+            } else {
+                rx.enqueue_peer(&mut video.viewer);
+            }
+            for packet in rx.received.drain(..) {
+                let input = jitter::Input {
+                    source: 1,
+                    sequence: *packet.seq_no,
+                    timestamp: packet.header.timestamp,
+                    arrived_at: packet.timestamp,
+                    retained_bytes: std::num::NonZeroUsize::new(
+                        packet.header.header_len + packet.payload.len(),
+                    )
+                    .unwrap(),
+                    packet,
+                };
+                match self.jitter.push(rx.clock.monotonic.into_std(), input) {
+                    jitter::Push::Queued => {}
+                    jitter::Push::Rejected { reason, .. } => {
+                        panic!("client rejected RTP: {reason:?}")
+                    }
+                    jitter::Push::Evicted(_) => panic!("client jitter capacity exceeded"),
+                }
+            }
+        }
+    }
+
+    fn receive(
+        &mut self,
+        number: u16,
+        source: u16,
+        now: Instant,
+        first_ingress: Instant,
+        expected: &pulsebeam_agent_core::media::units::Unit<u32>,
+    ) {
+        use crate::fabric;
+        use pulsebeam_agent_core::media::units::{
+            Access, Cause, Dependency, Event, OrderedPacket, Recovery,
+        };
+        assert!(first_ingress >= now);
+        let entry = matches!(source, 0 | 24);
+        assert_eq!(
+            expected.access,
+            if entry {
+                Access::IndependentVideo
+            } else {
+                Access::DependentVideo
+            }
+        );
+        let video = &mut self.client;
+        let row = video.first.profile();
+        let replay = self.replay;
+        let codec = expected.codec;
+        let primary = video.viewer.transport.stream_tx_ssrc(video.rx_mid).unwrap();
+        // Fabric ordinals count both ranks. The client only depends on
+        // the previous issued picture, even while both encoders run.
+        let distance = (!entry).then_some(1u16);
+        if number < self.resume_at {
+            // A report can still be due after a partial handoff.
+            assert!(matches!(
+                self.next_packet(first_ingress + fabric::MAX_AGE, None),
+                Err((0, _))
+            ));
+            return;
+        }
+        #[cfg(feature = "transport-conformance")]
+        {
+            self.peak_queue = self
+                .peak_queue
+                .max(video.viewer.transport.connection_stats().queued_media_bytes);
+        }
+        let start = self.ordered;
+        let mut marked = false;
+        let deadline = first_ingress + fabric::MAX_AGE;
+        let mut loss = replay
+            .client_loss(codec)
+            .filter(|(at, _)| *at == number)
+            .map(|(_, offset)| {
+                let [ssrc, repair] = video
+                    .viewer
+                    .transport
+                    .fabric_rtp_answer_fid(video.rx_mid, *primary)
+                    .expect("negotiated ranked RTX");
+                let next = str0m::rtp::SeqNo::from(self.output.next_position().unwrap());
+                let first = next.as_u16().wrapping_add(offset);
+                RtpLoss::new(ssrc, repair, &[first, first.wrapping_add(1)])
+            });
+        for _ in 0..64 {
+            let index = self.ordered;
+            let next = self.next_packet(deadline, loss.as_mut());
+            let video = &mut self.client;
+            let packet = match next {
+                Ok(packet) => packet,
+                Err((queued, flight)) => {
+                    assert!(
+                        replay.deadline_loss(codec) == Some(number),
+                        "{codec:?} {replay:?} {number}: sent {} with {queued} queued, {flight} in flight at {} us",
+                        index - start,
+                        video
+                            .viewer
+                            .transport
+                            .clock()
+                            .duration_since(first_ingress)
+                            .as_micros()
+                    );
+                    assert!(index > start + 1);
+                    let expired = video.viewer.transport.clock();
+                    assert_eq!(deadline, expired);
+                    assert!(queued > 0 && flight > 0);
+                    eprintln!(
+                        "EXERCISED {row:?} {replay:?} expired={number} partial_primaries={} queued_bytes={queued} in_flight={flight} expiry_us={}",
+                        index - start,
+                        expired.duration_since(first_ingress).as_micros()
+                    );
+                    self.partial = Some(start..index);
+                    self.resume_at = number + 24;
+                    break;
+                }
+            };
+            let header = &packet.header;
+            let (first, origin) = *self
+                .origin
+                .get_or_insert((*packet.seq_no, header.timestamp));
+            if let Some((count, at)) = self.pending_report
+                && let Some(sr) = packet.last_sender_info
+                && sr.sender_packet_count == count
+            {
+                assert_eq!(sr.ssrc, header.ssrc);
+                let elapsed = check_ranked_report(origin, sr.ntp_time, sr.rtp_time.numer());
+                assert!(
+                    elapsed.abs_diff(at) <= Duration::from_micros(1),
+                    "{elapsed:?} vs {at:?}"
+                );
+                self.reports += 1;
+                self.pending_report = None;
+            }
+            self.ordered += 1;
+            marked = header.marker;
+            assert_eq!(*header.ssrc, *primary);
+            let descriptor = header.ext_vals.user_values.get::<PeerDescriptor>();
+            assert_eq!(descriptor.is_some(), self.described);
+            assert_eq!(*header.payload_type, video.rx_pt);
+            check_ranked_payload(
+                row,
+                &packet.payload,
+                entry,
+                (index - start) as u64,
+                header.marker,
+            );
+            assert_eq!(
+                header.timestamp.wrapping_sub(origin),
+                u32::from(number) * 3000,
+                "{row:?} picture {number}"
+            );
+            assert_eq!(*packet.seq_no, first + index as u64);
+            assert_eq!(header.sequence_number, packet.seq_no.as_u16());
+            let event = self
+                .output
+                .push(
+                    1,
+                    OrderedPacket {
+                        sequence: *packet.seq_no,
+                        timestamp: header.timestamp,
+                        rtp_time: None,
+                        arrived_at: packet.timestamp,
+                        marker: header.marker,
+                        payload: &packet.payload,
+                        descriptor: descriptor.map(PeerDescriptor::as_bytes),
+                    },
+                )
+                .unwrap()
+                .map(|event| match self.recovery.apply(event) {
+                    Recovery::Deliver(event) => event,
+                    _ => panic!("withheld {row:?} picture {number}"),
+                });
+            if number == 0
+                && !matches!(replay, RankedReplay::Continuous | RankedReplay::Playing)
+                && replay.deadline_loss(codec) != Some(0)
+            {
+                assert!(event.is_none());
+                assert!(!header.marker);
+                assert!(video.viewer.transport.connection_stats().queued_media_bytes > 0);
+                video.rx.clock.monotonic += fabric::MAX_AGE;
+                video.viewer.drain_direct_rtp(video.rx.clock.monotonic);
+                assert_eq!(
+                    video.viewer.transport.connection_stats().queued_media_bytes,
+                    0
+                );
+                self.partial = Some(start..index + 1);
+                self.resume_at = 24;
+                break;
+            }
+            if let Some(range) = self.partial.take() {
+                let Some(Event::Discontinuity(loss)) = event else {
+                    panic!("missing loss of the partial entry: {event:?}")
+                };
+                assert_eq!(
+                    loss.sequence,
+                    first + range.start as u64..first + range.end as u64
+                );
+                assert_eq!(loss.cause, Cause::MissingBoundary);
+                continue;
+            }
+            if header.marker {
+                let Some(Event::Unit(unit)) = event else {
+                    panic!("missing {row:?} picture {number}: {event:?}")
+                };
+                assert_eq!(unit.access, expected.access);
+                if let Some(loss) = &loss {
+                    assert_eq!(unit.arrived_at, loss.first_ingress.unwrap().into_std());
+                }
+                match unit.dependency {
+                    Dependency::Parsed(dd) if self.described => {
+                        use pulsebeam_core::dd::DecodeTargetIndication::{Required, Switch};
+                        assert_eq!(
+                            dd.frame_number
+                                .wrapping_sub(*self.dd_origin.get_or_insert(dd.frame_number)),
+                            number - self.resume_at
+                        );
+                        assert_eq!(dd.attached_structure.is_some(), entry);
+                        assert_eq!(
+                            dd.frame_dependencies.frame_diffs.as_slice(),
+                            distance.as_slice()
+                        );
+                        assert_eq!(
+                            dd.frame_dependencies.dtis.as_slice(),
+                            [if entry { Switch } else { Required }]
+                        );
+                    }
+                    Dependency::Absent if !self.described => {}
+                    other => panic!("unexpected {row:?} client dependency: {other:?}"),
+                }
+                assert!(
+                    unit.data == expected.data,
+                    "changed {row:?} encoded bytes on picture {number}"
+                );
+                #[cfg(feature = "transport-conformance")]
+                {
+                    let (picture, status) = self
+                        .decoder
+                        .decode(
+                            &unit.data,
+                            header.timestamp,
+                            unit.access == Access::IndependentVideo,
+                        )
+                        .unwrap_or_else(|err| panic!("{row:?} picture {number}: {err:?}"));
+                    assert!(status >= 0);
+                    assert_eq!(picture.rtp_timestamp, header.timestamp);
+                    if let Some(corpus) = &self.low_corpus
+                        && (24..36).contains(&number)
+                    {
+                        let (width, height) = corpus.layer().dimensions();
+                        assert_eq!(usize::try_from(picture.width).unwrap(), width);
+                        assert_eq!(usize::try_from(picture.height).unwrap(), height);
+                        let expected = corpus
+                            .reference_frame(&self.low_pixels, usize::from(number - 24))
+                            .unwrap();
+                        assert!(picture.buffer.as_bytes() == expected);
+                    } else {
+                        self.reference.check(source, &picture);
+                    }
+                    let at = video.rx.clock.monotonic;
+                    if let Some(previous) = self.last_delivery.replace(at) {
+                        self.max_gap = self.max_gap.max(at.duration_since(previous));
+                    }
+                    if entry {
+                        eprintln!(
+                            "EXERCISED {row:?} {replay:?} entry={number} rank={} virtual_handoff_us={}",
+                            video.first.picture_demand().trailing_zeros(),
+                            video.rx.clock.monotonic.duration_since(now).as_micros()
+                        );
+                    }
+                }
+                self.completed += 1;
+                break;
+            }
+            assert!(event.is_none());
+        }
+        let video = &self.client;
+        if let Some(loss) = loss {
+            assert_eq!(loss.dropped, 2);
+            assert_eq!(loss.repairs, 2);
+            assert!(loss.held_repair.is_none());
+            eprintln!(
+                "client {row:?} {replay:?} entry={number} loss={} rtx={} udp_bytes={} recovery_turn_us={}",
+                loss.dropped,
+                loss.repairs,
+                loss.repair_udp_bytes,
+                video
+                    .rx
+                    .clock
+                    .monotonic
+                    .duration_since(first_ingress)
+                    .as_micros()
+            );
+        }
+        assert_eq!(marked, self.partial.is_none());
+        assert_eq!(self.jitter.usage().packets, 0);
+    }
+
+    fn finish(mut self, end: u16, slot: u8, refresh: usize) {
+        let video = self.client;
+        assert_eq!(self.completed, end - self.resume_at);
+        assert_eq!(self.pending_report, None);
+        if self.report_epoch.is_some() {
+            // One-second report period, polled on the 30 fps sample grid.
+            assert!(
+                self.reports >= usize::from(end / 31),
+                "only {} observed sender reports",
+                self.reports
+            );
+        }
+        assert!(self.partial.is_none());
+        assert_eq!(video.first.picture_demand(), 1 << slot);
+        assert!(self.recovery.take_refresh().is_none());
+        assert_eq!(refresh, 0);
+        #[cfg(feature = "transport-conformance")]
+        {
+            let row = video.first.profile();
+            let replay = self.replay;
+            let completed = self.completed;
+            let path = self.path;
+            assert_eq!(self.decoder.release(), 0);
+            assert_eq!(path.received_primary, self.ordered);
+            eprintln!(
+                "EXERCISED {row:?} {replay:?} decoded={completed} primaries={} udp_bytes={} peak_udp_bytes={} refresh={} peak_queued_bytes={} max_gap_us={} final_rank={slot} reports={} srtcp_bytes={}",
+                path.received_primary,
+                path.primary_bytes,
+                path.peak,
+                refresh,
+                self.peak_queue,
+                self.max_gap.as_micros(),
+                self.reports,
+                self.report_bytes
+            );
+        }
+    }
+}
+
+#[cfg(feature = "transport-conformance")]
+impl RankedReference {
+    fn check(&self, source: u16, picture: &pulsebeam_rtc_simulation::VideoFrame) {
+        let elapsed = u32::from(source) * 3000;
+        let index = usize::from(source);
+        let expected = &self.observations["fixed_targets"][0]["pictures"][index];
+        // Independent PyAV observations hash visible rows, not decoder strides.
+        // The stock decoder product exposes packed I420.
+        assert_eq!(expected["time_base"], "1/90000");
+        assert_eq!(expected["pts"], elapsed);
+        assert_eq!(expected["width"], picture.width);
+        assert_eq!(expected["height"], picture.height);
+        let size = usize::try_from(picture.width * picture.height).unwrap();
+        let pixels = picture.buffer.as_bytes();
+        // Hash once per captured picture. Every decoder still produces its own
+        // frame, checked byte for byte against the verified visible planes.
+        if let Some(verified) = self.pixels[index].get() {
+            assert!(
+                pixels == verified.as_ref(),
+                "different pixels at PTS {elapsed}"
+            );
+            return;
+        }
+        let (y, chroma) = pixels.split_at(size);
+        assert_eq!(chroma.len(), size / 2);
+        let (u, v) = chroma.split_at(size / 4);
+        for (index, plane) in [y, u, v].into_iter().enumerate() {
+            assert_eq!(
+                expected["planes_sha256"][index],
+                pulsebeam_testdata::corpus_sha256(plane),
+                "PTS {elapsed} plane {index}"
+            );
+        }
+        self.pixels[index].set(pixels.into()).unwrap();
+    }
+}
+
+fn ranked_h264_entry() -> Vec<(
+    Duration,
+    pulsebeam_testdata::wire_capture::DescriptorRtp<'static>,
+)> {
+    use pulsebeam_testdata::wire_capture::{Cursor, PacketKind, descriptor_rtp};
+    let mut capture = Cursor::new(
+        include_bytes!("../../../../pulsebeam-testdata/fixtures/h264-v1/L1T1/wire.bin"),
+        include_str!("../../../../pulsebeam-testdata/fixtures/h264-v1/L1T1/wire.tsv"),
+    )
+    .unwrap();
+    let mut entry = Vec::new();
+    while let Some(record) = capture.next_due(Duration::MAX) {
+        if record.kind == PacketKind::Rtp {
+            let packet = descriptor_rtp(record.bytes).unwrap();
+            let end = packet.marker;
+            entry.push((record.send_after, packet));
+            if end {
+                break;
+            }
+        }
+    }
+    entry
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn only_a_live_partial_writer_refusal_requests_the_damaged_rank() {
+    use pulsebeam_agent_core::media::units::Codec;
+    use pulsebeam_core::fabric::Profile;
+
+    let mut video = ranked_video(Profile::H264Independent);
+    let mut clients = std::array::from_fn::<_, 4, _>(|_| {
+        let mut client = video.receiver(false);
+        client.allocate(crate::bitrate::Bitrate::mbps(5));
+        assert_eq!(client.first.picture_demand(), 4);
+        client
+    });
+    let entry = ranked_h264_entry();
+    let timestamp = entry[0].1.timestamp;
+    let mut source = RankedSource::new(903, 0, 65535, Codec::H264);
+    let now = video.tx.clock.monotonic.max(Instant::now());
+    video.tx.clock.monotonic = now;
+    source.send(&mut video, now, timestamp, &entry);
+    pulsebeam_runtime::time::sleep_until(video.tx.clock.monotonic).await;
+    let [refused_head, expired, damaged, healthy] = &mut clients;
+    let count = check_ranked_publication(
+        &mut video,
+        healthy,
+        &mut [],
+        pulsebeam_core::dd::fixed::Picture {
+            slot: 2,
+            number: 0,
+            distance: None,
+        },
+        timestamp,
+        0,
+    );
+    for client in [&mut *refused_head, &mut *expired, &mut *damaged] {
+        for _ in 0..usize::try_from(count)
+            .unwrap()
+            .div_ceil(crate::participant::direct_rtp::DELIVERY_BATCH)
+        {
+            client.viewer.drain_direct_rtp(Instant::now());
+        }
+    }
+    let dispatch = |video: &mut RankedVideo, receiver: &mut RankedReceiver| {
+        receiver.rx.step(&mut receiver.viewer, None);
+        video.owner.poll_pictures(video.tx.clock.monotonic);
+        for _ in 0..10 {
+            video.tx.step(&mut video.owner, None);
+        }
+    };
+    let send = |client: &mut RankedReceiver, accept| {
+        submit_ranked(
+            &mut client.viewer,
+            &mut client.rx,
+            client.first.id(),
+            accept,
+        );
+    };
+    send(refused_head, false);
+    dispatch(&mut video, refused_head);
+    assert!(video.tx.refresh.is_empty(), "no prefix was sent");
+    send(expired, true);
+    let RankedHandoff {
+        batch: tail,
+        expires: due,
+    } = stage_ranked(&mut expired.viewer, &mut expired.rx, expired.first.id()).unwrap();
+    submit_ranked_batch(&mut expired.viewer, &mut expired.rx, tail, false, None);
+    expired.rx.clock.monotonic = Instant::from_std(due.expect("bounded picture"));
+    dispatch(&mut video, expired);
+    assert!(
+        video.tx.refresh.is_empty(),
+        "late loss after the AU deadline"
+    );
+    send(damaged, true);
+    send(damaged, false);
+    assert_eq!(damaged.rx.received.len(), 1);
+    assert!(!damaged.rx.received[0].header.marker);
+    dispatch(&mut video, damaged);
+    assert_eq!(video.tx.refresh.len(), 1);
+    assert_eq!(
+        video.tx.refresh[0].kind,
+        str0m::media::KeyframeRequestKind::Pli
+    );
+    assert_eq!(video.tx.refresh[0].rid, Some("m".into()));
+    assert_eq!(
+        damaged
+            .viewer
+            .transport
+            .connection_stats()
+            .queued_media_bytes,
+        0
+    );
+    send(healthy, true);
+    send(healthy, true);
+    healthy.rx.step(&mut healthy.viewer, None);
+    assert_eq!(healthy.rx.received.len(), 2);
+    video.tx.clock.monotonic += Duration::from_secs(1);
+    dispatch(&mut video, damaged);
+    assert_eq!(video.tx.refresh.len(), 1, "writer loss must not replay");
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn withdrawing_a_rank_releases_only_its_incomplete_picture() {
+    use pulsebeam_agent_core::media::units::Codec;
+    use pulsebeam_core::fabric::Profile;
+
+    let mut video = ranked_video(Profile::H264Independent);
+    let mut cancelled = video.receiver(false);
+    let mut paused = video.receiver(false);
+    let mut deferred = video.receiver(false);
+    let mut healthy = video.receiver(false);
+    for receiver in [&mut cancelled, &mut paused, &mut deferred, &mut healthy] {
+        receiver.allocate(crate::bitrate::Bitrate::mbps(5));
+        assert_eq!(receiver.first.picture_demand(), 4);
+    }
+
+    let entry = ranked_h264_entry();
+    let mut source = RankedSource::new(903, 0, 65535, Codec::H264);
+    let timestamp = entry[0].1.timestamp;
+    let earlier = deferred
+        .viewer
+        .transport
+        .clock()
+        .max(video.tx.clock.monotonic);
+    let now = earlier + Duration::from_millis(10);
+    video.tx.clock.monotonic = now;
+    source.send(&mut video, now, timestamp, &entry);
+    pulsebeam_runtime::time::sleep_until(video.tx.clock.monotonic).await;
+    let packets = check_ranked_publication(
+        &mut video,
+        &mut healthy,
+        &mut [],
+        pulsebeam_core::dd::fixed::Picture {
+            slot: 2,
+            number: 0,
+            distance: None,
+        },
+        timestamp,
+        0,
+    );
+    let turns = usize::try_from(packets)
+        .unwrap()
+        .div_ceil(crate::participant::direct_rtp::DELIVERY_BATCH);
+    // One receiver turn can see the head but not the marker.
+    assert!(turns > 1);
+    let now = Instant::now();
+    let drain = |client: &mut RankedReceiver| client.viewer.drain_direct_rtp(now);
+    let queued = |client: &RankedReceiver| {
+        client
+            .viewer
+            .transport
+            .connection_stats()
+            .queued_media_bytes
+    };
+    // This turn predates the publishing worker's arrival. Withdrawal must
+    // fence admitted fragments even before they reach the assembler.
+    let held = |client: &RankedReceiver| {
+        client
+            .viewer
+            .direct_rtp
+            .as_ref()
+            .unwrap()
+            .deferred_outputs()
+            .count()
+    };
+    deferred.viewer.drain_direct_rtp(earlier);
+    assert!(held(&deferred) > 0);
+    deferred
+        .viewer
+        .downstream
+        .video
+        .configure(&Default::default());
+    assert_eq!(deferred.viewer.drain_direct_rtp(earlier), None);
+    assert_eq!(held(&deferred), 0);
+    deferred
+        .viewer
+        .downstream
+        .video
+        .bind_sdp_slot(deferred.rx_mid, video.track.id());
+    deferred.allocate(crate::bitrate::Bitrate::mbps(5));
+    assert_eq!(deferred.first.picture_demand(), 4);
+
+    let due = drain(&mut cancelled).unwrap();
+    assert!(due <= now + crate::fabric::MAX_AGE);
+    assert_eq!(drain(&mut paused), Some(due));
+    assert_eq!(queued(&cancelled), 0);
+    assert_eq!(queued(&paused), 0);
+
+    paused
+        .viewer
+        .downstream
+        .video
+        .configure(&Default::default());
+    assert_eq!(
+        drain(&mut paused),
+        None,
+        "suspended rank retained fragments"
+    );
+    assert_eq!(paused.first.picture_demand(), 0);
+    cancelled.allocate(crate::bitrate::Bitrate::from(250_000u64));
+    assert_eq!(cancelled.first.picture_demand(), 1);
+    for _ in 1..turns {
+        assert_eq!(drain(&mut paused), None);
+        assert!(
+            drain(&mut cancelled).unwrap() > due,
+            "obsolete rank retained its deadline"
+        );
+        drain(&mut deferred);
+        assert_eq!(drain(&mut healthy), Some(due));
+    }
+    assert_eq!(queued(&paused), 0);
+    assert_eq!(queued(&cancelled), 0);
+    assert_eq!(queued(&deferred), 0);
+    assert!(queued(&healthy) > 0);
+}
+
+const RANKED_VP8_ENTRY: &[u8] = &[
+    0x10, 0x70, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1, 0, 0, 0, 8,
+];
+
+impl RankedVideo {
+    fn queue_vp8(
+        &mut self,
+        primary: u32,
+        sequence: u64,
+        timestamp: u32,
+        marker: bool,
+        payload: &[u8],
+    ) {
+        self.tx
+            .peer
+            .direct_api()
+            .stream_tx(&primary.into())
+            .unwrap()
+            .write_rtp(
+                str0m::rtp::RtpWrite::new(
+                    self.pt.into(),
+                    sequence.into(),
+                    timestamp,
+                    self.tx.clock.monotonic.into(),
+                    payload.to_vec(),
+                )
+                .marker(marker),
+            );
+    }
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn rejected_ranked_sample_requests_only_the_interrupted_primary() {
+    use pulsebeam_core::fabric::Profile;
+    let mut video = ranked_video(Profile::Vp8);
+    let inter = &[0x10, 0x71, 0, 0, 0, 0, 0, 8];
+    // Primary order is intact, but the second picture goes backwards in
+    // sample time. Its dependent successor cannot use the older entry.
+    for (sequence, timestamp, payload, position) in [
+        (10, 9000, RANKED_VP8_ENTRY, Some(0)),
+        (11, 6000, inter, None),
+        (12, 12000, inter, None),
+        (13, 15000, RANKED_VP8_ENTRY, Some(1)),
+        (14, 18000, inter, Some(2)),
+    ] {
+        video.queue_vp8(903, sequence, timestamp, true, payload);
+        video.tx.step(&mut video.owner, None);
+        pulsebeam_runtime::time::sleep_until(video.tx.clock.monotonic).await;
+        crate::fabric::turn(&mut video.actor);
+        assert_eq!(
+            video.inbox.try_receive().map(|d| d.packet.position),
+            position
+        );
+        video.owner.poll_pictures(video.tx.clock.monotonic);
+        for _ in 0..10 {
+            video.tx.step(&mut video.owner, None);
+        }
+        assert_eq!(video.tx.refresh.len(), usize::from(sequence > 10));
+    }
+    let request = &video.tx.refresh[0];
+    assert_eq!(request.kind, str0m::media::KeyframeRequestKind::Pli);
+    assert_eq!(request.rid, Some("m".into()));
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn protected_ranked_entry_opens_a_closed_slot_across_a_missing_picture() {
+    use pulsebeam_core::{dd::fixed::Picture, fabric::Profile};
+    let mut video = ranked_video(Profile::Vp8);
+    let inter = &[0x10, 0x71, 0, 0, 0, 0, 0, 8];
+    // The first continuation establishes a boundary but cannot open the slot.
+    // The complete entry at 12 supersedes 11 before its late arrival.
+    for (sequence, timestamp, payload) in [
+        (10, 0, inter.as_slice()),
+        (12, 6000, RANKED_VP8_ENTRY),
+        (11, 3000, RANKED_VP8_ENTRY),
+        (13, 9000, inter.as_slice()),
+    ] {
+        video.queue_vp8(903, sequence, timestamp, true, payload);
+        video.tx.step(&mut video.owner, None);
+        pulsebeam_runtime::time::sleep_until(video.tx.clock.monotonic).await;
+        crate::fabric::turn(&mut video.actor);
+        if sequence >= 12 {
+            let delivered = video.inbox.try_receive().expect("missing ranked picture");
+            assert_eq!(delivered.packet.position, sequence - 12);
+            let image = &delivered.packet.image;
+            assert_eq!(image.header().timestamp, timestamp);
+            let dd = image.dependencies().unwrap();
+            let (picture, start) =
+                Picture::decode(dd.count(), image.header().marker, dd.bytes()).unwrap();
+            assert!(start && image.header().marker);
+            assert_eq!(picture.slot, 2);
+            assert_eq!(u64::from(picture.number), sequence - 12);
+            assert_eq!(picture.distance, (sequence == 13).then_some(1));
+        }
+        assert!(video.inbox.try_receive().is_none());
+    }
+    assert!(video.tx.refresh.is_empty());
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn protected_ranked_entry_can_precede_the_first_observed_timestamp() {
+    use pulsebeam_core::{dd::fixed::Picture, fabric::Profile};
+    let mut video = ranked_video(Profile::Vp8);
+    let before = u32::MAX - 999;
+    video.queue_vp8(903, 10, before, true, RANKED_VP8_ENTRY);
+    video.queue_vp8(903, 11, 2000, false, &[0x10, 0x71, 0, 0, 0, 0, 0]);
+    video.queue_vp8(903, 12, 2000, true, &[0, 8]);
+    // Reorder after protection. The successor tail is the first clock
+    // observation, but cannot establish a picture boundary on its own.
+    let mut packets = Vec::new();
+    video.tx.peer_datagrams(|batch| {
+        if matches!(fixture_rtp(&batch.buf), Some((903, 10..=12))) {
+            packets.push(batch);
+        }
+    });
+    assert_eq!(packets.len(), 3);
+    packets.rotate_right(1);
+    for (mut packet, sequence) in packets.into_iter().zip([12, 10, 11]) {
+        assert_eq!(fixture_rtp(&packet.buf), Some((903, sequence)));
+        packet.received_at = video.tx.clock;
+        video
+            .owner
+            .transport
+            .enqueue_ingress(packet, SocketId::new(0));
+        video.tx.step(&mut video.owner, None);
+        pulsebeam_runtime::time::sleep_until(video.tx.clock.monotonic).await;
+        crate::fabric::turn(&mut video.actor);
+        if sequence == 12 {
+            assert!(video.inbox.try_receive().is_none());
+            continue;
+        }
+        let number = sequence - 10;
+        let delivered = video
+            .inbox
+            .try_receive()
+            .expect("missing reordered picture");
+        let image = &delivered.packet.image;
+        assert_eq!(delivered.packet.position, u64::from(number));
+        assert_eq!(
+            image.header().timestamp,
+            if number == 0 { before } else { 2000 }
+        );
+        assert!(image.header().marker);
+        let dd = image.dependencies().unwrap();
+        assert_eq!(
+            Picture::decode(dd.count(), true, dd.bytes()),
+            Some((
+                Picture {
+                    slot: 2,
+                    number,
+                    distance: (number == 1).then_some(1)
+                },
+                true
+            ))
+        );
+    }
+    assert!(video.inbox.try_receive().is_none());
+    assert!(video.tx.refresh.is_empty());
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn conflicting_rank_report_withholds_only_its_slot_until_fresh_evidence() {
+    use crate::fabric;
+    use pulsebeam_core::fabric::Profile;
+
+    let mut video = ranked_video(Profile::Vp8);
+    let entry = async |video: &mut RankedVideo, primary: u32, sequence: u64, timestamp| {
+        video.queue_vp8(primary, sequence, timestamp, true, RANKED_VP8_ENTRY);
+        video.tx.step(&mut video.owner, None);
+        pulsebeam_runtime::time::sleep_until(video.tx.clock.monotonic).await;
+        fabric::turn(&mut video.actor);
+        video
+            .inbox
+            .try_receive()
+            .map(|out| (out.packet.position, out.packet.image.header().timestamp))
+    };
+    // Inject the authenticated SR facts at the participant boundary. The
+    // protected publisher does not supply any automatic reports in this case.
+    let sr = |video: &mut RankedVideo, ssrc, ntp_seconds, rtp_timestamp| {
+        let now = video.tx.clock.monotonic;
+        video.owner.handle_sender_report(
+            now,
+            pulsebeam_rtc::SenderReport {
+                arrival: now.into(),
+                ssrc,
+                ntp_seconds,
+                ntp_fraction: 0,
+                rtp_timestamp,
+            },
+        );
+    };
+
+    // These two SRs arrive before media establishes which rank is the
+    // origin. A ten-minute disagreement must not install a permanent offset.
+    sr(&mut video, 905, 599, 36000);
+    sr(&mut video, 903, u32::MAX, 90000);
+    assert_eq!(entry(&mut video, 903, 10, 90000).await, Some((0, 90000)));
+    assert_eq!(entry(&mut video, 905, 50, 39000).await, None);
+    sr(&mut video, 905, u32::MAX, 36000);
+    let release = |video: &mut RankedVideo| {
+        let now = video.tx.clock.monotonic;
+        video.owner.poll_pictures(now);
+        fabric::turn(&mut video.actor);
+        let held = video.inbox.try_receive().unwrap().packet;
+        (held.position, held.image.header().timestamp)
+    };
+    assert_eq!(release(&mut video), (1, 93000));
+    sr(&mut video, 905, u32::MAX, 36000);
+    assert_eq!(entry(&mut video, 905, 51, 42000).await, Some((2, 96000)));
+
+    sr(&mut video, 905, u32::MAX, 45000);
+    sr(&mut video, 905, u32::MAX, 36000);
+    // An advancing coordinate from the same receive batch as the
+    // contradiction is not a fresh observation, even if dispatched last.
+    sr(&mut video, 905, 0, 126000);
+    sr(&mut video, 903, 0, 180000);
+    assert_eq!(entry(&mut video, 905, 52, 45000).await, None);
+    assert_eq!(entry(&mut video, 903, 11, 102000).await, Some((3, 102000)));
+    sr(&mut video, 905, 0, 126000);
+    assert_eq!(release(&mut video), (4, 99000));
+
+    // Jump both coordinates at exactly 90 kHz. The affine offset alone
+    // cannot distinguish this from ten minutes of actual elapsed time.
+    sr(&mut video, 905, 600, 54_126_000);
+    assert_eq!(entry(&mut video, 905, 53, 51000).await, None);
+    assert_eq!(entry(&mut video, 903, 12, 108000).await, Some((5, 108000)));
+    sr(&mut video, 905, 1, 216000);
+    assert_eq!(release(&mut video), (6, 105000));
+    // Lose an entire aligned picture. The next proven VP8 entry must not
+    // wait for RTX, inherit the missing sequence, or request a refresh.
+    assert_eq!(entry(&mut video, 905, 55, 57000).await, Some((7, 111000)));
+    assert_eq!(entry(&mut video, 905, 54, 54000).await, None);
+    assert_eq!(entry(&mut video, 903, 13, 114000).await, Some((8, 114000)));
+    for _ in 0..10 {
+        video.owner.poll_pictures(video.tx.clock.monotonic);
+        video.tx.step(&mut video.owner, None);
+    }
+    fabric::turn(&mut video.actor);
+    assert!(video.inbox.try_receive().is_none());
+    assert!(video.tx.refresh.is_empty());
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn ranked_expiry_honors_simultaneous_overlap_withdrawal_and_cancellation() {
+    use crate::bitrate::Bitrate;
+    use pulsebeam_core::fabric::Profile;
+
+    let mut video = ranked_publisher(Profile::Vp8, 2, true);
+    let mut withdraw = video.receiver(false);
+    let mut cancel = video.receiver(false);
+    for client in [&mut withdraw, &mut cancel] {
+        client.allocate(Bitrate::kbps(250));
+        assert_eq!(client.first.picture_demand(), 1);
+    }
+    video.queue_vp8(905, 1, 9000, true, RANKED_VP8_ENTRY);
+    video.tx.step(&mut video.owner, None);
+    drive_publication_at(&mut video.actor, video.tx.clock.monotonic).await;
+    for client in [&mut withdraw, &mut cancel] {
+        submit_ranked(&mut client.viewer, &mut client.rx, client.first.id(), true);
+        client.rx.step(&mut client.viewer, None);
+        client.allocate(Bitrate::mbps(5));
+        assert_eq!(client.first.picture_demand(), 3);
+    }
+
+    // Lose rank 0 while acquiring 1, then retarget to 2 with a later deadline.
+    let viewer = &mut cancel.viewer;
+    let at = viewer.transport.clock();
+    let last_primary = viewer
+        .transport
+        .fabric_primary_progress(cancel.rx_mid)
+        .unwrap()
+        .0;
+    let loss = Event::ScopedKeyframeRequested {
+        scope: pulsebeam_rtc::MediaScope::new(cancel.first.id().into()),
+        kind: pulsebeam_rtc::PictureRequest::Pli,
+        last_primary,
+    };
+    assert!(
+        viewer
+            .direct_rtp
+            .as_mut()
+            .unwrap()
+            .reset_dependencies(&loss, at)
+            .is_some()
+    );
+    let recovery = viewer.drain_direct_rtp(at).unwrap();
+    let retarget = at + Duration::from_secs(1);
+    viewer.transport.advance_clock(retarget);
+    viewer.downstream.video.picture_unavailable(
+        VideoOutput::Rtp(cancel.rx_mid),
+        video.track.id(),
+        1,
+        retarget,
+    );
+    cancel.allocate(Bitrate::mbps(5));
+    assert_eq!(cancel.first.picture_demand(), 5);
+    cancel
+        .viewer
+        .downstream
+        .video
+        .update_allocations(recovery, Bitrate::kbps(250), |_, _| None);
+
+    // The other output loses permission to bridge exactly as rank 1 expires.
+    let viewer = &mut withdraw.viewer;
+    let switch = viewer.drain_direct_rtp(viewer.transport.clock()).unwrap();
+    viewer
+        .downstream
+        .video
+        .retire_fabric_selection(withdraw.rx_mid);
+    let deadlines = [
+        viewer.drain_direct_rtp(switch),
+        cancel.viewer.drain_direct_rtp(recovery),
+    ];
+    assert_eq!(
+        [
+            withdraw.first.picture_demand(),
+            cancel.first.picture_demand()
+        ],
+        [0, 0]
+    );
+    assert_eq!(deadlines, [None, None]);
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn ranked_retry_can_reselect_the_expired_rank_without_an_intermediate_drain() {
+    use crate::bitrate::Bitrate;
+    use pulsebeam_core::fabric::Profile;
+
+    let mut video = ranked_video(Profile::Vp8);
+    let mut client = video.receiver(false);
+    let mut steady = video.receiver(false);
+    let budget = Bitrate::mbps(5);
+    client.allocate(budget);
+    assert_eq!(client.first.picture_demand(), 4);
+    let viewer = &mut client.viewer;
+    let start = viewer.transport.clock();
+    let deadline = viewer.drain_direct_rtp(start).unwrap();
+    assert_eq!(viewer.drain_direct_rtp(deadline), None);
+    assert_eq!(client.first.picture_demand(), 0);
+
+    // A sibling on the same rank still gets the entry during cooldown.
+    steady.viewer.transport.advance_clock(deadline);
+    steady.allocate(budget);
+    video.tx.clock.monotonic = deadline;
+    video.queue_vp8(903, 1, 9000, true, RANKED_VP8_ENTRY);
+    video.tx.step(&mut video.owner, None);
+    drive_publication_at(&mut video.actor, video.tx.clock.monotonic).await;
+    let receive = |client: &mut RankedReceiver, at, payload: &[u8]| {
+        client.rx.clock.monotonic = at;
+        submit_ranked(&mut client.viewer, &mut client.rx, client.first.id(), true);
+        client.rx.step(&mut client.viewer, None);
+        assert_eq!(client.rx.received.last().unwrap().payload.as_ref(), payload);
+    };
+    receive(&mut steady, video.tx.clock.monotonic, RANKED_VP8_ENTRY);
+
+    // Neither another drain nor the passage of time is a policy decision.
+    let retry = deadline + Duration::from_secs(1);
+    assert_eq!(viewer.drain_direct_rtp(retry), None);
+    assert_eq!(client.first.picture_demand(), 0);
+    viewer
+        .downstream
+        .video
+        .update_allocations(retry, budget, |_, _| None);
+    assert_eq!(
+        viewer
+            .downstream
+            .video
+            .picture_selection(VideoOutput::Rtp(client.rx_mid), video.track.id())
+            .and_then(PictureSelection::rank),
+        Some(2)
+    );
+    let next = retry + (deadline - start);
+    assert_eq!(viewer.drain_direct_rtp(retry), Some(next));
+    assert_eq!(client.first.picture_demand(), 4);
+    assert_eq!(
+        viewer.drain_direct_rtp(retry + Duration::from_millis(10)),
+        Some(next)
+    );
+
+    let delta = &[0x10, 0x71, 0, 0, 0, 0, 0, 8];
+    for (n, ms, timestamp, payload) in [
+        (2, 40, 102_600, delta.as_slice()),
+        (3, 200, 117_000, RANKED_VP8_ENTRY),
+    ] {
+        video.tx.clock.monotonic = retry + Duration::from_millis(ms);
+        video.queue_vp8(903, n, timestamp, true, payload);
+        video.tx.step(&mut video.owner, None);
+        drive_publication_at(&mut video.actor, video.tx.clock.monotonic).await;
+        let at = video.tx.clock.monotonic;
+        receive(&mut steady, at, payload);
+        if n == 2 {
+            // The unplayable successor may wait for repair, not reset acquisition.
+            let due = client.viewer.drain_direct_rtp(at).unwrap();
+            assert!(due <= at + crate::fabric::MAX_AGE);
+            assert_eq!(client.viewer.drain_direct_rtp(due), Some(next));
+            assert_eq!(
+                client
+                    .viewer
+                    .transport
+                    .connection_stats()
+                    .queued_media_bytes,
+                0
+            );
+        } else {
+            receive(&mut client, at, payload);
+        }
+    }
+    assert_eq!(steady.rx.received.len(), 3);
+    assert_eq!(client.rx.received.len(), 1);
+    assert!(video.tx.refresh.is_empty());
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn ranked_report_withdrawal_spares_batched_sibling_and_replacement() {
+    use crate::{bitrate::Bitrate, participant::batcher::UdpBatch};
+    use pulsebeam_core::fabric::Profile;
+
+    let mut video = ranked_video(Profile::Vp8);
+    let mut moving = video.receiver(false);
+    let mut steady = video.receiver_at(
+        [
+            "127.0.0.1:6002".parse().unwrap(),
+            "127.0.0.1:5002".parse().unwrap(),
+        ],
+        false,
+    );
+    let start = video
+        .tx
+        .clock
+        .monotonic
+        .max(moving.rx.clock.monotonic)
+        .max(steady.rx.clock.monotonic);
+    video.owner.media_clock = Some(ranked_clock(start));
+    for client in [&mut moving, &mut steady] {
+        client.viewer.media_clock = Some(ranked_clock(start));
+        client.allocate(Bitrate::mbps(5));
+        assert_eq!(client.first.picture_demand(), 4);
+    }
+    for i in 0..4u32 {
+        let now = start + Duration::from_millis(1_100 * u64::from(i));
+        let mut stale = None;
+        if i > 0 {
+            let at = now - Duration::from_millis(10);
+            let mut udp = UdpBatch::new(1);
+            let report = moving.offer_report(at).unwrap();
+            if i != 1 {
+                moving.batch_report(&mut udp);
+            }
+            steady.offer_report(at).unwrap();
+            steady.batch_report(&mut udp);
+            if i < 3 {
+                moving.reinstall(&mut video.actor);
+                assert!(!moving.viewer.authorizes(report));
+                if i == 1 {
+                    // Only the offer was outstanding. No receipt is owed.
+                    assert!(moving.viewer.staged_handoff().is_none());
+                    assert!(!moving.viewer.handoff_pending(report.id));
+                    assert!(moving.viewer.take_udp_work().is_empty());
+                } else {
+                    // The writer owes a receipt but must recheck the old
+                    // permit even after the replacement has gone live.
+                    assert!(moving.viewer.handoff_pending(report.id));
+                    assert!(!moving.viewer.poll_udp_receipt());
+                }
+                stale = Some(report.id);
+                moving.allocate(Bitrate::mbps(5));
+            }
+            let expected = if i == 3 { 2 } else { 1 };
+            assert_eq!(
+                udp.submit(|packets| {
+                    assert_eq!(packets.len(), expected);
+                    for packet in packets {
+                        assert!(fixture_srtcp(packet.payload));
+                        if packet.destination == steady.rx.remote {
+                            steady.rx.deliver(packet.payload);
+                        } else {
+                            assert_eq!(i, 3);
+                            assert_eq!(packet.destination, moving.rx.remote);
+                            moving.rx.deliver(packet.payload);
+                        }
+                    }
+                    packets.len()
+                }),
+                expected
+            );
+            assert!(steady.viewer.poll_udp_receipt());
+            assert!(moving.viewer.poll_udp_receipt());
+            assert!(!moving.viewer.handoff_pending(report.id));
+        }
+        video.tx.clock.monotonic = now;
+        let payload = if i == 0 {
+            RANKED_VP8_ENTRY
+        } else {
+            &[0x10, 0x71, 0, 0, 0, 0, 0, 8]
+        };
+        video.queue_vp8(903, u64::from(i + 1), 5000 + i * 99_000, true, payload);
+        video.tx.step(&mut video.owner, None);
+        drive_publication_at(&mut video.actor, video.tx.clock.monotonic).await;
+        assert_eq!(
+            video.inbox.try_receive().unwrap().packet.position,
+            u64::from(i)
+        );
+        for (client, retired) in [(&mut steady, None), (&mut moving, stale)] {
+            client.rx.clock.monotonic = now;
+            let RankedHandoff { batch, expires } =
+                stage_ranked(&mut client.viewer, &mut client.rx, client.first.id()).unwrap();
+            assert!(expires.is_some());
+            if let Some(old) = retired {
+                assert!(!client.viewer.transport.resolve_handoff(old, true));
+            }
+            submit_ranked_batch(&mut client.viewer, &mut client.rx, batch, true, None);
+            client.rx.step(&mut client.viewer, None);
+            let packets = &client.rx.received;
+            assert_eq!(packets.len(), i as usize + 1);
+            let packet = packets.last().unwrap();
+            assert_eq!(packet.payload.as_ref(), payload);
+            assert_eq!(*packet.seq_no, *packets[0].seq_no + u64::from(i));
+            assert_eq!(
+                packet
+                    .header
+                    .timestamp
+                    .wrapping_sub(packets[0].header.timestamp),
+                i * 99_000
+            );
+            assert_eq!(
+                packet.last_sender_info.map(|sr| sr.sender_packet_count),
+                (i > 0 && retired.is_none()).then_some(i)
+            );
+        }
+    }
+    assert!(video.tx.refresh.is_empty());
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn ranked_reports_follow_publication_time_not_viewer_delay() {
+    use crate::bitrate::Bitrate;
+    use pulsebeam_core::fabric::Profile;
+
+    let mut video = ranked_video(Profile::Vp8);
+    let mut fast = video.receiver(false);
+    let mut late = video.receiver(false);
+    let start = video
+        .tx
+        .clock
+        .monotonic
+        .max(fast.rx.clock.monotonic)
+        .max(late.rx.clock.monotonic);
+    let clock = || Some(ranked_clock(start));
+    video.owner.media_clock = clock();
+    fast.viewer.media_clock = clock();
+    for client in [&mut fast, &mut late] {
+        client.allocate(Bitrate::mbps(5));
+        assert_eq!(client.first.picture_demand(), 4);
+    }
+    // Choose the source timestamp so the first client wraps during the switch.
+    let id = fast.first.grant().connection();
+    let offset = u32::from_be_bytes(id.as_bytes()[12..].try_into().unwrap());
+    let entry = (u32::MAX - 44_999).wrapping_sub(offset);
+    for i in 0..3u32 {
+        let now = start + Duration::from_millis(1_100 * u64::from(i));
+        video.tx.clock.monotonic = now;
+        if i != 0 {
+            // Reports are scoped handoffs too. Submit before retiring a binding.
+            for (client, delay) in [(&mut fast, 0), (&mut late, 47)] {
+                let at = now - Duration::from_millis(10) + Duration::from_millis(delay);
+                if client.offer_report(at).is_some() {
+                    let mut udp = crate::participant::batcher::UdpBatch::new(1);
+                    client.batch_report(&mut udp);
+                    submit_ranked_batch(&mut client.viewer, &mut client.rx, udp, true, None);
+                }
+            }
+        }
+        if i == 1 {
+            fast.reinstall(&mut video.actor);
+            for client in [&mut fast, &mut late] {
+                client.allocate(Bitrate::from(250_000u64));
+                assert_eq!(client.first.picture_demand(), 1);
+            }
+            // The protected publisher's automatic reports are withheld. Only
+            // this pair establishes a common origin for the second rank.
+            for (ssrc, rtp_timestamp) in [(903, entry), (905, 5000)] {
+                video.owner.handle_sender_report(
+                    now,
+                    pulsebeam_rtc::SenderReport {
+                        arrival: now.into(),
+                        ssrc,
+                        ntp_seconds: 42,
+                        ntp_fraction: 0,
+                        rtp_timestamp,
+                    },
+                );
+            }
+        }
+        let (ssrc, sample) = if i == 0 {
+            (903, entry)
+        } else {
+            // The samples trail the send clock after the splice.
+            (905, 5000 + i * 96_000)
+        };
+        video.queue_vp8(ssrc, u64::from(i + 1), sample, true, RANKED_VP8_ENTRY);
+        video.tx.step(&mut video.owner, None);
+        drive_publication_at(&mut video.actor, video.tx.clock.monotonic).await;
+        let packet = video.inbox.try_receive().unwrap().packet;
+        assert_eq!(
+            packet.image.header().timestamp,
+            entry.wrapping_add(i * 96_000)
+        );
+        for (client, delay) in [(&mut fast, 0), (&mut late, 47)] {
+            let rx = &mut client.rx;
+            rx.clock.monotonic = now + Duration::from_millis(delay);
+            rx.step(&mut client.viewer, None);
+            submit_ranked(&mut client.viewer, rx, client.first.id(), true);
+            rx.step(&mut client.viewer, None);
+            assert_eq!(rx.received.len(), i as usize + 1);
+            let origin = rx.received[0].header.timestamp;
+            let last = rx.received.last().unwrap();
+            assert_eq!(last.header.timestamp.wrapping_sub(origin), i * 96_000);
+            if i == 0 || (i == 1 && delay != 0) {
+                assert!(last.last_sender_info.is_none());
+                continue;
+            }
+            let sr = last.last_sender_info.expect("missing independent report");
+            assert_eq!(sr.sender_packet_count, i);
+            check_ranked_report(origin, sr.ntp_time, sr.rtp_time.numer());
+        }
+        if i == 1 {
+            late.viewer.media_clock = clock();
+        }
+    }
+    assert!(fast.rx.received[1].header.timestamp < fast.rx.received[0].header.timestamp);
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn protected_ranked_video_splices_across_installations_on_one_timeline() {
+    use crate::fabric;
+    use pulsebeam_core::{dd::fixed::Picture, fabric::Profile};
+    let mut video = ranked_video(Profile::Vp8);
+    let RankedReceiver {
+        mut rx,
+        mut viewer,
+        rx_mid,
+        peer_mid,
+        rx_pt,
+        first,
+    } = video.receiver(false);
+    let RankedVideo {
+        mut tx,
+        mut owner,
+        pt,
+        mut actor,
+        mut spawned,
+        mut inbox,
+        observer: _observer,
+        _control,
+        lifetime,
+        ..
+    } = video;
+    let source = first.source();
+    let publication_id = source.publication();
+    let install = |viewer: &mut Connection| {
+        assert!(viewer.install_direct_rtp(source, DirectInput::Local(None), first.grant().clone()));
+    };
+    let output = VideoOutput::Rtp(rx_mid);
+    let select = |viewer: &mut Connection, budget, expected| {
+        viewer.downstream.video.update_allocations(
+            viewer.transport.clock().max(Instant::now()),
+            crate::bitrate::Bitrate::from(budget),
+            |_, _| None,
+        );
+        assert_eq!(
+            viewer
+                .downstream
+                .video
+                .picture_selection(output, publication_id)
+                .and_then(PictureSelection::rank),
+            Some(expected)
+        );
+    };
+    select(&mut viewer, 5_000_000u64, 2);
+    let receive = |viewer: &mut Connection, rx: &mut Pair, id| {
+        submit_ranked(viewer, rx, id, true);
+        rx.step(viewer, None);
+        let packet = rx.received.last().unwrap();
+        assert!(packet.header.marker);
+        assert_eq!(*packet.header.payload_type, rx_pt);
+        assert_eq!(packet.payload.as_ref(), RANKED_VP8_ENTRY);
+    };
+    let origin = tx.clock.monotonic;
+    let send = |tx: &mut Pair,
+                owner: &mut Connection,
+                primary: u32,
+                sequence: u64,
+                timestamp,
+                marker,
+                payload: Vec<u8>| {
+        tx.peer
+            .direct_api()
+            .stream_tx(&primary.into())
+            .unwrap()
+            .write_rtp(
+                str0m::rtp::RtpWrite::new(
+                    pt.into(),
+                    sequence.into(),
+                    timestamp,
+                    match (primary, timestamp) {
+                        (903, 90000) => origin,
+                        // 48,000 source ticks later. Use an integral millisecond
+                        // RTP epoch so the peer's time rebasing is lossless.
+                        (905, 36000) => origin + Duration::from_micros(533_333),
+                        _ => tx.clock.monotonic,
+                    }
+                    .into(),
+                    payload,
+                )
+                .marker(marker),
+            );
+        for _ in 0..20 {
+            tx.step(owner, None);
+        }
+        assert!(owner.disconnect_reason.is_none());
+    };
+    let key = RANKED_VP8_ENTRY.to_vec();
+    send(
+        &mut tx,
+        &mut owner,
+        903,
+        65535,
+        90000,
+        false,
+        key[..11].to_vec(),
+    );
+    fabric::turn(&mut actor);
+    assert!(inbox.try_receive().is_none());
+    viewer.drain_direct_rtp(rx.clock.monotonic);
+    assert_eq!(first.picture_demand(), 0x04);
+    assert_eq!(viewer.transport.connection_stats().queued_media_bytes, 0);
+    send(
+        &mut tx,
+        &mut owner,
+        903,
+        65536,
+        90000,
+        true,
+        vec![0, 0, 0, 0, 8],
+    );
+    pulsebeam_runtime::time::sleep_until(tx.clock.monotonic).await;
+    fabric::turn(&mut actor);
+    let check = |packet: &fabric::Packet, n: u16, number, slot: u8, timestamp| {
+        assert_eq!(packet.position, u64::from(n));
+        assert_eq!(packet.image.header().timestamp, timestamp);
+        assert_eq!(packet.image.payload(), key);
+        let dd = packet.image.dependencies().unwrap();
+        assert_eq!(
+            Picture::decode(dd.count(), true, dd.bytes()),
+            Some((
+                Picture {
+                    slot,
+                    number,
+                    distance: None
+                },
+                true
+            ))
+        );
+    };
+    check(&inbox.try_receive().unwrap().packet, 0, 0, 2, 90000);
+    receive(&mut viewer, &mut rx, first.id());
+    assert_eq!(rx.received.len(), 1);
+    viewer.revoke_direct_rtp(&first);
+    install(&mut viewer);
+    fabric::turn(&mut actor);
+    let replacement = viewer.settle_direct_installs().next().unwrap();
+    assert_ne!(first.id(), replacement.id());
+    select(&mut viewer, 250_000, 0);
+    viewer.drain_direct_rtp(rx.clock.monotonic);
+    assert_eq!(replacement.picture_demand(), 0x01);
+    tx.clock.monotonic = origin + Duration::from_millis(950);
+    send(&mut tx, &mut owner, 905, 50, 36000, true, key.clone());
+    fabric::turn(&mut actor);
+    assert!(inbox.try_receive().is_none());
+    tx.drop_sender_reports = false;
+    tx.clock.monotonic = origin + Duration::from_secs(1);
+    tx.step(&mut owner, None);
+    let now = tx.clock.monotonic;
+    assert_eq!(owner.poll_pictures(now), Some(now));
+    pulsebeam_runtime::time::sleep_until(now).await;
+    fabric::turn(&mut actor);
+    check(&inbox.try_receive().unwrap().packet, 1, 1, 0, 138000);
+    receive(&mut viewer, &mut rx, replacement.id());
+    assert_eq!(rx.received.len(), 2);
+    let a = &rx.received[0].header;
+    let b = &rx.received[1].header;
+    assert_eq!(a.ssrc, b.ssrc);
+    assert_eq!(b.sequence_number, a.sequence_number.wrapping_add(1));
+    assert_eq!(b.timestamp.wrapping_sub(a.timestamp), 48_000);
+
+    // The socket has already observed the PLI. Delay dispatch, not wire arrival.
+    use str0m::media::KeyframeRequestKind::{Fir, Pli};
+    let capture_pli = |rx: &mut Pair| {
+        rx.peer
+            .direct_api()
+            .stream_rx_by_mid(peer_mid, None)
+            .unwrap()
+            .request_keyframe(Pli);
+        let mut delayed = Vec::new();
+        rx.peer_datagrams(|packet| delayed.push(packet));
+        assert!(delayed.iter().any(|batch| fixture_srtcp(&batch.buf)));
+        delayed
+    };
+    let obsolete = capture_pli(&mut rx);
+    // The next report will advertise only 9,000 ticks of media progress
+    // over nearly half a second of source time. The previous mapping
+    // applies until that authenticated contradiction, but not after it.
+    send(&mut tx, &mut owner, 905, 51, 39000, true, key.clone());
+    pulsebeam_runtime::time::sleep_until(tx.clock.monotonic).await;
+    fabric::turn(&mut actor);
+    check(&inbox.try_receive().unwrap().packet, 2, 2, 0, 141000);
+    receive(&mut viewer, &mut rx, replacement.id());
+    assert_eq!(rx.received.len(), 3);
+    let enqueue_delayed = |viewer: &mut Connection, requests: Vec<net::RecvPacketBatch>| {
+        for batch in requests {
+            assert!(batch.received_at.monotonic < viewer.transport.clock());
+            viewer.transport.enqueue_ingress(batch, SocketId::new(0));
+        }
+    };
+    let dispatch =
+        |viewer: &mut Connection, rx: &mut Pair, tx: &mut Pair, owner: &mut Connection| {
+            for _ in 0..10 {
+                rx.step(viewer, None);
+                owner.poll_pictures(tx.clock.monotonic);
+                tx.step(owner, None);
+            }
+        };
+    enqueue_delayed(&mut viewer, obsolete);
+    dispatch(&mut viewer, &mut rx, &mut tx, &mut owner);
+    assert!(
+        tx.refresh.is_empty(),
+        "obsolete PLI interrupted a newer entry"
+    );
+    let current = capture_pli(&mut rx);
+    // A delayed request from the preceding entry is still obsolete after
+    // committing a dependent frame, but one from the current entry is live.
+    let delta = vec![0x10, 0x71, 0, 0, 0, 0, 0, 8];
+    send(&mut tx, &mut owner, 905, 52, 40500, true, delta.clone());
+    pulsebeam_runtime::time::sleep_until(tx.clock.monotonic).await;
+    fabric::turn(&mut actor);
+    assert_eq!(inbox.try_receive().unwrap().packet.position, 3);
+    submit_ranked(&mut viewer, &mut rx, replacement.id(), true);
+    rx.step(&mut viewer, None);
+    assert_eq!(rx.received.len(), 4);
+    assert_eq!(rx.received[3].payload.as_ref(), delta);
+    // An actual decoder command and a loss report on one WHEP primary
+    // terminate independently and target only the active Native encoding.
+    assert!(tx.refresh.is_empty());
+    // str0m 0.26 sets the common FIR media SSRC to its first target.
+    // This malformed request must never reach the publisher.
+    rx.peer
+        .direct_api()
+        .stream_rx_by_mid(peer_mid, None)
+        .unwrap()
+        .request_keyframe(Fir);
+    dispatch(&mut viewer, &mut rx, &mut tx, &mut owner);
+    assert!(tx.refresh.is_empty());
+    let (last_primary, _, _) = viewer.transport.fabric_primary_progress(rx_mid).unwrap();
+    let mut command = |last_primary| {
+        let mut events = Default::default();
+        let mut sink = PipelineSinkRef::new(&mut events, &viewer);
+        viewer.handle_event(
+            rx.clock.monotonic,
+            Event::ScopedKeyframeRequested {
+                scope: pulsebeam_rtc::MediaScope::new(replacement.id().into()),
+                kind: pulsebeam_rtc::PictureRequest::Fir,
+                last_primary,
+            },
+            &mut sink,
+        );
+        owner.poll_pictures(tx.clock.monotonic);
+        for _ in 0..10 {
+            tx.step(&mut owner, None);
+        }
+        tx.refresh.len()
+    };
+    assert_eq!(command(last_primary - 2), 0, "superseded before dispatch");
+    assert_eq!(command(last_primary - 1), 1, "same decoder chain");
+    assert_eq!(command(last_primary), 1, "suppressed command");
+    assert_eq!(tx.refresh[0].kind, Fir);
+    assert_eq!(tx.refresh[0].rid, Some("z".into()));
+
+    // A real PLI interrupts slot 0 while the allocator is acquiring slot 2.
+    select(&mut viewer, 5_000_000, 2);
+    let switch = rx.clock.monotonic;
+    let switch_due = viewer.drain_direct_rtp(switch).unwrap();
+    assert_eq!(replacement.picture_demand(), 0x05);
+    enqueue_delayed(&mut viewer, current);
+    dispatch(&mut viewer, &mut rx, &mut tx, &mut owner);
+    assert_eq!(tx.refresh.len(), 2);
+    assert_eq!(tx.refresh[1].kind, Pli);
+    assert_eq!(tx.refresh[1].rid, Some("z".into()));
+    tx.refresh.clear();
+    // Cancelling the upgrade must retain the PLI's timer, not start another.
+    select(&mut viewer, 300_000, 0);
+    let cancel = rx.clock.monotonic;
+    let recover = viewer.drain_direct_rtp(cancel).unwrap();
+    assert_eq!(replacement.picture_demand(), 0x01);
+    assert!((switch_due..switch_due + (cancel - switch)).contains(&recover));
+
+    // Refuse only the final protected fragment. As in the participant turn,
+    // drain the fresh entry after the receipt but before polling RTC events.
+    let mut head = key.clone();
+    head.resize(800, 7);
+    send(&mut tx, &mut owner, 905, 53, 42000, false, head);
+    send(&mut tx, &mut owner, 905, 54, 42000, true, vec![0; 800]);
+    pulsebeam_runtime::time::sleep_until(tx.clock.monotonic).await;
+    fabric::turn(&mut actor);
+    for n in [4, 5] {
+        assert_eq!(inbox.try_receive().unwrap().packet.position, n);
+    }
+    submit_ranked(&mut viewer, &mut rx, replacement.id(), true);
+    submit_ranked(&mut viewer, &mut rx, replacement.id(), false);
+    assert_eq!(rx.received.len(), 5);
+    assert!(!rx.received[4].header.marker);
+    send(&mut tx, &mut owner, 905, 55, 45000, true, key.clone());
+    pulsebeam_runtime::time::sleep_until(tx.clock.monotonic).await;
+    fabric::turn(&mut actor);
+    check(&inbox.try_receive().unwrap().packet, 6, 5, 0, 147000);
+    receive(&mut viewer, &mut rx, replacement.id());
+    assert_eq!(rx.received.len(), 6);
+    let partial = &rx.received[4].header;
+    let resumed = &rx.received[5].header;
+    assert_eq!(
+        resumed.sequence_number,
+        partial.sequence_number.wrapping_add(2)
+    );
+    assert_eq!(resumed.timestamp.wrapping_sub(partial.timestamp), 3000);
+    tx.clock.monotonic = origin + Duration::from_secs(2);
+    tx.step(&mut owner, None);
+    send(&mut tx, &mut owner, 905, 56, 48000, true, key.clone());
+    send(&mut tx, &mut owner, 903, 65537, 93000, true, key.clone());
+    pulsebeam_runtime::time::sleep_until(tx.clock.monotonic).await;
+    fabric::turn(&mut actor);
+    check(&inbox.try_receive().unwrap().packet, 7, 6, 2, 93000);
+    viewer.drain_direct_rtp(Instant::now());
+    assert_eq!(viewer.transport.connection_stats().queued_media_bytes, 0);
+    assert!(inbox.try_receive().is_none());
+
+    select(&mut viewer, 5_000_000, 2);
+    let at = Instant::now();
+    let deadline = viewer.drain_direct_rtp(at).unwrap();
+    assert_eq!(replacement.picture_demand(), 0x05);
+    viewer.revoke_direct_rtp(&replacement);
+    install(&mut viewer);
+    fabric::turn(&mut actor);
+    let next = viewer.settle_direct_installs().next().unwrap();
+    let later = at + Duration::from_millis(50);
+    assert!(later < deadline);
+    assert_eq!(viewer.drain_direct_rtp(later), Some(deadline));
+    assert_eq!(next.picture_demand(), 0x05);
+    assert_eq!(viewer.drain_direct_rtp(deadline), None);
+    assert_eq!(
+        next.picture_demand(),
+        0x01,
+        "only the pending upgrade expires"
+    );
+
+    // A repeated drain before reallocation preserves the healthy incumbent.
+    assert_eq!(viewer.drain_direct_rtp(deadline), None);
+    assert_eq!(next.picture_demand(), 1);
+    // Even abundant bandwidth cannot immediately re-open a failed acquisition.
+    select(&mut viewer, 5_000_000, 0);
+    assert_eq!(viewer.drain_direct_rtp(deadline), None);
+    assert_eq!(next.picture_demand(), 1);
+    let retry = deadline + Duration::from_secs(1);
+    viewer.transport.advance_clock(retry);
+    select(&mut viewer, 5_000_000, 2);
+    assert!(viewer.drain_direct_rtp(retry).is_some());
+    assert_eq!(next.picture_demand(), 5);
+
+    // Withdrawing allocation intent suspends this output, not its grant.
+    viewer.downstream.video.configure(&Default::default());
+    assert_eq!(viewer.drain_direct_rtp(retry), None);
+    assert_eq!(next.picture_demand(), 0);
+    viewer
+        .downstream
+        .video
+        .bind_sdp_slot(rx_mid, publication_id);
+    select(&mut viewer, 300_000, 0);
+    assert!(viewer.drain_direct_rtp(retry).is_some());
+    assert_eq!(next.picture_demand(), 1);
+
+    let (before_pause, _, _) = viewer.transport.fabric_primary_progress(rx_mid).unwrap();
+    assert!(
+        viewer
+            .direct_rtp
+            .as_mut()
+            .unwrap()
+            .reset_dependencies(
+                &Event::ScopedKeyframeRequested {
+                    scope: pulsebeam_rtc::MediaScope::new(next.id().into()),
+                    kind: pulsebeam_rtc::PictureRequest::Pli,
+                    last_primary: before_pause,
+                },
+                retry,
+            )
+            .is_none(),
+        "resume must acquire a new entry before acting on feedback"
+    );
+
+    // Startup, selection, reparenting and clock withdrawal are not loss.
+    assert!(tx.refresh.is_empty());
+    let lose_tail = |tx: &mut Pair, owner: &mut Connection, sequence, timestamp| {
+        send(tx, owner, 903, sequence, timestamp, false, key.clone());
+        // The next timestamp closes the missing end. A dependent picture
+        // cannot re-open the interrupted chain.
+        send(
+            tx,
+            owner,
+            903,
+            sequence + 1,
+            timestamp + 3000,
+            true,
+            vec![0x10, 0x71, 0, 0, 0, 0, 0, 8],
+        );
+        owner.poll_pictures(tx.clock.monotonic);
+        for _ in 0..20 {
+            tx.step(owner, None);
+        }
+    };
+    lose_tail(&mut tx, &mut owner, 65538, 96000);
+    assert_eq!(tx.refresh.len(), 1);
+    assert_eq!(tx.refresh[0].kind, str0m::media::KeyframeRequestKind::Pli);
+    assert_eq!(tx.refresh[0].rid, Some("m".into()));
+    send(&mut tx, &mut owner, 903, 65540, 102000, true, key.clone());
+    lose_tail(&mut tx, &mut owner, 65541, 105000);
+    assert_eq!(tx.refresh.len(), 1, "burst suppressed");
+    tx.clock.monotonic += Duration::from_secs(1);
+    owner.poll_pictures(tx.clock.monotonic);
+    tx.step(&mut owner, None);
+    tx.step(&mut owner, None);
+    assert_eq!(tx.refresh.len(), 1, "no timer replay");
+    send(&mut tx, &mut owner, 903, 65543, 111000, true, key.clone());
+    lose_tail(&mut tx, &mut owner, 65544, 114000);
+    assert_eq!(tx.refresh.len(), 2);
+    assert_eq!(tx.refresh[1].rid, Some("m".into()));
+
+    let mut retiring = Default::default();
+    let mut sink = PipelineSinkRef::new(&mut retiring, &owner);
+    for key in [PublicationLifetime(6), lifetime] {
+        owner.apply(
+            &mut sink,
+            ParticipantEffect::TrackUnpublished { publication_id },
+            key,
+        );
+        assert_eq!(source.is_live(), key != lifetime);
+    }
+    owner.apply(
+        &mut sink,
+        ParticipantEffect::TrackPublished { publication_id },
+        lifetime,
+    );
+    assert!(
+        spawned.try_recv().is_err(),
+        "retired P cannot restart at N=0"
+    );
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
