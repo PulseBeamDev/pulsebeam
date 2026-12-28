@@ -223,6 +223,12 @@ impl Ingress {
     }
 }
 
+#[cfg(test)]
+pub(crate) struct MemberFixture {
+    _lifecycle: TrackLifecycle,
+    _registry: RoomRegistry,
+}
+
 pub(crate) struct TrackLifecycle {
     topology: TrackTopology,
     ingress: HashMap<TrackAncestry, Ingress>,
@@ -934,7 +940,7 @@ impl TrackLifecycle {
             .then(|| registry.get_incarnation(identity.publisher, publisher))
             .flatten();
         let mut targets = std::collections::BTreeSet::new();
-        let now = std::time::SystemTime::now();
+        let now = crate::clock::unix_now();
         let references = (
             range.0.map(|t| (t.connection, t.receiver.unwrap_or(0))),
             range
@@ -955,28 +961,6 @@ impl TrackLifecycle {
             let Some((_, meta)) = registry.get_connection(connection) else {
                 continue;
             };
-            if meta.authorization.is_expired_at(now) {
-                continue;
-            }
-            let permissions = meta.authorization.permissions();
-            let publisher = Some(identity.publisher.as_str());
-            let allowed = if meta.scope.joined_room() == Some(identity.room_id) {
-                permissions.allows_source(
-                    pulsebeam_core::auth::grants::Action::Subscribe,
-                    publisher,
-                    track,
-                )
-            } else {
-                permissions.allows_source_at_room(
-                    pulsebeam_core::auth::grants::Action::Subscribe,
-                    identity.room_id.room.as_str(),
-                    publisher,
-                    track,
-                )
-            };
-            if !allowed {
-                continue;
-            }
             if meta.is_native() {
                 targets.insert(Target {
                     connection,
@@ -987,9 +971,18 @@ impl TrackLifecycle {
             }
         }
         let had_viewers = self.fabric_subscribers.has_viewers(publication_id);
-        let change = self
-            .fabric_subscribers
-            .replace_range(publication_id, range, &targets);
+        let change =
+            self.fabric_subscribers
+                .replace_range(publication_id, range, &targets, |target| {
+                    let owner = registry.owner(target.connection)?;
+                    let address = super::topology::named_track(track)?
+                        .in_project(identity.room_id.project)
+                        .address();
+                    owner
+                        .delivery(identity.room_id.project, address, publication_id, now)
+                        .ok()
+                        .map(pulsebeam_app::owner::Binding::into_lease)
+                });
         let active = self.fabric_subscribers.has_viewers(publication_id);
         let native_origin = origin.is_some_and(ParticipantMeta::is_native);
         let receipts = (!change.closed.is_empty() && native_origin)
@@ -1105,9 +1098,7 @@ impl TrackLifecycle {
         stager: &mut TrackLifecycleOutcome,
     ) {
         let publication_id = identity.publication_id;
-        let change = self
-            .fabric_subscribers
-            .replace(publication_id, &Default::default());
+        let change = self.fabric_subscribers.withdraw(publication_id);
         let mut writers = self.draining.remove(&publication_id).unwrap_or_default();
         let owned = !self.ingress.contains_key(&identity)
             && self
@@ -1181,7 +1172,7 @@ mod tests {
             receiver: &crate::participant::Connection,
             reports: impl IntoIterator<Item = crate::socket::events::EndpointEvent>,
         ) -> (
-            Self,
+            super::MemberFixture,
             crate::socket::endpoint::Inbox,
             crate::socket::endpoint::Inbox,
         ) {
@@ -1222,7 +1213,14 @@ mod tests {
                     assert!(outcome.operations.is_empty());
                 }
             }
-            (lifecycle, activity, inbox)
+            (
+                super::MemberFixture {
+                    _lifecycle: lifecycle,
+                    _registry: registry,
+                },
+                activity,
+                inbox,
+            )
         }
     }
 

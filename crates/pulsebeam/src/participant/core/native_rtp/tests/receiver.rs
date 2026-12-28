@@ -37,7 +37,7 @@ impl Routes {
                 receiver: Some(resource(index)),
             })
             .collect();
-        let change = self.interests.replace(self.id, &targets);
+        let change = self.interests.fixture_targets(self.id, &targets);
         for closed in change.closed {
             participant.retire_closed_direct_rtp(&closed);
         }

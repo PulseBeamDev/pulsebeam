@@ -331,31 +331,42 @@ fn admitted_message_can_outlast_the_queue_but_not_its_repair_window() {
 
 #[test]
 fn losing_subscription_owner_fences_final_write_without_explicit_release() {
-    let key = publication();
-    let (control, actor, mut driver) = Control::fixture(key);
-    let publisher = actor.publisher(h264(), None).unwrap();
-    let connection = ConnectionId::new();
-    let (sink, _receiver) = control.subscriber(connection, None).unwrap();
-    let mut interests = subscriber::Interests::default();
-    let grant = interests
-        .replace(key, &[connection.into()].into())
-        .opened
-        .pop()
-        .unwrap();
-    let authority = control
-        .try_install(publisher.origin(), &sink, grant)
-        .unwrap();
-    driver.apply_changes();
-    let permit = WritePermit {
-        authority,
-        expires: None,
-    };
-    assert!(permit.is_live());
-    drop(interests);
-    assert!(
-        !permit.is_live(),
-        "queued write outlived its subscription owner"
-    );
+    for revoke in [true, false] {
+        let key = publication();
+        let (control, actor, mut driver) = Control::fixture(key);
+        let publisher = actor.publisher(h264(), None).unwrap();
+        let connection = ConnectionId::new();
+        let (sink, _receiver) = control.subscriber(connection, None).unwrap();
+        let mut interests = subscriber::Interests::default();
+        let lease = pulsebeam_core::fabric::cutoff::Lease::new(
+            crate::entity::fixture_authorization_expiry(),
+        );
+        let owner = lease.control();
+        let mut issued = Some(lease);
+        let grant = interests
+            .replace_range(key, .., &[connection.into()].into(), |_| issued.take())
+            .opened
+            .pop()
+            .unwrap();
+        let authority = control
+            .try_install(publisher.origin(), &sink, grant)
+            .unwrap();
+        driver.apply_changes();
+        let permit = WritePermit {
+            authority,
+            expires: None,
+        };
+        assert!(permit.is_live());
+        if revoke {
+            owner.revoke();
+        } else {
+            drop(interests);
+        }
+        assert!(
+            !permit.is_live(),
+            "queued write outlived its subscription owner"
+        );
+    }
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]

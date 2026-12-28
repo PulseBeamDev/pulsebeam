@@ -186,7 +186,7 @@ impl DirectRtpFixture {
         reports: impl IntoIterator<Item = EndpointEvent>,
         profile: crate::control::controller::SignalingProtocol,
     ) -> (
-        crate::control::lifecycle::TrackLifecycle,
+        crate::control::lifecycle::MemberFixture,
         crate::socket::endpoint::Inbox,
     ) {
         let (lifecycle, activity, mut changes) =
@@ -226,7 +226,7 @@ impl DirectRtpFixture {
                 receiver,
             })
             .collect();
-        let change = self.grants.replace(self.publication, &targets);
+        let change = self.grants.fixture_targets(self.publication, &targets);
         for grant in change.closed {
             self.execution
                 .fence_writer(grant.connection(), WriterFence::Revoke(grant, None));
@@ -329,7 +329,7 @@ impl DirectRtpFixture {
 
     pub(crate) fn revoke_before_udp_submission(&mut self, handoff: Handoff) {
         self.stage_udp(handoff);
-        let change = self.grants.replace(self.publication, &Default::default());
+        let change = self.grants.withdraw(self.publication);
         for grant in change.closed {
             self.execution
                 .fence_writer(grant.connection(), WriterFence::Revoke(grant, None));
@@ -385,7 +385,7 @@ impl DirectRtpFixture {
                 )
         );
 
-        let revoked = self.grants.replace(self.publication, &Default::default());
+        let revoked = self.grants.withdraw(self.publication);
         assert!(revoked.closed[0].same_grant(&exact));
         let (withdraw, mut predecessor) = oneshot::channel();
         execution.fence_writer(
@@ -586,7 +586,8 @@ impl FabricRtpFixture {
     ) {
         let receiver = self.receiver().connection_id;
         let target = receiver.into();
-        self.interests.replace(publication, &[target].into());
+        self.interests
+            .fixture_targets(publication, &[target].into());
         let grant = self.interests.get(publication, target).unwrap();
         self.execution.registry.change(
             receiver,

@@ -11,6 +11,7 @@ use pulsebeam_core::{
     },
     identity::{ConnectionId, ProjectId, PublicationId, PublicationKey, RoomId},
 };
+use std::cell::RefCell;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -47,6 +48,9 @@ pub struct Binding {
 }
 
 impl Binding {
+    pub fn into_lease(self) -> Lease {
+        self.lease
+    }
     pub fn publication(&self) -> PublicationKey {
         self.publication
     }
@@ -81,7 +85,7 @@ pub struct Owner {
     authority: VerifiedAuthorization,
     revision: u64,
     epoch: Lease,
-    resources: Vec<(Right, Control)>,
+    resources: RefCell<Vec<(Right, Control)>>,
 }
 
 impl Owner {
@@ -98,7 +102,7 @@ impl Owner {
             epoch: Lease::new(authority.expiry),
             authority,
             revision: 1,
-            resources: Vec::new(),
+            resources: RefCell::default(),
         })
     }
 
@@ -144,7 +148,7 @@ impl Owner {
         }
         let revision = expected.checked_add(1).ok_or(Refusal::Exhausted)?;
         self.epoch.revoke();
-        self.resources.retain(|(right, lease)| {
+        self.resources.get_mut().retain(|(right, lease)| {
             if right.allowed(&next) {
                 lease.renew(next.expiry)
             } else {
@@ -158,13 +162,33 @@ impl Owner {
         Ok(revision)
     }
 
-    fn attach(&mut self, right: Right, publication: PublicationKey) -> Binding {
+    fn attach(&self, right: Right, publication: PublicationKey) -> Binding {
         let lease = Lease::new(self.authority.expiry);
-        if self.resources.len() == self.resources.capacity() {
-            self.resources.retain(|(_, control)| control.active());
+        let mut resources = self.resources.borrow_mut();
+        if resources.len() == resources.capacity() {
+            resources.retain(|(_, control)| control.active());
         }
-        self.resources.push((right, lease.control()));
+        resources.push((right, lease.control()));
         Binding { lease, publication }
+    }
+
+    /// Bind the exact publication resolved by Fabric, never a name supplied by the peer.
+    pub fn delivery(
+        &self,
+        project: ProjectId,
+        address: Address,
+        publication: PublicationKey,
+        now: u64,
+    ) -> Result<Binding, Refusal> {
+        self.admission(now)?;
+        let right = Right::Subscribe(address);
+        if self.authority.project_id != project
+            || publication.kind() != address.kind
+            || !right.allowed(&self.authority)
+        {
+            return Err(Refusal::Denied);
+        }
+        Ok(self.attach(right, publication))
     }
 
     pub fn publish(
@@ -224,7 +248,7 @@ impl Owner {
 
     pub fn close(&mut self) {
         self.epoch.revoke();
-        for (_, control) in self.resources.drain(..) {
+        for (_, control) in self.resources.get_mut().drain(..) {
             control.revoke();
         }
     }
@@ -306,17 +330,10 @@ impl Subscription {
         if !self.current(now) {
             return Err(Refusal::Stale);
         }
-        let right = Right::Subscribe(address);
-        if !owner.epoch.owns(&self.guard)
-            || owner.authority.project_id != project
-            || !self.selector.matches(project, address)
-            || publication.kind() != address.kind
-            || !right.allowed(&owner.authority)
-        {
+        if !owner.epoch.owns(&self.guard) || !self.selector.matches(project, address) {
             return Err(Refusal::Denied);
         }
-        owner.admission(now)?;
-        let binding = owner.attach(right, publication);
+        let binding = owner.delivery(project, address, publication, now)?;
         if self.bindings.len() == self.bindings.capacity() {
             self.bindings.retain(Control::active);
         }

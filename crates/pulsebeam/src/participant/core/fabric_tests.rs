@@ -1282,7 +1282,7 @@ async fn exercise_direct_data_match(
         connection: fixture.receiver().connection_id,
         receiver: Some(reference),
     };
-    let mut change = interests.replace(id, &[target].into());
+    let mut change = interests.fixture_targets(id, &[target].into());
     let grant = change.opened.pop().unwrap();
     let wrong_incarnation = if track.fabric_data_source() == Some(NonZeroU64::MIN) {
         NonZeroU64::MAX
@@ -1422,7 +1422,7 @@ async fn exercise_direct_data_match(
     subscriber.data_received.clear();
     send(fixture, 1, payload);
     turn();
-    assert_eq!(interests.replace(id, &Default::default()).closed.len(), 1);
+    assert_eq!(interests.withdraw(id).closed.len(), 1);
     fixture
         .receiver()
         .drain_direct_rtp(subscriber.clock.monotonic);

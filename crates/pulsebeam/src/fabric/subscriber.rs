@@ -2,7 +2,10 @@ use crate::cluster::fabric::{
     edge::{Grant, Publication},
     provision::{InterestLease, LocalSubscription, PreparedInterest, Registrar, Registration},
 };
-use pulsebeam_core::fabric::selector::Selector;
+use pulsebeam_core::fabric::{
+    cutoff::{Guard, Lease},
+    selector::Selector,
+};
 use std::{
     cell::{Cell, OnceCell},
     collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
@@ -27,6 +30,7 @@ pub(crate) struct Subscriber(std::sync::Arc<Interest>);
 
 struct Interest {
     kind: TrackKind,
+    authority: Option<Guard>,
     cutoff: OutputCutoff,
     routed: OnceLock<Admission>,
     #[cfg(any(test, feature = "transport-conformance"))]
@@ -268,20 +272,26 @@ impl Subscriber {
         let owner = OutputLifetime::default();
         Self(std::sync::Arc::new(Interest {
             kind: publication.kind(),
+            authority: None,
             routed: OnceLock::new(),
             cutoff: owner.cutoff(publication.publication_id(), connection.into(), None),
             _fixture_owner: Some(owner),
         }))
     }
 
+    pub(crate) fn for_output(kind: TrackKind, cutoff: OutputCutoff) -> Self {
+        Self::install(kind, cutoff, None)
+    }
+
     #[allow(
         clippy::disallowed_types,
         reason = "the exact immutable grant is shared by all of its encoding matches"
     )]
-    pub(crate) fn for_output(kind: TrackKind, cutoff: OutputCutoff) -> Self {
+    fn install(kind: TrackKind, cutoff: OutputCutoff, authority: Option<Guard>) -> Self {
         Self(std::sync::Arc::new(Interest {
             kind,
             cutoff,
+            authority,
             routed: OnceLock::new(),
             #[cfg(any(test, feature = "transport-conformance"))]
             _fixture_owner: None,
@@ -354,8 +364,21 @@ impl Subscriber {
         self.cutoff().allows(selection)
     }
 
+    pub(super) fn current(&self, unix_now: u64) -> bool {
+        let owner = self.import_owner().unwrap_or(self);
+        owner
+            .0
+            .authority
+            .as_ref()
+            .is_none_or(|guard| guard.current(unix_now))
+    }
+
     pub(crate) fn is_live(&self) -> bool {
-        self.0.cutoff.is_live()
+        self.0
+            .authority
+            .as_ref()
+            .is_none_or(|grant| !grant.stopped())
+            && self.0.cutoff.is_live()
             && match self.0.routed.get() {
                 None => true,
                 Some(Admission::Installed(cutoff)) => cutoff.is_live(),
@@ -370,6 +393,7 @@ impl Subscriber {
 }
 
 struct Installed {
+    _authority: Lease,
     _lifetime: OutputLifetime,
     member: OnceCell<InterestLease>,
     subscriber: Subscriber,
@@ -476,12 +500,19 @@ impl Interests {
         )
     }
 
-    pub(crate) fn replace(
+    #[cfg(test)]
+    pub(crate) fn fixture_targets(
         &mut self,
         publication: PublicationKey,
-        authorized: &BTreeSet<Target>,
+        targets: &BTreeSet<Target>,
     ) -> Change {
-        self.replace_range(publication, .., authorized)
+        self.replace_range(publication, .., targets, |_| {
+            Some(Lease::new(crate::entity::fixture_authorization_expiry()))
+        })
+    }
+
+    pub(crate) fn withdraw(&mut self, publication: PublicationKey) -> Change {
+        self.replace_range(publication, .., &BTreeSet::new(), |_| None)
     }
 
     pub(crate) fn replace_range(
@@ -489,6 +520,7 @@ impl Interests {
         publication: PublicationKey,
         range: impl std::ops::RangeBounds<Target>,
         authorized: &BTreeSet<Target>,
+        mut bind: impl FnMut(Target) -> Option<Lease>,
     ) -> Change {
         debug_assert!(authorized.iter().all(|target| range.contains(target)));
         let previous = self.active.entry(publication).or_default();
@@ -506,12 +538,15 @@ impl Interests {
             .filter_map(|&target| match previous.entry(target) {
                 Entry::Occupied(_) => None,
                 Entry::Vacant(entry) => {
+                    let authority = bind(target)?;
                     let lifetime = OutputLifetime::default();
-                    let subscriber = Subscriber::for_output(
+                    let subscriber = Subscriber::install(
                         publication.kind(),
                         lifetime.cutoff(publication.publication_id(), target, None),
+                        Some(authority.guard()),
                     );
                     entry.insert(Installed {
+                        _authority: authority,
                         _lifetime: lifetime,
                         member: OnceCell::new(),
                         subscriber: subscriber.clone(),

@@ -704,13 +704,24 @@ async fn exact_subscriptions_revoke_only_denied_grants_and_never_reopen_them() {
     let subscriber = ParticipantId::new("alice").unwrap();
     let now = pulsebeam_runtime::time::Instant::now();
     let wall = SystemTime::now();
-    let mut lease = authorization_lease(i64::MAX as u64, wall, now, "sdp-scope", room, subscriber);
-    lease.permissions = permissions(
-        vec![Action::Subscribe],
-        Some("publisher"),
-        Some(GrantKind::Audio),
-        None,
-    );
+    let subscription_lease = |label, revision| {
+        let mut authorization =
+            *authorization_lease(i64::MAX as u64, wall, now, "sdp-scope", room, subscriber)
+                .authority;
+        let ResourcePermissions::Grants { grants, .. } = permissions(
+            vec![Action::Subscribe],
+            Some("publisher"),
+            Some(GrantKind::Audio),
+            label,
+        ) else {
+            unreachable!()
+        };
+        authorization.grants = grants;
+        let mut lease = AuthorizationLease::from_verified(authorization, wall, now).unwrap();
+        lease.revision = revision;
+        lease
+    };
+    let lease = subscription_lease(None, 1);
     for (index, (participant, socket)) in [(publisher, 0), (other, 0), (subscriber, 1)]
         .into_iter()
         .enumerate()
@@ -778,13 +789,16 @@ async fn exact_subscriptions_revoke_only_denied_grants_and_never_reopen_them() {
         .next()
         .unwrap()
         .clone();
-    lease.permissions = permissions(
-        vec![Action::Subscribe],
-        Some("publisher"),
-        Some(GrantKind::Audio),
-        Some("mic"),
+    let lease = subscription_lease(Some("mic"), 2);
+    assert_eq!(
+        actor.core.registry.renew(connection_id(3), 1, &lease),
+        Ok(2)
     );
-    lease.revision += 1;
+    assert!(
+        !second.is_live(),
+        "the worker cutoff cannot wait for reconciliation"
+    );
+    assert!(first.is_live());
     actor
         .core
         .registry
@@ -810,13 +824,16 @@ async fn exact_subscriptions_revoke_only_denied_grants_and_never_reopen_them() {
         .reconcile(TrackAncestry::from_track(&sources[0]), &actor.core.registry);
     assert!(preserved.operations.is_empty());
     assert!(actor.lifecycle.is_current_fabric_grant(&first));
-    lease.permissions = permissions(
-        vec![Action::Subscribe],
-        Some("publisher"),
-        Some(GrantKind::Audio),
-        None,
+    let lease = subscription_lease(None, 3);
+    assert_eq!(
+        actor.core.registry.renew(connection_id(3), 2, &lease),
+        Ok(3)
     );
-    lease.revision += 1;
+    assert!(
+        !second.is_live(),
+        "the worker cutoff cannot wait for reconciliation"
+    );
+    assert!(first.is_live());
     actor
         .core
         .registry

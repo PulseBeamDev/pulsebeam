@@ -1614,7 +1614,9 @@ impl Match {
     }
 
     fn grants_current(&self, unix_now: u64) -> bool {
-        self.source().grant_current(unix_now) && self.0.sink.grant_current(unix_now)
+        self.source().grant_current(unix_now)
+            && self.0.sink.grant_current(unix_now)
+            && self.0.grant.current(unix_now)
     }
 
     // Either the submitting thread or the worker can arrive here first.

@@ -250,7 +250,7 @@ async fn exercise_channel_pressure(descriptor: bool, described: bool, route: Rou
     };
     let mut interests = Interests::default();
     let grant = interests
-        .replace(publication, &[target].into())
+        .fixture_targets(publication, &[target].into())
         .opened
         .pop()
         .unwrap();
