@@ -1,9 +1,9 @@
 use super::*;
 use crate::cluster::fabric::{
     Interest, Links,
-    interest::Selector,
     topology::{Attachment, Roster},
 };
+use pulsebeam_core::fabric::selector::Selector;
 use std::num::NonZeroU64;
 
 const P: PublicationId =

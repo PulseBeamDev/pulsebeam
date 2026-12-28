@@ -1,6 +1,6 @@
 use super::*;
 use crate::cluster::fabric::{
-    Links,
+    Links, PublicationId,
     topology::{Attachment, Roster},
 };
 
@@ -55,14 +55,17 @@ fn whole_key_and_exact_publication_filters_are_independent() {
     ] {
         let selector = Selector::new("a".into(), pattern.into(), None).unwrap();
         assert_eq!(
-            selector.matches(&publication(key)),
+            publication(key).matches(&selector),
             expected,
             "{pattern} {key}"
         );
-        assert!(!selector.matches(&Declare {
-            namespace_id: "A".into(),
-            ..publication(key)
-        }));
+        assert!(
+            !Declare {
+                namespace_id: "A".into(),
+                ..publication(key)
+            }
+            .matches(&selector)
+        );
     }
     for invalid in ["", "/cam", "cam/", "a//b", "ab**c", "***", "a\0b"] {
         assert!(Selector::new("a".into(), invalid.into(), None).is_err());
@@ -73,11 +76,14 @@ fn whole_key_and_exact_publication_filters_are_independent() {
     assert!(Selector::new("a".repeat(128), "é".repeat(512), None).is_ok());
     let exact = Selector::new("a".into(), "robot/cam".into(), Some(P)).unwrap();
     let p = publication("robot/cam");
-    assert!(exact.matches(&p));
-    assert!(!exact.matches(&Declare {
-        publication_id: vec![2; 16],
-        ..p
-    }));
+    assert!(p.matches(&exact));
+    assert!(
+        !Declare {
+            publication_id: vec![2; 16],
+            ..p
+        }
+        .matches(&exact)
+    );
 }
 
 #[test]

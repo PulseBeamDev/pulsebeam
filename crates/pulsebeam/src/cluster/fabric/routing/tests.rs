@@ -1,9 +1,7 @@
+use super::super::edge::{Change, Match, Target};
 use super::super::{declaration::Source, topology::Roster};
-use super::super::{
-    edge::{Change, Match, Target},
-    interest::Selector,
-};
 use super::*;
+use pulsebeam_core::fabric::selector::Selector;
 const TARGET: Target = Target {
     connection: pulsebeam_core::identity::ConnectionId::from_bytes(
         0x019a01bd1e2770008000000000000001_u128.to_be_bytes(),

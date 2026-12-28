@@ -4,11 +4,11 @@ use crate::cluster::{
     fabric::{
         PublicationId,
         edge::{Audience, Change, Grant, Target},
-        interest::Selector,
         provision::{Endpoint, Event, MemberConfig, Worker},
         routing::{Input, Output},
     },
 };
+use pulsebeam_core::fabric::selector::Selector;
 use pulsebeam_core::fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile};
 use pulsebeam_runtime::{
     sync::{CancellationToken, Notify},

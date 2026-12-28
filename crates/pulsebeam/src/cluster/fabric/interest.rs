@@ -2,9 +2,8 @@
 //! not permission to install a media binding.
 
 use super::{
-    Declare, Interest, PublicationId,
+    Declare, Interest, Selector,
     topology::{Region, SessionKey},
-    valid_name,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,90 +24,9 @@ pub enum Error {
     DuplicateHandle,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub struct Selector {
-    namespace: String,
-    expression: String,
-    publication: Option<PublicationId>,
-}
-
-impl Selector {
-    pub fn new(
-        namespace: String,
-        expression: String,
-        publication: Option<PublicationId>,
-    ) -> Result<Self, Error> {
-        if !valid_name(&namespace, &expression, publication.is_none())
-            || publication.is_some_and(|id| super::publication_id(id.as_bytes()).is_none())
-        {
-            return Err(Error::Invalid);
-        }
-        Ok(Self {
-            namespace,
-            expression,
-            publication,
-        })
-    }
-
-    pub(super) fn identifies(&self, id: PublicationId, namespace: &str, key: &str) -> bool {
-        self.publication == Some(id) && self.namespace == namespace && self.expression == key
-    }
-
-    pub(super) fn namespace(&self) -> &str {
-        &self.namespace
-    }
-
-    pub fn matches(&self, publication: &Declare) -> bool {
-        self.namespace == publication.namespace_id
-            && self
-                .publication
-                .is_none_or(|id| id.as_bytes().as_slice() == publication.publication_id)
-            && valid_name(&publication.namespace_id, &publication.key, false)
-            && matches_segments(self.expression.split('/'), publication.key.split('/'))
-    }
-}
-
-/// For already validated expressions and concrete segments. Typed endpoint
-/// names can use the same matcher without formatting or allocating a key.
-pub(crate) fn matches_segments<'a>(
-    expression: impl Iterator<Item = &'a str> + Clone,
-    key: impl Iterator<Item = &'a str> + Clone,
-) -> bool {
-    glob(expression, key, "**", |pattern, segment| {
-        pattern == "*"
-            || pattern == segment
-            || (pattern.contains('*') && glob(pattern.chars(), segment.chars(), '*', |a, b| a == b))
-    })
-}
-
-// A wildcard absorbs one more item on mismatch. Only the most recent star
-// needs a restart point, so adjacent whole-segment stars cannot branch.
-fn glob<T: PartialEq + Copy>(
-    mut pattern: impl Iterator<Item = T> + Clone,
-    mut input: impl Iterator<Item = T> + Clone,
-    star: T,
-    matches: impl Fn(T, T) -> bool,
-) -> bool {
-    let mut restart = None;
-    loop {
-        let next = pattern.next();
-        if next.as_ref() == Some(&star) {
-            restart = Some((pattern.clone(), input.clone()));
-            continue;
-        }
-        match (next, input.next()) {
-            (None, None) => return true,
-            (Some(a), Some(b)) if matches(a, b) => continue,
-            _ => {}
-        }
-        let Some((suffix, remaining)) = &mut restart else {
-            return false;
-        };
-        if remaining.next().is_none() {
-            return false;
-        }
-        pattern = suffix.clone();
-        input = remaining.clone();
+impl From<pulsebeam_core::fabric::selector::InvalidSelector> for Error {
+    fn from(_: pulsebeam_core::fabric::selector::InvalidSelector) -> Self {
+        Self::Invalid
     }
 }
 
@@ -138,11 +56,11 @@ impl Claim {
     fn record(&self, present: bool) -> Interest {
         Interest {
             owner: self.owner,
-            namespace_id: self.selector.namespace.clone(),
-            expression: self.selector.expression.clone(),
+            namespace_id: self.selector.namespace().to_owned(),
+            expression: self.selector.expression().to_owned(),
             publication_id: self
                 .selector
-                .publication
+                .publication()
                 .map_or_else(Vec::new, |id| id.as_bytes().to_vec()),
             present,
         }
@@ -341,7 +259,7 @@ impl Interests {
     pub fn matching_owners(&self, publication: &Declare) -> BTreeSet<u64> {
         self.effective
             .iter()
-            .filter_map(|claim| claim.selector.matches(publication).then_some(claim.owner))
+            .filter_map(|claim| publication.matches(&claim.selector).then_some(claim.owner))
             .collect()
     }
 }

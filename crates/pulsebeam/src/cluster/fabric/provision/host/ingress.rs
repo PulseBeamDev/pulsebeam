@@ -5,10 +5,11 @@ use crate::cluster::fabric::{
     Budget,
     demand::Installations,
     edge::{Grant, Match, OutputCutoff, OutputLifetime, Target},
-    interest::{self, Selector},
+    interest,
     routing::{InterestScope, PublisherPicture, PublishingEdge},
 };
 use pulsebeam_core::fabric::Profile;
+use pulsebeam_core::fabric::selector::Selector;
 use pulsebeam_runtime::{
     sync::{Notify, mpsc},
     time::Instant,

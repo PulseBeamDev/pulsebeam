@@ -67,7 +67,7 @@ impl Read {
                 let grant = if let Some(publication) = delegated {
                     // The lease authorizes the logical name. A validated owner
                     // selection extends only to this exact encoder publication.
-                    let exact = crate::cluster::fabric::interest::Selector::new(
+                    let exact = pulsebeam_core::fabric::selector::Selector::new(
                         publication.namespace.clone(),
                         publication.key.clone(),
                         Some(publication.id),

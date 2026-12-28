@@ -5,9 +5,9 @@ use super::{
     Declare, PublicationId,
     declaration::Declarations,
     demand::{Demands, forwarding::SupplyKey},
-    interest::Selector,
     publication_id,
 };
+use pulsebeam_core::fabric::selector::Selector;
 use pulsebeam_core::{
     fabric::{
         Profile,
@@ -705,7 +705,7 @@ impl Edge {
                 revision.is_none() && (grant.output.is_some() || grant.project.is_some());
             for record in declarations
                 .available()
-                .filter(|d| grant.selectors.iter().any(|selector| selector.matches(d)))
+                .filter(|d| grant.selectors.iter().any(|selector| d.matches(selector)))
             {
                 let Some(p) = publication_id(&record.publication_id) else {
                     continue;

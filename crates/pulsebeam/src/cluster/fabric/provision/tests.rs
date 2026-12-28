@@ -1,9 +1,9 @@
 use super::*;
 use crate::cluster::fabric::{
     edge::Grant,
-    interest::Selector,
     routing::{Error, Input},
 };
+use pulsebeam_core::fabric::selector::Selector;
 use pulsebeam_core::{fabric::Profile, identity::PublicationId};
 use rustls::{RootCertStore, pki_types::PrivatePkcs8KeyDer};
 

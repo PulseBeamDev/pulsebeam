@@ -1,7 +1,10 @@
 use core::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
 
-use pulsebeam_core::auth::AuthorizationExpiry;
+use pulsebeam_core::{
+    auth::AuthorizationExpiry,
+    fabric::cutoff::{Guard, Lease},
+};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::watch;
 
@@ -48,7 +51,7 @@ pub(crate) enum Fact {
 )]
 struct Readiness {
     state: std::sync::atomic::AtomicU8,
-    expiry: std::sync::atomic::AtomicU64,
+    lease: Lease,
     connection: ConnectionId,
     sender: mailbox::Sender<ConnectionId>,
     endpoint: std::sync::OnceLock<std::task::Waker>,
@@ -59,19 +62,6 @@ struct Readiness {
     reason = "Connection-local wake word shared at endpoint and sink installation, never cloned per packet"
 )]
 type Signal = std::sync::Arc<Readiness>;
-
-#[derive(Clone)]
-pub(crate) struct ExecutionGuard(Signal);
-
-impl ExecutionGuard {
-    pub(crate) fn expiry(&self) -> AuthorizationExpiry {
-        AuthorizationExpiry::from_unix_seconds(self.0.expiry.load(Ordering::Acquire))
-    }
-
-    pub(crate) fn stopped(&self) -> bool {
-        self.0.execution_stopped()
-    }
-}
 
 impl Readiness {
     fn wake_endpoint(&self) {
@@ -93,6 +83,7 @@ impl Readiness {
             return true;
         }
         if self.sender.try_send(self.connection).is_err() {
+            self.lease.revoke();
             if self.state.fetch_or(FAILED, Ordering::AcqRel) & FAILED == 0 {
                 metrics::counter!("native_signaling_handoff_failure", "lane" => "readiness")
                     .increment(1);
@@ -103,6 +94,7 @@ impl Readiness {
     }
 
     fn fail(&self) {
+        self.lease.revoke();
         let previous = self.state.fetch_or(READY | FAILED, Ordering::AcqRel);
         if previous & READY == 0 {
             let _ = self.sender.try_send(self.connection);
@@ -110,6 +102,7 @@ impl Readiness {
     }
 
     fn fail_lane(&self, lane: &'static str) {
+        self.lease.revoke();
         let previous = self.state.fetch_or(READY | FAILED, Ordering::AcqRel);
         if previous & FAILED == 0 {
             metrics::counter!("native_signaling_handoff_failure", "lane" => lane).increment(1);
@@ -165,7 +158,7 @@ pub(crate) fn pair(
     let (datagram_output_tx, datagram_output_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let signal = Signal::new(Readiness {
         state: 0.into(),
-        expiry: expiry.unix_seconds().into(),
+        lease: Lease::new(expiry),
         connection,
         sender: readiness,
         endpoint: Default::default(),
@@ -199,9 +192,9 @@ impl ControllerHandoff {
             if current.0 >= revision {
                 return false;
             }
-            self.signal
-                .expiry
-                .store(expiry.unix_seconds(), Ordering::Release);
+            if !self.signal.lease.renew(expiry) {
+                return false;
+            }
             *current = (revision, expiry);
             true
         }) {
@@ -210,6 +203,7 @@ impl ControllerHandoff {
     }
 
     pub(crate) fn stop_execution(&self) {
+        self.signal.lease.revoke();
         self.signal
             .state
             .fetch_or(EXECUTION_STOPPED, Ordering::AcqRel);
@@ -322,8 +316,8 @@ impl EndpointHandoff {
         assert!(self.signal.endpoint.set(wake.clone()).is_ok());
     }
 
-    pub(crate) fn execution_guard(&self) -> ExecutionGuard {
-        ExecutionGuard(self.signal.clone())
+    pub(crate) fn execution_guard(&self) -> Guard {
+        self.signal.lease.guard()
     }
 
     pub(crate) fn execution_stopped(&self) -> bool {

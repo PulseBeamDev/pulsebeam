@@ -1,4 +1,5 @@
 use super::*;
+use pulsebeam_core::fabric::selector::Selector;
 mod member;
 struct Publisher(
     pulsebeam_core::identity::PublicationId,
@@ -318,7 +319,7 @@ async fn discovery_and_receiver_demand_drive_protected_udp_in_either_tls_role() 
         PublicationId,
         demand::forwarding::{Context, Destination},
         edge::{Grant, Target},
-        interest::{Port, Selector},
+        interest::Port,
         routing::{Input, Output, Routing, Updates},
     };
     use pulsebeam_core::fabric::{
@@ -743,7 +744,6 @@ async fn member_hosts_cross_a_live_gateway_and_share_one_duplex_association() {
     use crate::cluster::fabric::{
         PublicationId,
         edge::{Change, Grant, Target},
-        interest::Selector,
         provision::Event,
         routing::{Input, Output},
     };

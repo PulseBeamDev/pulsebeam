@@ -1,10 +1,11 @@
 use super::*;
 use crate::cluster::fabric::{
     Interest, Links,
-    interest::{Interests, Selector},
+    interest::Interests,
     topology::{Region, Roster},
 };
 use pulsebeam_core::fabric::canonical::{Budget, Dependencies, Original};
+use pulsebeam_core::fabric::selector::Selector;
 use pulsebeam_runtime::time::Instant;
 use pulsebeam_transport::dtls_srtp::wan::{Limits, fabric::Role};
 use std::num::{NonZeroU64, NonZeroUsize};

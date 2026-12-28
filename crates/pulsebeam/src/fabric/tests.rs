@@ -1,3 +1,4 @@
+use pulsebeam_core::fabric::selector::Selector;
 use std::task::{Wake, Waker};
 
 use pulsebeam_core::{
@@ -367,7 +368,6 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
 async fn check_selected_feedback(negotiated: PictureRequest) {
     use crate::cluster::fabric::{
         edge::{Change, Grant as Subscription, Target},
-        interest::Selector,
         routing::{Input, Output, Recipient, Routing},
     };
     let key = publication();
@@ -585,7 +585,6 @@ async fn check_selected_feedback(negotiated: PictureRequest) {
 fn queued_original_cannot_cross_a_fabric_output_reinstallation() {
     use crate::cluster::fabric::{
         edge::{Change, Grant as Subscription, Target},
-        interest::Selector,
         routing::{Input, Output, Recipient, Routing},
     };
     let key = publication();
@@ -679,7 +678,6 @@ fn queued_original_cannot_cross_a_fabric_output_reinstallation() {
 fn shared_actor_offers_only_the_originals_selected_for_each_fabric_output() {
     use crate::cluster::fabric::{
         edge::{Change, Grant as Subscription, Target},
-        interest::Selector,
         routing::{Input, Output, Recipient, Routing},
     };
     let key = publication();
@@ -791,7 +789,6 @@ fn shared_actor_offers_only_the_originals_selected_for_each_fabric_output() {
 async fn remote_member_shares_one_actor_across_outputs_and_fences_replaced_supply() {
     use crate::cluster::fabric::{
         edge::{Change, Grant as Subscription},
-        interest::Selector,
         provision::{
             Event, Id,
             tests::{Authority as PublisherGrant, gateways},
@@ -941,7 +938,6 @@ async fn routed_picture_commands_reach_only_demanded_bound_ranks() {
 async fn check_ranked_feedback(starts: &[Option<u64>], bound: u32) {
     use crate::cluster::fabric::{
         edge::{Change, Grant as Subscription, Target},
-        interest::Selector,
         routing::{Input, Output, Routing},
     };
     use pulsebeam_core::{fabric::canonical::Budget, media::independent::Codec};

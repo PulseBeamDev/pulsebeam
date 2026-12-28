@@ -1582,10 +1582,10 @@ mod tests {
     async fn member_qualifies_client_descriptors_before_routing_video_and_data() {
         use crate::cluster::fabric::{
             edge::{Change, Grant as Subscription},
-            interest::Selector,
             provision::{Event, Id, tests::gateways},
             routing::{Input, Output},
         };
+        use pulsebeam_core::fabric::selector::Selector;
         use pulsebeam_core::fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile};
         use pulsebeam_runtime::{rt::ManagedService, sync::CancellationToken, time::Instant};
         use std::num::NonZeroU64;
@@ -1740,11 +1740,11 @@ mod tests {
         use crate::cluster::fabric::routing::Need;
         use crate::cluster::fabric::{
             edge::{Change, Grant as Subscription, Target},
-            interest::Selector,
             provision::{Event, Id, tests::isolated},
             routing::{Input, Output},
         };
         use crate::fabric::{Control, RefreshInbox};
+        use pulsebeam_core::fabric::selector::Selector;
         use pulsebeam_core::fabric::{ExtensionKind, Profile};
         use std::{num::NonZeroU64, task::Waker};
         let directory = tempfile::tempdir().unwrap();
@@ -1851,11 +1851,11 @@ mod tests {
     async fn publisher_anchor_requires_a_committed_source_and_live_publication() {
         use crate::cluster::fabric::{
             edge::{Change, Grant},
-            interest::Selector,
             provision::{Event, Id, tests::isolated},
             routing::{Error, Input, Output},
         };
         use pulsebeam_core::fabric::Profile;
+        use pulsebeam_core::fabric::selector::Selector;
         use std::num::NonZeroU64;
         let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 1)]);
         let connection = registry.get_endpoint(endpoint(1, 1)).unwrap().connection_id;

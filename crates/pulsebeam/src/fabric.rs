@@ -38,10 +38,8 @@ use crate::cluster::fabric::{
     edge::Audience,
     routing::{PublisherPicture, PublishingEdge},
 };
-use crate::{
-    control::native::handoff::ExecutionGuard,
-    entity::{ConnectionId, PublicationKey},
-};
+use crate::entity::{ConnectionId, PublicationKey};
+use pulsebeam_core::fabric::cutoff::Guard;
 use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
 use subscriber::Subscriber as Grant;
 use target_demand::{PictureChain, Viewer};
@@ -1417,7 +1415,7 @@ pub(crate) struct EndpointOwner {
 #[derive(Clone)]
 pub(crate) enum EndpointGrant {
     Fixed(pulsebeam_core::auth::AuthorizationExpiry),
-    Renewable(ExecutionGuard),
+    Renewable(Guard),
 }
 
 impl EndpointGrant {
@@ -1426,11 +1424,10 @@ impl EndpointGrant {
     }
 
     fn current(&self, unix_now: u64) -> bool {
-        let expiry = match self {
-            Self::Fixed(expiry) => *expiry,
-            Self::Renewable(guard) => guard.expiry(),
-        };
-        !self.stopped() && !expiry.is_expired_at(unix_now)
+        match self {
+            Self::Fixed(expiry) => !expiry.is_expired_at(unix_now),
+            Self::Renewable(guard) => guard.current(unix_now),
+        }
     }
 }
 

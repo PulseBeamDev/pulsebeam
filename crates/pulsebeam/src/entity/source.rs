@@ -2,9 +2,9 @@
 use super::{ParticipantId, ProjectId, ProjectRoomKey, PublicationKey, RoomId, TrackId, TrackKind};
 use crate::cluster::fabric::{
     edge::{Grant, Publication, Target},
-    interest::{Selector, matches_segments},
     routing::{Input, InterestScope},
 };
+use pulsebeam_core::fabric::selector::{Selector, matches_segments};
 use pulsebeam_core::{
     auth::grants::{Action, GrantSet, TrackFilter, TrackKind as GrantKind},
     fabric::Profile,

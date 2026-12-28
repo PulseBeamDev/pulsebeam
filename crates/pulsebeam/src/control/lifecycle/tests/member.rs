@@ -2,7 +2,6 @@ use super::*;
 use crate::{
     cluster::fabric::{
         edge::{Change, Grant as EdgeGrant},
-        interest::Selector,
         provision::{Event, Id},
         routing::Output,
         session::fixture::loopback_pair,
@@ -10,6 +9,7 @@ use crate::{
     entity::{SourceName, TrackPattern, TrackScope},
     fabric::{Control, Import, Packet, subscriber::Subscriber},
 };
+use pulsebeam_core::fabric::selector::Selector;
 use pulsebeam_core::fabric::{FabricPacket, Header, Profile};
 use pulsebeam_runtime::{
     rt::ManagedService,

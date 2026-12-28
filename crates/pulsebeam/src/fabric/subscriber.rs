@@ -1,8 +1,8 @@
 use crate::cluster::fabric::{
     edge::{Grant, Publication},
-    interest::Selector,
     provision::{InterestLease, LocalSubscription, PreparedInterest, Registrar, Registration},
 };
+use pulsebeam_core::fabric::selector::Selector;
 use std::{
     cell::{Cell, OnceCell},
     collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},

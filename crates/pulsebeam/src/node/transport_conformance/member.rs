@@ -1,11 +1,11 @@
 use super::*;
 use crate::cluster::fabric::{
     edge::{Change, Grant},
-    interest::Selector,
     provision::{Event, Id},
     routing::{Input, Output},
     session::fixture::loopback_pair,
 };
+use pulsebeam_core::fabric::selector::Selector;
 use pulsebeam_core::{
     auth::{
         DEVELOPMENT_API_KEY_ID, DEVELOPMENT_API_PUBLIC_KEY, DEVELOPMENT_PROJECT_ID,

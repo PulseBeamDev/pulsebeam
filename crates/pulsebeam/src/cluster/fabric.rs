@@ -3,6 +3,7 @@
 use std::num::{NonZeroU16, NonZeroU64};
 
 use prost::Message;
+use pulsebeam_core::fabric::selector::{Selector, valid_name, valid_namespace};
 use pulsebeam_core::{fabric::canonical::Budget, identity::PublicationId};
 
 pub mod declaration;
@@ -40,6 +41,10 @@ fn publication_id(bytes: &[u8]) -> Option<PublicationId> {
 }
 
 impl Declare {
+    fn matches(&self, selector: &Selector) -> bool {
+        selector.matches(&self.namespace_id, &self.key, &self.publication_id)
+    }
+
     fn validate(&self) -> Result<PublicationId, Error> {
         if self.declaration_id == 0
             || self.origin == 0
@@ -70,24 +75,6 @@ impl Links {
         .then_some(())
         .ok_or(Error::InvalidLinks)
     }
-}
-
-fn valid_namespace(namespace: &str) -> bool {
-    (1..=128).contains(&namespace.len()) && !namespace.contains('\0')
-}
-
-fn valid_name(namespace: &str, key: &str, expression: bool) -> bool {
-    valid_namespace(namespace)
-        && (1..=1024).contains(&key.len())
-        && !key.contains('\0')
-        && key.split('/').all(|part| {
-            !part.is_empty()
-                && if expression {
-                    part == "**" || !part.contains("**")
-                } else {
-                    !part.contains('*')
-                }
-        })
 }
 
 // Only record-local constraints belong here. The session owner checks the
