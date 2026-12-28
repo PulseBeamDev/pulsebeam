@@ -66,27 +66,22 @@ impl WirePeer {
         }
     }
 
-    pub(super) async fn current_ownership(
+    pub(in crate::tests) async fn current_session(
         &mut self,
-        require_successor: bool,
-    ) -> anyhow::Result<wire::ControlOwnershipResult> {
-        let request = datagram::encode_ownership_request(
-            &wire::ControlOwnershipRequest { request: 1 },
+    ) -> anyhow::Result<wire::ControlSessionResult> {
+        let request = datagram::encode_session_request(
+            &wire::ControlSessionRequest { request: 1 },
             MAX_CONTROL_BYTES,
         )
         .map_err(|err| anyhow::anyhow!("ownership request: {err:?}"))?;
         tokio::time::timeout(
             Duration::from_secs(1),
             self.exchange(&request, |payload| {
-                let Ok(result) = datagram::decode_ownership_result(payload, MAX_CONTROL_BYTES)
-                else {
+                let Ok(result) = datagram::decode_session_result(payload, MAX_CONTROL_BYTES) else {
                     return Ok(None);
                 };
                 anyhow::ensure!(result.closed.is_none(), "terminal ownership result");
-                Ok((result.request == 1
-                    && result.authorization.is_some()
-                    && (!require_successor || result.successor.is_some()))
-                .then_some(result))
+                Ok((result.request == 1 && result.authorization.is_some()).then_some(result))
             }),
         )
         .await

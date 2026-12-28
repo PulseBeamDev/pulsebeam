@@ -32,7 +32,6 @@ pub(in crate::control) struct StateProtocolHandler {
     pub(in crate::control) room: Option<RoomId>,
     pub(in crate::control) model: NativeSession,
     pub(in crate::control) handoff: ControllerHandoff,
-    pub(in crate::control) successor_refresh: Option<pulsebeam_runtime::time::Instant>,
     terminal_datagram_queued: bool,
     capabilities: Option<wire::RtpCapabilities>,
     compiler: Option<pulsebeam_rtc::RtpBindingCompiler>,
@@ -126,7 +125,6 @@ impl StateProtocolHandler {
                 resources.profiles.carrier(),
             ),
             handoff,
-            successor_refresh: None,
             terminal_datagram_queued: false,
             capabilities,
             compiler: None,
@@ -181,16 +179,16 @@ impl StateProtocolHandler {
                 }
                 return Ok(());
             }
-            Request::Ownership(request) => {
-                let result = wire::ControlOwnershipResult {
+            Request::Session(request) if carrier == ResourceCarrier::Web => {
+                let result = wire::ControlSessionResult {
                     request: request.request,
-                    successor: self.model.current_successor_receipt(unix_now).cloned(),
-                    authorization: (carrier == ResourceCarrier::Web)
-                        .then(|| self.model.session_state()?.authorization)
-                        .flatten(),
+                    authorization: self
+                        .model
+                        .session_state()
+                        .and_then(|state| state.authorization),
                     closed: None,
                 };
-                self.send_response(datagram::encode_ownership_result(&result, budget));
+                self.send_response(datagram::encode_session_result(&result, budget));
                 return Ok(());
             }
             Request::Resource(request) => request,
@@ -454,14 +452,13 @@ impl StateProtocolHandler {
                 .session_state()
                 .filter(|session| session.closed.is_some())
         {
-            let result = wire::ControlOwnershipResult {
+            let result = wire::ControlSessionResult {
                 request: 0,
-                successor: None,
                 authorization: session.authorization,
                 closed: session.closed,
             };
             self.terminal_datagram_queued =
-                datagram::encode_ownership_result(&result, datagram::MAX_CONTROL_BYTES)
+                datagram::encode_session_result(&result, datagram::MAX_CONTROL_BYTES)
                     .is_ok_and(|bytes| self.handoff.output_datagram(bytes));
         }
         Ok(())

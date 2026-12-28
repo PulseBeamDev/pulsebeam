@@ -364,8 +364,8 @@ BASE_WITNESSES = {
         r"transport-transitions\.json",
     )),
 
-    "//crates/pulsebeam-simulator:admission_refinement": ("simulation/tlc", (
-        r"owner-witness\.json", r"model-trace\.json", r"rtc-install-witness\.json", r"native-install-witness\.json",
+    "//crates/pulsebeam-simulator:admission_refinement": ("simulation", (
+        r"libwebrtc-install-witness\.json", r"rtc-install-witness\.json", r"native-install-witness\.json",
     )),
     "//apps/meet:bombadil_contract": ("bombadil", (r"lobby\.json", r"inverted\.json", r"missing-premise\.json")),
     "//agents/pulsebeam-agent-web:web_runtime_browser": ("browser", ()),

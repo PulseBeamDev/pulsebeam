@@ -12,16 +12,16 @@ fn parallel_encoders_do_not_replace_the_selected_source_without_a_switch() {
             participant: ParticipantId::new("publisher").unwrap(),
         },
         issuer: trust.issuer(),
-        rank: ClaimRank::root(ConnectionId::new()),
+        connection: ConnectionId::new(),
         authorization: 1,
         expires_at: 130,
     };
     let primary = Source {
         node: owner.issuer.node,
         generation: owner.issuer.incarnation,
-        connection: owner.rank.connection(),
+        connection: owner.connection,
         publication: crate::entity::fixture_publication(
-            owner.rank.connection(),
+            owner.connection,
             TrackKind::Video,
             "camera",
         ),
@@ -105,14 +105,14 @@ fn parallel_encoders_do_not_replace_the_selected_source_without_a_switch() {
 #[test]
 fn grant_matches_only_the_live_owner_and_exact_encoder() {
     let mut rng = pulsebeam_runtime::rand::seeded_rng(37);
-    let mut trust = StandaloneTrust::new(&mut rng);
+    let trust = StandaloneTrust::new(&mut rng);
     let owner = Owner {
         endpoint: EndpointKey {
             room: ProjectRoomKey::fixture(RoomId::new("main").unwrap()),
             participant: ParticipantId::new("publisher").unwrap(),
         },
         issuer: trust.issuer(),
-        rank: ClaimRank::root(ConnectionId::new()),
+        connection: ConnectionId::new(),
         authorization: 1,
         expires_at: 125,
     };
@@ -168,12 +168,12 @@ fn grant_matches_only_the_live_owner_and_exact_encoder() {
             Err(Error::Invalid)
         );
     }
-    let successor = Owner {
-        rank: owner.rank.successor(ConnectionId::new()).unwrap(),
+    let other = Owner {
+        connection: ConnectionId::new(),
         ..owner
     };
     assert_eq!(
-        successor.validate(&trust, source, grant, 119),
+        other.validate(&trust, source, grant, 119),
         Err(Error::Invalid)
     );
     let other_room = Owner {
@@ -205,17 +205,5 @@ fn grant_matches_only_the_live_owner_and_exact_encoder() {
     assert!(matches!(
         owner.issue(&restart, source, 120, 119),
         Err(Error::NoAuthority)
-    ));
-    trust
-        .record_issuance(owner.endpoint, owner.rank, 125, 100)
-        .unwrap();
-    trust.retire(owner.endpoint, owner.rank);
-    assert_eq!(
-        owner.validate(&trust, source, grant, 119),
-        Err(Error::Retired)
-    );
-    assert!(matches!(
-        owner.issue(&trust, source, 120, 119),
-        Err(Error::Retired)
     ));
 }

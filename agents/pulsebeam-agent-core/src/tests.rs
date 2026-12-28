@@ -4042,15 +4042,14 @@ fn malformed_close_is_ignored_and_terminal_failure_fences_a_pending_renewal() {
     let before = agent.snapshot().clone();
     assert_eq!(before.video_mapping[&4].id, "video-track");
     assert_eq!(before.accepted_credential_revision, Some(0));
-    let mut invalid = state::datagram::encode_ownership_result(
-        &state::ControlOwnershipResult {
+    let mut invalid = state::datagram::encode_session_result(
+        &state::ControlSessionResult {
             request: 0,
             authorization: Some(state::Authorization {
                 revision: 2,
                 expires_at_unix_seconds: 10002,
             }),
             closed: Some(state::CloseReason::ParticipantReplaced.into()),
-            successor: None,
         },
         state::datagram::MAX_CONTROL_BYTES,
     )

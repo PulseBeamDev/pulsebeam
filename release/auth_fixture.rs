@@ -23,7 +23,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             room: args.next().ok_or("missing room")?,
             association,
             capabilities: attempt.capabilities().clone(),
-            successor_receipt: None,
         };
         offer.validate()?;
         println!("{}", serde_json::to_string(&offer)?);

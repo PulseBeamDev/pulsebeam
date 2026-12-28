@@ -64,7 +64,7 @@ async fn connect_in_room(
         address,
         subject,
         room,
-        None,
+        1,
         bootstrap,
         |session, peer| {
             let id = if dd {

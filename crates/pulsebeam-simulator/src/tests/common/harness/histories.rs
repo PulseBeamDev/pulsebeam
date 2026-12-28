@@ -333,8 +333,7 @@ impl Transition {
         let previous = self.bindings.iter().rev().find(|bound| bound.name == who);
         let previous_admission = previous.and_then(|bound| bound.expected.connection);
         if let Some(bound) = previous.filter(|bound| bound.crashed) {
-            // A rebuilt SDK has no successor receipt after a crash. Start a new
-            // root only once an independent client sees the old owner retire.
+            // Prove crash retirement independently before reusing the name.
             let id = bound.expected.id.as_str().to_owned();
             let deadline =
                 bound.retired.context("crashed owner not retired")? + CRASH_RETIREMENT_BUDGET;

@@ -325,7 +325,6 @@ impl AdmissionCommand {
         key: uuid::Uuid,
         base_path: axum::http::HeaderValue,
         binding: ownership::RequestBinding,
-        successor_receipt: Option<Vec<u8>>,
         reply: OwnedReply,
     ) -> Self {
         Self(Box::new(OwnedCreateCommand {
@@ -334,7 +333,6 @@ impl AdmissionCommand {
                 key: ownership::AttemptId(key),
                 binding,
                 base_path,
-                successor_receipt,
             },
             reply,
         }))
@@ -407,8 +405,6 @@ pub enum ControllerError {
     AuthorizationExpired,
     #[error("native connection grant is gone")]
     GrantGone,
-    #[error("joined recovery is no longer available")]
-    RecoveryUnavailable,
     #[error("authorization cannot replace this connection grant")]
     AuthorizationRejected,
     #[error("authorization precondition does not match")]
@@ -471,7 +467,7 @@ struct PendingMaterialization {
     control: EndpointControl,
     ack: Option<oneshot::Receiver<ownership::Incarnation>>,
     participant: ParticipantId,
-    claim: ownership::ClaimRank,
+    claim: ConnectionId,
     authorization: AuthorizationLease,
     profile: SignalingProtocol,
     transport: crate::SocketBinding,
@@ -495,7 +491,6 @@ enum StagedAnswer {
 struct OwnedMaterialization {
     ticket: ownership::Ticket,
     image: creation::Image,
-    successor_receipt: Option<Vec<u8>>,
 }
 
 enum MaterializationSuccess {
@@ -505,7 +500,7 @@ enum MaterializationSuccess {
 
 impl PendingMaterialization {
     fn connection_id(&self) -> ConnectionId {
-        self.claim.connection()
+        self.claim
     }
 
     fn endpoint(&self) -> Option<EndpointKey> {
@@ -525,7 +520,6 @@ struct OwnershipAttempt {
     key: ownership::AttemptId,
     binding: ownership::RequestBinding,
     base_path: axum::http::HeaderValue,
-    successor_receipt: Option<Vec<u8>>,
 }
 
 impl PendingMaterialization {
@@ -1122,7 +1116,6 @@ impl ControllerActor {
         let OwnershipAttempt {
             key,
             binding,
-            successor_receipt,
             base_path,
         } = attempt;
         let OwnedRtcCreate {
@@ -1156,16 +1149,11 @@ impl ControllerActor {
             ownership::Admission::Start(prepared) => prepared,
         };
         let endpoint = endpoint_for_authorization(&lease.authority);
-        let claim = self.admission_claim(
-            endpoint,
-            state.connection_id,
-            successor_receipt.as_deref(),
-            wall_now,
-        )?;
+        let claim = state.connection_id;
         if let Some(endpoint) =
             endpoint.filter(|&endpoint| !self.can_install_connection(endpoint, claim))
         {
-            if self.reserved_handoff_connection(endpoint) == Some(claim.connection()) {
+            if self.reserved_handoff_connection(endpoint) == Some(claim) {
                 // The durable handoff can arrive before peer views reflect the predecessor cutoff.
                 return Err(ownership::Error::QuiescencePending.into());
             }
@@ -1187,7 +1175,6 @@ impl ControllerActor {
             OwnedBootstrap::Web(offer) => self.begin_web_participant(state, offer),
             OwnedBootstrap::Native(request) => self.begin_native_participant(state, *request),
         }?;
-        pending.claim = claim;
         let image = match pending.creation_response(&base_path) {
             Ok(image) => image,
             Err(error) => {
@@ -1228,100 +1215,11 @@ impl ControllerActor {
         pending.owned = Some(OwnedMaterialization {
             ticket: ticket.clone(),
             image,
-            successor_receipt,
         });
         if let Some(endpoint) = handoff_target {
             self.publisher_handoffs.consume_target(endpoint);
         }
         Ok(OwnedPreparation::Start(ticket, Box::new(pending)))
-    }
-
-    fn admission_claim(
-        &self,
-        endpoint: Option<EndpointKey>,
-        connection: ConnectionId,
-        successor: Option<&[u8]>,
-        wall_now: SystemTime,
-    ) -> Result<ownership::ClaimRank, OwnedAdmissionError> {
-        if let Some(receipt) = successor {
-            return self.successor_rank(receipt, endpoint, connection, wall_now);
-        }
-        Ok(ownership::ClaimRank::root(connection))
-    }
-
-    fn successor_rank(
-        &self,
-        proof: &[u8],
-        endpoint: Option<EndpointKey>,
-        connection: ConnectionId,
-        wall_now: SystemTime,
-    ) -> Result<ownership::ClaimRank, OwnedAdmissionError> {
-        use ownership::receipt::Error;
-        let endpoint = endpoint.ok_or(ownership::Error::InvalidReceipt)?;
-        let trust = self
-            .receipt_trust
-            .as_deref()
-            .ok_or(ControllerError::ServiceUnavailable)?;
-        let now = wall_now
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let predecessor = ownership::receipt::validate_predecessor(trust, proof, endpoint, now)
-            .map_err(|error| -> OwnedAdmissionError {
-                match error {
-                    Error::Invalid | Error::Scope => ownership::Error::InvalidReceipt.into(),
-                    Error::Unfresh => ControllerError::ServiceUnavailable.into(),
-                    Error::Expired | Error::NoAuthority => {
-                        ControllerError::RecoveryUnavailable.into()
-                    }
-                    Error::Retired => ownership::Error::Replaced.into(),
-                }
-            })?;
-        if self
-            .core
-            .registry
-            .get_endpoint(endpoint)
-            .is_some_and(|current| {
-                current.connection_id != predecessor.connection()
-                    || current.claim != Some(predecessor)
-            })
-        {
-            return Err(ControllerError::Superseded.into());
-        }
-        predecessor
-            .successor(connection)
-            .ok_or_else(|| ownership::Error::InvalidReceipt.into())
-    }
-
-    fn validate_pending_successor(
-        &self,
-        pending: &PendingMaterialization,
-        owned: Option<&OwnedMaterialization>,
-        wall_now: SystemTime,
-    ) -> Result<(), ControllerError> {
-        if owned.is_some()
-            && !self
-                .receipt_trust
-                .as_ref()
-                .is_some_and(ownership::receipt::Authority::ready)
-        {
-            return Err(ControllerError::ServiceUnavailable);
-        }
-        let Some(proof) = owned.and_then(|owned| owned.successor_receipt.as_deref()) else {
-            return Ok(());
-        };
-        match self.successor_rank(proof, pending.endpoint(), pending.connection_id(), wall_now) {
-            Ok(rank) => ownership::install::confirm_rank(
-                rank,
-                pending.claim,
-                ControllerError::RecoveryUnavailable,
-            ),
-            Err(OwnedAdmissionError::Authority(ownership::Error::Replaced)) => {
-                Err(ControllerError::Superseded)
-            }
-            Err(OwnedAdmissionError::Request(error)) => Err(error),
-            _ => Err(ControllerError::RecoveryUnavailable),
-        }
     }
 
     fn submit_materialization(
@@ -1531,7 +1429,16 @@ impl ControllerActor {
         {
             Err(ControllerError::Superseded)
         } else {
-            self.validate_pending_successor(&pending, owned.as_ref(), wall_now)
+            if owned.is_some()
+                && !self
+                    .receipt_trust
+                    .as_ref()
+                    .is_some_and(ownership::receipt::Authority::ready)
+            {
+                Err(ControllerError::ServiceUnavailable)
+            } else {
+                Ok(())
+            }
         };
         metrics::histogram!("control_materialization_wait_us")
             .record(started.elapsed().as_micros() as f64);
@@ -1672,11 +1579,7 @@ impl ControllerActor {
             .registry
             .get_incarnation(track.origin, connection)
             .is_some_and(|owner| {
-                owner.endpoint() == Some(endpoint)
-                    && track.connection_id == connection
-                    && owner
-                        .claim
-                        .is_none_or(|rank| !self.peer_lineage_retired(endpoint, rank))
+                owner.endpoint() == Some(endpoint) && track.connection_id == connection
             })
     }
 
@@ -2559,7 +2462,7 @@ impl ControllerActor {
             }),
             ack: Some(ack_rx),
             participant: participant_id,
-            claim: ownership::ClaimRank::root(connection_id),
+            claim: connection_id,
             authorization: state.authorization,
             profile,
             transport: address,
@@ -2717,12 +2620,12 @@ impl ControllerActor {
             EndpointControl,
             pulsebeam_app::owner::Owner,
         ),
-        claim: ownership::ClaimRank,
+        claim: ConnectionId,
         authorization: AuthorizationLease,
         profile: SignalingProtocol,
         wall_now: SystemTime,
     ) -> Result<(), ControllerError> {
-        let connection_id = claim.connection();
+        let connection_id = claim;
         if !authorization.matches_endpoint(room, participant_id)
             || !authorization.allows_current_room()
         {
@@ -2778,22 +2681,17 @@ impl ControllerActor {
         log::credential_event(true, project, jti, connection_id);
     }
 
-    fn can_install_connection(&self, endpoint: EndpointKey, claim: ownership::ClaimRank) -> bool {
-        if self
-            .core
-            .registry
-            .get_connection(claim.connection())
-            .is_some()
-        {
+    fn can_install_connection(&self, endpoint: EndpointKey, claim: ConnectionId) -> bool {
+        if self.core.registry.get_connection(claim).is_some() {
             return false;
         }
         if let Some(ownership::receipt::Authority::Provisioned(trust)) = &self.receipt_trust {
             use ownership::receipt::PeerTrust as _;
-            if !self.handoff_permits(endpoint, trust.issuer(), claim.connection()) {
+            if !self.handoff_permits(endpoint, trust.issuer(), claim) {
                 return false;
             }
             let now = Instant::now();
-            if !self.check_provisioned_claim_views(trust, now, Some(claim.connection())) {
+            if !self.check_provisioned_claim_views(trust, now, Some(claim)) {
                 return false;
             }
             if self.local_handoff_target(endpoint).is_some() {
@@ -2882,7 +2780,8 @@ impl ControllerActor {
                 connection: meta.connection_id,
                 transport: meta.transport,
             },
-            meta.endpoint().zip(meta.claim),
+            meta.endpoint()
+                .map(|endpoint| (endpoint, meta.connection_id)),
         );
         let native = self.retire_native_connection(meta.connection_id);
         self.authorization_expiries
@@ -3088,7 +2987,7 @@ mod replacement_tests {
                     EndpointControl::pair().0,
                     authorization.bind_owner(connection_id).unwrap(),
                 ),
-                ownership::ClaimRank::root(connection_id),
+                connection_id,
                 authorization,
                 profile,
                 wall_now,
@@ -3136,7 +3035,7 @@ mod replacement_tests {
                 .open(boot.node_id(), NonZeroU64::new(boot.generation()).unwrap())
                 .unwrap();
             let fact = EndpointFact {
-                claim: ownership::ClaimRank::root(meta.connection_id),
+                claim: meta.connection_id,
                 publications: Box::new([PublicationFact::from_track(track).unwrap()]),
             };
             owner
@@ -3835,7 +3734,7 @@ mod replacement_tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn revoking_one_connection_preserves_terminal_output_until_bounded_teardown() {
-        use pulsebeam_proto::state::{ControlOwnershipRequest, datagram};
+        use pulsebeam_proto::state::{ControlSessionRequest, datagram};
         for (blocked, revoke_join) in [(true, false), (false, false), (true, true), (false, true)] {
             let mut actor = actor();
             let participant = crate::entity::fixture_participant_id();
@@ -3894,8 +3793,8 @@ mod replacement_tests {
             );
             assert!(
                 endpoint.input_datagram(
-                    &datagram::encode_ownership_request(
-                        &ControlOwnershipRequest { request: 1 },
+                    &datagram::encode_session_request(
+                        &ControlSessionRequest { request: 1 },
                         datagram::MAX_CONTROL_BYTES
                     )
                     .unwrap()
@@ -3905,8 +3804,7 @@ mod replacement_tests {
             if !blocked {
                 let initial = endpoint.output_datagram().unwrap();
                 let result =
-                    datagram::decode_ownership_result(&initial, datagram::MAX_CONTROL_BYTES)
-                        .unwrap();
+                    datagram::decode_session_result(&initial, datagram::MAX_CONTROL_BYTES).unwrap();
                 assert_eq!((result.request, result.closed), (1, None));
             }
             let source = permissions::source(
@@ -4038,7 +3936,7 @@ mod replacement_tests {
                 .output_datagram()
                 .expect("terminal ownership result");
             let result =
-                datagram::decode_ownership_result(&terminal, datagram::MAX_CONTROL_BYTES).unwrap();
+                datagram::decode_session_result(&terminal, datagram::MAX_CONTROL_BYTES).unwrap();
             assert_eq!((result.request, result.closed), (0, Some(reason as i32)));
             assert!(endpoint.output_datagram().is_none());
             actor.service_native_connections();
@@ -4182,9 +4080,7 @@ mod replacement_tests {
                     command: None,
                     ack: None,
                     participant,
-                    claim: ownership::ClaimRank::root(connection_id(
-                        u8::try_from(index + 1).unwrap(),
-                    )),
+                    claim: connection_id(u8::try_from(index + 1).unwrap()),
                     authorization: AuthorizationLease::from_verified(
                         principals[index].clone().authorize_room(room_id).unwrap(),
                         wall,
@@ -4699,7 +4595,7 @@ mod replacement_tests {
                 ack: Some(received),
                 participant,
 
-                claim: ownership::ClaimRank::root(connection),
+                claim: connection,
                 authorization: lease,
                 profile: SignalingProtocol::State,
                 transport,
@@ -4713,7 +4609,6 @@ mod replacement_tests {
                 owned: Some(OwnedMaterialization {
                     ticket: old_ticket.clone(),
                     image: creation::Image::fixture(Vec::new()),
-                    successor_receipt: None,
                 }),
             },
             reply: MaterializationReply::Create(reply),
@@ -4764,36 +4659,24 @@ mod replacement_tests {
         let one = uuid::Uuid::from_u128(2);
         let two = uuid::Uuid::from_u128(3);
         let wall_now = SystemTime::now();
-        let attempt = |key, receipt| OwnershipAttempt {
+        let attempt = |key| OwnershipAttempt {
             key: ownership::AttemptId(key),
             base_path: axum::http::HeaderValue::from_static("/api/v1"),
-            successor_receipt: receipt,
             binding: ownership::RequestBinding::for_native(offer.as_bytes(), "next credential")
                 .unwrap(),
         };
         actor.set_ownership_mode(OwnershipMode::Unavailable);
         assert!(matches!(
-            actor.begin_owned_create(
-                message(connection_id(3), &offer),
-                attempt(one, None),
-                wall_now
-            ),
+            actor.begin_owned_create(message(connection_id(3), &offer), attempt(one), wall_now),
             Err(OwnedAdmissionError::Request(
                 ControllerError::ServiceUnavailable
             ))
         ));
         actor.set_ownership_mode(OwnershipMode::Standalone);
-        let replacement = |key| attempt(key, None);
+        let replacement = attempt;
         let create = |message, key, reply| {
             let request = replacement(key);
-            AdmissionCommand::create_http(
-                message,
-                key,
-                request.base_path,
-                request.binding,
-                request.successor_receipt,
-                reply,
-            )
+            AdmissionCommand::create_http(message, key, request.base_path, request.binding, reply)
         };
         assert!(matches!(
             actor.begin_owned_create(
@@ -6436,135 +6319,6 @@ mod replacement_tests {
         assert!(endpoint.grant_update().is_none());
     }
 
-    #[test]
-    fn a_receipt_for_an_earlier_incarnation_cannot_replace_its_live_successor() {
-        use ownership::{ClaimRank, receipt};
-
-        let mut actor = actor();
-        actor.set_ownership_mode(OwnershipMode::Standalone);
-        let wall = UNIX_EPOCH + Duration::from_secs(1000);
-        let now = pulsebeam_runtime::time::Instant::now();
-        let room = RoomId::new("successor").unwrap();
-        let participant = ParticipantId::new("alice").unwrap();
-        let lease = authorization_lease(2000, wall, now, room.as_str(), room, participant);
-        let endpoint = EndpointKey {
-            room: ProjectRoomKey {
-                project: lease.authority.project_id,
-                room,
-            },
-            participant,
-        };
-        let predecessor = ClaimRank::root(connection_id(1));
-        let trust = actor.receipt_trust.as_deref_mut().unwrap();
-        let first = receipt::issue_accepted(trust, endpoint, predecessor, 1000).unwrap();
-        let successor = actor
-            .successor_rank(&first.proof, Some(endpoint), connection_id(2), wall)
-            .unwrap();
-        let socket = SocketId::new(0);
-        let transport = actor.core.reserve_transport(socket);
-        actor
-            .commit_candidate(
-                participant,
-                endpoint.room,
-                (
-                    transport,
-                    EndpointControl::pair().0,
-                    lease.bind_owner(successor.connection()).unwrap(),
-                ),
-                successor,
-                lease,
-                SignalingProtocol::State,
-                wall,
-            )
-            .unwrap();
-
-        assert!(matches!(
-            actor.successor_rank(&first.proof, Some(endpoint), connection_id(3), wall),
-            Err(OwnedAdmissionError::Request(ControllerError::Superseded))
-        ));
-        let trust = actor.receipt_trust.as_deref_mut().unwrap();
-        let second = receipt::issue_accepted(trust, endpoint, successor, 1000).unwrap();
-        assert_eq!(
-            actor
-                .successor_rank(&second.proof, Some(endpoint), connection_id(3), wall)
-                .unwrap(),
-            successor.successor(connection_id(3)).unwrap()
-        );
-    }
-
-    #[test]
-    fn remote_receipt_needs_a_bound_request_and_fresh_authority() {
-        use ownership::{Error, RequestBinding, receipt::tests::offline_issuer_fixture};
-
-        let now = pulsebeam_runtime::time::Instant::now();
-        let wall_now = UNIX_EPOCH + Duration::from_secs(1000);
-        let room = RoomId::new("offline-issuer").unwrap();
-        let participant = ParticipantId::new("alice").unwrap();
-        let lease = authorization_lease(2000, wall_now, now, room.as_str(), room, participant);
-        let endpoint = EndpointKey {
-            room: ProjectRoomKey {
-                project: lease.authority.project_id,
-                room,
-            },
-            participant,
-        };
-        let predecessor = ownership::ClaimRank::root(connection_id(10));
-        let candidate = connection_id(1);
-        let (receipt, receiving_trust) = offline_issuer_fixture(endpoint, predecessor, 1000, 1030);
-        let mut receiver = actor();
-        receiver.ownership_entropy = pulsebeam_runtime::rand::seeded_rng(43);
-        receiver.receipt_trust = Some(ownership::receipt::Authority::Local(receiving_trust));
-        receiver.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
-            "127.0.0.1:6000".parse().unwrap(),
-        )]);
-        let receiver_attempt = ownership::AttemptId(uuid::Uuid::from_u128(1));
-        let (_, offer) = crate::control::negotiator::application_only_test_connection_and_offer();
-        let message = || OwnedRtcCreate {
-            state: ParticipantState {
-                connection_id: candidate,
-                authorization: lease.clone(),
-            },
-            bootstrap: OwnedBootstrap::Web(Negotiator::parse_webrtc_offer(offer.clone()).unwrap()),
-        };
-        let attempt = |key, body: &[u8]| OwnershipAttempt {
-            key,
-            binding: RequestBinding::for_native(body, "credential").unwrap(),
-            base_path: axum::http::HeaderValue::from_static("/api/v1"),
-            successor_receipt: Some(receipt.proof.clone()),
-        };
-        let mut invalid = attempt(receiver_attempt, b"request");
-        invalid.successor_receipt = Some(Vec::new());
-        assert!(matches!(
-            receiver.begin_owned_create(message(), invalid, wall_now),
-            Err(OwnedAdmissionError::Authority(Error::InvalidReceipt))
-        ));
-        let OwnedPreparation::Start(_, pending) = receiver
-            .begin_owned_create(message(), attempt(receiver_attempt, b"request"), wall_now)
-            .unwrap()
-        else {
-            panic!("the receiving node must reserve a distinct attempt");
-        };
-        assert_eq!(pending.claim, predecessor.successor(candidate).unwrap());
-        assert!(matches!(
-            receiver.begin_owned_create(
-                message(),
-                attempt(receiver_attempt, b"changed request"),
-                wall_now
-            ),
-            Err(OwnedAdmissionError::Authority(Error::ChangedAttempt))
-        ));
-        assert!(matches!(
-            receiver.validate_pending_successor(
-                &pending,
-                pending.owned.as_ref(),
-                wall_now + Duration::from_secs(31)
-            ),
-            Err(ControllerError::RecoveryUnavailable)
-        ));
-        assert!(receiver.core.registry.get_endpoint(endpoint).is_none());
-        receiver.discard_materialization(*pending, DeleteWaiters::new());
-    }
-
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn peer_snapshots_do_not_evict_either_same_name_owner() {
         use ownership::observations::Error;
@@ -7019,7 +6773,7 @@ mod replacement_tests {
             ack: None,
             participant: participant_id,
 
-            claim: ownership::ClaimRank::root(connection_id),
+            claim: connection_id,
             authorization: AuthorizationLease::fixture(
                 ProjectRoomKey::fixture(room_id).into(),
                 participant_id,
@@ -7117,7 +6871,7 @@ mod replacement_tests {
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn provisioned_handoff_waits_for_physical_cutoff_and_all_pinned_peers() {
         use ownership::{
-            Admission, ClaimRank, Incarnation, PrincipalKey, RequestBinding,
+            Admission, Incarnation, PrincipalKey, RequestBinding,
             receipt::{Authority, Issuer, epoch::Trust},
         };
         use pulsebeam_core::{auth::ApiSigningKey, identity::NodeId};
@@ -7225,7 +6979,7 @@ mod replacement_tests {
             connection,
             transport,
         };
-        let rank = ClaimRank::root(connection);
+        let rank = connection;
         let key = ownership::AttemptId(uuid::Uuid::from_u128(7));
         let principal = PrincipalKey::from_verified(&lease.authority).scoped(key);
         let request = RequestBinding::for_native(b"offer", "credential").unwrap();
@@ -7489,7 +7243,7 @@ mod replacement_tests {
             panic!("expected a grant, not queue admission")
         };
         assert_eq!(owner.endpoint, endpoint);
-        assert_eq!(owner.rank, rank);
+        assert_eq!(owner.connection, rank);
         assert!(actor.standby_outbox.is_empty());
         assert!(matches!(
             standby(
@@ -7546,7 +7300,7 @@ mod replacement_tests {
         );
         assert!(!committed.is_finished());
         assert_eq!(image(&actor).unwrap().claim, rank);
-        assert!(!actor.can_install_connection(endpoint, ClaimRank::root(connection_id(9))));
+        assert!(!actor.can_install_connection(endpoint, connection_id(9)));
         let target_origin = (remote.node, remote.incarnation);
         assert!(
             actor
@@ -7599,7 +7353,7 @@ mod replacement_tests {
                 .receive_publisher_handoff(session, Frame::decode(&offer).unwrap())
                 .is_none()
         );
-        let candidate = ClaimRank::root(target.connection);
+        let candidate = target.connection;
         assert!(!successor.can_install_connection(endpoint, candidate));
         assert!(
             successor
@@ -7629,7 +7383,7 @@ mod replacement_tests {
             .snapshot(remote_session, sequence, Box::new([]), now, deadline)
             .unwrap();
         assert_eq!(image(&actor).unwrap().claim, rank);
-        assert!(!actor.can_install_connection(endpoint, ClaimRank::root(connection_id(9))));
+        assert!(!actor.can_install_connection(endpoint, connection_id(9)));
         let retry = actor
             .publisher_handoffs
             .offer(target_origin, now + Duration::from_millis(250))
@@ -7671,7 +7425,7 @@ mod replacement_tests {
             .unwrap();
         let witness_origin = (witness_issuer.node, witness_issuer.incarnation);
         let witness_offer = actor.publisher_handoffs.offer(witness_origin, now).unwrap();
-        let ungranted = ClaimRank::root(connection_id(9));
+        let ungranted = connection_id(9);
         assert!(witness.can_install_connection(endpoint, ungranted));
         assert!(
             witness
@@ -7737,7 +7491,7 @@ mod replacement_tests {
                 domain: witness_issuer.trust_domain,
                 node: witness_issuer.node,
                 generation: witness_issuer.incarnation,
-                connection: ungranted.connection(),
+                connection: ungranted,
             }
         ));
         assert!(
@@ -7752,7 +7506,7 @@ mod replacement_tests {
         assert!(store.current(handoff.scope).unwrap() == Some(handoff));
         assert!(store.pending().is_none());
         assert!(successor.can_install_connection(endpoint, candidate));
-        assert!(!successor.can_install_connection(endpoint, ClaimRank::root(connection_id(9))));
+        assert!(!successor.can_install_connection(endpoint, connection_id(9)));
         successor.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
             "127.0.0.1:6000".parse().unwrap(),
         )]);
@@ -7779,7 +7533,6 @@ mod replacement_tests {
                     key: ownership::AttemptId(uuid::Uuid::from_u128(key)),
                     binding: RequestBinding::for_native(b"successor offer", "credential").unwrap(),
                     base_path: axum::http::HeaderValue::from_static("/api/v1"),
-                    successor_receipt: None,
                 },
                 wall_now,
             )
@@ -7815,7 +7568,6 @@ mod replacement_tests {
     #[test]
     fn remote_publication_does_not_block_an_independent_local_connection() {
         use ownership::{
-            ClaimRank,
             observations::EndpointFact,
             receipt::{Authority, Issuer, epoch::Trust},
         };
@@ -7846,9 +7598,9 @@ mod replacement_tests {
             room: ProjectRoomKey::fixture(RoomId::new("authority").unwrap()),
             participant: ParticipantId::new("publisher").unwrap(),
         };
-        let owner = ClaimRank::root(connection_id(1));
-        let ungranted = ClaimRank::root(connection_id(2));
-        let successor = owner.successor(connection_id(3)).unwrap();
+        let owner = connection_id(1);
+        let ungranted = connection_id(2);
+        let successor = connection_id(3);
         assert!(!actor.can_install_connection(endpoint, ungranted));
 
         let session = actor.peer_ownership.open(remote.node, epoch).unwrap();
@@ -7939,13 +7691,13 @@ mod replacement_tests {
                 domain: local.trust_domain,
                 node: local.node,
                 generation: epoch,
-                connection: owner.connection(),
+                connection: owner,
             },
             successor: Owner {
                 domain: remote.trust_domain,
                 node: remote.node,
                 generation: epoch,
-                connection: successor.connection(),
+                connection: successor,
             },
         };
         Store::open(directory.path())
@@ -7962,7 +7714,7 @@ mod replacement_tests {
             sequence: NonZeroU64::new(2).unwrap(),
             predecessor: transferred.successor,
             successor: Owner {
-                connection: ungranted.connection(),
+                connection: ungranted,
                 ..transferred.predecessor
             },
             ..transferred
@@ -7983,7 +7735,6 @@ mod replacement_tests {
     #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
     async fn standby_control_fences_selection_across_authenticated_lanes() {
         use crate::control::controller::ownership::{
-            ClaimRank,
             observations::{EndpointFact, PublicationFact},
             receipt::{
                 Error,
@@ -8024,7 +7775,7 @@ mod replacement_tests {
         let owner = Owner {
             endpoint,
             issuer,
-            rank: ClaimRank::root(connection),
+            connection,
             authorization: 1,
             expires_at: 120,
         };
@@ -8110,7 +7861,7 @@ mod replacement_tests {
                 Box::new([(
                     endpoint,
                     EndpointFact {
-                        claim: owner.rank,
+                        claim: owner.connection,
                         publications: Box::new([primary_publication]),
                     },
                 )]),
@@ -8128,7 +7879,7 @@ mod replacement_tests {
                         Box::new([(
                             endpoint,
                             EndpointFact {
-                                claim: ClaimRank::root(source.connection),
+                                claim: source.connection,
                                 publications: Box::new([fact]),
                             },
                         )]),
@@ -8318,7 +8069,7 @@ mod replacement_tests {
                 Box::new([(
                     encoder_endpoint,
                     EndpointFact {
-                        claim: ClaimRank::root(encoder),
+                        claim: encoder,
                         publications: Box::new([standby_publication]),
                     },
                 )]),
@@ -8355,7 +8106,7 @@ mod replacement_tests {
                 Box::new([(
                     encoder_endpoint,
                     EndpointFact {
-                        claim: ClaimRank::root(connection_id(3)),
+                        claim: connection_id(3),
                         publications: Box::new([]),
                     },
                 )]),
@@ -8403,7 +8154,7 @@ mod replacement_tests {
                 .endpoint(
                     authority_session,
                     endpoint,
-                    owner.rank.connection(),
+                    owner.connection,
                     runtime_now + Duration::from_secs(10)
                 )
                 .is_some()

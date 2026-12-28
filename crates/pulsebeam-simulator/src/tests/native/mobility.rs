@@ -1,6 +1,6 @@
 use super::*;
 use pulsebeam_agent_core::{FailureClass, HostEvent, HttpMethod, NativeEvent};
-use pulsebeam_proto::native::{AssociationRole, Bootstrap, Create, UdpAssociation};
+use pulsebeam_proto::native::{AssociationRole, Bootstrap, UdpAssociation};
 use pulsebeam_sim_net::net::UdpSocket;
 use pulsebeam_udp::{
     BindOptions, Capabilities, SendDatagram,
@@ -104,16 +104,14 @@ impl Signaling for Routes {
     async fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse> {
         let mut response = Placement.exchange(request).await?;
         if request.method == HttpMethod::Post && response.status == 201 {
-            let create: Create = serde_json::from_slice(&request.body)?;
             let attempt = self.accepted.get();
-            ensure!(attempt < 2 && create.successor_receipt.is_some() == (attempt == 1));
+            ensure!(attempt < 2);
             self.accepted.set(attempt + 1);
             let mut answer: Bootstrap = serde_json::from_slice(&response.body)?;
             tracing::info!(
                 target: "pulsebeam::admission_refinement",
                 event = "publisher_bootstrap",
                 candidate = %answer.connection_id,
-                successor = create.successor_receipt.is_some(),
             );
             if attempt == 0 {
                 let (ufrag, password, fingerprint, _) = answer.association.into_parameters();

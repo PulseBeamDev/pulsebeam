@@ -506,44 +506,6 @@ fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membership_on_
 }
 
 #[test]
-fn successor_receipt_updates_independently_of_grant_and_is_cleared_on_close() {
-    let mut session = NativeSession::new(NonZeroU64::MIN, NonZeroUsize::MIN, ResourceCarrier::Web);
-    let receipt = |value, expires| wire::SuccessorReceipt {
-        proof: vec![value],
-        expires_at_unix_seconds: expires,
-    };
-    session
-        .authorization(900, 1, ResourcePermissions::RoomBound)
-        .unwrap();
-    session.successor_receipt(receipt(1, 400)).unwrap();
-    session.successor_receipt(receipt(2, 460)).unwrap();
-    let state = session.session_state().unwrap();
-    assert_eq!(state.authorization.as_ref().unwrap().revision, 1);
-    assert!(state.successor_receipt.is_none());
-    assert_eq!(
-        session.current_successor_receipt(459),
-        Some(&receipt(2, 460))
-    );
-    assert!(session.current_successor_receipt(460).is_none());
-    session
-        .authorization(1200, 2, ResourcePermissions::RoomBound)
-        .unwrap();
-    assert_eq!(
-        session.current_successor_receipt(459),
-        Some(&receipt(2, 460))
-    );
-    session
-        .close(wire::CloseReason::ParticipantReplaced)
-        .unwrap();
-    assert!(session.session_state().unwrap().successor_receipt.is_none());
-    assert!(session.current_successor_receipt(459).is_none());
-    assert!(matches!(
-        session.successor_receipt(receipt(3, 520)),
-        Err(OutputError::InvalidObservation)
-    ));
-}
-
-#[test]
 fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_the_source() {
     use crate::entity::{ConnectionId, ParticipantId, RoomId, TrackKind};
     use crate::participant::policy::ResourceObservation;

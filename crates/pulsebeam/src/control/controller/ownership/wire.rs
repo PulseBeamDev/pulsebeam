@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, num::NonZeroU64};
 
 use super::{
-    ClaimRank,
     observations::{EndpointFact, Error, PublicationFact, Snapshot, validate_publications},
     receipt::epoch::Checkpoint,
 };
@@ -33,8 +32,6 @@ struct EndpointImage {
     project: ProjectId,
     room: RoomId,
     participant: ParticipantId,
-    root: ConnectionId,
-    position: u64,
     connection: ConnectionId,
     publications: Box<[PublicationImage]>,
 }
@@ -173,9 +170,7 @@ fn endpoint_images(snapshot: &Snapshot) -> Box<[EndpointImage]> {
             project: key.room.project,
             room: key.room.room,
             participant: key.participant,
-            root: fact.claim.root,
-            position: fact.claim.position,
-            connection: fact.claim.connection,
+            connection: fact.claim,
             publications: fact
                 .publications
                 .iter()
@@ -225,9 +220,6 @@ fn decode_endpoints(endpoints: Box<[EndpointImage]>) -> Result<Snapshot, Error> 
             if endpoint.publications.len() > MAX_PUBLICATIONS_PER_ORIGIN {
                 return Err(Error::Capacity);
             }
-            if (endpoint.position == 0) != (endpoint.root == endpoint.connection) {
-                return Err(Error::Invalid);
-            }
             Ok((
                 EndpointKey {
                     room: ProjectRoomKey {
@@ -237,11 +229,7 @@ fn decode_endpoints(endpoints: Box<[EndpointImage]>) -> Result<Snapshot, Error> 
                     participant: endpoint.participant,
                 },
                 EndpointFact {
-                    claim: ClaimRank {
-                        root: endpoint.root,
-                        position: endpoint.position,
-                        connection: endpoint.connection,
-                    },
+                    claim: endpoint.connection,
                     publications: endpoint
                         .publications
                         .into_vec()
@@ -262,7 +250,7 @@ fn validate(snapshot: &Snapshot) -> Result<(), Error> {
     }
     let mut endpoints = BTreeSet::new();
     for (key, fact) in snapshot {
-        if !endpoints.insert((*key, fact.claim.connection())) {
+        if !endpoints.insert((*key, fact.claim)) {
             return Err(Error::Invalid);
         }
     }
@@ -316,9 +304,7 @@ mod tests {
                 participant,
             },
             EndpointFact {
-                claim: ClaimRank::root(ConnectionId::new())
-                    .successor(ConnectionId::new())
-                    .unwrap(),
+                claim: ConnectionId::new(),
                 publications: Box::new([PublicationFact {
                     descriptor: Track {
                         room_id: room.to_string(),
@@ -383,15 +369,8 @@ mod tests {
         ));
     }
     #[test]
-    fn invalid_scope_or_rank_cannot_enter_a_peer_snapshot() {
+    fn invalid_scope_cannot_enter_a_peer_snapshot() {
         let mut snapshot = snapshot();
-        let data = encode_claims(NonZeroU64::MIN, authority(), &snapshot).unwrap();
-        let mut image: ClaimImage = serde_json::from_slice(&data).unwrap();
-        image.endpoints.first_mut().unwrap().position = 0;
-        assert!(matches!(
-            decode_claims(&serde_json::to_vec(&image).unwrap()),
-            Err(Error::Invalid)
-        ));
         snapshot.first_mut().unwrap().0.participant = ParticipantId::new("wrong").unwrap();
         assert_eq!(
             encode_claims(NonZeroU64::MIN, authority(), &snapshot),

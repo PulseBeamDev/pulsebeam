@@ -13,15 +13,13 @@ use prost::Message;
 use crate::catalog::MAX_CATALOG_CURSOR_BYTES;
 
 use super::{
-    CloseReason, ControlCatalogRequest, ControlCatalogResult, ControlIntent,
-    ControlOwnershipRequest, ControlOwnershipResult, ControlResult, ControlSelectorPageRequest,
-    ControlSelectorPageResult, ControlSourceLookupRequest, ControlSourceLookupResult, Failure,
+    CloseReason, ControlCatalogRequest, ControlCatalogResult, ControlIntent, ControlResult,
+    ControlSelectorPageRequest, ControlSelectorPageResult, ControlSessionRequest,
+    ControlSessionResult, ControlSourceLookupRequest, ControlSourceLookupResult, Failure,
     FailureCode, NativeRtpInstance, ResourceObservation, ResourceRefusal, ResourceRequest,
     ResourceSettings, WebRtpInstance, control_catalog_page, control_catalog_record,
     control_catalog_result, control_intent, control_result, resource_request, resource_settings,
-    validation::{
-        self, is_application_name, valid_successor_receipt, validate_participant, validate_track,
-    },
+    validation::{self, is_application_name, validate_participant, validate_track},
 };
 
 pub const MAX_CONTROL_BYTES: usize = 1024;
@@ -109,8 +107,8 @@ macro_rules! direction {
 direction!(Request {
     CATALOG_REQUEST => Catalog(ControlCatalogRequest), valid_catalog_request,
         encode_catalog_request, decode_catalog_request;
-    18 => Ownership(ControlOwnershipRequest), valid_ownership_request,
-        encode_ownership_request, decode_ownership_request;
+    57 => Session(ControlSessionRequest), valid_session_request,
+        encode_session_request, decode_session_request;
     22 => Resource(ResourceRequest), valid_resource_request,
         encode_resource_request, decode_resource_request;
     34 => SourceLookup(ControlSourceLookupRequest), valid_source_lookup_request,
@@ -123,8 +121,8 @@ direction!(Response {
     CATALOG_RESULT => Catalog(ControlCatalogResult), valid_catalog_result,
         encode_catalog_result, decode_catalog_result;
     // Terminal observations omit the zero request and start with authorization.
-    19 | 32 => Ownership(ControlOwnershipResult), valid_ownership_result,
-        encode_ownership_result, decode_ownership_result;
+    58 | 59 => Session(ControlSessionResult), valid_session_result,
+        encode_session_result, decode_session_result;
     26 => Observation(ResourceObservation), valid_resource_observation,
         encode_resource_observation, decode_resource_observation;
     28 => Refusal(ResourceRefusal), valid_resource_refusal,
@@ -135,7 +133,7 @@ direction!(Response {
         encode_selector_page_result, decode_selector_page_result;
 });
 
-fn valid_ownership_request(request: &ControlOwnershipRequest) -> bool {
+fn valid_session_request(request: &ControlSessionRequest) -> bool {
     request.request != 0
 }
 
@@ -307,13 +305,11 @@ fn valid_source_lookup_result(result: &ControlSourceLookupResult) -> bool {
         }
 }
 
-fn valid_ownership_result(result: &ControlOwnershipResult) -> bool {
+fn valid_session_result(result: &ControlSessionResult) -> bool {
     let response_shape = match result.closed {
         None => result.request != 0,
         Some(reason) => {
             result.request == 0
-                && result.authorization.is_some()
-                && result.successor.is_none()
                 && CloseReason::try_from(reason)
                     .is_ok_and(|reason| reason != CloseReason::Unspecified)
         }
@@ -322,11 +318,7 @@ fn valid_ownership_result(result: &ControlOwnershipResult) -> bool {
         && result
             .authorization
             .as_ref()
-            .is_none_or(|grant| grant.revision != 0 && grant.expires_at_unix_seconds > 0)
-        && result
-            .successor
-            .as_ref()
-            .is_none_or(valid_successor_receipt)
+            .is_some_and(|grant| grant.revision != 0 && grant.expires_at_unix_seconds > 0)
 }
 
 fn check_size(len: usize, max_rtp_payload: usize) -> Result<(), Error> {
@@ -1087,87 +1079,60 @@ mod tests {
     }
 
     #[test]
-    fn ownership_proof_is_bounded_and_directional() {
-        let request = ControlOwnershipRequest { request: 5 };
-        let request_wire = encode_ownership_request(&request, MAX_CONTROL_BYTES).unwrap();
+    fn session_queries_require_a_grant_and_are_directional() {
+        let request = ControlSessionRequest { request: 5 };
+        let request_wire = encode_session_request(&request, MAX_CONTROL_BYTES).unwrap();
         assert_eq!(
-            decode_ownership_request(&request_wire, MAX_CONTROL_BYTES),
+            decode_session_request(&request_wire, MAX_CONTROL_BYTES),
             Ok(request)
         );
         assert!(decode_intent(&request_wire, MAX_CONTROL_BYTES).is_err());
-        assert!(decode_ownership_result(&request_wire, MAX_CONTROL_BYTES).is_err());
-        let mut result = ControlOwnershipResult {
+        assert!(decode_session_result(&request_wire, MAX_CONTROL_BYTES).is_err());
+        let mut result = ControlSessionResult {
             request: 5,
-            successor: None,
             authorization: None,
             closed: None,
         };
-        let empty = encode_ownership_result(&result, MAX_CONTROL_BYTES).unwrap();
         assert_eq!(
-            decode_ownership_result(&empty, MAX_CONTROL_BYTES),
-            Ok(result.clone())
-        );
-        assert!(decode_ownership_request(&empty, MAX_CONTROL_BYTES).is_err());
-        result.successor = Some(crate::state::SuccessorReceipt {
-            proof: vec![1; crate::state::MAX_SUCCESSOR_RECEIPT_BYTES],
-            expires_at_unix_seconds: u64::MAX,
-        });
-        assert_eq!(
-            alloc::format!("{:?}", result.successor.as_ref().unwrap()),
-            "SuccessorReceipt([redacted])"
-        );
-        let proof = encode_ownership_result(&result, MAX_CONTROL_BYTES).unwrap();
-        assert_eq!(
-            decode_ownership_result(&proof, proof.len()),
-            Ok(result.clone())
-        );
-        assert_eq!(
-            decode_ownership_result(&proof, proof.len() - 1),
-            Err(Error::FrameSize)
-        );
-        result.successor.as_mut().unwrap().proof.push(2);
-        assert_eq!(
-            encode_ownership_result(&result, MAX_CONTROL_BYTES),
+            encode_session_result(&result, MAX_CONTROL_BYTES),
             Err(Error::Structure)
+        );
+        result.authorization = Some(crate::state::Authorization {
+            revision: 1,
+            expires_at_unix_seconds: 10,
+        });
+        let bytes = encode_session_result(&result, MAX_CONTROL_BYTES).unwrap();
+        assert_eq!(decode_session_result(&bytes, bytes.len()), Ok(result));
+        assert!(decode_session_request(&bytes, MAX_CONTROL_BYTES).is_err());
+        assert_eq!(
+            decode_session_result(&bytes, bytes.len() - 1),
+            Err(Error::FrameSize)
         );
     }
 
     #[test]
-    fn unsolicited_session_observation_must_be_terminal_and_cannot_carry_a_proof() {
-        let mut result = ControlOwnershipResult {
+    fn unsolicited_session_observation_must_be_terminal() {
+        let mut result = ControlSessionResult {
             request: 0,
-            successor: None,
             authorization: Some(crate::state::Authorization {
                 revision: 8,
                 expires_at_unix_seconds: 100,
             }),
             closed: Some(CloseReason::ParticipantReplaced.into()),
         };
-        let bytes = encode_ownership_result(&result, MAX_CONTROL_BYTES).unwrap();
-        assert_eq!(
-            decode_ownership_result(&bytes, MAX_CONTROL_BYTES),
-            Ok(result.clone())
-        );
+        let bytes = encode_session_result(&result, MAX_CONTROL_BYTES).unwrap();
+        assert_eq!(decode_session_result(&bytes, MAX_CONTROL_BYTES), Ok(result));
         assert!(decode_resource_request(&bytes, MAX_CONTROL_BYTES).is_err());
         assert!(decode_resource_observation(&bytes, MAX_CONTROL_BYTES).is_err());
         result.request = 1;
         assert_eq!(
-            encode_ownership_result(&result, MAX_CONTROL_BYTES),
+            encode_session_result(&result, MAX_CONTROL_BYTES),
             Err(Error::Structure)
         );
         result.request = 0;
-        result.successor = Some(crate::state::SuccessorReceipt {
-            proof: vec![1],
-            expires_at_unix_seconds: 100,
-        });
-        assert_eq!(
-            encode_ownership_result(&result, MAX_CONTROL_BYTES),
-            Err(Error::Structure)
-        );
-        result.successor = None;
         result.closed = None;
         assert_eq!(
-            encode_ownership_result(&result, MAX_CONTROL_BYTES),
+            encode_session_result(&result, MAX_CONTROL_BYTES),
             Err(Error::Structure)
         );
     }

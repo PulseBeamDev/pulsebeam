@@ -88,16 +88,7 @@ message SessionState {
 
   // Optional non-secret text <=256 UTF-8 bytes; only with closed present.
   string diagnostic = 3;
-
-  // Opaque successor proof for an accepted joined Native connection only.
-  SuccessorReceipt successor_receipt = 4;
-}
-
-message SuccessorReceipt {
-  // Signed server claim, 1 to 768 bytes. Never log or expose in diagnostics.
-  bytes proof = 1;
-  // Advisory client deadline; the server verifies the signed deadline.
-  uint64 expires_at_unix_seconds = 2;
+  reserved 4;
 }
 
 message Authorization {
@@ -734,17 +725,15 @@ message ResourceRefusal {
   }
 }
 
-// Request the current HTTPS ownership successor proof. This is not a media
-// receipt. Retry with the same correlation ID; the proof itself can rotate.
-message ControlOwnershipRequest {
-  uint64 request = 18;
+// WebRTC grant reconciliation. Only terminal status is unsolicited.
+message ControlSessionRequest {
+  uint64 request = 57;
 }
 
-message ControlOwnershipResult {
-  uint64 request = 19; // Zero only for an unsolicited terminal observation.
-  SuccessorReceipt successor = 20; // Absent when the edge has no current proof.
-  Authorization authorization = 32;
-  optional CloseReason closed = 33;
+message ControlSessionResult {
+  uint64 request = 58;
+  Authorization authorization = 59;
+  optional CloseReason closed = 60;
 }
 
 // Resolve one literal address for carrier preparation. The result neither

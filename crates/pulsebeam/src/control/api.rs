@@ -147,11 +147,9 @@ impl ApiError {
             Self::PreconditionRequired => {
                 (StatusCode::PRECONDITION_REQUIRED, "Precondition Required")
             }
-            Self::JoinError(
-                controller::ControllerError::GrantGone
-                | controller::ControllerError::RecoveryUnavailable,
-            )
-            | Self::AttemptUnavailable => (StatusCode::GONE, "Gone"),
+            Self::JoinError(controller::ControllerError::GrantGone) | Self::AttemptUnavailable => {
+                (StatusCode::GONE, "Gone")
+            }
             Self::JoinError(controller::ControllerError::AuthorizationRejected) => {
                 (StatusCode::FORBIDDEN, "Forbidden")
             }
@@ -253,9 +251,6 @@ impl From<controller::OwnedAdmissionError> for ProblemResponse {
             OwnedAdmissionError::Authority(Error::Replaced | Error::ChangedAttempt) => {
                 ApiError::OwnershipSuperseded
             }
-            OwnedAdmissionError::Authority(Error::InvalidReceipt) => {
-                ApiError::BadRequest("invalid successor receipt".to_owned())
-            }
             OwnedAdmissionError::Authority(Error::Capacity | Error::QuiescencePending) => {
                 ApiError::ServiceUnavailable
             }
@@ -342,7 +337,6 @@ struct WebRtcRequest {
     offer: String,
     #[serde(default, deserialize_with = "deserialize_requested_room")]
     room: Option<String>,
-    successor_receipt: Option<Vec<u8>>,
 }
 
 fn deserialize_requested_room<'de, D: serde::Deserializer<'de>>(
@@ -357,13 +351,6 @@ fn parse_webrtc_request(body: &[u8]) -> Result<WebRtcRequest, ApiError> {
         return Err(invalid());
     }
     let request: WebRtcRequest = serde_json::from_slice(body).map_err(|_| invalid())?;
-    if request.successor_receipt.as_ref().is_some_and(|proof| {
-        request.room.is_none()
-            || proof.is_empty()
-            || proof.len() > pulsebeam_proto::state::MAX_SUCCESSOR_RECEIPT_BYTES
-    }) {
-        return Err(invalid());
-    }
     if request.profile != pulsebeam_proto::state::PROFILE {
         return Err(ApiError::BadRequest(
             "unsupported native profile".to_owned(),
@@ -2367,12 +2354,7 @@ mod tests {
                 .status(),
             StatusCode::CONFLICT
         );
-        let unavailable =
-            ApiError::JoinError(controller::ControllerError::RecoveryUnavailable).into_problem();
-        assert_eq!(unavailable.status(), StatusCode::GONE);
-        assert_eq!(unavailable.problem.unwrap().r#type, "about:blank");
         for (error, status) in [
-            (Error::InvalidReceipt, StatusCode::BAD_REQUEST),
             (Error::Replaced, StatusCode::CONFLICT),
             (Error::ChangedAttempt, StatusCode::CONFLICT),
             (Error::Capacity, StatusCode::SERVICE_UNAVAILABLE),

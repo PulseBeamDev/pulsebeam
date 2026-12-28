@@ -45,9 +45,9 @@ fn authorized(profiles: Vec<RtpProfile>) -> WebRtcState {
     let mut client = client(profiles);
     let now = Duration::ZERO;
     client.refresh_web_session(now);
-    let request = datagram::decode_ownership_request(&outgoing(&mut client, now), 1024).unwrap();
-    let session = datagram::encode_ownership_result(
-        &wire::ControlOwnershipResult {
+    let request = datagram::decode_session_request(&outgoing(&mut client, now), 1024).unwrap();
+    let session = datagram::encode_session_result(
+        &wire::ControlSessionResult {
             request: request.request,
             authorization: Some(wire::Authorization {
                 revision: 9,
@@ -140,15 +140,14 @@ fn audio_parameters(cname: String) -> wire::RtpParameters {
 fn session_retries_and_fences_old_queries_after_renewal_and_close() {
     let mut client = client(Vec::new());
     let query = |client: &mut WebRtcState, now| {
-        datagram::decode_ownership_request(&outgoing(client, now), 1024)
+        datagram::decode_session_request(&outgoing(client, now), 1024)
             .unwrap()
             .request
     };
     let reply = |client: &mut WebRtcState, request, now, closed: Option<i32>| {
-        let body = datagram::encode_ownership_result(
-            &wire::ControlOwnershipResult {
+        let body = datagram::encode_session_result(
+            &wire::ControlSessionResult {
                 request,
-                successor: None,
                 authorization: Some(wire::Authorization {
                     revision: if closed.is_some() { 3 } else { 2 },
                     expires_at_unix_seconds: if closed.is_some() { 350 } else { 400 },
@@ -171,16 +170,6 @@ fn session_retries_and_fences_old_queries_after_renewal_and_close() {
     let current = query(&mut client, retry);
     assert_ne!(first, current);
     assert!(reply(&mut client, first, retry, None).is_empty());
-    let native_result = datagram::encode_ownership_result(
-        &wire::ControlOwnershipResult {
-            request: current,
-            ..Default::default()
-        },
-        1024,
-    )
-    .unwrap();
-
-    assert!(apply(&mut client, &native_result, retry).is_empty());
     assert_eq!(
         reply(&mut client, current, retry, None),
         vec![Change::Session]
@@ -193,8 +182,8 @@ fn session_retries_and_fences_old_queries_after_renewal_and_close() {
     let latest = query(&mut client, refresh);
     assert_ne!(latest, current);
 
-    let renewed = datagram::encode_ownership_result(
-        &wire::ControlOwnershipResult {
+    let renewed = datagram::encode_session_result(
+        &wire::ControlSessionResult {
             request: latest,
             authorization: Some(wire::Authorization {
                 revision: 3,

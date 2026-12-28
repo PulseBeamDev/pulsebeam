@@ -594,7 +594,7 @@ fn terminal_handoff_fences_prefetched_and_in_flight_work_without_blocking_output
             .output_datagram()
             .unwrap();
         let result =
-            datagram::decode_ownership_result(&terminal, datagram::MAX_CONTROL_BYTES).unwrap();
+            datagram::decode_session_result(&terminal, datagram::MAX_CONTROL_BYTES).unwrap();
         assert_eq!(
             result.closed,
             Some(wire::CloseReason::AuthorizationRevoked as i32)

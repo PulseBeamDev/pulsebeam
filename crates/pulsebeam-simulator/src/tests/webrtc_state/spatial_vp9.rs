@@ -82,7 +82,7 @@ async fn connect_viewer(
         address,
         subject,
         "stage",
-        None,
+        1,
         MediaBootstrap::Vp9Receiver { level_four },
         |session, peer| {
             let source = session.create_raw_video_source()?;

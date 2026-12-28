@@ -19,7 +19,7 @@ pub use catalog::{CatalogProblem, CatalogSnapshot, CatalogView};
 pub use pulsebeam_core::disclosure::CatalogDisclosure;
 use pulsebeam_proto::native::Direction;
 use pulsebeam_proto::state::{
-    self as wire, ControlIntent, ControlOwnershipRequest, ControlResult, NativeRtpInstance,
+    self as wire, ControlIntent, ControlResult, ControlSessionRequest, NativeRtpInstance,
     ResourceRefusal, ResourceRequest, control_intent::Action, control_result::Outcome, datagram,
     resource_request::Attachment, validation::is_application_name,
 };
@@ -102,8 +102,8 @@ pub struct ResourceControl {
     read_serial: u64,
     pub(crate) sources: read::Sources,
     queries: BTreeMap<String, Query>,
-    ownership_serial: u64,
-    ownership: Option<Walk>,
+    session_serial: u64,
+    session: Option<Walk>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,7 +232,7 @@ impl ResourceControl {
         self.generation = generation;
         self.budget = Some(max_rtp_payload.min(datagram::MAX_CONTROL_BYTES));
         self.read_serial = 0;
-        self.ownership_serial = 0;
+        self.session_serial = 0;
         self.reset_catalog(catalog_scope, now);
         Ok(())
     }
@@ -256,7 +256,7 @@ impl ResourceControl {
         self.budget = None;
         self.resource_generation = None;
         self.sources = read::Sources::default();
-        self.ownership = None;
+        self.session = None;
         self.resources.retain(|_, resource| {
             resource.sent = None;
             resource.binding_id = None;
@@ -348,7 +348,7 @@ impl ResourceControl {
 
     /// Terminal logical retirement, including while disconnected. Stop local
     /// use immediately. Only a `Retired` result confirms cutoff on a live
-    /// binding; a successor HTTPS lifecycle is responsible for predecessor drain.
+    /// binding; release the previous generation over HTTPS after activation.
     pub fn retire_resource(&mut self, id: u64, revision: u64, now: Duration) -> Result<(), Error> {
         let resource = self.resources.get_mut(&id).ok_or(Error::UnknownResource)?;
         if revision < resource.revision || revision == resource.revision && !resource.retiring {
@@ -484,8 +484,8 @@ impl ResourceControl {
         Ok(())
     }
 
-    pub(crate) fn reset_ownership(&mut self, due: Option<Duration>) {
-        self.ownership = due.map(|at| Walk::Due(Some(at)));
+    pub(crate) fn reset_session(&mut self, due: Option<Duration>) {
+        self.session = due.map(|at| Walk::Due(Some(at)));
     }
 
     /// Current earliest deadline, not a timer identity. Re-read after every
@@ -518,17 +518,13 @@ impl ResourceControl {
                 query.poll(&room, now, budget, &mut self.read_serial)?
             }
             Target::Source(id) => self.sources.poll(id, now, budget, &mut self.read_serial)?,
-            Target::Ownership => {
-                if matches!(self.ownership, Some(Walk::Due(_))) {
-                    self.ownership =
-                        Some(Walk::prepare(&mut self.ownership_serial, now, |request| {
-                            datagram::encode_ownership_request(
-                                &ControlOwnershipRequest { request },
-                                budget,
-                            )
-                        })?);
+            Target::Session => {
+                if matches!(self.session, Some(Walk::Due(_))) {
+                    self.session = Some(Walk::prepare(&mut self.session_serial, now, |request| {
+                        datagram::encode_session_request(&ControlSessionRequest { request }, budget)
+                    })?);
                 }
-                let Some(Walk::Pending { retry, .. }) = &mut self.ownership else {
+                let Some(Walk::Pending { retry, .. }) = &mut self.session else {
                     return Ok(None);
                 };
                 retry.offer(now, RESOURCE_RECHECK)
@@ -568,17 +564,17 @@ impl ResourceControl {
         use datagram::Response;
         let epoch = self.resource_generation?;
         match response {
-            Response::Ownership(result) => {
+            Response::Session(result) => {
                 if !web || result.authorization.is_none() {
                     return None;
                 }
                 if result.closed.is_none() {
-                    if !self.ownership.as_ref()?.expects(result.request) {
+                    if !self.session.as_ref()?.expects(result.request) {
                         return None;
                     }
-                    self.reset_ownership(now.checked_add(SESSION_RECHECK));
+                    self.reset_session(now.checked_add(SESSION_RECHECK));
                 } else {
-                    self.reset_ownership(None);
+                    self.reset_session(None);
                 }
                 Some(Update::Session {
                     authorization: result.authorization?,
@@ -703,9 +699,9 @@ impl ResourceControl {
             )
             .chain(self.sources.next().map(|(at, id)| (at, Target::Source(id))))
             .chain(
-                self.ownership
+                self.session
                     .as_ref()
-                    .and_then(|query| Some((query.deadline()?, Target::Ownership))),
+                    .and_then(|query| Some((query.deadline()?, Target::Session))),
             )
             .min_by_key(|(at, _)| *at)
     }
@@ -716,7 +712,7 @@ enum Target<'a> {
     Resource(u64),
     Catalog(&'a str),
     Source(u64),
-    Ownership,
+    Session,
 }
 
 impl Resource {

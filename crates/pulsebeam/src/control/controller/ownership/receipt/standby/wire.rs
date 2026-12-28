@@ -8,9 +8,7 @@ use super::{Candidates, Error, Grant, Issuer, Owner, Source};
 use crate::{
     cluster::handoff::Scope,
     control::controller::{
-        ControllerActor,
-        ownership::{ClaimRank, observations::Session},
-        peer_ownership::EncoderAdvertisement,
+        ControllerActor, ownership::observations::Session, peer_ownership::EncoderAdvertisement,
     },
     entity::{
         ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, TrackId,
@@ -22,7 +20,7 @@ const TAG: &[u8] = &[1, 0x0e];
 const LIMIT: usize = pulsebeam_link::CONTROL_FRAME_BYTES;
 
 #[derive(Serialize, Deserialize)]
-struct OwnerImage(Scope, Issuer, ConnectionId, u64, ConnectionId, u64, u64);
+struct OwnerImage(Scope, Issuer, ConnectionId, u64, u64);
 
 impl From<Owner> for OwnerImage {
     fn from(owner: Owner) -> Self {
@@ -34,9 +32,7 @@ impl From<Owner> for OwnerImage {
                 participant: endpoint.participant,
             },
             owner.issuer,
-            owner.rank.lineage(),
-            owner.rank.position(),
-            owner.rank.connection(),
+            owner.connection,
             owner.authorization,
             owner.expires_at,
         )
@@ -47,8 +43,7 @@ impl TryFrom<OwnerImage> for Owner {
     type Error = Error;
 
     fn try_from(image: OwnerImage) -> Result<Self, Error> {
-        let OwnerImage(scope, issuer, lineage, position, connection, authorization, expires_at) =
-            image;
+        let OwnerImage(scope, issuer, connection, authorization, expires_at) = image;
         Ok(Self {
             endpoint: EndpointKey {
                 room: ProjectRoomKey {
@@ -58,7 +53,7 @@ impl TryFrom<OwnerImage> for Owner {
                 participant: scope.participant,
             },
             issuer,
-            rank: ClaimRank::from_persisted(lineage, position, connection).ok_or(Error::Invalid)?,
+            connection,
             authorization,
             expires_at,
         })

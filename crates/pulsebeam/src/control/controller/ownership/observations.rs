@@ -7,7 +7,6 @@ use pulsebeam_core::identity::{NodeId, PublicationId, TrackKind};
 use pulsebeam_proto::state::{self as wire, Track, track, validation};
 use pulsebeam_runtime::time::Instant;
 
-use super::ClaimRank;
 use crate::{
     entity::{ConnectionId, EndpointKey, PublicationKey, TrackId},
     media::Rid,
@@ -166,7 +165,7 @@ impl PublicationFact {
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct EndpointFact {
-    pub(crate) claim: ClaimRank,
+    pub(crate) claim: ConnectionId,
     pub(crate) publications: Box<[PublicationFact]>,
 }
 
@@ -347,7 +346,7 @@ impl Observations {
         let mut snapshot = BTreeMap::new();
         for (endpoint, fact) in endpoints {
             let owners = snapshot.entry(endpoint).or_insert_with(BTreeMap::new);
-            if owners.insert(fact.claim.connection(), fact).is_some() {
+            if owners.insert(fact.claim, fact).is_some() {
                 origin.require_snapshot(revision);
                 return Err(Error::Invalid);
             }
@@ -404,7 +403,7 @@ impl Observations {
             }
             origin
                 .endpoints
-                .insert(endpoint, BTreeMap::from([(fact.claim.connection(), fact)]));
+                .insert(endpoint, BTreeMap::from([(fact.claim, fact)]));
         } else {
             origin.endpoints.remove(&endpoint);
         }
@@ -614,20 +613,18 @@ mod tests {
         }
     }
 
-    fn rank(value: u8) -> ClaimRank {
-        ClaimRank::root(ConnectionId::from_bytes([
-            0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, value,
-        ]))
+    fn connection_id(value: u8) -> ConnectionId {
+        ConnectionId::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, value])
     }
 
-    fn fact(claim: ClaimRank, publications: impl Into<Box<[PublicationFact]>>) -> EndpointFact {
+    fn fact(claim: ConnectionId, publications: impl Into<Box<[PublicationFact]>>) -> EndpointFact {
         EndpointFact {
             claim,
             publications: publications.into(),
         }
     }
 
-    fn claims(claims: &[(EndpointKey, ClaimRank)]) -> Snapshot {
+    fn claims(claims: &[(EndpointKey, ConnectionId)]) -> Snapshot {
         claims
             .iter()
             .map(|(endpoint, claim)| (*endpoint, fact(*claim, [])))
@@ -657,7 +654,10 @@ mod tests {
             layers: Box::new([]),
         };
         let snapshot = |endpoint, descriptor| {
-            Box::new([(endpoint, fact(rank(1), [publication_fact(descriptor)]))])
+            Box::new([(
+                endpoint,
+                fact(connection_id(1), [publication_fact(descriptor)]),
+            )])
         };
         view.snapshot(
             session,
@@ -668,27 +668,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            view.endpoint(session, alice, rank(1).connection(), now)
+            view.endpoint(session, alice, connection_id(1), now)
                 .unwrap()
                 .publications[0]
                 .descriptor,
             publication
         );
         assert!(
-            view.endpoint(session, alice, rank(1).connection(), deadline)
+            view.endpoint(session, alice, connection_id(1), deadline)
                 .is_none()
         );
         view.delta(
             session,
             revision(1),
             revision(2),
-            (alice, Some(fact(rank(1), []))),
+            (alice, Some(fact(connection_id(1), []))),
             now,
             deadline,
         )
         .unwrap();
         assert!(
-            view.endpoint(session, alice, rank(1).connection(), now)
+            view.endpoint(session, alice, connection_id(1), now)
                 .unwrap()
                 .publications
                 .is_empty()
@@ -713,11 +713,11 @@ mod tests {
         .unwrap();
         let renewed = view.open(node, revision(2)).unwrap();
         assert!(
-            view.endpoint(session, alice, rank(1).connection(), now)
+            view.endpoint(session, alice, connection_id(1), now)
                 .is_none()
         );
         assert!(
-            view.endpoint(renewed, alice, rank(1).connection(), now)
+            view.endpoint(renewed, alice, connection_id(1), now)
                 .is_none()
         );
         assert_eq!(
@@ -738,7 +738,7 @@ mod tests {
                 Box::new([(
                     alice,
                     fact(
-                        rank(1),
+                        connection_id(1),
                         [
                             publication_fact(publication),
                             publication_fact(replacement.clone())
@@ -763,7 +763,7 @@ mod tests {
             Err(Error::Capacity)
         );
         assert!(
-            view.endpoint(renewed, alice, rank(1).connection(), now)
+            view.endpoint(renewed, alice, connection_id(1), now)
                 .is_none()
         );
         assert_eq!(
@@ -786,7 +786,7 @@ mod tests {
         .unwrap();
         view.close(renewed).unwrap();
         assert!(
-            view.endpoint(renewed, alice, rank(1).connection(), now)
+            view.endpoint(renewed, alice, connection_id(1), now)
                 .is_none()
         );
     }
@@ -803,7 +803,7 @@ mod tests {
         view.snapshot(
             survivor,
             revision(1),
-            claims(&[(endpoint, rank(1))]),
+            claims(&[(endpoint, connection_id(1))]),
             now,
             deadline,
         )
@@ -811,7 +811,7 @@ mod tests {
         view.snapshot(
             stale,
             revision(1),
-            claims(&[(endpoint, rank(2))]),
+            claims(&[(endpoint, connection_id(2))]),
             now,
             deadline,
         )
@@ -819,7 +819,7 @@ mod tests {
         assert_eq!(view.members(endpoint, now).count(), 2);
         view.close(stale).unwrap();
         assert!(
-            view.endpoint(survivor, endpoint, rank(1).connection(), now)
+            view.endpoint(survivor, endpoint, connection_id(1), now)
                 .is_some()
         );
         let returning = view.open(other, revision(2)).unwrap();
@@ -828,7 +828,7 @@ mod tests {
             view.snapshot(
                 stale,
                 revision(5),
-                claims(&[(endpoint, rank(2))]),
+                claims(&[(endpoint, connection_id(2))]),
                 now,
                 deadline
             ),
@@ -837,7 +837,7 @@ mod tests {
         view.snapshot(returning, revision(1), claims(&[]), now, deadline)
             .unwrap();
         assert!(
-            view.endpoint(survivor, endpoint, rank(1).connection(), now)
+            view.endpoint(survivor, endpoint, connection_id(1), now)
                 .is_some()
         );
         assert!(!view.occupied(endpoint, deadline));
@@ -855,14 +855,14 @@ mod tests {
             view.snapshot(
                 session,
                 revision(sequence),
-                claims(&[(alice, rank(1))]),
+                claims(&[(alice, connection_id(1))]),
                 now,
                 deadline,
             )
         };
         install(&mut view, session, 2).unwrap();
         let other_session = view.open(NodeId::new(), revision(1)).unwrap();
-        let weaker = rank(0);
+        let weaker = connection_id(0);
         view.snapshot(
             other_session,
             revision(1),
@@ -873,21 +873,18 @@ mod tests {
         .unwrap();
         assert_eq!(view.members(alice, now).count(), 2);
         assert!(
-            view.endpoint(session, alice, rank(1).connection(), now)
+            view.endpoint(session, alice, connection_id(1), now)
                 .is_some()
         );
         assert_eq!(view.session_origin(session), Ok((remote, revision(1))));
         view.close(session).unwrap();
-        assert!(
-            view.endpoint(other_session, alice, weaker.connection(), now)
-                .is_some()
-        );
+        assert!(view.endpoint(other_session, alice, weaker, now).is_some());
         assert_eq!(install(&mut view, session, 3), Err(Error::Stale));
         let next_session = view.open(remote, revision(1)).unwrap();
         assert_eq!(install(&mut view, next_session, 2), Err(Error::Stale));
         install(&mut view, next_session, 3).unwrap();
         assert!(
-            view.endpoint(next_session, alice, rank(1).connection(), now)
+            view.endpoint(next_session, alice, connection_id(1), now)
                 .is_some()
         );
     }
@@ -909,7 +906,7 @@ mod tests {
                 view.snapshot(
                     sessions[index],
                     revision(1),
-                    claims(&[(alice, rank(1))]),
+                    claims(&[(alice, connection_id(1))]),
                     now,
                     deadline,
                 )
@@ -932,7 +929,7 @@ mod tests {
             view.snapshot(
                 sessions[0],
                 revision(2),
-                Box::new([(alice, fact(rank(1), [different]))]),
+                Box::new([(alice, fact(connection_id(1), [different]))]),
                 now,
                 deadline,
             )
@@ -955,7 +952,7 @@ mod tests {
         view.snapshot(
             session,
             revision(1),
-            claims(&[(alice, rank(1))]),
+            claims(&[(alice, connection_id(1))]),
             now,
             deadline,
         )
@@ -965,7 +962,7 @@ mod tests {
                 session,
                 revision(2),
                 revision(3),
-                (bob, Some(fact(rank(2), []))),
+                (bob, Some(fact(connection_id(2), []))),
                 now,
                 deadline
             ),
@@ -976,7 +973,7 @@ mod tests {
             view.snapshot(
                 session,
                 revision(2),
-                claims(&[(alice, rank(1))]),
+                claims(&[(alice, connection_id(1))]),
                 now,
                 deadline
             ),
@@ -985,7 +982,7 @@ mod tests {
         view.snapshot(
             session,
             revision(3),
-            claims(&[(bob, rank(2))]),
+            claims(&[(bob, connection_id(2))]),
             now,
             deadline,
         )
@@ -1008,7 +1005,7 @@ mod tests {
             view.snapshot(
                 resumed,
                 revision(4),
-                claims(&[(alice, rank(1)), (bob, rank(2))]),
+                claims(&[(alice, connection_id(1)), (bob, connection_id(2))]),
                 now,
                 deadline
             ),
@@ -1017,7 +1014,7 @@ mod tests {
         view.snapshot(
             resumed,
             revision(4),
-            claims(&[(bob, rank(2))]),
+            claims(&[(bob, connection_id(2))]),
             now,
             deadline,
         )
@@ -1036,7 +1033,7 @@ mod tests {
             view.snapshot(
                 resumed,
                 revision(4),
-                claims(&[(bob, rank(2))]),
+                claims(&[(bob, connection_id(2))]),
                 now,
                 deadline
             ),

@@ -52,7 +52,7 @@ pub(super) async fn create(
     let body = to_bytes(request.into_body(), MAX_NATIVE_BODY_BYTES)
         .await
         .map_err(|_| ApiError::PayloadTooLarge)?;
-    let (message, successor_receipt) = match kind {
+    let message = match kind {
         RtcBootstrapKind::WebRtc => {
             let request = parse_webrtc_request(&body)?;
             let room = request
@@ -64,11 +64,10 @@ pub(super) async fn create(
             let authorization = principal
                 .authorize_presence(room)
                 .map_err(|_| controller::ControllerError::AuthorizationRejected)?;
-            let message = webrtc_message(&authorization, request.offer, SystemTime::now())?;
-            (message, request.successor_receipt)
+            webrtc_message(&authorization, request.offer, SystemTime::now())?
         }
         RtcBootstrapKind::Native => {
-            let mut request: pulsebeam_proto::native::Create = serde_json::from_slice(&body)
+            let request: pulsebeam_proto::native::Create = serde_json::from_slice(&body)
                 .map_err(|_| ApiError::BadRequest("invalid Native JSON request".to_owned()))?;
             request
                 .validate()
@@ -79,14 +78,10 @@ pub(super) async fn create(
                 .authorize_presence(Some(room))
                 .map_err(|_| controller::ControllerError::AuthorizationRejected)?;
             let state = native_participant_state(&authorization, SystemTime::now())?;
-            let successor_receipt = request.successor_receipt.take();
-            (
-                controller::OwnedRtcCreate {
-                    state,
-                    bootstrap: controller::OwnedBootstrap::Native(Box::new(request)),
-                },
-                successor_receipt,
-            )
+            controller::OwnedRtcCreate {
+                state,
+                bootstrap: controller::OwnedBootstrap::Native(Box::new(request)),
+            }
         }
     };
     let base_path =
@@ -102,14 +97,8 @@ pub(super) async fn create(
                 );
             }
         };
-    let command = controller::AdmissionCommand::create_http(
-        message,
-        key,
-        base_path,
-        binding,
-        successor_receipt,
-        reply,
-    );
+    let command =
+        controller::AdmissionCommand::create_http(message, key, base_path, binding, reply);
     enqueue(&state, command)?;
     let delivery = match received.await.map_err(|_| ApiError::ServiceUnavailable)? {
         Ok(delivery) => delivery,

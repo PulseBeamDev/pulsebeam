@@ -81,14 +81,6 @@ impl<K: Copy + Eq, I: Copy + Eq> InstallCut<K, I> {
     }
 }
 
-pub(crate) fn confirm_rank<R: Eq, E>(actual: R, expected: R, changed: E) -> (result: Result<(), E>)
-    requires vstd::laws_eq::obeys_concrete_eq::<R>(),
-    ensures result == (if actual == expected { Ok(()) } else { Err(changed) }),
-{
-    proof { reveal(vstd::laws_eq::obeys_concrete_eq); }
-    if actual == expected { Ok(()) } else { Err(changed) }
-}
-
 pub struct Publication<I>(I);
 pub(crate) struct Published<I>(I);
 

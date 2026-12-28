@@ -499,36 +499,6 @@ impl ControllerActor {
         }
     }
 
-    fn receipt_claim(
-        &self,
-        meta: &crate::control::registry::ParticipantMeta,
-        wall_now: SystemTime,
-    ) -> Option<(EndpointKey, ownership::ClaimRank)> {
-        if self.receipt_trust.is_none() || meta.profile != SignalingProtocol::State {
-            return None;
-        }
-        let endpoint = meta.endpoint()?;
-        let claim = meta.claim?;
-        let lease = &meta.authorization;
-        if claim.connection() != meta.connection_id
-            || lease.is_expired_at(wall_now)
-            || !lease.allows_current_room()
-            || self
-                .core
-                .registry
-                .get_endpoint(endpoint)
-                .is_none_or(|current| current.connection_id != meta.connection_id)
-            || !self.ownership.accepted_incarnation(ownership::Incarnation {
-                participant: endpoint.participant,
-                connection: meta.connection_id,
-                transport: meta.transport,
-            })
-        {
-            return None;
-        }
-        Some((endpoint, claim))
-    }
-
     fn service_native_connection(&mut self, connection: ConnectionId) {
         if let Some(retiring) = self.retiring_native.remove(&connection) {
             self.service_native_retirement(connection, retiring);
@@ -565,95 +535,63 @@ impl ControllerActor {
             .unwrap_or_default()
             .as_secs();
         let now = pulsebeam_runtime::time::Instant::now();
-        let mut refresh = Ok(());
-        if native
-            .successor_refresh
-            .is_none_or(|deadline| deadline <= now)
-        {
-            native.successor_refresh = None;
-            if let Some((endpoint, claim)) = self.receipt_claim(meta, wall_now)
-                && let Some(trust) = self.receipt_trust.as_deref_mut()
-            {
-                if let Ok(receipt) =
-                    ownership::receipt::issue_accepted(trust, endpoint, claim, unix_now)
-                {
-                    refresh = native.model.successor_receipt(receipt);
-                }
-                native.successor_refresh = now.checked_add(Duration::from_secs(60));
-            }
-        }
         let revision = meta.authorization.revision();
         if self.lifecycle.member().is_some() {
             self.source_lookup_index
                 .refresh_member_views(connection, &mut native.model);
         }
         let mut reads = Vec::new();
-        match refresh
-            .map_err(crate::control::native::InputError::from)
-            .and_then(|()| {
-                native.service(
-                    owner,
-                    unix_now,
-                    |source_room, track| {
-                        let source_room = self.source_room(connection, source_room)?;
-                        self.lifecycle
-                            .source_for_connection(
-                                source_room,
-                                connection,
-                                track,
-                                &self.core.registry,
-                            )
-                            .map(|source| (source, self.lifecycle.lifetime(track)))
-                    },
-                    |address| {
-                        use std::task::Poll;
-                        let Some(source) = SourceLookupKey::from_address(project, address) else {
-                            return Poll::Pending;
-                        };
-                        let track = self.lifecycle.resolve_named_source(
-                            source,
-                            connection,
-                            &self.core.registry,
-                        );
-                        if self.lifecycle.member().is_some()
-                            && track.is_none_or(|track| self.lifecycle.member_import(track))
-                        {
-                            reads.push((
-                                source,
-                                track.and_then(|t| self.lifecycle.delegated_publication(t)),
-                            ));
-                            return self
-                                .source_lookup_index
-                                .read_owner(connection, source, revision, now)
-                                .and_then(|id| self.source_lookup_index.member_reads.get(&id))
-                                .map_or(Poll::Pending, |read| {
-                                    read.resolve(&self.lifecycle, track)
-                                });
-                        }
-                        Poll::Ready(track)
-                    },
-                    |reference, permissions, selector, after| {
-                        let owner = (connection, InterestOwner::Resource(reference));
-                        let snapshot = self
-                            .source_lookup_index
-                            .member_snapshot(owner, project, selector);
-                        let view = match snapshot.as_deref() {
-                            Some(pulsebeam_core::fabric::discovery::Snapshot::Ready(view)) => {
-                                Some(view)
-                            }
-                            _ => None,
-                        };
-                        self.lifecycle.scan_selector(
-                            connection,
-                            permissions,
-                            selector,
-                            after,
-                            &self.core.registry,
-                            view,
-                        )
-                    },
+        match native.service(
+            owner,
+            unix_now,
+            |source_room, track| {
+                let source_room = self.source_room(connection, source_room)?;
+                self.lifecycle
+                    .source_for_connection(source_room, connection, track, &self.core.registry)
+                    .map(|source| (source, self.lifecycle.lifetime(track)))
+            },
+            |address| {
+                use std::task::Poll;
+                let Some(source) = SourceLookupKey::from_address(project, address) else {
+                    return Poll::Pending;
+                };
+                let track =
+                    self.lifecycle
+                        .resolve_named_source(source, connection, &self.core.registry);
+                if self.lifecycle.member().is_some()
+                    && track.is_none_or(|track| self.lifecycle.member_import(track))
+                {
+                    reads.push((
+                        source,
+                        track.and_then(|t| self.lifecycle.delegated_publication(t)),
+                    ));
+                    return self
+                        .source_lookup_index
+                        .read_owner(connection, source, revision, now)
+                        .and_then(|id| self.source_lookup_index.member_reads.get(&id))
+                        .map_or(Poll::Pending, |read| read.resolve(&self.lifecycle, track));
+                }
+                Poll::Ready(track)
+            },
+            |reference, permissions, selector, after| {
+                let owner = (connection, InterestOwner::Resource(reference));
+                let snapshot = self
+                    .source_lookup_index
+                    .member_snapshot(owner, project, selector);
+                let view = match snapshot.as_deref() {
+                    Some(pulsebeam_core::fabric::discovery::Snapshot::Ready(view)) => Some(view),
+                    _ => None,
+                };
+                self.lifecycle.scan_selector(
+                    connection,
+                    permissions,
+                    selector,
+                    after,
+                    &self.core.registry,
+                    view,
                 )
-            }) {
+            },
+        ) {
             Ok(()) => {
                 for (reference, name, waiting) in native.model.take_lookup_changes() {
                     self.source_lookup_index.set_interest(
@@ -694,7 +632,6 @@ impl ControllerActor {
                     .model
                     .deadline()
                     .into_iter()
-                    .chain(native.successor_refresh)
                     .chain(self.source_lookup_index.refresh_reads(
                         connection,
                         revision,

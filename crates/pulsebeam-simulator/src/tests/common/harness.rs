@@ -1837,8 +1837,7 @@ async fn run_participant(
                 }
             }
             Some(ParticipantCmd::Reconnect) => {
-                // A rebuilt SDK has no successor receipt. Release the current
-                // session before creating a fresh owner; Drop models a crash.
+                // Graceful reconnect releases this session. Drop models a crash.
                 client.close().await?;
                 continue;
             }

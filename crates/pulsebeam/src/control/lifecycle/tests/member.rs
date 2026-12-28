@@ -111,7 +111,7 @@ fn native_endpoint(
     registry: &mut RoomRegistry,
     seed: u8,
 ) -> (ConnectionId, crate::socket::endpoint::Inbox) {
-    use crate::control::controller::{AuthorizationLease, ownership::ClaimRank};
+    use crate::control::controller::AuthorizationLease;
     let connection = ConnectionId::new();
     let (control, changes) = crate::socket::endpoint::Control::pair();
     registry
@@ -128,7 +128,7 @@ fn native_endpoint(
                     .bind_owner(connection)
                     .unwrap(),
             ),
-            ClaimRank::root(connection),
+            connection,
             SignalingProtocol::State,
             AuthorizationLease::fixture(room(1).into(), participant(seed)),
         )

@@ -1,5 +1,5 @@
-use super::{Error, Issuer, LineageTrust, SIGNATURE_BYTES};
-use crate::control::controller::ownership::{ClaimRank, observations::PublicationFact};
+use super::{Error, Issuer, PeerTrust, SIGNATURE_BYTES};
+use crate::control::controller::ownership::observations::PublicationFact;
 use crate::entity::{ConnectionId, EndpointKey, PublicationKey, TrackId};
 use pulsebeam_core::identity::NodeId;
 use std::num::NonZeroU64;
@@ -16,7 +16,7 @@ const MAX_STANDBYS: usize = 4;
 pub(in crate::control::controller) struct Owner {
     pub(in crate::control::controller) endpoint: EndpointKey,
     pub(in crate::control::controller) issuer: Issuer,
-    pub(in crate::control::controller) rank: ClaimRank,
+    pub(in crate::control::controller) connection: ConnectionId,
     pub(in crate::control::controller) authorization: u64,
     pub(in crate::control::controller) expires_at: u64,
 }
@@ -59,7 +59,7 @@ impl Owner {
     pub(in crate::control::controller) fn same_epoch(self, other: Self) -> bool {
         self.endpoint == other.endpoint
             && self.issuer == other.issuer
-            && self.rank == other.rank
+            && self.connection == other.connection
             && self.authorization == other.authorization
     }
 
@@ -79,9 +79,7 @@ impl Owner {
             message.extend_from_slice(&len.to_be_bytes());
             message.extend_from_slice(name.as_bytes());
         }
-        message.extend_from_slice(self.rank.root.as_bytes());
-        message.extend_from_slice(&self.rank.position.to_be_bytes());
-        message.extend_from_slice(self.rank.connection.as_bytes());
+        message.extend_from_slice(self.connection.as_bytes());
         message.extend_from_slice(&self.authorization.to_be_bytes());
         message.extend_from_slice(source.node.as_bytes());
         message.extend_from_slice(&source.generation.get().to_be_bytes());
@@ -92,15 +90,7 @@ impl Owner {
         Ok(message)
     }
 
-    fn check_lifetime(
-        self,
-        trust: &dyn LineageTrust,
-        expires_at: u64,
-        now: u64,
-    ) -> Result<(), Error> {
-        if trust.is_retired(self.endpoint, self.rank) {
-            return Err(Error::Retired);
-        }
+    fn check_lifetime(self, expires_at: u64, now: u64) -> Result<(), Error> {
         if expires_at <= now
             || expires_at > self.expires_at
             || expires_at > now.saturating_add(MAX_LIFETIME_SECONDS)
@@ -112,7 +102,7 @@ impl Owner {
 
     pub(in crate::control::controller) fn issue(
         self,
-        trust: &dyn LineageTrust,
+        trust: &dyn PeerTrust,
         source: Source,
         expires_at: u64,
         now: u64,
@@ -120,7 +110,7 @@ impl Owner {
         if self.issuer != trust.issuer() {
             return Err(Error::NoAuthority);
         }
-        self.check_lifetime(trust, expires_at, now)?;
+        self.check_lifetime(expires_at, now)?;
         let signature = trust
             .sign(&self.message(source, expires_at)?)
             .ok_or(Error::NoAuthority)?;
@@ -132,12 +122,12 @@ impl Owner {
 
     pub(in crate::control::controller) fn validate(
         self,
-        trust: &dyn LineageTrust,
+        trust: &dyn PeerTrust,
         source: Source,
         grant: Grant,
         now: u64,
     ) -> Result<u64, Error> {
-        self.check_lifetime(trust, grant.expires_at, now)?;
+        self.check_lifetime(grant.expires_at, now)?;
         let key = trust.eligible_key(self.issuer).ok_or(Error::NoAuthority)?;
         key.verify_message(&self.message(source, grant.expires_at)?, &grant.signature)
             .then_some(grant.expires_at)
@@ -162,7 +152,7 @@ impl Candidates {
     ) -> Result<Self, Error> {
         if primary.node != owner.issuer.node
             || primary.generation != owner.issuer.incarnation
-            || primary.connection != owner.rank.connection()
+            || primary.connection != owner.connection
         {
             return Err(Error::Scope);
         }
@@ -175,7 +165,7 @@ impl Candidates {
         })
     }
 
-    fn check_owner(&self, current: Owner, trust: &dyn LineageTrust, now: u64) -> Result<(), Error> {
+    fn check_owner(&self, current: Owner, trust: &dyn PeerTrust, now: u64) -> Result<(), Error> {
         if !self.owner.same_epoch(current) {
             return Err(Error::Scope);
         }
@@ -185,16 +175,13 @@ impl Candidates {
         if current.expires_at <= now {
             return Err(Error::Expired);
         }
-        if trust.is_retired(current.endpoint, current.rank) {
-            return Err(Error::Retired);
-        }
         Ok(())
     }
 
     pub(in crate::control::controller) fn admit(
         &mut self,
         current: Owner,
-        trust: &dyn LineageTrust,
+        trust: &dyn PeerTrust,
         source: Source,
         grant: Grant,
         now: u64,
@@ -209,7 +196,7 @@ impl Candidates {
         current.validate(trust, source, grant, now)?;
         if self
             .selected
-            .is_some_and(|selected| self.check_source(current, trust, selected, now).is_err())
+            .is_some_and(|selected| self.check_source(current, selected, now).is_err())
         {
             self.selected = None;
         }
@@ -238,7 +225,7 @@ impl Candidates {
     pub(in crate::control::controller) fn select(
         &mut self,
         current: Owner,
-        trust: &dyn LineageTrust,
+        trust: &dyn PeerTrust,
         revision: NonZeroU64,
         source: Source,
         now: u64,
@@ -250,7 +237,7 @@ impl Candidates {
         {
             return Err(Error::Invalid);
         }
-        self.check_source(current, trust, source, now)?;
+        self.check_source(current, source, now)?;
         self.selected = Some(source);
         self.selection_revision = revision;
         Ok(())
@@ -259,19 +246,19 @@ impl Candidates {
     pub(in crate::control::controller) fn selected(
         &self,
         current: Owner,
-        trust: &dyn LineageTrust,
+        trust: &dyn PeerTrust,
         now: u64,
     ) -> Option<Source> {
         self.check_owner(current, trust, now).ok()?;
         let selected = self.selected?;
-        self.check_source(current, trust, selected, now).ok()?;
+        self.check_source(current, selected, now).ok()?;
         Some(selected)
     }
 
     pub(in crate::control::controller) fn selection(
         &self,
         owner: Owner,
-        trust: &dyn LineageTrust,
+        trust: &dyn PeerTrust,
         now: u64,
     ) -> Option<(u64, Source, u64)> {
         let selected = self.selected(owner, trust, now)?;
@@ -287,13 +274,7 @@ impl Candidates {
         self.primary
     }
 
-    fn check_source(
-        &self,
-        current: Owner,
-        trust: &dyn LineageTrust,
-        source: Source,
-        now: u64,
-    ) -> Result<(), Error> {
+    fn check_source(&self, current: Owner, source: Source, now: u64) -> Result<(), Error> {
         if source == self.primary {
             return Ok(());
         }
@@ -302,7 +283,7 @@ impl Candidates {
             .iter()
             .find(|(candidate, _)| *candidate == source)
             .ok_or(Error::NoAuthority)?;
-        current.check_lifetime(trust, grant.expires_at, now)
+        current.check_lifetime(grant.expires_at, now)
     }
 }
 

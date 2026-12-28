@@ -39,7 +39,6 @@ fn create(ufrag: &str) -> Create {
             client_to_edge: direction.clone(),
             edge_to_client: direction,
         },
-        successor_receipt: None,
     }
 }
 

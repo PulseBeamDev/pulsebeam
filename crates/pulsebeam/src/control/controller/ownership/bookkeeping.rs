@@ -1,5 +1,5 @@
 use super::{
-    Accepted, AttemptId, ClaimRank, EndpointKey, Error, Fresh, Incarnation, Instant, Ledger,
+    Accepted, AttemptId, ConnectionId, EndpointKey, Error, Fresh, Incarnation, Instant, Ledger,
     Limits, MAX_RESULT_BYTES, PrincipalKey, RESULT_LIFETIME, RecordData, RequestBinding,
     RetirementCompletion, Selection, Ticket, Work, admission_credit,
     physical_index::{Edit, Effect, Indexes, Phase, Removal, Slot},
@@ -12,7 +12,7 @@ use super::{
 
 pub(super) struct Resources {
     result_reservation: Option<ResultReservation>,
-    retiring_claim: Option<(EndpointKey, ClaimRank)>,
+    retiring_claim: Option<(EndpointKey, ConnectionId)>,
 }
 
 pub(super) type WorkData = PhysicalWork<Incarnation, Resources>;
@@ -256,7 +256,7 @@ impl Bookkeeping {
     pub(super) fn withdraw(
         &mut self,
         incarnation: Incarnation,
-        claim: Option<(EndpointKey, ClaimRank)>,
+        claim: Option<(EndpointKey, ConnectionId)>,
     ) {
         let Some(ticket) = self.indexes.ticket(&incarnation) else {
             return;
@@ -279,7 +279,7 @@ impl Bookkeeping {
         }
     }
 
-    pub(super) fn retiring_claims(&self) -> impl Iterator<Item = (EndpointKey, ClaimRank)> + '_ {
+    pub(super) fn retiring_claims(&self) -> impl Iterator<Item = (EndpointKey, ConnectionId)> + '_ {
         self.indexes
             .tickets()
             .filter_map(|ticket| self.work(ticket)?.data.resources.retiring_claim)

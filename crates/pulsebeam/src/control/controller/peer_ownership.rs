@@ -12,13 +12,12 @@ use pulsebeam_core::identity::NodeId;
 use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_runtime::time::Instant;
 
-use super::{ConnectionEnd, ControllerActor, SystemTime, ownership};
+use super::{ControllerActor, SystemTime, ownership};
 #[cfg(test)]
 use super::{ControllerCommand, ControllerSender};
 use crate::control::lifecycle::Ingress;
 use crate::entity::{EndpointKey, ParticipantId, TrackId, TrackKind};
 use ownership::{
-    ClaimRank,
     observations::{EndpointFact, Error, Observations, PublicationFact, Session, Snapshot},
     receipt::{
         Authority as ReceiptAuthority, Error as ReceiptError, Issuer, epoch::Checkpoint, standby,
@@ -187,25 +186,6 @@ impl Selections {
             changed.insert(key.0);
         }
         changed
-    }
-
-    fn retire(&mut self, endpoint: EndpointKey, lineage: crate::entity::ConnectionId) {
-        let Some(entries) = self.entries.get_mut(&endpoint) else {
-            return;
-        };
-        entries.retain(|logical, entry| {
-            if entry.owner.rank.lineage() != lineage {
-                return true;
-            }
-            if let Some(deadline) = entry.deadline {
-                self.deadlines.remove(&(deadline, endpoint, *logical));
-            }
-            self.count = self.count.saturating_sub(1);
-            false
-        });
-        if entries.is_empty() {
-            self.entries.remove(&endpoint);
-        }
     }
 
     fn affected<'a>(
@@ -456,11 +436,9 @@ impl ControllerActor {
 
     pub(super) fn reconcile_peer_sources(&mut self, endpoint: EndpointKey, now: Instant) {
         let selections = self.peer_selections.entries.get(&endpoint);
-        let superseded = |track: &crate::track::Track, claim: ClaimRank| {
+        let superseded = |track: &crate::track::Track, claim: crate::entity::ConnectionId| {
             track.meta().track_id.is_some_and(|id| {
-                selections.is_some_and(|entries| {
-                    entries.contains_key(&(claim.connection(), track.kind(), id))
-                })
+                selections.is_some_and(|entries| entries.contains_key(&(claim, track.kind(), id)))
             })
         };
         let mut install = Vec::new();
@@ -468,16 +446,12 @@ impl ControllerActor {
             // The ownership fact describes a permitted source, never a
             // delivery path. Only an exact matching Declare can supply it.
             for (node, fact) in self.peer_ownership.members(endpoint, now) {
-                if self.peer_lineage_retired(endpoint, fact.claim) {
-                    continue;
-                }
                 let Some(router) = member.origin(node) else {
                     continue;
                 };
                 for publication in &fact.publications {
                     if let Some(ingress) = publication.member_ingress(router, endpoint.participant)
-                        && let Some(track) =
-                            publication.media_track(endpoint, fact.claim.connection())
+                        && let Some(track) = publication.media_track(endpoint, fact.claim)
                         && !superseded(&track, fact.claim)
                     {
                         install.push((track, ingress));
@@ -488,22 +462,12 @@ impl ControllerActor {
         let mut rehome = Vec::new();
         if let Some(entries) = selections {
             for entry in entries.values() {
-                if !self.peer_lineage_retired(endpoint, entry.owner.rank)
-                    && entry.deadline.is_some_and(|deadline| now < deadline)
-                    && self.handoff_permits(
-                        endpoint,
-                        entry.owner.issuer,
-                        entry.owner.rank.connection(),
-                    )
+                if entry.deadline.is_some_and(|deadline| now < deadline)
+                    && self.handoff_permits(endpoint, entry.owner.issuer, entry.owner.connection)
                     && self
                         .peer_ownership
-                        .endpoint(
-                            entry.authority,
-                            endpoint,
-                            entry.owner.rank.connection(),
-                            now,
-                        )
-                        .is_some_and(|fact| fact.claim == entry.owner.rank)
+                        .endpoint(entry.authority, endpoint, entry.owner.connection, now)
+                        .is_some_and(|fact| fact.claim == entry.owner.connection)
                     && let Some((track, network, publisher)) = self.selected_encoder(entry, now)
                 {
                     if let Some(publisher) = publisher.filter(|publisher| *publisher != endpoint)
@@ -543,16 +507,13 @@ impl ControllerActor {
             let fact = self.peer_ownership.endpoint(
                 entry.authority,
                 endpoint,
-                entry.owner.rank.connection(),
+                entry.owner.connection,
                 now,
             )?;
             let selected = fact.publications.iter().find_map(|publication| {
-                let track = entry.source.materialize(
-                    endpoint,
-                    origin,
-                    fact.claim.connection(),
-                    publication,
-                )?;
+                let track = entry
+                    .source
+                    .materialize(endpoint, origin, fact.claim, publication)?;
                 Some((track, publication))
             })?;
             (None, selected)
@@ -585,24 +546,22 @@ impl ControllerActor {
             encoder.source.connection,
             now,
         )?;
-        if self.peer_lineage_retired(encoder.publisher, fact.claim)
-            || !self.handoff_permits(
-                encoder.publisher,
-                Issuer {
-                    trust_domain: encoder.owner.issuer.trust_domain,
-                    node: origin.0,
-                    incarnation: origin.1,
-                },
-                fact.claim.connection(),
-            )
-        {
+        if !self.handoff_permits(
+            encoder.publisher,
+            Issuer {
+                trust_domain: encoder.owner.issuer.trust_domain,
+                node: origin.0,
+                incarnation: origin.1,
+            },
+            fact.claim,
+        ) {
             return None;
         }
         fact.publications.iter().find_map(|publication| {
             let track = encoder.source.materialize(
                 encoder.owner.endpoint,
                 origin,
-                fact.claim.connection(),
+                fact.claim,
                 publication,
             )?;
             Some((track, publication))
@@ -678,11 +637,7 @@ impl ControllerActor {
             .ok_or(ReceiptError::Invalid)?;
         let deadline = now.checked_add(remaining).ok_or(ReceiptError::Invalid)?;
         let primary = candidates.primary();
-        let logical = (
-            owner.rank.connection(),
-            primary.publication.kind(),
-            primary.track,
-        );
+        let logical = (owner.connection, primary.publication.kind(), primary.track);
         let previous_publisher = self
             .peer_selections
             .entries
@@ -715,7 +670,7 @@ impl ControllerActor {
         authority_session: Session,
         owner: standby::Owner,
         now: Instant,
-    ) -> Result<&dyn ownership::receipt::LineageTrust, ReceiptError> {
+    ) -> Result<&dyn ownership::receipt::PeerTrust, ReceiptError> {
         let endpoint = owner.endpoint;
         let origin = self
             .peer_ownership
@@ -724,12 +679,11 @@ impl ControllerActor {
         if origin != (owner.issuer.node, owner.issuer.incarnation) {
             return Err(ReceiptError::Scope);
         }
-        if !self.handoff_permits(endpoint, owner.issuer, owner.rank.connection())
+        if !self.handoff_permits(endpoint, owner.issuer, owner.connection)
             || self
                 .peer_ownership
-                .endpoint(authority_session, endpoint, owner.rank.connection(), now)
-                .is_none_or(|fact| fact.claim != owner.rank)
-            || self.peer_lineage_retired(endpoint, owner.rank)
+                .endpoint(authority_session, endpoint, owner.connection, now)
+                .is_none_or(|fact| fact.claim != owner.connection)
         {
             return Err(ReceiptError::NoAuthority);
         }
@@ -792,7 +746,7 @@ impl ControllerActor {
         &mut self,
         session: Session,
         revision: NonZeroU64,
-        mut endpoints: Snapshot,
+        endpoints: Snapshot,
         fresh_until: Instant,
         checkpoint: Option<Checkpoint>,
     ) -> Result<(), Error> {
@@ -805,9 +759,6 @@ impl ControllerActor {
                 let validated = trust
                     .validate_checkpoint(origin, revision, image, now, deadline)
                     .map_err(|_| Error::Invalid)?;
-                if validated.blocked() {
-                    endpoints = Box::new([]);
-                }
                 Some((trust, validated))
             }
             _ if checkpoint.is_some() => return Err(Error::Invalid),
@@ -821,13 +772,9 @@ impl ControllerActor {
             .snapshot(session, revision, endpoints, now, deadline);
         if result.is_ok() {
             if let Some((trust, checkpoint)) = checkpoint {
-                for (endpoint, lineage) in trust
+                trust
                     .install_checkpoint(checkpoint)
-                    .map_err(|_| Error::Invalid)?
-                {
-                    affected.insert(endpoint);
-                    self.apply_remote_retirement(endpoint, lineage);
-                }
+                    .map_err(|_| Error::Invalid)?;
             }
             affected.extend(incoming);
         }
@@ -876,7 +823,7 @@ impl ControllerActor {
                 .chain(self.publisher_handoffs.retiring_claim())
             {
                 endpoints
-                    .entry((endpoint, claim.connection()))
+                    .entry((endpoint, claim))
                     .or_insert_with(|| EndpointFact {
                         claim,
                         publications: Box::new([]),
@@ -888,12 +835,12 @@ impl ControllerActor {
         }
         let mut publication_count = 0usize;
         for meta in self.core.registry.connections() {
-            let (Some(endpoint), Some(rank)) = (meta.endpoint(), meta.claim) else {
+            let Some(endpoint) = meta.endpoint() else {
                 continue;
             };
+            let rank = meta.connection_id;
             let publishes = !meta.authorization.is_expired_at(wall_now)
-                && meta.authorization.allows_current_room()
-                && !self.peer_lineage_retired(endpoint, rank);
+                && meta.authorization.allows_current_room();
             if !provisioned && !publishes {
                 continue;
             }
@@ -941,38 +888,5 @@ impl ControllerActor {
             .into_iter()
             .map(|((endpoint, _), fact)| (endpoint, fact))
             .collect())
-    }
-
-    pub(super) fn peer_lineage_retired(&self, endpoint: EndpointKey, rank: ClaimRank) -> bool {
-        self.receipt_trust
-            .as_deref()
-            .is_some_and(|trust| trust.is_retired(endpoint, rank))
-    }
-
-    fn apply_remote_retirement(
-        &mut self,
-        endpoint: EndpointKey,
-        lineage: crate::entity::ConnectionId,
-    ) {
-        self.peer_selections.retire(endpoint, lineage);
-        for work in &mut self.materializations {
-            if work.pending.endpoint() == Some(endpoint) && work.pending.claim.lineage() == lineage
-            {
-                work.superseded = true;
-            }
-        }
-        if let Some(previous) = self
-            .core
-            .registry
-            .get_endpoint(endpoint)
-            .filter(|meta| meta.claim.is_some_and(|claim| claim.lineage() == lineage))
-            .cloned()
-        {
-            self.terminate_incarnation(
-                endpoint.participant,
-                previous,
-                ConnectionEnd::Replaced(None),
-            );
-        }
     }
 }

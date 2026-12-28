@@ -31,7 +31,7 @@ mod regional;
 pub(super) use regional::ControlBridge;
 
 #[test]
-#[ignore = "run the live takeover once with the admission refinement replay"]
+#[ignore = "exercised with the other real carrier installation traces"]
 fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
     const WORKERS: usize = 2;
     let seed = crate::tests::common::sim_seed();
@@ -43,7 +43,7 @@ fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
         .hosts([issuer, peer, client])?;
     let root = crate::tests::webrtc_runtime::cluster_dir()?;
     let room = "admission-refinement";
-    let nodes = fabric::install_members(
+    fabric::install_members(
         &mut sim,
         root.path(),
         [issuer, peer],
@@ -54,19 +54,20 @@ fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
             workers: WORKERS,
             ..Default::default()
         },
-    )?
-    .identities;
+    )?;
     let witness = Rc::new(RefCell::new(None));
     let capture = witness.clone();
     sim.start(client, async move {
         use crate::tests::webrtc_state::WirePeer;
 
         let host = WebRtcHost::bind(client)?;
-        let incumbent =
-            WirePeer::connect_owned(host.clone(), issuer, "refinement-owner", room, None).await?;
-        let candidate =
-            WirePeer::connect_owned(host, issuer, "refinement-owner", room, Some(&incumbent))
-                .await?;
+        let mut incumbent =
+            WirePeer::connect_session(host.clone(), issuer, "refinement-owner", room, 1).await?;
+        let mut candidate =
+            WirePeer::connect_session(host, issuer, "refinement-owner", room, 2).await?;
+        assert_ne!(incumbent.connection(), candidate.connection());
+        incumbent.current_session().await?;
+        candidate.current_session().await?;
         *capture.borrow_mut() = Some((
             incumbent.connection().to_owned(),
             candidate.connection().to_owned(),
@@ -77,17 +78,12 @@ fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
     crate::tests::common::publish_install_witness(|| {
         let result = run_sim_or_timeout(&mut sim, Duration::from_secs(28));
         drop(sim);
-        result.map_err(|error| anyhow::anyhow!("real takeover failed: {error:#}"))?;
-        let (incumbent, candidate) = witness
+        result.map_err(|error| anyhow::anyhow!("concurrent installs failed: {error:#}"))?;
+        let (first, second) = witness
             .borrow_mut()
             .take()
-            .context("missing takeover result")?;
-        Ok(json!({
-            "incumbent": incumbent,
-            "candidate": candidate,
-            "peers": [{"node": nodes[1].0.to_string(), "incarnation": nodes[1].1.get()}],
-            "sockets": (0..WORKERS).collect::<Vec<_>>(),
-        }))
+            .context("missing connection identities")?;
+        Ok(json!({"carrier":"libwebrtc","connections":[first,second]}))
     })
 }
 

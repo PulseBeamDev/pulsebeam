@@ -1227,10 +1227,10 @@ mod tests {
             };
             let ownership = next_request(&mut actor);
             let query =
-                datagram::decode_ownership_request(client_rtp.payload(&ownership).unwrap(), budget)
+                datagram::decode_session_request(client_rtp.payload(&ownership).unwrap(), budget)
                     .unwrap();
-            let authorization = datagram::encode_ownership_result(
-                &wire::ControlOwnershipResult {
+            let authorization = datagram::encode_session_result(
+                &wire::ControlSessionResult {
                     request: query.request,
                     authorization: Some(wire::Authorization {
                         expires_at_unix_seconds: 10001,

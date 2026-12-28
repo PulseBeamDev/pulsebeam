@@ -82,7 +82,6 @@ impl Agent {
                     room,
                     association,
                     capabilities: *capabilities,
-                    successor_receipt: None,
                 };
                 let Some(body) = create
                     .validate()

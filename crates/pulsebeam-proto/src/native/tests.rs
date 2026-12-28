@@ -6,8 +6,8 @@
 use serde_json::{Value, json};
 
 use crate::state::{
-    CodecFormat, MAX_SUCCESSOR_RECEIPT_BYTES, OpusParameters, RtcpMode, RtpCapabilities,
-    RtpCodecCapability, RtpHeaderExtensionParameters, codec_format,
+    CodecFormat, OpusParameters, RtcpMode, RtpCapabilities, RtpCodecCapability,
+    RtpHeaderExtensionParameters, codec_format,
 };
 
 use super::{profile::MID_URI, *};
@@ -541,18 +541,11 @@ fn association(role: &str) -> Value {
 }
 
 #[test]
-fn request_requires_room_and_bounds_the_proof_and_capabilities()
--> Result<(), Box<dyn std::error::Error>> {
+fn request_requires_room_and_bounds_capabilities() -> Result<(), Box<dyn std::error::Error>> {
     let base = offer();
-    let mut wire = base.clone();
-    wire["successor_receipt"] = json!(vec![17; MAX_SUCCESSOR_RECEIPT_BYTES]);
-    let mut request: Create = serde_json::from_value(wire)?;
+    let mut request: Create = serde_json::from_value(base.clone())?;
     request.validate()?;
     assert_eq!(request.room, "Stage");
-    assert_eq!(
-        request.successor_receipt.as_deref().map(<[u8]>::len),
-        Some(MAX_SUCCESSOR_RECEIPT_BYTES)
-    );
     assert!(
         request
             .capabilities
@@ -594,9 +587,9 @@ fn request_requires_room_and_bounds_the_proof_and_capabilities()
         .ok_or("offer is an object")?
         .remove("room");
     assert!(serde_json::from_value::<Create>(wire).is_err());
-    for size in [0, MAX_SUCCESSOR_RECEIPT_BYTES.saturating_add(1)] {
+    for value in [json!(null), json!([17])] {
         let mut wire = base.clone();
-        wire["successor_receipt"] = json!(vec![17; size]);
+        wire["successor_receipt"] = value;
         assert!(serde_json::from_value::<Create>(wire).is_err());
     }
     let request: Create = serde_json::from_value(base.clone())?;

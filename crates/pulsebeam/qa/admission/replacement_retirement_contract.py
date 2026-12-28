@@ -60,7 +60,7 @@ if __name__ == "__main__":
             "Phase::clone", "Physical::clone", "Slot::empty", "Slot::from_state", "Slot::physical",
             "Removal::into_ticket", "Indexes::new", "Indexes::ticket", "Indexes::edit", "step",
             "Applied::target", "InstallObservation::applied", "InstallCut::for_attempt", "InstallCut::ready",
-            "confirm_rank", "Publication::target", "Publication::record", "Published::into_target",
+            "Publication::target", "Publication::record", "Published::into_target",
             "finish", "matches_submitted", "Ticket::clone", "Ticket::fmt", "Ticket::eq",
             "Ticket::assert_fields_are_eq", "Ticket::cmp", "Ticket::partial_cmp",
             "PhysicalWork::physical", "Completion::new", "Completion::fmt",

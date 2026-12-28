@@ -9,9 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use pulsebeam_agent_core::{
-    ConnectionState, DataEvent, FailureClass, Generation, Snapshot, ffi as core_ffi,
-};
+use pulsebeam_agent_core::{ConnectionState, DataEvent, Generation, Snapshot, ffi as core_ffi};
 use pulsebeam_core::identity::{ParticipantId, RoomId};
 use webrtc_peer::observations::{Agent, AudioSubscription, VideoSubscription};
 use webrtc_peer::{
@@ -41,54 +39,25 @@ fn cluster_dir() -> std::io::Result<tempfile::TempDir> {
 #[derive(Default)]
 struct CreationEvidence {
     requests: Vec<(Vec<u8>, Vec<u8>)>,
-    posts: Vec<webrtc_peer::HttpRequest>,
     locations: Vec<Vec<u8>>,
-    statuses: Vec<http::StatusCode>,
     dropped: bool,
 }
 
 struct LostCreationResponse {
     inner: Box<dyn AsyncHttpClient>,
     evidence: Arc<Mutex<CreationEvidence>>,
-    successor_receiver: Option<IpAddr>,
 }
 
 impl AsyncHttpClient for LostCreationResponse {
-    fn execute(&self, mut request: webrtc_peer::HttpRequest) -> webrtc_peer::HttpResult<'_> {
+    fn execute(&self, request: webrtc_peer::HttpRequest) -> webrtc_peer::HttpResult<'_> {
         Box::pin(async move {
-            let path = request.uri().path();
-            if let Some(receiver) = self.successor_receiver
-                && request.method() == http::Method::POST
-                && path == "/api/v1/native/webrtc"
-                && self.evidence.lock().unwrap().dropped
-            {
-                *request.uri_mut() = format!("http://{receiver}:7070{path}").parse().unwrap();
-            }
-            let can_drop = self.successor_receiver.is_none()
-                || serde_json::from_slice::<serde_json::Value>(request.body())
-                    .is_ok_and(|body| body.get("successor_receipt").is_some());
             let creation = request
                 .headers()
                 .get("Idempotency-Key")
                 .map(|key| (request.body().clone(), key.as_bytes().to_vec()));
             if let Some(captured) = creation {
-                let mut copy = http::Request::builder()
-                    .method(request.method())
-                    .uri(request.uri())
-                    .body(request.body().clone())
-                    .expect("copy WebRTC admission");
-                *copy.headers_mut() = request.headers().clone();
-                {
-                    let mut evidence = self.evidence.lock().unwrap();
-                    evidence.requests.push(captured);
-                    evidence.posts.push(copy);
-                }
+                self.evidence.lock().unwrap().requests.push(captured);
                 let response = self.inner.execute(request).await?;
-                self.evidence
-                    .lock()
-                    .unwrap()
-                    .statuses
-                    .push(response.status());
                 if response.status() == http::StatusCode::CREATED {
                     let mut evidence = self.evidence.lock().unwrap();
                     evidence.locations.push(
@@ -99,7 +68,7 @@ impl AsyncHttpClient for LostCreationResponse {
                             .as_bytes()
                             .to_vec(),
                     );
-                    if can_drop && !evidence.dropped {
+                    if !evidence.dropped {
                         evidence.dropped = true;
                         return Err(
                             std::io::Error::other("simulated lost creation response").into()
@@ -695,7 +664,7 @@ fn webrtc_agents_prove_media_topics_reconnect_and_close() {
 }
 
 #[test]
-fn webrtc_joined_recovery_cannot_preempt_the_live_issuer() {
+fn webrtc_joined_recovery_preserves_same_address_publishers_across_nodes() {
     let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
@@ -845,7 +814,6 @@ async fn prove_joined_recovery(
         retry: Default::default(),
         log_level: Default::default(),
     });
-    let evidence = Arc::new(Mutex::new(CreationEvidence::default()));
     let host = WebRtcHost::bind(client_ip)?;
     let subscriber_host = host.clone();
     let subscribe_token = pulsebeam_server::sign_participant_token(
@@ -905,31 +873,20 @@ async fn prove_joined_recovery(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("admitted subscriber has no support key"))?
         .parse()?;
-    let (runtime, actor) = RuntimeAgent::controlled(
-        config,
-        Host::new(Box::new(LostCreationResponse {
-            inner: create_http_client(),
-            evidence: evidence.clone(),
-            successor_receiver: Some(receiver_ip),
-        })),
-        move || host.runtime(),
-    )?;
+    let sibling_host = host.clone();
+    let (runtime, actor) =
+        RuntimeAgent::controlled(config, Host::new(create_http_client()), move || {
+            host.runtime()
+        })?;
     tokio::task::spawn_local(actor);
-    let agent = Agent::from_runtime(runtime.clone());
+    let agent = Agent::from_runtime(runtime);
     let publisher = agent
         .data("feed".into())?
         .publish(Some(core_ffi::DataPublishOptions {
             delivery: Some(core_ffi::DataDelivery::Latest),
         }))?;
     agent.join(room.into())?;
-    let first = wait_connected_when(&agent, None, |_| true)
-        .await
-        .with_context(|| {
-            format!(
-                "initial publisher admission; HTTP statuses: {:?}",
-                evidence.lock().unwrap().statuses
-            )
-        })?;
+    let first = wait_connected(&agent, None).await?;
     let first_support = agent.support_report();
     let first_connection: pulsebeam_core::identity::ConnectionId = first_support
         .connection_id
@@ -956,8 +913,9 @@ async fn prove_joined_recovery(
             feed.state()
         )
     })??;
-    let receive_payload = |expected, expected_id| {
-        let publisher = &publisher;
+    let receive_payload = |publisher: Arc<webrtc_peer::observations::DataPublication>,
+                           expected,
+                           expected_id| {
         let feed = &feed;
         async move {
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -992,7 +950,7 @@ async fn prove_joined_recovery(
             ))?
         }
     };
-    receive_payload(b"before".as_slice(), initial_id.as_str())
+    receive_payload(publisher.clone(), b"before".as_slice(), initial_id.as_str())
         .await
         .context("initial WAN DATA probe")?;
     pulsebeam_sim_net::set_pair(issuer_ip, receiver_ip, pulsebeam_sim_net::Path::Partitioned)?;
@@ -1044,9 +1002,13 @@ async fn prove_joined_recovery(
     })
     .await
     .context("WAN rebind did not restore the current DATA publication")??;
-    receive_payload(b"refreshed".as_slice(), initial_id.as_str())
-        .await
-        .context("restored WAN DATA probe")?;
+    receive_payload(
+        publisher.clone(),
+        b"refreshed".as_slice(),
+        initial_id.as_str(),
+    )
+    .await
+    .context("restored WAN DATA probe")?;
     anyhow::ensure!(feed.state().accepted_revision == bound.accepted_revision);
     anyhow::ensure!(viewer.snapshot()?.generation == viewer_generation && !feed.is_closed());
     anyhow::ensure!(viewer.support_report() == viewer_support);
@@ -1062,71 +1024,80 @@ async fn prove_joined_recovery(
     )?;
     renew(&viewer, renewal.token).await?;
     anyhow::ensure!(viewer.support_report() == viewer_support);
-    let (_, reconnect) = agent.snapshot_events()?;
-    tokio::time::timeout(Duration::from_secs(3), runtime.reconnect())
-        .await
-        .context("submit publisher reconnect")??;
-    tokio::time::timeout(Duration::from_secs(8), async {
+    let sibling_token = pulsebeam_server::sign_participant_token(
+        &pulsebeam_server::insecure_dev_api_key()?,
+        &serde_json::from_value(serde_json::json!([{"rooms":[room],"allow":["join","publish"]}]))?,
+        "alice",
+        unix_now() + 3600,
+    )?
+    .token;
+    let (runtime, task) = RuntimeAgent::controlled(
+        Config::new(pulsebeam_agent_core::AgentConfig {
+            endpoint: format!("http://{receiver_ip}:7070"),
+            token: sibling_token,
+            retry: Default::default(),
+            log_level: Default::default(),
+        }),
+        Host::new(create_http_client()),
+        move || sibling_host.runtime(),
+    )?;
+    tokio::task::spawn_local(task);
+    let sibling = Agent::from_runtime(runtime);
+    let second = sibling
+        .data("feed".into())?
+        .publish(Some(core_ffi::DataPublishOptions {
+            delivery: Some(core_ffi::DataDelivery::Latest),
+        }))?;
+    sibling.join(room.into())?;
+    let second_generation = wait_connected(&sibling, None).await?.generation;
+    anyhow::ensure!(sibling.support_report().connection_id != first_support.connection_id);
+    let updates = second.updates()?;
+    tokio::time::timeout(Duration::from_secs(4), async {
         loop {
-            let StreamUpdate::Value(snapshot) = reconnect.next().await else {
-                anyhow::bail!("publisher snapshot stream closed during reconnect");
-            };
+            let state = updates
+                .next()
+                .await?
+                .context("sibling closed before install")?;
             anyhow::ensure!(
-                snapshot.connection != ConnectionState::Connected
-                    || snapshot.generation == first.generation,
-                "receiver admitted a successor while the issuer still held the claim: HTTP statuses {:?}",
-                evidence.lock().unwrap().statuses
+                state.error.is_none() && state.execution_error.is_none(),
+                "{state:?}"
             );
-            if snapshot.terminal_failure.as_ref().is_some_and(|failure| {
-                failure.class == FailureClass::ParticipantSuperseded
-            }) {
+            if state.execution == core_ffi::PublicationExecution::Installed {
                 return anyhow::Ok(());
             }
         }
     })
     .await
-    .with_context(|| {
-        format!(
-            "live-claim rejection not observed; HTTP statuses: {:?}",
-            evidence.lock().unwrap().statuses
-        )
-    })??;
-    {
-        let evidence = evidence.lock().unwrap();
-        let created = http::StatusCode::CREATED;
-        anyhow::ensure!(
-            matches!(evidence.statuses.as_slice(), [first, lost, retry @ .., denied]
-                if *first == created && *lost == created
-                    && *denied == http::StatusCode::CONFLICT && retry.iter().all(|status| *status == http::StatusCode::SERVICE_UNAVAILABLE)),
-            "unexpected admission sequence: {:?}",
-            evidence.statuses
-        );
-        anyhow::ensure!(
-            evidence.requests[1..]
-                .iter()
-                .all(|request| *request == evidence.requests[1]),
-            "authority retry changed the pinned request, key or receipt"
-        );
-        let source = issuer_ip.to_string();
-        let destination = receiver_ip.to_string();
-        anyhow::ensure!(
-            evidence.posts[1].uri().host() == Some(source.as_str())
-                && evidence.posts[2..]
-                    .iter()
-                    .all(|request| request.uri().host() == Some(destination.as_str()))
-        );
-        let receipt = |body: &[u8]| {
-            serde_json::from_slice::<serde_json::Value>(body).unwrap()["successor_receipt"].clone()
-        };
-        anyhow::ensure!(!receipt(&evidence.requests[1].0).is_null());
-    }
-    tokio::time::timeout(Duration::from_secs(5), viewer.close())
-        .await
-        .context("close WAN viewer")??;
-    // The lost issuer response left no acknowledged resource to close gracefully.
-    tokio::time::timeout(Duration::from_secs(3), runtime.abort())
-        .await
-        .context("stop fenced publisher runtime")??;
+    .context("concurrent publisher did not install")??;
+    anyhow::ensure!(
+        agent.snapshot()?.generation == first.generation
+            && publisher.state().execution == core_ffi::PublicationExecution::Installed
+    );
+    agent.close().await?;
+    let remaining = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let state = feed.state();
+            if state.execution == core_ffi::PublicationExecution::Installed
+                && let Some(id) = state.source_track_id
+                && id != initial_id
+            {
+                return anyhow::Ok(id);
+            }
+            feed_updates
+                .next()
+                .await?
+                .context("feed closed with one publisher still live")?;
+        }
+    })
+    .await
+    .context("remaining publication not discovered")??;
+    receive_payload(second, b"survivor".as_slice(), remaining.as_str()).await?;
+    anyhow::ensure!(
+        sibling.snapshot()?.generation == second_generation
+            && viewer.snapshot()?.generation == viewer_generation
+    );
+    viewer.close().await?;
+    sibling.close().await?;
     Ok(serde_json::json!({
         "project": same_project.project.to_string(),
         "conn": viewer_connection.to_string(),
@@ -1905,7 +1876,6 @@ async fn run_peer(
         Box::new(LostCreationResponse {
             inner: create_http_client(),
             evidence: creation_evidence.clone(),
-            successor_receiver: None,
         })
     } else {
         create_http_client()
@@ -2637,7 +2607,6 @@ async fn prove_close_during_creation(
         inner: Box::new(LostCreationResponse {
             inner: create_http_client(),
             evidence: evidence.clone(),
-            successor_receiver: None,
         }),
         admitted: Mutex::new(Some(admitted_tx)),
         release: Mutex::new(Some(release_rx)),

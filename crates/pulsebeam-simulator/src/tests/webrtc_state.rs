@@ -35,7 +35,6 @@ pub(in crate::tests) struct WirePeer {
     resources: Option<control::Resources>,
     sequence: u16,
     connection: String,
-    successor_receipt: Option<Vec<u8>>,
     _lease: Rc<RuntimeLease>,
     _host: WebRtcHost,
 }
@@ -51,26 +50,19 @@ enum MediaBootstrap {
 }
 
 impl WirePeer {
-    pub(super) async fn connect_owned(
+    pub(super) async fn connect_session(
         host: WebRtcHost,
         server: IpAddr,
         subject: &str,
         room: &str,
-        predecessor: Option<&Self>,
+        attempt: u64,
     ) -> anyhow::Result<Self> {
-        let receipt = predecessor
-            .map(|peer| {
-                peer.successor_receipt
-                    .as_deref()
-                    .context("live successor receipt")
-            })
-            .transpose()?;
         let (peer, _) = Self::connect_with_peer(
             host,
             (server, 7070).into(),
             subject,
             room,
-            receipt,
+            attempt,
             MediaBootstrap::Ownership,
             |_, _| Ok(()),
         )
@@ -93,7 +85,7 @@ impl WirePeer {
             (server, 7070).into(),
             subject,
             room,
-            None,
+            1,
             MediaBootstrap::AudioResources,
             |session, peer| {
                 use pulsebeam_rtc_simulation::{
@@ -113,7 +105,7 @@ impl WirePeer {
         server: std::net::SocketAddr,
         subject: &str,
         room: &str,
-        successor: Option<&[u8]>,
+        attempt: u64,
         bootstrap: MediaBootstrap,
         prepare: impl FnOnce(&mut WebRtcSession, SessionPeerId) -> anyhow::Result<()>,
     ) -> anyhow::Result<(Self, String)> {
@@ -159,7 +151,6 @@ impl WirePeer {
             resources: None,
             sequence: 0,
             connection: String::new(),
-            successor_receipt: None,
             _lease: lease,
             _host: host,
         };
@@ -191,7 +182,7 @@ impl WirePeer {
         )?
         .token;
         let body = serde_json::json!({
-            "profile": wire::PROFILE, "offer": offer, "room": room, "successor_receipt": successor,
+            "profile": wire::PROFILE, "offer": offer, "room": room,
         });
         let request = http::Request::builder()
             .method("POST")
@@ -200,10 +191,7 @@ impl WirePeer {
             .header("Content-Type", "application/json")
             .header(
                 "Idempotency-Key",
-                format!(
-                    "00000000-0000-4000-8000-{:012}",
-                    1 + usize::from(successor.is_some())
-                ),
+                format!("00000000-0000-4000-8000-{attempt:012}"),
             )
             .body(serde_json::to_vec(&body)?)?;
         let http = create_http_client();
@@ -270,18 +258,15 @@ impl WirePeer {
                 body["resources"].clone(),
             )?));
         }
-        let ownership = result
-            .current_ownership(!media && successor.is_none())
-            .await?;
+        let session = result.current_session().await?;
         anyhow::ensure!(
-            ownership.authorization
+            session.authorization
                 == Some(wire::Authorization {
                     expires_at_unix_seconds: i64::try_from(expiry)?,
                     revision: 1,
                 }),
             "initial ownership grant"
         );
-        result.successor_receipt = ownership.successor.map(|receipt| receipt.proof);
         Ok((result, participant))
     }
 }

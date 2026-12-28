@@ -87,7 +87,7 @@ impl Control {
     }
 
     pub(crate) fn authorize(&self, agent: &mut Agent, revision: u64) {
-        let Request::Ownership(query) = self.next(agent) else {
+        let Request::Session(query) = self.next(agent) else {
             panic!("missing ownership request")
         };
         self.ownership(agent, query.request, revision, None);
@@ -101,15 +101,14 @@ impl Control {
     ) {
         self.reply(
             agent,
-            datagram::encode_ownership_result(
-                &state::ControlOwnershipResult {
+            datagram::encode_session_result(
+                &state::ControlSessionResult {
                     request,
                     closed: closed.map(i32::from),
                     authorization: Some(state::Authorization {
                         revision,
                         expires_at_unix_seconds: 10_000 + i64::try_from(revision).unwrap(),
                     }),
-                    successor: None,
                 },
                 MAX_CONTROL_BYTES,
             )

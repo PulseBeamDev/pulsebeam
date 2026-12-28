@@ -33,7 +33,7 @@ if __name__ == "__main__":
         source_path=OWNERSHIP + "install.rs",
         function="replacement_publish_refines_step",
         exec_checks=("Applied::target", "InstallObservation::applied", "InstallCut::for_attempt",
-                     "InstallCut::ready", "confirm_rank", "Publication::target", "Publication::record",
+                     "InstallCut::ready", "Publication::target", "Publication::record",
                      "Published::into_target", "finish",
                      "matches_submitted", "Phase::clone", "Physical::clone", "step", "succeeding_generation"),
         proof_checks=("physical_lifecycle", "bind_reserves_and_submit_stutters",

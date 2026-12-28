@@ -31,58 +31,6 @@ const FRESH_LIFETIME: Duration = Duration::from_secs(60);
 const RESULT_LIFETIME: Duration = Duration::from_secs(60);
 const IDLE_LIFETIME: Duration = Duration::from_secs(300);
 
-/// Ordering of current joined claims for the same authenticated endpoint.
-/// Physical connection IDs only break ties within the same lineage position.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct ClaimRank {
-    root: ConnectionId,
-    position: u64,
-    connection: ConnectionId,
-}
-
-impl ClaimRank {
-    pub(super) fn from_persisted(
-        lineage: ConnectionId,
-        position: u64,
-        connection: ConnectionId,
-    ) -> Option<Self> {
-        (position != 0 || lineage == connection).then_some(Self {
-            root: lineage,
-            position,
-            connection,
-        })
-    }
-
-    pub(super) fn position(self) -> u64 {
-        self.position
-    }
-
-    pub(in crate::control) fn root(connection: ConnectionId) -> Self {
-        Self {
-            root: connection,
-            position: 0,
-            connection,
-        }
-    }
-
-    pub(in crate::control) fn connection(self) -> ConnectionId {
-        self.connection
-    }
-
-    pub(super) fn lineage(self) -> ConnectionId {
-        self.root
-    }
-
-    pub(in crate::control) fn successor(self, connection: ConnectionId) -> Option<Self> {
-        (connection != self.connection).then_some(())?;
-        Some(Self {
-            root: self.root,
-            position: self.position.checked_add(1)?,
-            connection,
-        })
-    }
-}
-
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PrincipalKey {
     project: ProjectId,
@@ -195,7 +143,6 @@ pub(super) enum Admission {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
-    InvalidReceipt,
     Replaced,
     ChangedAttempt,
     Capacity,
@@ -544,12 +491,12 @@ impl Authority {
     pub(super) fn withdraw_incarnation(
         &mut self,
         incarnation: Incarnation,
-        claim: Option<(EndpointKey, ClaimRank)>,
+        claim: Option<(EndpointKey, ConnectionId)>,
     ) {
         self.book.withdraw(incarnation, claim);
     }
 
-    pub(super) fn retiring_claims(&self) -> impl Iterator<Item = (EndpointKey, ClaimRank)> + '_ {
+    pub(super) fn retiring_claims(&self) -> impl Iterator<Item = (EndpointKey, ConnectionId)> + '_ {
         self.book.retiring_claims()
     }
 
@@ -880,27 +827,6 @@ mod tests {
         check(&authority);
     }
 
-    #[test]
-    fn claim_order_keeps_the_root_rank_and_breaks_sibling_ties_by_connection() {
-        let connection_id = |sequence| {
-            ConnectionId::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, sequence])
-        };
-
-        let root = ClaimRank::root(connection_id(2));
-        let successor = root.successor(connection_id(4)).unwrap();
-        let sibling = root.successor(connection_id(5)).unwrap();
-        let later = successor.successor(connection_id(3)).unwrap();
-        assert!(root < successor && successor < sibling && sibling < later);
-        assert!(later < ClaimRank::root(connection_id(3)));
-        assert!(ClaimRank::root(connection_id(1)) < root);
-        assert!(root.successor(connection_id(2)).is_none());
-        let exhausted = ClaimRank {
-            position: u64::MAX,
-            ..root
-        };
-        assert!(exhausted.successor(connection_id(4)).is_none());
-    }
-
     fn check(authority: &Authority) {
         let ledger = authority.ledger();
         let records = ledger.records();
@@ -1123,7 +1049,7 @@ mod tests {
             room: crate::entity::ProjectRoomKey::fixture(RoomId::new("retiring").unwrap()),
             participant: old.participant,
         };
-        let claim = ClaimRank::root(old.connection);
+        let claim = old.connection;
         assert!(authority.retiring_claims().next().is_none());
         authority.withdraw_incarnation(old, Some((endpoint, claim)));
         authority.retry_failed_materialization(&ticket);

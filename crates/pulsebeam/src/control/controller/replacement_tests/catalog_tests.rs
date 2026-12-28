@@ -110,7 +110,7 @@ fn register_viewer_at(
                 EndpointControl::pair().0,
                 lease.bind_owner(connection).unwrap(),
             ),
-            ownership::ClaimRank::root(connection),
+            connection,
             SignalingProtocol::State,
             lease.clone(),
         )

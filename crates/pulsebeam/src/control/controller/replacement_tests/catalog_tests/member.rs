@@ -157,7 +157,7 @@ async fn wildcard_subscribe_wakes_on_the_matching_declaration_and_withdraws_with
         participant: meta.origin,
     };
     let fact = EndpointFact {
-        claim: ownership::ClaimRank::root(meta.connection_id),
+        claim: meta.connection_id,
         publications: Box::new([PublicationFact::from_track(&track).unwrap()]),
     };
     let now = Instant::now();

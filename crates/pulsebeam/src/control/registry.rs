@@ -5,7 +5,7 @@ use crate::entity::RoomId;
 
 use crate::{
     SocketBinding,
-    control::controller::{AuthorizationLease, SignalingProtocol, ownership::ClaimRank},
+    control::controller::{AuthorizationLease, SignalingProtocol},
     entity::{ConnectionId, ConnectionScope, EndpointKey, ParticipantId, ProjectRoomKey},
     socket::endpoint::Control,
 };
@@ -19,7 +19,6 @@ pub struct ParticipantMeta {
     pub connection_id: ConnectionId,
     pub profile: SignalingProtocol,
     pub authorization: AuthorizationLease,
-    pub(super) claim: Option<ClaimRank>,
 }
 
 impl ParticipantMeta {
@@ -172,7 +171,7 @@ impl RoomRegistry {
                 AuthorizationLease::fixture(room_id.into(), participant_id)
                     .bind_owner(connection_id)?,
             ),
-            ClaimRank::root(connection_id),
+            connection_id,
             profile,
             AuthorizationLease::fixture(room_id.into(), participant_id),
         )
@@ -183,11 +182,10 @@ impl RoomRegistry {
         participant_id: ParticipantId,
         room_id: ProjectRoomKey,
         (transport, control, owner): (SocketBinding, Control, pulsebeam_app::owner::Owner),
-        claim: ClaimRank,
+        connection_id: ConnectionId,
         profile: SignalingProtocol,
         authorization: AuthorizationLease,
     ) -> Result<(), CommitCandidateError> {
-        let connection_id = claim.connection();
         let std::collections::hash_map::Entry::Vacant(entry) =
             self.connections.entry(connection_id)
         else {
@@ -203,7 +201,6 @@ impl RoomRegistry {
                 connection_id,
                 profile,
                 authorization,
-                claim: Some(claim),
             },
         });
         Ok(())
@@ -236,7 +233,6 @@ impl RoomRegistry {
                 connection_id,
                 profile,
                 authorization,
-                claim: None,
             },
         });
         Ok(())

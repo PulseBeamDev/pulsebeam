@@ -9,12 +9,9 @@ use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
 use super::{
     ControllerActor, ControllerError, NativeResourceRequest, StandbyControlCommand,
-    ownership::{
-        ClaimRank,
-        receipt::{
-            Authority, PeerTrust,
-            standby::{Candidates, Grant, Owner, Source, wire::Frame},
-        },
+    ownership::receipt::{
+        Authority, PeerTrust,
+        standby::{Candidates, Grant, Owner, Source, wire::Frame},
     },
 };
 use crate::entity::{ConnectionId, EndpointKey, PublicationKey, TrackId, TrackKind};
@@ -79,7 +76,6 @@ struct Entry {
     key: Key,
     requester: EndpointKey,
     connection: ConnectionId,
-    rank: ClaimRank,
     authorization: u64,
     publication: PublicationKey,
     expires_at: u64,
@@ -219,10 +215,7 @@ impl ControllerActor {
             .get_incarnation(requester.participant, connection)
             .filter(|meta| meta.endpoint() == Some(requester))
             .ok_or(ControllerError::GrantGone)?;
-        let rank = meta.claim.ok_or(ControllerError::GrantGone)?;
-        if self.peer_lineage_retired(requester, rank)
-            || !self.handoff_permits(requester, issuer, connection)
-        {
+        if !self.handoff_permits(requester, issuer, connection) {
             return Err(ControllerError::GrantGone);
         }
         let lease = &meta.authorization;
@@ -248,7 +241,7 @@ impl ControllerActor {
         let local_owner = Owner {
             endpoint: requester,
             issuer,
-            rank,
+            connection,
             authorization: lease.revision(),
             expires_at: lease.expiry().unix_seconds(),
         };
@@ -339,7 +332,6 @@ impl ControllerActor {
             key,
             requester,
             connection,
-            rank,
             authorization: lease.revision(),
             publication,
             revision,
@@ -368,7 +360,6 @@ impl ControllerActor {
         let mut outbox = std::mem::take(&mut self.standby_outbox);
         outbox.0.retain(|entry| {
             unix_now < entry.expires_at
-                && !self.peer_lineage_retired(entry.requester, entry.rank)
                 && self.handoff_permits(entry.requester, issuer, entry.connection)
                 && self
                     .core
@@ -376,7 +367,6 @@ impl ControllerActor {
                     .get_incarnation(entry.requester.participant, entry.connection)
                     .is_some_and(|meta| {
                         meta.endpoint() == Some(entry.requester)
-                            && meta.claim == Some(entry.rank)
                             && meta.authorization.revision() == entry.authorization
                             && now < meta.authorization.deadline()
                     })

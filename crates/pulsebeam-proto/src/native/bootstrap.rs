@@ -1,8 +1,7 @@
 use std::{collections::BTreeSet, fmt};
 
-use serde::{Deserialize, Deserializer, Serialize};
-
-use crate::state::{MAX_SUCCESSOR_RECEIPT_BYTES, validation::is_application_name};
+use crate::state::validation::is_application_name;
+use serde::{Deserialize, Serialize};
 
 use super::{
     AssociationRole, ControlBinding, DirectionalCapabilities, ProfileTable, UdpAssociation,
@@ -17,12 +16,6 @@ pub struct Create {
     pub room: String,
     pub association: UdpAssociation,
     pub capabilities: DirectionalCapabilities,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_receipt"
-    )]
-    pub successor_receipt: Option<Vec<u8>>,
 }
 
 impl Create {
@@ -32,9 +25,6 @@ impl Create {
         }
         if self.association.role() != AssociationRole::Client {
             return Err(InvalidBootstrap::Role);
-        }
-        if !valid_receipt(self.successor_receipt.as_deref()) {
-            return Err(InvalidBootstrap::Receipt);
         }
         self.capabilities
             .validate()
@@ -103,25 +93,10 @@ impl ControlBinding {
     }
 }
 
-fn valid_receipt(proof: Option<&[u8]>) -> bool {
-    proof.is_none_or(|bytes| (1..=MAX_SUCCESSOR_RECEIPT_BYTES).contains(&bytes.len()))
-}
-
-fn deserialize_receipt<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Vec<u8>>, D::Error> {
-    let receipt = Option::<Vec<u8>>::deserialize(deserializer)?;
-    if !valid_receipt(receipt.as_deref()) {
-        return Err(serde::de::Error::custom(InvalidBootstrap::Receipt));
-    }
-    Ok(receipt)
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InvalidBootstrap {
     Identity,
     Role,
-    Receipt,
     Rtp,
     Control,
 }
@@ -131,7 +106,6 @@ impl fmt::Display for InvalidBootstrap {
         f.write_str(match self {
             Self::Identity => "invalid Native identity",
             Self::Role => "unexpected Native UDP association role",
-            Self::Receipt => "invalid Native successor receipt length",
             Self::Rtp => "invalid Native directional RTP capabilities",
             Self::Control => "invalid or conflicting Native control binding",
         })

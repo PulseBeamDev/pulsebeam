@@ -193,7 +193,6 @@ pub(crate) struct NativeSession {
     order: BTreeMap<u64, Key>,
     publications: BTreeMap<(i32, String), u64>,
     replay: replay::Reducer,
-    successor: Option<wire::SuccessorReceipt>,
     carrier: ResourceCarrier,
     preparations: VecDeque<u64>,
     source_waits: BTreeMap<u64, SourceWait>,
@@ -226,7 +225,6 @@ impl NativeSession {
             order: BTreeMap::new(),
             publications: BTreeMap::new(),
             replay: replay::Reducer::new(generation, capacity),
-            successor: None,
             carrier,
             preparations: VecDeque::new(),
             source_waits: BTreeMap::new(),
@@ -477,7 +475,6 @@ impl NativeSession {
                 }),
                 closed: None,
                 diagnostic: String::new(),
-                successor_receipt: None,
             })),
         )?;
         Ok(changed)
@@ -490,32 +487,8 @@ impl NativeSession {
         }
     }
 
-    pub(crate) fn current_successor_receipt(
-        &self,
-        unix_now: u64,
-    ) -> Option<&wire::SuccessorReceipt> {
-        if !self.authorization_current(unix_now) {
-            return None;
-        }
-        self.successor
-            .as_ref()
-            .filter(|receipt| unix_now < receipt.expires_at_unix_seconds)
-    }
-
-    pub(crate) fn successor_receipt(
-        &mut self,
-        receipt: wire::SuccessorReceipt,
-    ) -> Result<(), OutputError> {
-        if self.closed || self.session_state().is_none() {
-            return Err(OutputError::InvalidObservation);
-        }
-        self.successor = Some(receipt);
-        Ok(())
-    }
-
     pub(crate) fn close(&mut self, reason: wire::CloseReason) -> Result<(), OutputError> {
         self.closed = true;
-        self.successor = None;
         let Some(row) = self.rows.get(&Key::Session) else {
             return Ok(());
         };

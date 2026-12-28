@@ -51,8 +51,6 @@ pub(crate) struct Handoff {
 #[serde(deny_unknown_fields)]
 pub(crate) struct PendingDelivery {
     pub(crate) scope: Scope,
-    pub(crate) lineage: ConnectionId,
-    pub(crate) position: u64,
     pub(crate) offer: Box<[u8]>,
     pub(crate) peers: Box<[(NodeId, NonZeroU64)]>,
 }

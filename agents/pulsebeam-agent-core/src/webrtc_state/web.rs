@@ -171,13 +171,13 @@ impl WebRtcState {
 
     pub(crate) fn pause_web_session(&mut self) {
         let web = &mut self.web;
-        web.control.reset_ownership(None);
+        web.control.reset_session(None);
         web.control.sources.pause();
     }
 
     pub(crate) fn refresh_web_session(&mut self, now: Duration) {
         let web = &mut self.web;
-        web.control.reset_ownership(Some(now));
+        web.control.reset_session(Some(now));
         web.control.sources.pause();
     }
 
@@ -354,7 +354,6 @@ impl WebRtcState {
                         authorization: Some(authorization),
                         closed,
                         diagnostic: String::new(),
-                        successor_receipt: None,
                     };
                     let changed = self.observe_session(session)?;
                     let web = &mut self.web;

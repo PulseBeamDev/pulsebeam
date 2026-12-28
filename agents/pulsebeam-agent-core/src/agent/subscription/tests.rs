@@ -561,16 +561,14 @@ fn terminal_session_cause_survives_subscription_observer_close() {
 
     control.reply(
         &mut agent,
-        datagram::encode_ownership_result(
-            &state::ControlOwnershipResult {
+        datagram::encode_session_result(
+            &state::ControlSessionResult {
                 request: 0,
                 authorization: Some(state::Authorization {
                     expires_at_unix_seconds: 10_001,
                     revision: 1,
                 }),
                 closed: Some(state::CloseReason::ParticipantReplaced as i32),
-
-                successor: None,
             },
             MAX_CONTROL_BYTES,
         )

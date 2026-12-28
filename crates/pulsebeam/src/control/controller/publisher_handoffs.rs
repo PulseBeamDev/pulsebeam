@@ -13,7 +13,7 @@ use super::{
     ConnectionEnd, ControllerActor, ControllerError, EndpointKey, NativeResourceRequest,
     PublisherHandoffCommand,
     ownership::{
-        ClaimRank, Incarnation,
+        Incarnation,
         observations::Session,
         receipt::{Authority, Error, Issuer, PeerTrust},
     },
@@ -238,7 +238,7 @@ pub(super) enum Completion {
 
 struct Transfer {
     endpoint: EndpointKey,
-    predecessor: Option<(Incarnation, ClaimRank)>,
+    predecessor: Option<Incarnation>,
     proof: Proof,
     peers: Box<[Origin]>,
     reply: Option<Reply>,
@@ -248,7 +248,6 @@ struct Transfer {
 
 struct Delivery {
     endpoint: EndpointKey,
-    rank: ClaimRank,
     proof: Proof,
     outstanding: BTreeMap<Origin, Option<Instant>>,
     reply: Option<CommandReply>,
@@ -276,12 +275,6 @@ impl PublisherHandoffs {
                 store.current(pending.scope)? == Some(proof.handoff),
                 "pending publisher handoff does not match its fence"
             );
-            let rank = ClaimRank::from_persisted(
-                pending.lineage,
-                pending.position,
-                proof.handoff.predecessor.connection,
-            )
-            .ok_or_else(|| anyhow::anyhow!("invalid retiring publisher claim"))?;
             let outstanding: BTreeMap<_, _> =
                 pending.peers.iter().map(|&peer| (peer, None)).collect();
             let successor = proof.handoff.successor;
@@ -296,7 +289,6 @@ impl PublisherHandoffs {
             );
             self.delivery = Some(Delivery {
                 endpoint: endpoint(pending.scope),
-                rank,
                 proof: *proof,
                 outstanding,
                 reply: None,
@@ -361,18 +353,21 @@ impl PublisherHandoffs {
                 .allows(scope(endpoint), owner(issuer, connection))
     }
 
-    pub(super) fn retiring_claim(&self) -> Option<(EndpointKey, ClaimRank)> {
+    pub(super) fn retiring_claim(&self) -> Option<(EndpointKey, ConnectionId)> {
         self.transfer
             .as_ref()
             .and_then(|transfer| {
                 transfer
                     .predecessor
-                    .map(|(_, rank)| (transfer.endpoint, rank))
+                    .map(|old| (transfer.endpoint, old.connection))
             })
             .or_else(|| {
-                self.delivery
-                    .as_ref()
-                    .map(|delivery| (delivery.endpoint, delivery.rank))
+                self.delivery.as_ref().map(|delivery| {
+                    (
+                        delivery.endpoint,
+                        delivery.proof.handoff.predecessor.connection,
+                    )
+                })
             })
     }
 
@@ -412,11 +407,11 @@ impl PublisherHandoffs {
     }
 
     pub(super) fn cutoff_applied(&mut self, incarnation: Incarnation) {
-        if self.transfer.as_ref().is_some_and(|transfer| {
-            transfer
-                .predecessor
-                .is_some_and(|(retiring, _)| retiring == incarnation)
-        }) {
+        if self
+            .transfer
+            .as_ref()
+            .is_some_and(|transfer| transfer.predecessor == Some(incarnation))
+        {
             self.start_write();
         }
     }
@@ -433,11 +428,11 @@ impl PublisherHandoffs {
             return;
         };
         let proof = transfer.proof;
-        let rank = transfer.predecessor.map(|(_, rank)| rank);
+        let outgoing = transfer.predecessor.is_some();
         let peers = transfer.peers.clone();
         transfer.write = Some(task::spawn_blocking(move || {
             let handoff = proof.handoff;
-            let result = if let Some(rank) = rank {
+            let result = if outgoing {
                 Frame::Offer(Box::new(proof))
                     .encode()
                     .map_err(|_| anyhow::anyhow!("encoding pending publisher handoff"))
@@ -446,8 +441,6 @@ impl PublisherHandoffs {
                             handoff,
                             PendingDelivery {
                                 scope: handoff.scope,
-                                lineage: rank.lineage(),
-                                position: rank.position(),
                                 offer,
                                 peers,
                             },
@@ -505,10 +498,9 @@ impl PublisherHandoffs {
                 self.store = Some(store);
                 self.fences = fences;
                 let proof = transfer.proof;
-                if let Some((_, rank)) = transfer.predecessor {
+                if transfer.predecessor.is_some() {
                     self.delivery = Some(Delivery {
                         endpoint: transfer.endpoint,
-                        rank,
                         proof,
                         outstanding: transfer.peers.iter().map(|&peer| (peer, None)).collect(),
                         reply: transfer.command_reply.take(),
@@ -588,7 +580,7 @@ impl ControllerActor {
                 self.request_publisher_handoff(requester, endpoint, successor, sequence, wall_now)
                     .map_err(|error| match error {
                         Error::Expired => ControllerError::AuthorizationExpired,
-                        Error::Scope | Error::Retired => ControllerError::GrantGone,
+                        Error::Scope => ControllerError::GrantGone,
                         Error::Invalid => ControllerError::AuthorizationRejected,
                         Error::Unfresh | Error::NoAuthority => ControllerError::ServiceUnavailable,
                     })
@@ -739,11 +731,7 @@ impl ControllerActor {
             .filter(|meta| meta.connection_id == requester)
             .cloned()
             .ok_or(Error::Scope)?;
-        let rank = meta.claim.ok_or(Error::NoAuthority)?;
-        if self.peer_lineage_retired(endpoint, rank)
-            || meta.authorization.is_expired_at(wall_now)
-            || !meta.authorization.allows_current_room()
-        {
+        if meta.authorization.is_expired_at(wall_now) || !meta.authorization.allows_current_room() {
             return Err(Error::NoAuthority);
         }
         let incarnation = Incarnation {
@@ -777,7 +765,7 @@ impl ControllerActor {
         let (reply, receiver) = oneshot::channel();
         self.publisher_handoffs.transfer = Some(Transfer {
             endpoint,
-            predecessor: Some((incarnation, rank)),
+            predecessor: Some(incarnation),
             proof,
             peers: trust.pinned_origins().collect(),
             reply: Some(reply),

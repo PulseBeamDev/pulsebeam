@@ -1218,7 +1218,7 @@ fn renewal_retries_original_precondition_and_commits_only_after_correlated_owner
     agent
         .command(AgentCommand::RenewAuthorization("newer".into()))
         .unwrap();
-    let state::datagram::Request::Ownership(query) = control.next(&mut agent) else {
+    let state::datagram::Request::Session(query) = control.next(&mut agent) else {
         panic!("HTTP acceptance must wait for its ownership grant")
     };
     assert_ne!(query.request, 1);

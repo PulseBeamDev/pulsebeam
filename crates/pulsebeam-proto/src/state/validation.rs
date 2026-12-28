@@ -20,11 +20,6 @@ pub const MAX_SELECTOR_DECLARATIONS: usize = 8;
 pub const MAX_SELECTOR_MATCHES: usize = 100;
 pub const MAX_SELECTOR_SLICE_MATCHES: usize = 16;
 
-pub(super) fn valid_successor_receipt(receipt: &SuccessorReceipt) -> bool {
-    receipt.expires_at_unix_seconds != 0
-        && (1..=MAX_SUCCESSOR_RECEIPT_BYTES).contains(&receipt.proof.len())
-}
-
 pub fn validate_spec(spec: &ResourceSpec) -> Result {
     let settings = spec.settings.as_ref().ok_or(ValidationError::Settings)?;
     if settings.enabled.is_none() {
