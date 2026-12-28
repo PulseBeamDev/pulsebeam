@@ -46,7 +46,10 @@ fn exact_named_source() {
         (false, false, true) => Some(3),
         _ => None,
     };
-    kani::cover!(a.paths == 0 && expected == Some(1), "current local owner reached");
+    kani::cover!(
+        a.paths == 0 && expected == Some(1),
+        "current local owner reached"
+    );
     kani::cover!(
         a.paths > 1 && expected == Some(1),
         "one owner on several paths reached"

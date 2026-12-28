@@ -116,7 +116,11 @@ fn preserves_grant_scope() {
     let (prior_project, prior_subject, prior_token, prior_exp, prior_grants) = kani::any();
     let can_join = |room: RoomId| if room.0 { grants.join_b } else { grants.join_a };
     let (projected, binding, accepted) = match projection {
-        Projection::Fresh(room) => (Ok(principal.into_authorization(Some(room))), Some(room), true),
+        Projection::Fresh(room) => (
+            Ok(principal.into_authorization(Some(room))),
+            Some(room),
+            true,
+        ),
         Projection::Roomless => (Ok(principal.into_authorization(None)), None, true),
         Projection::Existing(room_id) => (
             principal.authorize_existing(&VerifiedAuthorization {
@@ -199,11 +203,13 @@ fn preserves_grant_scope() {
         };
         let actual = projected.allows_scoped(&request, query_time);
         kani::cover!(
-            expected && matches!(projection, Projection::Fresh(r) if r==room) && action != Action::Join,
+            expected
+                && matches!(projection, Projection::Fresh(r) if r == room)
+                && action != Action::Join,
             "default room operation allowed"
         );
         kani::cover!(
-            expected && action!=Action::Join && binding.is_some() && binding!=Some(room),
+            expected && action != Action::Join && binding.is_some() && binding != Some(room),
             "authorized non-default room"
         );
         kani::cover!(
