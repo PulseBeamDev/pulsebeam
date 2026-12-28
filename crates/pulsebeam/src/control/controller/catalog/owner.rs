@@ -58,16 +58,6 @@ impl<'a> RoomQuery<'a> {
         })
     }
 
-    fn declared(&self, view: &View, track: &crate::track::Track) -> bool {
-        view.get(track.id().publication_id())
-            .and_then(|p| {
-                self.controller
-                    .lifecycle
-                    .declared_source(self.scope.room, p)
-            })
-            .is_some_and(|candidate| candidate.id() == track.id())
-    }
-
     // A peer's descriptor and its declaration arrive independently.
     pub(super) fn check_coverage(
         &self,
@@ -83,7 +73,9 @@ impl<'a> RoomQuery<'a> {
             };
             *budget = remaining;
             *after = Some(track.id());
-            if lifecycle.member_import(track) && self.visible(track) && !self.declared(view, track)
+            if lifecycle.member_import(track)
+                && self.visible(track)
+                && !lifecycle.declared_in(view, track)
             {
                 return Poll::Ready(false);
             }
@@ -110,7 +102,10 @@ impl<'a> RoomQuery<'a> {
                 continue;
             }
             if lifecycle.member_import(track) {
-                if !self.member.is_some_and(|view| self.declared(view, track)) {
+                if !self
+                    .member
+                    .is_some_and(|view| lifecycle.declared_in(view, track))
+                {
                     continue;
                 }
             } else if lifecycle

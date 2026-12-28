@@ -3,7 +3,7 @@ mod source_selection;
 
 use std::iter::once;
 
-use source_selection::{Scope, select};
+use source_selection::select;
 
 #[derive(Clone, Copy)]
 struct Candidate {
@@ -12,34 +12,18 @@ struct Candidate {
     visible: bool,
 }
 
-fn project(candidate: Candidate, local: bool) -> (bool, Scope) {
-    let scope = if local {
-        Scope::Local {
-            current_connection: candidate.current_connection,
-        }
-    } else {
-        Scope::Remote {
-            visible: candidate.visible,
-        }
-    };
-    (candidate.paths != 0, scope)
-}
-
-fn eligible(candidate: Candidate, local: bool) -> bool {
+fn eligible(candidate: Candidate) -> bool {
     match candidate.paths {
-        0 => local && candidate.current_connection,
-        _ => !local && candidate.visible,
+        0 => candidate.current_connection,
+        _ => candidate.visible,
     }
 }
 
-fn choose((a, b, c): (Candidate, Candidate, Candidate), local: bool) -> Option<u8> {
-    let (ra, sa) = project(a, local);
-    let (rb, sb) = project(b, local);
-    let (rc, sc) = project(c, local);
+fn choose((a, b, c): (Candidate, Candidate, Candidate)) -> Option<u8> {
     select(
-        once((1, ra, sa))
-            .chain(once((2, rb, sb)))
-            .chain(once((3, rc, sc))),
+        once((1, eligible(a)))
+            .chain(once((2, eligible(b))))
+            .chain(once((3, eligible(c)))),
     )
 }
 
@@ -55,30 +39,29 @@ fn candidate() -> Candidate {
 #[kani::unwind(6)]
 fn exact_named_source() {
     let (a, b, c) = (candidate(), candidate(), candidate());
-    let local = kani::any();
-    let eligible = (eligible(a, local), eligible(b, local), eligible(c, local));
+    let eligible = (eligible(a), eligible(b), eligible(c));
     let expected = match eligible {
         (true, false, false) => Some(1),
         (false, true, false) => Some(2),
         (false, false, true) => Some(3),
         _ => None,
     };
-    kani::cover!(local && expected == Some(1), "current local owner reached");
+    kani::cover!(a.paths == 0 && expected == Some(1), "current local owner reached");
     kani::cover!(
-        !local && a.paths > 1 && expected == Some(1),
+        a.paths > 1 && expected == Some(1),
         "one owner on several paths reached"
     );
     kani::cover!(
-        eligible.0 && eligible.1,
+        a.paths == 0 && b.paths > 0 && eligible.0 && eligible.1,
         "distinct eligible publications reached"
     );
     kani::cover!(
-        local && !a.current_connection && !eligible.0,
+        a.paths == 0 && !a.current_connection && !eligible.0,
         "stale local connection reached"
     );
     kani::cover!(expected == Some(3), "last eligible candidate reached");
     kani::assert(
-        choose((a, b, c), local) == expected,
+        choose((a, b, c)) == expected,
         "selection returns exactly one eligible publication",
     );
 }

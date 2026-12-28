@@ -437,6 +437,16 @@ impl TrackLifecycle {
         self.direct_source(track).is_some()
     }
 
+    pub(super) fn declared_in(
+        &self,
+        view: &pulsebeam_core::fabric::discovery::View,
+        source: &Track,
+    ) -> bool {
+        view.get(source.id().publication_id())
+            .and_then(|p| self.declared_source(source.meta().room, p))
+            .is_some_and(|candidate| candidate.id() == source.id())
+    }
+
     pub(super) fn declared_source(
         &self,
         room: ProjectRoomKey,
@@ -664,11 +674,19 @@ impl TrackLifecycle {
         selector: SubscriptionSelector,
         after: Option<NamedTrack>,
         registry: &RoomRegistry,
+        view: Option<&pulsebeam_core::fabric::discovery::View>,
     ) -> Option<SelectorPage> {
         let (_, receiver) = registry.get_connection(subscriber)?;
         let project = receiver.scope.project;
         if !permissions.admits_selector(project, selector) {
             return None;
+        }
+        if self.member().is_some() && view.is_none() {
+            return Some(SelectorPage {
+                sources: vec![],
+                next: None,
+                empty_confirmed: false,
+            });
         }
         let mut sources = Vec::new();
         let next = self.topology.scan_named_sources(
@@ -681,6 +699,8 @@ impl TrackLifecycle {
                 if permissions.allows_selector_match(project, selector, source_name)
                     && let Some(source) =
                         self.resolve_named_source(source_name, subscriber, registry)
+                    && (!self.member_import(source)
+                        || view.is_some_and(|v| self.declared_in(v, source)))
                 {
                     sources.push((name, source.id()));
                 }
@@ -703,13 +723,18 @@ impl TrackLifecycle {
             room: source.room,
             participant: source.participant,
         };
-        let track = self.named_source(
-            endpoint,
+        let candidates = self.topology.exact_named_sources(
+            endpoint.room,
+            endpoint.participant,
             source.kind,
             source.track_id,
-            registry.get_endpoint(endpoint),
         )?;
-        self.source_for_connection(source.room, subscriber, track.id(), registry)
+        source_selection::select(candidates.map(|track| {
+            let eligible = self
+                .source_for_connection(source.room, subscriber, track.id(), registry)
+                .is_some();
+            (track, eligible)
+        }))
     }
 
     pub(super) fn current_named_source(
@@ -719,38 +744,18 @@ impl TrackLifecycle {
         track_id: crate::entity::TrackId,
         registry: &RoomRegistry,
     ) -> Option<&Track> {
-        self.named_source(
-            endpoint,
-            kind,
-            track_id,
-            Some(registry.get_endpoint(endpoint)?),
-        )
-    }
-
-    fn named_source(
-        &self,
-        endpoint: EndpointKey,
-        kind: crate::entity::TrackKind,
-        track_id: crate::entity::TrackId,
-        local: Option<&ParticipantMeta>,
-    ) -> Option<&Track> {
-        let sources = self.topology.exact_named_sources(
+        let candidates = self.topology.exact_named_sources(
             endpoint.room,
             endpoint.participant,
             kind,
             track_id,
         )?;
-        let now = std::time::SystemTime::now();
-        source_selection::select(sources.map(|track| {
-            let identity = TrackAncestry::from_track(track);
-            let routed = self.ingress.contains_key(&identity);
-            let scope = match local {
-                Some(local) => source_selection::Scope::Local {
-                    current_connection: local.can_publish(track, now),
-                },
-                None => source_selection::Scope::Remote { visible: true },
-            };
-            (track, routed, scope)
+        source_selection::select(candidates.map(|track| {
+            (
+                track,
+                self.network_source(endpoint.room, track.id(), registry)
+                    .is_some(),
+            )
         }))
     }
 
@@ -772,13 +777,7 @@ impl TrackLifecycle {
         }
         let identity = TrackAncestry::from_track(source);
         if self.ingress.contains_key(&identity) {
-            return registry
-                .get_endpoint(EndpointKey {
-                    room: source_room,
-                    participant: meta.origin,
-                })
-                .is_none()
-                .then_some(source);
+            return Some(source);
         }
         let publisher = registry.get_incarnation(meta.origin, meta.connection_id)?;
         publisher
@@ -2357,7 +2356,7 @@ mod tests {
         let permitted = grants(&["lifecycle-1", "lifecycle-2"]);
         let scan = |lifecycle: &TrackLifecycle, permissions| {
             let page = lifecycle
-                .scan_selector(subscriber, permissions, selector, None, &registry)
+                .scan_selector(subscriber, permissions, selector, None, &registry, None)
                 .unwrap();
             assert!(page.next.is_none());
             page.sources
@@ -2402,6 +2401,7 @@ mod tests {
                 },
                 None,
                 &registry,
+                None,
             )
             .unwrap();
         assert!(
@@ -2414,7 +2414,8 @@ mod tests {
                     &ResourcePermissions::Denied,
                     selector,
                     None,
-                    &registry
+                    &registry,
+                    None
                 )
                 .is_none()
         );
@@ -2524,7 +2525,14 @@ mod tests {
         };
         let scan = |lifecycle: &TrackLifecycle, cursor| {
             lifecycle
-                .scan_selector(subscriber_connection, &scope, selector, cursor, &registry)
+                .scan_selector(
+                    subscriber_connection,
+                    &scope,
+                    selector,
+                    cursor,
+                    &registry,
+                    None,
+                )
                 .unwrap()
         };
         let page = scan(&lifecycle, None);

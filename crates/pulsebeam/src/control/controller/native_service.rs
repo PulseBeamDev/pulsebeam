@@ -633,30 +633,24 @@ impl ControllerActor {
                         Poll::Ready(track)
                     },
                     |reference, permissions, selector, after| {
-                        let mut page = self.lifecycle.scan_selector(
+                        let owner = (connection, InterestOwner::Resource(reference));
+                        let snapshot = self
+                            .source_lookup_index
+                            .member_snapshot(owner, project, selector);
+                        let view = match snapshot.as_deref() {
+                            Some(pulsebeam_core::fabric::discovery::Snapshot::Ready(view)) => {
+                                Some(view)
+                            }
+                            _ => None,
+                        };
+                        self.lifecycle.scan_selector(
                             connection,
                             permissions,
                             selector,
                             after,
                             &self.core.registry,
-                        )?;
-                        let owner = (connection, InterestOwner::Resource(reference));
-                        if self.lifecycle.member().is_some() {
-                            if !self.source_lookup_index.filter_member_page(
-                                owner,
-                                project,
-                                selector,
-                                &self.lifecycle,
-                                &mut page,
-                            ) {
-                                page.sources.clear();
-                                page.next = None;
-                                page.empty_confirmed = false;
-                            }
-                        } else {
-                            page.empty_confirmed = true;
-                        }
-                        Some(page)
+                            view,
+                        )
                     },
                 )
             }) {

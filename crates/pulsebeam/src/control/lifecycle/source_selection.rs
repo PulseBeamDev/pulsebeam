@@ -1,21 +1,7 @@
-#[derive(Clone, Copy)]
-pub(super) enum Scope {
-    Local { current_connection: bool },
-    Remote { visible: bool },
-}
-
-impl Scope {
-    fn includes(self, routed: bool) -> bool {
-        match self {
-            Self::Local { current_connection } => !routed && current_connection,
-            Self::Remote { visible } => routed && visible,
-        }
-    }
-}
-
-pub(super) fn select<T>(candidates: impl Iterator<Item = (T, bool, Scope)>) -> Option<T> {
-    let mut eligible =
-        candidates.filter_map(|(source, routed, scope)| scope.includes(routed).then_some(source));
+/// A name-only request cannot choose among equally eligible UUIDs.
+/// Exact subscriptions and catalog enumeration do not use this reduction.
+pub(super) fn select<T>(candidates: impl Iterator<Item = (T, bool)>) -> Option<T> {
+    let mut eligible = candidates.filter_map(|(source, visible)| visible.then_some(source));
     let source = eligible.next()?;
     eligible.next().is_none().then_some(source)
 }

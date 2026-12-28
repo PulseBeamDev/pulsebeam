@@ -1,11 +1,11 @@
 use super::*;
 use crate::{
     cluster::fabric::{edge::Publication, provision::InterestLease},
-    control::lifecycle::{SelectorPage, TrackLifecycle},
+    control::lifecycle::TrackLifecycle,
     entity::{PublicationId, TrackScope},
     track::Track,
 };
-use pulsebeam_core::fabric::discovery::{Snapshot, View};
+use pulsebeam_core::fabric::discovery::Snapshot;
 use pulsebeam_runtime::sync::watch;
 use std::task::Poll;
 
@@ -102,40 +102,16 @@ impl Read {
         }
     }
 
-    fn declared(matches: &View, lifecycle: &TrackLifecycle, source: &Track) -> bool {
-        matches
-            .get(source.id().publication_id())
-            .and_then(|p| lifecycle.declared_source(source.meta().room, p))
-            .is_some_and(|candidate| candidate.id() == source.id())
-    }
-
-    fn filter_page(
-        &self,
-        lifecycle: &TrackLifecycle,
-        project: ProjectId,
-        page: &mut SelectorPage,
-    ) -> bool {
-        if self.matches.has_changed().is_err() {
-            return false;
+    fn snapshot(&self) -> Option<watch::Ref<'_, Snapshot>> {
+        if !self.active() {
+            return None;
         }
         let view = self.matches.borrow();
-        let Ok(Snapshot::Ready(matches)) = self
-            .subscription
+        self.subscription
             .guard()
             .read(&view, crate::clock::unix_now())
-        else {
-            return false;
-        };
-        page.sources.retain(|(name, id)| {
-            let room = ProjectRoomKey {
-                project,
-                room: name.room,
-            };
-            lifecycle.source_exact(room, *id).is_some_and(|source| {
-                !lifecycle.member_import(source) || Self::declared(matches, lifecycle, source)
-            })
-        });
-        true
+            .ok()?;
+        Some(view)
     }
 
     pub(super) fn active(&self) -> bool {
@@ -147,19 +123,12 @@ impl Read {
         lifecycle: &'a TrackLifecycle,
         track: Option<&'a Track>,
     ) -> Poll<Option<&'a Track>> {
-        if !self.active() {
-            return Poll::Pending;
-        }
-        let view = self.matches.borrow();
-        let Ok(Snapshot::Ready(matches)) = self
-            .subscription
-            .guard()
-            .read(&view, crate::clock::unix_now())
-        else {
+        let snapshot = self.snapshot();
+        let Some(Snapshot::Ready(matches)) = snapshot.as_deref() else {
             return Poll::Pending;
         };
         match track {
-            Some(track) if Self::declared(matches, lifecycle, track) => Poll::Ready(Some(track)),
+            Some(track) if lifecycle.declared_in(matches, track) => Poll::Ready(Some(track)),
             // A completed empty view must clear the previous offer even
             // when independent ownership still describes that publication.
             _ if matches.is_empty() => Poll::Ready(None),
@@ -207,22 +176,18 @@ impl SourceLookupIndex {
         }
     }
 
-    pub(super) fn filter_member_page(
+    pub(super) fn member_snapshot(
         &self,
         owner: MediaInterestId,
         project: ProjectId,
         mut selector: SubscriptionSelector,
-        lifecycle: &TrackLifecycle,
-        page: &mut SelectorPage,
-    ) -> bool {
-        // A changed declaration can be scanned in the same handler turn,
-        // before sync_selectors drops the old registration.
+    ) -> Option<watch::Ref<'_, Snapshot>> {
+        // A changed declaration can be scanned before the old registration is dropped.
         selector.project = Component::Any;
-        self.by_owner.get(&owner) == Some(&InterestKey::Selector(project, selector))
-            && self
-                .member_reads
-                .get(&owner)
-                .is_some_and(|read| read.filter_page(lifecycle, project, page))
+        if self.by_owner.get(&owner) != Some(&InterestKey::Selector(project, selector)) {
+            return None;
+        }
+        self.member_reads.get(&owner)?.snapshot()
     }
 }
 
