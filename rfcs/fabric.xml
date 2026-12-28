@@ -29,7 +29,7 @@
         declaration reports availability. A subscription requests delivery. Feedback
         describes the condition of an existing delivery path or a need for recovery. A
         publication can have many consumers, and many publications can share one key.</t>
-      <t>This is an independent engineering proposal, revision 01. PulseBeam Fabric is pre-release. Its only peer protocol version is 0. No earlier deployment or migration path is assumed. It has no IETF approval or public code point allocation. Normative language specifies the version 0 interoperability contract.
+      <t>This is an independent engineering proposal, revision 01. PulseBeam Fabric is pre-v1 and has no deployments. This revision replaces draft 00 in full and retains peer protocol version 0. It has no IETF approval or public code point allocation. Normative language specifies the version 0 interoperability contract.
         <xref target="review"/> defines release criteria. <xref target="questions"/>
         separates peer requirements from endpoint and operator decisions.
         The checks in <xref target="evidence"/> leave production qualification incomplete.</t>
@@ -204,8 +204,7 @@
     on a live TCP session remain outside the guarantee.</t>
         <t>Qualify healthy and failed paths separately. A backup must already meet trust,
           profile, size and capacity conditions. Measure the duration of interruption at
-          the receiving client. Zero visible interruption during planned upgrades is a
-          goal. No failover deadline follows from the heartbeat period.</t>
+          the receiving client. No failover deadline follows from the heartbeat period.</t>
       </section>
       <section anchor="deployment">
         <name>Routed regions and the preferred deployment</name>
@@ -773,13 +772,7 @@
           explicitly encoded zero. Reject any other value before enabling
           UDP. The field number in the schema is 1.</t>
         <t>Provision the same version 0 packet profile on primary and alternate
-          paths. Reject incompatible adjacencies before use. Drafts 00 and 01
-          are not interoperable. In particular, an older implementation can
-          ignore the new declaration field. Hello.version alone cannot prove
-          support. Operators MUST provision one compatible draft across the
-          connected deployment and fence old sessions and cached bindings before
-          cutover. If uniform support cannot be established, keep the adjacency
-          disabled. This pre-release profile provides no mixed-draft fallback.</t>
+          paths. Reject incompatible adjacencies before use.</t>
         <t>This framed Hello for node 10, UDP port 5000 and receive limit
           1232 omits the default version. The ten-octet Envelope includes
           an eight-octet Hello.</t>
@@ -2645,7 +2638,7 @@ withdraw  0000000432020801</artwork>
         Only relays implement the peer protocol. An edge or client requires no peer
         session.</t>
       <section anchor="ops-evidence">
-        <name>Diagnosis and rollout</name>
+        <name>Diagnosis and recovery</name>
         <t>Provide enough authorized local evidence to distinguish no demand, unavailable
           supply, incompatible profile, access denial, path failure, congestion and
           capacity refusal. Account for traffic, useful repairs and discard reasons
@@ -2657,11 +2650,10 @@ withdraw  0000000432020801</artwork>
           output. Account for application queues, edge assembly, pacing, switching and
           playout. Distinguish idleness, absent demand, origin loss and manual
           intervention from transit recovery.</t>
-        <t>Qualify planned changes separately from abrupt loss and from persistent one-way
-          UDP failure. A replacement may need a returning declaration, demand propagation,
-          encoder startup and a new entry point. No automatic replay can be assumed for
-          packets never sent on the new binding. Publish the combinations actually
-          qualified. Test planned maintenance separately from abrupt failure.
+        <t>Measure abrupt loss, controlled withdrawal and persistent one-way
+          UDP failure separately. A replacement may need a returning declaration, demand
+          propagation, encoder startup and a new entry point. No automatic replay can
+          be assumed for packets never sent on the new binding.
           Record the workload and interruption observed in each case.</t>
       </section>
     </section>
@@ -2809,8 +2801,8 @@ withdraw  0000000432020801</artwork>
             eventual convergence or a later retry hides it.</li>
           <li>Exercise <xref target="cycle-case"/>, <xref target="feedback-load"/>
             and <xref target="qualification"/>. Keep the workload running
-            across control loss, a UDP-only fault, recovery and planned
-            maintenance. After stabilization compare installed state against
+            across control loss, a UDP-only fault, recovery and gateway withdrawal.
+            After stabilization compare installed state against
             a clean calculation. Under sustained churn check local bounds.
             Require the operator's response to a partition or persistent
             UDP fault within the declared recovery budget.</li>
@@ -2819,13 +2811,7 @@ withdraw  0000000432020801</artwork>
             Reject a scope that exceeds its budgets. Retest on material
             changes to the peer profile, implementation, graph or load.</li>
         </ol>
-        <t>Before planned maintenance, verify backup capacity and withdraw
-          affected attachments or adjacencies in controlled steps. Verify
-          new paths, client output and clearance of obsolete state after
-          each step. If service misses its budget, stop the rollout and
-          restore the last qualified configuration with fresh sessions.
-          Never reinstate retired keys or bindings. Where no compatible
-          alternate is available, declare the interruption in advance.</t>
+        <t>Verify that recovery uses fresh sessions and never reinstates retired keys or bindings.</t>
       </section>
     </section>
     <section anchor="questions">
@@ -2871,7 +2857,7 @@ withdraw  0000000432020801</artwork>
               convergence on the connected surviving graph. Operators
               withdraw persistently faulty paths.</td>
             <td>Measure churn, discovery, partition handling, failover and
-              upgrade interruption. Exclude deployments requiring guarantees
+              interruption during withdrawal. Exclude deployments requiring guarantees
               outside <xref target="change-safety"/>.</td></tr>
           <tr><td>Peer transport</td>
             <td>Six records and one protected UDP association per session.
@@ -3857,7 +3843,7 @@ R       A=30 E=10         RE then RAE</artwork>
         <t>In a conference vary overlap, bandwidth and selection. In teleoperation inject
           bursts and late repairs and measure usable output age. In broadcasting compare
           cold and warm joins and simultaneous reports. Repeat on one server and across
-          sites. Include an upgrade, overload, rerouting during rollover, credential
+          sites. Include a gateway withdrawal, overload, rerouting during rollover, credential
           replacement, cancellation during recovery and a silent UDP direction. Report the
           remaining assumptions with each result.</t>
       </section>
@@ -5286,7 +5272,7 @@ current.first_N - previous.first_N &lt;= 65535
           </tr>
           <tr>
             <td>N08 N09 N10 N11</td>
-            <td>Scale, efficiency, availability and rollout</td>
+            <td>Scale, efficiency, availability and recovery</td>
             <td>
               <xref target="operations"/>
             </td>
@@ -5497,12 +5483,12 @@ current.first_N - previous.first_N &lt;= 65535
             <dt anchor="req-ops02">OPS02 / Direction</dt>
             <dd>Operators can distinguish unavailable supply, missing demand, denied access, unsupported profiles, failed paths and overload. Expose evidence without disclosing unauthorized content or matches (N23).</dd>
             <dt anchor="req-ops03">OPS03 / Goal</dt>
-            <dd>Preserve usable client output during planned updates. Measure interruption after a crash separately. Distinguish source, client and transit failures. Measure capture or send through application consumption, including hidden queues.</dd>
+            <dd>Preserve usable client output during controlled traffic shifts. Measure interruption after a crash separately. Distinguish source, client and transit failures. Measure capture or send through application consumption, including hidden queues.</dd>
             <dt anchor="req-ops04">OPS04 / Proposed</dt>
-            <dd>Publish the supported client, adapter and relay version combinations, upgrade constraints and qualified workloads. Verify compatibility, overload isolation, credential replacement and recovery for each claimed deployment class.</dd>
+            <dd>Publish the supported client and relay profiles and the workloads qualified for each. Verify compatibility, overload isolation, credential replacement and recovery for each claimed deployment class.</dd>
           </dl>
           <t>
-            <strong>Open.</strong> Supported upgrade windows, load and recovery targets, diagnostic visibility, and who detects and withdraws a persistently unusable media path when control still works. Operator provisioning cannot waive authorization, isolation or safe failure.</t>
+            <strong>Open.</strong> Load and recovery targets, diagnostic visibility, and who detects and withdraws a persistently unusable media path when control still works. Operator provisioning cannot waive authorization, isolation or safe failure.</t>
         </section>
       </section>
       <section anchor="req-functional-requirements">
@@ -5545,7 +5531,7 @@ current.first_N - previous.first_N &lt;= 65535
             <li>
               <strong>F10</strong> - Use one forwarding model for audio, video and data. Profiles can define negotiation, metadata and feedback without introducing separate distribution systems.</li>
             <li>
-              <strong>F11</strong> - Keep the normalized representation backward- and forward-compatible within declared support. Reject unsupported semantics explicitly at the affected boundary. Never silently reinterpret an existing publication. Preserve unrelated compatible service.</li>
+              <strong>F11</strong> - Keep normalized mappings stable within the declared profile. Reject unsupported semantics explicitly at the affected boundary. Never silently reinterpret an existing publication. Preserve unrelated compatible service.</li>
             <li>
               <strong>F27</strong> - One logical track can offer several quality alternatives. Independent input encodings must not require separate publications, routes or per-encoding relay state. See <xref target="req-traditional-video-and-simulcast"/> for the edge mapping.</li>
           </ul>
@@ -5589,7 +5575,7 @@ current.first_N - previous.first_N &lt;= 65535
             <li>
               <strong>F21</strong> - Recover useful missing content within resource and latency limits. Preserve the original's identity. Correlate each report or repair with the correct transmission through filtering, rollover, late arrival and path changes.</li>
             <li>
-              <strong>F25</strong> - Recover rapidly from planned changes and unexpected transit failures without relying on continuously duplicated traffic. Keep future multipath possible without depending on it for recovery today. A new route alone must not force a new client subscription.</li>
+              <strong>F25</strong> - Recover rapidly from controlled withdrawals and unexpected transit failures without relying on continuously duplicated traffic. Keep future multipath possible without depending on it for recovery today. A new route alone must not force a new client subscription.</li>
           </ul>
         </section>
         <section anchor="req-routing-and-convergence">
@@ -5647,9 +5633,9 @@ current.first_N - previous.first_N &lt;= 65535
             <dt>Resilience / N11</dt>
             <dd>
               <t>
-                <strong>Required outcome.</strong> Aim for uninterrupted planned rollouts and rapid recovery after crashes.</t>
+                <strong>Required outcome.</strong> Limit interruption during withdrawal and recover rapidly after crashes.</t>
               <t>
-                <strong>Evidence to collect.</strong> Measure actual client interruption separately for planned and unexpected failures.</t>
+                <strong>Evidence to collect.</strong> Measure actual client interruption separately for controlled withdrawal and unexpected failure.</t>
             </dd>
             <dt>Boundedness / N12</dt>
             <dd>
@@ -5728,17 +5714,17 @@ current.first_N - previous.first_N &lt;= 65535
             <li>Bound resource use. A node unable to preserve a safety guarantee must fail the affected work explicitly or drop it safely.</li>
           </ul>
           <t>
-            <strong>Open boundary.</strong> Define which consumer identity owns end-to-end duplicate suppression, how independent outputs relate to it, and when reconnect or termination begins a new context. Successful link reception, original admission and application delivery are distinct observations. A local admission check alone cannot prove the end-to-end property.</t>
+            <strong>Delivery boundary.</strong> Apply <xref target="contexts"/> to identify each consumer and its reset conditions. Successful link reception, original admission and application delivery are distinct observations. Local admission alone cannot prove end-to-end delivery.</t>
         </section>
         <section anchor="req-eventual-progress">
           <name>Eventual progress</name>
           <t>Assume changes settle, participating sources and consumers survive, eligible paths exist, capacity is sufficient and failures become detectable under the agreed operating conditions. Then matching interests discover available publications, demand establishes delivery paths, selections propagate, withdrawals remove unsupported state and failed paths are replaced. Routing converges and circular demand drains. An idle publisher can still produce no packets.</t>
           <t>
-            <strong>Transition safety remains open.</strong> Settled distribution must be acyclic. F22 also requires containment during changes. Whether every intermediate view must be acyclic or bounded transient cycles are acceptable still requires a decision. A convergence proof that assumes stabilization cannot establish safety during sustained churn. No relaxation is assumed here.</t>
+            <strong>Transition safety.</strong> Settled distribution must be acyclic. During changes apply <xref target="change-safety"/>. Bound local work and preserve duplicate history even when changes never settle. Convergence after stabilization alone cannot prove those safety properties.</t>
         </section>
         <section anchor="req-best-effort">
           <name>Best effort</name>
-          <t>Individual delivery, successful repair, exact adaptation time and continuous playback during failures are best effort. These limits leave the safety obligations in <xref target="req-safety-at-all-times"/> intact. Planned rollout continuity remains a measurable goal. When useful recovery is no longer possible, let live delivery proceed.</t>
+          <t>Individual delivery, successful repair, exact adaptation time and continuous playback during failures are best effort. These limits leave the safety obligations in <xref target="req-safety-at-all-times"/> intact. When useful recovery is no longer possible, let live delivery proceed.</t>
         </section>
       </section>
       <section anchor="req-operating-envelope">
@@ -5764,8 +5750,8 @@ current.first_N - previous.first_N &lt;= 65535
           <dd>Single-site LAN through multi-site WAN. <strong>Standing.</strong> Design direction</dd>
           <dt>Failure recovery / N11</dt>
           <dd>Qualify detection, restoration and usable client recovery by deployment and failure type. <strong>Standing.</strong> Open thresholds</dd>
-          <dt>Planned rollout / N11</dt>
-          <dd>Zero user-visible interruption. <strong>Standing.</strong> Goal</dd>
+          <dt>Controlled withdrawal / N11</dt>
+          <dd>Measure interruption separately from abrupt loss under <xref target="req-recovery-and-deployment-qualification"/>.</dd>
         </dl>
         <section anchor="req-size-and-time-accounting">
           <name>Size and time accounting</name>
@@ -5803,7 +5789,7 @@ current.first_N - previous.first_N &lt;= 65535
               </tr>
             </tbody>
           </table>
-          <t>Report publication idleness, lack of demand or source loss separately. Test planned maintenance, abrupt transit failure and one-way connectivity loss separately. Record any manual intervention. A path restored without usable client output has only passed the forwarding check.</t>
+          <t>Report publication idleness, lack of demand or source loss separately. Test controlled withdrawal, abrupt transit failure and one-way connectivity loss separately. Record any manual intervention. A path restored without usable client output has only passed the forwarding check.</t>
           <t>
             <strong>N14 / Operator boundary.</strong> Specify the expected network, capacity, trust and failure conditions. Operators provision and qualify the deployment. The fabric enforces the safety rules above. Assign responsibility for detecting persistent asymmetric paths and restoring service explicitly before claiming a recovery bound.</t>
         </section>
@@ -5888,7 +5874,7 @@ current.first_N - previous.first_N &lt;= 65535
           <li>A central authority required to select or install routes.</li>
           <li>Persistent redundant multipath delivery in the current scope.</li>
         </ul>
-        <t>Applications and edge adapters may supply additional capabilities. Deferring a mechanism preserves the underlying service objective, including uninterrupted rollouts and rapid recovery.</t>
+        <t>Applications and edge adapters may supply additional capabilities. Deferring a mechanism preserves the underlying service objective, including rapid recovery.</t>
       </section>
       <section anchor="req-edge-compatibility-profiles">
         <name>Edge compatibility profiles</name>
@@ -5914,11 +5900,11 @@ current.first_N - previous.first_N &lt;= 65535
           <name>Common metadata and packet compatibility</name>
           <ul>
             <li>
-              <strong>F11, F12</strong> - Preserve the fixed, backward- and forward-compatible normalized payload-type mapping. Dependency Descriptor (DD) is available and optional across audio, video and data. A specific adaptation may require dependency evidence to enable a feature. The core imposes no content-type ban on DD.</li>
+              <strong>F11, F12</strong> - Preserve the fixed normalized payload-type mapping. Dependency Descriptor (DD) is available and optional across audio, video and data. A specific adaptation may require dependency evidence to enable a feature. The core imposes no content-type ban on DD.</li>
             <li>
               <strong>F13, F14, F16</strong> - A missing position alone does not distinguish filtering from loss. Evaluate completeness and prerequisites using the available metadata. Withhold an unsafe continuation and recover at a valid dependency boundary. A late repair may complete pending work and cannot rewrite committed output.</li>
             <li>
-              <strong>F15, F17</strong> - A receiving edge may need the full dependency structure. A relay must be able to filter without learning it. A relay can interpret agreed canonical fields. The choice between explicit target indications and a separate forwarding mask remains open.</li>
+              <strong>F15, F17</strong> - A receiving edge may need the full dependency structure. A relay must be able to filter without learning it. A relay can interpret agreed canonical fields. Apply the packet-local rule in <xref target="selection"/>.</li>
             <li>
               <strong>N05</strong> - Preserve ordinary libwebrtc packetization where possible within the 1,200-byte public budget. Account separately for primary, repair and control packets in both directions. Include translated extensions and protection. Check the 1,280-byte internal IPv6 ceiling before forwarding. A profile that requires repacketization owns it at the edge. Identify unsupported layouts explicitly.</li>
             <li>
@@ -5981,7 +5967,7 @@ current.first_N - previous.first_N &lt;= 65535
             <li>
               <strong>Broadcasting</strong> - Increase fanout, trigger simultaneous feedback and withdraw remote demand. Track incremental state, traffic per shared path and feedback reaching the producer. Compare a cold join with a join on an established branch.</li>
             <li>
-              <strong>Deployment and diagnosis</strong> - Repeat the local lifecycle on a single server and across regions. Exercise planned rollout, crash, asymmetric path loss and incompatible versions. Use operator evidence to locate the affected publication, branch or resource without revealing unauthorized content.</li>
+              <strong>Deployment and diagnosis</strong> - Repeat the local lifecycle on a single server and across regions. Exercise gateway withdrawal, crash, asymmetric path loss and incompatible versions. Use operator evidence to locate the affected publication, branch or resource without revealing unauthorized content.</li>
             <li>
               <strong>Combined failure</strong> - Change selection across sequence rollover during loss, reordering and rerouting. Inject late repairs and release one overlapping subscription under load. Check original identity, admission history, authorization, current demand, absence of stale feedback effects and bounded cleanup.</li>
           </ul>
@@ -6003,8 +5989,8 @@ current.first_N - previous.first_N &lt;= 65535
             <dd>Try a second connection under the same identity. Apply the declared admission policy. Renew or close one connection and check that no unrelated grants or resources transfer.</dd>
             <dt>Mixed clients / CLIENT01-02, ADAPT01-03</dt>
             <dd>For each supported pairing, exchange audio, video and data as applicable. Change quality and impair the client path. Verify safe output and observable unsupported combinations. Account separately for client, edge and transit delay.</dd>
-            <dt>Maintenance / OPS01-04, N11</dt>
-            <dd>Compare a planned upgrade, a failed relay and an ended client connection. Check continuity of surviving demand, release of ended resources and the three recovery intervals in <xref target="req-recovery-and-deployment-qualification"/>.</dd>
+            <dt>Recovery / OPS01-04, N11</dt>
+            <dd>Compare a controlled withdrawal, a failed relay and an ended client connection. Check continuity of surviving demand, release of ended resources and the three recovery intervals in <xref target="req-recovery-and-deployment-qualification"/>.</dd>
           </dl>
         </section>
       </section>
@@ -6021,26 +6007,26 @@ current.first_N - previous.first_N &lt;= 65535
               <t>
                 <strong>Retained requirement.</strong> End-to-end best effort with at-most-once delivery and continuous-context duplicate suppression.</t>
               <t>
-                <strong>Still open.</strong> Consumer scope, independent outputs and reset events.</t>
+                <strong>Defined.</strong> Consumer scope, overlapping outputs and resets follow <xref target="contexts"/>.</t>
             </dd>
             <dt>Availability</dt>
             <dd>
               <t>
                 <strong>Retained requirement.</strong> Keep paths acyclic by design and contain loops during failures.</t>
               <t>
-                <strong>Still open.</strong> Whether strict transition acyclicity is required and what bounds faults under continuous churn.</t>
+                <strong>Defined.</strong> Transient cycles are permitted under <xref target="change-safety"/>. Verify local bounds under continuous churn.</t>
             </dd>
             <dt>Compatibility</dt>
             <dd>
               <t>
                 <strong>Retained requirement.</strong> Preserve supported semantics and reject unsupported ones explicitly.</t>
               <t>
-                <strong>Still open.</strong> Future version coexistence, rollout across qualified builds and client cryptographic suite lists.</t>
+                <strong>Still open.</strong> Client cryptographic suite lists for each supported profile.</t>
             </dd>
             <dt>Time and recovery</dt>
             <dd>
               <t>
-                <strong>Retained requirement.</strong> Forward immediately in transit, preserve the five-second application horizon and target uninterrupted rollouts.</t>
+                <strong>Retained requirement.</strong> Forward immediately in transit, preserve the five-second application horizon and measure recovery at the client.</t>
               <t>
                 <strong>Still open.</strong> Detection, restoration and usable-output thresholds by deployment and failure type.</t>
             </dd>
@@ -6088,7 +6074,7 @@ current.first_N - previous.first_N &lt;= 65535
               </tr>
             </tbody>
           </table>
-          <t>The status applies to the underlying outcome. Where a paragraph includes a proposed limit, illustrative test or open safety boundary, its specific qualification takes precedence. The priority order in <xref target="req-resolving-competing-objectives"/> is proposed guidance. <xref target="req-edge-compatibility-profiles"/> applies only to the named roles and capabilities. In <xref target="req-correctness-guarantees"/> the precise receiving context, reset conditions and transition guarantees are still open.</t>
+          <t>The status applies to the underlying outcome. Where a paragraph includes a proposed limit, illustrative test or open safety boundary, its specific qualification takes precedence. The priority order in <xref target="req-resolving-competing-objectives"/> is proposed guidance. <xref target="req-edge-compatibility-profiles"/> applies only to the named roles and capabilities. See <xref target="contexts"/> for receiving lifetimes and <xref target="change-safety"/> for transition guarantees.</t>
           <t>
             <strong>Record continuity.</strong> F01-F29 and N01-N15 retain their previous scope. <xref target="req-edge-compatibility-profiles"/> gathers the edge obligations associated with F04, F11-F21, F27-F29, N05 and N07. N16-N27 are the twelve additions in <xref target="req-isolation-scaling-and-operation"/>. The mechanisms and their alternatives remain in the companion decision record. The system identifiers above extend the record without renumbering the fabric baseline. A proposed relaxation has no effect until its safety and service consequences are resolved.</t>
         </section>
