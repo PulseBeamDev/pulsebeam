@@ -573,8 +573,8 @@
           "FILE:@@//server/auth/Cargo.toml 3b5f99ffc7987b86c0e009a0e8b8a3779777850c0a452afdd81bfdd566c74667",
           "FILE:@@//tools/rust/build_tools/Cargo.lock 92e62edb1a574fe3985b2f86d95b47ab2d9d979e1e214238000c751c15251a33",
           "FILE:@@//tools/rust/build_tools/Cargo.Bazel.lock 57f87fe6db0a1e0b9713813754718ec37a2e731b736d70d351c37898dac3fb79",
-          "FILE:@@//.bazel/output/external/protobuf+/rust/Cargo.lock 91f6bb9020b99ba799ee267f4a2742bd53237d52745b59372bd3cd933892eefc",
-          "FILE:@@//.bazel/output/external/protobuf+/rust/Cargo.Bazel.lock b2590c98318fc0f96d5de53da2be82dcea4b3bef2a730b10e762306d9f4d05a8"
+          "FILE:@@protobuf+//rust/Cargo.lock 91f6bb9020b99ba799ee267f4a2742bd53237d52745b59372bd3cd933892eefc",
+          "FILE:@@protobuf+//rust/Cargo.Bazel.lock b2590c98318fc0f96d5de53da2be82dcea4b3bef2a730b10e762306d9f4d05a8"
         ],
         "generatedRepoSpecs": {
           "wasm_crates": {
