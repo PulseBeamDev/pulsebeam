@@ -382,7 +382,7 @@ pub enum ControllerError {
     OfferRejected(#[from] NegotiatorError),
     #[error("server is busy, please try again later.")]
     ServiceUnavailable,
-    #[error("participant connection was superseded")]
+    #[error("connection attempt is no longer current")]
     Superseded,
     #[error("participant authorization expired")]
     AuthorizationExpired,
@@ -1485,7 +1485,7 @@ impl ControllerActor {
                         };
                         creation::Delivery::new(bytes, permit)
                     })
-                    .map_err(|error| super::api::ApiError::JoinError(error).into_problem());
+                    .map_err(|error| super::api::ApiError::Controller(error).into_problem());
                 let _ = reply.send(result);
             }
         }

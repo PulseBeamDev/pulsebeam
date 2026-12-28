@@ -55,8 +55,8 @@ pub enum ApiError {
     Authorization(#[from] TokenError),
     #[error("invalid entity id format: {0}")]
     IdValidation(#[from] IdValidationError),
-    #[error("join failed: {0}")]
-    JoinError(#[from] controller::ControllerError),
+    #[error("request failed: {0}")]
+    Controller(#[from] controller::ControllerError),
     #[error("request body exceeds signaling limits")]
     PayloadTooLarge,
     #[error("too many requests, please try again later")]
@@ -71,8 +71,8 @@ pub enum ApiError {
     NotAcceptable,
     #[error("ownership attempt is unavailable at this receiver")]
     AttemptUnavailable,
-    #[error("ownership attempt was superseded")]
-    OwnershipSuperseded,
+    #[error("conflicting attempt binding")]
+    AttemptConflict,
     #[error("authorization precondition required")]
     PreconditionRequired,
     #[error("bad request: {0}")]
@@ -123,48 +123,49 @@ impl ApiError {
         let (status, title) = match &self {
             Self::AuthorizationRequired
             | Self::Authorization(_)
-            | Self::JoinError(controller::ControllerError::AuthorizationExpired) => {
+            | Self::Controller(controller::ControllerError::AuthorizationExpired) => {
                 (StatusCode::UNAUTHORIZED, "Unauthorized")
             }
-            Self::JoinError(controller::ControllerError::OfferRejected(
+            Self::Controller(controller::ControllerError::OfferRejected(
                 crate::control::negotiator::NegotiatorError::Initialization(_),
             ))
-            | Self::JoinError(controller::ControllerError::Unknown(_))
-            | Self::JoinError(controller::ControllerError::IOError(_))
+            | Self::Controller(controller::ControllerError::Unknown(_))
+            | Self::Controller(controller::ControllerError::IOError(_))
             | Self::BadUrl
             | Self::Unknown(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
             Self::IdValidation(_)
-            | Self::JoinError(controller::ControllerError::OfferRejected(_))
+            | Self::Controller(controller::ControllerError::OfferRejected(_))
             | Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "Bad Request"),
             Self::NotFound => (StatusCode::NOT_FOUND, "Not Found"),
             Self::NotAcceptable
-            | Self::JoinError(controller::ControllerError::SourceIncompatible) => {
+            | Self::Controller(controller::ControllerError::SourceIncompatible) => {
                 (StatusCode::NOT_ACCEPTABLE, "Not Acceptable")
             }
             Self::PreconditionRequired => {
                 (StatusCode::PRECONDITION_REQUIRED, "Precondition Required")
             }
-            Self::JoinError(controller::ControllerError::GrantGone) | Self::AttemptUnavailable => {
+            Self::Controller(controller::ControllerError::GrantGone) | Self::AttemptUnavailable => {
                 (StatusCode::GONE, "Gone")
             }
-            Self::JoinError(controller::ControllerError::AuthorizationRejected) => {
+            Self::Controller(controller::ControllerError::AuthorizationRejected) => {
                 (StatusCode::FORBIDDEN, "Forbidden")
             }
-            Self::JoinError(controller::ControllerError::AuthorizationPrecondition { .. }) => {
+            Self::Controller(controller::ControllerError::AuthorizationPrecondition { .. }) => {
                 (StatusCode::PRECONDITION_FAILED, "Precondition Failed")
             }
-            Self::JoinError(controller::ControllerError::Superseded)
-            | Self::OwnershipSuperseded => (StatusCode::CONFLICT, "Conflict"),
+            Self::Controller(controller::ControllerError::Superseded) | Self::AttemptConflict => {
+                (StatusCode::CONFLICT, "Conflict")
+            }
             Self::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large"),
             Self::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "Too Many Requests"),
-            Self::JoinError(
+            Self::Controller(
                 controller::ControllerError::ServiceUnavailable
                 | controller::ControllerError::SourceUnavailable,
             )
             | Self::ServiceUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable"),
         };
         let etag = match &self {
-            Self::JoinError(controller::ControllerError::AuthorizationPrecondition {
+            Self::Controller(controller::ControllerError::AuthorizationPrecondition {
                 revision,
             }) => match grant_etag(*revision) {
                 Ok(etag) => Some(etag),
@@ -241,12 +242,12 @@ impl From<controller::OwnedAdmissionError> for ProblemResponse {
                     problem: None,
                 };
             }
-            OwnedAdmissionError::Request(error) => ApiError::JoinError(error),
+            OwnedAdmissionError::Request(error) => ApiError::Controller(error),
             OwnedAdmissionError::Authority(Error::ReplayUnavailable) => {
                 ApiError::AttemptUnavailable
             }
             OwnedAdmissionError::Authority(Error::Replaced | Error::ChangedAttempt) => {
-                ApiError::OwnershipSuperseded
+                ApiError::AttemptConflict
             }
             OwnedAdmissionError::Authority(Error::Capacity | Error::QuiescencePending) => {
                 ApiError::ServiceUnavailable
@@ -472,10 +473,10 @@ fn preflight_offer(
     responses(
         (status = 201, description = "WebRTC connection created", body = WebRtcResponse,
             headers(("Location" = String, description = "Root-relative Native session URL"))),
-        (status = 410, description = "Pinned attempt or joined recovery authority is unavailable", body = Problem, content_type = "application/problem+json"),
+        (status = 410, description = "Exact connection or pinned attempt is unavailable", body = Problem, content_type = "application/problem+json"),
         (status = 400, description = "Invalid request or SDP", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Invalid bearer authorization", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Candidate was superseded", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Conflicting attempt binding", body = Problem, content_type = "application/problem+json"),
         (status = 413, description = "Request body is too large", body = Problem, content_type = "application/problem+json"),
         (status = 429, description = "Controller is busy", body = Problem, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error", body = Problem, content_type = "application/problem+json"),
@@ -500,7 +501,7 @@ async fn create_native_webrtc(
             headers(("Location" = String, description = "Root-relative Native session URL"))),
         (status = 400, description = "Invalid Native bootstrap", body = Problem),
         (status = 401, description = "Invalid bearer authorization", body = Problem),
-        (status = 409, description = "Conflicting attempt or incumbent", body = Problem),
+        (status = 409, description = "Conflicting attempt binding", body = Problem),
         (status = 503, description = "Service unavailable", body = Problem)
     ),
     security(("bearer_auth" = [])),
@@ -797,7 +798,7 @@ async fn create_sdp_profile(
             headers(("Location" = String, description = "Absolute opaque WHIP resource URL"))),
         (status = 400, description = "Invalid request or SDP", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Invalid bearer authorization", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Candidate was superseded", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Conflicting attempt binding", body = Problem, content_type = "application/problem+json"),
         (status = 413, description = "Request body is too large", body = Problem, content_type = "application/problem+json"),
         (status = 429, description = "Controller is busy", body = Problem, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error", body = Problem, content_type = "application/problem+json"),
@@ -823,7 +824,7 @@ async fn create_whip(
             headers(("Location" = String, description = "Absolute opaque WHEP resource URL"))),
         (status = 400, description = "Invalid request or SDP", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Invalid bearer authorization", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "Candidate was superseded", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Conflicting attempt binding", body = Problem, content_type = "application/problem+json"),
         (status = 413, description = "Request body is too large", body = Problem, content_type = "application/problem+json"),
         (status = 429, description = "Controller is busy", body = Problem, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error", body = Problem, content_type = "application/problem+json"),
@@ -1999,13 +2000,13 @@ mod tests {
             pulsebeam_rtc::AcceptError::InvalidConfiguration,
             pulsebeam_rtc::AcceptError::CryptographicFailure,
         ] {
-            let response = ApiError::JoinError(controller::ControllerError::OfferRejected(
+            let response = ApiError::Controller(controller::ControllerError::OfferRejected(
                 crate::control::negotiator::NegotiatorError::Initialization(error),
             ))
             .into_response();
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         }
-        let response = ApiError::JoinError(controller::ControllerError::OfferRejected(
+        let response = ApiError::Controller(controller::ControllerError::OfferRejected(
             crate::control::negotiator::NegotiatorError::Rtc(
                 pulsebeam_rtc::AcceptError::MissingPacketFeedback,
             ),
@@ -2338,7 +2339,7 @@ mod tests {
     fn admission_failures_have_stable_statuses() {
         use controller::{OwnedAdmissionError, ownership::Error};
         assert_eq!(
-            ApiError::JoinError(controller::ControllerError::Superseded)
+            ApiError::Controller(controller::ControllerError::Superseded)
                 .into_response()
                 .status(),
             StatusCode::CONFLICT
