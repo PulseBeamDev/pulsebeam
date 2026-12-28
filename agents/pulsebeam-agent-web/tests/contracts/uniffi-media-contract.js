@@ -7,7 +7,7 @@
       return Reflect.construct(target, args, newTarget);
     },
   });
-  const { Agent, AgentStatus, AgentError, ErrorCode } =
+  const { Agent, AgentStatus, AgentError, ErrorCode, WatchStatus } =
     await import("/sdk/dist/index.js").finally(() => {
       WebAssembly.Instance = Instance;
     });
@@ -117,21 +117,35 @@
       if (agent.join("ungranted-room") !== undefined) {
         throw new Error("join must submit intent synchronously");
       }
-      const deniedRevision = agent.state().desiredJoinRevision;
+      const revision = agent.state().desiredJoinRevision;
       while (true) {
-        const denied = await lifecycle.next();
-        if (!denied) throw new Error("Agent closed before denial was observed");
-        if (denied.evaluatedJoinRevision !== deniedRevision) continue;
+        const active = await lifecycle.next();
+        if (!active) throw new Error("Agent closed before address selection");
+        if (active.evaluatedJoinRevision !== revision) continue;
         if (
-          denied.status !== AgentStatus.Failed ||
-          denied.error?.code !== ErrorCode.PermissionDenied ||
-          denied.room !== undefined
+          active.status !== AgentStatus.Joined ||
+          active.room !== "ungranted-room"
         ) {
-          throw new Error(
-            `unexpected denied admission: ${denied.error?.message}`,
-          );
+          throw new Error("A default address must not require a room grant");
         }
         break;
+      }
+      const watch = agent.room("ungranted-room").watch();
+      const updates = watch.updates();
+      try {
+        while (true) {
+          const state = await updates.next();
+          if (!state || state.page)
+            throw new Error("Unexpected catalog result");
+          if (state.status !== WatchStatus.Failed) continue;
+          if (state.error?.code !== ErrorCode.PermissionDenied) {
+            throw new Error("Expected a Discover denial for the default room");
+          }
+          break;
+        }
+      } finally {
+        updates.close();
+        await watch.close();
       }
       agent.join(config.room);
       let state;

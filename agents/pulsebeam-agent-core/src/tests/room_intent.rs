@@ -21,7 +21,7 @@ fn begin_join(agent: &mut Agent, room: &str) -> (Generation, OperationId) {
 }
 
 #[test]
-fn roomless_bootstrap_omits_presence_and_unchanged_presence_does_not_reconnect() {
+fn unchanged_default_room_does_not_reconnect_a_roomless_client() {
     let mut agent = Agent::new(config()).unwrap();
     agent.command(AgentCommand::Connect).unwrap();
     let Effect::Rtc(RtcEffect::CreateOffer { generation, .. }) = next_effect(&mut agent) else {

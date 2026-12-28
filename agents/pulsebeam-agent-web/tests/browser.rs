@@ -114,7 +114,7 @@ async fn native_platform_smoke() -> TestResult<()> {
     let catalog = pulsebeam_server::sign_participant_token(
         &pulsebeam_server::insecure_dev_api_key().unwrap(),
         &serde_json::from_value(serde_json::json!([{
-            "rooms": [room.as_str()], "allow": ["join", "discover"]
+            "rooms": [room.as_str()], "allow": ["discover"]
         }]))?,
         "web-catalog-observer",
         expires_at,
@@ -129,7 +129,7 @@ async fn native_platform_smoke() -> TestResult<()> {
     let bytes_only = std::env::var_os("PULSEBEAM_SCTP_BYTES_ONLY").is_some();
     let catalog_config = serde_json::json!({
         "endpoint": destination.endpoint(), "room": room.as_str(),
-        "senderToken": &sender, "catalogToken": &catalog.token,
+        "senderToken": &sender, "receiverToken": &receiver, "catalogToken": &catalog.token,
     });
     let focused_catalog =
         format!("import('./contracts/catalog.js').then(m => m.focusedCatalog({catalog_config}))");

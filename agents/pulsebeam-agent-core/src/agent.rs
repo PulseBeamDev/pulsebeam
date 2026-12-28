@@ -512,8 +512,8 @@ impl Agent {
         let result = match command {
             AgentCommand::ReplaceDesired(desired) => self.replace_desired(*desired),
             AgentCommand::RenewAuthorization(token) => self.renew_authorization(token),
-            AgentCommand::Join(room) => self.set_presence(Some(room)),
-            AgentCommand::LeaveRoom => self.set_presence(None),
+            AgentCommand::Join(room) => self.set_default_room(Some(room)),
+            AgentCommand::LeaveRoom => self.set_default_room(None),
             AgentCommand::Connect => self.connect(),
             AgentCommand::Disconnect => self.disconnect(),
             AgentCommand::Reconnect => {
@@ -1679,7 +1679,7 @@ impl Agent {
         Ok(())
     }
 
-    fn set_presence(&mut self, room: Option<String>) -> Result<(), AgentError> {
+    fn set_default_room(&mut self, room: Option<String>) -> Result<(), AgentError> {
         if let Some(room) = room.as_deref() {
             crate::validate_room_name(room)?;
         }

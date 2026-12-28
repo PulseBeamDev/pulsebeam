@@ -2,6 +2,7 @@ export async function catalogContract({
   endpoint,
   catalogToken,
   sender,
+  receiver,
   room,
   hasInitialPublications,
   until,
@@ -17,8 +18,10 @@ export async function catalogContract({
   const catalogFirst = catalogWatch.updates();
   const catalogSecond = catalogWatch.updates();
   let metadataPublication;
+  let secondPublication;
   let deniedWatch;
   try {
+    secondPublication = receiver.data("catalog-second").publish();
     catalogAgent.join(room);
     // A live page is a completed view, not a barrier for another peer's
     // publication changes. Compare both cursors at the requested view.
@@ -26,10 +29,17 @@ export async function catalogContract({
     await until(() => {
       initial = catalogWatch.state();
       if (initial.status !== WatchStatus.Live) return false;
-      const metadata = initial.page
-        .participants()
-        .find((entry) => entry.id === "web-sender");
-      return metadata && hasInitialPublications(metadata.publications);
+      const entries = initial.page.participants();
+      const metadata = entries.find((entry) => entry.id === "web-sender");
+      return (
+        metadata &&
+        hasInitialPublications(metadata.publications) &&
+        entries.some(
+          (entry) =>
+            entry.id === "web-receiver" &&
+            entry.publications.some((row) => row.trackId === "catalog-second"),
+        )
+      );
     }, "WASM catalog contains current publication metadata");
     const page = initial.page;
     assert(
@@ -48,12 +58,12 @@ export async function catalogContract({
     );
     const entries = page.participants();
     const metadata = entries.find((entry) => entry.id === "web-sender");
-    const presence = entries.find(
-      (entry) => entry.id === "web-catalog-observer",
-    );
     assert(
-      presence?.publications.length === 0,
-      "Discover-only observer has presence without publication",
+      entries.every(
+        (entry) =>
+          entry.id !== "web-catalog-observer" && entry.publications.length > 0,
+      ),
+      "A Discover-only observer has no catalog entry",
     );
     assert(
       typeof page.revision() === "bigint" &&
@@ -163,6 +173,7 @@ export async function catalogContract({
       "watch cursor terminates",
     );
   } finally {
+    await secondPublication?.close();
     await metadataPublication?.close();
     await deniedWatch?.close();
     catalogFirst.close();
@@ -176,9 +187,11 @@ export async function focusedCatalog({
   endpoint,
   room,
   senderToken,
+  receiverToken,
   catalogToken,
 }) {
   const sender = new pulsebeam.Agent({ endpoint, token: senderToken });
+  const receiver = new pulsebeam.Agent({ endpoint, token: receiverToken });
   const assert = (condition, label) => {
     if (!condition) throw new Error(label);
   };
@@ -204,6 +217,7 @@ export async function focusedCatalog({
   let initial;
   try {
     sender.join(room);
+    receiver.join(room);
     initial = sender.data("catalog-initial").publish();
     await until(
       () =>
@@ -215,6 +229,7 @@ export async function focusedCatalog({
       endpoint,
       catalogToken,
       sender,
+      receiver,
       room,
       hasInitialPublications: (publications) =>
         publications.some((item) => item.trackId === "catalog-initial"),
@@ -229,6 +244,7 @@ export async function focusedCatalog({
   } finally {
     RTCDataChannel.prototype.send = originalSend;
     await initial?.close();
+    await receiver.close();
     await sender.close();
   }
 }

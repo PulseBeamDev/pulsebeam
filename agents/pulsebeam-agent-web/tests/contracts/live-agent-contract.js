@@ -1239,6 +1239,7 @@
       endpoint,
       catalogToken: "__CATALOG_TOKEN__",
       sender,
+      receiver,
       room: "public-web-contract",
       hasInitialPublications: (rows) =>
         rows.some((row) => row.trackId === "camera" && row.id === freshVideo) &&

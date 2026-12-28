@@ -263,6 +263,16 @@ const topic = (topicDelivery: DataDelivery) =>
     refreshable: false,
     topicDelivery,
   });
+const dataPublisher = (id: string): CatalogParticipantInfo => ({
+  id,
+  publications: [
+    {
+      id: `${id}-updates`,
+      trackId: "updates",
+      kind: topic(DataDelivery.Reliable),
+    },
+  ],
+});
 const firstParticipants: CatalogParticipantInfo[] = [
   {
     id: "admitted-alice",
@@ -314,7 +324,7 @@ const firstParticipants: CatalogParticipantInfo[] = [
       },
     ],
   },
-  { id: "quiet-observer", publications: [] },
+  dataPublisher("quiet-publisher"),
 ];
 const continuation = Object.freeze(
   Array.from({ length: 32 }, (_, index) => index),
@@ -340,8 +350,8 @@ assert.deepEqual(Array.from(activeWatch().state().cursor), []);
 await page();
 assert.match(
   document.body.textContent!,
-  /quiet-observer/,
-  "presence-only entries render in the bounded roster",
+  /quiet-publisher/,
+  "data-only publishers render in the bounded roster",
 );
 assert.match(document.body.textContent!, /admitted-alice \(you\)/);
 assert.match(document.querySelector("header")!.textContent!, /admitted-alice/);
@@ -378,9 +388,9 @@ assert.deepEqual(
 assert.deepEqual(sdk.mediaOwners(), mediaOwners);
 assert.equal(document.querySelector("video"), spotlight);
 assert.equal(sdk.attachments.get("remote-audio"), 1);
-await page([{ id: "last-presence", publications: [] }], false);
-assert.match(document.body.textContent!, /last-presence/);
-assert.doesNotMatch(document.body.textContent!, /quiet-observer/);
+await page([dataPublisher("last-publisher")], false);
+assert.match(document.body.textContent!, /last-publisher/);
+assert.doesNotMatch(document.body.textContent!, /quiet-publisher/);
 assert.equal(button("Next page").disabled, true);
 assert.equal(
   sdk.watches().length,

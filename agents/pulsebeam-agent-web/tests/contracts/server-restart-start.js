@@ -554,6 +554,7 @@
       MediaStreamTrack.prototype.clone = clone;
     }
     globalThis.__serverRestart = {
+      previous: [sender, receiver].map((agent) => agent.state().connectionId),
       voices,
       videos,
       async probe() {
