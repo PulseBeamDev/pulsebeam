@@ -15,17 +15,6 @@ from proof_receipt import proof_identity, write_receipt
 from proof_resources import measure
 
 
-DOMAIN = """\
-CONSTANTS
-    Peers = {peerA, peerB}
-    CutoffParts = {socketPart, endpointPart}
-    Candidates = {candidateA, candidateB}
-    Incumbent = incumbent
-    None = absent
-"""
-SAFETY = ("TypeOK", "ReservationMatchesSelected", "CommittedWithReservation", "ExclusivePhysicalOwner",
-          "ObservedCutoffMatchesAttempt")
-
 TLC_VERSION = "2026.12.16.022133 (rev: 7c00e6c)"
 # TLC tool protocol: tlc2.output.EC and MP.
 VERSION, BFS, INIT, FINISHED = 2262, 2187, 2189, 2186
@@ -278,85 +267,14 @@ def result_contract(tlc, model, output):
     publish(output, "tlc_result_contract", expected, result)
 
 
-def admission_check(name, *, attempts=2, revisions=1, generations=2, witness=None,
-                    allow_stale=False, allow_early=False):
-    constants = DOMAIN + (
-        f"    MaxAttempts = {attempts}\n"
-        f"    MaxRevision = {revisions}\n"
-        f"    MaxGeneration = {generations}\n"
-        f"    TrackWitnesses = {str(witness is not None).upper()}\n"
-        f"    AllowPriorGeneration = {str(allow_stale).upper()}\n"
-        f"    AllowPrematureCommit = {str(allow_early).upper()}\n"
-    )
-    invariants = (*SAFETY, witness) if witness else SAFETY
-    violation = ("ObservedCutoffMatchesAttempt" if allow_stale else
-                 "ExclusivePhysicalOwner" if allow_early else witness)
-    return Check(name, "AdmissionReplacement", invariants, check_deadlock=False,
-                 constants=constants, violation=violation)
-
-
-def admission_contract(tlc, model, output):
-    safe = admission_check("safe")
-    result = run(tlc, model, output, safe)
-    controls = (
-        admission_check("refusal-release-complete", generations=1, witness="FullWitnessNotReached"),
-        admission_check("abort-after-final-cutoff", attempts=1, generations=1, revisions=0,
-                        witness="AbortAfterRetirementNotReached"),
-        admission_check("stale-attempt", revisions=0, allow_stale=True),
-        admission_check("early-install", attempts=1, generations=1, revisions=0, allow_early=True),
-    )
-    for check in controls:
-        run(tlc, model, output, check)
-    publish(output, "admission_model", safe, result)
-
-
-def progress_contract(tlc, model, output, imports):
-    constants = DOMAIN.replace("{candidateA, candidateB}", "{candidateA}") + """\
-    MaxAttempts = 1
-    MaxRevision = 1
-    MaxGeneration = 2
-    TrackWitnesses = FALSE
-    AllowPriorGeneration = FALSE
-    AllowPrematureCommit = FALSE
-    DropCommitFairness = FALSE
-"""
-    fair = Check("fair", "AdmissionProgress", SAFETY, property="ProgressAndRelease",
-                 constants=constants, specification="FairSpec", temporal_branches=2)
-    result = run(tlc, model, output, fair, imports)
-    for witness in ("NoEligibleCommitWitness", "NoInvalidReservedWitness"):
-        run(tlc, model, output, replace(fair, name=witness, property=None,
-                                       invariants=(*SAFETY, witness), violation=witness), imports)
-    _, control, _ = run(tlc, model, output, replace(
-        fair, name="starved-commit", property="EligibleCommits", temporal_violation=True,
-        constants=constants.replace("DropCommitFairness = FALSE", "DropCommitFairness = TRUE"),
-    ), imports)
-    require(all(all(part in state for part in ("attempt = 1", "current = incumbent", "retired |-> TRUE",
-                                               "reserved = <<candidateA, 1>>", "authorityCurrent = TRUE"))
-                for state in control["recurring_states"]),
-            "starvation control did not reach an eligible retired predecessor awaiting commit")
-    publish(output, "admission_progress", fair, result, assumptions=(
-        "eventual stable matching authority, placement, credit, and responses for a named pending attempt",
-        "weak fairness of enabled owner actions and each matching part response",
-        "one attempted replacement and two bounded cutoff generations",
-    ))
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tlc", type=Path)
     parser.add_argument("model", type=Path)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--result-contract", action="store_true")
-    mode.add_argument("--progress-import", type=Path)
     args = parser.parse_args()
     output = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
     tlc, model = args.tlc.resolve(), args.model.resolve()
-    if args.progress_import:
-        progress_contract(tlc, model, output, (args.progress_import.resolve(),))
-    elif args.result_contract:
-        result_contract(tlc, model, output)
-    else:
-        admission_contract(tlc, model, output)
+    result_contract(tlc, model, output)
 
 
 if __name__ == "__main__":

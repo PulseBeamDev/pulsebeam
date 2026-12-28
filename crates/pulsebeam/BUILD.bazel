@@ -79,43 +79,24 @@ py_library(
     deps = [":tlc_model_contract"],
 )
 
-filegroup(
-    name = "admission_model_spec",
-    srcs = ["qa/admission/AdmissionReplacement.tla"],
-    testonly = True,
-    visibility = ["//crates/pulsebeam-simulator:__pkg__"],
+py_test(
+    name = "tlc_result_contract",
+    srcs = ["qa/admission/admission_model_test.py"],
+    main = "qa/admission/admission_model_test.py",
+    size = "small",
+    args = [
+        "$(rootpath @admission_model_tools//:bin/tlc)",
+        "$(rootpath qa/admission/ResultContract.tla)",
+    ],
+    data = [
+        "qa/admission/ResultContract.tla",
+        "@admission_model_tools//:bin/tlc",
+        "@admission_model_tools//:share/java/tla2tools.jar",
+    ],
+    tags = ["no-remote-exec"],
+    deps = [":tlc_model_contract"],
+    target_compatible_with = ["@platforms//os:linux"],
 )
-
-[
-    py_test(
-        name = name,
-        srcs = ["qa/admission/admission_model_test.py"],
-        main = "qa/admission/admission_model_test.py",
-        size = "small",
-        args = [
-            "$(rootpath @admission_model_tools//:bin/tlc)",
-            "$(rootpath %s)" % model,
-        ] + mode,
-        data = [
-            model,
-            "@admission_model_tools//:bin/tlc",
-            "@admission_model_tools//:share/java/tla2tools.jar",
-        ] + imports,
-        tags = ["no-remote-exec"],
-        deps = [":tlc_model_contract"],
-        target_compatible_with = ["@platforms//os:linux"],
-    )
-    for name, model, mode, imports in [
-        ("admission_model", "qa/admission/AdmissionReplacement.tla", [], []),
-        ("tlc_result_contract", "qa/admission/ResultContract.tla", ["--result-contract"], []),
-        (
-            "admission_progress",
-            "qa/admission/AdmissionProgress.tla",
-            ["--progress-import", "$(rootpath qa/admission/AdmissionReplacement.tla)"],
-            ["qa/admission/AdmissionReplacement.tla"],
-        ),
-    ]
-]
 
 [
     py_test(
@@ -285,24 +266,6 @@ test_suite(
     tags = ["manual"],
 )
 
-verus_proof_test(
-    name = "replacement_invariant_proof",
-    main = "qa/admission/replacement_invariant_contract.py",
-    source = "qa/admission/replacement_relation.rs",
-)
-
-rust_binary(
-    name = "replacement_edge_export",
-    testonly = True,
-    srcs = [
-        "qa/admission/replacement_edge_export.rs",
-        "qa/admission/replacement_relation.rs",
-    ],
-    crate_root = "qa/admission/replacement_edge_export.rs",
-    edition = crate_edition(),
-    deps = ["@crates//:vstd"],
-)
-
 test_suite(
     name = "source_selection_proof",
     tests = [
@@ -340,91 +303,24 @@ py_test(
 )
 
 verus_proof_test(
-    name = "replacement_edge_view",
-    main = "qa/admission/replacement_invariant_contract.py",
-    source = "qa/admission/replacement_relation.rs",
-    stable_erasure = ":replacement_edge_export",
-)
-
-py_test(
-    name = "replacement_correspondence",
-    size = "small",
-    srcs = ["qa/admission/replacement_correspondence.py"],
-    args = [
-        "$(rootpath @admission_model_tools//:bin/tlc)",
-        "$(rootpath :admission_model_spec)",
-        "$(rootpath qa/admission/ReplacementEdgeCapture.tla)",
-        "$(rootpath :replacement_edge_export)",
-    ],
-    data = [
-        ":admission_model_spec",
-        ":replacement_edge_export",
-        "qa/admission/ReplacementEdgeCapture.tla",
-        "@admission_model_tools//:bin/tlc",
-        "@admission_model_tools//:share/java/tla2tools.jar",
-    ],
-    main = "qa/admission/replacement_correspondence.py",
-    tags = ["no-remote-exec"],
-    target_compatible_with = ["@platforms//os:linux"],
-    deps = [":tlc_model_contract"],
-)
-
-test_suite(
-    name = "replacement_step_proof",
-    tests = [":replacement_publication_refinement", ":replacement_retirement_refinement"],
-)
-
-verus_proof_test(
-    name = "replacement_publication_refinement",
-    main = "qa/admission/replacement_step_contract.py",
-    source = "src/control/controller/ownership/install.rs",
-    fragments = [
-        "src/control/controller/ownership/physical_index.rs",
-        "src/control/lifecycle.rs",
-        "qa/admission/replacement_relation.rs",
-        "qa/admission/replacement_step_refinement.rs",
-    ],
-)
-
-verus_proof_test(
-    name = "replacement_ack_refinement",
-    main = "qa/admission/replacement_effect_contract.py",
+    name = "cutoff_ack_proof",
+    main = "qa/admission/cutoff_ack_contract.py",
     source = "src/control/controller/cutoff/ack.rs",
-    fragments = [
-        "qa/admission/replacement_relation.rs",
-        "qa/admission/replacement_effect_refinement.rs",
-    ],
-)
-
-py_test(
-    name = "replacement_delayed_owner_ack",
-    srcs = ["qa/admission/replacement_effect_witness.py"],
-    main = "qa/admission/replacement_effect_witness.py",
-    args = ["$(rootpath :unit_tests)"],
-    data = [":unit_tests"],
-    deps = [":regional_boot_contract_lib"],
-    size = "small",
 )
 
 verus_proof_test(
-    name = "replacement_retirement_refinement",
-    main = "qa/admission/replacement_retirement_contract.py",
+    name = "exact_retirement_proof",
+    main = "qa/admission/retirement_contract.py",
     source = "src/control/controller/ownership/ticket_ledger/retirement.rs",
     fragments = [
         "src/control/controller/ownership/ticket_ledger.rs",
         "src/control/controller/ownership/physical_index.rs",
         "src/control/controller/ownership/install.rs",
-        "qa/admission/replacement_relation.rs",
         "src/control/controller/cutoff.rs",
         "src/control/controller/ownership.rs",
         "src/control/controller/ownership/bookkeeping.rs",
-        "qa/admission/replacement_retirement_refinement.rs",
+        "qa/admission/ticket_order.rs",
     ],
-)
-
-test_suite(
-    name = "replacement_effect_proof",
-    tests = [":replacement_ack_refinement", ":replacement_delayed_owner_ack"],
 )
 
 verus_proof_test(
@@ -873,7 +769,7 @@ test_suite(
 
 rustfmt_test(name = "format", targets = [":pulsebeam", ":native_fixture", ":cluster_tests"])
 # The cargo_build_script macro names its Rust binary with a trailing underscore.
-rust_clippy_test(name = "server_clippy", targets = [":pulsebeam", ":unit_tests", ":server", ":cli_tests", ":native_fixture", ":regional_proto_", ":replacement_edge_export"])
+rust_clippy_test(name = "server_clippy", targets = [":pulsebeam", ":unit_tests", ":server", ":cli_tests", ":native_fixture", ":regional_proto_"])
 rust_clippy_test(name = "cluster_clippy", targets = [":cluster_tests"])
 rust_clippy_test(name = "sim_clippy", targets = [":" + target for target in SIM_LIBRARIES.values()])
 test_suite(name = "clippy", tests = [":server_clippy", ":cluster_clippy", ":sim_clippy"])

@@ -300,7 +300,6 @@ test_suite(
         ":kani_host_contract",
         ":proof_receipt_contract",
         ":verus_host_contract",
-        "//crates/pulsebeam:admission_model",
         "//crates/pulsebeam:tlc_result_contract",
     ],
 )

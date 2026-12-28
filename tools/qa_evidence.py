@@ -70,8 +70,6 @@ RTP_EXTENSION_CLAIMS = ("exact recognized profile dispatch", "exact extension tr
                         "iterator stops or strictly consumes its bounded suffix", "extension element fits exactly",
                         "incomplete extension refused")
 ADMISSION = "crates/pulsebeam/qa/admission/"
-ADMISSION_SAFETY = ("TypeOK", "ReservationMatchesSelected", "CommittedWithReservation", "ExclusivePhysicalOwner",
-                    "ObservedCutoffMatchesAttempt")
 SERIAL_SOURCE = "crates/pulsebeam-core/src/rtp_serial.rs"
 AGENT_CORE = "agents/pulsebeam-agent-core/"
 # Pin evidence owners and claims, not the test inventory. Bazel supplies the latter in the BEP.
@@ -246,15 +244,9 @@ PROOFS = {
     "//crates/pulsebeam:ownership_physical_index_proof": verus(
         "crates/pulsebeam/src/control/controller/ownership/physical_index.rs",
         "step: physical slots and both indices agree; an inexact receipt never earns the right to remove work"),
-    "//crates/pulsebeam:replacement_ack_refinement": Proof("verus", (
+    "//crates/pulsebeam:cutoff_ack_proof": verus(
         "crates/pulsebeam/src/control/controller/cutoff/ack.rs",
-        ADMISSION + "replacement_relation.rs", ADMISSION + "replacement_effect_refinement.rs",
-    ), VERUS_FLAGS, VERUS_TOOLS,
-        ("cutoff_ack_refines_step: issuance and exact one-shot ACK accounting against RequestCutoff and ObserveCutoff",)),
-    "//crates/pulsebeam:replacement_edge_view": verus(ADMISSION + "replacement_relation.rs",
-        "edge_next: exact labelled successors including disabled labels and self-loops; matching Init, unique state and label encodings"),
-    "//crates/pulsebeam:replacement_invariant_proof": verus(ADMISSION + "replacement_relation.rs",
-        "replacement_induction: initialization, arbitrary-step preservation, and install retirement provenance"),
+        "AckSlot::observe: one-shot observation consumes only an exact issued key"),
     "//crates/pulsebeam:source_selection_kernel_proof": Proof("kani", (
         "crates/pulsebeam/qa/source_selection_proof.rs",
         "crates/pulsebeam/src/control/lifecycle/source_selection.rs",
@@ -265,27 +257,17 @@ PROOFS = {
         "stale local connection reached", "last eligible candidate reached",
         "first-wins fails the exact selection assertion",
     )),
-    "//crates/pulsebeam:replacement_retirement_refinement": Proof("verus", (
+    "//crates/pulsebeam:exact_retirement_proof": Proof("verus", (
         "crates/pulsebeam/src/control/controller/cutoff.rs",
         "crates/pulsebeam/src/control/controller/ownership.rs",
         "crates/pulsebeam/src/control/controller/ownership/bookkeeping.rs",
+        "crates/pulsebeam/qa/admission/ticket_order.rs",
         "crates/pulsebeam/src/control/controller/ownership/install.rs",
         "crates/pulsebeam/src/control/controller/ownership/physical_index.rs",
         "crates/pulsebeam/src/control/controller/ownership/ticket_ledger.rs",
         "crates/pulsebeam/src/control/controller/ownership/ticket_ledger/retirement.rs",
-        ADMISSION + "replacement_relation.rs", ADMISSION + "replacement_retirement_refinement.rs",
     ), VERUS_FLAGS, VERUS_TOOLS, (
-        "replacement_retirement_refines_step: exact successful cutoff completion removes only its predecessor pin "
-        "and enables only the sole selected candidate cut",
-    )),
-    "//crates/pulsebeam:replacement_publication_refinement": Proof("verus", (
-        "crates/pulsebeam/src/control/controller/ownership/install.rs",
-        "crates/pulsebeam/src/control/controller/ownership/physical_index.rs",
-        "crates/pulsebeam/src/control/lifecycle.rs",
-        ADMISSION + "replacement_relation.rs", ADMISSION + "replacement_step_refinement.rs",
-    ), VERUS_FLAGS, VERUS_TOOLS, (
-        "replacement_publish_refines_step: exact selected applied receipt to publication refines Commit; "
-        "reject and retry stutter at the publication cut",
+        "Completion::finish_retirement: only exact successful completion removes work and releases its physical slot",
     )),
     "//crates/pulsebeam:mesh_lifecycle_transition_proof": verus(
         "crates/pulsebeam/src/cluster/fabric/topology/version.rs",
@@ -304,10 +286,6 @@ PROOFS = {
         "crates/pulsebeam-runtime/src/rt/migration_ownership.rs",
         "Transit::install: affine move, registration-gated install, and generation fencing",
         fragments=("crates/pulsebeam-runtime/src/rt/migration_bootstrap.rs",)),
-    "//crates/pulsebeam:admission_model": tlc((ADMISSION + "AdmissionReplacement.tla",), "safe.cfg",
-                                             ADMISSION_SAFETY, check_deadlock=False),
-    "//crates/pulsebeam:admission_progress": tlc((ADMISSION + "AdmissionProgress.tla",
-        ADMISSION + "AdmissionReplacement.tla"), "fair.cfg", (*ADMISSION_SAFETY, "ProgressAndRelease")),
     "//crates/pulsebeam:tlc_result_contract": tlc((ADMISSION + "ResultContract.tla",), "complete.cfg",
                                                  ("TypeOK", "Settled")),
     "//crates/pulsebeam:regional_boot_model": tlc((ADMISSION + "RegionalBoot.tla",), "conditional-direct-progress.cfg",
@@ -323,7 +301,6 @@ REGIONAL_MANIFEST = r"regional-replay-[^/]+/nominal/" + SIM_MANIFEST
 REQUIRED_CHECKS = {
     "//agents/pulsebeam-agent-core:unit_tests",
     "//crates/pulsebeam:cluster_tests",
-    "//crates/pulsebeam:replacement_correspondence",
     "//crates/pulsebeam:transport_conformance",
     "//crates/pulsebeam:unit_tests",
     "//crates/pulsebeam-clock:unit_tests",

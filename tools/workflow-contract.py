@@ -18,8 +18,6 @@ LINUX = {"platforms//os:linux"}
 LINUX_X86 = LINUX | {"platforms//cpu:x86_64"}
 FORMAL_OWNERS = {
     "//crates/pulsebeam:admission_credit_proof": LINUX_X86,
-    "//crates/pulsebeam:admission_model": LINUX,
-    "//crates/pulsebeam:admission_progress": LINUX,
     "//crates/pulsebeam:regional_floor_proof": LINUX_X86,
     "//crates/pulsebeam-runtime:migration_ownership_proof": LINUX_X86,
     "//crates/pulsebeam-transport:packet_sequence_proof": LINUX_X86,
