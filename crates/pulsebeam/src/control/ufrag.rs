@@ -1,7 +1,4 @@
-pub struct IceCredentials {
-    pub ufrag: String,
-    pub pass: String,
-}
+pub(crate) use pulsebeam_endpoint::client::IceCredentials;
 
 #[cfg(test)]
 pub(crate) fn test_credentials() -> IceCredentials {

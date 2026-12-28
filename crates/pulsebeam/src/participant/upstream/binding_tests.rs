@@ -16,7 +16,7 @@ fn add_audio(
     connection: entity::ConnectionId,
     mid: &str,
 ) {
-    let mid = Mid::from(mid);
+    let mid = Mid::new(mid).unwrap();
     let (track, descriptor) = track::test_utils::make_audio_track(participant, connection, mid);
     assert!(upstream.add_published_track(mid, TrackKind::Audio, || (track, descriptor)));
 }
@@ -24,7 +24,7 @@ fn add_audio(
 #[test]
 fn managed_slots_never_reuse_keys_or_consume_sdp_capacity() {
     let (mut upstream, participant, connection) = publisher();
-    let managed_mid = Mid::from("managed");
+    let managed_mid = Mid::new("managed").unwrap();
     let make_managed = || track::test_utils::make_audio_track(participant, connection, managed_mid);
     let (old, managed) = upstream.insert_managed_track(make_managed).unwrap();
     let managed_id = managed.id();
@@ -37,8 +37,10 @@ fn managed_slots_never_reuse_keys_or_consume_sdp_capacity() {
             &format!("sdp{index}"),
         );
     }
-    let first = upstream.publication_for_mid(Mid::from("sdp0")).unwrap();
-    let overflow_mid = Mid::from("overflow");
+    let first = upstream
+        .publication_for_mid(Mid::new("sdp0").unwrap())
+        .unwrap();
+    let overflow_mid = Mid::new("overflow").unwrap();
     assert!(
         !upstream.add_published_track(overflow_mid, TrackKind::Audio, || {
             panic!("a rejected SDP slot must not construct a publication");
@@ -50,7 +52,10 @@ fn managed_slots_never_reuse_keys_or_consume_sdp_capacity() {
     assert!(upstream.track_mut(old).is_none());
     let (new, _) = upstream.insert_managed_track(make_managed).unwrap();
     assert_ne!(old, new);
-    assert_eq!(upstream.publication_for_mid(Mid::from("sdp0")), Some(first));
+    assert_eq!(
+        upstream.publication_for_mid(Mid::new("sdp0").unwrap()),
+        Some(first)
+    );
     upstream.remove_managed_track(old, managed_id);
     assert!(upstream.track_mut(new).is_some());
 

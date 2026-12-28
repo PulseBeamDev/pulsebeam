@@ -1284,7 +1284,7 @@ mod tests {
 
         let start = Instant::now();
         let now = start + Duration::from_secs(1);
-        let mid = Mid::from("audio");
+        let mid = Mid::new("audio").unwrap();
         let first = pulsebeam_rtc::SenderReport {
             arrival: now.into(),
             ssrc: 5,
@@ -1410,7 +1410,7 @@ mod tests {
             tracing::Span::none(),
         );
         assert!(transport.sdp.as_ref().unwrap().inbound_media.is_empty());
-        let mid = Mid::from("dynamic");
+        let mid = Mid::new("dynamic").unwrap();
         let info = |ssrc, payload_type, kind| pulsebeam_rtc::EncodingInfo {
             mid: mid.as_str().into(),
             ssrc,
@@ -1441,7 +1441,7 @@ mod tests {
         );
         transport.defer_fabric_sender_report(report);
         assert_eq!(
-            transport.claim_fabric_sender_report(0, Mid::from("other")),
+            transport.claim_fabric_sender_report(0, Mid::new("other").unwrap()),
             None
         );
         assert_eq!(
@@ -1458,7 +1458,7 @@ mod tests {
             marker: true,
         };
         assert!(transport.accepts_primary(&header, mid, None));
-        assert!(!transport.accepts_primary(&header, Mid::from("other"), None));
+        assert!(!transport.accepts_primary(&header, Mid::new("other").unwrap(), None));
         let rid = Rid::new("late").unwrap();
         header.payload_type = 112;
         assert!(!transport.accepts_primary(&header, mid, Some(rid)));
@@ -1567,8 +1567,8 @@ mod tests {
         };
         let old = binding("old", 100, 101);
         let keep = binding("keep", 300, 301);
-        let old_mid = Mid::from("old");
-        let keep_mid = Mid::from("keep");
+        let old_mid = Mid::new("old").unwrap();
+        let keep_mid = Mid::new("keep").unwrap();
         let new = binding("new", 400, 401);
         transport
             .update_compiled_rtp(patch(

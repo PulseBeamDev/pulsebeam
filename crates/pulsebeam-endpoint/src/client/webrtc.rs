@@ -1,5 +1,22 @@
 use pulsebeam_core::identity::{ParticipantId, RoomId, TrackId};
+pub mod negotiation;
 pub mod rtp;
+use pulsebeam_rtc::DataChannelConfig;
+
+use crate::client::media::ChannelId;
+
+pub fn web_resource_config() -> Option<DataChannelConfig> {
+    use pulsebeam_core::rtp_wire::resource::SCTP_RESOURCE_CHANNEL;
+
+    Some(DataChannelConfig {
+        id: ChannelId::from_value(SCTP_RESOURCE_CHANNEL),
+        framing: pulsebeam_rtc::DataChannelFraming::Resource(pulsebeam_rtc::SctpResourceRtp::new(
+            pulsebeam_rtc::ResourceSender::Client,
+            pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES,
+        )?),
+    })
+}
+
 use pulsebeam_rtc::MediaKind;
 
 #[derive(Clone)]

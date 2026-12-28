@@ -52,7 +52,7 @@ impl ControllerCore {
 
     pub fn prepare_participant(
         rtc: EndpointRtc,
-        resources: NegotiatedResources,
+        mut resources: NegotiatedResources,
         state: &ParticipantState,
         profile: super::controller::SignalingProtocol,
     ) -> ConnectionConfig {
@@ -65,7 +65,8 @@ impl ControllerCore {
             rtc,
             resources: if profile == super::controller::SignalingProtocol::State {
                 // State SDP declares transport capacity; resource declarations admit media.
-                resources.without_bootstrap_media()
+                resources.slots = resources.slots.without_bootstrap_media();
+                resources
             } else {
                 resources
             },

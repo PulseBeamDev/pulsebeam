@@ -45,7 +45,7 @@ fn feed(tx: &mut track::UpstreamTrack, first: u16, height: u16) {
             });
         }
         tx.monitor
-            .measure_fabric(Some(Rid::from("q")), &incoming, None);
+            .measure_fabric(Some(Rid::new("q").unwrap()), &incoming, None);
     }
     tx.poll_stats(now);
 }
@@ -103,7 +103,7 @@ pub(super) fn check(
             if binding.publication_id == id.as_str() && binding.binding_id == resource(reference))
         );
         if reference == 5 {
-            let blocked = Mid::from("blocked");
+            let blocked = Mid::new("blocked").unwrap();
             assert!(
                 participant
                     .downstream
@@ -133,8 +133,8 @@ pub(super) fn check(
     for index in [5, 7] {
         assert_eq!(participant.live(index, index).publication_id, id.as_str());
     }
-    let a = Mid::from("video-a");
-    let b = Mid::from("video-b");
+    let a = Mid::new("video-a").unwrap();
+    let b = Mid::new("video-b").unwrap();
     for (reference, mid, ssrc) in [(5, a, 801), (7, b, 803)] {
         assert_eq!(
             participant.local_rtp_receiver(resource(reference)),
@@ -210,7 +210,7 @@ pub(super) fn check(
     assert!(
         participant
             .transport
-            .stream_tx_ssrc(Mid::from("second"))
+            .stream_tx_ssrc(Mid::new("second").unwrap())
             .is_some()
     );
     participant.complete_native_resource_cutoff(resource(7), true);

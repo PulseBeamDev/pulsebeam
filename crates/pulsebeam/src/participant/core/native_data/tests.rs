@@ -222,8 +222,8 @@ pub(in crate::participant::core) fn participant_with_capabilities(
     let (mut rtc, mut resources, _) =
         crate::control::application_only_test_connection_and_binding();
     crate::control::rtp::initialize(&mut rtc.connection, &capabilities).unwrap();
-    let channel = crate::participant::signaling::web_resource_config().unwrap();
-    resources.web_resource_channel = Some(
+    let channel = pulsebeam_endpoint::client::webrtc::web_resource_config().unwrap();
+    resources.slots.web_resource_channel = Some(
         rtc.connection
             .install_data_channel(Instant::now().into(), channel)
             .unwrap(),
@@ -389,9 +389,9 @@ fn sctp_publisher_does_not_stage_or_acknowledge_a_pending_sctp_installation() {
 
 #[test]
 fn bootstrap_failure_belongs_to_the_exact_reserved_installation() {
-    let stale = participant().negotiated.web_resource_channel.unwrap();
+    let stale = participant().negotiated.slots.web_resource_channel.unwrap();
     let mut participant = participant();
-    let current = participant.negotiated.web_resource_channel.unwrap();
+    let current = participant.negotiated.slots.web_resource_channel.unwrap();
     assert_eq!(current.channel(), stale.channel());
     assert_ne!(current, stale);
     let mut reports = Default::default();
@@ -405,7 +405,7 @@ fn bootstrap_failure_belongs_to_the_exact_reserved_installation() {
         },
         DataChannelEvent::Opened {
             installation: stale,
-            config: crate::participant::signaling::web_resource_config().unwrap(),
+            config: pulsebeam_endpoint::client::webrtc::web_resource_config().unwrap(),
         },
     ] {
         participant.handle_event(Instant::now(), Event::DataChannel(event), &mut sink);

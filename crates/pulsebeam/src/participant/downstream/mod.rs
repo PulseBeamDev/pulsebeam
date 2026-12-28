@@ -24,7 +24,7 @@ impl Default for SlotConfig {
     fn default() -> Self {
         Self {
             media_index: 0,
-            mid: Mid::from("0"),
+            mid: Mid::new("0").unwrap(),
             rid: None,
         }
     }

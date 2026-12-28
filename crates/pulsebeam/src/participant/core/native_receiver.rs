@@ -358,7 +358,7 @@ impl Connection {
             ReceiveTransport::Rtp(rtp) => rtp
                 .install(
                     &mut self.transport,
-                    self.negotiated.media(rtp.mid()).is_some(),
+                    self.negotiated.slots.media(rtp.mid()).is_some(),
                 )
                 .map(|()| (true, None))
                 .map_err(ExecutionFailureKind::from),

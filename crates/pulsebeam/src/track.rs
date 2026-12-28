@@ -1060,8 +1060,12 @@ mod simulcast_pause_tests {
         let (upstream, _) = test_utils::make_video_track(
             participant,
             crate::entity::ConnectionId::new(),
-            Mid::from("v"),
-            vec![Rid::from("q"), Rid::from("h"), Rid::from("f")],
+            Mid::new("v").unwrap(),
+            vec![
+                Rid::new("q").unwrap(),
+                Rid::new("h").unwrap(),
+                Rid::new("f").unwrap(),
+            ],
         );
         (upstream, now)
     }
@@ -1081,7 +1085,7 @@ mod simulcast_pause_tests {
             let (sender, track) = new_layered_encodings(upstream.meta.clone(), None, encodings);
             for (quality, name) in LayerQuality::RANKS.into_iter().zip(["f", "paused", "q"]) {
                 let layer = track.by_quality(quality).unwrap();
-                assert_eq!(layer.rid, Some(Rid::from(name)));
+                assert_eq!(layer.rid, Some(Rid::new(name).unwrap()));
             }
             assert!(
                 sender
@@ -1102,7 +1106,11 @@ mod simulcast_pause_tests {
     }
 
     fn feed(upstream: &mut UpstreamTrack, rid: &str, at: Instant) {
-        feed_source(upstream, SourceEncoding::Rid(Some(Rid::from(rid))), at);
+        feed_source(
+            upstream,
+            SourceEncoding::Rid(Some(Rid::new(rid).unwrap())),
+            at,
+        );
     }
 
     fn feed_source(upstream: &mut UpstreamTrack, encoding: SourceEncoding, at: Instant) {

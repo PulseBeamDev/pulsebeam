@@ -71,13 +71,7 @@ impl ParticipantState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SignalingProtocol {
-    /// The desired/confirmed state protocol bootstrapped by the native endpoint.
-    State,
-    Whip,
-    Whep,
-}
+pub use pulsebeam_endpoint::client::SignalingProtocol;
 
 pub(super) const fn whep_reference(kind: crate::entity::TrackKind) -> Option<u64> {
     match kind {
@@ -2208,7 +2202,7 @@ impl ControllerActor {
                 Selection::Whip(names) => {
                     let (rtc, answer, mut resources) =
                         actor.negotiator.answer_validated(offer, creds, at, None)?;
-                    resources.name_whip_tracks(&rtc.session, &names)?;
+                    resources.slots.name_whip_tracks(&rtc.session, &names)?;
                     Ok((rtc.into(), StagedAnswer::Whip(answer), resources))
                 }
                 Selection::Whep(_) => {
@@ -2261,9 +2255,9 @@ impl ControllerActor {
                     }
                     _ => NegotiatorError::InvalidResources.into(),
                 })?;
-            let resource = crate::participant::signaling::web_resource_config()
+            let resource = pulsebeam_endpoint::client::webrtc::web_resource_config()
                 .ok_or(NegotiatorError::InvalidResources)?;
-            resources.web_resource_channel = Some(
+            resources.slots.web_resource_channel = Some(
                 rtc.connection
                     .install_data_channel(at.into(), resource)
                     .map_err(|(reason, _)| match reason {
@@ -2404,6 +2398,7 @@ impl ControllerActor {
             return Err(ControllerError::AuthorizationRejected);
         };
         if resources
+            .slots
             .prepare_media(profile, &owner, state.authorization.checked_at)
             .is_none()
         {
@@ -4502,7 +4497,7 @@ mod replacement_tests {
             socket.apply_commands(rx, 64, &mut Context::from_waker(std::task::Waker::noop()))
         };
         let config = |participant_id, connection_id, room_id| {
-            let mut resources = crate::control::NegotiatedResources::empty_for_test();
+            let mut resources = crate::control::NegotiatedResources::default();
             let handoff =
                 crate::control::native::fixture::execution_handoff(&mut resources, connection_id);
             let (rtc, offer) =
@@ -4649,7 +4644,10 @@ mod replacement_tests {
                 authorization: next_lease.clone(),
             },
             bootstrap: OwnedBootstrap::Web(
-                Negotiator::parse_webrtc_offer(offer.to_owned()).unwrap(),
+                pulsebeam_endpoint::client::webrtc::negotiation::parse_webrtc_offer(
+                    offer.to_owned(),
+                )
+                .unwrap(),
             ),
         };
         let one = uuid::Uuid::from_u128(2);
@@ -6697,7 +6695,7 @@ mod replacement_tests {
                     connection_id: connection_id(101),
                     authorization: unrepresentable.clone(),
                 },
-                Negotiator::parse_offer(
+                pulsebeam_endpoint::client::webrtc::negotiation::parse_offer(
                     crate::control::negotiator::application_only_test_connection_and_offer().1
                 )
                 .unwrap(),
@@ -7512,7 +7510,10 @@ mod replacement_tests {
                     participant,
                 ),
             },
-            bootstrap: OwnedBootstrap::Web(Negotiator::parse_webrtc_offer(offer.clone()).unwrap()),
+            bootstrap: OwnedBootstrap::Web(
+                pulsebeam_endpoint::client::webrtc::negotiation::parse_webrtc_offer(offer.clone())
+                    .unwrap(),
+            ),
         };
         let admit = |successor: &mut ControllerActor, key| {
             successor.begin_owned_create(

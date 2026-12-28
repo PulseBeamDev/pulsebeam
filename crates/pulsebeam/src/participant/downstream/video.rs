@@ -2086,7 +2086,7 @@ mod assignment_tests {
         let mut ids = Vec::new();
 
         for i in 0..count {
-            let mid = Mid::from(&format!("v{i}")[..]);
+            let mid = Mid::new(&format!("v{i}")[..]).unwrap();
             let (tx, track, states) = video_track_with_states(pid, mid, vec![]);
             let meta = tx.meta;
 
@@ -2101,7 +2101,7 @@ mod assignment_tests {
     fn add_slots(allocator: &mut VideoAllocator, count: usize) {
         for i in 0..count {
             allocator.add_slot(SlotConfig {
-                mid: Mid::from(&format!("s{i}")[..]),
+                mid: Mid::new(&format!("s{i}")[..]).unwrap(),
                 ..SlotConfig::default()
             });
         }
@@ -2110,8 +2110,11 @@ mod assignment_tests {
     #[test]
     fn allocation_snapshot_exposes_per_encoding_decode_target_count() {
         let pid = crate::entity::fixture_participant_id();
-        let (tx, built, mut states) =
-            video_track_with_states(pid, Mid::from("v0"), vec![Rid::from("q"), Rid::from("h")]);
+        let (tx, built, mut states) = video_track_with_states(
+            pid,
+            Mid::new("v0").unwrap(),
+            vec![Rid::new("q").unwrap(), Rid::new("h").unwrap()],
+        );
         let track = Track::video(tx.meta, built.layers().to_vec());
 
         // The "h" encoding advertises three decode targets (L1T3); "q", none.
@@ -2122,7 +2125,7 @@ mod assignment_tests {
         let mut keys: SlotMap<DownstreamSlotKey, ()> = SlotMap::with_key();
         let view = SlotView {
             key: keys.insert(()),
-            output: Mid::from("s0").into(),
+            output: Mid::new("s0").unwrap().into(),
             max_height: 720,
             height_ceiling: None,
             exact_target: None,
@@ -2190,8 +2193,8 @@ mod assignment_tests {
     fn native_h264_t1_capacity_does_not_create_cheaper_temporal_choices() {
         let (tx, built, mut states) = video_track_with_states(
             crate::entity::fixture_participant_id(),
-            Mid::from("v0"),
-            vec![Rid::from("f")],
+            Mid::new("v0").unwrap(),
+            vec![Rid::new("f").unwrap()],
         );
         let track = Track::video(tx.meta, built.layers().to_vec());
         let single = track.by_quality(LayerQuality::Low).unwrap();
@@ -2204,7 +2207,7 @@ mod assignment_tests {
         let mut keys: SlotMap<DownstreamSlotKey, ()> = SlotMap::with_key();
         let view = SlotView {
             key: keys.insert(()),
-            output: Mid::from("s0").into(),
+            output: Mid::new("s0").unwrap().into(),
             max_height: 720,
             height_ceiling: None,
             exact_target: None,
@@ -2244,8 +2247,8 @@ mod assignment_tests {
     fn congestion_resume_uses_native_minimum_headroom_without_dwell() {
         let (tx, built, mut states) = video_track_with_states(
             crate::entity::fixture_participant_id(),
-            Mid::from("v0"),
-            vec![Rid::from("f")],
+            Mid::new("v0").unwrap(),
+            vec![Rid::new("f").unwrap()],
         );
         let track = Track::video(tx.meta, built.layers().to_vec());
         let single = track.by_quality(LayerQuality::Low).unwrap();
@@ -2259,7 +2262,7 @@ mod assignment_tests {
         let views = [
             SlotView {
                 key: focused,
-                output: Mid::from("s0").into(),
+                output: Mid::new("s0").unwrap().into(),
                 max_height: 720,
                 height_ceiling: None,
                 exact_target: None,
@@ -2276,7 +2279,7 @@ mod assignment_tests {
             },
             SlotView {
                 key: background,
-                output: Mid::from("s1").into(),
+                output: Mid::new("s1").unwrap().into(),
                 max_height: 720,
                 height_ceiling: None,
                 exact_target: None,
@@ -2335,8 +2338,8 @@ mod assignment_tests {
     fn congestion_resume_selects_temporal_target_with_reserve() {
         let (tx, built, mut states) = video_track_with_states(
             crate::entity::fixture_participant_id(),
-            Mid::from("v0"),
-            vec![Rid::from("f")],
+            Mid::new("v0").unwrap(),
+            vec![Rid::new("f").unwrap()],
         );
         let focus = Track::video(tx.meta, built.layers().to_vec());
         let focus_layer = focus.by_quality(LayerQuality::Low).unwrap();
@@ -2346,8 +2349,8 @@ mod assignment_tests {
             .set_height(720);
         let (tx, built, background_states) = video_track_with_states(
             crate::entity::fixture_participant_id(),
-            Mid::from("v1"),
-            vec![Rid::from("f")],
+            Mid::new("v1").unwrap(),
+            vec![Rid::new("f").unwrap()],
         );
         states.extend(background_states);
         let background = Track::video(tx.meta, built.layers().to_vec());
@@ -2364,7 +2367,7 @@ mod assignment_tests {
         let views = [
             SlotView {
                 key: focused_key,
-                output: Mid::from("s0").into(),
+                output: Mid::new("s0").unwrap().into(),
                 max_height: 720,
                 height_ceiling: None,
                 exact_target: None,
@@ -2381,7 +2384,7 @@ mod assignment_tests {
             },
             SlotView {
                 key: background_key,
-                output: Mid::from("s1").into(),
+                output: Mid::new("s1").unwrap().into(),
                 max_height: 720,
                 height_ceiling: None,
                 exact_target: None,
@@ -2427,8 +2430,12 @@ mod assignment_tests {
         let pid = crate::entity::fixture_participant_id();
         let (tx, built, mut states) = video_track_with_states(
             pid,
-            Mid::from("v0"),
-            vec![Rid::from("q"), Rid::from("h"), Rid::from("f")],
+            Mid::new("v0").unwrap(),
+            vec![
+                Rid::new("q").unwrap(),
+                Rid::new("h").unwrap(),
+                Rid::new("f").unwrap(),
+            ],
         );
         let track = Track::video(tx.meta, built.layers().to_vec());
         let high = track.by_quality(LayerQuality::High).unwrap();
@@ -2440,7 +2447,7 @@ mod assignment_tests {
         let key = keys.insert(());
         let view = SlotView {
             key,
-            output: Mid::from("s0").into(),
+            output: Mid::new("s0").unwrap().into(),
             max_height: 720,
             height_ceiling: None,
             exact_target: None,
@@ -2475,8 +2482,12 @@ mod assignment_tests {
         let pid = crate::entity::fixture_participant_id();
         let (tx, built, mut states) = video_track_with_states(
             pid,
-            Mid::from("v0"),
-            vec![Rid::from("q"), Rid::from("h"), Rid::from("f")],
+            Mid::new("v0").unwrap(),
+            vec![
+                Rid::new("q").unwrap(),
+                Rid::new("h").unwrap(),
+                Rid::new("f").unwrap(),
+            ],
         );
         let track = Track::video(tx.meta, built.layers().to_vec());
         let high = track.by_quality(LayerQuality::High).unwrap();
@@ -2484,7 +2495,7 @@ mod assignment_tests {
         let key = keys.insert(());
         let mut view = SlotView {
             key,
-            output: Mid::from("s0").into(),
+            output: Mid::new("s0").unwrap().into(),
             max_height: 360,
             height_ceiling: None,
             exact_target: None,
@@ -2536,8 +2547,12 @@ mod assignment_tests {
         let pid = crate::entity::fixture_participant_id();
         let (tx, built, states) = video_track_with_states(
             pid,
-            Mid::from("v0"),
-            vec![Rid::from("q"), Rid::from("h"), Rid::from("f")],
+            Mid::new("v0").unwrap(),
+            vec![
+                Rid::new("q").unwrap(),
+                Rid::new("h").unwrap(),
+                Rid::new("f").unwrap(),
+            ],
         );
         let publication_id = tx.meta.id;
         allocator.seed_layer_states(&states);
@@ -2545,7 +2560,7 @@ mod assignment_tests {
         add_slots(&mut allocator, 1);
         let mut intents = HashMap::new();
         intents.insert(
-            Mid::from("s0"),
+            Mid::new("s0").unwrap(),
             Intent {
                 publication_id,
                 target_height: 0,
@@ -2554,7 +2569,7 @@ mod assignment_tests {
                 priority: 0,
             },
         );
-        allocator.bind_sdp_slot(Mid::from("s0"), publication_id);
+        allocator.bind_sdp_slot(Mid::new("s0").unwrap(), publication_id);
         allocator.configure(&intents);
         // Keep the old route useful while allocation selects the funded minimum.
         let slot = allocator.slots.values().next().unwrap();
@@ -2573,14 +2588,17 @@ mod assignment_tests {
             LayerQuality::High
         );
 
-        intents.get_mut(&Mid::from("s0")).unwrap().min_height = 1080;
+        intents
+            .get_mut(&Mid::new("s0").unwrap())
+            .unwrap()
+            .min_height = 1080;
         allocator.configure(&intents);
         allocator.update_allocations(Instant::now(), Bitrate::mbps(5), |_, _| None);
         let slot = allocator.slots.values().next().unwrap();
         assert!(!slot.paused);
         assert_eq!(slot.target().unwrap().quality, LayerQuality::High);
 
-        let intent = intents.get_mut(&Mid::from("s0")).unwrap();
+        let intent = intents.get_mut(&Mid::new("s0").unwrap()).unwrap();
         intent.min_height = 0;
         intent.min_fps = 15;
         allocator.configure(&intents);
@@ -2594,13 +2612,13 @@ mod assignment_tests {
         let tracks = add_tracks(&mut allocator, 4);
         add_slots(&mut allocator, 2);
         assert_eq!(allocator.assigned_slot_count(), 0);
-        allocator.bind_sdp_slot(Mid::from("s1"), tracks.ids[2]);
+        allocator.bind_sdp_slot(Mid::new("s1").unwrap(), tracks.ids[2]);
         assert_eq!(allocator.assigned_slot_count(), 1);
         assert_eq!(
             allocator
                 .slots
                 .values()
-                .find(|slot| slot.output == VideoOutput::Rtp(Mid::from("s1")))
+                .find(|slot| slot.output == VideoOutput::Rtp(Mid::new("s1").unwrap()))
                 .unwrap()
                 .assignment,
             Some(tracks.ids[2])
@@ -2620,7 +2638,7 @@ mod assignment_tests {
         // Re-activate all slots.
         let mut intents = HashMap::new();
         intents.insert(
-            Mid::from("s0"),
+            Mid::new("s0").unwrap(),
             Intent {
                 publication_id: tracks.ids[0],
                 target_height: 720,
@@ -2630,7 +2648,7 @@ mod assignment_tests {
             },
         );
         intents.insert(
-            Mid::from("s1"),
+            Mid::new("s1").unwrap(),
             Intent {
                 publication_id: tracks.ids[1],
                 target_height: 720,
@@ -2640,7 +2658,7 @@ mod assignment_tests {
             },
         );
         intents.insert(
-            Mid::from("s2"),
+            Mid::new("s2").unwrap(),
             Intent {
                 publication_id: tracks.ids[2],
                 target_height: 720,
@@ -2659,7 +2677,7 @@ mod assignment_tests {
         let mut allocator = setup_allocator();
         let tracks = add_tracks(&mut allocator, 2);
         add_slots(&mut allocator, 1);
-        let mid = Mid::from("s0");
+        let mid = Mid::new("s0").unwrap();
         let mut intents = HashMap::from_iter([(
             mid,
             Intent {
@@ -2702,16 +2720,16 @@ mod assignment_tests {
         let mut allocator = setup_allocator();
         let tracks = add_tracks(&mut allocator, 1);
         add_slots(&mut allocator, 1);
-        allocator.bind_sdp_slot(Mid::from("s0"), tracks.ids[0]);
+        allocator.bind_sdp_slot(Mid::new("s0").unwrap(), tracks.ids[0]);
 
         let missing_track_id = crate::entity::fixture_publication(
             crate::entity::ConnectionId::new(),
             TrackKind::Video,
-            &Mid::from("missing"),
+            &Mid::new("missing").unwrap(),
         );
         let mut intents = HashMap::new();
         intents.insert(
-            Mid::from("s0"),
+            Mid::new("s0").unwrap(),
             Intent {
                 publication_id: missing_track_id,
                 target_height: 720,
@@ -2738,7 +2756,7 @@ mod assignment_tests {
         let publication_id = tracks.ids[0];
         let mut intents = HashMap::new();
         intents.insert(
-            Mid::from("s0"),
+            Mid::new("s0").unwrap(),
             Intent {
                 publication_id,
                 target_height: 0,
@@ -2773,7 +2791,7 @@ mod assignment_tests {
         slot.select(&low);
         let request = KeyframeRequest {
             kind: pulsebeam_rtc::PictureRequest::Pli,
-            mid: Mid::from("s0"),
+            mid: Mid::new("s0").unwrap(),
             rid: slot.rid,
         };
 
@@ -2782,13 +2800,13 @@ mod assignment_tests {
         let mut requests = Vec::new();
         for request in [None, None, Some(request)] {
             allocator.refresh_video(now, request, |output, stream| {
-                assert_eq!(output, VideoOutput::Rtp(Mid::from("s0")));
+                assert_eq!(output, VideoOutput::Rtp(Mid::new("s0").unwrap()));
                 requests.push(stream);
                 true
             });
         }
         assert_eq!(requests, [low.stream_id(); 2]);
-        let output = VideoOutput::Rtp(Mid::from("s0"));
+        let output = VideoOutput::Rtp(Mid::new("s0").unwrap());
         allocator.note_source_admission(output, low.meta.id, None, 0);
         let stable = now + KEYFRAME_KEEPALIVE_INTERVAL;
         allocator.refresh_video(stable, None, |_, _| panic!("entry already admitted"));
@@ -2825,7 +2843,7 @@ mod assignment_tests {
         let mut allocator = setup_allocator();
         let tracks = add_tracks(&mut allocator, 1);
         add_slots(&mut allocator, 1);
-        let mid = Mid::from("s0");
+        let mid = Mid::new("s0").unwrap();
         let output = VideoOutput::Rtp(mid);
         let source = tracks.ids[0];
         allocator.bind_sdp_slot(mid, source);
@@ -2845,7 +2863,7 @@ mod assignment_tests {
         let mut allocator = setup_allocator();
         let tracks = add_tracks(&mut allocator, 2);
         add_slots(&mut allocator, 1);
-        let mid = Mid::from("s0");
+        let mid = Mid::new("s0").unwrap();
         let output = VideoOutput::Rtp(mid);
         let old = tracks.ids[0];
         let new = tracks.ids[1];
@@ -2881,14 +2899,14 @@ mod assignment_tests {
         let mut allocator = setup_allocator();
         let tracks = add_tracks(&mut allocator, 1);
         add_slots(&mut allocator, 1);
-        allocator.bind_sdp_slot(Mid::from("s0"), tracks.ids[0]);
+        allocator.bind_sdp_slot(Mid::new("s0").unwrap(), tracks.ids[0]);
         assert_eq!(allocator.assigned_slot_count(), 1);
         let id = tracks.ids[0];
         let track = allocator.track(&id).unwrap().clone();
         allocator.remove_track(&id);
         assert_eq!(allocator.assigned_slot_count(), 0);
         allocator.add_track(track);
-        allocator.bind_sdp_slot(Mid::from("s0"), id);
+        allocator.bind_sdp_slot(Mid::new("s0").unwrap(), id);
         assert_eq!(allocator.assigned_slot_count(), 1);
     }
 
@@ -2897,12 +2915,12 @@ mod assignment_tests {
         let mut allocator = setup_allocator();
         let (publisher, track, states) = video_track_with_states(
             crate::entity::fixture_participant_id(),
-            Mid::from("source"),
+            Mid::new("source").unwrap(),
             vec![],
         );
         let track = Track::video(publisher.meta, track.layers().to_vec());
         allocator.seed_layer_states(&states);
-        let mid = Mid::from("owned");
+        let mid = Mid::new("owned").unwrap();
         assert!(allocator.install_owned_slot(mid, None));
         allocator.configure_owned_slot(
             mid,
@@ -2934,7 +2952,7 @@ mod assignment_tests {
         let foreign = crate::entity::fixture_publication(
             ConnectionId::new(),
             TrackKind::Video,
-            &Mid::from("foreign"),
+            &Mid::new("foreign").unwrap(),
         );
         assert_eq!(allocator.selected_source(mid.into(), foreign), None);
     }

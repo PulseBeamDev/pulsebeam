@@ -1727,7 +1727,7 @@ async fn wan_av1_entry_waits_for_the_selected_picture_end() {
     let deadline = pending.expires;
     // A marked picture with a missing interior packet still owns its turn
     // when a dependent picture reaches the whole-stream output.
-    let key = VideoOutput::Rtp(crate::media::Mid::from("v"));
+    let key = VideoOutput::Rtp(crate::media::Mid::new("v").unwrap());
     let mut pictures = std::collections::BTreeMap::from([(key, pending)]);
     let mut dependent = base.clone();
     dependent.frame_diffs.push(1);

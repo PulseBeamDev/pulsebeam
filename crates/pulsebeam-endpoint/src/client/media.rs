@@ -100,17 +100,6 @@ macro_rules! media_token {
                     .finish()
             }
         }
-
-        #[cfg(test)]
-        #[allow(
-            clippy::expect_used,
-            reason = "test-authored media tokens must be valid"
-        )]
-        impl From<&str> for $name {
-            fn from(value: &str) -> Self {
-                Self::new(value).expect("test media token")
-            }
-        }
     };
 }
 

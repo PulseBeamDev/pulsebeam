@@ -1,80 +1,16 @@
 use crate::control::ufrag::IceCredentials;
-use crate::media::{Direction, MediaKind, Mid};
+use crate::media::MediaKind;
+#[cfg(test)]
+use crate::media::Mid;
 use crate::participant::EndpointRtc;
-use pulsebeam_proto::native::{AssociationRole, ControlBinding, UdpAssociation};
-use pulsebeam_rtc::{
-    AcceptError, AcceptedConnection, ConnectionConfig, ConnectionEntropy, LocalCandidate,
-    LocalIceCredentials, MediaSectionKind, OfferedMediaSection, RtcConnection, SdpOffer,
-    SessionInfo, UdpRtpBootstrap, UdpRtpControl, UdpRtpParameters, UdpRtpRole, ValidatedOffer,
-};
+#[cfg(test)]
+use pulsebeam_endpoint::client::MediaType;
+pub(crate) use pulsebeam_endpoint::client::NegotiatorError;
+use pulsebeam_endpoint::client::{Slots, TransportSetup, webrtc::negotiation};
+use pulsebeam_proto::native::{ControlBinding, UdpAssociation};
+use pulsebeam_rtc::{AcceptError, AcceptedConnection, LocalCandidate, ValidatedOffer};
 use pulsebeam_runtime::rand::RngCore;
 use pulsebeam_runtime::time::Instant;
-
-pub const MAX_RECV_VIDEO_SLOTS: usize = 32;
-pub const MAX_RECV_AUDIO_SLOTS: usize = 32;
-pub const MAX_SEND_VIDEO_SLOTS: usize = 32;
-pub const MAX_SEND_AUDIO_SLOTS: usize = 32;
-pub const MAX_DATA_CHANNELS: usize = 1;
-
-#[derive(Debug)]
-pub enum MediaType {
-    Video,
-    Audio,
-    Application,
-}
-
-impl std::fmt::Display for MediaType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Video => "video",
-            Self::Audio => "audio",
-            Self::Application => "application",
-        })
-    }
-}
-
-#[derive(thiserror::Error, Debug)]
-pub enum NegotiatorError {
-    #[error("invalid SDP offer: {0}")]
-    InvalidOffer(String),
-    #[error("RTC negotiation failed: {0}")]
-    Rtc(AcceptError),
-    #[error("RTC initialization failed: {0}")]
-    Initialization(AcceptError),
-    #[error("{0} {1} slots limit exceeded (max {2})")]
-    SlotsLimit(MediaType, Direction, usize),
-    #[error("SendRecv or inactive direction is not supported for {0}")]
-    DirectionNotSupported(MediaType),
-    #[error("WHIP requires a single primary encoding; offer one RID and at most one primary SSRC")]
-    MultipleWhipEncodings,
-    #[error("negotiated media resources are inconsistent")]
-    InvalidResources,
-}
-
-impl NegotiatorError {
-    pub(super) fn from_accept(error: AcceptError) -> Self {
-        match error {
-            AcceptError::InvalidOffer => Self::InvalidOffer(error.to_string()),
-            AcceptError::UnsupportedSessionProfile
-            | AcceptError::MissingPacketFeedback
-            | AcceptError::NoMatchingCodec
-            | AcceptError::CapabilityConflict
-            | AcceptError::SessionLimitExceeded => Self::Rtc(error),
-            _ => Self::Initialization(error),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct NegotiatedMedia {
-    pub media_index: u32,
-    pub mid: Mid,
-    pub kind: MediaKind,
-    pub direction: Direction,
-    pub(crate) publish_audio: Option<Box<pulsebeam_proto::state::CodecFormat>>,
-    pub(crate) publish_name: Option<crate::entity::TrackId>,
-    pub(crate) receive_publication: Option<crate::entity::PublicationKey>,
-}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct WhepBinding {
@@ -83,155 +19,24 @@ pub(super) struct WhepBinding {
     pub lifetime: crate::keys::PublicationLifetime,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct NegotiatedResources {
+    pub slots: Slots,
     pub(crate) whep_video: Option<Box<crate::track::Track>>,
-    media: Vec<NegotiatedMedia>,
-    publishers: Vec<(Mid, pulsebeam_app::owner::Publisher)>,
-    pub(crate) web_resource_channel: Option<pulsebeam_rtc::DataChannelInstallation>,
     pub(crate) native_handoff: Option<super::native::handoff::EndpointHandoff>,
 }
 
+#[cfg(test)]
 impl NegotiatedResources {
-    #[cfg(test)]
-    pub(crate) fn empty_for_test() -> Self {
-        Self {
-            publishers: Vec::new(),
-            media: Vec::new(),
-            web_resource_channel: None,
-            whep_video: None,
-            native_handoff: None,
-        }
-    }
-    pub fn media(&self, mid: Mid) -> Option<&NegotiatedMedia> {
-        self.media.iter().find(|media| media.mid == mid)
-    }
-    pub(crate) fn media_sections(&self) -> &[NegotiatedMedia] {
-        &self.media
-    }
-
-    pub(crate) fn name_whip_tracks(
-        &mut self,
-        session: &SessionInfo,
-        overrides: &pulsebeam_endpoint::client::webrtc::MediaTracks<crate::entity::TrackId>,
-    ) -> Result<(), NegotiatorError> {
-        if self.media.is_empty()
-            || overrides
-                .iter()
-                .any(|(kind, _)| !self.media.iter().any(|media| media.kind == kind))
-        {
-            return Err(NegotiatorError::InvalidResources);
-        }
-        for media in &mut self.media {
-            if media.direction != Direction::RecvOnly {
-                return Err(NegotiatorError::InvalidResources);
-            }
-            let section = session
-                .offered_media
-                .iter()
-                .find(|section| section.media_index == media.media_index)
-                .ok_or(NegotiatorError::InvalidResources)?;
-            let inbound = session
-                .inbound_for_sender_index(media.media_index)
-                .ok_or(NegotiatorError::InvalidResources)?;
-            if inbound.rids.len() > 1 || inbound.primary_ssrcs.len() > 1 {
-                return Err(NegotiatorError::MultipleWhipEncodings);
-            }
-
-            media.publish_name = Some(match overrides.get(media.kind) {
-                Some(name) => *name,
-                None => crate::entity::TrackId::new(&section.mid)
-                    .map_err(|_| NegotiatorError::InvalidResources)?,
-            });
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
     pub(crate) fn bind_fixture_receiver(&mut self, publication: crate::entity::PublicationKey) {
-        let [media] = self.media.as_mut_slice() else {
-            panic!("fixture needs one receiver");
+        let [media] = self.slots.media_sections() else {
+            panic!("fixture needs a single receiver")
         };
-        assert_eq!(media.direction, Direction::SendOnly);
-        media.receive_publication = Some(publication);
-    }
-
-    pub(super) fn bind_whep(
-        &mut self,
-        bindings: &pulsebeam_endpoint::client::webrtc::MediaTracks<WhepBinding>,
-    ) -> Result<(), NegotiatorError> {
-        if self.media.is_empty() || bindings.iter().count() != self.media.len() {
-            return Err(NegotiatorError::InvalidResources);
-        }
-        for media in &mut self.media {
-            if media.direction != Direction::SendOnly {
-                return Err(NegotiatorError::InvalidResources);
-            }
-            media.receive_publication = Some(
-                bindings
-                    .get(media.kind)
-                    .ok_or(NegotiatorError::InvalidResources)?
-                    .publication,
-            );
-        }
-        Ok(())
-    }
-
-    pub(crate) fn publisher(&self, mid: Mid) -> Option<&pulsebeam_app::owner::Publisher> {
-        self.publishers
-            .iter()
-            .find_map(|(id, slot)| (*id == mid).then_some(slot))
-    }
-
-    pub(crate) fn prepare_media(
-        &mut self,
-        profile: super::controller::SignalingProtocol,
-        owner: &pulsebeam_app::owner::Owner,
-        now: u64,
-    ) -> Option<()> {
-        use super::controller::SignalingProtocol;
-        use crate::entity::TrackKind;
-        match profile {
-            SignalingProtocol::State => Some(()),
-            SignalingProtocol::Whep => self
-                .media
-                .iter()
-                .all(|media| media.direction == Direction::SendOnly)
-                .then_some(()),
-            SignalingProtocol::Whip => {
-                let mut publishers = Vec::with_capacity(self.media.len());
-                for media in &self.media {
-                    if media.direction != Direction::RecvOnly {
-                        return None;
-                    }
-                    let kind = match media.kind {
-                        MediaKind::Audio => TrackKind::Audio,
-                        MediaKind::Video => TrackKind::Video,
-                        MediaKind::Data | MediaKind::Control => return None,
-                    };
-                    let address = pulsebeam_app::Address {
-                        room: owner.authority().room_id?,
-                        participant: owner.authority().participant_id,
-                        kind,
-                        track: media.publish_name?,
-                    };
-                    publishers.push((media.mid, owner.publisher(address, now).ok()?));
-                }
-                self.publishers = publishers;
-                Some(())
-            }
-        }
-    }
-    pub(crate) fn without_bootstrap_media(mut self) -> Self {
-        self.media.clear();
-        self
-    }
-    #[cfg(test)]
-    fn as_slice(&self) -> &[NegotiatedMedia] {
-        &self.media
+        let mut bindings = pulsebeam_endpoint::client::webrtc::MediaTracks::default();
+        bindings.insert(media.kind, publication).unwrap();
+        self.slots.bind_whep(&bindings).unwrap();
     }
 }
-
 pub struct Negotiator {
     candidates: Vec<LocalCandidate>,
     #[cfg(test)]
@@ -247,24 +52,16 @@ impl Negotiator {
         }
     }
 
-    pub(super) fn parse_offer(offer: String) -> Result<ValidatedOffer, NegotiatorError> {
-        Self::parse_offer_with_audio_template(offer, false)
+    fn setup(&self, credentials: IceCredentials, at: Instant) -> TransportSetup<'_> {
+        let mut seed = [0; 32];
+        pulsebeam_runtime::rand::os_rng().fill_bytes(&mut seed);
+        TransportSetup {
+            candidates: &self.candidates,
+            credentials,
+            at: at.into(),
+            seed,
+        }
     }
-
-    pub(super) fn parse_webrtc_offer(offer: String) -> Result<ValidatedOffer, NegotiatorError> {
-        Self::parse_offer_with_audio_template(offer, true)
-    }
-
-    fn parse_offer_with_audio_template(
-        offer: String,
-        allow_audio_template: bool,
-    ) -> Result<ValidatedOffer, NegotiatorError> {
-        let offer =
-            ValidatedOffer::parse(SdpOffer::new(offer)).map_err(NegotiatorError::from_accept)?;
-        Self::enforce_media_lines(offer.media(), allow_audio_template)?;
-        Ok(offer)
-    }
-
     #[cfg(test)]
     pub(crate) fn create_answer(
         &mut self,
@@ -273,7 +70,12 @@ impl Negotiator {
         at: Instant,
         rtp_capabilities: Option<pulsebeam_rtc::RtpCapabilities>,
     ) -> Result<(AcceptedConnection, String, NegotiatedResources), NegotiatorError> {
-        self.answer_validated(Self::parse_offer(offer)?, creds, at, rtp_capabilities)
+        self.answer_validated(
+            negotiation::parse_offer(offer)?,
+            creds,
+            at,
+            rtp_capabilities,
+        )
     }
 
     #[cfg(test)]
@@ -301,9 +103,13 @@ impl Negotiator {
                 },
             )
             .map_err(|_| NegotiatorError::InvalidResources)?;
-        self.answer_whep(Self::parse_offer(offer)?, creds, at, &bindings, |_| {
-            Some(track)
-        })
+        self.answer_whep(
+            negotiation::parse_offer(offer)?,
+            creds,
+            at,
+            &bindings,
+            |_| Some(track),
+        )
     }
 
     pub(super) fn answer_whep<'a>(
@@ -317,8 +123,13 @@ impl Negotiator {
     {
         use super::controller::ControllerError;
         let mut formats = pulsebeam_endpoint::client::webrtc::MediaTracks::default();
+
+        let mut publications = pulsebeam_endpoint::client::webrtc::MediaTracks::default();
         let mut video = None;
         for (kind, binding) in bindings.iter() {
+            publications
+                .insert(kind, binding.publication)
+                .map_err(|_| NegotiatorError::InvalidResources)?;
             let track = resolve(binding).ok_or(ControllerError::SourceUnavailable)?;
             if kind == MediaKind::Video {
                 video = Some(track);
@@ -333,22 +144,15 @@ impl Negotiator {
                 .insert(kind, format.clone())
                 .map_err(|_| NegotiatorError::InvalidResources)?;
         }
-        let offer = offer.with_single_codec(move |codec, fmtp| {
-            let Some(receiving) = pulsebeam_endpoint::client::webrtc::offered_format(codec, fmtp)
-            else {
-                return false;
-            };
-            formats.get(codec.profile.kind()).is_some_and(|format| {
-                pulsebeam_endpoint::client::webrtc::codec_compatible(format, &receiving)
-            })
-        });
+
+        let offer = negotiation::select_formats(offer, formats);
         let (rtc, answer, mut resources) = match self.answer_validated(offer, creds, at, None) {
             Err(NegotiatorError::Rtc(AcceptError::NoMatchingCodec)) => {
                 return Err(ControllerError::SourceIncompatible);
             }
             result => result?,
         };
-        resources.bind_whep(bindings)?;
+        resources.slots.bind_whep(&publications)?;
         resources.whep_video = video.cloned().map(Box::new);
         Ok((rtc, answer, resources))
     }
@@ -360,67 +164,22 @@ impl Negotiator {
         at: Instant,
         rtp_capabilities: Option<pulsebeam_rtc::RtpCapabilities>,
     ) -> Result<(AcceptedConnection, String, NegotiatedResources), NegotiatorError> {
-        let credentials = LocalIceCredentials::new(creds.ufrag, creds.pass)
-            .map_err(NegotiatorError::Initialization)?;
-        let mut seed = [0; 32];
-        pulsebeam_runtime::rand::os_rng().fill_bytes(&mut seed);
         #[cfg(test)]
         let limits = self.limits;
         #[cfg(not(test))]
         let limits = pulsebeam_rtc::ConnectionLimits::default();
-        let publishing = rtp_capabilities.is_none()
-            && offer
-                .media()
-                .iter()
-                .any(|media| Direction::from(media.direction) == Direction::RecvOnly);
-        let offer = if publishing {
-            offer.with_single_codec(|codec, fmtp| {
-                pulsebeam_endpoint::client::webrtc::offered_format(codec, fmtp).is_some()
-            })
-        } else {
-            offer
-        };
-        let accepted = RtcConnection::accept_validated(
-            ConnectionConfig {
-                local_candidates: self.candidates.clone(),
-                local_ice_credentials: Some(credentials),
-                limits: pulsebeam_rtc::ConnectionLimits {
-                    max_inbound_data_message_bytes:
-                        pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES.into(),
-                    ..limits
-                },
-                rtp_capabilities,
-            },
-            &offer,
-            at.into(),
-            ConnectionEntropy::new(seed),
-        )
-        .map_err(NegotiatorError::from_accept)?;
-        let mut resources = Self::negotiated_resources(&accepted.session)?;
-        if publishing {
-            for media in &mut resources.media {
-                if media.kind != MediaKind::Audio || media.direction != Direction::RecvOnly {
-                    continue;
-                }
-                let inbound = accepted
-                    .session
-                    .inbound_for_sender_index(media.media_index)
-                    .ok_or(NegotiatorError::InvalidResources)?;
-                let [codec] = inbound.codecs.as_ref() else {
-                    return Err(NegotiatorError::InvalidResources);
-                };
-                let fmtp = offer
-                    .codec_fmtp(media.media_index, codec.payload_type)
-                    .map_err(NegotiatorError::from_accept)?;
-                let format = pulsebeam_endpoint::client::webrtc::offered_format(*codec, fmtp)
-                    .ok_or(NegotiatorError::InvalidResources)?;
-                media.publish_audio = Some(Box::new(format));
-            }
-        }
-        let answer = accepted.answer.as_str().to_owned();
-        Ok((accepted, answer, resources))
-    }
 
+        let (accepted, answer, slots) =
+            negotiation::answer(self.setup(creds, at), offer, rtp_capabilities, limits)?;
+        Ok((
+            accepted,
+            answer,
+            NegotiatedResources {
+                slots,
+                ..Default::default()
+            },
+        ))
+    }
     pub(super) fn answer_native(
         &self,
         offer: UdpAssociation,
@@ -436,235 +195,18 @@ impl Negotiator {
         ),
         NegotiatorError,
     > {
-        if offer.role() != AssociationRole::Client {
-            return Err(NegotiatorError::InvalidOffer("invalid Native role".into()));
-        }
-        let (ufrag, password, fingerprint, candidates) = offer.into_parameters();
-        let peer = UdpRtpParameters {
-            ice: LocalIceCredentials::new(ufrag, password).map_err(|_| {
-                NegotiatorError::InvalidOffer("invalid Native ICE credentials".into())
-            })?,
-            candidates,
-            fingerprint,
-        };
-        let local_credentials = LocalIceCredentials::new(creds.ufrag, creds.pass)
-            .map_err(NegotiatorError::Initialization)?;
-        let local_candidates = self
-            .candidates
-            .iter()
-            .filter_map(|candidate| match *candidate {
-                LocalCandidate::Udp(addr) => Some(addr),
-                LocalCandidate::TcpPassive(_) => None,
-            })
-            .collect();
+        let setup = self.setup(creds, at);
         let mut rng = pulsebeam_runtime::rand::os_rng();
-        let mut seed = [0; 32];
-        rng.fill_bytes(&mut seed);
-        let bootstrap = UdpRtpBootstrap::prepare(
-            local_candidates,
-            Some(local_credentials),
-            Default::default(),
-            ConnectionEntropy::new(seed),
-        )
-        .map_err(NegotiatorError::Initialization)?;
-        let local = bootstrap.parameters();
-        let answer = UdpAssociation::new(
-            AssociationRole::Edge,
-            local.ice.ufrag().to_owned(),
-            local.ice.password().to_owned(),
-            local.fingerprint,
-            local.candidates.clone(),
-        )
-        .map_err(|_| NegotiatorError::InvalidResources)?;
-        let mut ssrcs = [0; 4];
-        let mut used = std::collections::BTreeSet::new();
-        for ssrc in &mut ssrcs {
-            *ssrc = (0..8)
-                .map(|_| rng.next_u32())
-                .find(|value| *value != 0 && used.insert(*value))
-                .ok_or(NegotiatorError::InvalidResources)?;
-        }
-        let [client_primary, client_repair, edge_primary, edge_repair] = ssrcs;
-        let control = ControlBinding {
-            client: [client_primary, client_repair],
-            edge: [edge_primary, edge_repair],
-            payload_type: ControlBinding::PRIMARY_PT,
-            repair_payload_type: ControlBinding::REPAIR_PT,
-            mid_extension_id: pulsebeam_endpoint::client::native::rtp::MID_EXTENSION_ID,
-        };
-        let connection = bootstrap
-            .connect_with_control(
-                peer,
-                UdpRtpRole::Edge,
+        let (connection, answer, control) =
+            pulsebeam_endpoint::client::native::association::answer(
+                setup,
+                offer,
                 capabilities,
-                UdpRtpControl {
-                    client: control.client,
-                    edge: control.edge,
-                    payload_type: control.payload_type,
-                    repair_payload_type: control.repair_payload_type,
-                    mid_extension_id: control.mid_extension_id,
-                },
-                at.into(),
-            )
-            .map_err(|error| match error {
-                AcceptError::InvalidConfiguration => {
-                    NegotiatorError::InvalidOffer("invalid Native association".into())
-                }
-                other => NegotiatorError::from_accept(other),
-            })?;
-        Ok((
-            connection.into(),
-            answer,
-            control,
-            NegotiatedResources {
-                publishers: Vec::new(),
-                media: Vec::new(),
-                web_resource_channel: None,
-                whep_video: None,
-                native_handoff: None,
-            },
-        ))
-    }
-
-    fn negotiated_resources(session: &SessionInfo) -> Result<NegotiatedResources, NegotiatorError> {
-        let mut media = Vec::new();
-        for section in session
-            .offered_media
-            .iter()
-            .filter(|section| !section.disabled)
-        {
-            let kind = match section.kind {
-                MediaSectionKind::Audio => MediaKind::Audio,
-                MediaSectionKind::Video => MediaKind::Video,
-                MediaSectionKind::Application => continue,
-            };
-            let direction = Direction::from(section.direction);
-            if kind == MediaKind::Audio && direction == Direction::Inactive {
-                continue;
-            }
-            if !matches!(direction, Direction::SendOnly | Direction::RecvOnly) {
-                return Err(NegotiatorError::InvalidResources);
-            }
-            let mid = Mid::new(&section.mid).map_err(|_| NegotiatorError::InvalidResources)?;
-            if session
-                .inbound_media
-                .iter()
-                .filter(|info| info.mid == section.mid)
-                .any(|info| {
-                    info.rids
-                        .iter()
-                        .any(|rid| crate::media::Rid::new(rid).is_err())
-                })
-            {
-                return Err(NegotiatorError::InvalidResources);
-            }
-            if media
-                .iter()
-                .any(|resource: &NegotiatedMedia| resource.mid == mid)
-            {
-                return Err(NegotiatorError::InvalidResources);
-            }
-            let accepted = match direction {
-                Direction::RecvOnly => session.inbound_media.iter().any(|value| {
-                    value.sender_index == section.media_index
-                        && value.mid == section.mid
-                        && value.kind == kind
-                }),
-                Direction::SendOnly => session.senders.iter().any(|value| {
-                    value.receiver_index == section.media_index
-                        && value.mid == section.mid
-                        && value.kind == kind
-                }),
-                _ => false,
-            };
-            if !accepted {
-                return Err(NegotiatorError::InvalidResources);
-            }
-            media.push(NegotiatedMedia {
-                media_index: section.media_index,
-                mid,
-                kind,
-                direction,
-                publish_audio: None,
-                publish_name: None,
-                receive_publication: None,
-            });
-        }
-        Ok(NegotiatedResources {
-            publishers: Vec::new(),
-            media,
-            web_resource_channel: None,
-            whep_video: None,
-            native_handoff: None,
-        })
-    }
-
-    fn enforce_media_lines(
-        media: &[OfferedMediaSection],
-        allow_audio_template: bool,
-    ) -> Result<(), NegotiatorError> {
-        let (mut video_recv, mut video_send, mut audio_recv, mut audio_send, mut application) =
-            (0usize, 0usize, 0usize, 0usize, 0usize);
-        let mut audio_template = false;
-        for section in media.iter().filter(|section| !section.disabled) {
-            let dir = Direction::from(section.direction);
-            if allow_audio_template
-                && section.kind == MediaSectionKind::Audio
-                && dir == Direction::Inactive
-                && !std::mem::replace(&mut audio_template, true)
-            {
-                continue;
-            }
-            if matches!(dir, Direction::SendRecv | Direction::Inactive)
-                && section.kind != MediaSectionKind::Application
-            {
-                return Err(NegotiatorError::DirectionNotSupported(match section.kind {
-                    MediaSectionKind::Audio => MediaType::Audio,
-                    _ => MediaType::Video,
-                }));
-            }
-            let (count, limit, kind, offered_direction) = match (section.kind, dir) {
-                (MediaSectionKind::Video, Direction::RecvOnly) => (
-                    &mut video_recv,
-                    MAX_RECV_VIDEO_SLOTS,
-                    MediaType::Video,
-                    Direction::SendOnly,
-                ),
-                (MediaSectionKind::Video, Direction::SendOnly) => (
-                    &mut video_send,
-                    MAX_SEND_VIDEO_SLOTS,
-                    MediaType::Video,
-                    Direction::RecvOnly,
-                ),
-                (MediaSectionKind::Audio, Direction::RecvOnly) => (
-                    &mut audio_recv,
-                    MAX_RECV_AUDIO_SLOTS,
-                    MediaType::Audio,
-                    Direction::SendOnly,
-                ),
-                (MediaSectionKind::Audio, Direction::SendOnly) => (
-                    &mut audio_send,
-                    MAX_SEND_AUDIO_SLOTS,
-                    MediaType::Audio,
-                    Direction::RecvOnly,
-                ),
-                (MediaSectionKind::Application, _) => (
-                    &mut application,
-                    MAX_DATA_CHANNELS,
-                    MediaType::Application,
-                    dir,
-                ),
-                _ => return Err(NegotiatorError::InvalidResources),
-            };
-            *count = count.saturating_add(1);
-            if *count > limit {
-                return Err(NegotiatorError::SlotsLimit(kind, offered_direction, limit));
-            }
-        }
-        Ok(())
+                || rng.next_u32(),
+            )?;
+        Ok((connection, answer, control, NegotiatedResources::default()))
     }
 }
-
 #[cfg(test)]
 pub(crate) fn application_only_test_connection() -> AcceptedConnection {
     application_only_test_pair().0
@@ -800,17 +342,22 @@ mod tests {
             change.apply().unwrap().0.to_sdp_string()
         };
         let single = offer(1);
-        assert!(Negotiator::parse_offer(single.clone()).is_err());
-        assert!(Negotiator::parse_webrtc_offer(offer(2)).is_err());
+        assert!(
+            pulsebeam_endpoint::client::webrtc::negotiation::parse_offer(single.clone()).is_err()
+        );
+        assert!(
+            pulsebeam_endpoint::client::webrtc::negotiation::parse_webrtc_offer(offer(2)).is_err()
+        );
         let (_, answer, resources) = negotiator()
             .answer_validated(
-                Negotiator::parse_webrtc_offer(single).unwrap(),
+                pulsebeam_endpoint::client::webrtc::negotiation::parse_webrtc_offer(single)
+                    .unwrap(),
                 test_credentials(),
                 Instant::now(),
                 None,
             )
             .unwrap();
-        assert_eq!(resources.media.len(), 1);
+        assert_eq!(resources.slots.media_sections().len(), 1);
         let audio = answer.split_once("m=audio ").unwrap().1;
         assert!(audio.contains("a=inactive\r\n"));
         assert!(!audio.contains("a=ssrc:"));
@@ -859,7 +406,8 @@ mod tests {
             )
         };
         let accept = |sdp| {
-            let validated = Negotiator::parse_webrtc_offer(sdp)?;
+            let validated =
+                pulsebeam_endpoint::client::webrtc::negotiation::parse_webrtc_offer(sdp)?;
             let capabilities =
                 pulsebeam_endpoint::client::webrtc::rtp::bootstrap_capabilities(&validated);
             let transport = rtp::transport_capabilities(&capabilities).unwrap();
@@ -881,7 +429,7 @@ mod tests {
             (stereo, offer(stereo, cname)),
         ] {
             let (accepted, answer, resources) = accept(sdp).unwrap();
-            assert_eq!(resources.media.len(), 1);
+            assert_eq!(resources.slots.media_sections().len(), 1);
             let audio = answer.split_once("m=audio ").unwrap().1;
             assert!(!audio.contains("a=ssrc:"));
             assert!(!audio.contains("red/48000"));
@@ -936,7 +484,8 @@ mod tests {
             )
         };
         let accept = |sdp| {
-            let validated = Negotiator::parse_webrtc_offer(sdp)?;
+            let validated =
+                pulsebeam_endpoint::client::webrtc::negotiation::parse_webrtc_offer(sdp)?;
             let caps = rtp::transport_capabilities(
                 &pulsebeam_endpoint::client::webrtc::rtp::bootstrap_capabilities(&validated),
             )
@@ -1026,7 +575,8 @@ mod tests {
                 "profile-level-id=42e028;packetization-mode=1;level-asymmetry-allowed=1",
             )
         );
-        let validated = Negotiator::parse_offer(offer.clone()).unwrap();
+        let validated =
+            pulsebeam_endpoint::client::webrtc::negotiation::parse_offer(offer.clone()).unwrap();
         let capabilities =
             pulsebeam_endpoint::client::webrtc::rtp::bootstrap_capabilities(&validated);
         let transport =
@@ -1038,7 +588,7 @@ mod tests {
         let (accepted, answer, resources) = negotiator()
             .create_answer(offer, test_credentials(), Instant::now(), Some(transport))
             .unwrap();
-        assert_eq!(resources.as_slice().len(), 3);
+        assert_eq!(resources.slots.media_sections().len(), 3);
         assert_eq!(
             accepted.session.feedback,
             Some(pulsebeam_rtc::PacketFeedbackKind::TransportWide)
@@ -1081,6 +631,7 @@ mod tests {
             assert!(answer.contains(answer_direction));
             if offer_direction == Direction::SendOnly {
                 resources
+                    .slots
                     .name_whip_tracks(&rtc.session, &Default::default())
                     .unwrap();
             }
@@ -1096,6 +647,7 @@ mod tests {
                 };
                 assert_eq!(
                     resources
+                        .slots
                         .prepare_media(profile, &super::super::native::fixture::owner(), 1)
                         .is_some(),
                     expected
@@ -1174,7 +726,9 @@ mod tests {
             assert_eq!(video.rids.len(), 2);
             assert_eq!(video.receives_dependency_descriptor, dd);
             assert!(matches!(
-                resources.name_whip_tracks(&rtc.session, &Default::default()),
+                resources
+                    .slots
+                    .name_whip_tracks(&rtc.session, &Default::default()),
                 Err(NegotiatorError::MultipleWhipEncodings)
             ));
         }
@@ -1195,7 +749,8 @@ mod tests {
 
         assert_eq!(
             resources
-                .as_slice()
+                .slots
+                .media_sections()
                 .iter()
                 .map(|resource| (resource.media_index, resource.kind, resource.direction))
                 .collect::<Vec<_>>(),

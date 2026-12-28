@@ -16,7 +16,7 @@ rust_library(
     edition = "2024",
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
-    deps = ["//crates/pulsebeam-core", "//crates/pulsebeam-app", "//crates/pulsebeam-proto:pulsebeam-proto-json", "//crates/pulsebeam-rtc"],
+    deps = ["@crates//:thiserror", "//crates/pulsebeam-core", "//crates/pulsebeam-app", "//crates/pulsebeam-proto:pulsebeam-proto-json", "//crates/pulsebeam-rtc"],
     visibility = ["//crates/pulsebeam:__pkg__"],
 )
 

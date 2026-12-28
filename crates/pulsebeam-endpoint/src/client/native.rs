@@ -1,6 +1,7 @@
 use pulsebeam_core::identity::TrackKind;
 use pulsebeam_proto::state as wire;
 
+pub mod association;
 pub mod operation;
 pub mod replay;
 pub mod rtp;

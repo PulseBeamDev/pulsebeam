@@ -188,7 +188,7 @@ pub(super) fn check(source: &Track) {
         matches!(participant.outcome(1, 1), wire::control_result::Outcome::Waiting(binding)
         if binding.publication_id == id.as_str() && binding.binding_id == resource(1))
     );
-    let mid = Mid::from("listen");
+    let mid = Mid::new("listen").unwrap();
     assert_eq!(participant.transport.stream_tx_ssrc(mid), Some(321.into()));
     assert_eq!(participant.transport.sender_binding(mid), Some((321, 111)));
     assert_eq!(participant.local_rtp_receiver(resource(1)), None);
@@ -212,7 +212,7 @@ pub(super) fn check(source: &Track) {
     assert!(
         participant
             .transport
-            .stream_tx_ssrc(Mid::from("changed"))
+            .stream_tx_ssrc(Mid::new("changed").unwrap())
             .is_none()
     );
     assert_eq!(participant.transport.stream_tx_ssrc(mid), Some(321.into()));
@@ -247,11 +247,13 @@ pub(super) fn check(source: &Track) {
     assert!(
         participant
             .transport
-            .stream_tx_ssrc(Mid::from("collision"))
+            .stream_tx_ssrc(Mid::new("collision").unwrap())
             .is_none()
     );
     assert_eq!(
-        participant.transport.stream_tx_ssrc(Mid::from("second")),
+        participant
+            .transport
+            .stream_tx_ssrc(Mid::new("second").unwrap()),
         Some(322.into())
     );
     video::check(&mut participant, &mut sink, source);
@@ -285,7 +287,7 @@ pub(super) fn check(source: &Track) {
     assert!(
         participant
             .transport
-            .stream_tx_ssrc(Mid::from("second"))
+            .stream_tx_ssrc(Mid::new("second").unwrap())
             .is_some()
     );
     assert_eq!(sink.owned_unsubscribes(), [5, 7, 1].map(resource));
@@ -302,7 +304,7 @@ pub(super) fn check(source: &Track) {
     assert!(
         participant
             .transport
-            .stream_tx_ssrc(Mid::from("second"))
+            .stream_tx_ssrc(Mid::new("second").unwrap())
             .is_none()
     );
     assert_eq!(sink.owned_unsubscribes(), [5, 7, 1, 3].map(resource));

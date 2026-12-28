@@ -54,42 +54,7 @@ pub enum DisconnectReason {
     TooManyUpstreamTracks,
 }
 
-pub struct EndpointRtc {
-    pub(crate) connection: pulsebeam_rtc::RtcConnection,
-    pub(crate) sdp: Option<pulsebeam_rtc::SessionInfo>,
-    pub(super) native_control: Option<pulsebeam_rtc::UdpRtpControlStream>,
-}
-
-impl From<pulsebeam_rtc::AcceptedConnection> for EndpointRtc {
-    fn from(accepted: pulsebeam_rtc::AcceptedConnection) -> Self {
-        Self {
-            connection: accepted.connection,
-            sdp: Some(accepted.session),
-            native_control: None,
-        }
-    }
-}
-
-impl
-    From<(
-        pulsebeam_rtc::RtcConnection,
-        pulsebeam_rtc::UdpRtpControlStream,
-    )> for EndpointRtc
-{
-    fn from(
-        (connection, control): (
-            pulsebeam_rtc::RtcConnection,
-            pulsebeam_rtc::UdpRtpControlStream,
-        ),
-    ) -> Self {
-        Self {
-            connection,
-            sdp: None,
-            native_control: Some(control),
-        }
-    }
-}
-
+pub use pulsebeam_endpoint::client::EndpointRtc;
 pub struct ConnectionConfig {
     pub scope: entity::ConnectionScope,
     pub participant_id: entity::ParticipantId,
@@ -388,7 +353,7 @@ impl Connection {
             .downstream
             .video
             .set_simulator_subscriber(cfg.participant_id);
-        if participant.negotiated.web_resource_channel.is_some()
+        if participant.negotiated.slots.web_resource_channel.is_some()
             && participant.native_handoff.is_none()
         {
             participant.disconnect(DisconnectReason::SignalingOutput);
@@ -844,11 +809,16 @@ impl Connection {
             TrackKind::Video => MediaKind::Video,
             TrackKind::Data => return None,
         };
-        let media = self.negotiated.media_sections().iter().find(|media| {
-            media.receive_publication == Some(publication)
-                && media.kind == kind
-                && media.direction == Direction::SendOnly
-        })?;
+        let media = self
+            .negotiated
+            .slots
+            .media_sections()
+            .iter()
+            .find(|media| {
+                media.receive_publication == Some(publication)
+                    && media.kind == kind
+                    && media.direction == Direction::SendOnly
+            })?;
         if profile == pulsebeam_core::fabric::Profile::Opaque {
             return None;
         }
@@ -1958,13 +1928,15 @@ impl Connection {
                 installation,
                 config,
             }) => {
-                if self.negotiated.web_resource_channel == Some(installation) {
+                if self.negotiated.slots.web_resource_channel == Some(installation) {
                     if matches!(
                         self.transport.data_channel_installation(installation),
                         Some(pulsebeam_rtc::DataChannelInstallationState::Open { .. })
-                    ) && super::signaling::web_resource_config() == Some(config)
+                    ) && pulsebeam_endpoint::client::webrtc::web_resource_config()
+                        == Some(config)
                     {
-                        self.web_resource_channel = self.negotiated.web_resource_channel.take();
+                        self.web_resource_channel =
+                            self.negotiated.slots.web_resource_channel.take();
                     } else {
                         self.disconnect(DisconnectReason::SignalingInput);
                     }
@@ -1985,7 +1957,7 @@ impl Connection {
                 self.evaluate_native_preparations(events);
             }
             Event::DataChannel(DataChannelEvent::InstallationFailed { installation }) => {
-                if self.negotiated.web_resource_channel == Some(installation) {
+                if self.negotiated.slots.web_resource_channel == Some(installation) {
                     self.disconnect(DisconnectReason::SignalingClosed);
                     return;
                 }
@@ -1995,7 +1967,7 @@ impl Connection {
             Event::DataChannel(DataChannelEvent::Closed { installation }) => {
                 if self
                     .web_resource_channel
-                    .or(self.negotiated.web_resource_channel)
+                    .or(self.negotiated.slots.web_resource_channel)
                     == Some(installation)
                 {
                     self.disconnect(DisconnectReason::SignalingClosed);
@@ -2066,7 +2038,7 @@ impl Connection {
             return;
         }
         let mut video = self.negotiated.whep_video.take();
-        for media in self.negotiated.media_sections() {
+        for media in self.negotiated.slots.media_sections() {
             if media.direction == Direction::SendOnly
                 && media.kind == MediaKind::Video
                 && self.transport.stream_tx_ssrc(media.mid).is_some()
@@ -2095,6 +2067,7 @@ impl Connection {
         }
         let Some(sender) = self
             .negotiated
+            .slots
             .media(mid)
             .filter(|media| media.direction == Direction::RecvOnly)
         else {
@@ -2113,7 +2086,7 @@ impl Connection {
         } else {
             None
         };
-        let (Some(slot), Some(track)) = (self.negotiated.publisher(mid), sender.publish_name)
+        let (Some(slot), Some(track)) = (self.negotiated.slots.publisher(mid), sender.publish_name)
         else {
             return false;
         };
@@ -2309,11 +2282,12 @@ mod rtc_clock_tests {
                     .unwrap();
                 if profile == SignalingProtocol::Whip {
                     resources
+                        .slots
                         .name_whip_tracks(&rtc.session, &Default::default())
                         .unwrap();
                 }
                 let codec = rtc.session.inbound_media[0].codecs[0];
-                let media = resources.media_sections().to_vec();
+                let media = resources.slots.media_sections().to_vec();
                 let (connection_id, _control) = if control {
                     rtc.connection
                         .update_rtp(pulsebeam_rtc::RtpConfigurationPatch::default())
@@ -2333,6 +2307,7 @@ mod rtc_clock_tests {
                 .bind_owner(connection_id)
                 .unwrap();
                 resources
+                    .slots
                     .prepare_media(profile, &owner, crate::clock::unix_now())
                     .unwrap();
                 let config = crate::control::core::ControllerCore::prepare_participant(
@@ -2349,7 +2324,7 @@ mod rtc_clock_tests {
                 );
                 assert_eq!(config.rtc.sdp.as_ref().unwrap().offered_media, offered);
                 assert_eq!(
-                    config.resources.media_sections().len(),
+                    config.resources.slots.media_sections().len(),
                     if profile == SignalingProtocol::State {
                         0
                     } else {
@@ -2730,7 +2705,13 @@ mod upstream_route_table_tests {
     async fn authorization_and_late_removal_fence_only_the_old_fabric_binding() {
         let (_peer, config, mid, selected) = super::fabric_tests::video_sender();
         let room = config.scope.joined_room().unwrap();
-        let name = config.resources.media(mid).unwrap().publish_name.unwrap();
+        let name = config
+            .resources
+            .slots
+            .media(mid)
+            .unwrap()
+            .publish_name
+            .unwrap();
         let address = pulsebeam_app::Address {
             room: room.room,
             participant: config.participant_id,
@@ -2739,6 +2720,7 @@ mod upstream_route_table_tests {
         };
         let activation = config
             .resources
+            .slots
             .publisher(mid)
             .unwrap()
             .activate(config.connection_id, address, crate::clock::unix_now())

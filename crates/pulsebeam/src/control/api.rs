@@ -433,7 +433,7 @@ fn preflight_offer(
 ) -> Result<pulsebeam_rtc::ValidatedOffer, ApiError> {
     use pulsebeam_rtc::{MediaDirection, MediaSectionKind};
 
-    let offer = super::negotiator::Negotiator::parse_offer(offer)
+    let offer = pulsebeam_endpoint::client::webrtc::negotiation::parse_offer(offer)
         .map_err(controller::ControllerError::from)?;
     let (required, name) = match profile {
         SignalingProtocol::State => return Ok(offer),
@@ -519,7 +519,7 @@ fn webrtc_message(
     if offer.len() > MAX_NATIVE_SDP_BYTES {
         return Err(ApiError::PayloadTooLarge);
     }
-    let offer = super::negotiator::Negotiator::parse_webrtc_offer(offer)
+    let offer = pulsebeam_endpoint::client::webrtc::negotiation::parse_webrtc_offer(offer)
         .map_err(controller::ControllerError::from)?;
     Ok(controller::OwnedRtcCreate {
         state: native_participant_state(authorization, wall_now)?,

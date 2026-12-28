@@ -345,7 +345,7 @@ mod wrong_owner_tests {
             let address = SocketBinding::new(owner, 51);
             let handoffs = std::cell::RefCell::new(Vec::new());
             let materialize = |core: &mut Bindings, connection_id| {
-                let mut resources = crate::control::NegotiatedResources::empty_for_test();
+                let mut resources = crate::control::NegotiatedResources::default();
                 handoffs
                     .borrow_mut()
                     .push(crate::control::native::fixture::execution_handoff(
@@ -470,7 +470,7 @@ mod wrong_owner_tests {
             let handoffs = std::cell::RefCell::new(Vec::new());
             let config = || {
                 let connection_id = crate::entity::ConnectionId::new();
-                let mut resources = crate::control::NegotiatedResources::empty_for_test();
+                let mut resources = crate::control::NegotiatedResources::default();
                 handoffs
                     .borrow_mut()
                     .push(crate::control::native::fixture::execution_handoff(

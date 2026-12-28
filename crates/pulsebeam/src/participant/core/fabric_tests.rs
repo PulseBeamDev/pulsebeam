@@ -93,10 +93,12 @@ fn prepare_whip(config: &mut ConnectionConfig) -> pulsebeam_app::owner::Owner {
     .unwrap();
     config
         .resources
+        .slots
         .name_whip_tracks(config.rtc.sdp.as_ref().unwrap(), &Default::default())
         .unwrap();
     config
         .resources
+        .slots
         .prepare_media(SignalingProtocol::Whip, &owner, crate::clock::unix_now())
         .unwrap();
     owner
@@ -561,7 +563,8 @@ fn endpoint_pair_at(
             reliability: str0m::channel::Reliability::MaxRetransmits { retransmits: 0 },
         })
     });
-    let signaling = native.then(|| crate::participant::signaling::web_resource_config().unwrap());
+    let signaling =
+        native.then(|| pulsebeam_endpoint::client::webrtc::web_resource_config().unwrap());
     let resource_channel = signaling.map(|_| {
         changes.add_channel_with_config(str0m::channel::ChannelConfig {
             label: pulsebeam_core::rtp_wire::resource::SCTP_RESOURCE_LABEL.to_string(),
@@ -627,7 +630,7 @@ fn endpoint_pair_at(
     };
     let mid = Mid::new(mid).unwrap();
     if let Some(signaling) = signaling {
-        resources.web_resource_channel = Some(
+        resources.slots.web_resource_channel = Some(
             accepted
                 .connection
                 .install_data_channel(clock.monotonic.into(), signaling)
@@ -3349,7 +3352,7 @@ impl NativeParticipantUdp {
         if profile == pulsebeam_core::fabric::Profile::Av1 {
             receiver.negotiated.bind_fixture_receiver(publication);
         } else {
-            let [media] = receiver.negotiated.media_sections() else {
+            let [media] = receiver.negotiated.slots.media_sections() else {
                 panic!("one WHEP receiver")
             };
             assert_eq!(media.receive_publication, Some(publication));
@@ -4053,7 +4056,7 @@ async fn exercise_remote_rtp(
                 let now = Instant::now();
                 path.receiver().drain_direct_rtp(now);
                 path.receiver().update_downstream_allocations(now);
-                let mid = Mid::from("selected");
+                let mid = Mid::new("selected").unwrap();
                 assert_eq!(
                     path.receiver()
                         .direct_selected_target(mid.into(), publication, None),
@@ -7941,7 +7944,7 @@ async fn exercise_native_video(route: ChannelPath) {
             .direct_api()
             .declare_stream_tx(tx_ssrc.into(), None, tx_mid, None);
         let (mid, rx_ssrc, repair) = if selected {
-            let mid = Mid::from("selected");
+            let mid = Mid::new("selected").unwrap();
             let rx_mid = str0m::media::Mid::from(mid.as_str());
             let (primary, repair) = (907, 908);
             rx.peer.direct_api().declare_media(rx_mid, MediaKind::Video);
@@ -8196,7 +8199,7 @@ async fn exercise_native_video(route: ChannelPath) {
                 Some(ladder),
                 Some(crate::track::ImportWindow::Restricted(200_000)),
             );
-            let output = VideoOutput::Rtp(Mid::from(mid.as_str()));
+            let output = VideoOutput::Rtp(Mid::new(mid.as_str()).unwrap());
             assert_eq!(
                 path.receiver().wan_allowed_targets(output, publication),
                 Some(0b001)

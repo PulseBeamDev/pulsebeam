@@ -11,14 +11,14 @@ fn unowned_topic_channels_cannot_create_routes() {
             profile: SignalingProtocol::Whip,
             authorization_expiry: crate::entity::fixture_authorization_expiry(),
             rtc: crate::control::application_only_test_connection().into(),
-            resources: NegotiatedResources::empty_for_test(),
+            resources: NegotiatedResources::default(),
         },
         std::task::Waker::noop().clone(),
     );
     let mut reports = std::collections::VecDeque::new();
     let mut sink = PipelineSinkRef::new(&mut reports, &connection);
     let now = Instant::now();
-    let config = crate::participant::signaling::web_resource_config().unwrap();
+    let config = pulsebeam_endpoint::client::webrtc::web_resource_config().unwrap();
     let installation = connection.transport.install_data_channel(config).unwrap();
     connection.handle_event(
         now,

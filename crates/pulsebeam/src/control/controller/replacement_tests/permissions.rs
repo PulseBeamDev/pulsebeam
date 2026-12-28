@@ -89,7 +89,8 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
             connection_id: connection_id(1),
             authorization: lease,
         },
-        offer: Negotiator::parse_offer(publishing_offer()).unwrap(),
+        offer: pulsebeam_endpoint::client::webrtc::negotiation::parse_offer(publishing_offer())
+            .unwrap(),
     };
     let rejected = actor
         .begin_create_participant(message(refreshed))
@@ -138,8 +139,8 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
     else {
         panic!("authorized materialization")
     };
-    assert_eq!(config.resources.media_sections().len(), 2);
-    for media in config.resources.media_sections() {
+    assert_eq!(config.resources.slots.media_sections().len(), 2);
+    for media in config.resources.slots.media_sections() {
         assert!(matches!(
             media
                 .publish_name
@@ -269,7 +270,8 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
                 authorization: AuthorizationLease::from_verified(authorization, wall, now).unwrap(),
             },
             selection: Selection::Whep(webrtc::whep_query(Some(selector)).unwrap()),
-            offer: Negotiator::parse_offer(offer.clone()).unwrap(),
+            offer: pulsebeam_endpoint::client::webrtc::negotiation::parse_offer(offer.clone())
+                .unwrap(),
         }
     };
     let selection = "track=studio.audio-owner.audio.mic&track=stage.video-owner.video.camera";
@@ -294,6 +296,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
     };
     for (media, expected) in config
         .resources
+        .slots
         .media_sections()
         .iter()
         .zip([publications[1], publications[3]])

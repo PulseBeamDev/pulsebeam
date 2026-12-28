@@ -4,8 +4,8 @@ use super::*;
 fn camera() -> (Track, LayerStates) {
     let (tx, built, mut states) = video_track_with_states(
         crate::entity::fixture_participant_id(),
-        Mid::from("v0"),
-        ["q", "h", "f"].map(Rid::from).to_vec(),
+        Mid::new("v0").unwrap(),
+        ["q", "h", "f"].map(|rid| Rid::new(rid).unwrap()).to_vec(),
     );
     let track = Track::video(tx.meta, built.layers().to_vec());
     for (quality, bitrate) in [
@@ -24,8 +24,8 @@ fn camera() -> (Track, LayerStates) {
 fn scalable_camera() -> (Track, LayerStates) {
     let (tx, built, mut states) = video_track_with_states(
         crate::entity::fixture_participant_id(),
-        Mid::from("v0"),
-        vec![Rid::from("f")],
+        Mid::new("v0").unwrap(),
+        vec![Rid::new("f").unwrap()],
     );
     let track = Track::video(tx.meta, built.layers().to_vec());
     let layer = track.lowest_quality().unwrap();
@@ -45,7 +45,7 @@ fn view<'a>(track: &'a Track, key: DownstreamSlotKey, mid: &str, priority: u32) 
         .unwrap();
     SlotView {
         key,
-        output: Mid::from(mid).into(),
+        output: Mid::new(mid).unwrap().into(),
         max_height: 720,
         height_ceiling: None,
         exact_target: None,
@@ -733,8 +733,8 @@ fn an_optional_pause_does_not_rotate_satisfied_protected_peers() {
         let engine = AllocationEngine::new(&views, &states);
         let decisions = engine.run_compute(Bitrate::from(350_000), &views);
         fairness.observe(&views, &engine, &decisions, Bitrate::from(350_000), now);
-        assert_eq!(views[0].output, Mid::from("a").into());
-        assert_eq!(views[1].output, Mid::from("b").into());
+        assert_eq!(views[0].output, Mid::new("a").unwrap().into());
+        assert_eq!(views[1].output, Mid::new("b").unwrap().into());
         assert_eq!(forwarded_quality(decisions[views[2].key]), None);
     }
 }
@@ -764,7 +764,12 @@ fn affordable_equal_priority_minimums_keep_a_stable_order() {
         fairness.observe(&views, &engine, &decisions, Bitrate::from(500_000), now);
         assert_eq!(
             views.iter().map(|v| v.output).collect::<Vec<_>>(),
-            [Mid::from("a"), Mid::from("b"), Mid::from("c")].map(VideoOutput::Rtp)
+            [
+                Mid::new("a").unwrap(),
+                Mid::new("b").unwrap(),
+                Mid::new("c").unwrap()
+            ]
+            .map(VideoOutput::Rtp)
         );
         assert!(
             decisions

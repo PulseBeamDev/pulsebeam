@@ -34,7 +34,7 @@ use pulsebeam_steer::{SocketBinding, SocketId};
 pub(crate) mod keys;
 pub mod link;
 pub(crate) mod log;
-mod media;
+use pulsebeam_endpoint::client::media;
 pub mod node;
 mod participant;
 mod rtp;

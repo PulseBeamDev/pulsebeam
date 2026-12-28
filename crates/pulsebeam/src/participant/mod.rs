@@ -5,7 +5,6 @@ pub(crate) mod downstream;
 pub mod effect;
 pub(crate) mod intent;
 pub(crate) mod policy;
-pub(crate) mod signaling;
 pub(crate) mod transport;
 mod upstream;
 
