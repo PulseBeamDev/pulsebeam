@@ -2809,7 +2809,16 @@ impl Agent {
                         };
                         if physical.state != closed {
                             physical.state = closed;
-                            if active.payload_resources.get(&physical.resource) == Some(&channel) {
+                            // SCTP reset and authoritative retirement can arrive in either
+                            // order. Keep a publisher's declaration until its outcome decides
+                            // whether the same intent may open a fresh channel.
+                            if active.payload_resources.get(&physical.resource) == Some(&channel)
+                                && (physical.restart
+                                    || !matches!(
+                                        physical.resource,
+                                        crate::webrtc_state::Resource::Publication { .. }
+                                    ))
+                            {
                                 active.state.stage(physical.resource.clone(), None)?;
                             }
                             self.intent_dirty = true;

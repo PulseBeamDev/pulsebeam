@@ -499,6 +499,54 @@ fn send_queued_during_join_enters_only_the_verified_binding() {
 }
 
 #[test]
+fn payload_reset_cannot_erase_a_publication_denial() {
+    for reset_first in [true, false] {
+        let (mut agent, control) = control::joining(TopicRegistrations::default());
+        let owner = claim(&mut agent, DataDelivery::Latest);
+        control.activate(&mut agent);
+        let publication = control.prepare_data(&mut agent);
+        control.install_publication(&mut agent, &publication, webrtc_connection::SOURCE);
+        let reset = |agent: &mut Agent| {
+            agent
+                .handle(HostEvent::DataChannel(DataChannelEvent::Closed {
+                    generation: control.generation,
+                    channel: control::data_channel(&publication),
+                    reset_complete: true,
+                }))
+                .unwrap();
+        };
+        if reset_first {
+            reset(&mut agent);
+        }
+        control.observe(
+            &mut agent,
+            &publication,
+            2,
+            state::control_result::Outcome::Gone(state::Failure {
+                code: state::FailureCode::PermissionDenied.into(),
+                ..Default::default()
+            }),
+        );
+        if !reset_first {
+            reset(&mut agent);
+        }
+        let state = agent.data_publication_state(owner).unwrap();
+        assert_eq!(
+            state.error.unwrap().code,
+            crate::ffi::ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            state.admission,
+            crate::ffi::PublicationAdmissionStatus::Rejected
+        );
+        assert_eq!(
+            state.execution,
+            crate::ffi::PublicationExecution::Unavailable
+        );
+    }
+}
+
+#[test]
 fn owned_source_end_fences_pending_data_records() {
     let (mut agent, control, publication) = control::publisher(DataDelivery::Unreliable);
     let generation = control.generation;
