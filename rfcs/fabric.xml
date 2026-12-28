@@ -588,6 +588,17 @@
           or explicit termination of the instance. A temporary absence is
           insufficient. Independent consumers require separately identified
           instances. Handles and local fanout alone never create them.</t>
+        <t>Within the admitted resource limits, independent consumers MUST
+          retain independent delivery cursors, gap decisions, deadlines,
+          supersession decisions and snapshots. The receiving endpoint MAY
+          share packet admission, immutable bytes and completeness checks
+          where the inputs and lifetimes agree. A shared check cannot bypass
+          a consumer's authority, admission history or dependencies.
+          An ordered consumer waiting for repair MUST NOT delay another
+          consumer's immediate delivery. A Latest consumer skipping a prefix
+          MUST NOT discard bytes still needed by another admitted consumer.
+          On exhaustion apply the affected context's loss or termination
+          rules. No consumer identity or delivery policy travels in Demand.</t>
         <t>Resume a context across a reconnect only when its history remains
           intact. Otherwise signal loss of continuity before starting a new
           context. Reject callbacks and queued outputs for an ended context.
@@ -1176,15 +1187,25 @@ offset   size   purpose
     interest or supply. A configured but temporarily ineligible
     input cannot authorize forwarding. Keep it until withdrawal
     or disconnection under <xref target="projection"/>.</t>
-        <t>Reject conflicting immutable fields for P. During topology changes several
+        <t>The publishing edge MUST preserve the immutable fields of P for
+          its entire lifetime. If it loses the authoritative record, it MUST
+          stop using P and allocate a fresh P before resuming publication.
+          A router MUST compare each declaration with all retained evidence
+          for P and reject conflicting immutable fields. Retain those fields
+          while any declaration, binding, continuing context or outstanding
+          work for P depends on them, including during a supply gap. Once
+          these dependencies end, the router MAY forget P. A later import
+          with no retained evidence is a first observation at that router.
+          No permanent record of withdrawn publications is required.</t>
+        <t>During topology changes several
           supplies may appear eligible. At each router select only one, preferring the
           home tree and then the lowest eligible ingress ID. This temporary conflict rule
           compares live inputs in the receiving region. It never changes the supplying
           region's ranking. Expose P once per observer.</t>
           <t>The publishing edge MUST set Declare.retransmittable once for every
           P, including audio and video. Preserve it across exports, gateway
-          imports, parent changes, withdrawals and reappearance. Reject conflicting
-          values for the same P. A change requires a new P. The flag grants
+          imports, parent changes, withdrawals and reappearance. Apply the same retained-evidence
+          check to this flag. A change requires a new P. The flag grants
           permission for hop repair. It neither requests repair nor identifies
           a delivery mode. It cannot affect selection, primary forwarding,
           duplicate suppression, congestion feedback or permitted picture requests.</t>
@@ -1321,48 +1342,74 @@ offset   size   purpose
       </section>
       <section anchor="state-owners">
         <name>State that survives a change</name>
+        <t>Owners MUST apply the following transitions independently.
+          A supply change includes replacement of the selected declaration
+          or import, even on the same connection.</t>
         <table>
           <name>Lifetime and recovery by owner</name>
           <thead>
             <tr>
-              <th>Change</th>
+              <th>Owner and change</th>
               <th>Retire or replace</th>
               <th>Preserve</th>
             </tr>
           </thead>
           <tbody>
             <tr>
-              <td>Release one subscription</td>
+              <td>Publishing edge, route change</td>
+              <td>Only obsolete path work</td>
+              <td>P, immutable fields and original positions</td>
+            </tr>
+            <tr>
+              <td>Receiving edge, release one subscription</td>
               <td>Its local contribution only</td>
               <td>Other matches, observation and continuing history</td>
             </tr>
             <tr>
-              <td>Change the selected subset</td>
+              <td>Receiving edge, change selection</td>
               <td>Prior effective selection</td>
               <td>Publication, demand ownership and live binding where possible</td>
             </tr>
             <tr>
-              <td>Change parent</td>
-              <td>Old incoming binding and stale feedback</td>
-              <td>Source positions, current intent, admission history, valid media state and pending deadlines</td>
+              <td>Router, change supply</td>
+              <td>Old input mapping, feedback and queued requests. Recompute aggregate demand.</td>
+              <td>Current contributions and continuing (P,N) admission history</td>
             </tr>
             <tr>
-              <td>Suspend a viewer</td>
+              <td>Sending router, change supply with a continuing child binding</td>
+              <td>Former supply's repair entries, queued repairs and idle timer</td>
+              <td>Child SSRCs, transmission indices, feedback history and congestion state</td>
+            </tr>
+            <tr>
+              <td>Receiving endpoint, change path</td>
+              <td>Unverifiable partial units and obsolete path work</td>
+              <td>Continuing history, Latest snapshot, valid media state, original delivery deadlines and verifiable assembly</td>
+            </tr>
+            <tr>
+              <td>Receiving edge, suspend a viewer</td>
               <td>Its active demand</td>
               <td>Interest and history while its context continues</td>
             </tr>
             <tr>
-              <td>Lose client authorization</td>
+              <td>Endpoint, lose client authorization</td>
               <td>Affected visibility, demand and delivery</td>
               <td>Unrelated consumers and independent grants</td>
             </tr>
             <tr>
-              <td>Lose source continuity</td>
+              <td>Publishing edge, lose source continuity</td>
               <td>Old source lifetime and its bindings</td>
               <td>Standing expressions can match a successor under a new ID</td>
             </tr>
           </tbody>
         </table>
+        <t>Before enabling a replacement supply, the sender MUST invalidate
+          repair eligibility for transmissions from the former supply.
+          Recheck the selected supply and outgoing binding at repair commit,
+          including work already queued. A late NACK or timer callback cannot
+          revive an invalid entry, even if the same parent returns. Only a
+          primary committed under the replacement can arm its idle pass.
+          Retain the accounting needed for feedback on a continuing binding
+          even when the repair payload has been discarded.</t>
         <t>Apply each transition at the role owning the changed state. A relay cannot reset
           client playout to simplify a route change. A receiving edge cannot turn client
           delivery into proof of progress on another branch.</t>
@@ -2314,7 +2361,8 @@ accept only if F <= A <= H <= S and F <= X <= H]]></artwork>
           <ol>
           <li>After each primary commit replace the pending deadline with a finite
           local wait allowing for RTT, scheduled feedback and reordering. A newer
-          primary supersedes pending work. Cancel on withdrawal or replacement.
+          primary supersedes pending work. Cancel on withdrawal,
+          supply change or binding replacement under <xref target="state-owners"/>.
           Do not arm from feedback or RTX. Document the wait, finite suffix cap K
           in packets and aggregate pacing budget. Disable this option when no
           useful deadline remains.</li>
@@ -3814,6 +3862,13 @@ R       A=30 E=10         RE then RAE</artwork>
           forced history loss, cancellation, independent matches and preservation of state
           across transit rerouting. Inventory client-facing duplicate checks separately
           from router admission.</t>
+        <t>Give three independent consumers of P the same complete message
+          10, a partial message 11 and complete independent message 12.
+          Admit enough capacity for all three. While ordered delivery waits
+          for 11, immediate delivery can emit 12 and Latest can install 12.
+          Repair 11 before the ordered deadline. The ordered consumer can
+          now deliver 11 then 12. Latest stays at 12. Repeat with the repair
+          after expiry. The ordered consumer skips 11 and cannot reopen the gap.</t>
         <t>Keep aggregate Demand unchanged and join a fresh receiver after a value.
         It starts empty. An overlapping handle on the earlier context sees its
         cached bytes with no repeated dispatch. Lose the final update and every
@@ -3837,9 +3892,22 @@ R       A=30 E=10         RE then RAE</artwork>
         and check one RTX per primary. Repeat with a wrap from 65535 to 65536, a lost first and only
         packet, no report, late feedback, an expired cache entry,
         retired bindings and simultaneous quiet branches. Check the aggregate
-        budget. Repeat with disabled repair, and reject a conflicting grant
-        on reimport. Changing only the endpoint policy with fixed wire inputs
-        MUST leave relay output unchanged.</t>
+        budget. Repeat with disabled repair. Changing only the endpoint
+        policy with fixed wire inputs MUST leave relay output unchanged.</t>
+        <t>Queue a NACK repair and arm an idle pass. Replace the parent
+          while retaining the child binding, then run both old callbacks
+          and repeat the NACK. Expect no RTX for the old transmissions.
+          Return to the first parent. Verify no duplicate admission, no
+          reset of child indices or feedback and a fresh idle opportunity
+          only after a new eligible primary commit.</t>
+        <t>Withdraw all supplies while a receiving context continues.
+          Reject a reimport with a changed retransmission flag. End the
+          context, retire all remaining dependencies and reclaim the record.
+          Reimport the same publication under a fresh declaration ID
+          as a first observation. Cycle through more distinct publications
+          than the live capacity, releasing each before the next. Verify
+          bounded state. Lose the publisher's authoritative record and
+          verify that resumption uses a new P.</t>
         <t>In a conference vary overlap, bandwidth and selection. In teleoperation inject
           bursts and late repairs and measure usable output age. In broadcasting compare
           cold and warm joins and simultaneous reports. Repeat on one server and across
