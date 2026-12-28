@@ -107,7 +107,7 @@ pub(in crate::tests) async fn exchange(
             let event = packets.next().await?;
             ensure!(
                 matches!(&event, Some(PacketEvent::Primary { packet, .. })
-                if packet.marker && packet.payload.ends_with(&payload(sequence))),
+                if packet.marker && packet.payload == payload(sequence)),
                 "missing packet alongside {name}/{sequence}: {event:?}"
             );
         }
@@ -117,7 +117,7 @@ pub(in crate::tests) async fn exchange(
         // so only message framing can prove the loss of the short tail.
         start_fragmented(&mut client, scope, &mut sender, vec![0x73; 1100])?;
         sender.discard();
-        send_message(&mut client, scope, &mut sender, vec![]).await?;
+        send_message(&mut client, scope, &mut sender, vec![0xab]).await?;
         let continuity = async {
             let event = receiver.next().await;
             match mode {
@@ -137,7 +137,7 @@ pub(in crate::tests) async fn exchange(
                         event
                     };
                     ensure!(
-                        matches!(&next, Some(DataEvent::Message { sequence: 4, data, publication_id, participant_id, track_id, delivery }) if data.is_empty() && publication_id == &id && participant_id == "alice" && track_id == name && *delivery == mode),
+                        matches!(&next, Some(DataEvent::Message { sequence: 4, data, publication_id, participant_id, track_id, delivery }) if data == &[0xab] && publication_id == &id && participant_id == "alice" && track_id == name && *delivery == mode),
                         "{next:?}"
                     );
                 }
@@ -196,6 +196,7 @@ pub(in crate::tests) async fn exchange(
                     packet.position,
                     packet.header,
                     &packet.payload,
+                    primary.descriptor().unwrap_or_default(),
                 )
                 .map_err(|e| anyhow::anyhow!("Lite topic fragment: {e:?}"))?;
             }

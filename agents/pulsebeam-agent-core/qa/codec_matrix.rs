@@ -251,6 +251,342 @@ fn transitive_ancestors(
 }
 
 #[test]
+fn independent_video_preserves_captured_frames_across_leg_sizes() {
+    let mut seen = BTreeSet::new();
+    for case in CASES.iter().filter(|case| {
+        (case.mode.starts_with("L1T") && matches!(case.codec, "H264" | "VP8" | "VP9"))
+            || (case.codec == "AV1" && case.mode == "L1T1")
+    }) {
+        seen.insert(case.codec);
+        for slots in 1..=3 {
+            replay_independent(case, slots);
+        }
+    }
+    assert_eq!(seen, BTreeSet::from(["AV1", "H264", "VP8", "VP9"]));
+}
+
+#[cfg(test)]
+fn replay_independent(case: &Case<'_>, slots: u8) {
+    use pulsebeam_core::{
+        fabric::{
+            OwnedPacket,
+            canonical::{self, Budget},
+        },
+        media::independent::{
+            Codec as Binding,
+            assembly::{Assembly, DropReason},
+            av1 as main_av1, h264,
+            ingress::{Ingress, Received, Transmission},
+            output::{Candidate, Output},
+        },
+    };
+
+    let observed: Value = serde_json::from_str(case.observations).unwrap();
+    let mut rows = case.encoded_index.lines().skip(1);
+    let mut capture = Cursor::new(case.wire, case.index).unwrap();
+    let main = main_av1::Limits {
+        level: 5,
+        width: 1152,
+        height: 720,
+        high_tier: false,
+        ten_bit: false,
+        monochrome: false,
+    };
+    let limits = h264::Limits {
+        level_idc: 31,
+        width: 1152,
+        height: 720,
+    };
+    let start = Instant::now();
+    let timeout = Duration::from_millis(400);
+    let lifetime = Duration::from_millis(120);
+    let codec = match case.codec() {
+        Codec::Av1 => Binding::Av1(main),
+        Codec::H264 => Binding::H264(limits),
+        Codec::Vp8 => Binding::Vp8 {
+            width: 1152,
+            height: 720,
+        },
+        Codec::Vp9 => Binding::Vp9 {
+            width: 1152,
+            height: 720,
+        },
+        _ => unreachable!(),
+    };
+    let budget = Budget::new(512).unwrap();
+    let binding = canonical::Binding {
+        profile: codec.profile(),
+        primary: 71,
+        repair: Some(72),
+    };
+    let capacity = pulsebeam_core::rtp_window::Usage {
+        packets: 4096,
+        bytes: 2_000_000,
+    };
+    let mut assembly = Assembly::new(codec, [capacity; 3]);
+    let mut output = Output::new(codec, 8, capacity, timeout, Some(u16::MAX)).unwrap();
+    let mut receiver = Depacketizer::new(1, case.codec());
+    let mut outgoing = u64::from(u16::MAX);
+    let desired = slots - 1;
+    let mut stalled = Output::new(codec, 2, capacity, timeout, Some(0)).unwrap();
+    let mut stalled_dd = Reader::new();
+    let mut stalled_frames = 0;
+    let mut refused = 0;
+    let mut full = 0;
+    let mut recovery = None;
+    let mut timed_out = false;
+    for sender in [&mut output, &mut stalled] {
+        sender
+            .request(start, Some(desired), false, start + timeout)
+            .unwrap();
+    }
+    assert_eq!(output.demand(), 1 << desired);
+    let mut next_position = 0;
+    let primary = |slot: u8, sequence: u64| sequence + u64::from(slot) * 32767;
+    let mut publisher = None;
+    let mut next = None;
+    let mut input = Vec::new();
+    let mut index = 0;
+    while let Some(packet) = capture.next_due(Duration::MAX) {
+        if packet.kind != PacketKind::Rtp {
+            continue;
+        }
+        let now = start + packet.send_after;
+        let expires = now + lifetime;
+        let marker = packet.bytes[1] & 128 != 0;
+        let packet = wire_capture::descriptor_rtp(packet.bytes).unwrap();
+        let sequence = next.unwrap_or(u64::from(packet.sequence));
+        assert_eq!(sequence as u16, packet.sequence);
+        next = Some(sequence + 1);
+        let edge = publisher.get_or_insert_with(|| {
+            Ingress::new(
+                codec,
+                budget,
+                &(0..slots)
+                    .map(|slot| Some(primary(slot, sequence)))
+                    .collect::<Vec<_>>(),
+                pulsebeam_core::fabric::media_source::Limits {
+                    positions: 4096.try_into().unwrap(),
+                    max_age: lifetime,
+                    max_idle: Duration::from_secs(2),
+                },
+                capacity,
+                Duration::from_millis(100),
+            )
+            .unwrap()
+        });
+        input.push((sequence, packet.timestamp, marker, packet.payload));
+        if !marker {
+            continue;
+        }
+        let client = PacketBudget::new(1100).unwrap();
+        // Replay the same capture on separate primaries with staggered
+        // samples. The highest rank starts before any lower rank aligns.
+        let mut selected = None;
+        for slot in (0..slots).rev() {
+            if index == 0 && slot != desired {
+                edge.common_origin(slot).unwrap();
+            }
+            let mut ready = None;
+            for &(sequence, timestamp, marker, payload) in input.iter().rev() {
+                edge.admit(
+                    slot,
+                    now,
+                    Received {
+                        transmission: Transmission::Primary(primary(slot, sequence)),
+                        arrival: now,
+                        expires,
+                        timestamp: timestamp.wrapping_add(u32::from(desired - slot) * 90),
+                        marker,
+                        payload,
+                    },
+                )
+                .unwrap();
+                assert!(ready.is_none());
+                ready = edge.poll(slot, now).unwrap();
+            }
+            let unit = ready.unwrap();
+            assert_eq!(unit.picture().slot, slot);
+            assert_eq!(unit.first().get(), next_position);
+            for packet in unit.packets() {
+                let original = packet.original().unwrap();
+                assert_eq!(original.position.get(), next_position);
+                next_position += 1;
+                assert_eq!(
+                    original.dd.select(output.demand()).unwrap().priority,
+                    if slot == desired {
+                        canonical::Priority::Protect
+                    } else {
+                        canonical::Priority::Prune
+                    }
+                );
+            }
+            if slot == desired {
+                selected = Some(unit);
+            }
+        }
+        input.clear();
+        let unit = selected.unwrap();
+        let mut complete = None;
+        for (i, packet) in unit.packets().iter().enumerate().rev() {
+            let original = packet.original().unwrap();
+            assert_eq!(
+                original.profile as u8,
+                match case.codec() {
+                    Codec::H264 => 104,
+                    Codec::Vp8 => 106,
+                    Codec::Vp9 => 108,
+                    Codec::Av1 => 110,
+                    _ => unreachable!(),
+                }
+            );
+            assert!(original.profile.payload_types().is_err());
+            assert!(pulsebeam_core::fabric::Profile::from_pt(original.profile as u8).is_err());
+            assert_eq!(original.dd.count(), 3);
+            assert_eq!(original.timestamp, unit.sample() as u32);
+            let mut wire = [0; 512];
+            let sequence = (original.position.get() as u16).wrapping_add(65000);
+            for osn in [None, Some(sequence)] {
+                let tx = canonical::Transmission {
+                    sequence: if osn.is_some() {
+                        sequence.wrapping_add(1024)
+                    } else {
+                        sequence
+                    },
+                    osn,
+                };
+                let len = binding.write(budget, original, tx, &mut wire).unwrap();
+                assert!(len + pulsebeam_core::fabric::SRTP_GCM_TAG_BYTES <= budget.bytes());
+                assert_eq!(
+                    wire[1] & 127,
+                    original.profile as u8 + u8::from(osn.is_some())
+                );
+                let (decoded, hop) = binding.decode(budget, &wire[..len]).unwrap();
+                assert_eq!((decoded, hop), (original, tx));
+                // Deliver only one copy, alternating primary and repair.
+                if osn.is_some() == (original.position.get() % 2 == 0) {
+                    let received = OwnedPacket::try_from(decoded).unwrap();
+                    assert!(received.same_content(packet));
+                    complete = assembly.push(now, &received, expires).unwrap();
+                }
+            }
+            assert_eq!(complete.is_some(), i == 0);
+        }
+        let complete = complete.unwrap();
+        let meta = complete.metadata();
+        assert_eq!(output.expire(now), None);
+        output.push(now, complete.clone()).unwrap();
+        let mut out = Vec::new();
+        let reservation = output
+            .prepare(now, capacity.packets, |_| Some(client))
+            .unwrap();
+        assert_eq!(
+            reservation
+                .commit(now, |_, packets| {
+                    out = packets;
+                    !out.is_empty()
+                })
+                .map(Candidate::wire),
+            Some(meta)
+        );
+        // Refuse the second AU until its original deadline. Neither queue
+        // pressure nor later continuations may renew the acquisition.
+        if let Some(slot) = stalled.expire(now) {
+            assert_eq!(slot, desired);
+            assert!(!timed_out);
+            assert!(now >= recovery.unwrap());
+            timed_out = true;
+            assert_eq!(stalled.demand(), 0);
+            assert_eq!(stalled.deadline(), None);
+            assert_eq!(output.demand(), 1 << desired);
+            stalled
+                .request(now, Some(desired), false, now + timeout)
+                .unwrap();
+        }
+        assert_eq!(stalled.demand(), output.demand());
+        match stalled.push(now, complete) {
+            Ok(()) => (),
+            Err(DropReason::Capacity) => full += 1,
+            Err(reason) => panic!("unexpected sibling rejection: {reason:?}"),
+        }
+        if let Some(batch) = stalled.prepare(now, capacity.packets, |_| Some(client)) {
+            let committed = batch.commit(now, |candidate, packets| {
+                if stalled_frames == 1 && !timed_out {
+                    assert!(candidate.picture.distance.is_some());
+                    let deadline = candidate.expires + timeout;
+                    assert_eq!(*recovery.get_or_insert(deadline), deadline);
+                    refused += 1;
+                    return false;
+                }
+                assert_eq!(candidate.wire(), meta);
+                if stalled_frames == 1 {
+                    assert!(candidate.picture.distance.is_none());
+                }
+                assert_eq!(packets.len(), out.len());
+                for (packet, healthy) in packets.iter().zip(&out) {
+                    assert_eq!(packet.payload, healthy.payload);
+                    assert_eq!(packet.marker, healthy.marker);
+                    let dd = stalled_dd
+                        .read(packet.descriptor.as_deref().unwrap())
+                        .unwrap();
+                    assert_eq!(dd.frame_number, stalled_frames);
+                }
+                stalled_frames += 1;
+                true
+            });
+            assert_eq!(committed.is_some(), index == 0 || timed_out);
+        }
+        let first = outgoing;
+        let mut decoded = None;
+        for (i, packet) in out.iter().enumerate() {
+            assert_eq!(packet.marker, i + 1 == out.len());
+            decoded = receiver
+                .push(
+                    1,
+                    OrderedPacket {
+                        sequence: outgoing,
+                        timestamp: meta.sample,
+                        rtp_time: None,
+                        arrived_at: now,
+                        marker: packet.marker,
+                        payload: &packet.payload,
+                        descriptor: packet.descriptor.as_deref(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(decoded.is_some(), packet.marker);
+            outgoing += 1;
+        }
+        let Some(Event::Unit(unit)) = decoded else {
+            panic!("missing adapted {} unit {index}", case.codec)
+        };
+        assert_eq!(
+            (unit.first_sequence, unit.last_sequence),
+            (first, outgoing - 1)
+        );
+        let Dependency::Parsed(dd) = &unit.dependency else {
+            panic!("missing client dependency descriptor")
+        };
+        let entry = meta.picture.distance.is_none();
+        assert_eq!(dd.frame_number, u16::MAX.wrapping_add(index as u16));
+        assert_eq!(dd.attached_structure.is_some(), entry);
+        assert_eq!(dd.frame_dependencies.dtis.len(), 1);
+        assert_eq!(
+            dd.frame_dependencies.frame_diffs.as_slice(),
+            if entry { &[][..] } else { &[1][..] }
+        );
+        case.assert_bytes(&observed, index, rows.next().unwrap(), &unit.data);
+        index += 1;
+    }
+    assert!(input.is_empty());
+    assert!(refused > 1 && full > 0 && timed_out);
+    // First entry, then the second entry at frame 24 and its entire chain.
+    assert_eq!(usize::from(stalled_frames), 1 + index - 24);
+    assert_eq!(stalled.deadline(), None);
+    assert_eq!(index, observed["wire_units"].as_array().unwrap().len());
+}
+
+#[test]
 fn raw_and_republished_units_match_independent_observations() {
     let at = Instant::now();
     for case in CASES {

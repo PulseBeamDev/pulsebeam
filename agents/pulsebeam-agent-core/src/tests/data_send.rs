@@ -302,7 +302,7 @@ fn expired_browser_send_does_not_resume_after_a_late_host_settlement() {
     let (packet, record, offset, bytes) = decode_data_payload(&payload);
     assert_eq!(
         (packet.sequence(), record, offset, bytes),
-        (1, 1, 0, b"fresh".as_slice())
+        (1, 1, true, b"fresh".as_slice())
     );
 }
 

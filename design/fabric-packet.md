@@ -1,7 +1,7 @@
 # Fabric and Link wire boundaries
 
 A `FabricPacket` is an in-memory image, not a wire format. It holds a profile,
-marker, low 32 bits of the source position, sampling timestamp, ordered extension
+marker, 48-bit source position, sampling timestamp, ordered extension
 values and opaque payload bytes. The publication owns the extended position.
 The installed output owns the projected sequence, SSRC and payload type.
 
@@ -14,8 +14,11 @@ two-byte sequence on repairable primaries. RTX has a separate sequence space.
 The [wire vectors](../crates/pulsebeam-core/src/fabric/wan/tests.rs) pin the
 layout. Passing them does not establish association authority or DD context.
 
-The marker is profile-specific. Topic endpoints interpret it as the end
-of a message. Fabric does not decode fragments or exchange receipts.
+Application messages use the same DD frames and RTP recovery as media.
+A receiver MUST NOT infer completeness from the marker or sampling timestamp.
+It needs the DD boundaries, contiguous original positions within the frame
+and satisfied dependencies. A separate message sequence or byte offset would
+duplicate these coordinates. Relays do not assemble messages.
 
 ## Forwarding evidence
 

@@ -25,7 +25,7 @@ const PT: u8 = 107;
 fn setup(at: Instant) -> (Bindings, Agent, ResourceControl) {
     let capability = DirectionCapabilities {
         rtp: wire::RtpCapabilities {
-            header_extensions: vec![MID_EXTENSION.into()],
+            header_extensions: vec![MID_EXTENSION.into(), pulsebeam_core::dd::WEBRTC_URI.into()],
             rtcp_modes: vec![wire::RtcpMode::ReducedSize.into()],
             ..Default::default()
         },
@@ -44,10 +44,16 @@ fn setup(at: Instant) -> (Bindings, Agent, ResourceControl) {
         },
         payload_type: PT,
         rtx_payload_type: Some(PT + 1),
-        header_extensions: vec![wire::RtpHeaderExtensionParameters {
-            id: 3,
-            uri: MID_EXTENSION.into(),
-        }],
+        header_extensions: vec![
+            wire::RtpHeaderExtensionParameters {
+                id: 3,
+                uri: MID_EXTENSION.into(),
+            },
+            wire::RtpHeaderExtensionParameters {
+                id: 4,
+                uri: pulsebeam_core::dd::WEBRTC_URI.into(),
+            },
+        ],
         extension_form: ExtensionForm::OneByte,
         rtcp_mode: wire::RtcpMode::ReducedSize,
         feedback: capability.opaque.first().unwrap().feedback.clone(),
@@ -532,7 +538,10 @@ fn resource_gone_fences_pending_input_and_partial_assembly() {
                     marker: false,
                 },
                 payload: packet.payload.to_vec().into(),
-                extensions: Vec::new(),
+                extensions: vec![RtpExtension {
+                    uri: pulsebeam_core::dd::WEBRTC_URI.into(),
+                    value: packet.descriptor.clone().into(),
+                }],
             },
         },
     };
@@ -607,7 +616,7 @@ fn resource_gone_fences_pending_input_and_partial_assembly() {
         );
     }
     let mut receiver = message::Receiver::new(
-        message::ByteStream::new(actual.primary, PT, 120).unwrap(),
+        message::ByteStream::from_payload_budget(actual.primary, PT, 108).unwrap(),
         bindings
             .live(resource)
             .unwrap()
@@ -624,6 +633,7 @@ fn resource_gone_fences_pending_input_and_partial_assembly() {
             primary.packet.position,
             primary.packet.header,
             &primary.packet.payload,
+            primary.descriptor().unwrap(),
         )
         .unwrap();
     let header = primary.packet.header;

@@ -223,12 +223,12 @@ fn registration_churn_does_not_reduce_admitted_units() {
         track_id: "state".into(),
         delivery: DataDelivery::Unreliable,
     };
-    agent.send_data(spec, vec![7; 1037]).unwrap();
+    agent.send_data(spec, vec![7; 783]).unwrap();
     let (operation, channel, bytes) = next_data_record(&mut agent);
     assert_eq!(channel, control::data_channel(&publication));
     let (_, first, offset, bytes) = decode_data_payload(&bytes);
-    assert_eq!(offset, 0);
-    assert_eq!(bytes, [7; 1036]);
+    assert!(offset);
+    assert_eq!(bytes, [7; 782]);
     for (revision, publishers) in [
         (2, Vec::new()),
         (3, vec![publisher("state", DataDelivery::Unreliable)]),
@@ -251,7 +251,7 @@ fn registration_churn_does_not_reduce_admitted_units() {
     let (_, second, offset, bytes) = decode_data_payload(&bytes);
     assert_eq!(bytes, [7]);
     assert_eq!(second, first);
-    assert_eq!(offset, 1036);
+    assert!(!offset);
     acknowledge_send(&mut agent, generation, channel, operation);
     assert!(
         agent

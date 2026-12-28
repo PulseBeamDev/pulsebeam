@@ -82,6 +82,13 @@ impl<S: Eq, P: AsRef<[u8]>, T: ArrivalTime> Assembler<S, P, T> {
         Discontinuity::Gap
     }
 
+    /// The ordered owner has settled the previous unit, including any
+    /// skipped suffix. A fresh start must supply its own DD structure.
+    pub(crate) fn restart(&mut self) {
+        self.position = None;
+        self.discard();
+    }
+
     fn discard(&mut self) {
         self.partial = None;
         self.reader.reset();

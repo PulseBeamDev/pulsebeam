@@ -155,6 +155,7 @@ impl Received {
                         packet.position,
                         packet.header,
                         &packet.payload,
+                        primary.descriptor().unwrap_or_default(),
                     )
                     .map_err(|err| format!("browser topic: {err:?}"))?;
             }

@@ -13,7 +13,7 @@ use pulsebeam_agent_lite::{
     bindings::{Bindings, MediaScope, RtpPayload, WriteError},
     jitter, message, udp,
 };
-use pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
+use pulsebeam_core::fabric::MAX_CLIENT_RTP_BYTES;
 use pulsebeam_proto::state::{
     self as wire, control_intent::Action, control_result::Outcome, datagram,
 };
@@ -798,6 +798,7 @@ async fn verify_byte_record(
                         packet.position,
                         packet.header,
                         &packet.payload,
+                        primary.descriptor().unwrap_or_default(),
                     )
                     .err()
             })? {
@@ -1037,7 +1038,7 @@ async fn verify_opus(
         };
         let sender = tx.client.bindings_mut()?.sender(source.scope);
         let limit = sender.payload_budget(&[]).context("no raw budget")?;
-        let cap = usize::from(MAX_UDP_PAYLOAD_BYTES) - limit + DATA.len();
+        let cap = MAX_CLIENT_RTP_BYTES - limit + DATA.len();
         let suffix = sender
             .with_udp_limit(cap)
             .submit_slice(Instant::now().into(), seed)?

@@ -206,6 +206,17 @@ enum VideoAssembly {
 }
 
 impl VideoAssembly {
+    fn unfinished(&self) -> Option<(u32, u64)> {
+        match self {
+            Self::H264(video) => video
+                .frame
+                .as_ref()
+                .map(|f| (f.timestamp, f.first_sequence)),
+            Self::Vp8(video) | Self::Vp9(video) => video.unfinished(),
+            Self::Av1(video) => video.unfinished(),
+        }
+    }
+
     fn lose(&mut self) {
         match self {
             Self::H264(video) => video.lose(),
@@ -367,17 +378,36 @@ impl<S: Copy + Eq> Depacketizer<S> {
             };
         let dependency = read_dependency(&mut self.dd, packet.descriptor);
         let unit = match &mut self.video {
-            Some(video) => match video.push(&packet, dependency) {
-                Ok(Some(parts)) => parts,
-                Ok(None) => return Ok(None),
-                Err((cause, first_sequence)) => {
+            Some(video) => {
+                // A sender can cancel an unissued tail without a sequence gap.
+                // Report the old loss, but keep a verified new fragment in flight.
+                if let Some((timestamp, first)) = video.unfinished()
+                    && timestamp != packet.timestamp
+                    && !packet.marker
+                {
+                    video.lose();
+                    let end = match video.push(&packet, dependency) {
+                        Ok(None) => packet.sequence,
+                        _ => packet.sequence.saturating_add(1),
+                    };
                     return Ok(Some(Event::Discontinuity(Discontinuity {
                         source,
-                        sequence: first_sequence..packet.sequence.saturating_add(1),
-                        cause,
+                        sequence: first..end,
+                        cause: Cause::MissingBoundary,
                     })));
                 }
-            },
+                match video.push(&packet, dependency) {
+                    Ok(Some(parts)) => parts,
+                    Ok(None) => return Ok(None),
+                    Err((cause, first_sequence)) => {
+                        return Ok(Some(Event::Discontinuity(Discontinuity {
+                            source,
+                            sequence: first_sequence..packet.sequence.saturating_add(1),
+                            cause,
+                        })));
+                    }
+                }
+            }
             None if packet.payload.is_empty() => {
                 return Ok(Some(Event::Discontinuity(Discontinuity {
                     source,
@@ -441,6 +471,7 @@ impl Video {
         }
         if self.seeking {
             if declared_start
+                || h264::starts_with_aud(packet.payload)
                 || h264::classify(packet.payload).sps()
                 || self
                     .discarded_timestamp

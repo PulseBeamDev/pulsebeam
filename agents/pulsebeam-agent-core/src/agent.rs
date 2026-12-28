@@ -1139,7 +1139,7 @@ impl Agent {
         sender.enqueue(payload, now).map_err(|error| {
             match error {
                 SendRefused::Busy => TopicError::SendQueueFull(publisher.topic.clone()),
-                SendRefused::Exhausted => TopicError::SequenceExhausted(publisher.topic.clone()),
+                SendRefused::Empty => TopicError::MalformedMessage,
                 SendRefused::TooLarge => TopicError::PayloadTooLarge {
                     actual,
                     maximum: crate::MAX_TOPIC_PAYLOAD_BYTES,

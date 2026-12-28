@@ -129,6 +129,12 @@ pub enum Output<S, P, T = Duration> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct ClockWentBackwards;
 
+struct Queued<S, P, T> {
+    playout: T,
+    suffix: bool,
+    input: Input<S, P, T>,
+}
+
 struct ProvisionalStart<T> {
     first: u64,
     until: T,
@@ -140,7 +146,7 @@ struct ProvisionalStart<T> {
 pub struct Buffer<S, P, T = Duration> {
     source: S,
     limits: Limits,
-    queue: Pending<T, (T, Input<S, P, T>)>,
+    queue: Pending<T, Queued<S, P, T>>,
     provisional: Option<ProvisionalStart<T>>,
     clock: Option<T>,
     timestamp: Option<u64>,
@@ -233,7 +239,7 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
         now: T,
         input: Input<S, P, T>,
         outer: Usage,
-        defer_origin: bool,
+        suffix: bool,
         policy: impl FnOnce(&Input<S, P, T>, T) -> (T, T),
     ) -> Push<S, P, T> {
         let (sequence, expiry) = match self.classify(now, &input) {
@@ -246,31 +252,47 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
             sequence,
             expiry,
             input.retained_bytes.get(),
-            (playout, input),
+            Queued {
+                playout,
+                suffix,
+                input,
+            },
             outer,
         ) {
             Ok(displaced) => displaced,
-            Err((_, input)) => {
+            Err(Queued { input, .. }) => {
                 return Push::Rejected {
                     input,
                     reason: Rejected::Capacity,
                 };
             }
         };
-        if defer_origin && cold && now < expiry {
+        if suffix && cold && now < expiry {
             self.provisional = Some(ProvisionalStart {
                 first: sequence,
                 until: expiry,
             });
         }
-        displaced.map_or(Push::Queued, |(_, input)| Push::Evicted(input))
+        displaced.map_or(Push::Queued, |item| Push::Evicted(item.input))
     }
 
-    /// Drop buffered work before a newly queued boundary. A Latest consumer
-    /// does not need to settle gaps in records superseded by this boundary.
-    pub(crate) fn supersede_before(&mut self, sequence: u64) {
-        self.queue.advance_to(sequence);
+    /// Latest readers do not settle gaps before the new record boundary.
+    pub(crate) fn push_latest(&mut self, now: T, input: Input<S, P, T>) -> Result<(), Rejected> {
+        let (sequence, expiry) = self.classify(now, &input)?;
+        self.queue
+            .insert_superseding(
+                sequence,
+                expiry,
+                input.retained_bytes.get(),
+                Queued {
+                    playout: input.arrived_at,
+                    suffix: false,
+                    input,
+                },
+            )
+            .map_err(|_| Rejected::Capacity)?;
         self.provisional = None;
+        Ok(())
     }
 
     pub(crate) fn confirm_prefix(&mut self, sequence: u64) {
@@ -319,14 +341,14 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
         if let Some(start) = &self.provisional {
             return Some(start.until);
         }
-        if self.distance_exceeded(next) {
+        if next < self.reorder_floor()? {
             return Some(clock);
         }
         let earliest = self.queue.deadline()?;
         Some(
             self.queue
                 .head()
-                .map_or(earliest, |(at, _)| (*at).min(earliest))
+                .map_or(earliest, |item| item.playout.min(earliest))
                 .max(clock),
         )
     }
@@ -347,7 +369,7 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
         if self.deadline().is_some_and(|due| now < due) {
             return Ok(None);
         }
-        if let Some((_, input)) = self.queue.release() {
+        if let Some(Queued { input, .. }) = self.queue.release() {
             let timestamp = self.timestamp.map_or_else(
                 || Some(u64::from(input.timestamp)),
                 |anchor| extend_u32(input.timestamp, anchor).ok(),
@@ -381,24 +403,31 @@ impl<S: Eq, P, T: ArrivalTime> Buffer<S, P, T> {
 
     fn pending_gap(&self, now: T) -> Option<(Range<u64>, GapReason)> {
         let next = self.next_position()?;
-        let first = self.queue.first()?;
+        let (first, packet) = self.queue.first_entry()?;
         if next >= first {
             return None;
         }
-        let reason = if self.distance_exceeded(next) {
-            GapReason::ReorderLimit
-        } else if self.queue.deadline().is_some_and(|at| at <= now) {
-            GapReason::Deadline
-        } else {
-            return None;
-        };
-        Some((next..first, reason))
+        let expired = self.queue.deadline()? <= now;
+        let floor = self.reorder_floor()?;
+        if next < floor {
+            // A missing earlier record can put a marker beyond the reorder
+            // limit while its own prefix is still repairable.
+            let end = if packet.suffix && !expired {
+                first.min(floor)
+            } else {
+                first
+            };
+            return Some((next..end, GapReason::ReorderLimit));
+        }
+        expired.then_some((next..first, GapReason::Deadline))
     }
 
-    fn distance_exceeded(&self, next: u64) -> bool {
-        self.queue
-            .last()
-            .is_some_and(|last| last.saturating_sub(next) > u64::from(self.limits.reorder))
+    fn reorder_floor(&self) -> Option<u64> {
+        Some(
+            self.queue
+                .last()?
+                .saturating_sub(u64::from(self.limits.reorder)),
+        )
     }
 }
 

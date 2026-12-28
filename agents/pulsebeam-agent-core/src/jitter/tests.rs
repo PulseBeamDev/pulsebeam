@@ -236,6 +236,47 @@ fn capacity_and_outer_budget_allow_at_most_one_nearer_replacement() {
 }
 
 #[test]
+fn suffix_after_a_distant_gap_keeps_only_the_unexpired_reorder_window() {
+    let mut b = Buffer::new(1, limits(3, 4, 32));
+    queued(&mut b, ORIGIN, 200);
+    take(&mut b, ORIGIN);
+    let tail = 1_u64 << 40;
+    assert!(matches!(
+        b.push_waiting_for_prefix(ORIGIN, packet(1, tail, 0, ORIGIN, 4)),
+        Push::Queued
+    ));
+    let floor = tail - 3;
+    assert!(matches!(
+        b.poll(ORIGIN).unwrap(),
+        Some(Output::Gap { sequence, reason: GapReason::ReorderLimit }) if sequence == (201..floor)
+    ));
+    let early = time(ORIGIN, 9);
+    assert!(b.poll(early).unwrap().is_none());
+    assert_eq!(
+        b.usage(),
+        Usage {
+            packets: 1,
+            bytes: 4
+        }
+    );
+    let due = time(ORIGIN, 10);
+    assert_eq!(b.deadline(), Some(due));
+    assert!(matches!(
+        b.push(due, packet(1, floor, 0, due, 4)),
+        Push::Rejected {
+            reason: Rejected::Late,
+            ..
+        }
+    ));
+    assert!(matches!(
+        b.poll(due).unwrap(),
+        Some(Output::Gap { sequence, reason: GapReason::Deadline }) if sequence == (floor..tail)
+    ));
+    assert_eq!(take(&mut b, due).0, tail);
+    assert_eq!(b.deadline(), None);
+}
+
+#[test]
 fn distant_gaps_take_one_event_and_source_replacement_fences_old_input() {
     let now = ORIGIN;
     let mut b = Buffer::new(1, limits(3, 4, 32));

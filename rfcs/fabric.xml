@@ -1500,7 +1500,7 @@ offset   size   purpose
               <td>98</td>
               <td>101</td>
               <td>90000</td>
-              <td>Opaque application datagram</td>
+              <td>Opaque application data</td>
             </tr>
             <tr>
               <td>102</td>
@@ -1553,11 +1553,18 @@ offset   size   purpose
           PTs. A change of row requires a new P.</t>
         <t>The RTX column gives the unique associated payload type mapping in each row. All
           rows use the same forwarding, congestion and repair rules. The publishing edge
-          applies the primary format's marker semantics. For opaque data it carries
-          exactly one nonempty application datagram verbatim, sets marker to one and
-          timestamps it at admission on a monotonic 90 kHz clock with a random initial
-          offset. Multiple originals may share a timestamp. Fragmentation and message
-          ordering are outside this profile.</t>
+          applies the primary format's marker semantics. For opaque data without a
+          descriptor, carry one nonempty application datagram verbatim, set marker to
+          one and timestamp it at admission on a monotonic 90 kHz clock with a random
+          initial offset. Multiple originals may share a timestamp.</t>
+        <t>A fragmented application message MUST use DD on every packet. Map one
+          message to one frame. Preserve its sampling timestamp across all fragments
+          and set the RTP marker only on the final fragment. DD identifies the frame,
+          its start, end and dependencies. The payload is the corresponding slice of
+          application bytes without additional framing. The receiving edge MUST
+          establish contiguous original positions from start through end and verify
+          the dependencies before committing a message. Neither a timestamp change
+          nor a marker alone proves completeness.</t>
         <t>Rate, active targets and resolution may change within P if the profile,
           source sequence, clock, target count, order and meanings remain stable and
           <xref target="dd-reuse"/> permits the resulting structure. Check client
@@ -1641,7 +1648,7 @@ offset   size   purpose
       </section>
       <section anchor="common-dd">
         <name>Optional dependency metadata for every payload</name>
-        <t>Use the Dependency Descriptor syntax in Appendix A.8.2 of <xref target="AV1"/>. Its application to other payload formats here is a PulseBeam convention. A dependency unit is one encoded picture, one complete audio packet or one application datagram in the defined mappings. A codec-specific binding may group several contiguous primary packets into one unit and identifies its boundaries. A frame number denotes this unit in DD. It is neither the publication packet position nor the transmission sequence.</t>
+        <t>Use the Dependency Descriptor syntax in Appendix A.8.2 of <xref target="AV1"/>. Its application to other payload formats here is a PulseBeam convention. A dependency unit is one encoded picture, one complete audio packet or one application message in the defined mappings. A codec-specific binding may group several contiguous primary packets into one unit and identifies its boundaries. A frame number denotes this unit in DD. It is neither the publication packet position nor the transmission sequence.</t>
         <t>For a described unit, the publishing edge includes ID 2 on each fragment. Set
           the start and end indications according to unit boundaries, both on a
           single-packet unit. Use a common frame number, target interpretation and
@@ -1662,7 +1669,7 @@ offset   size   purpose
           A data update can depend on a snapshot. A subscriber missing the prerequisite
           can receive a later independent unit while withholding an unusable continuation.
           No relay reconstructs audio, interprets updates or maintains the template.</t>
-        <t>No structure is carried in Declare. An application datagram with no
+        <t>No structure is carried in Declare. An unfragmented application datagram with no
           inter-message dependencies needs no descriptor. Omission on one packet never
           authorizes use of stale metadata for another publication.</t>
       </section>

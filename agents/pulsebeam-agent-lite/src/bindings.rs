@@ -214,6 +214,14 @@ pub struct Primary<'a> {
 }
 
 impl Primary<'_> {
+    pub fn descriptor(&self) -> Option<&[u8]> {
+        self.packet
+            .extensions
+            .iter()
+            .find(|ext| ext.uri.as_ref() == pulsebeam_core::dd::WEBRTC_URI)
+            .map(|ext| ext.value.as_ref())
+    }
+
     /// Optional ordered delivery. Reading the primary directly is arrival order
     /// and does not construct an input or allocate a queue.
     pub fn jitter_input(&self) -> jitter::Input<MediaScope, RtpPacket, Instant> {
@@ -350,15 +358,22 @@ impl<'a> Sender<'a> {
         elapsed: Duration,
         sender: &mut message::Sender,
     ) -> Result<message::SendStep, WriteError> {
-        let budget = self.payload_budget(&[]).ok_or(WriteError::InvalidState)?;
+        let mut descriptor = RtpExtension {
+            uri: pulsebeam_core::dd::WEBRTC_URI.into(),
+            value: vec![0; message::MAX_DESCRIPTOR_BYTES].into(),
+        };
+        let budget = self
+            .payload_budget(std::slice::from_ref(&descriptor))
+            .ok_or(WriteError::InvalidState)?;
         sender.try_send(elapsed, budget, |fragment| {
+            descriptor.value = fragment.descriptor.into();
             self.submit(
                 at,
                 RtpPayload {
                     timestamp: fragment.timestamp,
                     marker: fragment.marker,
                     payload: fragment.payload.into(),
-                    extensions: Vec::new(),
+                    extensions: vec![descriptor],
                 },
             )
             .map_err(|rejected| rejected.reason)
@@ -864,7 +879,7 @@ impl Bindings {
             }
             // Before the first write RTC has no committed output scope. The primary
             // is reserved for this generation even after its installation retires.
-            Event::KeyframeRequested { ssrc } => {
+            Event::KeyframeRequested { ssrc, .. } => {
                 let live = self.live(*self.by_primary.get(ssrc)?)?;
                 live.publication_refresh().map(Feedback::Refresh)
             }
@@ -920,7 +935,8 @@ impl Bindings {
         Sender {
             rtc: &mut self.session.rtc,
             installed,
-            max_udp_bytes: MAX_UDP_PAYLOAD_BYTES.into(),
+            // A preserved primary must fit the receiving client leg too.
+            max_udp_bytes: pulsebeam_core::fabric::MAX_CLIENT_RTP_BYTES,
         }
     }
 

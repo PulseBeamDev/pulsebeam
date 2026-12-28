@@ -1,61 +1,93 @@
-//! Optional messages over normalized primary packets. Each installation owns
-//! its own message sequence, reorder window and bounded assembly. Other packet
-//! consumers do not require or interpret this framing.
-
-mod wire;
-use wire::{Assembler, Fragment, HEADER_BYTES};
-pub use wire::{Assembly, MAX_BYTES, Record};
+//! Application messages are independent DD frames. The carrier owns RTP
+//! sequence numbers, delivery order and repair.
 
 use std::{num::NonZeroUsize, time::Duration};
 
-use pulsebeam_core::rtp_wire::{
-    ChannelPacket, PrimaryError, PrimaryRtp, RTP_HEADER_BYTES, RtpHeader,
+use pulsebeam_core::{
+    dd::{
+        self, DependencyDescriptor, DependencyDescriptorWriter, FrameDependencyTemplate,
+        TemplateDependencyStructure,
+    },
+    rtp_wire::{ChannelPacket, PrimaryError, PrimaryRtp, RtpHeader},
 };
+use pulsebeam_proto::data_endpoint::{SCTP_ACT_ID, SCTP_DD_ID};
 
 use crate::{
     DataDelivery,
+    assembly::Assembler,
     jitter::{self, Buffer, ClockWentBackwards, Input, Limits, Output, Push},
 };
 
-/// Exact primary SSRC and payload type, with the effective RTP payload ceiling.
+pub const MAX_BYTES: usize = 65_536;
+pub const MAX_DESCRIPTOR_BYTES: usize = 8;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Record {
+    /// Extended DD frame number in this installation.
+    pub sequence: u64,
+    pub timestamp: u32,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Assembly {
+    pub gap: Option<std::ops::RangeInclusive<u64>>,
+    pub record: Option<Record>,
+}
+
 #[derive(Clone, Copy)]
-pub struct ByteStream(PrimaryRtp);
+pub struct ByteStream(PrimaryRtp, usize);
 
 impl ByteStream {
-    /// Construct from the plaintext datagram budget of a bare RTP carrier.
     pub fn new(ssrc: u32, payload_type: u8, plaintext_bytes: u16) -> Option<Self> {
-        Self::from_rtp(PrimaryRtp::new(ssrc, payload_type, plaintext_bytes)?)
+        Self::from_rtp(
+            PrimaryRtp::new(ssrc, payload_type, plaintext_bytes)?
+                .with_metadata(SCTP_DD_ID, SCTP_ACT_ID)?,
+        )
     }
 
     pub fn from_rtp(wire: PrimaryRtp) -> Option<Self> {
-        (wire.payload_budget() > HEADER_BYTES).then_some(Self(wire))
+        let dd = [0; MAX_DESCRIPTOR_BYTES];
+        let overhead = wire
+            .layout(ChannelPacket {
+                descriptor: Some(&dd),
+                ..Default::default()
+            })?
+            .wire_bytes();
+        // A portable topic can cross a leg that attaches a full DD structure.
+        let portable = pulsebeam_core::rtp_wire::channel::projected_payload_budget(
+            pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES,
+            true,
+            None,
+        )?;
+        let payload = wire.wire_budget().checked_sub(overhead)?.min(portable);
+        (payload > 0).then_some(Self(wire, payload))
     }
 
-    /// Construct from an installed primary's effective payload budget, after
-    /// the carrier accounts for RTP headers, extensions, protection and RTX.
-    /// The budget includes the byte-record fragment header.
+    /// The installed RTP writer already accounted for DD, protection and RTX.
     pub fn from_payload_budget(ssrc: u32, payload_type: u8, payload_bytes: usize) -> Option<Self> {
-        let bare_bytes = u16::try_from(payload_bytes.checked_add(RTP_HEADER_BYTES)?).ok()?;
-        Self::new(ssrc, payload_type, bare_bytes)
+        let wire = PrimaryRtp::new(ssrc, payload_type, u16::MAX)?;
+        (payload_bytes > 0 && payload_bytes <= wire.payload_budget())
+            .then_some(Self(wire, payload_bytes))
     }
 
     pub fn payload_budget(self) -> usize {
-        self.0.payload_budget()
+        self.1
     }
 }
 
-/// One admitted message per publication. The carrier owns pacing, RTP
-/// sequence and identity. Recompute the payload budget before each attempt.
+#[derive(Default)]
 pub struct Sender {
-    next_record: Option<u64>,
+    next_frame: u16,
     record: Option<Outgoing>,
+    writer: DependencyDescriptorWriter,
 }
 
 struct Outgoing {
-    id: u64,
+    frame: u16,
     timestamp: u32,
     bytes: Vec<u8>,
-    offset: usize,
+    cursor: usize,
     expires: Duration,
 }
 
@@ -63,7 +95,7 @@ struct Outgoing {
 pub enum SendRefused {
     TooLarge,
     Busy,
-    Exhausted,
+    Empty,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,15 +109,32 @@ pub enum SendStep {
 pub struct SendPacket {
     pub timestamp: u32,
     pub marker: bool,
+    pub descriptor: Vec<u8>,
     pub payload: Vec<u8>,
 }
 
-impl Default for Sender {
-    fn default() -> Self {
-        Self {
-            next_record: Some(0),
-            record: None,
-        }
+pub(crate) fn descriptor(
+    frame_number: u16,
+    start_of_frame: bool,
+    end_of_frame: bool,
+) -> DependencyDescriptor {
+    let mut row = FrameDependencyTemplate::default();
+    row.dtis.push(dd::DecodeTargetIndication::Switch);
+    let attached_structure = start_of_frame.then(|| {
+        let mut structure = Box::new(TemplateDependencyStructure {
+            decode_target_count: 1,
+            ..Default::default()
+        });
+        structure.templates.push(row.clone());
+        structure
+    });
+    DependencyDescriptor {
+        frame_number,
+        start_of_frame,
+        end_of_frame,
+        attached_structure,
+        frame_dependencies: row,
+        ..Default::default()
     }
 }
 
@@ -97,49 +146,33 @@ impl Sender {
         expires: Duration,
     ) -> Result<(), SendRefused> {
         self.expire(sampled_at);
+        if bytes.is_empty() {
+            return Err(SendRefused::Empty);
+        }
         if bytes.len() > MAX_BYTES {
             return Err(SendRefused::TooLarge);
         }
         if self.record.is_some() {
             return Err(SendRefused::Busy);
         }
-        let id = self.next_record.ok_or(SendRefused::Exhausted)?;
-        self.next_record = id.checked_add(1);
-        // 90 kHz RTP sampling time, modulo the wire timestamp space.
         let ticks = sampled_at.as_nanos().saturating_mul(9) / 100_000;
         let timestamp = u32::try_from(ticks & u128::from(u32::MAX)).unwrap_or_default();
         self.record = Some(Outgoing {
-            id,
+            frame: self.next_frame,
             timestamp,
             bytes,
-            offset: 0,
+            cursor: 0,
             expires,
         });
+        self.next_frame = self.next_frame.wrapping_add(1);
         Ok(())
     }
 
-    /// Attempt one fragment. Only local acceptance advances the cursor.
-    /// A refusal leaves the entire unsent suffix in place, not a second packet queue.
     pub fn try_send<E>(
         &mut self,
         now: Duration,
         budget: usize,
         submit: impl FnOnce(SendPacket) -> Result<(), E>,
-    ) -> Result<SendStep, E> {
-        self.try_fragment(now, budget, |timestamp, fragment| {
-            submit(SendPacket {
-                timestamp,
-                marker: fragment.marker(),
-                payload: fragment.encode(),
-            })
-        })
-    }
-
-    fn try_fragment<E>(
-        &mut self,
-        now: Duration,
-        budget: usize,
-        submit: impl FnOnce(u32, &Fragment<'_>) -> Result<(), E>,
     ) -> Result<SendStep, E> {
         let Some(record) = self.record.as_mut() else {
             return Ok(SendStep::Idle);
@@ -148,15 +181,30 @@ impl Sender {
             self.discard();
             return Ok(SendStep::Expired);
         }
-        let Some(fragment) = Fragment::at(record.id, &record.bytes, record.offset, budget) else {
+        let end = record.cursor.saturating_add(budget).min(record.bytes.len());
+        let marker = end == record.bytes.len();
+        let Some(payload) = record
+            .bytes
+            .get(record.cursor..end)
+            .filter(|bytes| !bytes.is_empty())
+        else {
             return Ok(SendStep::TooSmall);
         };
-        let marker = fragment.marker();
-        submit(record.timestamp, &fragment)?;
+        let dd = descriptor(record.frame, record.cursor == 0, marker);
+        let mut raw = [0; MAX_DESCRIPTOR_BYTES];
+        let Ok(size) = self.writer.write(&dd, &mut raw) else {
+            return Ok(SendStep::TooSmall);
+        };
+        submit(SendPacket {
+            timestamp: record.timestamp,
+            marker,
+            descriptor: raw.into_iter().take(size).collect(),
+            payload: payload.to_vec(),
+        })?;
         if marker {
             self.record = None;
         } else {
-            record.offset = fragment.end();
+            record.cursor = end;
         }
         Ok(SendStep::Admitted { marker })
     }
@@ -167,25 +215,24 @@ impl Sender {
         stream: ByteStream,
         sequence: &mut u16,
     ) -> Option<Vec<u8>> {
-        let mut packet = Vec::new();
+        let mut packet = Vec::with_capacity(stream.0.wire_budget());
         let sent = self
-            .try_fragment(now, stream.payload_budget(), |timestamp, fragment| {
-                packet.reserve(stream.0.wire_budget());
+            .try_send(now, stream.payload_budget(), |fragment| {
                 stream
                     .0
                     .write(
                         ChannelPacket {
                             sequence: *sequence,
-                            timestamp,
-                            marker: fragment.marker(),
+                            timestamp: fragment.timestamp,
+                            marker: fragment.marker,
+                            descriptor: Some(&fragment.descriptor),
+                            payload: &fragment.payload,
                             ..Default::default()
                         },
                         &mut packet,
                     )
                     .then_some(())
-                    .ok_or(())?;
-                fragment.append_to(&mut packet);
-                Ok::<_, ()>(())
+                    .ok_or(())
             })
             .ok()?;
         if !matches!(sent, SendStep::Admitted { .. }) {
@@ -228,18 +275,21 @@ pub enum Step {
 
 struct OrderedFragment {
     marker: bool,
+    descriptor: Box<[u8]>,
     payload: Box<[u8]>,
 }
 
-/// One bounded reorder window and assembly per installed receive lifetime.
-/// A shared receiver preserves gaps for individual readers.
 pub struct Receiver {
     stream: ByteStream,
+    live: Option<ReceiveState>,
+}
+
+struct ReceiveState {
+    mode: DataDelivery,
     order: Buffer<(), OrderedFragment>,
-    assembly: Assembler,
-    mode: Option<DataDelivery>,
-    assembly_lifetime: Duration,
-    assembly_deadline: Option<Duration>,
+    assembly: Assembler<(), Box<[u8]>>,
+    next_frame: Option<u64>,
+    pending: Option<u64>,
 }
 
 impl Receiver {
@@ -251,24 +301,33 @@ impl Receiver {
     ) -> Self {
         Self {
             stream,
-            order: Buffer::new((), limits),
-            assembly: Assembler::default(),
-            mode: Some(mode),
-            assembly_lifetime,
-            assembly_deadline: None,
+            live: Some(ReceiveState {
+                mode,
+                order: Buffer::new((), limits),
+                assembly: Assembler::new(
+                    (),
+                    jitter::Usage {
+                        packets: 128,
+                        bytes: MAX_BYTES,
+                    },
+                    assembly_lifetime,
+                ),
+                next_frame: None,
+                pending: None,
+            }),
         }
     }
 
     /// Only supersede a missing prefix if every current reader wants latest.
     /// Reliable failure belongs to each reader, not to their shared channel.
     pub(crate) fn share(&mut self, mode: DataDelivery, gap_delay: Duration) {
-        if self.mode.is_some() {
-            self.order.set_gap_delay(gap_delay);
-            self.mode = Some(if mode == DataDelivery::Latest {
+        if let Some(live) = &mut self.live {
+            live.order.set_gap_delay(gap_delay);
+            live.mode = if mode == DataDelivery::Latest {
                 mode
             } else {
                 DataDelivery::Unreliable
-            });
+            };
         }
     }
 
@@ -291,13 +350,17 @@ impl Receiver {
         arrived_at: Duration,
         packet: ChannelPacket<'_>,
     ) -> Result<(), Refused> {
-        let position = match self.order.next_position() {
+        let live = self.live.as_ref().ok_or(Refused::Closed)?;
+        let position = match live.order.next_position() {
             Some(next) => pulsebeam_core::rtp_serial::extend_u16(packet.sequence, next)
                 .map_err(|error| Refused::Ordering(jitter::Rejected::Sequence(error)))?,
             None => {
                 // A cold suffix can precede the prefix on the wire across a wrap.
-                let suffix = Fragment::read(packet.marker, packet.payload)
-                    .is_some_and(|fragment| !fragment.starts_record());
+
+                let suffix = packet
+                    .descriptor
+                    .and_then(|raw| dd::read_mandatory(raw).ok())
+                    .is_some_and(|dd| !dd.start_of_frame);
                 u64::from(packet.sequence) | if suffix { 1 << 16 } else { 0 }
             }
         };
@@ -307,13 +370,10 @@ impl Receiver {
             position,
             self.stream.0.header(packet),
             packet.payload,
+            packet.descriptor.ok_or(Refused::Wire)?,
         )
     }
 
-    /// Accept parsed primary RTP for this receiver's installed lifetime. The
-    /// carrier must verify that lifetime and normalize any RTX before calling.
-    /// The stage checks the primary SSRC, PT and effective payload ceiling
-    /// before the packet can affect the reorder window.
     pub fn push_primary(
         &mut self,
         now: Duration,
@@ -321,8 +381,9 @@ impl Receiver {
         sequence: u64,
         header: RtpHeader,
         payload: &[u8],
+        descriptor: &[u8],
     ) -> Result<(), Refused> {
-        let mode = self.mode.ok_or(Refused::Closed)?;
+        let live = self.live.as_mut().ok_or(Refused::Closed)?;
         if !self
             .stream
             .0
@@ -335,9 +396,12 @@ impl Receiver {
         {
             return Err(Refused::Wire);
         }
+
+        let mandatory = dd::read_mandatory(descriptor).map_err(|_| Refused::Wire)?;
+        if descriptor.len() > dd::MAX_DD_LEN || mandatory.end_of_frame != header.marker {
+            return Err(Refused::Wire);
+        }
         let retained_bytes = NonZeroUsize::new(payload.len()).ok_or(Refused::Wire)?;
-        let prefix =
-            Fragment::read(header.marker, payload).map(|fragment| fragment.starts_record());
         let input = Input {
             source: (),
             sequence,
@@ -346,22 +410,25 @@ impl Receiver {
             retained_bytes,
             packet: OrderedFragment {
                 marker: header.marker,
+                descriptor: descriptor.into(),
                 payload: payload.into(),
             },
         };
-        let push = if prefix == Some(false) {
-            self.order.push_waiting_for_prefix(now, input)
+        if mandatory.start_of_frame && live.mode == DataDelivery::Latest {
+            return live
+                .order
+                .push_latest(now, input)
+                .map_err(Refused::Ordering);
+        }
+        let push = if !mandatory.start_of_frame {
+            live.order.push_waiting_for_prefix(now, input)
         } else {
-            self.order.push(now, input)
+            live.order.push(now, input)
         };
         match push {
             Push::Queued | Push::Evicted(_) => {
-                if prefix == Some(true) {
-                    if mode == DataDelivery::Latest {
-                        self.order.supersede_before(sequence);
-                    } else {
-                        self.order.confirm_prefix(sequence);
-                    }
+                if mandatory.start_of_frame {
+                    live.order.confirm_prefix(sequence);
                 }
                 Ok(())
             }
@@ -370,61 +437,131 @@ impl Receiver {
     }
 
     pub fn deadline(&self) -> Option<Duration> {
-        self.order
+        let live = self.live.as_ref()?;
+        live.order
             .deadline()
             .into_iter()
-            .chain(self.assembly_deadline)
+            .chain(live.assembly.deadline())
             .min()
     }
 
     pub fn poll(&mut self, now: Duration) -> Result<Step, ClockWentBackwards> {
-        let Some(mode) = self.mode else {
+        let Some(live) = &mut self.live else {
             return Ok(Step::Pending);
         };
-        let mut release = if self
-            .assembly_deadline
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.order.advance_clock(now)?;
-            self.assembly_deadline = None;
-            self.assembly.expire()
-        } else {
-            match self.order.poll(now)? {
-                None => return Ok(Step::Pending),
-                // A projected packet hole alone cannot name a missing message.
-                // The next released offset, message ID or expiry settles it.
-                Some(Output::Gap { .. }) => return Ok(Step::Progress(Assembly::default())),
-                Some(Output::Packet { input, .. }) => {
-                    let previous = self.assembly.partial_sequence();
-                    let assembly = self.assembly.push(
-                        input.timestamp,
-                        input.packet.marker,
-                        &input.packet.payload,
-                    );
-                    match self.assembly.partial_sequence() {
-                        None => self.assembly_deadline = None,
-                        Some(record) if previous != Some(record) => {
-                            self.assembly_deadline =
-                                Some(input.arrived_at.saturating_add(self.assembly_lifetime));
-                        }
-                        Some(_) => (),
-                    }
-                    assembly
-                }
-            }
+        let Some(mut release) = live.poll(now)? else {
+            return Ok(Step::Pending);
         };
-        match mode {
+        match live.mode {
             DataDelivery::Reliable if release.gap.is_some() => {
-                self.mode = None;
-                self.order.replace_source(());
-                self.assembly = Assembler::default();
-                self.assembly_deadline = None;
+                self.live = None;
                 return Ok(Step::Failed);
             }
             DataDelivery::Latest => release.gap = None,
-            DataDelivery::Reliable | DataDelivery::Unreliable => (),
+            _ => (),
         }
         Ok(Step::Progress(release))
+    }
+}
+
+impl ReceiveState {
+    fn failed_frame(&mut self) -> Assembly {
+        let gap = self.pending.take().map(|number| {
+            self.next_frame = number.checked_add(1);
+            number..=number
+        });
+        Assembly { gap, record: None }
+    }
+
+    fn release(&mut self, now: Duration, input: Input<(), OrderedFragment>) -> Assembly {
+        let mut out = Assembly::default();
+        let Ok(fields) = dd::read_mandatory(&input.packet.descriptor) else {
+            return self.failed_frame();
+        };
+        if fields.start_of_frame {
+            let number = match self.next_frame {
+                Some(next) => {
+                    match pulsebeam_core::rtp_serial::extend_u16(fields.frame_number, next) {
+                        Ok(number) if number >= next => number,
+                        _ => return out,
+                    }
+                }
+                None => u64::from(fields.frame_number),
+            };
+            if self.pending == Some(number) {
+                self.assembly.restart();
+                return self.failed_frame();
+            }
+            self.assembly.restart();
+            if let Some(next) = self.next_frame.filter(|next| *next < number) {
+                out.gap = Some(next..=number.saturating_sub(1));
+            }
+            self.next_frame = Some(number);
+            self.pending = Some(number);
+        }
+        let Some(number) = self.pending else {
+            return out;
+        };
+        let payload = Input {
+            source: (),
+            sequence: input.sequence,
+            timestamp: input.timestamp,
+            arrived_at: input.arrived_at,
+            retained_bytes: input.retained_bytes,
+            packet: input.packet.payload,
+        };
+        match self
+            .assembly
+            .push(now, payload, input.packet.marker, &input.packet.descriptor)
+        {
+            Ok(Some(picture))
+                if picture.frames.len() == 1
+                    && picture.frames.first().is_some_and(|frame| {
+                        let deps = &frame.start.frame_dependencies;
+                        deps.frame_diffs.is_empty()
+                            && deps.chain_diffs.iter().all(|&diff| diff == 0)
+                            && frame.start.is_in_decode_target(0)
+                    }) =>
+            {
+                self.pending = None;
+                self.next_frame = number.checked_add(1);
+                out.record = Some(Record {
+                    sequence: number,
+                    timestamp: picture.timestamp,
+                    bytes: picture
+                        .frames
+                        .into_iter()
+                        .flat_map(|frame| frame.fragments)
+                        .flatten()
+                        .collect(),
+                });
+            }
+            Ok(None) => (),
+            _ => {
+                let start = out.gap.as_ref().map_or(number, |range| *range.start());
+                self.pending = None;
+                self.next_frame = number.checked_add(1);
+                out.gap = Some(start..=number);
+            }
+        }
+        out
+    }
+
+    fn poll(&mut self, now: Duration) -> Result<Option<Assembly>, ClockWentBackwards> {
+        self.order.advance_clock(now)?;
+        let release = if self.assembly.poll(now).is_err() {
+            self.failed_frame()
+        } else {
+            match self.order.poll(now)? {
+                None => return Ok(None),
+                Some(Output::Gap { sequence, .. }) => {
+                    self.assembly.gap(sequence);
+                    self.failed_frame()
+                }
+                Some(Output::Packet { input, .. }) => self.release(now, input),
+            }
+        };
+        Ok(Some(release))
     }
 }
 

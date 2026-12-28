@@ -79,16 +79,17 @@ fn config() -> AgentConfig {
     }
 }
 
-fn decode_data_payload(bytes: &[u8]) -> (pulsebeam_core::packet::RtpPacket<'_>, u64, u16, &[u8]) {
+fn decode_data_payload(bytes: &[u8]) -> (pulsebeam_core::packet::RtpPacket<'_>, u16, bool, &[u8]) {
     let packet = pulsebeam_core::packet::RtpPacket::parse(bytes).unwrap();
-    let (record, rest) = packet.payload().split_first_chunk::<8>().unwrap();
-    let (offset, bytes) = rest.split_first_chunk::<2>().unwrap();
-    (
-        packet,
-        u64::from_be_bytes(*record),
-        u16::from_be_bytes(*offset),
-        bytes,
-    )
+    let ext = packet
+        .extensions()
+        .unwrap()
+        .find(|ext| ext.id() == pulsebeam_proto::data_endpoint::SCTP_DD_ID)
+        .unwrap();
+    let dd = pulsebeam_core::dd::read_mandatory(ext.value()).unwrap();
+    assert_eq!(dd.end_of_frame, packet.marker());
+    let payload = packet.payload();
+    (packet, dd.frame_number, dd.start_of_frame, payload)
 }
 
 pub(crate) fn browser_packet(
@@ -99,16 +100,29 @@ pub(crate) fn browser_packet(
     marker: bool,
     bytes: &[u8],
 ) -> Vec<u8> {
-    let wire = pulsebeam_core::rtp_wire::PrimaryRtp::new(ssrc, pt, 1058).unwrap();
-    let mut payload = record.to_be_bytes().to_vec();
-    payload.extend_from_slice(&offset.to_be_bytes());
-    payload.extend_from_slice(bytes);
+    let wire = pulsebeam_core::rtp_wire::PrimaryRtp::new(ssrc, pt, 1058)
+        .unwrap()
+        .with_metadata(1, 2)
+        .unwrap();
+    let mut writer = pulsebeam_core::dd::DependencyDescriptorWriter::new();
+    let mut raw = [0; 16];
+    let frame = u16::try_from(record).unwrap();
+    writer
+        .write(&crate::message::descriptor(frame, true, false), &mut raw)
+        .unwrap();
+    let len = writer
+        .write(
+            &crate::message::descriptor(frame, offset == 0, marker),
+            &mut raw,
+        )
+        .unwrap();
     let mut packet = Vec::with_capacity(1058);
     assert!(wire.write(
         pulsebeam_core::rtp_wire::ChannelPacket {
             sequence,
             marker,
-            payload: &payload,
+            payload: bytes,
+            descriptor: Some(&raw[..len]),
             ..Default::default()
         },
         &mut packet
@@ -2306,8 +2320,7 @@ fn offer_replacement(agent: &mut Agent, cid: ChannelId) -> Generation {
     generation
 }
 
-fn replace_connection(agent: &mut Agent, old: Generation) -> control::Control {
-    agent.command(AgentCommand::Reconnect).unwrap();
+fn finish_reconnect(agent: &mut Agent, old: Generation) -> control::Control {
     let cid = channel(10);
     let generation = offer_replacement(agent, cid);
     let (operation, _) = native_request(agent, generation);
@@ -2323,7 +2336,7 @@ fn replace_connection(agent: &mut Agent, old: Generation) -> control::Control {
 }
 
 #[test]
-fn pending_selector_during_reconnect_is_not_reliable_source_retirement() {
+fn wildcard_retains_its_cursor_when_the_exact_reader_leaves_during_reconnect() {
     use pulsebeam_proto::state::{self, datagram::Request};
     let (mut agent, old) = control::connected();
     let source = subscriber("state", DataDelivery::Reliable);
@@ -2331,7 +2344,7 @@ fn pending_selector_during_reconnect_is_not_reliable_source_retirement() {
         .resource(ResourceCommand::OpenDataSet {
             room: source.room.clone(),
             filter: TrackFilter {
-                participant_id: Some(source.participant_id.clone()),
+                participant_id: None,
                 track_id: Some(source.topic.clone()),
             },
         })
@@ -2374,22 +2387,40 @@ fn pending_selector_during_reconnect_is_not_reliable_source_retirement() {
     };
     let read = |agent: &mut Agent| agent.resource(ResourceCommand::ReadData { owner }).unwrap();
     let first = install(&mut agent, &old);
-    data_record_input(&mut agent, old.generation, first, 10, b"before");
-    assert!(matches!(
-        read(&mut agent),
-        ResourceResult::Event {
-            event: Some(DataEvent::Message { sequence: 10, .. })
-        }
-    ));
-    let fresh = replace_connection(&mut agent, old.generation);
+    let exact = receive_data_owner(&mut agent, &source);
+    assert_only_data_timers(&mut agent);
+    for _ in 0..2 {
+        data_record_input(&mut agent, old.generation, first, 10, b"before");
+    }
+    for owner in [owner, exact] {
+        assert!(matches!(
+            agent.resource(ResourceCommand::ReadData { owner }).unwrap(),
+            ResourceResult::Event {
+                event: Some(DataEvent::Message { sequence: 10, .. })
+            }
+        ));
+        assert_eq!(
+            agent.resource(ResourceCommand::ReadData { owner }).unwrap(),
+            ResourceResult::Event { event: None }
+        );
+    }
+    agent.command(AgentCommand::Reconnect).unwrap();
+    agent
+        .resource(ResourceCommand::Release { owner: exact })
+        .unwrap();
+    let fresh = finish_reconnect(&mut agent, old.generation);
     let second = install(&mut agent, &fresh);
+    data_record_input(&mut agent, old.generation, first, 11, b"stale");
+    data_record_input(&mut agent, fresh.generation, second, 10, b"before");
+    assert_eq!(read(&mut agent), ResourceResult::Event { event: None });
     data_record_input(&mut agent, fresh.generation, second, 11, b"after");
     assert!(matches!(
         read(&mut agent),
         ResourceResult::Event {
-            event: Some(DataEvent::Message { sequence: 11, .. })
-        }
+            event: Some(DataEvent::Message { sequence: 11, data, .. })
+        } if data == b"after"
     ));
+    assert_eq!(read(&mut agent), ResourceResult::Event { event: None });
 }
 
 #[test]
@@ -2449,7 +2480,8 @@ fn transport_replacement_preserves_reader_progress_not_queued_payloads() {
             })
         ));
     }
-    let replacement = replace_connection(&mut agent, old.generation);
+    agent.command(AgentCommand::Reconnect).unwrap();
+    let replacement = finish_reconnect(&mut agent, old.generation);
     let generation = replacement.generation;
     replacement.authorize(&mut agent, 1);
     let fresh = control::data_channel(&replacement.subscribe(
@@ -3438,22 +3470,91 @@ pub(crate) fn exact_subscriptions() -> (Agent, native_media::Media, u64, u64, u6
     (agent, media, video, hidden, audio)
 }
 
+fn begin_observation(agent: &mut Agent, owner: u64) -> MediaObservationControl {
+    agent
+        .resource(ResourceCommand::BeginMediaObservation { owner })
+        .unwrap();
+    let Effect::MediaObservation(control) = next_without_data_timer(agent) else {
+        panic!("expected observation");
+    };
+    control
+}
+
+#[test]
+fn reconnect_replaces_the_receiver_without_migrating_attached_playback() {
+    let (mut agent, media, video, _, audio) = exact_subscriptions();
+    media.install(&mut agent);
+    let attached = begin_observation(&mut agent, video);
+    let pending = begin_observation(&mut agent, video);
+    let complete = |control| ResourceCommand::CompleteMediaObservation {
+        control,
+        succeeded: true,
+    };
+    assert_eq!(
+        agent.resource(complete(attached.clone())).unwrap(),
+        ResourceResult::Updated
+    );
+
+    let previous = media.control.generation;
+    agent
+        .handle(HostEvent::Rtc(RtcEvent::Disconnected {
+            generation: previous,
+        }))
+        .unwrap();
+    let Effect::Rtc(RtcEffect::CreateOffer { generation, .. }) =
+        next_without_data_timer(&mut agent)
+    else {
+        panic!("replacement offer");
+    };
+    assert_ne!(generation, previous);
+    for (id, closed) in [(attached.observation, true), (pending.observation, false)] {
+        let Effect::MediaObservation(control) = next_without_data_timer(&mut agent) else {
+            panic!("expected observation fence");
+        };
+        assert_eq!(control.observation, id);
+        assert_eq!(control.closed, closed);
+        assert!(control.target.is_none());
+    }
+    assert!(agent.exact_subscription_receiver(video).is_none());
+    let attempt = native_media::activate(agent, generation, Some(previous), |_| {});
+    let (mut agent, replacement) = native_media::receivers(attempt, 2);
+    replacement.install(&mut agent);
+    let Effect::MediaObservation(fresh) = next_without_data_timer(&mut agent) else {
+        panic!("expected pending acquisition on the new receiver");
+    };
+    assert_eq!(fresh.observation, pending.observation);
+    let target = fresh.target.as_ref().unwrap();
+    assert_eq!(target.generation, generation);
+    assert_eq!(target.source, attached.target.as_ref().unwrap().source);
+    assert_eq!(target.binding, attached.target.as_ref().unwrap().binding);
+    assert_eq!(
+        agent
+            .resource(ResourceCommand::AuthorizeMediaObservation { control: attached })
+            .unwrap(),
+        ResourceResult::Superseded
+    );
+    assert_eq!(
+        agent.resource(complete(pending)).unwrap(),
+        ResourceResult::Superseded
+    );
+    assert_eq!(
+        agent.resource(complete(fresh)).unwrap(),
+        ResourceResult::Updated
+    );
+    assert_eq!(
+        agent.exact_subscription_receiver(audio).unwrap().generation,
+        generation
+    );
+    assert_only_data_timers(&mut agent);
+}
+
 #[test]
 fn terminal_signaling_fences_playback_even_with_a_retained_snapshot() {
     let (mut agent, media, video, _, _) = exact_subscriptions();
     media.install(&mut agent);
     assert_only_data_timers(&mut agent);
-    let mut begin = || {
-        agent
-            .resource(ResourceCommand::BeginMediaObservation { owner: video })
-            .unwrap();
-        let Effect::MediaObservation(control) = next_without_data_timer(&mut agent) else {
-            panic!("expected observation");
-        };
-        control
-    };
-    let attached = begin();
-    let pending = begin();
+    let attached = begin_observation(&mut agent, video);
+    let pending = begin_observation(&mut agent, video);
     let complete = |control| ResourceCommand::CompleteMediaObservation {
         control,
         succeeded: true,

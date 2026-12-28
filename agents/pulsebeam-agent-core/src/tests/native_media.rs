@@ -273,6 +273,22 @@ pub(super) fn begin(
     initial: DesiredState,
     prepare: impl FnOnce(&mut client_sdp::Bindings),
 ) -> (Agent, Control, ResourceRequest) {
+    agent
+        .command(AgentCommand::replace_desired(initial))
+        .unwrap();
+    agent.command(AgentCommand::Join("room".into())).unwrap();
+    let Effect::Rtc(RtcEffect::CreateOffer { generation, .. }) = next_effect(&mut agent) else {
+        panic!("offer")
+    };
+    activate(agent, generation, None, prepare)
+}
+
+pub(super) fn activate(
+    mut agent: Agent,
+    generation: Generation,
+    previous: Option<Generation>,
+    prepare: impl FnOnce(&mut client_sdp::Bindings),
+) -> (Agent, Control, ResourceRequest) {
     let channel = channel(9);
     let resources = resources(channel);
     let (mut bindings, capabilities) = prepared_media(&resources);
@@ -287,13 +303,6 @@ pub(super) fn begin(
         .replace("m=video 9 UDP/TLS/RTP/SAVPF 102", "m=video 9 UDP/TLS/RTP/SAVPF 102 97\r\na=rtpmap:102 VP8/90000\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=102\r\na=rtcp-fb:102 transport-cc\r\na=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\na=extmap:20 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01")
         .replace("m=audio 9 UDP/TLS/RTP/SAVPF 111", "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=rtcp-fb:111 transport-cc\r\na=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\na=extmap:20 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01");
     agent
-        .command(AgentCommand::replace_desired(initial))
-        .unwrap();
-    agent.command(AgentCommand::Join("room".into())).unwrap();
-    let Effect::Rtc(RtcEffect::CreateOffer { generation, .. }) = next_effect(&mut agent) else {
-        panic!("offer")
-    };
-    agent
         .handle(HostEvent::Rtc(RtcEvent::OfferCreated {
             generation,
             offer,
@@ -301,7 +310,11 @@ pub(super) fn begin(
         }))
         .unwrap();
     let (operation, _) = native_request(&mut agent, generation);
-    let mut response = control::response();
+    let mut response = if previous.is_some() {
+        update_response()
+    } else {
+        control::response()
+    };
     let mut body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
     let mut bootstrap: WebResourceBootstrap =
         serde_json::from_value(body["resources"].take()).unwrap();
@@ -360,6 +373,12 @@ pub(super) fn begin(
     ] {
         agent.handle(event).unwrap();
     }
+    if let Some(generation) = previous {
+        assert_eq!(
+            next_without_data_timer(&mut agent),
+            Effect::Rtc(RtcEffect::Close { generation })
+        );
+    }
     let control = Control {
         generation,
         channel,
@@ -375,7 +394,13 @@ pub(super) fn connected_with(
     initial: DesiredState,
     expected: usize,
 ) -> (Agent, Media) {
-    let (mut agent, control, publication) = begin(agent, initial, |_| {});
+    receivers(begin(agent, initial, |_| {}), expected)
+}
+
+pub(super) fn receivers(
+    (mut agent, control, publication): (Agent, Control, ResourceRequest),
+    expected: usize,
+) -> (Agent, Media) {
     assert_eq!(binding(&publication).mid, "lv0");
     publish(
         &mut agent,

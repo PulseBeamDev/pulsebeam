@@ -31,6 +31,37 @@ fn ordered<'a>(
 }
 
 #[test]
+fn h264_keeps_a_complete_leading_delimiter_before_separate_parameter_sets() {
+    let at = origin();
+    for delimiter in [&[9, 0x10][..], &[24, 0, 2, 9, 0x10]] {
+        let mut decoder = Depacketizer::new(1, Codec::H264);
+        for (seq, payload) in [(10, delimiter), (11, &[0x67, 1]), (12, &[0x68, 2])] {
+            assert!(
+                decoder
+                    .push(1, ordered(at, seq, 0, false, payload))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let result = decoder
+            .push(1, ordered(at, 13, 0, true, &[0x65, 3]))
+            .unwrap();
+        let Some(Event::Unit(unit)) = result else {
+            panic!("missing delimited picture");
+        };
+        assert_eq!(unit.access, Access::IndependentVideo);
+        assert_eq!(&unit.data[..6], &[0, 0, 0, 1, 9, 0x10]);
+    }
+    for payload in [&[9][..], &[9, 0x11], &[24, 0, 2, 9], &[0x1c, 0x89, 0x10]] {
+        let mut decoder = Depacketizer::new(1, Codec::H264);
+        assert!(matches!(
+            decoder.push(1, ordered(at, 10, 0, false, payload)),
+            Ok(Some(Event::Discontinuity(gap))) if gap.cause == Cause::MissingBoundary
+        ));
+    }
+}
+
+#[test]
 fn vp8_assembles_partitions_and_rejects_gap_and_dd_conflicts() {
     let at = origin();
     let mut decoder =
@@ -77,6 +108,45 @@ fn vp8_assembles_partitions_and_rejects_gap_and_dd_conflicts() {
     assert!(
         matches!(decoder.push(1, ordered(at, 65_542, timestamp, true, &overflow)), Ok(Some(Event::Discontinuity(gap))) if gap.cause == Cause::UnitLimit)
     );
+}
+
+#[test]
+fn changed_timestamp_can_preserve_a_new_head_but_not_a_continuation() {
+    let at = origin();
+    let head = [0x10, 0x11, 0, 0];
+    let tail = [0, 7, 8];
+    for (timestamp, payload, accepted) in [
+        (3000, &head[..], true),
+        (3000, &tail[..], false),
+        (0, &head[..], false),
+    ] {
+        let mut decoder = Depacketizer::new(1, Codec::Vp8);
+        assert!(
+            decoder
+                .push(1, ordered(at, 50, 0, false, &head))
+                .unwrap()
+                .is_none()
+        );
+        let Some(Event::Discontinuity(loss)) = decoder
+            .push(1, ordered(at, 51, timestamp, false, payload))
+            .unwrap()
+        else {
+            panic!("unterminated first picture");
+        };
+        assert_eq!(loss.cause, Cause::MissingBoundary);
+        assert_eq!(loss.sequence, if accepted { 50..51 } else { 50..52 });
+        let event = decoder
+            .push(1, ordered(at, 52, timestamp, true, &tail))
+            .unwrap();
+        match event {
+            Some(Event::Unit(unit)) if accepted => {
+                assert_eq!((unit.first_sequence, unit.last_sequence), (51, 52));
+                assert_eq!(unit.data, [0x11, 0, 0, 7, 8]);
+            }
+            Some(Event::Discontinuity(loss)) if !accepted => assert_eq!(loss.sequence, 52..53),
+            _ => panic!("unexpected assembly after boundary loss: {event:?}"),
+        }
+    }
 }
 
 #[test]

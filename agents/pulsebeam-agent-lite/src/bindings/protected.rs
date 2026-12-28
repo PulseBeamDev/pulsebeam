@@ -49,7 +49,12 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
     )
     .unwrap();
     assert_eq!(stream.payload_budget(), CAP - (12 + 4 + 8 + 16 + 2));
-    let topic_payload = usize::from(pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES) - 12;
+    let topic_payload = pulsebeam_core::rtp_wire::channel::projected_payload_budget(
+        pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES,
+        true,
+        None,
+    )
+    .unwrap();
     assert!(topic_payload < stream.payload_budget());
     let mut receiver = message::Receiver::new(
         stream,
@@ -78,25 +83,7 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
         }
         .submit_message(now, now.duration_since(at), sender)
     };
-    let mut now = at;
-    let mut connected = 0;
-    for _ in 0..100 {
-        now += STEP;
-        pump(
-            &mut client,
-            &mut edge,
-            now,
-            scope,
-            |_| true,
-            |event| {
-                connected += usize::from(matches!(event, Event::Connected));
-            },
-        );
-        if connected == 2 {
-            break;
-        }
-    }
-    assert_eq!(connected, 2);
+    let mut now = connect(&mut client, &mut edge, at, scope);
 
     let bytes: Vec<_> = (0..=u8::MAX).cycle().take(MAX_BYTES).collect();
     let sampled_at = now.duration_since(at);
@@ -104,7 +91,7 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
     let timestamp = u32::try_from(sampled_at.as_millis() * 90).unwrap();
     sender.enqueue(bytes.clone(), sampled_at, expires).unwrap();
     assert!(matches!(
-        sender.enqueue(Vec::new(), sampled_at, expires),
+        sender.enqueue(vec![1], sampled_at, expires),
         Err(message::SendRefused::Busy)
     ));
     let mut blocked = false;
@@ -200,6 +187,13 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
                         packet.position,
                         packet.header,
                         &packet.payload,
+                        packet
+                            .extensions
+                            .iter()
+                            .find(|ext| ext.uri.as_ref() == pulsebeam_core::dd::WEBRTC_URI)
+                            .unwrap()
+                            .value
+                            .as_ref(),
                     )
                     .unwrap();
             },
@@ -227,7 +221,7 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
             .into_iter()
             .eq((u64::from(first_sequence)..).take(originals))
     );
-    assert_eq!(originals, MAX_BYTES.div_ceil(topic_payload - 10) + 1);
+    assert_eq!(originals, MAX_BYTES.div_ceil(topic_payload) + 1);
     assert_eq!(
         records,
         [
@@ -280,17 +274,46 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
     assert!(edge.rtp_receive_binding(instance.primary).is_none());
 }
 
+fn connect(
+    client: &mut RtcConnection,
+    edge: &mut RtcConnection,
+    mut now: Instant,
+    scope: MediaScope,
+) -> Instant {
+    let mut connected = 0_usize;
+    for _ in 0..100 {
+        now = now.checked_add(STEP).unwrap();
+        pump(
+            client,
+            edge,
+            now,
+            scope,
+            |_| true,
+            |event| {
+                if matches!(event, Event::Connected) {
+                    connected = connected.checked_add(1).unwrap();
+                }
+            },
+        );
+        if connected == 2 {
+            break;
+        }
+    }
+    assert_eq!(connected, 2);
+    now
+}
+
 fn pair(at: Instant) -> (RtcConnection, RtcConnection, NegotiatedProfiles) {
     let directional = DirectionCapabilities {
         rtp: wire::RtpCapabilities {
-            header_extensions: vec![MID_EXTENSION.into()],
+            header_extensions: vec![MID_EXTENSION.into(), pulsebeam_core::dd::WEBRTC_URI.into()],
             rtcp_modes: vec![wire::RtcpMode::ReducedSize.into()],
             ..Default::default()
         },
         extension_forms: vec![ExtensionForm::Mixed],
         opaque: vec![OpaqueCapability {
             clock_rate: Default::default(),
-            feedback: vec!["ack ccfb".into(), "nack".into()],
+            feedback: vec!["ack ccfb".into(), "nack".into(), "nack pli".into()],
             rtx_supported: true,
         }],
     };
@@ -302,10 +325,16 @@ fn pair(at: Instant) -> (RtcConnection, RtcConnection, NegotiatedProfiles) {
         },
         payload_type: 107,
         rtx_payload_type: Some(108),
-        header_extensions: vec![wire::RtpHeaderExtensionParameters {
-            id: 32,
-            uri: MID_EXTENSION.into(),
-        }],
+        header_extensions: vec![
+            wire::RtpHeaderExtensionParameters {
+                id: 32,
+                uri: MID_EXTENSION.into(),
+            },
+            wire::RtpHeaderExtensionParameters {
+                id: 4,
+                uri: pulsebeam_core::dd::WEBRTC_URI.into(),
+            },
+        ],
         extension_form: ExtensionForm::Mixed,
         rtcp_mode: wire::RtcpMode::ReducedSize,
         feedback: directional.opaque.first().unwrap().feedback.clone(),

@@ -192,10 +192,19 @@ impl Receiver {
             }
         };
         if self.messages.is_none() {
+            let stream = message::ByteStream::from_rtp(self.wire.primary())?;
+            // On unordered SCTP a complete record can overtake an earlier one.
+            // Reserve one place for the missing head within the packet budget.
+            const WINDOW: u16 = 128;
             self.messages = Some(Box::new(message::Receiver::new(
-                message::ByteStream::from_rtp(self.wire.primary())?,
+                stream,
                 crate::DataDelivery::Unreliable,
-                crate::jitter::Limits::for_rtp(gap_delay, 64, 128, 128 * 1024)?,
+                crate::jitter::Limits::for_rtp(
+                    gap_delay,
+                    WINDOW - 1,
+                    usize::from(WINDOW),
+                    128 * 1024,
+                )?,
                 RECORD_LIFETIME,
             )));
         }

@@ -26,6 +26,12 @@ impl Assembly {
         Self { frame: None, limit }
     }
 
+    pub(super) fn unfinished(&self) -> Option<(u32, u64)> {
+        self.frame
+            .as_ref()
+            .map(|f| (f.timestamp, f.parts.first_sequence))
+    }
+
     pub(super) fn lose(&mut self) {
         self.frame = None;
     }

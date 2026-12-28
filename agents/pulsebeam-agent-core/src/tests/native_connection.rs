@@ -345,6 +345,99 @@ fn ordered_browser_receiver_settles_an_observed_gap() {
 }
 
 #[test]
+fn reliable_browser_keeps_probes_overtaken_by_a_maximum_record_across_wrap() {
+    use crate::message::{ByteStream, Sender};
+    use pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES;
+
+    // The maximum occupies 84 slots. With 44 earlier packets this fills
+    // the channel window exactly; a 45th exceeds it even before expiry.
+    for (probes, repair_ms) in [(1, 100), (44, 1999), (45, 100), (1, 2000)] {
+        let subscriber = subscriber("cursor", DataDelivery::Reliable);
+        let (mut agent, control) = control::connected();
+        let owner = receive_data_owner(&mut agent, &subscriber);
+        let track = control.lookup_data(&mut agent, &subscriber, REMOTE_SOURCE);
+        let request = control.prepare_data(&mut agent);
+        control.install(&mut agent, &request, 1, track);
+        let channel = control::data_channel(&request);
+        let (ssrc, pt) = browser_scope(channel);
+        let stream = ByteStream::new(ssrc, pt, SCTP_RTP_PLAINTEXT_BYTES).unwrap();
+        let mut sender = Sender::default();
+        let mut sequence = u16::MAX - 2;
+        let mut encode = |data: Vec<u8>| {
+            sender
+                .enqueue(data, Duration::ZERO, Duration::from_secs(2))
+                .unwrap();
+            std::iter::from_fn(|| sender.next_packet(Duration::ZERO, stream, &mut sequence))
+                .collect::<Vec<_>>()
+        };
+        let receive = |agent: &mut Agent, packet, ms| {
+            relay_primary(
+                agent,
+                control.generation,
+                channel,
+                packet,
+                Duration::from_millis(ms),
+            );
+        };
+        let read = |agent: &mut Agent| agent.resource(ResourceCommand::ReadData { owner });
+        let expect = |agent: &mut Agent, number, bytes: &[u8]| {
+            let ResourceResult::Event {
+                event: Some(DataEvent::Message { sequence, data, .. }),
+            } = read(agent).unwrap()
+            else {
+                panic!("missing record {number}");
+            };
+            assert_eq!(sequence, number);
+            assert!(data == bytes);
+        };
+        let probe = [0, 255, 9];
+        receive(&mut agent, encode(probe.to_vec()).pop().unwrap(), 0);
+        expect(&mut agent, 0, &probe);
+        let mut earlier: Vec<_> = (0..probes).flat_map(|_| encode(probe.to_vec())).collect();
+        let delayed = earlier.remove(0);
+        let bytes: Vec<_> = (0..=u16::MAX).map(|n| n.to_be_bytes()[1]).collect();
+        let packets = encode(bytes.clone());
+        assert_eq!(packets.len(), 84);
+        let marker = packets.last().unwrap().clone();
+        for packet in earlier.into_iter().chain(packets).rev() {
+            receive(&mut agent, packet, 0);
+        }
+        if probes <= 44 {
+            assert_eq!(
+                read(&mut agent).unwrap(),
+                ResourceResult::Event { event: None }
+            );
+            receive(&mut agent, marker, repair_ms - 1);
+            if repair_ms == 2000 {
+                let (timer, after) = next_data_wake(&mut agent);
+                assert_eq!(after, Duration::from_secs(2));
+                agent
+                    .handle_at(HostEvent::Timer(TimerEvent::Fired { timer }), after)
+                    .unwrap();
+            }
+        }
+        receive(&mut agent, delayed.clone(), repair_ms);
+        if probes > 44 || repair_ms == 2000 {
+            assert!(matches!(
+                read(&mut agent),
+                Err(AgentError::InvalidResource(TrackResourceError::ReceiveFailed(error)))
+                    if error.code == ErrorCode::ContinuityLost
+            ));
+            continue;
+        }
+        for number in 1..=probes {
+            expect(&mut agent, number, &probe);
+        }
+        expect(&mut agent, probes + 1, &bytes);
+        receive(&mut agent, delayed, repair_ms);
+        assert_eq!(
+            read(&mut agent).unwrap(),
+            ResourceResult::Event { event: None }
+        );
+    }
+}
+
+#[test]
 fn lossy_browser_record_expires_with_no_more_input_and_late_tail_cannot_complete_it() {
     let subscriber = subscriber("cursor", DataDelivery::Unreliable);
     let (mut agent, control) = control::connected();
@@ -463,13 +556,11 @@ fn latest_browser_receiver_accepts_only_the_installed_rtp_scope() {
     }
     // A cold tail does not establish a record. The new record skips a hole
     // in its superseded predecessor without waiting for a timer.
-    agent
-        .handle(message(scope, 1, 1, 1036, true, b"A"))
-        .unwrap();
+    agent.handle(message(scope, 1, 1, 782, true, b"A")).unwrap();
     assert_eq!(read(&mut agent), ResourceResult::Event { event: None });
     agent.handle(message(scope, 3, 2, 0, true, b"B")).unwrap();
     agent
-        .handle(message(scope, 2, 1, 0, false, &[0; 1036]))
+        .handle(message(scope, 2, 1, 0, false, &[0; 782]))
         .unwrap();
     assert_eq!(
         read(&mut agent),
@@ -566,7 +657,7 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
     );
     assert_eq!(read(&mut sink), ResourceResult::Event { event: None });
     let mut incoming = Vec::new();
-    let chunks = bytes.chunks(1036);
+    let chunks = bytes.chunks(782);
     let count = chunks.len();
     let mut elapsed = Duration::ZERO;
     for (index, chunk) in chunks.enumerate() {
@@ -597,23 +688,29 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
         assert_eq!(usize::from(packet.sequence()), index);
         assert_eq!(packet.timestamp(), 90_000);
         assert_eq!(record, 0);
-        assert_eq!(usize::from(offset), index.saturating_mul(1036));
+        assert_eq!(offset, index == 0);
         assert_eq!(packet.marker(), index.saturating_add(1) == count);
         assert_eq!(fragment, chunk);
-        assert_eq!(payload.len(), chunk.len().saturating_add(22));
+        assert!(payload.len() > chunk.len());
         assert!(payload.len() <= 1058);
         incoming.push(payload);
         assert_only_data_timers(&mut agent);
         acknowledge_send(&mut agent, generation, channel, operation);
     }
     assert_only_data_timers(&mut agent);
-    incoming.swap(1, 2);
+    // On the unordered channel the marker can arrive before the prefix,
+    // and the second fragment can be the last one to close the gap.
+    let marker = incoming.pop().unwrap();
+    let missing = incoming.remove(1);
     let receive = |sink: &mut Agent, payload| {
         relay_primary(sink, sink_control.generation, receiving, payload, now);
     };
+    receive(&mut sink, marker);
     for packet in incoming {
         receive(&mut sink, packet);
     }
+    assert_eq!(read(&mut sink), ResourceResult::Event { event: None });
+    receive(&mut sink, missing);
     let event = |sequence, data| ResourceResult::Event {
         event: Some(DataEvent::Message {
             participant_id: subscriber.participant_id.clone(),
@@ -626,17 +723,21 @@ fn prepared_browser_resources_round_trip_max_record_as_rtp_effects() {
     };
     assert_eq!(read(&mut sink), event(0, bytes));
 
-    assert_eq!(elapsed, Duration::from_millis(7));
+    assert_eq!(elapsed, Duration::from_millis(10));
     agent
-        .send_data_at(spec, vec![], now.saturating_add(Duration::from_millis(8)))
+        .send_data_at(
+            spec,
+            vec![42],
+            now.saturating_add(Duration::from_millis(11)),
+        )
         .unwrap();
     let (operation, channel, payload) = next_data_record(&mut agent);
     let (packet, record, offset, bytes) = decode_data_payload(&payload);
-    assert_eq!((packet.timestamp(), record, offset), (90_720, 1, 0));
-    assert!(bytes.is_empty() && packet.marker());
+    assert_eq!((packet.timestamp(), record, offset), (90_990, 1, true));
+    assert!(bytes == [42] && packet.marker());
     acknowledge_send(&mut agent, generation, channel, operation);
     receive(&mut sink, payload);
-    assert_eq!(read(&mut sink), event(1, vec![]));
+    assert_eq!(read(&mut sink), event(1, vec![42]));
     assert_eq!(read(&mut sink), ResourceResult::Event { event: None });
     assert_only_data_timers(&mut agent);
     assert_only_data_timers(&mut sink);
