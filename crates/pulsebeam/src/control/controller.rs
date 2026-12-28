@@ -105,7 +105,7 @@ pub struct AuthorizationLease {
 }
 
 impl AuthorizationLease {
-    pub(super) fn bind_owner(
+    pub(crate) fn bind_owner(
         &self,
         connection: ConnectionId,
     ) -> Result<pulsebeam_app::owner::Owner, super::registry::CommitCandidateError> {
@@ -465,6 +465,7 @@ struct NativeDeletionCompletion {
 }
 
 struct PendingMaterialization {
+    owner: pulsebeam_app::owner::Owner,
     native: Option<StateProtocolHandler>,
     command: Option<SocketCommand>,
     control: EndpointControl,
@@ -2649,7 +2650,14 @@ impl ControllerActor {
                 ),
             ),
         };
-        if !resources.publications_allowed(profile, state.authorization.permissions()) {
+        let Ok(owner) = state.authorization.bind_owner(state.connection_id) else {
+            self.core.release_transport(address);
+            return Err(ControllerError::AuthorizationRejected);
+        };
+        if resources
+            .prepare_media(profile, &owner, state.authorization.checked_at)
+            .is_none()
+        {
             self.core.release_transport(address);
             return Err(ControllerError::AuthorizationRejected);
         }
@@ -2696,6 +2704,7 @@ impl ControllerActor {
         let (ack_tx, ack_rx) = oneshot::channel();
         let (control, inbox) = EndpointControl::pair();
         Ok(PendingMaterialization {
+            owner,
             native,
             control,
             command: Some(SocketCommand::MaterializeParticipant {
@@ -2776,7 +2785,7 @@ impl ControllerActor {
             self.commit_candidate(
                 participant_id,
                 room,
-                (installed.transport, pending.control),
+                (installed.transport, pending.control, pending.owner),
                 pending.claim,
                 pending.authorization,
                 pending.profile,
@@ -2795,7 +2804,7 @@ impl ControllerActor {
                 .commit_unjoined(
                     pending.scope.project,
                     participant_id,
-                    (installed.transport, pending.control),
+                    (installed.transport, pending.control, pending.owner),
                     installed.connection,
                     pending.profile,
                     lease,
@@ -2859,7 +2868,11 @@ impl ControllerActor {
         &mut self,
         participant_id: ParticipantId,
         room: ProjectRoomKey,
-        binding: (crate::SocketBinding, EndpointControl),
+        binding: (
+            crate::SocketBinding,
+            EndpointControl,
+            pulsebeam_app::owner::Owner,
+        ),
         claim: ownership::ClaimRank,
         authorization: AuthorizationLease,
         profile: SignalingProtocol,
@@ -3260,7 +3273,11 @@ mod replacement_tests {
             self.commit_candidate(
                 participant_id,
                 room,
-                (transport, EndpointControl::pair().0),
+                (
+                    transport,
+                    EndpointControl::pair().0,
+                    authorization.bind_owner(connection_id).unwrap(),
+                ),
                 ownership::ClaimRank::root(connection_id),
                 authorization,
                 profile,
@@ -3628,7 +3645,19 @@ mod replacement_tests {
                         .commit_unjoined(
                             project,
                             participant,
-                            (address, crate::socket::endpoint::Control::pair().0),
+                            (
+                                address,
+                                crate::socket::endpoint::Control::pair().0,
+                                AuthorizationLease::fixture(
+                                    crate::entity::ConnectionScope {
+                                        project,
+                                        room: None,
+                                    },
+                                    participant,
+                                )
+                                .bind_owner(connection)
+                                .unwrap(),
+                            ),
                             connection,
                             SignalingProtocol::State,
                             AuthorizationLease::fixture(
@@ -4320,6 +4349,12 @@ mod replacement_tests {
             replies.push(response);
             actor.materializations.push_back(MaterializationWork {
                 pending: PendingMaterialization {
+                    owner: AuthorizationLease::fixture(
+                        ProjectRoomKey::fixture(room_id).into(),
+                        participant,
+                    )
+                    .bind_owner(connection_id(u8::try_from(index + 1).unwrap()))
+                    .unwrap(),
                     control: EndpointControl::pair().0,
                     native: None,
                     command: None,
@@ -4814,6 +4849,7 @@ mod replacement_tests {
         let (control, inbox) = EndpointControl::pair();
         actor.start_materialization(RequiredAction::Materialize {
             pending: PendingMaterialization {
+                owner: lease.bind_owner(connection).unwrap(),
                 control,
                 native: None,
                 command: Some(SocketCommand::MaterializeParticipant {
@@ -6613,7 +6649,11 @@ mod replacement_tests {
             .commit_candidate(
                 participant,
                 endpoint.room,
-                (transport, EndpointControl::pair().0),
+                (
+                    transport,
+                    EndpointControl::pair().0,
+                    lease.bind_owner(successor.connection()).unwrap(),
+                ),
                 successor,
                 lease,
                 SignalingProtocol::State,
@@ -7170,6 +7210,12 @@ mod replacement_tests {
             )
             .unwrap();
         let prepared = |connection_id, transport| PendingMaterialization {
+            owner: AuthorizationLease::fixture(
+                ProjectRoomKey::fixture(room_id).into(),
+                participant_id,
+            )
+            .bind_owner(connection_id)
+            .unwrap(),
             control: EndpointControl::pair().0,
             native: None,
             command: None,

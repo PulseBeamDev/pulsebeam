@@ -54,6 +54,41 @@ fn concurrent_same_address_owners_do_not_displace_or_revoke_each_other() {
 }
 
 #[test]
+fn negotiated_slot_fences_failed_preparation_reuse_and_delayed_activation() {
+    let project = ProjectId::new();
+    let connection = ConnectionId::new();
+    let grant = credential(project, vec![Action::Publish], 30);
+    let mut owner = Owner::bind(connection, grant.clone(), 1).unwrap();
+    let slot = owner.publisher(address(), 1).unwrap();
+    assert!(slot.activate(ConnectionId::new(), address(), 1).is_err());
+    assert!(
+        slot.activate(
+            connection,
+            Address {
+                track: TrackId::new("mic").unwrap(),
+                ..address()
+            },
+            1
+        )
+        .is_err()
+    );
+    let first = slot.activate(connection, address(), 1).unwrap();
+    let id = first.publication();
+    let (parent, work) = first.guards();
+    drop(first);
+    assert!(parent.current(2) && !work.current(2));
+    let second = slot.activate(connection, address(), 2).unwrap();
+    assert_ne!(second.publication(), id);
+    assert!(second.current(2));
+    owner.close();
+    assert!(!second.current(3));
+    assert!(slot.activate(connection, address(), 3).is_err());
+    let reused = Owner::bind(connection, grant, 3).unwrap();
+    assert!(reused.publisher(address(), 3).is_ok());
+    assert!(!parent.current(3));
+}
+
+#[test]
 fn renewal_fences_pending_work_and_removed_rights_only() {
     let connection = ConnectionId::new();
     let project = ProjectId::new();

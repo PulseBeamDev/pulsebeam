@@ -84,7 +84,26 @@ struct DelayedHead {
     markers: usize,
 }
 
+fn prepare_whip(config: &mut ConnectionConfig) -> pulsebeam_app::owner::Owner {
+    let owner = crate::control::controller::AuthorizationLease::fixture(
+        config.scope,
+        config.participant_id,
+    )
+    .bind_owner(config.connection_id)
+    .unwrap();
+    config
+        .resources
+        .name_whip_tracks(config.rtc.sdp.as_ref().unwrap(), &Default::default())
+        .unwrap();
+    config
+        .resources
+        .prepare_media(SignalingProtocol::Whip, &owner, crate::clock::unix_now())
+        .unwrap();
+    owner
+}
+
 struct Pair {
+    _owner: Option<pulsebeam_app::owner::Owner>,
     peer: str0m::Rtc,
     clock: net::ReceiveTime,
     local: SocketAddr,
@@ -349,6 +368,16 @@ impl Pair {
 }
 
 mod data_rtp;
+
+pub(super) fn video_sender() -> (impl Sized, ConnectionConfig, Mid, SdpSender) {
+    let (peer, config, mid, _, _) = media_pair(
+        str0m::media::MediaKind::Video,
+        str0m::media::Direction::SendOnly,
+        true,
+    );
+    let codec = config.rtc.sdp.as_ref().unwrap().inbound_media[0].codecs[0];
+    (peer, config, mid, SdpSender { primary: 77, codec })
+}
 
 fn media_pair(
     kind: str0m::media::MediaKind,
@@ -617,7 +646,7 @@ fn endpoint_pair_at(
         })
         .unwrap();
     let connection_id = entity::ConnectionId::new();
-    let config = ConnectionConfig {
+    let mut config = ConnectionConfig {
         scope: entity::ProjectRoomKey::fixture(entity::RoomId::new("fabric-match").unwrap()).into(),
         participant_id,
         connection_id,
@@ -633,6 +662,7 @@ fn endpoint_pair_at(
         resources,
     };
     let pair = Pair {
+        _owner: (config.profile == SignalingProtocol::Whip).then(|| prepare_whip(&mut config)),
         peer,
         clock,
         local,
@@ -2924,6 +2954,7 @@ struct StockOriginal {
 
 #[cfg(feature = "transport-conformance")]
 struct NativePublisherUdp {
+    _owner: pulsebeam_app::owner::Owner,
     local: pulsebeam_udp::UdpSocket,
     remote: pulsebeam_udp::UdpSocket,
     native: crate::stock_rtc::NativeMediaEndpoint,
@@ -2955,14 +2986,8 @@ impl NativePublisherUdp {
         cap: u16,
     ) -> (Self, ConnectionConfig, Mid, NonZeroU32) {
         let local = bind_fixture_udp(SocketAddr::from(([127, 0, 0, 1], 0)), cap).await;
-        let whip = !matches!(media, crate::stock_rtc::LoopbackMedia::Av1Publisher);
-        let (mut stock, session, mut resources) =
+        let (mut stock, session, resources) =
             native_loopback_admission(local.local_addr(), media, None);
-        if whip {
-            resources
-                .name_whip_tracks(&session, &Default::default())
-                .unwrap();
-        }
         let [media] = session.inbound_media.as_ref() else {
             panic!("one stock media source");
         };
@@ -2980,7 +3005,7 @@ impl NativePublisherUdp {
         }
         let (connection, native) = stock.into_native_media_endpoint();
         let remote = bind_fixture_udp(native.remote, cap).await;
-        let config = ConnectionConfig {
+        let mut config = ConnectionConfig {
             scope: entity::ProjectRoomKey::fixture(entity::RoomId::new("fabric-match").unwrap())
                 .into(),
             participant_id: entity::ParticipantId::new("native-publisher").unwrap(),
@@ -2996,6 +3021,7 @@ impl NativePublisherUdp {
         };
         (
             Self {
+                _owner: prepare_whip(&mut config),
                 local,
                 remote,
                 native,
@@ -3651,11 +3677,7 @@ fn direct_whip_video(profile: pulsebeam_core::fabric::Profile) -> DirectVideo {
         )
         .0
     };
-    let (mut tx, mut sender, _, tx_mid, tx_pt, _) = pair_for(Direction::SendOnly);
-    sender
-        .resources
-        .name_whip_tracks(sender.rtc.sdp.as_ref().unwrap(), &Default::default())
-        .unwrap();
+    let (mut tx, sender, _, tx_mid, tx_pt, _) = pair_for(Direction::SendOnly);
     let (mut rx, receiver, _, rx_mid, _, _) = pair_for(Direction::RecvOnly);
     let mut origin = DirectRtpOrigin::new(sender);
     tx.connect(origin.with_sink().0);
@@ -4179,12 +4201,8 @@ async fn exercise_native_opus(route: AudioPath) {
     use crate::socket::bindings::{DirectRtpFixture, DirectRtpOrigin};
     use str0m::media::{Direction, MediaKind};
 
-    let (mut tx, mut sender, _, tx_mid, tx_pt, _) =
+    let (mut tx, sender, _, tx_mid, tx_pt, _) =
         endpoint_pair(MediaKind::Audio, Direction::SendOnly, true, None);
-    sender
-        .resources
-        .name_whip_tracks(sender.rtc.sdp.as_ref().unwrap(), &Default::default())
-        .unwrap();
     let mut origin = DirectRtpOrigin::new(sender);
     tx.connect(origin.with_sink().0);
     write_direct_video(&mut tx, tx_mid, tx_pt, 96, None);

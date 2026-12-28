@@ -124,6 +124,9 @@ fn native_endpoint(
                     seed.into(),
                 ),
                 control,
+                AuthorizationLease::fixture(room(1).into(), participant(seed))
+                    .bind_owner(connection)
+                    .unwrap(),
             ),
             ClaimRank::root(connection),
             SignalingProtocol::State,

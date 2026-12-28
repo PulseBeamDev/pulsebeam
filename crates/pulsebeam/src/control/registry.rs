@@ -170,7 +170,12 @@ impl RoomRegistry {
         self.commit_ranked_candidate(
             participant_id,
             room_id,
-            (transport, Control::pair().0),
+            (
+                transport,
+                Control::pair().0,
+                AuthorizationLease::fixture(room_id.into(), participant_id)
+                    .bind_owner(connection_id)?,
+            ),
             ClaimRank::root(connection_id),
             profile,
             AuthorizationLease::fixture(room_id.into(), participant_id),
@@ -184,7 +189,7 @@ impl RoomRegistry {
         &mut self,
         participant_id: ParticipantId,
         room_id: ProjectRoomKey,
-        (transport, control): (SocketBinding, Control),
+        (transport, control, owner): (SocketBinding, Control, pulsebeam_app::owner::Owner),
         claim: ClaimRank,
         profile: SignalingProtocol,
         authorization: AuthorizationLease,
@@ -205,7 +210,7 @@ impl RoomRegistry {
 
         let previous = self.install_joined(
             endpoint,
-            authorization.bind_owner(connection_id)?,
+            owner,
             control,
             ParticipantMeta {
                 participant_id,
@@ -224,7 +229,7 @@ impl RoomRegistry {
         &mut self,
         project: crate::entity::ProjectId,
         participant_id: ParticipantId,
-        (transport, control): (SocketBinding, Control),
+        (transport, control, owner): (SocketBinding, Control, pulsebeam_app::owner::Owner),
         connection_id: ConnectionId,
         profile: SignalingProtocol,
         authorization: AuthorizationLease,
@@ -235,7 +240,7 @@ impl RoomRegistry {
             return Err(CommitCandidateError::Superseded);
         };
         entry.insert(Registered {
-            owner: authorization.bind_owner(connection_id)?,
+            owner,
             control,
             meta: ParticipantMeta {
                 participant_id,
@@ -350,7 +355,19 @@ mod tests {
             .commit_unjoined(
                 joined.project,
                 participant,
-                (address, Control::pair().0),
+                (
+                    address,
+                    Control::pair().0,
+                    AuthorizationLease::fixture(
+                        ConnectionScope {
+                            project: joined.project,
+                            room: None,
+                        },
+                        participant,
+                    )
+                    .bind_owner(connection)
+                    .unwrap(),
+                ),
                 connection,
                 SignalingProtocol::State,
                 AuthorizationLease::fixture(
@@ -367,7 +384,19 @@ mod tests {
                 .commit_unjoined(
                     joined.project,
                     participant,
-                    (address, Control::pair().0),
+                    (
+                        address,
+                        Control::pair().0,
+                        AuthorizationLease::fixture(
+                            ConnectionScope {
+                                project: joined.project,
+                                room: None
+                            },
+                            participant
+                        )
+                        .bind_owner(connection)
+                        .unwrap()
+                    ),
                     connection,
                     SignalingProtocol::State,
                     AuthorizationLease::fixture(
@@ -636,7 +665,13 @@ mod tests {
             registry.commit_ranked_candidate(
                 participant,
                 room,
-                (transport(0, epoch), Control::pair().0),
+                (
+                    transport(0, epoch),
+                    Control::pair().0,
+                    AuthorizationLease::fixture(room.into(), participant)
+                        .bind_owner(claim.connection())
+                        .unwrap(),
+                ),
                 claim,
                 SignalingProtocol::State,
                 AuthorizationLease::fixture(room.into(), participant),

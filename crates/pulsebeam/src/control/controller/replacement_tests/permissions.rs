@@ -157,6 +157,10 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
         Some(GrantKind::Video),
         Some("video"),
     );
+    let ResourcePermissions::Grants { grants, .. } = &lease.permissions else {
+        unreachable!()
+    };
+    lease.authority.grants = grants.clone();
     let refreshed = lease.refresh_at(wall, now).unwrap();
     assert_eq!(refreshed.permissions(), lease.permissions());
     let (_, names) = pulsebeam_endpoint::client::webrtc::whip_query(Some(
@@ -218,6 +222,10 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
         )
         .unwrap(),
     };
+    let ResourcePermissions::Grants { grants, .. } = &lease.permissions else {
+        unreachable!()
+    };
+    lease.authority.grants = grants.clone();
     let pending = actor.begin_create_participant(message(lease)).unwrap();
     assert!(actor.core.reserved(pending.transport));
     let Some(SocketCommand::MaterializeParticipant { config, .. }) = pending.command.as_ref()

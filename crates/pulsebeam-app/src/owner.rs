@@ -43,6 +43,7 @@ impl Right {
 
 /// The controller retains the binding while Fabric and the worker borrow its guard.
 /// A queued guard cannot extend the lifetime of the resource.
+#[derive(Debug)]
 pub struct Binding {
     lease: Lease,
     publication: PublicationKey,
@@ -78,6 +79,56 @@ impl Publication {
     }
     pub fn key(&self) -> &str {
         &self.key
+    }
+}
+
+/// A negotiated publishing slot. Each transport activation gets a new
+/// publication lifetime, never the UUID of an earlier sender on that slot.
+#[derive(Debug)]
+pub struct Publisher {
+    address: Address,
+    connection: ConnectionId,
+    epoch: Guard,
+    expiry: pulsebeam_core::auth::AuthorizationExpiry,
+}
+
+pub struct Activation {
+    slot: Guard,
+    binding: Binding,
+}
+
+impl Activation {
+    pub fn publication(&self) -> PublicationKey {
+        self.binding.publication()
+    }
+    pub fn current(&self, now: u64) -> bool {
+        self.slot.current(now) && self.binding.lease.current(now)
+    }
+    pub fn guards(&self) -> (Guard, Guard) {
+        (self.slot.clone(), self.binding.guard())
+    }
+}
+
+impl Publisher {
+    pub fn activate(
+        &self,
+        connection: ConnectionId,
+        address: Address,
+        now: u64,
+    ) -> Result<Activation, Refusal> {
+        if self.connection != connection || self.address != address {
+            return Err(Refusal::Denied);
+        }
+        if !self.epoch.current(now) {
+            return Err(Refusal::Stale);
+        }
+        Ok(Activation {
+            slot: self.epoch.clone(),
+            binding: Binding {
+                publication: PublicationKey::new(address.kind, PublicationId::mint()),
+                lease: Lease::new(self.expiry),
+            },
+        })
     }
 }
 
@@ -190,6 +241,19 @@ impl Owner {
             return Err(Refusal::Denied);
         }
         Ok(self.attach(right, publication))
+    }
+
+    pub fn publisher(&self, address: Address, now: u64) -> Result<Publisher, Refusal> {
+        let epoch = self.admission(now)?;
+        if !Right::Publish(address).allowed(&self.authority) {
+            return Err(Refusal::Denied);
+        }
+        Ok(Publisher {
+            address,
+            epoch,
+            connection: self.connection,
+            expiry: self.authority.expiry,
+        })
     }
 
     /// Reserve the exact local lifetime before installing a negotiated carrier.

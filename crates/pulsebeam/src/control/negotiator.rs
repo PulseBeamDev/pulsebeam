@@ -87,6 +87,7 @@ pub(super) struct WhepBinding {
 pub struct NegotiatedResources {
     pub(crate) whep_video: Option<Box<crate::track::Track>>,
     media: Vec<NegotiatedMedia>,
+    publishers: Vec<(Mid, pulsebeam_app::owner::Publisher)>,
     pub(crate) web_resource_channel: Option<pulsebeam_rtc::DataChannelInstallation>,
     pub(crate) native_handoff: Option<super::native::handoff::EndpointHandoff>,
 }
@@ -95,6 +96,7 @@ impl NegotiatedResources {
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
         Self {
+            publishers: Vec::new(),
             media: Vec::new(),
             web_resource_channel: None,
             whep_video: None,
@@ -175,32 +177,49 @@ impl NegotiatedResources {
         Ok(())
     }
 
-    pub(super) fn publications_allowed(
-        &self,
+    pub(crate) fn publisher(&self, mid: Mid) -> Option<&pulsebeam_app::owner::Publisher> {
+        self.publishers
+            .iter()
+            .find_map(|(id, slot)| (*id == mid).then_some(slot))
+    }
+
+    pub(crate) fn prepare_media(
+        &mut self,
         profile: super::controller::SignalingProtocol,
-        permissions: &super::permissions::ResourcePermissions,
-    ) -> bool {
+        owner: &pulsebeam_app::owner::Owner,
+        now: u64,
+    ) -> Option<()> {
         use super::controller::SignalingProtocol;
-        use pulsebeam_core::auth::grants::{Action, TrackKind};
+        use crate::entity::TrackKind;
         match profile {
-            SignalingProtocol::State => true,
+            SignalingProtocol::State => Some(()),
             SignalingProtocol::Whep => self
                 .media
                 .iter()
-                .all(|media| media.direction == Direction::SendOnly),
-            SignalingProtocol::Whip => self.media.iter().all(|media| {
-                if media.direction != Direction::RecvOnly {
-                    return false;
+                .all(|media| media.direction == Direction::SendOnly)
+                .then_some(()),
+            SignalingProtocol::Whip => {
+                let mut publishers = Vec::with_capacity(self.media.len());
+                for media in &self.media {
+                    if media.direction != Direction::RecvOnly {
+                        return None;
+                    }
+                    let kind = match media.kind {
+                        MediaKind::Audio => TrackKind::Audio,
+                        MediaKind::Video => TrackKind::Video,
+                        MediaKind::Data | MediaKind::Control => return None,
+                    };
+                    let address = pulsebeam_app::Address {
+                        room: owner.authority().room_id?,
+                        participant: owner.authority().participant_id,
+                        kind,
+                        track: media.publish_name?,
+                    };
+                    publishers.push((media.mid, owner.publisher(address, now).ok()?));
                 }
-                let kind = match media.kind {
-                    MediaKind::Audio => TrackKind::Audio,
-                    MediaKind::Video => TrackKind::Video,
-                    MediaKind::Data | MediaKind::Control => return false,
-                };
-                media.publish_name.is_some_and(|id| {
-                    permissions.allows(Action::Publish, None, Some(kind), Some(id.as_str()))
-                })
-            }),
+                self.publishers = publishers;
+                Some(())
+            }
         }
     }
     pub(crate) fn without_bootstrap_media(mut self) -> Self {
@@ -498,6 +517,7 @@ impl Negotiator {
             answer,
             control,
             NegotiatedResources {
+                publishers: Vec::new(),
                 media: Vec::new(),
                 web_resource_channel: None,
                 whep_video: None,
@@ -571,6 +591,7 @@ impl Negotiator {
             });
         }
         Ok(NegotiatedResources {
+            publishers: Vec::new(),
             media,
             web_resource_channel: None,
             whep_video: None,
@@ -1069,10 +1090,9 @@ mod tests {
                     _ => offer_direction == Direction::RecvOnly,
                 };
                 assert_eq!(
-                    resources.publications_allowed(
-                        profile,
-                        &super::super::permissions::ResourcePermissions::RoomBound
-                    ),
+                    resources
+                        .prepare_media(profile, &super::super::native::fixture::owner(), 1)
+                        .is_some(),
                     expected
                 );
             }

@@ -287,7 +287,7 @@ pub struct Connection {
     downstream: Downstream,
     // Warm: touched per poll cycle
     upstream: Upstream,
-    sdp_senders: HashMap<Mid, SdpSender>,
+    sdp_senders: HashMap<Mid, (SdpSender, pulsebeam_app::owner::Activation)>,
     negotiated: NegotiatedResources,
     signaling_profile: SignalingProtocol,
     media_ingress: HashMap<u32, Box<BoundFabricIngress>>,
@@ -1543,7 +1543,11 @@ impl Connection {
             return None;
         }
         let mid = self.upstream.mid_for_track_id(publication)?;
-        let sender = self.sdp_senders.get(&mid)?;
+        let (sender, activation) = self.sdp_senders.get(&mid)?;
+        if activation.publication() != publication || !activation.current(crate::clock::unix_now())
+        {
+            return None;
+        }
         let (current, binding) = self.transport.sdp_receive_binding(mid, sender.primary)?;
         if current != *sender || self.media_ingress.contains_key(&binding.primary_ssrc) {
             return None;
@@ -1618,7 +1622,21 @@ impl Connection {
         }
 
         let port = if self.signaling_profile == SignalingProtocol::Whip {
-            self.endpoint_owner()
+            let mid = self.upstream.mid_for_track_id(publication)?;
+            let (_, activation) = self.sdp_senders.get(&mid)?;
+            if activation.publication() != publication
+                || !activation.current(crate::clock::unix_now())
+            {
+                return None;
+            }
+            let (connection, publication) = activation.guards();
+            crate::fabric::EndpointOwner {
+                wake: self.wake.clone(),
+                grant: crate::fabric::EndpointGrant::Publication {
+                    connection,
+                    publication,
+                },
+            }
         } else {
             self.publication_owner(self.native_rtp.authority(publication)?)?
         };
@@ -1891,7 +1909,7 @@ impl Connection {
                 if let Some(mid) = self
                     .sdp_senders
                     .iter()
-                    .find_map(|(mid, sender)| (sender.primary == ssrc).then_some(*mid))
+                    .find_map(|(mid, (sender, _))| (sender.primary == ssrc).then_some(*mid))
                 {
                     self.sdp_senders.remove(&mid);
                     if let Some(meta) = self.upstream.retire_sdp(mid) {
@@ -2072,8 +2090,8 @@ impl Connection {
         let Some(room) = self.scope.joined_room() else {
             return false;
         };
-        if let Some(current) = self.sdp_senders.get(&mid) {
-            return *current == selected;
+        if let Some((current, activation)) = self.sdp_senders.get(&mid) {
+            return *current == selected && activation.current(crate::clock::unix_now());
         }
         let Some(sender) = self
             .negotiated
@@ -2095,10 +2113,24 @@ impl Connection {
         } else {
             None
         };
+        let (Some(slot), Some(track)) = (self.negotiated.publisher(mid), sender.publish_name)
+        else {
+            return false;
+        };
+        let address = pulsebeam_app::Address {
+            room: room.room,
+            participant: self.participant_id,
+            kind,
+            track,
+        };
+        let Ok(activation) = slot.activate(self.connection_id, address, crate::clock::unix_now())
+        else {
+            return false;
+        };
         if !self.upstream.add_published_track(mid, kind, || {
             let meta = track::TrackMeta {
                 room,
-                id: PublicationKey::new(kind, entity::PublicationId::mint()),
+                id: activation.publication(),
                 origin: self.participant_id,
                 connection_id: self.connection_id,
                 track_id: sender.publish_name,
@@ -2125,7 +2157,7 @@ impl Connection {
             self.disconnect(DisconnectReason::TooManyUpstreamTracks);
             return false;
         }
-        self.sdp_senders.insert(mid, selected);
+        self.sdp_senders.insert(mid, (selected, activation));
         true
     }
 
@@ -2294,6 +2326,15 @@ mod rtc_clock_tests {
                 let offered = rtc.session.offered_media.clone();
                 let room_id = entity::RoomId::new("sdp-bootstrap").unwrap();
                 let participant_id = crate::entity::fixture_participant_id();
+                let owner = crate::control::controller::AuthorizationLease::fixture(
+                    entity::ProjectRoomKey::fixture(room_id).into(),
+                    participant_id,
+                )
+                .bind_owner(connection_id)
+                .unwrap();
+                resources
+                    .prepare_media(profile, &owner, crate::clock::unix_now())
+                    .unwrap();
                 let config = crate::control::core::ControllerCore::prepare_participant(
                     rtc.into(),
                     resources,
@@ -2685,30 +2726,35 @@ mod rtc_clock_tests {
 mod upstream_route_table_tests {
 
     use super::*;
-    #[test]
-    fn authorization_and_late_removal_fence_only_the_old_fabric_binding() {
-        let participant_id = crate::entity::fixture_participant_id();
-        let connection_id = entity::ConnectionId::new();
-        let (mut connection, _) = Connection::new(
-            ConnectionConfig {
-                scope: crate::entity::ProjectRoomKey::fixture(
-                    entity::RoomId::new("late-rid").unwrap(),
-                )
-                .into(),
-                participant_id,
-                connection_id,
-                profile: SignalingProtocol::Whip,
-                authorization_expiry: crate::entity::fixture_authorization_expiry(),
-                rtc: crate::control::application_only_test_connection().into(),
-                resources: NegotiatedResources::empty_for_test(),
-            },
-            std::task::Waker::noop().clone(),
-        );
-        let mid = Mid::from("video");
-        let rid = crate::media::Rid::from("q");
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn authorization_and_late_removal_fence_only_the_old_fabric_binding() {
+        let (_peer, config, mid, selected) = super::fabric_tests::video_sender();
+        let room = config.scope.joined_room().unwrap();
+        let name = config.resources.media(mid).unwrap().publish_name.unwrap();
+        let address = pulsebeam_app::Address {
+            room: room.room,
+            participant: config.participant_id,
+            kind: TrackKind::Video,
+            track: name,
+        };
+        let activation = config
+            .resources
+            .publisher(mid)
+            .unwrap()
+            .activate(config.connection_id, address, crate::clock::unix_now())
+            .unwrap();
+        let publication_id = activation.publication();
+        let meta = track::TrackMeta {
+            room,
+            id: publication_id,
+            origin: config.participant_id,
+            connection_id: config.connection_id,
+            track_id: Some(name),
+        };
         let (track, descriptor) =
-            track::test_utils::make_video_track(participant_id, connection_id, mid, vec![rid]);
-        let publication_id = descriptor.id();
+            track::new_layered_encodings(meta, None, track::RankedEncodings::rids(&["q"]).unwrap());
+        let (mut connection, _) = Connection::new(config, std::task::Waker::noop().clone());
+        connection.sdp_senders.insert(mid, (selected, activation));
         assert!(
             connection
                 .upstream
